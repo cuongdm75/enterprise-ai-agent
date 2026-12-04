@@ -474,6 +474,17 @@ impl McpSupervisor {
         count
     }
 
+    pub async fn running_servers(&self) -> Vec<String> {
+        let guard = self.clients.lock().await;
+        let mut out = Vec::new();
+        for (name, c) in guard.iter() {
+            if c.transport.is_alive().await {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
     pub async fn shutdown_all(&self) {
         let names: Vec<String> = self.clients.lock().await.keys().cloned().collect();
         for name in names {

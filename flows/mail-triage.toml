@@ -1,0 +1,33 @@
+id = "mail-triage"
+name = "Mail -> Giao việc"
+description = "Tiếp nhận email từ MailCraft, tra cứu ma trận phân công và quy trình xử lý email, tạo thẻ giao việc và soạn bản nháp phản hồi chờ duyệt."
+tainted_input = true
+servers = ["mail", "board"]
+
+[tool_tiers]
+"mail__read_inbox" = "ReadOnly"
+"mail__get_message" = "ReadOnly"
+"board__create_task" = "DraftWrite"
+"mail__save_draft" = "DraftWrite"
+"mail__send" = "ExternalSideEffect"
+
+[[steps]]
+id = "triage"
+description = "Phân loại email, trích xuất hạn chót và đối chiếu ma trận phân công."
+server = "mail"
+
+[[steps]]
+id = "create_task"
+description = "Tạo thẻ giao việc đề xuất trên Control Board kèm người phụ trách."
+server = "board"
+
+[[steps]]
+id = "draft_reply"
+description = "Soạn bản nháp thư phản hồi trong workspace (chưa gửi)."
+server = "mail"
+expected_output = "reply_draft.md"
+
+[[steps]]
+id = "send_reply"
+description = "Đề xuất gửi email phản hồi qua MailCraft (bắt buộc chờ quản lý phê duyệt)."
+server = "mail"

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,20 +5,21 @@ use std::time::Duration;
 
 use agent_harness::{CreateJobRequest, Harness};
 use agent_knowledge::KnowledgeStore;
-use agent_llm::{
-    ChatRequest, LlmProvider, OllamaProvider, ScriptedProvider, scripted_pdf_grid_word_responses,
-};
+use agent_llm::ScriptedProvider;
 use agent_mcp::McpSupervisor;
+use agent_runtime::{
+    AgentRuntime, ProviderPurpose, build_provider, default_mcp_servers, load_config, ping_llm,
+    resolve_data_dir, save_config,
+};
 use agent_storage::{Storage, normalize_absolute_path};
-use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, McpServerConfig, Message};
+use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use craft_installer::{AppManifest, CraftInstaller};
-use directories::ProjectDirs;
 use serde::Deserialize;
 
 #[derive(Debug, Parser)]
-#[command(name = "eaa", about = "Enterprise AI Agent CLI (M1 Headless Core)")]
+#[command(name = "eaa", about = "Enterprise AI Agent CLI")]
 struct Cli {
     #[arg(long, global = true, help = "Override user-space data directory")]
     data_dir: Option<PathBuf>,
@@ -53,8 +53,15 @@ enum Commands {
         #[arg(long, value_enum, default_value = "ollama")]
         llm: LlmMode,
     },
+    /// MailCraft inbox operations (Luồng 2)
+    Mail {
+        #[command(subcommand)]
+        sub: MailCmd,
+    },
     /// List all jobs
     Jobs,
+    /// List all tasks on the Control Board
+    Tasks,
     /// Show details and steps for a job
     Show { job_id: String },
     /// Approve a waiting job and resume execution
@@ -107,6 +114,15 @@ enum KnowledgeCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum MailCmd {
+    /// Poll MailCraft inbox, triage new emails and create Control Board tasks
+    Check {
+        #[arg(long, value_enum, default_value = "ollama")]
+        llm: LlmMode,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AppsCmd {
     /// Install a Craft App from a local or remote manifest
     Install {
@@ -120,6 +136,15 @@ enum AppsCmd {
 enum LlmMode {
     Scripted,
     Ollama,
+}
+
+impl LlmMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Scripted => "scripted",
+            Self::Ollama => "ollama",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,7 +185,11 @@ async fn main() -> Result<()> {
             workspace,
             llm,
         } => cmd_run(&paths, &flow, &input, &workspace, llm).await,
+        Commands::Mail { sub } => match sub {
+            MailCmd::Check { llm } => cmd_mail_check(&paths, llm).await,
+        },
         Commands::Jobs => cmd_jobs(&paths),
+        Commands::Tasks => cmd_tasks(&paths),
         Commands::Show { job_id } => cmd_show(&paths, &job_id),
         Commands::Approve {
             job_id,
@@ -177,71 +206,12 @@ async fn main() -> Result<()> {
     }
 }
 
-fn resolve_data_dir(override_dir: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(d) = override_dir {
-        return Ok(d);
-    }
-    let proj = ProjectDirs::from("", "", "EnterpriseAIAgent")
-        .context("failed to determine user-space ProjectDirs")?;
-    Ok(proj.data_local_dir().to_path_buf())
-}
-
-fn load_or_default_config(paths: &DataPaths) -> Result<AppConfig> {
-    if paths.config_path.exists() {
-        let raw = fs::read_to_string(&paths.config_path)?;
-        let cfg: AppConfig = toml::from_str(&raw).context("failed to parse config.toml")?;
-        return Ok(cfg);
-    }
-    let mut cfg = AppConfig::default();
-    cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
-    Ok(cfg)
-}
-
-fn default_mcp_servers(apps_dir: &Path) -> BTreeMap<String, McpServerConfig> {
-    let installer = CraftInstaller::new(apps_dir.to_path_buf());
-    let mock_cmd = resolve_mock_craft_mcp();
-    let mut map = BTreeMap::new();
-    for app in ["pdf", "grid", "word", "mail"] {
-        if let Ok(Some(installed)) = installer.resolve_mcp_command(app) {
-            map.insert(app.to_string(), installed);
-        } else {
-            map.insert(
-                app.to_string(),
-                McpServerConfig {
-                    command: mock_cmd.clone(),
-                    args: vec!["--app".to_string(), app.to_string()],
-                    env: BTreeMap::new(),
-                },
-            );
-        }
-    }
-    map
-}
-
-fn resolve_mock_craft_mcp() -> String {
-    let exe_name = if cfg!(windows) {
-        "mock-craft-mcp.exe"
-    } else {
-        "mock-craft-mcp"
-    };
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.exists() {
-            return sibling.to_string_lossy().to_string();
-        }
-    }
-    "mock-craft-mcp".to_string()
-}
-
 fn cmd_init(paths: &DataPaths) -> Result<()> {
     paths.ensure_dirs()?;
     if !paths.config_path.exists() {
         let mut cfg = AppConfig::default();
         cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
-        let raw = toml::to_string_pretty(&cfg)?;
-        fs::write(&paths.config_path, raw)?;
+        save_config(paths, &cfg)?;
     }
     let _ = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     println!("Initialized Enterprise AI Agent data dir at: {}", paths.root.display());
@@ -250,16 +220,10 @@ fn cmd_init(paths: &DataPaths) -> Result<()> {
 }
 
 async fn cmd_llm_ping(paths: &DataPaths) -> Result<()> {
-    let cfg = load_or_default_config(paths)?;
-    let provider = OllamaProvider::from_env(&cfg.llm)?;
-    let resp = provider
-        .chat(ChatRequest {
-            messages: vec![Message::user("Reply with: pong")],
-            tools: Vec::new(),
-        })
-        .await?;
-    println!("Model: {}", provider.model_name());
-    println!("Reply: {}", resp.content.trim());
+    let cfg = load_config(paths)?;
+    let res = ping_llm(&cfg).await?;
+    println!("Model: {}", res.model);
+    println!("Reply: {}", res.reply);
     Ok(())
 }
 
@@ -287,28 +251,6 @@ fn cmd_kb_search(paths: &DataPaths, query: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn build_llm_provider(
-    mode: LlmMode,
-    cfg: &AppConfig,
-    input_path: Option<&Path>,
-    workspace: Option<&Path>,
-) -> Result<Arc<dyn LlmProvider>> {
-    match mode {
-        LlmMode::Scripted => {
-            let inp = input_path
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let ws = workspace
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            Ok(Arc::new(ScriptedProvider::new(
-                scripted_pdf_grid_word_responses(&inp, &ws),
-            )))
-        }
-        LlmMode::Ollama => Ok(Arc::new(OllamaProvider::from_env(&cfg.llm)?)),
-    }
-}
-
 async fn cmd_run(
     paths: &DataPaths,
     flow_path: &Path,
@@ -318,7 +260,7 @@ async fn cmd_run(
 ) -> Result<()> {
     paths.ensure_dirs()?;
     fs::create_dir_all(workspace)?;
-    let cfg = load_or_default_config(paths)?;
+    let cfg = load_config(paths)?;
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
 
@@ -329,7 +271,14 @@ async fn cmd_run(
     let ws_canon = normalize_absolute_path(workspace)?;
     let input_canon = normalize_absolute_path(input_path)?;
 
-    let llm = build_llm_provider(llm_mode, &cfg, Some(&input_canon), Some(&ws_canon))?;
+    let llm = build_provider(
+        &cfg,
+        ProviderPurpose::Flow1 {
+            input_file: input_canon.to_string_lossy().to_string(),
+            workspace: ws_canon.to_string_lossy().to_string(),
+        },
+        Some(llm_mode.as_str()),
+    )?;
     let mcp = Arc::new(McpSupervisor::new(
         cfg.mcp.servers.clone(),
         Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
@@ -365,6 +314,22 @@ async fn cmd_run(
     Ok(())
 }
 
+async fn cmd_mail_check(paths: &DataPaths, llm_mode: LlmMode) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let job_ids = rt.check_inbox_with_llm(Some(llm_mode.as_str())).await?;
+    if job_ids.is_empty() {
+        println!("No new mail messages.");
+        rt.mcp_arc().shutdown_all().await;
+        return Ok(());
+    }
+    for jid in job_ids {
+        let res = rt.run(&jid).await?;
+        println!("{} | {} | {}", res.id, res.status.as_str(), res.title);
+    }
+    rt.mcp_arc().shutdown_all().await;
+    Ok(())
+}
+
 fn cmd_jobs(paths: &DataPaths) -> Result<()> {
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let jobs = storage.list_jobs()?;
@@ -384,11 +349,32 @@ fn cmd_jobs(paths: &DataPaths) -> Result<()> {
     Ok(())
 }
 
+fn cmd_tasks(paths: &DataPaths) -> Result<()> {
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
+    let tasks = storage.list_all_tasks()?;
+    if tasks.is_empty() {
+        println!("No tasks found.");
+        return Ok(());
+    }
+    for t in tasks {
+        println!(
+            "{} | {:10} | {:8} | {} | {}",
+            t.id,
+            t.status,
+            t.priority.as_deref().unwrap_or("normal"),
+            t.assignee,
+            t.title
+        );
+    }
+    Ok(())
+}
+
 fn cmd_show(paths: &DataPaths, job_id: &str) -> Result<()> {
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let job = storage.get_job(job_id)?;
     let steps = storage.list_steps(job_id)?;
     let approvals = storage.list_approvals(job_id)?;
+    let tasks = storage.list_tasks(job_id)?;
     let snaps = storage.list_snapshots(job_id)?;
 
     println!("Job: {} ({})", job.id, job.title);
@@ -411,6 +397,12 @@ fn cmd_show(paths: &DataPaths, job_id: &str) -> Result<()> {
             println!("  {} [{}] {}", a.id, a.decision.as_str(), a.summary);
         }
     }
+    if !tasks.is_empty() {
+        println!("\nTasks:");
+        for t in tasks {
+            println!("  {} [{}] {} -> {}", t.id, t.status, t.assignee, t.title);
+        }
+    }
     println!("\nSnapshots: {}", snaps.len());
     Ok(())
 }
@@ -422,14 +414,23 @@ async fn cmd_approve(
     flow_path: Option<&Path>,
     llm_mode: LlmMode,
 ) -> Result<()> {
-    let cfg = load_or_default_config(paths)?;
+    let cfg = load_config(paths)?;
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
-    let flow = flow_path
-        .map(|p| -> Result<FlowDefinition> { Ok(toml::from_str(&fs::read_to_string(p)?)?) })
-        .transpose()?;
+    let flow = match flow_path {
+        Some(p) => Some(toml::from_str::<FlowDefinition>(&fs::read_to_string(p)?)?),
+        None => storage
+            .get_job(job_id)?
+            .flow_id
+            .as_deref()
+            .and_then(agent_runtime::get_flow),
+    };
 
-    let llm = build_llm_provider(llm_mode, &cfg, None, None)?;
+    let llm = build_provider(
+        &cfg,
+        ProviderPurpose::ResumeFinish,
+        Some(llm_mode.as_str()),
+    )?;
     let mcp = Arc::new(McpSupervisor::new(
         cfg.mcp.servers.clone(),
         Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
@@ -444,10 +445,10 @@ async fn cmd_approve(
 }
 
 fn cmd_reject(paths: &DataPaths, job_id: &str, note: Option<String>) -> Result<()> {
-    let cfg = load_or_default_config(paths)?;
+    let cfg = load_config(paths)?;
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
-    let llm: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(Vec::new()));
+    let llm = Arc::new(ScriptedProvider::new(Vec::new()));
     let mcp = Arc::new(McpSupervisor::new(
         cfg.mcp.servers.clone(),
         Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
@@ -460,10 +461,10 @@ fn cmd_reject(paths: &DataPaths, job_id: &str, note: Option<String>) -> Result<(
 }
 
 fn cmd_rollback(paths: &DataPaths, job_id: &str) -> Result<()> {
-    let cfg = load_or_default_config(paths)?;
+    let cfg = load_config(paths)?;
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
-    let llm: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(Vec::new()));
+    let llm = Arc::new(ScriptedProvider::new(Vec::new()));
     let mcp = Arc::new(McpSupervisor::new(
         cfg.mcp.servers.clone(),
         Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
@@ -479,7 +480,7 @@ fn cmd_rollback(paths: &DataPaths, job_id: &str) -> Result<()> {
 }
 
 async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Result<()> {
-    let base_cfg = load_or_default_config(base_paths)?;
+    let base_cfg = load_config(base_paths)?;
     let mut cases = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -526,7 +527,14 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
             Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
             cfg.harness.max_active_tools,
         ));
-        let llm = build_llm_provider(llm_mode, &cfg, Some(&input_canon), Some(&ws_canon))?;
+        let llm = build_provider(
+            &cfg,
+            ProviderPurpose::Flow1 {
+                input_file: input_canon.to_string_lossy().to_string(),
+                workspace: ws_canon.to_string_lossy().to_string(),
+            },
+            Some(llm_mode.as_str()),
+        )?;
         let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths, &cfg);
         let job = harness.create_job(CreateJobRequest {
             title: c.name.clone(),

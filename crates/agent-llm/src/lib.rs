@@ -379,6 +379,175 @@ pub fn scripted_pdf_grid_word_responses(input_file: &str, workspace: &str) -> Ve
     ]
 }
 
+/// Build deterministic scripted responses for Flow 2 (`mail -> board task -> draft -> send approval`).
+pub fn scripted_mail_triage_responses(message_json: &Value, workspace: &str) -> Vec<ChatResponse> {
+    let from = message_json
+        .get("from")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown@example.com");
+    let subject = message_json
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Không có tiêu đề");
+    let body = message_json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let attachments: Vec<String> = message_json
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let combined = format!("{subject} {body}").to_lowercase();
+    let assignee = if combined.contains("báo giá")
+        || combined.contains("bao gia")
+        || combined.contains("quote")
+    {
+        "Phòng Kinh doanh – Nguyễn Văn An"
+    } else if combined.contains("thanh toán")
+        || combined.contains("thanh toan")
+        || combined.contains("hóa đơn")
+        || combined.contains("hoa don")
+        || combined.contains("invoice")
+    {
+        "Phòng Kế toán – Trần Thị Bình"
+    } else if combined.contains("lỗi")
+        || combined.contains("loi")
+        || combined.contains("sự cố")
+        || combined.contains("su co")
+        || combined.contains("kỹ thuật")
+        || combined.contains("ky thuat")
+    {
+        "Phòng IT – Lê Minh Cường"
+    } else {
+        "Trưởng phòng Điều phối"
+    };
+
+    let priority = if combined.contains("gấp")
+        || combined.contains("khẩn")
+        || combined.contains("urgent")
+        || combined.contains("cần trước")
+    {
+        "high"
+    } else {
+        "normal"
+    };
+
+    let due = if combined.contains("2026-12-15") || combined.contains("15/12") {
+        Some("2026-12-15")
+    } else {
+        None
+    };
+
+    let draft_out = std::path::Path::new(workspace)
+        .join("reply_draft.md")
+        .to_string_lossy()
+        .to_string();
+
+    let mut task_args = json!({
+        "title": format!("Xử lý email: {subject}"),
+        "assignee": assignee,
+        "priority": priority,
+        "summary": format!("Email từ {from}. Nội dung chính: {}", body.chars().take(180).collect::<String>()),
+        "attachments": attachments,
+    });
+    if let Some(d) = due
+        && let Some(obj) = task_args.as_object_mut()
+    {
+        obj.insert("due".to_string(), json!(d));
+    }
+
+    let reply_subject = format!("Re: {subject}");
+    let reply_body = format!(
+        "Kính gửi {from},\n\nChúng tôi đã tiếp nhận yêu cầu \"{subject}\" và chuyển tới {assignee} xử lý theo quy trình.\n\nTrân trọng,\nEnterprise AI Agent"
+    );
+
+    vec![
+        ChatResponse {
+            content: "Bước 1: Tạo thẻ giao việc đề xuất trên Control Board theo Ma trận phân công.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("mail_tc_1".to_string()),
+                name: "board__create_task".to_string(),
+                arguments: task_args,
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 140,
+                completion_tokens: 45,
+            },
+        },
+        ChatResponse {
+            content: "Bước 2: Soạn bản nháp email phản hồi trong workspace.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("mail_tc_2".to_string()),
+                name: "mail__save_draft".to_string(),
+                arguments: json!({
+                    "output": draft_out,
+                    "to": from,
+                    "subject": reply_subject,
+                    "body": reply_body,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 180,
+                completion_tokens: 45,
+            },
+        },
+        ChatResponse {
+            content: "Bước 3: Đề xuất gửi email phản hồi (chờ quản lý phê duyệt Tier 3).".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("mail_tc_3".to_string()),
+                name: "mail__send".to_string(),
+                arguments: json!({
+                    "to": from,
+                    "subject": reply_subject,
+                    "body": reply_body,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 210,
+                completion_tokens: 40,
+            },
+        },
+        ChatResponse {
+            content: "Đã hoàn tất giao việc và gửi email phản hồi sau khi được phê duyệt.".to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 240,
+                completion_tokens: 25,
+            },
+        },
+    ]
+}
+
+pub fn scripted_resume_finish() -> Vec<ChatResponse> {
+    vec![ChatResponse {
+        content: "Đã hoàn tất tác vụ sau khi phê duyệt.".to_string(),
+        tool_calls: Vec::new(),
+        usage: TokenUsage {
+            prompt_tokens: 50,
+            completion_tokens: 15,
+        },
+    }]
+}
+
+pub fn scripted_chat_echo(text: &str) -> Vec<ChatResponse> {
+    vec![ChatResponse {
+        content: format!(
+            "(Chế độ offline) Đã nhận yêu cầu: \"{text}\". Để thực thi bằng AI thật, hãy cấu hình Ollama Cloud / Local Ollama trong phần Cài đặt."
+        ),
+        tool_calls: Vec::new(),
+        usage: TokenUsage {
+            prompt_tokens: 30,
+            completion_tokens: 30,
+        },
+    }]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderPingResult {
     pub model: String,

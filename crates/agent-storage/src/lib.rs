@@ -1,3 +1,6 @@
+pub mod secrets;
+
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,6 +25,8 @@ pub enum StorageError {
     JobNotFound(String),
     #[error("approval not found: {0}")]
     ApprovalNotFound(String),
+    #[error("task not found: {0}")]
+    TaskNotFound(String),
     #[error("snapshot file missing for hash: {0}")]
     SnapshotBlobMissing(String),
 }
@@ -137,10 +142,38 @@ impl Storage {
                 title TEXT NOT NULL,
                 attachment_paths_json TEXT NOT NULL,
                 status TEXT NOT NULL,
-                due_at TEXT
+                due_at TEXT,
+                priority TEXT,
+                summary TEXT,
+                created_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS mail_seen (
+                message_id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                seen_at TEXT NOT NULL
             );
             "#,
         )?;
+
+        // Migrate legacy M1 `tasks` table if columns are missing.
+        let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+        let existing_cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        if !existing_cols.contains("priority") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT", [])?;
+        }
+        if !existing_cols.contains("summary") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN summary TEXT", [])?;
+        }
+        if !existing_cols.contains("created_at") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN created_at TEXT", [])?;
+        }
+
         Ok(())
     }
 
@@ -390,8 +423,8 @@ impl Storage {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
             r#"
-            INSERT INTO tasks (id, job_id, assignee, title, attachment_paths_json, status, due_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO tasks (id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
             params![
                 task.id,
@@ -401,7 +434,89 @@ impl Storage {
                 task.attachment_paths_json,
                 task.status,
                 task.due_at.map(|d| d.to_rfc3339()),
+                task.priority,
+                task.summary,
+                task.created_at.to_rfc3339(),
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tasks(&self, job_id: &str) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
+            FROM tasks WHERE job_id = ?1 ORDER BY rowid ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![job_id], row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
+            FROM tasks ORDER BY COALESCE(created_at, '') DESC, rowid DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_task_assignee(&self, task_id: &str, assignee: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE tasks SET assignee = ?2 WHERE id = ?1",
+            params![task_id, assignee],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::TaskNotFound(task_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn set_task_status_for_job(
+        &self,
+        job_id: &str,
+        from_status: &str,
+        to_status: &str,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE tasks SET status = ?3 WHERE job_id = ?1 AND status = ?2",
+            params![job_id, from_status, to_status],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn is_mail_seen(&self, message_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT message_id FROM mail_seen WHERE message_id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_mail_seen(&self, message_id: &str, job_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO mail_seen (message_id, job_id, seen_at) VALUES (?1, ?2, ?3)",
+            params![message_id, job_id, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
@@ -626,6 +741,23 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
     })
 }
 
+fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let due_str: Option<String> = r.get(6)?;
+    let created_str: Option<String> = r.get(9)?;
+    Ok(TaskRecord {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        assignee: r.get(2)?,
+        title: r.get(3)?,
+        attachment_paths_json: r.get(4)?,
+        status: r.get(5)?,
+        due_at: due_str.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))),
+        priority: r.get(7)?,
+        summary: r.get(8)?,
+        created_at: created_str.as_deref().map(parse_dt).unwrap_or_else(Utc::now),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +822,76 @@ mod tests {
             storage.get_job("job-1").unwrap().status,
             JobStatus::RolledBack
         );
+    }
+
+    #[test]
+    fn migrates_legacy_tasks_table_and_tracks_mail_seen() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy.db");
+        let snaps = tmp.path().join("snaps");
+        fs::create_dir_all(&snaps).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    flow_id TEXT,
+                    workspace TEXT NOT NULL,
+                    input_path TEXT,
+                    status TEXT NOT NULL,
+                    tainted INTEGER NOT NULL DEFAULT 0,
+                    messages_json TEXT NOT NULL,
+                    active_servers_json TEXT NOT NULL,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    verify_attempts INTEGER NOT NULL DEFAULT 0,
+                    token_in INTEGER NOT NULL DEFAULT 0,
+                    token_out INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    assignee TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    attachment_paths_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    due_at TEXT
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let storage = Storage::open(&db_path, &snaps).unwrap();
+        let job = sample_job("job-mig", tmp.path());
+        storage.create_job(&job).unwrap();
+
+        let task = TaskRecord {
+            id: "task-1".to_string(),
+            job_id: "job-mig".to_string(),
+            assignee: "Phòng Kinh doanh".to_string(),
+            title: "Báo giá".to_string(),
+            attachment_paths_json: "[]".to_string(),
+            status: "proposed".to_string(),
+            due_at: None,
+            priority: Some("high".to_string()),
+            summary: Some("Xử lý báo giá".to_string()),
+            created_at: Utc::now(),
+        };
+        storage.insert_task(&task).unwrap();
+        let tasks = storage.list_tasks("job-mig").unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].priority.as_deref(), Some("high"));
+
+        assert!(!storage.is_mail_seen("msg-1").unwrap());
+        storage.mark_mail_seen("msg-1", "job-mig").unwrap();
+        assert!(storage.is_mail_seen("msg-1").unwrap());
     }
 }

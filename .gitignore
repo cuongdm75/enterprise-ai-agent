@@ -4,3 +4,7 @@ target/
 *.db-wal
 *.db-shm
 .env
+apps/enterprise-desktop/node_modules/
+apps/enterprise-desktop/dist/
+apps/enterprise-desktop/src-tauri/binaries/
+apps/enterprise-desktop/app-icon.png

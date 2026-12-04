@@ -1,6 +1,6 @@
-# Enterprise AI Agent (Milestone 1 — Headless Core)
+# Enterprise AI Agent (Milestone 2 — Desktop App, Control Board & Mail Triage)
 
-Một bộ phần mềm điều phối AI đa nền tảng viết bằng Rust, kết nối qua chuẩn MCP với hệ sinh thái ứng dụng văn phòng & kỹ thuật **Craft Apps** (ở M1 dùng bộ giả lập `mock-craft-mcp`), tích hợp sẵn bộ **Agent Harness** đầy đủ (durable SQLite state, snapshot rollback, policy 3 cấp, sandbox workspace, knowledge FTS5, loop detector và structural verifier).
+Một bộ phần mềm điều phối AI đa nền tảng viết bằng Rust + Tauri v2, kết nối qua chuẩn MCP với hệ sinh thái ứng dụng văn phòng & kỹ thuật **Craft Apps** (hiện giả lập qua sidecar `mock-craft-mcp`), tích hợp sẵn bộ **Agent Harness** đầy đủ (durable SQLite state, snapshot rollback, policy 3 cấp, sandbox workspace, knowledge FTS5, loop detector, structural verifier và Prompt Injection Guard).
 
 ## Cấu trúc Cargo Workspace
 
@@ -12,8 +12,10 @@ Một bộ phần mềm điều phối AI đa nền tảng viết bằng Rust, k
 - `crates/agent-knowledge`: Lập chỉ mục thư mục `.md`/`.txt` vào SQLite FTS5 theo heading và truy vấn kèm citation (M3 sẽ bổ sung `sqlite-vec`).
 - `crates/agent-harness`: Vòng chạy bền bỉ `Harness::run_job`, `PolicyEngine` 3 cấp (tự động chuẩn hóa mọi đường dẫn tương đối vào trong workspace trước khi snapshot và gọi MCP), `LoopDetector`, `StructuralVerifier` và ghi trace JSONL.
 - `crates/craft-installer`: Tải và kiểm chứng SHA-256 cho Craft Apps hoàn toàn trong user-space (không cần quyền Admin/Root).
+- `crates/agent-runtime`: Tầng dịch vụ dùng chung giữa CLI và Desktop App (quản lý config, Role Packs, built-in flows, Keychain API key, MailCraft polling, lifecycle job).
 - `crates/mock-craft-mcp`: Binary giả lập MCP server cho `pdf`, `grid`, `word`, `mail`.
 - `crates/agent-cli`: Binary CLI `eaa`.
+- `apps/enterprise-desktop`: Ứng dụng Desktop **Tauri v2 + React + TypeScript** (Setup Wizard, Control Board, Copilot Chat, Source of Knowledge, Craft App Manager, Settings).
 
 ## Cấu hình & Thư mục Dữ liệu User-Space
 
@@ -64,8 +66,42 @@ Một bộ phần mềm điều phối AI đa nền tảng viết bằng Rust, k
   .\target\debug\eaa.exe eval evals/ --llm ollama
   ```
 
-## Giới hạn của Milestone 1
+## Milestone 2 — Desktop App, Setup Wizard, Control Board & Luồng 2
 
-- Sử dụng `mock-craft-mcp` để giả lập các app `PdfCraft`, `GridCraft`, `WordCraft`, `MailCraft`.
-- Chưa có giao diện Desktop Tauri v2, Control Board và Visual Flow Designer (thuộc M2–M3).
-- `agent-knowledge` mới hỗ trợ FTS5 (BM25), chưa có vector embedding (`sqlite-vec` ở M3).
+### Chạy & đóng gói Desktop App (`apps/enterprise-desktop`)
+
+1. Cài đặt frontend dependencies (chỉ cần khi dev/build từ source):
+   ```powershell
+   cd apps/enterprise-desktop
+   npm install
+   ```
+2. Chạy chế độ phát triển (tự build sidecar `mock-craft-mcp` và mở cửa sổ Tauri):
+   ```powershell
+   npm run tauri dev
+   ```
+3. Đóng gói bộ cài Windows user-space (NSIS per-user, không cần quyền Admin):
+   ```powershell
+   npx tauri build --bundles nsis
+   ```
+   File cài đặt xuất ra tại `target/release/bundle/nsis/Enterprise AI Agent_0.2.0_x64-setup.exe`.
+
+### Các tính năng chính trong Milestone 2
+
+- **Role-based Setup Wizard (4 bước):** Chọn vai trò (`Office`, `Engineer`, `Designer`, `Manager`), kích hoạt Craft Apps tương ứng, cấu hình **Ollama Cloud** / Local Ollama / Offline Scripted (API key lưu trong **OS Keychain** qua `keyring`, không ghi plain-text vào `config.toml`), và gắn thư mục *Source of Knowledge*.
+- **Control Board 5 cột:** `Đang chờ` | `AI đang chạy` | `Chờ duyệt` | `Đã giao việc` | `Hoàn thành / Lỗi`; xem trích dẫn SOP, sửa người phụ trách thẻ giao việc, mở file kết quả, **Approve**, **Yêu cầu sửa lại (Reject & Rollback)**, hoặc **Rollback 1 chạm**.
+- **Luồng 2 (`MailCraft -> Giao việc`, `flows/mail-triage.toml`):** Đọc hộp thư `MailCraft`, đối chiếu `samples/kb/ma_tran_phan_cong.md`, tạo thẻ giao việc (`board__create_task`, trạng thái `proposed` → `assigned`/`rejected`), soạn bản nháp `reply_draft.md`, và dừng ở Human Gate trước `mail__send`.
+  - Thử nhanh qua CLI:
+    ```powershell
+    .\target\debug\eaa.exe knowledge index samples/kb
+    .\target\debug\eaa.exe mail check --llm scripted
+    .\target\debug\eaa.exe tasks
+    .\target\debug\eaa.exe approve <job_id> --llm scripted
+    ```
+- **Prompt Injection Guard:** Dữ liệu từ `mail__read_inbox` / `mail__get_message` tự động đánh dấu `tainted = true` và bọc `<untrusted_data>`; khi tới Human Gate Tier 3, hệ thống quét các mẫu injection tiếng Việt & tiếng Anh (`detect_injection`) và hiển thị cảnh báo đỏ trên Control Board.
+- **Copilot Chat & Command Palette (`Ctrl+Space`):** Hội thoại trực tiếp và phím tắt mở nhanh từ mọi màn hình.
+- **Đóng gói đa nền tảng CI:** Cấu hình tại `.github/workflows/desktop-release.yml` cho Windows (`.exe` NSIS), macOS (`.dmg`), và Linux (`.AppImage`).
+
+## Giới hạn của Milestone 2
+
+- Sử dụng sidecar `mock-craft-mcp` để giả lập 4 app văn phòng (`PdfCraft`, `GridCraft`, `WordCraft`, `MailCraft`); các app mở rộng (`CADCraft`, `SolidCraft`, `PhotoCraft`, `VectorCraft`, `FilmCraft`, `DeckCraft`, `NoteCraft`) hiển thị *Sắp hỗ trợ* (thuộc M4).
+- Nút `Pause/Resume` job đang chạy, Visual Flow Designer kéo-thả (`agent-flows`), External Business MCP và `sqlite-vec` thuộc phạm vi Milestone 3.

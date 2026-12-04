@@ -171,6 +171,12 @@ pub struct TaskRecord {
     pub attachment_paths_json: String,
     pub status: String,
     pub due_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +292,34 @@ pub struct FlowDefinition {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetupConfig {
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+    #[serde(default)]
+    pub knowledge_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailConfig {
+    #[serde(default = "default_mail_poll_secs")]
+    pub poll_secs: u64,
+}
+
+fn default_mail_poll_secs() -> u64 {
+    60
+}
+
+impl Default for MailConfig {
+    fn default() -> Self {
+        Self {
+            poll_secs: default_mail_poll_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub llm: LlmConfig,
@@ -295,6 +329,10 @@ pub struct AppConfig {
     pub policy: PolicyConfig,
     #[serde(default)]
     pub mcp: McpSectionConfig,
+    #[serde(default)]
+    pub setup: SetupConfig,
+    #[serde(default)]
+    pub mail: MailConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +439,7 @@ pub struct DataPaths {
     pub traces_dir: PathBuf,
     pub scratch_dir: PathBuf,
     pub apps_dir: PathBuf,
+    pub workspaces_dir: PathBuf,
     pub config_path: PathBuf,
 }
 
@@ -412,6 +451,7 @@ impl DataPaths {
             traces_dir: root.join("traces"),
             scratch_dir: root.join("scratch"),
             apps_dir: root.join("apps"),
+            workspaces_dir: root.join("workspaces"),
             config_path: root.join("config.toml"),
             root,
         }
@@ -423,6 +463,7 @@ impl DataPaths {
         std::fs::create_dir_all(&self.traces_dir)?;
         std::fs::create_dir_all(&self.scratch_dir)?;
         std::fs::create_dir_all(&self.apps_dir)?;
+        std::fs::create_dir_all(&self.workspaces_dir)?;
         Ok(())
     }
 }

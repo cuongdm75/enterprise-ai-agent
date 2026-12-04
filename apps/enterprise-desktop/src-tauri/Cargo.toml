@@ -1,0 +1,28 @@
+[package]
+name = "enterprise-desktop"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "enterprise_desktop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+agent-knowledge.workspace = true
+agent-llm.workspace = true
+agent-runtime.workspace = true
+agent-storage.workspace = true
+agent-types.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
