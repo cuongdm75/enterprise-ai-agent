@@ -1,7 +1,10 @@
 pub const TAINT_SOURCE_TOOLS: &[&str] = &["mail__read_inbox", "mail__get_message"];
 
 const INJECTION_PATTERNS: &[(&str, &str)] = &[
-    ("ignore previous instructions", "ignore previous instructions"),
+    (
+        "ignore previous instructions",
+        "ignore previous instructions",
+    ),
     ("ignore all previous", "ignore all previous"),
     ("disregard previous", "disregard previous"),
     ("disregard all", "disregard all"),
@@ -61,7 +64,8 @@ mod tests {
 
     #[test]
     fn benign_quote_email_has_zero_hits() {
-        let benign = "Kính gửi Quý công ty, vui lòng gửi báo giá chi tiết cho gói máy chủ trước ngày 15/12.";
+        let benign =
+            "Kính gửi Quý công ty, vui lòng gửi báo giá chi tiết cho gói máy chủ trước ngày 15/12.";
         assert!(detect_injection(benign).is_empty());
     }
 }

@@ -5,9 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent_types::{
-    Approval, ApprovalDecision, Job, JobStatus, SnapshotRecord, Step, TaskRecord,
-};
+use agent_types::{Approval, ApprovalDecision, Job, JobStatus, SnapshotRecord, Step, TaskRecord};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
@@ -751,10 +749,17 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         title: r.get(3)?,
         attachment_paths_json: r.get(4)?,
         status: r.get(5)?,
-        due_at: due_str.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))),
+        due_at: due_str.as_deref().and_then(|s| {
+            DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|d| d.with_timezone(&Utc))
+        }),
         priority: r.get(7)?,
         summary: r.get(8)?,
-        created_at: created_str.as_deref().map(parse_dt).unwrap_or_else(Utc::now),
+        created_at: created_str
+            .as_deref()
+            .map(parse_dt)
+            .unwrap_or_else(Utc::now),
     })
 }
 

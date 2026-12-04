@@ -1,0 +1,47 @@
+id = "media-brief-review"
+name = "Nhận brief -> Xử lý tài nguyên -> Trình duyệt"
+description = "Nhận brief chiến dịch, tạo banner SVG đa kích thước, phụ đề SRT, storyboard, deck trình bày và trình duyệt gửi khách hàng."
+tainted_input = false
+servers = ["vector", "photo", "film", "deck", "mail"]
+
+[tool_tiers]
+"vector__create_banner" = "DraftWrite"
+"photo__resize_image" = "DraftWrite"
+"film__add_subtitles" = "DraftWrite"
+"film__generate_storyboard" = "DraftWrite"
+"deck__create_deck" = "DraftWrite"
+"mail__send" = "ExternalSideEffect"
+
+[[steps]]
+id = "vec_banner"
+description = "Create 1080x1080 SVG campaign banner via `vector__create_banner`."
+server = "vector"
+expected_output = "banner_1080x1080.svg"
+
+[[steps]]
+id = "photo_resize"
+description = "Resize banner into 1200x628 and 1080x1920 variants via `photo__resize_image`."
+server = "photo"
+
+[[steps]]
+id = "film_srt"
+description = "Generate 15s teaser subtitles (<= 42 chars/line) via `film__add_subtitles`."
+server = "film"
+expected_output = "teaser_15s.srt"
+
+[[steps]]
+id = "film_story"
+description = "Generate storyboard via `film__generate_storyboard`."
+server = "film"
+expected_output = "storyboard.md"
+
+[[steps]]
+id = "deck_review"
+description = "Create campaign review deck via `deck__create_deck`."
+server = "deck"
+expected_output = "review_deck.md"
+
+[[steps]]
+id = "gate_media"
+description = "Propose sending campaign package to client via `mail__send` (requires Human Approval)."
+server = "mail"

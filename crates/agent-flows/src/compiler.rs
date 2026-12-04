@@ -68,8 +68,13 @@ pub fn validate_graph(graph: &FlowGraph) -> Result<Vec<String>> {
         }
     }
 
-    let mut in_degree: HashMap<&str, usize> = graph.nodes.iter().map(|n| (n.id.as_str(), 0)).collect();
-    let mut adj: HashMap<&str, Vec<&str>> = graph.nodes.iter().map(|n| (n.id.as_str(), Vec::new())).collect();
+    let mut in_degree: HashMap<&str, usize> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), 0)).collect();
+    let mut adj: HashMap<&str, Vec<&str>> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), Vec::new()))
+        .collect();
 
     for edge in &graph.edges {
         if !node_map.contains_key(edge.source.as_str()) {
@@ -90,7 +95,9 @@ pub fn validate_graph(graph: &FlowGraph) -> Result<Vec<String>> {
         adj.get_mut(edge.source.as_str())
             .expect("node exists")
             .push(edge.target.as_str());
-        *in_degree.get_mut(edge.target.as_str()).expect("node exists") += 1;
+        *in_degree
+            .get_mut(edge.target.as_str())
+            .expect("node exists") += 1;
     }
 
     let mut ready: Vec<&FlowNode> = graph

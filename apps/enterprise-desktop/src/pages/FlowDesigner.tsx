@@ -654,11 +654,33 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
                         )}
                       </select>
                     ) : (
-                      <input
-                        type="text"
-                        value={String(selectedNode.config.server ?? "")}
-                        onChange={(e) => updateNodeConfig("server", e.target.value)}
-                      />
+                      <>
+                        <input
+                          type="text"
+                          list="craft-servers-list"
+                          value={String(selectedNode.config.server ?? "")}
+                          onChange={(e) => updateNodeConfig("server", e.target.value)}
+                        />
+                        <datalist id="craft-servers-list">
+                          {[
+                            "pdf",
+                            "grid",
+                            "word",
+                            "mail",
+                            "deck",
+                            "note",
+                            "cad",
+                            "solid",
+                            "photo",
+                            "vector",
+                            "fig",
+                            "film",
+                            "board",
+                          ].map((srv) => (
+                            <option key={srv} value={srv} />
+                          ))}
+                        </datalist>
+                      </>
                     )}
                   </div>
                   <div className="form-field">

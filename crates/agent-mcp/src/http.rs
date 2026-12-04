@@ -188,7 +188,10 @@ impl HttpMcpClient {
             )));
         }
 
-        let rpc_val = if content_type.contains("text/event-stream") || text.trim_start().starts_with("data:") || text.trim_start().starts_with("event:") {
+        let rpc_val = if content_type.contains("text/event-stream")
+            || text.trim_start().starts_with("data:")
+            || text.trim_start().starts_with("event:")
+        {
             parse_sse_json_rpc(&text, id)?
         } else {
             serde_json::from_str::<Value>(&text)?
@@ -215,7 +218,8 @@ async fn resolve_sse_post_url(
 ) -> String {
     let mut builder = client.get(base_url).header("Accept", "text/event-stream");
     builder = apply_auth_headers(builder, cfg, resolver);
-    let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(3), builder.send()).await else {
+    let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(3), builder.send()).await
+    else {
         return base_url.to_string();
     };
     if !resp.status().is_success() {
@@ -225,7 +229,9 @@ async fn resolve_sse_post_url(
     let mut buffer = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
-        let Ok(Ok(Some(chunk))) = tokio::time::timeout(Duration::from_millis(500), resp.chunk()).await else {
+        let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(500), resp.chunk()).await
+        else {
             break;
         };
         buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -285,7 +291,8 @@ fn parse_sse_json_rpc(raw: &str, expected_id: u64) -> Result<Value> {
         }
     }
 
-    last_val.ok_or_else(|| McpError::Protocol("SSE stream contained no JSON-RPC payload".to_string()))
+    last_val
+        .ok_or_else(|| McpError::Protocol("SSE stream contained no JSON-RPC payload".to_string()))
 }
 
 #[async_trait]

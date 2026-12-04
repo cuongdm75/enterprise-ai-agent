@@ -185,21 +185,29 @@ export default function ControlBoard() {
     }
   };
 
-  const handleStartSelectedFlow = async () => {
-    if (!selectedFlowId) return;
+  const runFlowWithOptionalFile = async (flowId: string) => {
     setError(null);
     let inputPath: string | undefined;
-    if (selectedFlowId === "pdf-grid-word") {
+    if (
+      flowId === "pdf-grid-word" ||
+      flowId === "cad-qto" ||
+      flowId === "media-brief-review"
+    ) {
       const picked = await open({
         multiple: false,
-        filters: [{ name: "PDF / Text", extensions: ["pdf", "txt", "csv"] }],
+        filters: [
+          {
+            name: "Tài liệu / Bản vẽ / Brief",
+            extensions: ["pdf", "txt", "csv", "dxf", "dwg", "md"],
+          },
+        ],
       });
       if (typeof picked !== "string") return;
       inputPath = picked;
     }
-    setBusyMsg(`Đang chạy Flow "${selectedFlowId}"...`);
+    setBusyMsg(`Đang chạy Flow "${flowId}"...`);
     try {
-      const jid = await api.startFlow(selectedFlowId, inputPath);
+      const jid = await api.startFlow(flowId, inputPath);
       await refresh();
       setSelectedId(jid);
     } catch (e) {
@@ -207,6 +215,11 @@ export default function ControlBoard() {
     } finally {
       setBusyMsg(null);
     }
+  };
+
+  const handleStartSelectedFlow = async () => {
+    if (!selectedFlowId) return;
+    await runFlowWithOptionalFile(selectedFlowId);
   };
 
   const handlePause = async () => {
@@ -282,6 +295,12 @@ export default function ControlBoard() {
         <div className="toolbar">
           <button className="primary" onClick={handleStartFlow1}>
             Chạy Luồng 1 (PDF→Grid→Word)
+          </button>
+          <button onClick={() => runFlowWithOptionalFile("cad-qto")}>
+            Chạy CAD QTO
+          </button>
+          <button onClick={() => runFlowWithOptionalFile("media-brief-review")}>
+            Chạy Media Brief
           </button>
           <select
             style={{ width: 210 }}

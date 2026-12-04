@@ -345,6 +345,8 @@ pub struct McpServerConfig {
     pub display_name: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_timeout_secs: Option<u64>,
 }
 
 impl Default for McpServerConfig {
@@ -362,6 +364,7 @@ impl Default for McpServerConfig {
             is_business: false,
             display_name: None,
             enabled: true,
+            call_timeout_secs: None,
         }
     }
 }

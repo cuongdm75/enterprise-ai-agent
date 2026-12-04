@@ -48,7 +48,14 @@ fn mock_craft_bin() -> PathBuf {
 fn spawn_jira_http(api_key: &str) -> (ChildGuard, String) {
     let bin = mock_craft_bin();
     let mut child = Command::new(bin)
-        .args(["--app", "jira", "--http-bind", "127.0.0.1:0", "--api-key", api_key])
+        .args([
+            "--app",
+            "jira",
+            "--http-bind",
+            "127.0.0.1:0",
+            "--api-key",
+            api_key,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -300,7 +307,11 @@ async fn visual_verifier_renders_png_catches_broken_table_and_self_heals() {
     assert_eq!(done.status, JobStatus::Completed);
 
     let png_path = ws.join(".previews").join("report.md.png");
-    assert!(png_path.exists(), "PNG preview should exist at {}", png_path.display());
+    assert!(
+        png_path.exists(),
+        "PNG preview should exist at {}",
+        png_path.display()
+    );
 
     // Direct Visual Verifier check on broken markdown table
     let broken_path = ws.join("broken.md");
@@ -318,7 +329,9 @@ async fn visual_verifier_renders_png_catches_broken_table_and_self_heals() {
     .await;
     assert!(!vis.previews.is_empty());
     assert!(
-        vis.issues.iter().any(|i| i.message.contains("unclosed Markdown table")),
+        vis.issues
+            .iter()
+            .any(|i| i.message.contains("unclosed Markdown table")),
         "expected broken table detection, got {:?}",
         vis.issues
     );
@@ -334,7 +347,11 @@ async fn pause_resume_and_cancel_job_lifecycle() {
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
     let kb = KnowledgeStore::new(storage.clone()).unwrap();
     let cfg = AppConfig::default();
-    let mcp = Arc::new(McpSupervisor::new(BTreeMap::new(), Duration::from_secs(5), 40));
+    let mcp = Arc::new(McpSupervisor::new(
+        BTreeMap::new(),
+        Duration::from_secs(5),
+        40,
+    ));
     let llm = Arc::new(ScriptedProvider::new(vec![ChatResponse {
         content: "Resumed and completed".into(),
         tool_calls: Vec::new(),

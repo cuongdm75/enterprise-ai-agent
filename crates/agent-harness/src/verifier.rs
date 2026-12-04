@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::domain_verifier::verify_domain_file;
+
 const SPREADSHEET_ERRORS: &[&str] = &["#REF!", "#DIV/0!", "#VALUE!", "#NAME?"];
 const DOC_PLACEHOLDERS: &[&str] = &["[TODO]", "{{"];
 
@@ -46,6 +48,8 @@ pub fn verify_files(paths: &[String]) -> Vec<VerificationIssue> {
                 }
             }
         }
+
+        issues.extend(verify_domain_file(raw, &ext, &content));
     }
     issues
 }

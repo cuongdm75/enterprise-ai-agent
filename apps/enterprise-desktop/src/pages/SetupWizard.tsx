@@ -2,6 +2,22 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, AppStatusDto, CompleteSetupInput, RoleId, RolePack } from "../api";
 
+const HEAVY_APPS = new Set(["cad", "solid", "photo", "vector", "fig", "film"]);
+const APP_LABELS: Record<string, string> = {
+  pdf: "PdfCraft",
+  grid: "GridCraft",
+  word: "WordCraft",
+  mail: "MailCraft",
+  deck: "DeckCraft",
+  note: "NoteCraft",
+  cad: "CADCraft",
+  solid: "SolidCraft",
+  photo: "PhotoCraft",
+  vector: "VectorCraft",
+  fig: "FigCraft",
+  film: "FilmCraft",
+};
+
 interface Props {
   onComplete: () => void;
 }
@@ -171,8 +187,19 @@ export default function SetupWizard({ onComplete }: Props) {
                     <div style={{ fontSize: 13, color: "var(--muted)", marginBottom: 8 }}>
                       {r.descriptionVi}
                     </div>
-                    <div style={{ fontSize: 12 }}>
-                      <strong>Apps:</strong> {r.apps.join(", ")}
+                    <div style={{ fontSize: 12, marginBottom: 4 }}>
+                      <strong>Apps:</strong>{" "}
+                      {r.apps.map((a) => APP_LABELS[a] ?? a).join(", ")}
+                    </div>
+                    <div style={{ fontSize: 12, marginBottom: 4 }}>
+                      <strong>Flows mẫu:</strong>{" "}
+                      {r.flows.length > 0 ? r.flows.join(", ") : "Tùy chỉnh"}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                      <strong>Knowledge:</strong>{" "}
+                      {r.knowledgeTemplates.length > 0
+                        ? r.knowledgeTemplates.join(", ")
+                        : "-"}
                     </div>
                   </div>
                 );
@@ -209,14 +236,17 @@ export default function SetupWizard({ onComplete }: Props) {
                   return (
                     <tr key={name}>
                       <td>
-                        <strong>{info?.displayName ?? name}</strong> ({name})
+                        <strong>{info?.displayName ?? APP_LABELS[name] ?? name}</strong> ({name}){" "}
+                        {HEAVY_APPS.has(name) && (
+                          <span className="badge primary">CAD/Media · Timeout 120s</span>
+                        )}
                       </td>
                       <td>{info?.source ?? "none"}</td>
                       <td>
                         {st === "Ready" || st === "Running" ? (
                           <span className="badge ok">Sẵn sàng ({st})</span>
                         ) : st === "NotAvailable" ? (
-                          <span className="badge">Sắp hỗ trợ (M4)</span>
+                          <span className="badge">Chưa khả dụng</span>
                         ) : (
                           <span className="badge warn">{st}</span>
                         )}

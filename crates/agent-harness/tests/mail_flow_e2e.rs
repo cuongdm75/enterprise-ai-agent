@@ -10,9 +10,7 @@ use agent_knowledge::KnowledgeStore;
 use agent_llm::{ScriptedProvider, scripted_mail_triage_responses, scripted_resume_finish};
 use agent_mcp::McpSupervisor;
 use agent_storage::Storage;
-use agent_types::{
-    AppConfig, DataPaths, FlowDefinition, JobStatus, McpServerConfig,
-};
+use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, McpServerConfig};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -164,10 +162,17 @@ async fn e2e_mail_triage_injection_guard_and_approve() {
     assert_eq!(tasks[0].status, "proposed");
 
     let draft_path = ws.join("reply_draft.md");
-    assert!(draft_path.exists(), "reply_draft.md should exist in workspace");
+    assert!(
+        draft_path.exists(),
+        "reply_draft.md should exist in workspace"
+    );
 
     let resumed = harness
-        .approve_job(&job.id, Some("Đã kiểm tra thủ công".to_string()), Some(&flow))
+        .approve_job(
+            &job.id,
+            Some("Đã kiểm tra thủ công".to_string()),
+            Some(&flow),
+        )
         .await
         .unwrap();
     assert_eq!(resumed.status, JobStatus::Completed);

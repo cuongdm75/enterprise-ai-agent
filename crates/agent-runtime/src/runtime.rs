@@ -18,7 +18,7 @@ use agent_mcp::auth::SecretResolver;
 use agent_storage::{Storage, normalize_absolute_path, secrets};
 use agent_types::{
     AppConfig, Approval, DataPaths, FlowDefinition, FlowGraph, Job, McpAuthKind, McpServerConfig,
-    McpTransportKind, OAuthConfig, PermissionTier, SnapshotRecord, Step, TaskRecord,
+    McpTransportKind, OAuthConfig, PermissionTier, Role, SnapshotRecord, Step, TaskRecord,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -31,10 +31,14 @@ use uuid::Uuid;
 
 use crate::config::{load_config, repair_mcp_servers, save_config};
 use crate::flows::get_flow;
-use crate::llm::{ProviderPurpose, build_provider};
+use crate::intent::route_chat_servers;
+use crate::llm::{ProviderPurpose, build_provider, purpose_for_flow};
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::paths::{resolve_data_dir, resolve_mock_craft_mcp};
-use crate::roles::{MOCK_SUPPORTED_APPS, app_display_name, is_mock_supported, role_packs};
+use crate::role_templates::{role_slug, tag_slug, templates_for_role};
+use crate::roles::{
+    MOCK_SUPPORTED_APPS, app_display_name, is_heavy_app, is_mock_supported, role_packs,
+};
 
 /// Resolves MCP server secrets from OS Keychain with an in-memory fallback cache
 /// (so demo/headless environments without interactive keyring still function smoothly).
@@ -360,20 +364,7 @@ impl AgentRuntime {
                 }
             });
 
-        let purpose = if flow.servers.iter().any(|s| s == "jira" || s == "erp") {
-            ProviderPurpose::BusinessFlow {
-                prompt: user_prompt.clone(),
-            }
-        } else if let Some(ref inp) = input_str {
-            ProviderPurpose::Flow1 {
-                input_file: inp.clone(),
-                workspace: ws_str.clone(),
-            }
-        } else {
-            ProviderPurpose::Chat {
-                prompt: user_prompt.clone(),
-            }
-        };
+        let purpose = purpose_for_flow(&flow, input_str.as_deref(), &ws_str, &user_prompt);
 
         let provider = build_provider(&cfg, purpose, llm_override)?;
         let harness = self.harness_for(&cfg, Arc::clone(&provider))?;
@@ -466,18 +457,7 @@ impl AgentRuntime {
             .take(48)
             .collect();
 
-        let mut servers: Vec<String> = vec![
-            "pdf".to_string(),
-            "grid".to_string(),
-            "word".to_string(),
-            "mail".to_string(),
-            "board".to_string(),
-        ];
-        for (name, srv) in &cfg.mcp.servers {
-            if srv.is_business && srv.enabled && !servers.contains(name) {
-                servers.push(name.clone());
-            }
-        }
+        let servers = route_chat_servers(text, &cfg.setup.roles, &cfg.mcp.servers);
 
         let job = harness.create_job(CreateJobRequest {
             title: if short_title.trim().is_empty() {
@@ -579,10 +559,7 @@ impl AgentRuntime {
                         let key = format!("{}::{node_id}", g.id);
                         let now = Instant::now();
                         let should_fire = {
-                            let mut map = self
-                                .cron_last_fired
-                                .lock()
-                                .expect("cron lock poisoned");
+                            let mut map = self.cron_last_fired.lock().expect("cron lock poisoned");
                             match map.get(&key) {
                                 Some(last)
                                     if now.duration_since(*last)
@@ -846,10 +823,7 @@ impl AgentRuntime {
             .is_some();
         BusinessMcpDto {
             id: id.to_string(),
-            display_name: s
-                .display_name
-                .clone()
-                .unwrap_or_else(|| id.to_string()),
+            display_name: s.display_name.clone().unwrap_or_else(|| id.to_string()),
             transport: s.transport,
             url: s.url.clone(),
             command: s.command.clone(),
@@ -897,6 +871,7 @@ impl AgentRuntime {
             is_business: true,
             display_name: input.display_name,
             enabled: input.enabled,
+            call_timeout_secs: None,
         };
 
         self.update_config(|cfg| {
@@ -1010,12 +985,8 @@ impl AgentRuntime {
         let cfg = self.config_snapshot();
         let installer = CraftInstaller::new(self.paths.apps_dir.clone());
         let registry = installer.load_registry().unwrap_or_default();
-        let running: BTreeSet<String> = self
-            .mcp_arc()
-            .running_servers()
-            .await
-            .into_iter()
-            .collect();
+        let running: BTreeSet<String> =
+            self.mcp_arc().running_servers().await.into_iter().collect();
 
         let mut role_apps = BTreeSet::new();
         for pack in role_packs() {
@@ -1101,7 +1072,10 @@ impl AgentRuntime {
             let manifest = AppManifest::from_file(mpath)?;
             let installer = CraftInstaller::new(self.paths.apps_dir.clone());
             let installed = installer.install_from_manifest(&manifest, app).await?;
-            if let Some(mcp_cfg) = installer.resolve_mcp_command(app)? {
+            if let Some(mut mcp_cfg) = installer.resolve_mcp_command(app)? {
+                if is_heavy_app(app) && mcp_cfg.call_timeout_secs.is_none() {
+                    mcp_cfg.call_timeout_secs = Some(120);
+                }
                 self.update_config(|cfg| {
                     cfg.mcp.servers.insert(app.to_string(), mcp_cfg);
                 })?;
@@ -1118,14 +1092,15 @@ impl AgentRuntime {
 
         if is_mock_supported(app) {
             let mock_cmd = resolve_mock_craft_mcp();
+            let mut mcp_cfg = agent_types::McpServerConfig::stdio(
+                mock_cmd,
+                vec!["--app".to_string(), app.to_string()],
+            );
+            if is_heavy_app(app) {
+                mcp_cfg.call_timeout_secs = Some(120);
+            }
             self.update_config(|cfg| {
-                cfg.mcp.servers.insert(
-                    app.to_string(),
-                    agent_types::McpServerConfig::stdio(
-                        mock_cmd,
-                        vec!["--app".to_string(), app.to_string()],
-                    ),
-                );
+                cfg.mcp.servers.insert(app.to_string(), mcp_cfg);
             })?;
             return Ok(AppStatusDto {
                 name: app.to_string(),
@@ -1145,6 +1120,62 @@ impl AgentRuntime {
             source: "none".to_string(),
             version: None,
         })
+    }
+
+    pub fn seed_role_knowledge(&self, roles: &[Role]) -> Result<usize> {
+        let mut total_chunks = 0usize;
+        let mut indexed_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let base = self.paths.root.join("knowledge_templates");
+        let mut packs_seen: Vec<Role> = Vec::new();
+        for &r in roles {
+            if !packs_seen.contains(&r) {
+                packs_seen.push(r);
+            }
+        }
+
+        for role in packs_seen {
+            let rslug = role_slug(role);
+            let mut by_tag: BTreeMap<&'static str, PathBuf> = BTreeMap::new();
+            for tpl in templates_for_role(role) {
+                let tag_dir = base.join(rslug).join(tag_slug(tpl.tag));
+                fs::create_dir_all(&tag_dir)?;
+                let file_path = tag_dir.join(tpl.file);
+                fs::write(&file_path, tpl.content)?;
+                by_tag.insert(tpl.tag, tag_dir);
+            }
+            for (tag, dir) in by_tag {
+                if indexed_dirs.insert(dir.clone()) {
+                    total_chunks += self.knowledge_index_tagged(&dir, tag)?;
+                }
+            }
+        }
+
+        Ok(total_chunks)
+    }
+
+    pub async fn install_role_apps(&self, roles: &[Role]) -> Result<Vec<AppStatusDto>> {
+        let packs = role_packs();
+        let mut needed: BTreeSet<String> = BTreeSet::new();
+        for role in roles {
+            if let Some(pack) = packs.iter().find(|p| p.role == *role) {
+                for app in &pack.apps {
+                    needed.insert(app.clone());
+                }
+            }
+        }
+
+        let current = self.list_apps().await?;
+        for app in needed {
+            let already_ready = current
+                .iter()
+                .find(|a| a.name == app)
+                .is_some_and(|a| a.status == "Ready" || a.status == "Running");
+            if !already_ready {
+                let _ = self.install_app(&app, None).await?;
+            }
+        }
+
+        self.list_apps().await
     }
 }
 
@@ -1292,10 +1323,18 @@ mod tests {
         .unwrap();
 
         let first = rt.check_inbox().await.unwrap();
-        assert_eq!(first.len(), 2, "should create 2 jobs for msg-001 and msg-002");
+        assert_eq!(
+            first.len(),
+            2,
+            "should create 2 jobs for msg-001 and msg-002"
+        );
 
         let second = rt.check_inbox().await.unwrap();
-        assert_eq!(second.len(), 0, "second poll should deduplicate both messages");
+        assert_eq!(
+            second.len(),
+            0,
+            "second poll should deduplicate both messages"
+        );
     }
 
     #[tokio::test]
@@ -1336,12 +1375,20 @@ mod tests {
         assert_eq!(tools.len(), 5);
 
         let jid = rt
-            .start_custom_flow("business-jira-triage", None, Some("Tạo ticket báo giá"), Some("scripted"))
+            .start_custom_flow(
+                "business-jira-triage",
+                None,
+                Some("Tạo ticket báo giá"),
+                Some("scripted"),
+            )
             .unwrap();
         let waiting = rt.run(&jid).await.unwrap();
         assert_eq!(waiting.status, agent_types::JobStatus::WaitingApproval);
 
-        let done = rt.approve_with_llm(&jid, Some("OK".into()), Some("scripted")).await.unwrap();
+        let done = rt
+            .approve_with_llm(&jid, Some("OK".into()), Some("scripted"))
+            .await
+            .unwrap();
         assert_eq!(done.status, agent_types::JobStatus::Completed);
     }
 }

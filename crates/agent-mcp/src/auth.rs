@@ -85,8 +85,8 @@ pub fn generate_pkce() -> PkceChallenge {
 }
 
 pub fn build_authorize_url(oauth: &OAuthConfig, pkce: &PkceChallenge) -> Result<String> {
-    let mut parsed =
-        url::Url::parse(&oauth.auth_url).map_err(|e| McpError::Auth(format!("invalid auth_url: {e}")))?;
+    let mut parsed = url::Url::parse(&oauth.auth_url)
+        .map_err(|e| McpError::Auth(format!("invalid auth_url: {e}")))?;
     let redirect = oauth
         .redirect_uri
         .as_deref()

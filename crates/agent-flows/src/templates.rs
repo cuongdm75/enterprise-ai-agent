@@ -10,6 +10,8 @@ pub fn builtin_flow_graphs() -> Vec<FlowGraph> {
         default_pdf_grid_word_graph(),
         default_mail_triage_graph(),
         default_business_jira_triage_graph(),
+        default_cad_qto_graph(),
+        default_media_brief_graph(),
     ]
 }
 
@@ -351,6 +353,240 @@ pub fn default_business_jira_triage_graph() -> FlowGraph {
     }
 }
 
+pub fn default_cad_qto_graph() -> FlowGraph {
+    let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert(
+        "cad__check_drawing_standards".into(),
+        PermissionTier::ReadOnly,
+    );
+    tool_tiers.insert("cad__extract_quantities".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__write_sheet".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__write_markup".into(), PermissionTier::DraftWrite);
+
+    FlowGraph {
+        id: "cad-qto".to_string(),
+        name: "Kiểm tra bản vẽ -> Bóc tách khối lượng".to_string(),
+        description: "Kiểm tra tiêu chuẩn bản vẽ CAD, bóc tách khối lượng vật tư sang bảng tính GridCraft và xuất biên bản review CADCraft.".to_string(),
+        tainted_input: false,
+        nodes: vec![
+            FlowNode {
+                id: "trig_cad".into(),
+                kind: FlowNodeKind::Trigger,
+                label: "Nhận bản vẽ CAD".into(),
+                x: 40.0,
+                y: 120.0,
+                config: json!({
+                    "trigger_type": "manual",
+                    "extensions": ["txt", "dxf", "dwg"]
+                }),
+            },
+            FlowNode {
+                id: "kb_cad".into(),
+                kind: FlowNodeKind::Knowledge,
+                label: "Tra cứu Tiêu chuẩn & Đơn giá".into(),
+                x: 260.0,
+                y: 120.0,
+                config: json!({
+                    "query": "tiêu chuẩn bản vẽ kỹ thuật đơn giá vật tư",
+                    "tag": "Technical Standard"
+                }),
+            },
+            FlowNode {
+                id: "cad_check".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "CADCraft: Kiểm tra tiêu chuẩn".into(),
+                x: 480.0,
+                y: 120.0,
+                config: json!({
+                    "server": "cad",
+                    "tool": "cad__check_drawing_standards",
+                    "description": "Kiểm tra khung tên, đơn vị mm, tỷ lệ, tên layer và ghi chú trên bản vẽ."
+                }),
+            },
+            FlowNode {
+                id: "cad_qto".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "CADCraft: Bóc tách khối lượng".into(),
+                x: 700.0,
+                y: 120.0,
+                config: json!({
+                    "server": "cad",
+                    "tool": "cad__extract_quantities",
+                    "description": "Thống kê số lượng block và tổng chiều dài tường A-WALL."
+                }),
+            },
+            FlowNode {
+                id: "cad_sheet".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "GridCraft: Bảng khối lượng dự toán".into(),
+                x: 920.0,
+                y: 120.0,
+                config: json!({
+                    "server": "grid",
+                    "tool": "grid__write_sheet",
+                    "description": "Lập bảng tính khối lượng và đơn giá vật tư.",
+                    "expected_output": "khoi_luong_du_toan.csv"
+                }),
+            },
+            FlowNode {
+                id: "cad_markup".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "CADCraft: Xuất biên bản kiểm tra".into(),
+                x: 1140.0,
+                y: 120.0,
+                config: json!({
+                    "server": "cad",
+                    "tool": "cad__write_markup",
+                    "description": "Ghi biên bản các lỗi tiêu chuẩn bản vẽ ra file Markdown.",
+                    "expected_output": "ban_ve_review.md"
+                }),
+            },
+        ],
+        edges: vec![
+            FlowEdge { id: "c1".into(), source: "trig_cad".into(), target: "kb_cad".into(), condition: None },
+            FlowEdge { id: "c2".into(), source: "kb_cad".into(), target: "cad_check".into(), condition: None },
+            FlowEdge { id: "c3".into(), source: "cad_check".into(), target: "cad_qto".into(), condition: None },
+            FlowEdge { id: "c4".into(), source: "cad_qto".into(), target: "cad_sheet".into(), condition: None },
+            FlowEdge { id: "c5".into(), source: "cad_sheet".into(), target: "cad_markup".into(), condition: None },
+        ],
+        tool_tiers,
+        updated_at: None,
+    }
+}
+
+pub fn default_media_brief_graph() -> FlowGraph {
+    let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert("vector__create_banner".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("photo__resize_image".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("film__add_subtitles".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert(
+        "film__generate_storyboard".into(),
+        PermissionTier::DraftWrite,
+    );
+    tool_tiers.insert("deck__create_deck".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("mail__send".into(), PermissionTier::ExternalSideEffect);
+
+    FlowGraph {
+        id: "media-brief-review".to_string(),
+        name: "Nhận brief -> Xử lý tài nguyên -> Trình duyệt".to_string(),
+        description: "Nhận brief chiến dịch, tạo banner SVG đa kích thước, phụ đề SRT, storyboard, deck trình bày và trình duyệt gửi khách hàng.".to_string(),
+        tainted_input: false,
+        nodes: vec![
+            FlowNode {
+                id: "trig_media".into(),
+                kind: FlowNodeKind::Trigger,
+                label: "Nhận brief thiết kế".into(),
+                x: 40.0,
+                y: 120.0,
+                config: json!({
+                    "trigger_type": "manual",
+                    "extensions": ["md", "txt"]
+                }),
+            },
+            FlowNode {
+                id: "kb_media".into(),
+                kind: FlowNodeKind::Knowledge,
+                label: "Tra cứu Brand Guideline & Quy trình".into(),
+                x: 240.0,
+                y: 120.0,
+                config: json!({
+                    "query": "brand guideline quy trình duyệt thiết kế phụ đề video",
+                    "tag": "Policy"
+                }),
+            },
+            FlowNode {
+                id: "vec_banner".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "VectorCraft: Tạo Banner 1080x1080".into(),
+                x: 440.0,
+                y: 120.0,
+                config: json!({
+                    "server": "vector",
+                    "tool": "vector__create_banner",
+                    "description": "Tạo banner SVG chuẩn màu thương hiệu.",
+                    "expected_output": "banner_1080x1080.svg"
+                }),
+            },
+            FlowNode {
+                id: "photo_resize".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "PhotoCraft: Resize đa định dạng".into(),
+                x: 640.0,
+                y: 120.0,
+                config: json!({
+                    "server": "photo",
+                    "tool": "photo__resize_image",
+                    "description": "Xuất các phiên bản 1200x628 và 1080x1920 giữ nguyên viewBox."
+                }),
+            },
+            FlowNode {
+                id: "film_srt".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "FilmCraft: Tạo phụ đề SRT".into(),
+                x: 840.0,
+                y: 60.0,
+                config: json!({
+                    "server": "film",
+                    "tool": "film__add_subtitles",
+                    "description": "Tạo file phụ đề video teaser 15s chuẩn <= 42 ký tự/dòng.",
+                    "expected_output": "teaser_15s.srt"
+                }),
+            },
+            FlowNode {
+                id: "film_story".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "FilmCraft: Tạo Storyboard".into(),
+                x: 840.0,
+                y: 200.0,
+                config: json!({
+                    "server": "film",
+                    "tool": "film__generate_storyboard",
+                    "description": "Lập bảng phân cảnh storyboard chi tiết.",
+                    "expected_output": "storyboard.md"
+                }),
+            },
+            FlowNode {
+                id: "deck_review".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "DeckCraft: Tạo Deck trình duyệt".into(),
+                x: 1040.0,
+                y: 120.0,
+                config: json!({
+                    "server": "deck",
+                    "tool": "deck__create_deck",
+                    "description": "Tổng hợp tài nguyên thành slide thuyết trình.",
+                    "expected_output": "review_deck.md"
+                }),
+            },
+            FlowNode {
+                id: "gate_media".into(),
+                kind: FlowNodeKind::HumanGate,
+                label: "Duyệt gửi khách hàng (Tier 3)".into(),
+                x: 1240.0,
+                y: 120.0,
+                config: json!({
+                    "gate_mode": "approval",
+                    "server": "mail",
+                    "tool": "mail__send",
+                    "description": "Gửi bộ tài nguyên chiến dịch cho khách hàng (chờ duyệt Tier 3)."
+                }),
+            },
+        ],
+        edges: vec![
+            FlowEdge { id: "d1".into(), source: "trig_media".into(), target: "kb_media".into(), condition: None },
+            FlowEdge { id: "d2".into(), source: "kb_media".into(), target: "vec_banner".into(), condition: None },
+            FlowEdge { id: "d3".into(), source: "vec_banner".into(), target: "photo_resize".into(), condition: None },
+            FlowEdge { id: "d4".into(), source: "photo_resize".into(), target: "film_srt".into(), condition: None },
+            FlowEdge { id: "d5".into(), source: "photo_resize".into(), target: "film_story".into(), condition: None },
+            FlowEdge { id: "d6".into(), source: "film_srt".into(), target: "deck_review".into(), condition: None },
+            FlowEdge { id: "d7".into(), source: "film_story".into(), target: "deck_review".into(), condition: None },
+            FlowEdge { id: "d8".into(), source: "deck_review".into(), target: "gate_media".into(), condition: None },
+        ],
+        tool_tiers,
+        updated_at: None,
+    }
+}
+
 /// Converts a completed Copilot Chat job and its tool steps into an editable FlowGraph template.
 pub fn flow_graph_from_job(job: &Job, steps: &[Step], name: Option<&str>) -> FlowGraph {
     let short_id = &Uuid::new_v4().simple().to_string()[..8];
@@ -406,7 +642,22 @@ pub fn flow_graph_from_job(job: &Job, steps: &[Step], name: Option<&str>) -> Flo
                 .split_once("__")
                 .map(|(s, _)| s.to_string())
                 .unwrap_or_else(|| "word".to_string());
-            let is_craft = matches!(server.as_str(), "pdf" | "grid" | "word" | "mail" | "board");
+            let is_craft = matches!(
+                server.as_str(),
+                "pdf"
+                    | "grid"
+                    | "word"
+                    | "mail"
+                    | "deck"
+                    | "note"
+                    | "cad"
+                    | "solid"
+                    | "photo"
+                    | "vector"
+                    | "fig"
+                    | "film"
+                    | "board"
+            );
             let node_id = format!("step_{}", idx + 1);
             nodes.push(FlowNode {
                 id: node_id.clone(),

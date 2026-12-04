@@ -1,7 +1,15 @@
 use agent_types::Role;
 use serde::{Deserialize, Serialize};
 
-pub const MOCK_SUPPORTED_APPS: &[&str] = &["pdf", "grid", "word", "mail"];
+pub const MOCK_SUPPORTED_APPS: &[&str] = &[
+    "pdf", "grid", "word", "mail", "deck", "note", "cad", "solid", "photo", "vector", "fig", "film",
+];
+
+pub const HEAVY_APPS: &[&str] = &["cad", "solid", "photo", "vector", "fig", "film"];
+
+pub fn is_heavy_app(app: &str) -> bool {
+    HEAVY_APPS.contains(&app)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +19,7 @@ pub struct RolePack {
     pub description_vi: String,
     pub apps: Vec<String>,
     pub flows: Vec<String>,
+    pub knowledge_templates: Vec<String>,
 }
 
 pub fn role_packs() -> Vec<RolePack> {
@@ -29,6 +38,11 @@ pub fn role_packs() -> Vec<RolePack> {
                 "note".to_string(),
             ],
             flows: vec!["pdf-grid-word".to_string(), "mail-triage".to_string()],
+            knowledge_templates: vec![
+                "sop_quote.md".to_string(),
+                "quy_trinh_xu_ly_email.md".to_string(),
+                "ma_tran_phan_cong.md".to_string(),
+            ],
         },
         RolePack {
             role: Role::Engineer,
@@ -42,7 +56,12 @@ pub fn role_packs() -> Vec<RolePack> {
                 "grid".to_string(),
                 "mail".to_string(),
             ],
-            flows: vec!["pdf-grid-word".to_string()],
+            flows: vec!["cad-qto".to_string(), "pdf-grid-word".to_string()],
+            knowledge_templates: vec![
+                "tieu_chuan_ban_ve.md".to_string(),
+                "don_gia_vat_tu.md".to_string(),
+                "quy_trinh_kiem_tra_ban_ve.md".to_string(),
+            ],
         },
         RolePack {
             role: Role::Designer,
@@ -57,13 +76,19 @@ pub fn role_packs() -> Vec<RolePack> {
                 "deck".to_string(),
                 "mail".to_string(),
             ],
-            flows: Vec::new(),
+            flows: vec!["media-brief-review".to_string()],
+            knowledge_templates: vec![
+                "brand_guideline.md".to_string(),
+                "quy_trinh_duyet_thiet_ke.md".to_string(),
+                "quy_chuan_phu_de_video.md".to_string(),
+            ],
         },
         RolePack {
             role: Role::Manager,
             name_vi: "Quản lý / Điều phối".to_string(),
-            description_vi: "Tiếp nhận email, giao việc trên Control Board và duyệt hành động nhạy cảm."
-                .to_string(),
+            description_vi:
+                "Tiếp nhận email, giao việc trên Control Board và duyệt hành động nhạy cảm."
+                    .to_string(),
             apps: vec![
                 "mail".to_string(),
                 "word".to_string(),
@@ -71,6 +96,11 @@ pub fn role_packs() -> Vec<RolePack> {
                 "pdf".to_string(),
             ],
             flows: vec!["mail-triage".to_string(), "pdf-grid-word".to_string()],
+            knowledge_templates: vec![
+                "ma_tran_phan_cong.md".to_string(),
+                "quy_trinh_xu_ly_email.md".to_string(),
+                "sop_quote.md".to_string(),
+            ],
         },
     ]
 }

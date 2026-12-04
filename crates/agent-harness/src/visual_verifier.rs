@@ -194,10 +194,7 @@ fn inspect_layout(content: &str, ext: &str) -> LayoutAudit {
                 ));
                 continue;
             }
-            let cols = trimmed
-                .trim_matches('|')
-                .split('|')
-                .count();
+            let cols = trimmed.trim_matches('|').split('|').count();
             match expected_table_cols {
                 None => expected_table_cols = Some(cols),
                 Some(exp) if cols != exp => {
@@ -273,9 +270,22 @@ pub fn render_text_to_png(title: &str, content: &str, out_path: &Path) -> Result
     // Top header bar (slate blue #0f172a)
     fill_rect(&mut img, 0, 0, CANVAS_W, HEADER_H, [15, 23, 42]);
     // Outer page border
-    draw_hline(&mut img, MARGIN_X - 8, CANVAS_W - MARGIN_X + 8, HEADER_H + 8, [226, 232, 240]);
+    draw_hline(
+        &mut img,
+        MARGIN_X - 8,
+        CANVAS_W - MARGIN_X + 8,
+        HEADER_H + 8,
+        [226, 232, 240],
+    );
 
-    draw_text(&mut img, MARGIN_X, 16, &fold_ascii(title), [255, 255, 255], 2);
+    draw_text(
+        &mut img,
+        MARGIN_X,
+        16,
+        &fold_ascii(title),
+        [255, 255, 255],
+        2,
+    );
 
     let max_chars = ((CANVAS_W - 2 * MARGIN_X) / CHAR_ADVANCE) as usize;
     let max_lines = ((CANVAS_H - HEADER_H - 36) / LINE_HEIGHT) as usize;
@@ -288,7 +298,14 @@ pub fn render_text_to_png(title: &str, content: &str, out_path: &Path) -> Result
         }
         let ascii = fold_ascii(raw_line);
         if ascii.trim().starts_with('|') {
-            fill_rect(&mut img, MARGIN_X - 4, y - 2, CANVAS_W - 2 * MARGIN_X + 8, LINE_HEIGHT, [248, 250, 252]);
+            fill_rect(
+                &mut img,
+                MARGIN_X - 4,
+                y - 2,
+                CANVAS_W - 2 * MARGIN_X + 8,
+                LINE_HEIGHT,
+                [248, 250, 252],
+            );
         }
         let color = if ascii.trim_start().starts_with('#') {
             [37, 99, 235]
@@ -368,16 +385,24 @@ fn fold_ascii(input: &str) -> String {
             | 'ặ' | 'ẳ' | 'ẵ' => 'a',
             'À' | 'Á' | 'Ạ' | 'Ả' | 'Ã' | 'Â' | 'Ầ' | 'Ấ' | 'Ậ' | 'Ẩ' | 'Ẫ' | 'Ă' | 'Ằ' | 'Ắ'
             | 'Ặ' | 'Ẳ' | 'Ẵ' => 'A',
-            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
-            'È' | 'É' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => 'E',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => {
+                'e'
+            }
+            'È' | 'É' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ê' | 'Ề' | 'Ế' | 'Ệ' | 'Ể' | 'Ễ' => {
+                'E'
+            }
             'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
             'Ì' | 'Í' | 'Ị' | 'Ỉ' | 'Ĩ' => 'I',
             'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
             | 'ợ' | 'ở' | 'ỡ' => 'o',
             'Ò' | 'Ó' | 'Ọ' | 'Ỏ' | 'Õ' | 'Ô' | 'Ồ' | 'Ố' | 'Ộ' | 'Ổ' | 'Ỗ' | 'Ơ' | 'Ờ' | 'Ớ'
             | 'Ợ' | 'Ở' | 'Ỡ' => 'O',
-            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
-            'Ù' | 'Ú' | 'Ụ' | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => 'U',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => {
+                'u'
+            }
+            'Ù' | 'Ú' | 'Ụ' | 'Ủ' | 'Ũ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ự' | 'Ử' | 'Ữ' => {
+                'U'
+            }
             'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
             'Ỳ' | 'Ý' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'Y',
             'đ' => 'd',

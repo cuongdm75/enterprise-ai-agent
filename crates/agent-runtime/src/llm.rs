@@ -2,16 +2,25 @@ use std::sync::Arc;
 
 use agent_llm::{
     ChatRequest, LlmProvider, OllamaProvider, ProviderPingResult, ScriptedProvider,
-    scripted_business_mcp_responses, scripted_chat_echo, scripted_mail_triage_responses,
+    scripted_business_mcp_responses, scripted_cad_qto_responses, scripted_chat_echo,
+    scripted_mail_triage_responses, scripted_media_brief_responses,
     scripted_pdf_grid_word_responses, scripted_resume_finish,
 };
 use agent_storage::secrets;
-use agent_types::{AppConfig, Message};
+use agent_types::{AppConfig, FlowDefinition, Message};
 use anyhow::Result;
 use serde_json::Value;
 
 pub enum ProviderPurpose {
     Flow1 {
+        input_file: String,
+        workspace: String,
+    },
+    CadQto {
+        input_file: String,
+        workspace: String,
+    },
+    MediaBrief {
         input_file: String,
         workspace: String,
     },
@@ -26,6 +35,46 @@ pub enum ProviderPurpose {
         prompt: String,
     },
     ResumeFinish,
+}
+
+pub fn purpose_for_flow(
+    flow: &FlowDefinition,
+    input: Option<&str>,
+    workspace: &str,
+    prompt: &str,
+) -> ProviderPurpose {
+    if flow.id == "cad-qto" || (input.is_some() && flow.servers.iter().any(|s| s == "cad")) {
+        return ProviderPurpose::CadQto {
+            input_file: input.unwrap_or_default().to_string(),
+            workspace: workspace.to_string(),
+        };
+    }
+    if flow.id == "media-brief-review"
+        || (input.is_some()
+            && flow
+                .servers
+                .iter()
+                .any(|s| matches!(s.as_str(), "vector" | "photo" | "film")))
+    {
+        return ProviderPurpose::MediaBrief {
+            input_file: input.unwrap_or_default().to_string(),
+            workspace: workspace.to_string(),
+        };
+    }
+    if flow.servers.iter().any(|s| s == "jira" || s == "erp") {
+        ProviderPurpose::BusinessFlow {
+            prompt: prompt.to_string(),
+        }
+    } else if let Some(inp) = input {
+        ProviderPurpose::Flow1 {
+            input_file: inp.to_string(),
+            workspace: workspace.to_string(),
+        }
+    } else {
+        ProviderPurpose::Chat {
+            prompt: prompt.to_string(),
+        }
+    }
 }
 
 pub fn resolve_ollama_api_key() -> Option<String> {
@@ -50,6 +99,14 @@ pub fn build_provider(
                 input_file,
                 workspace,
             } => scripted_pdf_grid_word_responses(&input_file, &workspace),
+            ProviderPurpose::CadQto {
+                input_file,
+                workspace,
+            } => scripted_cad_qto_responses(&input_file, &workspace),
+            ProviderPurpose::MediaBrief {
+                input_file,
+                workspace,
+            } => scripted_media_brief_responses(&input_file, &workspace),
             ProviderPurpose::MailTriage {
                 message_json,
                 workspace,

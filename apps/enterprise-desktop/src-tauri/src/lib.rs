@@ -6,13 +6,13 @@ use std::time::Duration;
 use agent_runtime::AgentRuntime;
 use commands::{
     approve_job, assign_task, cancel_job, chat_send, check_mail, complete_setup,
-    convert_job_to_flow, delete_business_mcp, delete_flow, export_flow, get_flow,
-    get_job_detail, get_settings, get_setup_state, import_flow, install_app,
-    knowledge_index, knowledge_index_tagged, knowledge_search, knowledge_search_tagged,
-    list_apps, list_business_mcps, list_flows, list_jobs, list_roles, llm_ping, pause_job,
-    reject_job, resume_job, retry_job, rollback_job, save_business_mcp, save_flow,
-    save_settings, set_tool_policy, spawn_job_run, start_demo_business_mcp, start_flow,
-    start_flow1, test_business_mcp,
+    convert_job_to_flow, delete_business_mcp, delete_flow, export_flow, get_flow, get_job_detail,
+    get_settings, get_setup_state, import_flow, install_app, knowledge_index,
+    knowledge_index_tagged, knowledge_search, knowledge_search_tagged, list_apps,
+    list_business_mcps, list_flows, list_jobs, list_roles, llm_ping, pause_job, reject_job,
+    resume_job, retry_job, rollback_job, save_business_mcp, save_flow, save_settings,
+    set_tool_policy, spawn_job_run, start_demo_business_mcp, start_flow, start_flow1,
+    test_business_mcp,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

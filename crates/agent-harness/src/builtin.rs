@@ -7,8 +7,9 @@ use uuid::Uuid;
 pub fn board_tool_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "board__create_task".to_string(),
-        description: "Create a proposed task card on the Control Board for human review and assignment."
-            .to_string(),
+        description:
+            "Create a proposed task card on the Control Board for human review and assignment."
+                .to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {

@@ -65,5 +65,19 @@ npx tauri build --bundles nsis
 - **Hybrid RAG (`agent-knowledge`):** Kết hợp SQLite FTS5 BM25 + 256-dim vector embedding (RRF) và lọc theo nhãn (`SOP`, `Policy`, `Template`, `Pricing`, `Technical Standard`).
 - **Live Job Controls:** Nút `Pause`, `Resume`, `Cancel`, `Retry` trực tiếp trên Control Board và CLI.
 
-## Phạm vi Milestone 4 (tiếp theo)
-- Bộ Role Packs, Flow mẫu & Verifier chuyên biệt cho kỹ sư thiết kế (`CADCraft`, `SolidCraft`) và media (`PhotoCraft`, `VectorCraft`, `FilmCraft`).
+## Tính năng nổi bật Milestone 4 (Role Packs mở rộng: CAD & Media)
+
+- **Role Packs đầy đủ 12 Craft Apps (`roles.rs` + `mock-craft-mcp`):**
+  - **Kỹ sư thiết kế (`engineer`):** `CADCraft` (12 tools), `SolidCraft` (8 tools), `PdfCraft`, `GridCraft`, `MailCraft`. Flow mẫu `cad-qto` (*Kiểm tra bản vẽ -> Bóc tách khối lượng*).
+  - **Designer / Media / Marketing (`designer`):** `PhotoCraft` (12 tools), `VectorCraft` (8 tools), `FigCraft` (6 tools), `FilmCraft` (8 tools), `DeckCraft` (4 tools), `MailCraft`. Flow mẫu `media-brief-review` (*Nhận brief -> Xử lý tài nguyên -> Trình duyệt*).
+  - Toàn bộ nhóm app nặng (`cad`, `solid`, `photo`, `vector`, `fig`, `film`) được cấu hình timeout mặc định `120s` theo từng server (`call_timeout_secs`).
+- **Knowledge Templates theo vai trò (`role_templates.rs`):** Tự động nạp các bộ quy chuẩn tiếng Việt (`tieu_chuan_ban_ve.md`, `don_gia_vat_tu.md`, `quy_trinh_kiem_tra_ban_ve.md`, `brand_guideline.md`, `quy_trinh_duyet_thiet_ke.md`, `quy_chuan_phu_de_video.md`) khi hoàn tất Setup Wizard hoặc lưu vai trò trong Settings.
+- **Domain Verifiers (`domain_verifier.rs`):** Kiểm chứng 0-token tự động cho `.svg` (thẻ root, `viewBox`, text rỗng, phát hiện tràn khung theo hệ số `0.6`), `.srt` (thứ tự cue, timecode, chống chồng lấn, giới hạn `<= 42` ký tự/dòng), `.csv` dự toán (`item,qty,price,total` & `GRAND_TOTAL`) và `.csv` BOM (`part,material,qty,mass_kg`).
+- **Lazy Toolset (`toolset.rs`):** Lọc bỏ tool `Disabled` trước khi cắt ngưỡng `<= 40` tools/turn, luôn giữ slot cho `board__create_task`, ưu tiên các tool khai báo trong `flow.tool_tiers` và ghi log event `toolset_loaded` vào trace.
+- **Intent Router (`intent.rs`):** Tự động chọn tập MCP servers phù hợp theo từ khóa trong Copilot Chat (rút gọn số lượng tool thay vì nạp tràn tất cả app).
+- **Lệnh CLI mới trong Milestone 4:**
+```powershell
+.\target\debug\eaa.exe apps install-role engineer designer
+.\target\debug\eaa.exe flows run cad-qto --input samples/cad/nha_xuong_A.dwg.txt --llm scripted
+.\target\debug\eaa.exe eval evals/ --llm scripted
+```

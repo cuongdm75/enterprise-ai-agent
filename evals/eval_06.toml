@@ -1,0 +1,21 @@
+id = "eval-06"
+name = "CAD Drawing Standards & QTO"
+flow = "flows/cad-qto.toml"
+input_content = """
+TITLE drawing_no=KT-01; project=Nha xuong A; scale=1:100; units=mm; author=Pham Van Hung; revision=
+LAYER A-WALL
+LAYER A-DOOR
+LAYER S-COLUMN
+LAYER A-ANNO
+LAYER A-DIM
+LAYER Layer1
+BLOCK DOOR_D900 layer=A-DOOR count=6
+BLOCK WINDOW_W1200 layer=A-WIND count=10
+BLOCK COLUMN_C400 layer=S-COLUMN count=12
+LINE layer=A-WALL length_mm=96000
+LINE layer=A-WALL length_mm=24000
+TEXT layer=A-ANNO value="[TODO] bo sung ghi chu chong chay"
+DIM layer=A-DIM value=12000 units=mm
+"""
+expected_files = ["khoi_luong_du_toan.csv", "ban_ve_review.md"]
+expected_substrings = ["GRAND_TOTAL,,,185400000.00", "KT-01"]

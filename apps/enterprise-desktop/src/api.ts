@@ -119,6 +119,7 @@ export interface RolePack {
   descriptionVi: string;
   apps: string[];
   flows: string[];
+  knowledgeTemplates: string[];
 }
 
 export interface AppStatusDto {

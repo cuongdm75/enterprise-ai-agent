@@ -72,9 +72,12 @@ impl PolicyEngine {
             .map(|(s, t)| (s, t.to_ascii_lowercase()))
             .unwrap_or(("", tool_name.to_ascii_lowercase()));
 
-        let is_read_only = ["read", "extract", "list", "get", "search", "find", "query", "describe", "fetch"]
-            .iter()
-            .any(|kw| raw_tool.contains(kw));
+        let is_read_only = [
+            "read", "extract", "list", "get", "search", "find", "query", "describe", "fetch",
+            "check", "measure", "inspect", "probe", "validate", "analyze", "compare",
+        ]
+        .iter()
+        .any(|kw| raw_tool.contains(kw));
         if is_read_only {
             return PermissionTier::ReadOnly;
         }
@@ -117,7 +120,9 @@ impl PolicyEngine {
                         "TAINTED INPUT GUARD: Job contains untrusted external data and attempted Tier 3 action `{tool_name}`"
                     )
                 } else {
-                    format!("Tier 3 ExternalSideEffect action `{tool_name}` requires human approval")
+                    format!(
+                        "Tier 3 ExternalSideEffect action `{tool_name}` requires human approval"
+                    )
                 };
                 PolicyDecision::RequireApproval {
                     reason,
@@ -149,6 +154,8 @@ pub fn extract_and_validate_paths(
         return Ok((out, normalized));
     };
 
+    let has_separate_output = obj.get("output").and_then(|v| v.as_str()).is_some();
+
     for key in PATH_ARG_KEYS {
         if let Some(val) = obj.get(*key).and_then(|v| v.as_str()).map(str::to_owned) {
             let raw = Path::new(&val);
@@ -160,10 +167,10 @@ pub fn extract_and_validate_paths(
             .map_err(|e| format!("invalid path `{val}` for `{key}`: {e}"))?;
 
             let in_workspace = resolved.starts_with(&ws_canon);
-            let is_allowed_readonly_input = tier == PermissionTier::ReadOnly
-                && input_canon
-                    .as_ref()
-                    .is_some_and(|inp| &resolved == inp);
+            let is_read_arg =
+                tier == PermissionTier::ReadOnly || (*key != "output" && has_separate_output);
+            let is_allowed_readonly_input =
+                is_read_arg && input_canon.as_ref().is_some_and(|inp| &resolved == inp);
 
             if !in_workspace && !is_allowed_readonly_input {
                 return Err(format!(
@@ -176,7 +183,9 @@ pub fn extract_and_validate_paths(
                 (*key).to_string(),
                 Value::String(resolved.to_string_lossy().to_string()),
             );
-            out.push(resolved);
+            if in_workspace {
+                out.push(resolved);
+            }
         }
     }
     Ok((out, normalized))

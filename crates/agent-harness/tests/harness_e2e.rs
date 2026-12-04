@@ -70,7 +70,13 @@ fn setup_harness(
     tmp: &TempDir,
     llm: Arc<ScriptedProvider>,
     bin: &Path,
-) -> (Harness, Storage, KnowledgeStore, Arc<McpSupervisor>, DataPaths) {
+) -> (
+    Harness,
+    Storage,
+    KnowledgeStore,
+    Arc<McpSupervisor>,
+    DataPaths,
+) {
     let paths = DataPaths::from_root(tmp.path().join("data"));
     paths.ensure_dirs().unwrap();
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
@@ -109,10 +115,8 @@ async fn e2e_pdf_grid_word_with_knowledge_citation_and_rollback() {
     )
     .unwrap();
 
-    let responses = scripted_pdf_grid_word_responses(
-        &input_file.to_string_lossy(),
-        &ws.to_string_lossy(),
-    );
+    let responses =
+        scripted_pdf_grid_word_responses(&input_file.to_string_lossy(), &ws.to_string_lossy());
     let llm = Arc::new(ScriptedProvider::new(responses));
     let (harness, storage, knowledge, mcp, paths) = setup_harness(&tmp, Arc::clone(&llm), &bin);
 
@@ -129,7 +133,8 @@ async fn e2e_pdf_grid_word_with_knowledge_citation_and_rollback() {
     let flow = FlowDefinition {
         id: "pdf-grid-word".to_string(),
         name: "PDF to Grid to Word".to_string(),
-        description: "Extract quote PDF, calculate GridCraft sheet, write WordCraft report".to_string(),
+        description: "Extract quote PDF, calculate GridCraft sheet, write WordCraft report"
+            .to_string(),
         tainted_input: false,
         servers: vec!["pdf".to_string(), "grid".to_string(), "word".to_string()],
         tool_tiers: BTreeMap::new(),
@@ -291,7 +296,10 @@ async fn policy_mail_send_waits_for_approval_and_tainted_blocks_tier3() {
 
     let blocked = harness2.run_job(&tainted_job.id, None).await.unwrap();
     assert_eq!(blocked.status, JobStatus::WaitingApproval);
-    let pending = storage2.get_pending_approval(&tainted_job.id).unwrap().unwrap();
+    let pending = storage2
+        .get_pending_approval(&tainted_job.id)
+        .unwrap()
+        .unwrap();
     assert!(pending.summary.contains("TAINTED INPUT GUARD"));
 
     mcp.shutdown_all().await;

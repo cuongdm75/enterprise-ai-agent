@@ -1,0 +1,33 @@
+id = "cad-qto"
+name = "Kiểm tra bản vẽ -> Bóc tách khối lượng"
+description = "Kiểm tra tiêu chuẩn bản vẽ CAD, bóc tách khối lượng vật tư sang bảng tính GridCraft và xuất biên bản review CADCraft."
+tainted_input = false
+servers = ["cad", "grid"]
+
+[tool_tiers]
+"cad__check_drawing_standards" = "ReadOnly"
+"cad__extract_quantities" = "ReadOnly"
+"grid__write_sheet" = "DraftWrite"
+"cad__write_markup" = "DraftWrite"
+
+[[steps]]
+id = "cad_check"
+description = "Check CAD drawing standards (title block, units mm, scale, layer prefixes, placeholders) using `cad__check_drawing_standards`."
+server = "cad"
+
+[[steps]]
+id = "cad_qto"
+description = "Extract block counts and A-WALL length using `cad__extract_quantities`."
+server = "cad"
+
+[[steps]]
+id = "cad_sheet"
+description = "Write calculated quantity take-off spreadsheet using `grid__write_sheet`."
+server = "grid"
+expected_output = "khoi_luong_du_toan.csv"
+
+[[steps]]
+id = "cad_markup"
+description = "Write CAD review markup report using `cad__write_markup`."
+server = "cad"
+expected_output = "ban_ve_review.md"

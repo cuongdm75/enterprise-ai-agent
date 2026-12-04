@@ -1,3 +1,5 @@
+mod extended;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -17,6 +19,14 @@ enum AppKind {
     Grid,
     Word,
     Mail,
+    Deck,
+    Note,
+    Cad,
+    Solid,
+    Photo,
+    Vector,
+    Fig,
+    Film,
     Jira,
     Erp,
 }
@@ -28,6 +38,14 @@ impl AppKind {
             Self::Grid => "grid",
             Self::Word => "word",
             Self::Mail => "mail",
+            Self::Deck => "deck",
+            Self::Note => "note",
+            Self::Cad => "cad",
+            Self::Solid => "solid",
+            Self::Photo => "photo",
+            Self::Vector => "vector",
+            Self::Fig => "fig",
+            Self::Film => "film",
             Self::Jira => "jira",
             Self::Erp => "erp",
         }
@@ -43,7 +61,10 @@ struct Args {
     http_bind: Option<String>,
     #[arg(long, help = "Require Bearer or X-API-Key token on HTTP requests")]
     api_key: Option<String>,
-    #[arg(long, help = "Always frame HTTP MCP responses as text/event-stream SSE")]
+    #[arg(
+        long,
+        help = "Always frame HTTP MCP responses as text/event-stream SSE"
+    )]
     sse: bool,
 }
 
@@ -362,7 +383,10 @@ async fn handle_http_conn(
     if let Some(expected) = api_key.as_deref() {
         let bearer_ok = headers
             .get("authorization")
-            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
             .is_some_and(|tok| tok.trim() == expected.as_str());
         let x_api_ok = headers
             .get("x-api-key")
@@ -464,6 +488,9 @@ fn maybe_crash_once(app: AppKind) {
 }
 
 fn tools_for_app(app: AppKind) -> Value {
+    if let Some(ext) = extended::extended_tools_for_app(app) {
+        return ext;
+    }
     match app {
         AppKind::Pdf => json!([
             {
@@ -635,6 +662,7 @@ fn tools_for_app(app: AppKind) -> Value {
                 }
             }
         ]),
+        _ => json!([]),
     }
 }
 
@@ -644,14 +672,17 @@ fn handle_tool_call(
     args: &Value,
     state: &mut MockState,
 ) -> Result<Value, String> {
+    if let Some(res) = extended::handle_extended_tool_call(app, name, args) {
+        return res;
+    }
     match (app, name) {
         (AppKind::Pdf, "extract_tables") => {
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing `path` argument".to_string())?;
-            let content = fs::read_to_string(path)
-                .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
             let mut rows = Vec::new();
             for line in content.lines() {
                 let t = line.trim();
@@ -660,8 +691,7 @@ fn handle_tool_call(
                 }
                 let parts: Vec<&str> = t.split(',').map(|s| s.trim()).collect();
                 if parts.len() == 3
-                    && let (Ok(qty), Ok(price)) =
-                        (parts[1].parse::<f64>(), parts[2].parse::<f64>())
+                    && let (Ok(qty), Ok(price)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>())
                 {
                     rows.push(json!({
                         "item": parts[0],
@@ -713,8 +743,8 @@ fn handle_tool_call(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing `path` argument".to_string())?;
-            let content = fs::read_to_string(path)
-                .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+            let content =
+                fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
             Ok(json!({ "path": path, "content": content }))
         }
         (AppKind::Word, "write_report") => {

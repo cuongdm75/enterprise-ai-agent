@@ -40,7 +40,14 @@ fn mock_craft_bin() -> PathBuf {
 fn spawn_http_mock(api_key: &str, sse: bool) -> (ChildGuard, String) {
     let bin = mock_craft_bin();
     let mut cmd = Command::new(bin);
-    cmd.args(["--app", "jira", "--http-bind", "127.0.0.1:0", "--api-key", api_key]);
+    cmd.args([
+        "--app",
+        "jira",
+        "--http-bind",
+        "127.0.0.1:0",
+        "--api-key",
+        api_key,
+    ]);
     if sse {
         cmd.arg("--sse");
     }
@@ -74,12 +81,8 @@ async fn http_and_sse_business_mcp_auth_and_tool_calls() {
         "jira_secret".to_string(),
         "wrong-token".to_string(),
     )]));
-    let bad_sup = McpSupervisor::with_secret_resolver(
-        bad_servers,
-        Duration::from_secs(5),
-        40,
-        bad_resolver,
-    );
+    let bad_sup =
+        McpSupervisor::with_secret_resolver(bad_servers, Duration::from_secs(5), 40, bad_resolver);
     let err = bad_sup.discover_server_tools("jira").await.unwrap_err();
     assert!(
         matches!(err, McpError::Auth(_)),

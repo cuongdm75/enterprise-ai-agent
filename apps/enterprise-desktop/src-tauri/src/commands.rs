@@ -134,7 +134,12 @@ pub async fn complete_setup(
     rt: State<'_, AppRuntime>,
     input: CompleteSetupInput,
 ) -> Result<Vec<AppStatusDto>, String> {
-    if let Some(key) = input.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(key) = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         secrets::set_secret("ollama_api_key", key).map_err(err_str)?;
     }
 
@@ -150,6 +155,7 @@ pub async fn complete_setup(
         knowledge_dirs.push(dir.to_string());
     }
 
+    let roles_to_seed = input.roles.clone();
     rt.update_config(|cfg| {
         cfg.setup.completed = true;
         cfg.setup.roles = input.roles;
@@ -159,6 +165,10 @@ pub async fn complete_setup(
         apply_provider_mode(cfg, &input.provider, input.base_url, input.model);
     })
     .map_err(err_str)?;
+
+    if !roles_to_seed.is_empty() {
+        rt.seed_role_knowledge(&roles_to_seed).map_err(err_str)?;
+    }
 
     rt.list_apps().await.map_err(err_str)
 }
@@ -209,10 +219,7 @@ pub fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
 }
 
 #[tauri::command]
-pub fn get_job_detail(
-    rt: State<'_, AppRuntime>,
-    job_id: String,
-) -> Result<JobDetailDto, String> {
+pub fn get_job_detail(rt: State<'_, AppRuntime>, job_id: String) -> Result<JobDetailDto, String> {
     rt.job_detail(&job_id).map_err(err_str)
 }
 
@@ -230,10 +237,7 @@ pub fn start_flow1(
 }
 
 #[tauri::command]
-pub async fn check_mail(
-    app: AppHandle,
-    rt: State<'_, AppRuntime>,
-) -> Result<Vec<String>, String> {
+pub async fn check_mail(app: AppHandle, rt: State<'_, AppRuntime>) -> Result<Vec<String>, String> {
     let created = rt.check_inbox().await.map_err(err_str)?;
     for job_id in &created {
         spawn_job_run(app.clone(), Arc::clone(rt.inner()), job_id.clone());
@@ -367,11 +371,7 @@ pub fn knowledge_search_tagged(
 // ---- Job Live Controls (M3) ----
 
 #[tauri::command]
-pub fn pause_job(
-    app: AppHandle,
-    rt: State<'_, AppRuntime>,
-    job_id: String,
-) -> Result<Job, String> {
+pub fn pause_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<Job, String> {
     let job = rt.pause(&job_id).map_err(err_str)?;
     let _ = app.emit(
         "job-updated",
@@ -384,11 +384,7 @@ pub fn pause_job(
 }
 
 #[tauri::command]
-pub fn resume_job(
-    app: AppHandle,
-    rt: State<'_, AppRuntime>,
-    job_id: String,
-) -> Result<(), String> {
+pub fn resume_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
     let rt_arc = Arc::clone(rt.inner());
     tauri::async_runtime::spawn(async move {
         let status = match rt_arc.resume(&job_id).await {
@@ -421,11 +417,7 @@ pub fn cancel_job(
 }
 
 #[tauri::command]
-pub fn retry_job(
-    app: AppHandle,
-    rt: State<'_, AppRuntime>,
-    job_id: String,
-) -> Result<(), String> {
+pub fn retry_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
     let rt_arc = Arc::clone(rt.inner());
     tauri::async_runtime::spawn(async move {
         let status = match rt_arc.retry_job(&job_id).await {
@@ -453,10 +445,7 @@ pub fn get_flow(rt: State<'_, AppRuntime>, id: String) -> Result<Option<FlowGrap
 }
 
 #[tauri::command]
-pub fn save_flow(
-    rt: State<'_, AppRuntime>,
-    graph: FlowGraph,
-) -> Result<FlowDefinition, String> {
+pub fn save_flow(rt: State<'_, AppRuntime>, graph: FlowGraph) -> Result<FlowDefinition, String> {
     rt.save_flow_graph(&graph).map_err(err_str)
 }
 
@@ -570,14 +559,20 @@ pub fn get_settings(rt: State<'_, AppRuntime>) -> Result<SetupStateDto, String> 
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     rt: State<'_, AppRuntime>,
     input: SaveSettingsInput,
 ) -> Result<SetupStateDto, String> {
-    if let Some(key) = input.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(key) = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         secrets::set_secret("ollama_api_key", key).map_err(err_str)?;
     }
 
+    let roles_to_apply = input.roles.clone();
     let updated = rt
         .update_config(|cfg| {
             apply_provider_mode(cfg, &input.provider, input.base_url, input.model);
@@ -587,6 +582,13 @@ pub fn save_settings(
             }
         })
         .map_err(err_str)?;
+
+    if let Some(ref roles) = roles_to_apply
+        && !roles.is_empty()
+    {
+        rt.install_role_apps(roles).await.map_err(err_str)?;
+        rt.seed_role_knowledge(roles).map_err(err_str)?;
+    }
 
     Ok(config_to_state_dto(&updated))
 }

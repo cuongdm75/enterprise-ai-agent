@@ -14,7 +14,12 @@ pub struct TraceEvent<'a> {
     pub data: Value,
 }
 
-pub fn append_trace(traces_dir: &Path, job_id: &str, event: &str, data: Value) -> std::io::Result<()> {
+pub fn append_trace(
+    traces_dir: &Path,
+    job_id: &str,
+    event: &str,
+    data: Value,
+) -> std::io::Result<()> {
     fs::create_dir_all(traces_dir)?;
     let path = traces_dir.join(format!("{job_id}.jsonl"));
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;

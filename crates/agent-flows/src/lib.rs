@@ -2,11 +2,14 @@ pub mod compiler;
 pub mod store;
 pub mod templates;
 
-pub use compiler::{FlowError, Result, TriggerSpec, compile_graph, extract_triggers, validate_graph};
+pub use compiler::{
+    FlowError, Result, TriggerSpec, compile_graph, extract_triggers, validate_graph,
+};
 pub use store::{FlowFormat, FlowStore};
 pub use templates::{
-    builtin_flow_graphs, default_business_jira_triage_graph, default_mail_triage_graph,
-    default_pdf_grid_word_graph, flow_graph_from_job,
+    builtin_flow_graphs, default_business_jira_triage_graph, default_cad_qto_graph,
+    default_mail_triage_graph, default_media_brief_graph, default_pdf_grid_word_graph,
+    flow_graph_from_job,
 };
 
 #[cfg(test)]
@@ -79,6 +82,19 @@ mod tests {
         assert!(f2.tainted_input);
         assert!(f2.servers.contains(&"mail".to_string()));
         assert!(f2.servers.contains(&"board".to_string()));
+
+        let f3 = compile_graph(&default_cad_qto_graph()).unwrap();
+        assert_eq!(f3.id, "cad-qto");
+        assert!(!f3.tainted_input);
+        assert!(f3.servers.contains(&"cad".to_string()));
+        assert!(f3.servers.contains(&"grid".to_string()));
+
+        let f4 = compile_graph(&default_media_brief_graph()).unwrap();
+        assert_eq!(f4.id, "media-brief-review");
+        assert!(f4.tainted_input);
+        for s in ["vector", "photo", "film", "deck", "mail"] {
+            assert!(f4.servers.contains(&s.to_string()), "missing {s}");
+        }
     }
 
     #[test]

@@ -477,7 +477,10 @@ fn split_by_headings(text: &str) -> Vec<(String, String)> {
         if trimmed.starts_with('#') {
             let hashes = trimmed.chars().take_while(|c| *c == '#').count();
             let rest = trimmed[hashes..].trim();
-            if hashes > 0 && hashes <= 6 && !rest.is_empty() && trimmed.chars().nth(hashes) == Some(' ')
+            if hashes > 0
+                && hashes <= 6
+                && !rest.is_empty()
+                && trimmed.chars().nth(hashes) == Some(' ')
             {
                 if !current_body.trim().is_empty() {
                     sections.push((current_heading.clone(), current_body.trim().to_string()));
@@ -568,7 +571,10 @@ mod tests {
         let hits = kb
             .search_with_tag("dieu phoi may chu", Some("SOP"), 3)
             .unwrap();
-        assert!(!hits.is_empty(), "vector fallback should find matching SOP chunk");
+        assert!(
+            !hits.is_empty(),
+            "vector fallback should find matching SOP chunk"
+        );
         assert_eq!(hits[0].tag, "SOP");
         assert_eq!(hits[0].citation(), "assignment.md > Ma trận điều phối");
 

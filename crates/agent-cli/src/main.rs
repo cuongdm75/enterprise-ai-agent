@@ -10,10 +10,10 @@ use agent_llm::ScriptedProvider;
 use agent_mcp::McpSupervisor;
 use agent_runtime::{
     AgentRuntime, KeychainSecretResolver, ProviderPurpose, build_provider, default_mcp_servers,
-    load_config, ping_llm, resolve_data_dir, save_config,
+    load_config, ping_llm, purpose_for_flow, resolve_data_dir, resolve_mock_craft_mcp, save_config,
 };
 use agent_storage::{Storage, normalize_absolute_path};
-use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus};
+use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, Role};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use craft_installer::{AppManifest, CraftInstaller};
@@ -147,6 +147,11 @@ enum AppsCmd {
         manifest: PathBuf,
         app: String,
     },
+    /// Install Craft Apps and seed Knowledge templates for one or more roles
+    InstallRole {
+        #[arg(required = true)]
+        roles: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -245,6 +250,7 @@ async fn main() -> Result<()> {
         Commands::Eval { dir, llm } => cmd_eval(&paths, &dir, llm).await,
         Commands::Apps { sub } => match sub {
             AppsCmd::Install { manifest, app } => cmd_apps_install(&paths, &manifest, &app).await,
+            AppsCmd::InstallRole { roles } => cmd_apps_install_role(&paths, &roles).await,
         },
         Commands::Flows { sub } => match sub {
             FlowsCmd::List => cmd_flows_list(&paths),
@@ -274,7 +280,10 @@ fn cmd_init(paths: &DataPaths) -> Result<()> {
         save_config(paths, &cfg)?;
     }
     let _ = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
-    println!("Initialized Enterprise AI Agent data dir at: {}", paths.root.display());
+    println!(
+        "Initialized Enterprise AI Agent data dir at: {}",
+        paths.root.display()
+    );
     println!("Config: {}", paths.config_path.display());
     Ok(())
 }
@@ -331,12 +340,17 @@ async fn cmd_run(
     let ws_canon = normalize_absolute_path(workspace)?;
     let input_canon = normalize_absolute_path(input_path)?;
 
+    let ws_str = ws_canon.to_string_lossy().to_string();
+    let input_str = input_canon.to_string_lossy().to_string();
+    let user_prompt = format!(
+        "Execute flow `{}` on input file `{}` and save outputs in workspace `{}`.",
+        flow.name,
+        input_canon.display(),
+        ws_canon.display()
+    );
     let llm = build_provider(
         &cfg,
-        ProviderPurpose::Flow1 {
-            input_file: input_canon.to_string_lossy().to_string(),
-            workspace: ws_canon.to_string_lossy().to_string(),
-        },
+        purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
         Some(llm_mode.as_str()),
     )?;
     let mcp = Arc::new(McpSupervisor::new(
@@ -486,11 +500,7 @@ async fn cmd_approve(
             .and_then(agent_runtime::get_flow),
     };
 
-    let llm = build_provider(
-        &cfg,
-        ProviderPurpose::ResumeFinish,
-        Some(llm_mode.as_str()),
-    )?;
+    let llm = build_provider(&cfg, ProviderPurpose::ResumeFinish, Some(llm_mode.as_str()))?;
     let mcp = Arc::new(McpSupervisor::new(
         cfg.mcp.servers.clone(),
         Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
@@ -575,6 +585,18 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
 
         let mut cfg = base_cfg.clone();
         cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
+        let mock_cmd = resolve_mock_craft_mcp();
+        for s in &flow.servers {
+            if s != "board" && !cfg.mcp.servers.contains_key(s) {
+                cfg.mcp.servers.insert(
+                    s.clone(),
+                    agent_types::McpServerConfig::stdio(
+                        mock_cmd.clone(),
+                        vec!["--app".to_string(), s.clone()],
+                    ),
+                );
+            }
+        }
         let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
         let kb = KnowledgeStore::new(storage.clone())?;
         let kb_dir = Path::new("samples/kb");
@@ -587,12 +609,18 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
             Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
             cfg.harness.max_active_tools,
         ));
+        let ws_str = ws_canon.to_string_lossy().to_string();
+        let input_str = input_canon.to_string_lossy().to_string();
+        let user_prompt = format!(
+            "Eval case {}: Execute flow `{}` on input file `{}` and save outputs inside workspace `{}`.",
+            c.id,
+            flow.name,
+            input_canon.display(),
+            ws_canon.display()
+        );
         let llm = build_provider(
             &cfg,
-            ProviderPurpose::Flow1 {
-                input_file: input_canon.to_string_lossy().to_string(),
-                workspace: ws_canon.to_string_lossy().to_string(),
-            },
+            purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
             Some(llm_mode.as_str()),
         )?;
         let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths, &cfg);
@@ -661,6 +689,40 @@ async fn cmd_apps_install(paths: &DataPaths, manifest_path: &Path, app: &str) ->
         installed.version,
         installed.binary_path.display()
     );
+    Ok(())
+}
+
+async fn cmd_apps_install_role(paths: &DataPaths, raw_roles: &[String]) -> Result<()> {
+    let mut parsed_roles: Vec<Role> = Vec::new();
+    for r in raw_roles {
+        let normalized = r.trim().to_ascii_lowercase();
+        let role: Role = serde_json::from_str(&format!("\"{normalized}\"")).with_context(|| {
+            format!("unknown role `{r}` (expected: office, engineer, designer, manager)")
+        })?;
+        if !parsed_roles.contains(&role) {
+            parsed_roles.push(role);
+        }
+    }
+
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let apps = rt.install_role_apps(&parsed_roles).await?;
+    let chunks = rt.seed_role_knowledge(&parsed_roles)?;
+
+    println!(
+        "{:<12} | {:<14} | {:<14} | Source",
+        "App", "Display Name", "Status"
+    );
+    println!("{:-<12}-+-{:-<14}-+-{:-<14}-+-{:-<16}", "", "", "", "");
+    for a in apps
+        .iter()
+        .filter(|a| a.status != "NotInstalled" && a.status != "NotAvailable")
+    {
+        println!(
+            "{:<12} | {:<14} | {:<14} | {}",
+            a.name, a.display_name, a.status, a.source
+        );
+    }
+    println!("Seeded {chunks} knowledge chunk(s) for roles: {raw_roles:?}");
     Ok(())
 }
 

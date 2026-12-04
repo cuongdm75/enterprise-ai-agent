@@ -441,6 +441,25 @@ impl McpSupervisor {
         }
     }
 
+    pub async fn list_all_tools(&self, servers: &[String]) -> Result<Vec<ToolSpec>> {
+        let mut specs = Vec::new();
+        for server in servers {
+            let client = self.get_or_spawn(server).await?;
+            let tools = tokio::time::timeout(self.call_timeout, client.list_tools())
+                .await
+                .map_err(|_| McpError::Timeout(self.call_timeout))??;
+
+            for t in tools {
+                specs.push(ToolSpec {
+                    name: format!("{server}__{}", t.name),
+                    description: t.description,
+                    input_schema: t.input_schema,
+                });
+            }
+        }
+        Ok(specs)
+    }
+
     pub async fn list_active_tools(&self, servers: &[String]) -> Result<Vec<ToolSpec>> {
         let mut specs = Vec::new();
         for server in servers {
@@ -472,6 +491,13 @@ impl McpSupervisor {
             .split_once("__")
             .ok_or_else(|| McpError::InvalidToolName(namespaced.to_string()))?;
 
+        let timeout = self
+            .configs
+            .get(server)
+            .and_then(|c| c.call_timeout_secs)
+            .map(Duration::from_secs)
+            .unwrap_or(self.call_timeout);
+
         let mut last_err: Option<McpError> = None;
         for attempt in 0..=MAX_CRASH_RESTARTS {
             let client = match self.get_or_spawn(server).await {
@@ -482,11 +508,8 @@ impl McpSupervisor {
                 }
             };
 
-            let res = tokio::time::timeout(
-                self.call_timeout,
-                client.call_tool(raw_tool, arguments.clone()),
-            )
-            .await;
+            let res =
+                tokio::time::timeout(timeout, client.call_tool(raw_tool, arguments.clone())).await;
 
             match res {
                 Ok(Ok(call_res)) => {
@@ -497,7 +520,7 @@ impl McpSupervisor {
                 }
                 Ok(Err(McpError::TransportClosed)) | Err(_) => {
                     let err = match res {
-                        Err(_) => McpError::Timeout(self.call_timeout),
+                        Err(_) => McpError::Timeout(timeout),
                         Ok(Err(e)) => e,
                         _ => McpError::TransportClosed,
                     };

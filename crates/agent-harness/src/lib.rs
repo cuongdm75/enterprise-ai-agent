@@ -1,7 +1,9 @@
 pub mod builtin;
+pub mod domain_verifier;
 pub mod guard;
 pub mod loop_detector;
 pub mod policy;
+pub mod toolset;
 pub mod trace;
 pub mod verifier;
 pub mod visual_verifier;
@@ -232,6 +234,13 @@ impl Harness {
             self.storage.update_job(&job)?;
         }
 
+        let flow_tiers = flow.map(|f| f.tool_tiers.clone()).unwrap_or_default();
+        let policy = PolicyEngine::with_business_servers(
+            self.global_tool_tiers.clone(),
+            flow_tiers,
+            self.business_servers.clone(),
+        );
+
         let servers: Vec<String> = serde_json::from_str(&job.active_servers_json)?;
         let has_board = servers.iter().any(|s| s == "board");
         let mcp_servers: Vec<String> = servers
@@ -239,28 +248,52 @@ impl Harness {
             .filter(|s| s.as_str() != "board")
             .cloned()
             .collect();
-        let mut tools = if mcp_servers.is_empty() {
+        let mut all_mcp_tools = if mcp_servers.is_empty() {
             Vec::new()
         } else {
-            self.mcp.list_active_tools(&mcp_servers).await?
+            self.mcp.list_all_tools(&mcp_servers).await?
         };
-        if has_board {
-            for spec in builtin::board_tool_specs() {
-                if tools.len() >= self.config.max_active_tools {
-                    break;
-                }
-                tools.push(spec);
-            }
-        }
-        let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
+        all_mcp_tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
-        let flow_tiers = flow.map(|f| f.tool_tiers.clone()).unwrap_or_default();
-        let policy = PolicyEngine::with_business_servers(
-            self.global_tool_tiers.clone(),
-            flow_tiers,
-            self.business_servers.clone(),
-        );
-        tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+        let mut board_specs = if has_board {
+            builtin::board_tool_specs()
+        } else {
+            Vec::new()
+        };
+        board_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+        let total_cap = self
+            .config
+            .max_active_tools
+            .min(agent_mcp::DEFAULT_MAX_ACTIVE_TOOLS);
+        let mcp_cap = total_cap.saturating_sub(board_specs.len());
+        let preferred: Vec<String> = flow
+            .map(|f| f.tool_tiers.keys().cloned().collect())
+            .unwrap_or_default();
+        let selection = toolset::select_toolset(all_mcp_tools, &preferred, mcp_cap);
+
+        let mut tools = selection.tools;
+        for spec in board_specs.iter().cloned() {
+            if tools.len() >= total_cap {
+                break;
+            }
+            tools.push(spec);
+        }
+
+        append_trace(
+            &self.paths.traces_dir,
+            &job.id,
+            "toolset_loaded",
+            json!({
+                "servers": servers,
+                "active": tools.len(),
+                "available": selection.available + board_specs.len(),
+                "dropped": selection.dropped,
+                "cap": total_cap,
+            }),
+        )?;
+
+        let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
         let mut loop_detector = LoopDetector::new(self.config.loop_repeat_threshold);
 
         loop {
@@ -584,9 +617,7 @@ impl Harness {
                         }),
                     }
                 } else {
-                    self.mcp
-                        .call_tool(&tc.name, normalized_args.clone())
-                        .await
+                    self.mcp.call_tool(&tc.name, normalized_args.clone()).await
                 };
                 let latency = started.elapsed().as_millis() as i64;
 
@@ -667,8 +698,7 @@ impl Harness {
                         )?;
                         messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
 
-                        if let Some(reason) =
-                            loop_detector.record(&tc.name, &normalized_args, true)
+                        if let Some(reason) = loop_detector.record(&tc.name, &normalized_args, true)
                         {
                             return self.fail_job(job, messages, reason);
                         }

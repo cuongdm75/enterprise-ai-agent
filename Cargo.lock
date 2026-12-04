@@ -49,6 +49,7 @@ dependencies = [
 name = "agent-harness"
 version = "0.1.0"
 dependencies = [
+ "agent-flows",
  "agent-knowledge",
  "agent-llm",
  "agent-mcp",

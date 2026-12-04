@@ -70,7 +70,9 @@ impl OllamaProvider {
     }
 
     pub fn from_env(cfg: &LlmConfig) -> Result<Self> {
-        let key = std::env::var("OLLAMA_API_KEY").ok().filter(|s| !s.is_empty());
+        let key = std::env::var("OLLAMA_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty());
         Self::from_config(cfg, key)
     }
 
@@ -141,23 +143,32 @@ pub fn build_ollama_payload(model: &str, messages: &[Message], tools: &[ToolSpec
                     })
                     .collect();
                 if !m.images.is_empty() {
-                obj["images"] = Value::Array(
-                    m.images.iter().map(|img| Value::String(img.clone())).collect(),
-                );
-            }
-            obj["tool_calls"] = Value::Array(tcs);
+                    obj["images"] = Value::Array(
+                        m.images
+                            .iter()
+                            .map(|img| Value::String(img.clone()))
+                            .collect(),
+                    );
+                }
+                obj["tool_calls"] = Value::Array(tcs);
             }
             if let Some(ref tn) = m.tool_name {
                 if !m.images.is_empty() {
-                obj["images"] = Value::Array(
-                    m.images.iter().map(|img| Value::String(img.clone())).collect(),
-                );
-            }
-            obj["tool_name"] = Value::String(tn.clone());
+                    obj["images"] = Value::Array(
+                        m.images
+                            .iter()
+                            .map(|img| Value::String(img.clone()))
+                            .collect(),
+                    );
+                }
+                obj["tool_name"] = Value::String(tn.clone());
             }
             if !m.images.is_empty() {
                 obj["images"] = Value::Array(
-                    m.images.iter().map(|img| Value::String(img.clone())).collect(),
+                    m.images
+                        .iter()
+                        .map(|img| Value::String(img.clone()))
+                        .collect(),
                 );
             }
             obj
@@ -384,7 +395,9 @@ pub fn scripted_pdf_grid_word_responses(input_file: &str, workspace: &str) -> Ve
             },
         },
         ChatResponse {
-            content: "Hoan thanh luong PDF -> Grid -> Word. Da tao quote_summary.csv va quote_report.md.".to_string(),
+            content:
+                "Hoan thanh luong PDF -> Grid -> Word. Da tao quote_summary.csv va quote_report.md."
+                    .to_string(),
             tool_calls: Vec::new(),
             usage: TokenUsage {
                 prompt_tokens: 250,
@@ -484,7 +497,8 @@ pub fn scripted_mail_triage_responses(message_json: &Value, workspace: &str) -> 
 
     vec![
         ChatResponse {
-            content: "Bước 1: Tạo thẻ giao việc đề xuất trên Control Board theo Ma trận phân công.".to_string(),
+            content: "Bước 1: Tạo thẻ giao việc đề xuất trên Control Board theo Ma trận phân công."
+                .to_string(),
             tool_calls: vec![ToolCall {
                 id: Some("mail_tc_1".to_string()),
                 name: "board__create_task".to_string(),
@@ -513,7 +527,8 @@ pub fn scripted_mail_triage_responses(message_json: &Value, workspace: &str) -> 
             },
         },
         ChatResponse {
-            content: "Bước 3: Đề xuất gửi email phản hồi (chờ quản lý phê duyệt Tier 3).".to_string(),
+            content: "Bước 3: Đề xuất gửi email phản hồi (chờ quản lý phê duyệt Tier 3)."
+                .to_string(),
             tool_calls: vec![ToolCall {
                 id: Some("mail_tc_3".to_string()),
                 name: "mail__send".to_string(),
@@ -529,7 +544,8 @@ pub fn scripted_mail_triage_responses(message_json: &Value, workspace: &str) -> 
             },
         },
         ChatResponse {
-            content: "Đã hoàn tất giao việc và gửi email phản hồi sau khi được phê duyệt.".to_string(),
+            content: "Đã hoàn tất giao việc và gửi email phản hồi sau khi được phê duyệt."
+                .to_string(),
             tool_calls: Vec::new(),
             usage: TokenUsage {
                 prompt_tokens: 240,
@@ -568,7 +584,13 @@ pub fn scripted_business_mcp_responses(prompt: &str) -> Vec<ChatResponse> {
     let summary = if prompt.trim().is_empty() {
         "Yêu cầu mới từ Business MCP Flow".to_string()
     } else {
-        prompt.lines().next().unwrap_or("Yêu cầu mới").chars().take(80).collect()
+        prompt
+            .lines()
+            .next()
+            .unwrap_or("Yêu cầu mới")
+            .chars()
+            .take(80)
+            .collect()
     };
     vec![
         ChatResponse {
@@ -584,7 +606,9 @@ pub fn scripted_business_mcp_responses(prompt: &str) -> Vec<ChatResponse> {
             },
         },
         ChatResponse {
-            content: "Bước 2: Đề xuất tạo ticket Jira mới (Tier 3 ExternalSideEffect - chờ phê duyệt).".to_string(),
+            content:
+                "Bước 2: Đề xuất tạo ticket Jira mới (Tier 3 ExternalSideEffect - chờ phê duyệt)."
+                    .to_string(),
             tool_calls: vec![ToolCall {
                 id: Some("biz_tc_2".to_string()),
                 name: "jira__create_issue".to_string(),
@@ -606,6 +630,373 @@ pub fn scripted_business_mcp_responses(prompt: &str) -> Vec<ChatResponse> {
             usage: TokenUsage {
                 prompt_tokens: 160,
                 completion_tokens: 20,
+            },
+        },
+    ]
+}
+
+/// Build deterministic scripted responses for Flow 3 (`cad-qto`: check standards -> extract quantities -> grid -> markup).
+pub fn scripted_cad_qto_responses(input_file: &str, workspace: &str) -> Vec<ChatResponse> {
+    let ws = std::path::Path::new(workspace);
+    let csv_out = ws
+        .join("khoi_luong_du_toan.csv")
+        .to_string_lossy()
+        .to_string();
+    let md_out = ws.join("ban_ve_review.md").to_string_lossy().to_string();
+
+    let price_for = |item: &str| -> f64 {
+        match item {
+            "DOOR_D900" => 2_500_000.0,
+            "WINDOW_W1200" => 1_800_000.0,
+            "COLUMN_C400" => 4_200_000.0,
+            "WALL_A-WALL_m" => 850_000.0,
+            _ => 0.0,
+        }
+    };
+
+    let mut rows = Vec::new();
+    let mut wall_mm = 0.0_f64;
+    if let Ok(content) = std::fs::read_to_string(input_file) {
+        for raw in content.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (kind, rest) = match line.split_once(char::is_whitespace) {
+                Some((k, r)) => (k.trim(), r.trim()),
+                None => (line, ""),
+            };
+            if kind.eq_ignore_ascii_case("BLOCK") {
+                let (name, kv_part) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let mut count = 0.0_f64;
+                for tok in kv_part.split_whitespace() {
+                    if let Some((k, v)) = tok.split_once('=')
+                        && k.eq_ignore_ascii_case("count")
+                    {
+                        count = v.parse::<f64>().unwrap_or(0.0);
+                    }
+                }
+                let item = name.trim();
+                rows.push(json!({
+                    "item": item,
+                    "qty": count,
+                    "price": price_for(item),
+                }));
+            } else if kind.eq_ignore_ascii_case("LINE") {
+                let mut is_wall = false;
+                let mut len = 0.0_f64;
+                for tok in rest.split_whitespace() {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        if k.eq_ignore_ascii_case("layer") && v == "A-WALL" {
+                            is_wall = true;
+                        } else if k.eq_ignore_ascii_case("length_mm") {
+                            len = v.parse::<f64>().unwrap_or(0.0);
+                        }
+                    }
+                }
+                if is_wall {
+                    wall_mm += len;
+                }
+            }
+        }
+    }
+    if wall_mm > 0.0 {
+        rows.push(json!({
+            "item": "WALL_A-WALL_m",
+            "qty": wall_mm / 1000.0,
+            "price": price_for("WALL_A-WALL_m"),
+        }));
+    }
+    if rows.is_empty() {
+        rows.push(json!({
+            "item": "DOOR_D900",
+            "qty": 6.0,
+            "price": price_for("DOOR_D900"),
+        }));
+    }
+
+    vec![
+        ChatResponse {
+            content: "Bước 1: Kiểm tra tiêu chuẩn bản vẽ CAD.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("cad_tc_1".to_string()),
+                name: "cad__check_drawing_standards".to_string(),
+                arguments: json!({ "path": input_file }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 30,
+            },
+        },
+        ChatResponse {
+            content: "Bước 2: Bóc tách khối lượng từ bản vẽ CAD.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("cad_tc_2".to_string()),
+                name: "cad__extract_quantities".to_string(),
+                arguments: json!({ "path": input_file }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 140,
+                completion_tokens: 30,
+            },
+        },
+        ChatResponse {
+            content: "Bước 3: Lập bảng tính khối lượng và đơn giá bằng GridCraft.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("cad_tc_3".to_string()),
+                name: "grid__write_sheet".to_string(),
+                arguments: json!({
+                    "output": csv_out,
+                    "rows": rows,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 180,
+                completion_tokens: 60,
+            },
+        },
+        ChatResponse {
+            content: "Bước 4: Xuất biên bản kiểm tra bản vẽ ra Markdown.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("cad_tc_4".to_string()),
+                name: "cad__write_markup".to_string(),
+                arguments: json!({
+                    "path": input_file,
+                    "output": md_out,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 210,
+                completion_tokens: 40,
+            },
+        },
+        ChatResponse {
+            content: "Hoàn thành kiểm tra bản vẽ và bóc tách khối lượng. Đã xuất khoi_luong_du_toan.csv và ban_ve_review.md.".to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 240,
+                completion_tokens: 30,
+            },
+        },
+    ]
+}
+
+/// Build deterministic scripted responses for Flow 4 (`media-brief-review`).
+pub fn scripted_media_brief_responses(input_file: &str, workspace: &str) -> Vec<ChatResponse> {
+    let ws = std::path::Path::new(workspace);
+    let b1080 = ws
+        .join("banner_1080x1080.svg")
+        .to_string_lossy()
+        .to_string();
+    let b1200 = ws.join("banner_1200x628.svg").to_string_lossy().to_string();
+    let b1080v = ws
+        .join("banner_1080x1920.svg")
+        .to_string_lossy()
+        .to_string();
+    let srt_out = ws.join("teaser_15s.srt").to_string_lossy().to_string();
+    let story_out = ws.join("storyboard.md").to_string_lossy().to_string();
+    let deck_out = ws.join("review_deck.md").to_string_lossy().to_string();
+
+    let mut headline = "Tet Sum Vay - Uu dai 30%".to_string();
+    let mut subline = "Ap dung toan quoc den 15/02/2027".to_string();
+    let mut client_email = "marketing@abc.example".to_string();
+    let mut vo_parts = vec![
+        "Tet nay, sum vay tron ven".to_string(),
+        "Uu dai 30% cho moi don hang".to_string(),
+        "Mua ngay tai ABC".to_string(),
+    ];
+
+    if let Ok(content) = std::fs::read_to_string(input_file) {
+        for raw in content.lines() {
+            let line = raw.trim();
+            if let Some(v) = line.strip_prefix("Headline:") {
+                let t = v.trim();
+                if !t.is_empty() {
+                    headline = t.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("Subline:") {
+                let t = v.trim();
+                if !t.is_empty() {
+                    subline = t.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("ClientEmail:") {
+                let t = v.trim();
+                if !t.is_empty() {
+                    client_email = t.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("VO:") {
+                let parsed: Vec<String> = v
+                    .split('|')
+                    .map(|s| s.trim().chars().take(42).collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !parsed.is_empty() {
+                    vo_parts = parsed;
+                }
+            }
+        }
+    }
+
+    let cue_text = |idx: usize, fallback: &str| -> String {
+        vo_parts
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or(fallback)
+            .chars()
+            .take(42)
+            .collect()
+    };
+    let c0 = cue_text(0, "Tet nay, sum vay tron ven");
+    let c1 = cue_text(1, "Uu dai 30% cho moi don hang");
+    let c2 = cue_text(2, "Mua ngay tai ABC");
+
+    vec![
+        ChatResponse {
+            content: "Bước 1: Tạo banner SVG 1080x1080 chuẩn màu thương hiệu (#C8102E / #FFD100)."
+                .to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_1".to_string()),
+                name: "vector__create_banner".to_string(),
+                arguments: json!({
+                    "output": b1080,
+                    "width": 1080,
+                    "height": 1080,
+                    "background": "#C8102E",
+                    "accent": "#FFD100",
+                    "headline": headline,
+                    "subline": subline,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 110,
+                completion_tokens: 45,
+            },
+        },
+        ChatResponse {
+            content: "Bước 2: Resize banner sang kích thước 1200x628.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_2".to_string()),
+                name: "photo__resize_image".to_string(),
+                arguments: json!({
+                    "path": b1080,
+                    "output": b1200,
+                    "width": 1200,
+                    "height": 628,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 140,
+                completion_tokens: 35,
+            },
+        },
+        ChatResponse {
+            content: "Bước 3: Resize banner sang kích thước 1080x1920.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_3".to_string()),
+                name: "photo__resize_image".to_string(),
+                arguments: json!({
+                    "path": b1080,
+                    "output": b1080v,
+                    "width": 1080,
+                    "height": 1920,
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 160,
+                completion_tokens: 35,
+            },
+        },
+        ChatResponse {
+            content: "Bước 4: Tạo file phụ đề teaser_15s.srt.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_4".to_string()),
+                name: "film__add_subtitles".to_string(),
+                arguments: json!({
+                    "output": srt_out,
+                    "cues": [
+                        { "start_s": 0.0, "end_s": 5.0, "text": c0 },
+                        { "start_s": 5.0, "end_s": 10.0, "text": c1 },
+                        { "start_s": 10.0, "end_s": 15.0, "text": c2 },
+                    ],
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 185,
+                completion_tokens: 55,
+            },
+        },
+        ChatResponse {
+            content: "Bước 5: Tạo storyboard.md cho video teaser.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_5".to_string()),
+                name: "film__generate_storyboard".to_string(),
+                arguments: json!({
+                    "output": story_out,
+                    "title": headline,
+                    "shots": [
+                        { "shot": "S1", "duration_s": 5, "description": c0 },
+                        { "shot": "S2", "duration_s": 5, "description": c1 },
+                        { "shot": "S3", "duration_s": 5, "description": c2 },
+                    ],
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 210,
+                completion_tokens: 55,
+            },
+        },
+        ChatResponse {
+            content: "Bước 6: Tạo review_deck.md tổng hợp tài nguyên trình duyệt.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_6".to_string()),
+                name: "deck__create_deck".to_string(),
+                arguments: json!({
+                    "output": deck_out,
+                    "title": format!("Trinh duyet chien dich: {headline}"),
+                    "slides": [
+                        {
+                            "title": "Thong diep chinh",
+                            "bullets": [headline, subline],
+                        },
+                        {
+                            "title": "Tai nguyen da xuat",
+                            "bullets": [
+                                "Banner SVG: 1080x1080, 1200x628, 1080x1920",
+                                "Video Teaser: teaser_15s.srt va storyboard.md",
+                            ],
+                        },
+                    ],
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 240,
+                completion_tokens: 60,
+            },
+        },
+        ChatResponse {
+            content: "Bước 7: Đề xuất gửi email bộ tài nguyên cho khách hàng (chờ duyệt Tier 3)."
+                .to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("med_tc_7".to_string()),
+                name: "mail__send".to_string(),
+                arguments: json!({
+                    "to": client_email,
+                    "subject": format!("Trinh duyet tai nguyen thiet ke: {headline}"),
+                    "body": format!("Kinh gui Quy khach,\n\nGui kem bo tai nguyen chien dich {headline} ({subline}): 3 banner SVG, phu de SRT, storyboard va deck trinh duyet.\n"),
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 270,
+                completion_tokens: 50,
+            },
+        },
+        ChatResponse {
+            content: "Đã hoàn tất xử lý tài nguyên media và gửi email trình duyệt cho khách hàng."
+                .to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 300,
+                completion_tokens: 25,
             },
         },
     ]

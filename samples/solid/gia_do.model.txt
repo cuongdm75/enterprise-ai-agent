@@ -1,0 +1,4 @@
+# Mo hinh 3D Gia do dong co
+PART name=De_Gia_Do; material=Thep_SS400; qty=2; mass_kg=4.250
+PART name=Thanh_Giang_Ngang; material=Thep_SS400; qty=4; mass_kg=1.800
+PART name=Bu_Long_M12; material=Inox_304; qty=16; mass_kg=0.045
