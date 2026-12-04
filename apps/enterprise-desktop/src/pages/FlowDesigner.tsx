@@ -1,0 +1,784 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { api, BusinessMcpDto, FlowEdge, FlowGraph, FlowNode, FlowNodeKind } from "../api";
+
+interface Props {
+  initialFlowId?: string | null;
+  onFlowStarted?: () => void;
+}
+
+const PALETTE: {
+  kind: FlowNodeKind;
+  title: string;
+  color: string;
+  defaultLabel: string;
+  defaultConfig: Record<string, unknown>;
+}[] = [
+  {
+    kind: "trigger",
+    title: "1. Trigger",
+    color: "#2563eb",
+    defaultLabel: "Trigger đầu vào",
+    defaultConfig: { trigger_type: "manual", extensions: ["pdf", "txt", "csv"] },
+  },
+  {
+    kind: "knowledge",
+    title: "2. Knowledge (SOP)",
+    color: "#7c3aed",
+    defaultLabel: "Tra cứu SOP",
+    defaultConfig: { query: "quy trình xử lý", tag: "SOP" },
+  },
+  {
+    kind: "craft_action",
+    title: "3. Craft Action",
+    color: "#059669",
+    defaultLabel: "Craft App Action",
+    defaultConfig: {
+      server: "word",
+      tool: "word__write_report",
+      description: "Thực hiện tác vụ bằng Craft App",
+    },
+  },
+  {
+    kind: "business_mcp_action",
+    title: "4. Business MCP",
+    color: "#d97706",
+    defaultLabel: "Business MCP Action",
+    defaultConfig: {
+      server: "jira",
+      tool: "jira__search_issues",
+      description: "Gọi công cụ hệ thống nghiệp vụ (ERP/Jira/CRM)",
+    },
+  },
+  {
+    kind: "logic_ai",
+    title: "5. Logic & AI",
+    color: "#0891b2",
+    defaultLabel: "Logic / Phân loại AI",
+    defaultConfig: { mode: "if_else", description: "Phân loại / rẽ nhánh điều kiện" },
+  },
+  {
+    kind: "human_gate",
+    title: "6. Human Gate",
+    color: "#dc2626",
+    defaultLabel: "Duyệt Human Gate",
+    defaultConfig: {
+      gate_mode: "approval",
+      server: "board",
+      description: "Dừng chờ người dùng duyệt trên Control Board",
+    },
+  },
+];
+
+const NODE_W = 196;
+const NODE_H = 74;
+
+function nodeColor(kind: FlowNodeKind): string {
+  return PALETTE.find((p) => p.kind === kind)?.color ?? "#475569";
+}
+
+export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
+  const [flows, setFlows] = useState<FlowGraph[]>([]);
+  const [active, setActive] = useState<FlowGraph | null>(null);
+  const [bizMcps, setBizMcps] = useState<BusinessMcpDto[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [connectFromId, setConnectFromId] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [ioModal, setIoModal] = useState<{ mode: "export" | "import"; text: string } | null>(
+    null,
+  );
+
+  const dragRef = useRef<{
+    nodeId: string;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+
+  const loadAll = useCallback(
+    async (preferId?: string | null) => {
+      try {
+        const [list, mcps] = await Promise.all([api.listFlows(), api.listBusinessMcps()]);
+        setFlows(list);
+        setBizMcps(mcps);
+        const targetId = preferId ?? active?.id;
+        const found = list.find((f) => f.id === targetId) ?? list[0] ?? null;
+        if (found) {
+          setActive(structuredClone(found));
+        }
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [active?.id],
+  );
+
+  useEffect(() => {
+    loadAll(initialFlowId);
+  }, [initialFlowId]);
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d) return;
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      setActive((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            n.id === d.nodeId
+              ? {
+                  ...n,
+                  x: Math.max(12, Math.round(d.origX + dx)),
+                  y: Math.max(12, Math.round(d.origY + dy)),
+                }
+              : n,
+          ),
+        };
+      });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, []);
+
+  const addNode = (kind: FlowNodeKind, x?: number, y?: number) => {
+    if (!active) return;
+    const spec = PALETTE.find((p) => p.kind === kind)!;
+    const idx = active.nodes.length + 1;
+    const newNode: FlowNode = {
+      id: `${kind}_${Date.now().toString(36)}_${idx}`,
+      kind,
+      label: spec.defaultLabel,
+      x: x ?? 60 + ((idx * 45) % 480),
+      y: y ?? 80 + ((idx * 35) % 260),
+      config: structuredClone(spec.defaultConfig),
+    };
+    setActive({ ...active, nodes: [...active.nodes, newNode] });
+    setSelectedNodeId(newNode.id);
+    setSelectedEdgeId(null);
+  };
+
+  const handleCanvasDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    const kind = e.dataTransfer.getData("application/x-flow-node-kind") as FlowNodeKind;
+    if (!kind || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const x = Math.max(12, Math.round(e.clientX - rect.left + canvasRef.current.scrollLeft - NODE_W / 2));
+    const y = Math.max(12, Math.round(e.clientY - rect.top + canvasRef.current.scrollTop - NODE_H / 2));
+    addNode(kind, x, y);
+  };
+
+  const handlePortClick = (nodeId: string, port: "in" | "out", e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!active) return;
+    if (port === "out") {
+      setConnectFromId(connectFromId === nodeId ? null : nodeId);
+      return;
+    }
+    if (port === "in" && connectFromId && connectFromId !== nodeId) {
+      const exists = active.edges.some(
+        (ed) => ed.source === connectFromId && ed.target === nodeId,
+      );
+      if (!exists) {
+        const edge: FlowEdge = {
+          id: `edge_${Date.now().toString(36)}`,
+          source: connectFromId,
+          target: nodeId,
+          condition: null,
+        };
+        setActive({ ...active, edges: [...active.edges, edge] });
+      }
+      setConnectFromId(null);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!active) return;
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await api.saveFlow(active);
+      setStatusMsg(`Đã lưu và kiểm tra DAG thành công (${active.name}).`);
+      await loadAll(active.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleNewFlow = () => {
+    const id = `custom-flow-${Date.now().toString(36)}`;
+    const blank: FlowGraph = {
+      id,
+      name: "Luồng tự động mới",
+      description: "Thiết kế bằng Visual Flow Designer",
+      tainted_input: false,
+      nodes: [
+        {
+          id: "start_1",
+          kind: "trigger",
+          label: "Khởi chạy thủ công",
+          x: 60,
+          y: 140,
+          config: { trigger_type: "manual" },
+        },
+      ],
+      edges: [],
+      tool_tiers: {},
+    };
+    setActive(blank);
+    setSelectedNodeId("start_1");
+    setSelectedEdgeId(null);
+    setError(null);
+    setStatusMsg("Đã tạo bản nháp luồng mới — hãy thêm node và bấm Lưu.");
+  };
+
+  const handleResetOrDelete = async () => {
+    if (!active) return;
+    setError(null);
+    try {
+      await api.deleteFlow(active.id);
+      setStatusMsg("Đã xóa/khôi phục mặc định luồng.");
+      await loadAll(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleRunFlow = async () => {
+    if (!active) return;
+    setError(null);
+    try {
+      await api.saveFlow(active);
+      let inputPath: string | undefined;
+      if (active.id === "pdf-grid-word") {
+        const picked = await open({
+          multiple: false,
+          filters: [{ name: "PDF / Text", extensions: ["pdf", "txt", "csv"] }],
+        });
+        if (typeof picked !== "string") return;
+        inputPath = picked;
+      }
+      const jid = await api.startFlow(active.id, inputPath);
+      setStatusMsg(`Đã khởi chạy Job ${jid} từ Flow "${active.name}".`);
+      if (onFlowStarted) onFlowStarted();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleExport = async (format: "json" | "yaml") => {
+    if (!active) return;
+    setError(null);
+    try {
+      await api.saveFlow(active);
+      const raw = await api.exportFlow(active.id, format);
+      setIoModal({ mode: "export", text: raw });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleSaveExportFile = async () => {
+    if (!ioModal || !active) return;
+    const ext = ioModal.text.trimStart().startsWith("{") ? "json" : "yaml";
+    const dest = await save({
+      defaultPath: `${active.id}.${ext}`,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    });
+    if (dest) {
+      await navigator.clipboard?.writeText(ioModal.text).catch(() => {});
+      setStatusMsg(`Đã sao chép nội dung Flow (${ext.toUpperCase()}).`);
+    }
+  };
+
+  const handleImportSubmit = async () => {
+    if (!ioModal || !ioModal.text.trim()) return;
+    setError(null);
+    try {
+      const imported = await api.importFlow(ioModal.text);
+      setIoModal(null);
+      setStatusMsg(`Đã import Flow "${imported.name}".`);
+      await loadAll(imported.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const selectedNode = active?.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  const selectedEdge = active?.edges.find((e) => e.id === selectedEdgeId) ?? null;
+
+  const updateSelectedNode = (patch: Partial<FlowNode>) => {
+    if (!active || !selectedNode) return;
+    setActive({
+      ...active,
+      nodes: active.nodes.map((n) => (n.id === selectedNode.id ? { ...n, ...patch } : n)),
+    });
+  };
+
+  const updateNodeConfig = (key: string, val: unknown) => {
+    if (!selectedNode) return;
+    updateSelectedNode({
+      config: { ...selectedNode.config, [key]: val },
+    });
+  };
+
+  const deleteSelectedNode = () => {
+    if (!active || !selectedNode) return;
+    setActive({
+      ...active,
+      nodes: active.nodes.filter((n) => n.id !== selectedNode.id),
+      edges: active.edges.filter(
+        (e) => e.source !== selectedNode.id && e.target !== selectedNode.id,
+      ),
+    });
+    setSelectedNodeId(null);
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <h1>Visual Flow Designer (Kéo-thả DAG)</h1>
+        <div className="toolbar">
+          <select
+            style={{ width: 250 }}
+            value={active?.id ?? ""}
+            onChange={(e) => {
+              const found = flows.find((f) => f.id === e.target.value);
+              if (found) {
+                setActive(structuredClone(found));
+                setSelectedNodeId(null);
+                setSelectedEdgeId(null);
+              }
+            }}
+          >
+            {flows.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.name} ({f.id})
+              </option>
+            ))}
+          </select>
+          <button onClick={handleNewFlow}>+ Flow mới</button>
+          <button className="primary" onClick={handleSave}>
+            Lưu Flow
+          </button>
+          <button onClick={handleRunFlow}>Chạy Flow</button>
+          <button onClick={() => handleExport("json")}>Export JSON</button>
+          <button onClick={() => handleExport("yaml")}>Export YAML</button>
+          <button onClick={() => setIoModal({ mode: "import", text: "" })}>Import</button>
+          <button className="warn" onClick={handleResetOrDelete}>
+            Khôi phục / Xóa
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="alert-box" style={{ marginBottom: 10 }}>
+          {error}
+        </div>
+      )}
+      {statusMsg && (
+        <div className="warn-box" style={{ marginBottom: 10 }}>
+          {statusMsg}
+        </div>
+      )}
+
+      <div className="flow-workspace">
+        {/* Left Node Palette */}
+        <div className="flow-palette card">
+          <div className="section-title">6 Nhóm Node (Kéo hoặc Bấm)</div>
+          {PALETTE.map((item) => (
+            <div
+              key={item.kind}
+              className="palette-item"
+              draggable
+              onDragStart={(e) => e.dataTransfer.setData("application/x-flow-node-kind", item.kind)}
+              onClick={() => addNode(item.kind)}
+              style={{ borderLeft: `4px solid ${item.color}` }}
+            >
+              <div style={{ fontWeight: 600, fontSize: 13 }}>{item.title}</div>
+              <div style={{ fontSize: 11, color: "var(--muted)" }}>{item.defaultLabel}</div>
+            </div>
+          ))}
+          <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 10 }}>
+            <strong>Nối dây:</strong> Bấm chấm tròn phải (●) của node nguồn, rồi bấm chấm trái (○)
+            của node đích.
+          </div>
+          {connectFromId && (
+            <div className="warn-box" style={{ marginTop: 8, fontSize: 12 }}>
+              Đang nối từ <code>{connectFromId}</code> — chọn cổng vào (○) đích hoặc bấm lại để
+              hủy.
+            </div>
+          )}
+        </div>
+
+        {/* Center Interactive DAG Canvas */}
+        <div
+          ref={canvasRef}
+          className="flow-canvas"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={handleCanvasDrop}
+          onClick={() => {
+            setSelectedNodeId(null);
+            setSelectedEdgeId(null);
+            setConnectFromId(null);
+          }}
+        >
+          <svg className="flow-edges-svg" width="1600" height="900">
+            <defs>
+              <marker
+                id="flow-arrow"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+              </marker>
+            </defs>
+            {active?.edges.map((ed) => {
+              const src = active.nodes.find((n) => n.id === ed.source);
+              const dst = active.nodes.find((n) => n.id === ed.target);
+              if (!src || !dst) return null;
+              const x1 = src.x + NODE_W;
+              const y1 = src.y + NODE_H / 2;
+              const x2 = dst.x;
+              const y2 = dst.y + NODE_H / 2;
+              const cx = Math.max(40, Math.abs(x2 - x1) * 0.5);
+              const pathD = `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2} ${y2}`;
+              const isSel = selectedEdgeId === ed.id;
+              return (
+                <g
+                  key={ed.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedEdgeId(ed.id);
+                    setSelectedNodeId(null);
+                  }}
+                  style={{ cursor: "pointer" }}
+                >
+                  <path
+                    d={pathD}
+                    fill="none"
+                    stroke={isSel ? "#2563eb" : "#64748b"}
+                    strokeWidth={isSel ? 3 : 2}
+                    markerEnd="url(#flow-arrow)"
+                  />
+                  {ed.condition && (
+                    <text
+                      x={(x1 + x2) / 2}
+                      y={(y1 + y2) / 2 - 6}
+                      textAnchor="middle"
+                      fontSize="11"
+                      fill="#0f172a"
+                    >
+                      {ed.condition}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+          </svg>
+
+          {active?.nodes.map((node) => {
+            const color = nodeColor(node.kind);
+            const isSel = selectedNodeId === node.id;
+            return (
+              <div
+                key={node.id}
+                className={`flow-node ${isSel ? "selected" : ""}`}
+                style={{ left: node.x, top: node.y, width: NODE_W, minHeight: NODE_H }}
+                onPointerDown={(e) => {
+                  if ((e.target as HTMLElement).classList.contains("flow-port")) return;
+                  e.stopPropagation();
+                  setSelectedNodeId(node.id);
+                  setSelectedEdgeId(null);
+                  dragRef.current = {
+                    nodeId: node.id,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    origX: node.x,
+                    origY: node.y,
+                  };
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flow-node-head" style={{ background: color }}>
+                  <span>{node.kind}</span>
+                  <span>{String(node.config?.server ?? "")}</span>
+                </div>
+                <div className="flow-node-body">
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{node.label}</div>
+                  {typeof node.config?.tool === "string" && node.config.tool && (
+                    <div style={{ fontSize: 11, color: "var(--muted)" }}>{node.config.tool}</div>
+                  )}
+                </div>
+                <div
+                  className="flow-port in"
+                  title="Cổng vào"
+                  onClick={(e) => handlePortClick(node.id, "in", e)}
+                />
+                <div
+                  className={`flow-port out ${connectFromId === node.id ? "active" : ""}`}
+                  title="Bấm để nối tới node tiếp theo"
+                  onClick={(e) => handlePortClick(node.id, "out", e)}
+                />
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Right Property Inspector */}
+        <div className="flow-inspector card">
+          <div className="section-title">Thuộc tính</div>
+          {selectedNode ? (
+            <div>
+              <div className="form-field">
+                <label>Nhãn Node</label>
+                <input
+                  type="text"
+                  value={selectedNode.label}
+                  onChange={(e) => updateSelectedNode({ label: e.target.value })}
+                />
+              </div>
+              <div className="form-field">
+                <label>Mô tả / Lệnh cho AI</label>
+                <textarea
+                  rows={3}
+                  value={String(selectedNode.config.description ?? "")}
+                  onChange={(e) => updateNodeConfig("description", e.target.value)}
+                />
+              </div>
+
+              {selectedNode.kind === "trigger" && (
+                <>
+                  <div className="form-field">
+                    <label>Loại Trigger</label>
+                    <select
+                      value={String(selectedNode.config.trigger_type ?? "manual")}
+                      onChange={(e) => updateNodeConfig("trigger_type", e.target.value)}
+                    >
+                      <option value="manual">Thủ công (Manual)</option>
+                      <option value="file_watcher">Theo dõi thư mục (File Watcher)</option>
+                      <option value="mail">Email mới (MailCraft)</option>
+                      <option value="cron">Định kỳ (Cron)</option>
+                    </select>
+                  </div>
+                  {selectedNode.config.trigger_type === "file_watcher" && (
+                    <div className="form-field">
+                      <label>Thư mục theo dõi</label>
+                      <input
+                        type="text"
+                        value={String(selectedNode.config.folder ?? "")}
+                        onChange={(e) => updateNodeConfig("folder", e.target.value)}
+                      />
+                    </div>
+                  )}
+                  {selectedNode.config.trigger_type === "cron" && (
+                    <div className="form-field">
+                      <label>Chu kỳ (giây)</label>
+                      <input
+                        type="number"
+                        min={10}
+                        value={Number(selectedNode.config.interval_secs ?? 3600)}
+                        onChange={(e) =>
+                          updateNodeConfig("interval_secs", Number(e.target.value) || 60)
+                        }
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {selectedNode.kind === "knowledge" && (
+                <>
+                  <div className="form-field">
+                    <label>Truy vấn Knowledge</label>
+                    <input
+                      type="text"
+                      value={String(selectedNode.config.query ?? "")}
+                      onChange={(e) => updateNodeConfig("query", e.target.value)}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>Nhãn phân loại (Tag)</label>
+                    <select
+                      value={String(selectedNode.config.tag ?? "SOP")}
+                      onChange={(e) => updateNodeConfig("tag", e.target.value)}
+                    >
+                      <option value="ALL">Tất cả</option>
+                      <option value="SOP">SOP</option>
+                      <option value="Policy">Policy</option>
+                      <option value="Template">Template</option>
+                      <option value="Pricing">Pricing</option>
+                      <option value="Technical Standard">Technical Standard</option>
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {(selectedNode.kind === "craft_action" ||
+                selectedNode.kind === "business_mcp_action" ||
+                selectedNode.kind === "human_gate") && (
+                <>
+                  <div className="form-field">
+                    <label>MCP Server</label>
+                    {selectedNode.kind === "business_mcp_action" && bizMcps.length > 0 ? (
+                      <select
+                        value={String(selectedNode.config.server ?? "")}
+                        onChange={(e) => updateNodeConfig("server", e.target.value)}
+                      >
+                        {bizMcps.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.displayName} ({m.id})
+                          </option>
+                        ))}
+                        {!bizMcps.some((m) => m.id === String(selectedNode.config.server ?? "")) && (
+                          <option value={String(selectedNode.config.server ?? "jira")}>
+                            {String(selectedNode.config.server ?? "jira")}
+                          </option>
+                        )}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={String(selectedNode.config.server ?? "")}
+                        onChange={(e) => updateNodeConfig("server", e.target.value)}
+                      />
+                    )}
+                  </div>
+                  <div className="form-field">
+                    <label>Tool ưu tiên (server__tool)</label>
+                    <input
+                      type="text"
+                      value={String(selectedNode.config.tool ?? "")}
+                      onChange={(e) => updateNodeConfig("tool", e.target.value)}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label>File kết quả kỳ vọng (nếu có)</label>
+                    <input
+                      type="text"
+                      placeholder="VD: quote_report.md"
+                      value={String(selectedNode.config.expected_output ?? "")}
+                      onChange={(e) => updateNodeConfig("expected_output", e.target.value)}
+                    />
+                  </div>
+                </>
+              )}
+
+              <button className="danger" style={{ width: "100%" }} onClick={deleteSelectedNode}>
+                Xóa Node này
+              </button>
+            </div>
+          ) : selectedEdge && active ? (
+            <div>
+              <div className="form-field">
+                <label>Điều kiện rẽ nhánh (tùy chọn)</label>
+                <input
+                  type="text"
+                  placeholder="VD: priority == high"
+                  value={selectedEdge.condition ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setActive({
+                      ...active,
+                      edges: active.edges.map((ed) =>
+                        ed.id === selectedEdge.id ? { ...ed, condition: val || null } : ed,
+                      ),
+                    });
+                  }}
+                />
+              </div>
+              <button
+                className="danger"
+                style={{ width: "100%" }}
+                onClick={() => {
+                  setActive({
+                    ...active,
+                    edges: active.edges.filter((ed) => ed.id !== selectedEdge.id),
+                  });
+                  setSelectedEdgeId(null);
+                }}
+              >
+                Xóa liên kết này
+              </button>
+            </div>
+          ) : active ? (
+            <div>
+              <div className="form-field">
+                <label>Tên Flow</label>
+                <input
+                  type="text"
+                  value={active.name}
+                  onChange={(e) => setActive({ ...active, name: e.target.value })}
+                />
+              </div>
+              <div className="form-field">
+                <label>Mô tả</label>
+                <textarea
+                  rows={3}
+                  value={active.description}
+                  onChange={(e) => setActive({ ...active, description: e.target.value })}
+                />
+              </div>
+              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={active.tainted_input}
+                  onChange={(e) => setActive({ ...active, tainted_input: e.target.checked })}
+                />
+                Đánh dấu dữ liệu ngoài (Untrusted Guard)
+              </label>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 12 }}>
+                Chọn một Node hoặc Đường nối trên canvas để chỉnh sửa chi tiết.
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {ioModal && (
+        <div className="palette-backdrop" onClick={() => setIoModal(null)}>
+          <div className="palette-box" style={{ width: "min(680px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ fontWeight: 700, marginBottom: 8 }}>
+              {ioModal.mode === "export" ? "Export Flow (JSON / YAML)" : "Import Flow (Dán JSON hoặc YAML)"}
+            </div>
+            <textarea
+              rows={14}
+              value={ioModal.text}
+              onChange={(e) => setIoModal({ ...ioModal, text: e.target.value })}
+              style={{ fontFamily: "monospace", fontSize: 12 }}
+            />
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
+              <button onClick={() => setIoModal(null)}>Đóng</button>
+              {ioModal.mode === "export" ? (
+                <button className="primary" onClick={handleSaveExportFile}>
+                  Sao chép / Lưu
+                </button>
+              ) : (
+                <button className="primary" onClick={handleImportSubmit}>
+                  Import & Lưu
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

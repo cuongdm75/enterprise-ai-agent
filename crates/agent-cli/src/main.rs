@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_flows::{FlowStore, compile_graph};
 use agent_harness::{CreateJobRequest, Harness};
 use agent_knowledge::KnowledgeStore;
 use agent_llm::ScriptedProvider;
 use agent_mcp::McpSupervisor;
 use agent_runtime::{
-    AgentRuntime, ProviderPurpose, build_provider, default_mcp_servers, load_config, ping_llm,
-    resolve_data_dir, save_config,
+    AgentRuntime, KeychainSecretResolver, ProviderPurpose, build_provider, default_mcp_servers,
+    load_config, ping_llm, resolve_data_dir, save_config,
 };
 use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus};
@@ -93,6 +94,22 @@ enum Commands {
         #[command(subcommand)]
         sub: AppsCmd,
     },
+    /// Manage Visual DAG Flows
+    Flows {
+        #[command(subcommand)]
+        sub: FlowsCmd,
+    },
+    /// Inspect and test MCP servers (including Business MCPs)
+    Mcp {
+        #[command(subcommand)]
+        sub: McpCmd,
+    },
+    /// Pause a running job
+    Pause { job_id: String },
+    /// Resume a paused job
+    Resume { job_id: String },
+    /// Cancel a job
+    Cancel { job_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -130,6 +147,32 @@ enum AppsCmd {
         manifest: PathBuf,
         app: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum FlowsCmd {
+    /// List available Visual DAG Flows
+    List,
+    /// Validate and compile a Flow JSON/YAML file
+    Validate { file: PathBuf },
+    /// Run a saved or built-in Flow by ID
+    Run {
+        flow_id: String,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long, value_enum, default_value = "scripted")]
+        llm: LlmMode,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCmd {
+    /// List configured MCP servers
+    List,
+    /// Test connection and list tools for an MCP server
+    Test { server: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -203,6 +246,23 @@ async fn main() -> Result<()> {
         Commands::Apps { sub } => match sub {
             AppsCmd::Install { manifest, app } => cmd_apps_install(&paths, &manifest, &app).await,
         },
+        Commands::Flows { sub } => match sub {
+            FlowsCmd::List => cmd_flows_list(&paths),
+            FlowsCmd::Validate { file } => cmd_flows_validate(&paths, &file),
+            FlowsCmd::Run {
+                flow_id,
+                input,
+                prompt,
+                llm,
+            } => cmd_flows_run(&paths, &flow_id, input.as_deref(), prompt.as_deref(), llm).await,
+        },
+        Commands::Mcp { sub } => match sub {
+            McpCmd::List => cmd_mcp_list(&paths),
+            McpCmd::Test { server } => cmd_mcp_test(&paths, &server).await,
+        },
+        Commands::Pause { job_id } => cmd_pause(&paths, &job_id),
+        Commands::Resume { job_id } => cmd_resume(&paths, &job_id).await,
+        Commands::Cancel { job_id } => cmd_cancel(&paths, &job_id),
     }
 }
 
@@ -601,5 +661,106 @@ async fn cmd_apps_install(paths: &DataPaths, manifest_path: &Path, app: &str) ->
         installed.version,
         installed.binary_path.display()
     );
+    Ok(())
+}
+
+fn cmd_flows_list(paths: &DataPaths) -> Result<()> {
+    let store = FlowStore::new(paths.flows_dir.clone());
+    for g in store.list_flows()? {
+        println!(
+            "{:24} | nodes={} | edges={} | {}",
+            g.id,
+            g.nodes.len(),
+            g.edges.len(),
+            g.name
+        );
+    }
+    Ok(())
+}
+
+fn cmd_flows_validate(paths: &DataPaths, file: &Path) -> Result<()> {
+    let store = FlowStore::new(paths.flows_dir.clone());
+    let raw = fs::read_to_string(file)?;
+    let graph = store.import_flow(&raw, None)?;
+    let compiled = compile_graph(&graph)?;
+    println!(
+        "Valid DAG `{}` ({}): {} steps, servers={:?}",
+        compiled.id,
+        compiled.name,
+        compiled.steps.len(),
+        compiled.servers
+    );
+    Ok(())
+}
+
+async fn cmd_flows_run(
+    paths: &DataPaths,
+    flow_id: &str,
+    input: Option<&Path>,
+    prompt: Option<&str>,
+    llm_mode: LlmMode,
+) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let job_id = rt.start_custom_flow(flow_id, input, prompt, Some(llm_mode.as_str()))?;
+    let res = rt.run(&job_id).await?;
+    rt.mcp_arc().shutdown_all().await;
+    println!("Job ID: {}", res.id);
+    println!("Status: {}", res.status.as_str());
+    println!("Steps: {}", res.step_count);
+    Ok(())
+}
+
+fn cmd_mcp_list(paths: &DataPaths) -> Result<()> {
+    let cfg = load_config(paths)?;
+    for (name, srv) in &cfg.mcp.servers {
+        println!(
+            "{:16} | {:?} | business={} | enabled={} | {:?}",
+            name,
+            srv.transport,
+            srv.is_business,
+            srv.enabled,
+            srv.url.as_deref().unwrap_or(&srv.command)
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_mcp_test(paths: &DataPaths, server: &str) -> Result<()> {
+    let cfg = load_config(paths)?;
+    let resolver = Arc::new(KeychainSecretResolver::default());
+    let sup = McpSupervisor::with_secret_resolver(
+        cfg.mcp.servers,
+        Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+        cfg.harness.max_active_tools,
+        resolver,
+    );
+    let tools = sup.discover_server_tools(server).await?;
+    println!("Discovered {} tools on `{server}`:", tools.len());
+    for t in tools {
+        println!("  - {server}__{}: {}", t.name, t.description);
+    }
+    sup.shutdown_all().await;
+    Ok(())
+}
+
+fn cmd_pause(paths: &DataPaths, job_id: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let job = rt.pause(job_id)?;
+    println!("Job {} -> {}", job.id, job.status.as_str());
+    Ok(())
+}
+
+async fn cmd_resume(paths: &DataPaths, job_id: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let job = rt.resume(job_id).await?;
+    rt.mcp_arc().shutdown_all().await;
+    println!("Job {} -> {}", job.id, job.status.as_str());
+    Ok(())
+}
+
+fn cmd_cancel(paths: &DataPaths, job_id: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let job = rt.cancel(job_id)?;
+    println!("Job {} -> {}", job.id, job.status.as_str());
     Ok(())
 }

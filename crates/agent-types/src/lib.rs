@@ -20,10 +20,12 @@ pub enum JobStatus {
     Queued,
     Planning,
     Executing,
+    Paused,
     WaitingApproval,
     Verifying,
     Completed,
     Failed,
+    Cancelled,
     RolledBack,
 }
 
@@ -33,10 +35,12 @@ impl JobStatus {
             Self::Queued => "queued",
             Self::Planning => "planning",
             Self::Executing => "executing",
+            Self::Paused => "paused",
             Self::WaitingApproval => "waiting_approval",
             Self::Verifying => "verifying",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
             Self::RolledBack => "rolled_back",
         }
     }
@@ -46,10 +50,12 @@ impl JobStatus {
             "queued" => Some(Self::Queued),
             "planning" => Some(Self::Planning),
             "executing" => Some(Self::Executing),
+            "paused" => Some(Self::Paused),
             "waiting_approval" => Some(Self::WaitingApproval),
             "verifying" => Some(Self::Verifying),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
             "rolled_back" => Some(Self::RolledBack),
             _ => None,
         }
@@ -62,6 +68,7 @@ pub enum PermissionTier {
     ReadOnly,
     DraftWrite,
     ExternalSideEffect,
+    Disabled,
 }
 
 impl PermissionTier {
@@ -70,6 +77,7 @@ impl PermissionTier {
             Self::ReadOnly => "ReadOnly",
             Self::DraftWrite => "DraftWrite",
             Self::ExternalSideEffect => "ExternalSideEffect",
+            Self::Disabled => "Disabled",
         }
     }
 }
@@ -212,6 +220,8 @@ pub struct Message {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl Message {
@@ -222,6 +232,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_name: None,
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 
@@ -232,6 +243,18 @@ impl Message {
             tool_calls: Vec::new(),
             tool_name: None,
             tool_call_id: None,
+            images: Vec::new(),
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role: MessageRole::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: None,
+            tool_call_id: None,
+            images,
         }
     }
 
@@ -242,6 +265,7 @@ impl Message {
             tool_calls,
             tool_name: None,
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 
@@ -256,17 +280,157 @@ impl Message {
             tool_calls: Vec::new(),
             tool_name: Some(tool_name.into()),
             tool_call_id,
+            images: Vec::new(),
         }
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportKind {
+    #[default]
+    Stdio,
+    StreamableHttp,
+    Sse,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthKind {
+    #[default]
+    None,
+    ApiKey,
+    Bearer,
+    OAuth2Pkce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthConfig {
+    pub auth_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
+    #[serde(default)]
+    pub transport: McpTransportKind,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub auth_kind: McpAuthKind,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub oauth: Option<OAuthConfig>,
+    #[serde(default)]
+    pub is_business: bool,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            transport: McpTransportKind::Stdio,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            auth_kind: McpAuthKind::None,
+            auth_header: None,
+            secret_key: None,
+            oauth: None,
+            is_business: false,
+            display_name: None,
+            enabled: true,
+        }
+    }
+}
+
+impl McpServerConfig {
+    pub fn stdio(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            transport: McpTransportKind::Stdio,
+            command: command.into(),
+            args,
+            ..Default::default()
+        }
+    }
+
+    pub fn http(url: impl Into<String>, auth_kind: McpAuthKind) -> Self {
+        Self {
+            transport: McpTransportKind::StreamableHttp,
+            url: Some(url.into()),
+            auth_kind,
+            is_business: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowNodeKind {
+    Trigger,
+    Knowledge,
+    CraftAction,
+    BusinessMcpAction,
+    LogicAi,
+    HumanGate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowNode {
+    pub id: String,
+    pub kind: FlowNodeKind,
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowEdge {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub condition: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowGraph {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub tainted_input: bool,
+    pub nodes: Vec<FlowNode>,
+    pub edges: Vec<FlowEdge>,
+    #[serde(default)]
+    pub tool_tiers: BTreeMap<String, PermissionTier>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +549,10 @@ pub struct HarnessConfig {
     pub mcp_call_timeout_secs: u64,
     #[serde(default = "default_mcp_idle")]
     pub mcp_idle_shutdown_secs: u64,
+    #[serde(default = "default_true")]
+    pub enable_visual_verifier: bool,
+    #[serde(default)]
+    pub vision_model: Option<String>,
 }
 
 fn default_max_steps() -> usize {
@@ -415,6 +583,8 @@ impl Default for HarnessConfig {
             loop_repeat_threshold: default_loop_threshold(),
             mcp_call_timeout_secs: default_mcp_timeout(),
             mcp_idle_shutdown_secs: default_mcp_idle(),
+            enable_visual_verifier: true,
+            vision_model: None,
         }
     }
 }
@@ -440,6 +610,7 @@ pub struct DataPaths {
     pub scratch_dir: PathBuf,
     pub apps_dir: PathBuf,
     pub workspaces_dir: PathBuf,
+    pub flows_dir: PathBuf,
     pub config_path: PathBuf,
 }
 
@@ -452,6 +623,7 @@ impl DataPaths {
             scratch_dir: root.join("scratch"),
             apps_dir: root.join("apps"),
             workspaces_dir: root.join("workspaces"),
+            flows_dir: root.join("flows"),
             config_path: root.join("config.toml"),
             root,
         }
@@ -464,6 +636,7 @@ impl DataPaths {
         std::fs::create_dir_all(&self.scratch_dir)?;
         std::fs::create_dir_all(&self.apps_dir)?;
         std::fs::create_dir_all(&self.workspaces_dir)?;
+        std::fs::create_dir_all(&self.flows_dir)?;
         Ok(())
     }
 }

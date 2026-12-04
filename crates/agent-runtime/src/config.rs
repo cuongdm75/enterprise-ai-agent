@@ -34,6 +34,11 @@ pub fn repair_mcp_servers(apps_dir: &Path, servers: &mut BTreeMap<String, McpSer
     let mock_cmd = resolve_mock_craft_mcp();
 
     for app in ["pdf", "grid", "word", "mail"] {
+        if let Some(existing) = servers.get(app)
+            && existing.is_business
+        {
+            continue;
+        }
         if let Ok(Some(installed)) = installer.resolve_mcp_command(app) {
             servers.insert(app.to_string(), installed);
             continue;
@@ -42,11 +47,10 @@ pub fn repair_mcp_servers(apps_dir: &Path, servers: &mut BTreeMap<String, McpSer
             None => {
                 servers.insert(
                     app.to_string(),
-                    McpServerConfig {
-                        command: mock_cmd.clone(),
-                        args: vec!["--app".to_string(), app.to_string()],
-                        env: BTreeMap::new(),
-                    },
+                    McpServerConfig::stdio(
+                        mock_cmd.clone(),
+                        vec!["--app".to_string(), app.to_string()],
+                    ),
                 );
             }
             Some(entry) => {

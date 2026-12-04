@@ -1,10 +1,15 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum AppKind {
@@ -12,6 +17,8 @@ enum AppKind {
     Grid,
     Word,
     Mail,
+    Jira,
+    Erp,
 }
 
 impl AppKind {
@@ -21,15 +28,23 @@ impl AppKind {
             Self::Grid => "grid",
             Self::Word => "word",
             Self::Mail => "mail",
+            Self::Jira => "jira",
+            Self::Erp => "erp",
         }
     }
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "mock-craft-mcp", about = "Mock Craft MCP server for M1 testing")]
+#[command(name = "mock-craft-mcp", about = "Mock Craft & Business MCP server")]
 struct Args {
     #[arg(long, value_enum)]
     app: AppKind,
+    #[arg(long, help = "Bind HTTP/SSE MCP server on host:port instead of stdio")]
+    http_bind: Option<String>,
+    #[arg(long, help = "Require Bearer or X-API-Key token on HTTP requests")]
+    api_key: Option<String>,
+    #[arg(long, help = "Always frame HTTP MCP responses as text/event-stream SSE")]
+    sse: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,8 +58,57 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+#[derive(Debug)]
+struct MockState {
+    issues: Vec<Value>,
+    next_issue_num: usize,
+}
+
+impl Default for MockState {
+    fn default() -> Self {
+        Self {
+            issues: vec![
+                json!({
+                    "key": "PROJ-101",
+                    "project": "PROJ",
+                    "summary": "Yêu cầu báo giá máy chủ Q4 - ABC Corp",
+                    "assignee": "Nguyễn Văn An",
+                    "priority": "high",
+                    "status": "In Progress"
+                }),
+                json!({
+                    "key": "PROJ-102",
+                    "project": "PROJ",
+                    "summary": "Kiểm tra đối soát hóa đơn tháng 12",
+                    "assignee": "Trần Thị Bình",
+                    "priority": "normal",
+                    "status": "Open"
+                }),
+            ],
+            next_issue_num: 103,
+        }
+    }
+}
+
 fn main() {
     let args = Args::parse();
+    let state = Arc::new(Mutex::new(MockState::default()));
+
+    if let Some(bind_addr) = args.http_bind.clone() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+        rt.block_on(run_http_server(
+            args.app,
+            &bind_addr,
+            args.api_key,
+            args.sse,
+            state,
+        ));
+        return;
+    }
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -73,78 +137,308 @@ fn main() {
             }
         };
 
-        // Notifications have no id and expect no response.
-        let Some(id) = req.id else {
+        let Some(resp) = dispatch_rpc_blocking(args.app, req, &state) else {
             continue;
-        };
-
-        let resp = match req.method.as_str() {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": format!("mock-{}-craft", args.app.as_str()),
-                        "version": "0.1.0"
-                    }
-                }
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": tools_for_app(args.app)
-                }
-            }),
-            "tools/call" => {
-                maybe_crash_once(args.app);
-                let name = req
-                    .params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let arguments = req
-                    .params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-
-                match handle_tool_call(args.app, name, &arguments) {
-                    Ok(payload) => {
-                        let text = serde_json::to_string(&payload).unwrap_or_default();
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": text }],
-                                "structuredContent": payload,
-                                "isError": false
-                            }
-                        })
-                    }
-                    Err(msg) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": msg }],
-                            "isError": true
-                        }
-                    }),
-                }
-            }
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {other}") }
-            }),
         };
 
         if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
             break;
         }
     }
+}
+
+fn dispatch_rpc_blocking(
+    app: AppKind,
+    req: JsonRpcRequest,
+    state: &Arc<Mutex<MockState>>,
+) -> Option<Value> {
+    let id = req.id?;
+    let resp = match req.method.as_str() {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": format!("mock-{}-mcp", app.as_str()),
+                    "version": "0.3.0"
+                }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": tools_for_app(app)
+            }
+        }),
+        "tools/call" => {
+            maybe_crash_once(app);
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let arguments = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let mut guard = state.blocking_lock();
+            match handle_tool_call(app, name, &arguments, &mut guard) {
+                Ok(payload) => {
+                    let text = serde_json::to_string(&payload).unwrap_or_default();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": payload,
+                            "isError": false
+                        }
+                    })
+                }
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        }),
+    };
+    Some(resp)
+}
+
+async fn dispatch_rpc_async(
+    app: AppKind,
+    req: JsonRpcRequest,
+    state: &Arc<Mutex<MockState>>,
+) -> Option<Value> {
+    let id = req.id?;
+    let resp = match req.method.as_str() {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": format!("mock-{}-mcp", app.as_str()),
+                    "version": "0.3.0"
+                }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": tools_for_app(app)
+            }
+        }),
+        "tools/call" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let arguments = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let mut guard = state.lock().await;
+            match handle_tool_call(app, name, &arguments, &mut guard) {
+                Ok(payload) => {
+                    let text = serde_json::to_string(&payload).unwrap_or_default();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": payload,
+                            "isError": false
+                        }
+                    })
+                }
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        }),
+    };
+    Some(resp)
+}
+
+async fn run_http_server(
+    app: AppKind,
+    bind_addr: &str,
+    api_key: Option<String>,
+    force_sse: bool,
+    state: Arc<Mutex<MockState>>,
+) {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .expect("failed to bind HTTP MCP listener");
+    let local_addr = listener.local_addr().expect("failed to get local_addr");
+    println!("MOCK_MCP_LISTENING={local_addr}");
+    let _ = io::stdout().flush();
+
+    let api_key = api_key.map(Arc::new);
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let state = Arc::clone(&state);
+        let api_key = api_key.clone();
+        tokio::spawn(async move {
+            let _ = handle_http_conn(stream, app, api_key, force_sse, state).await;
+        });
+    }
+}
+
+async fn handle_http_conn(
+    stream: TcpStream,
+    app: AppKind,
+    api_key: Option<Arc<String>>,
+    force_sse: bool,
+    state: Arc<Mutex<MockState>>,
+) -> io::Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut buf_reader = BufReader::new(reader);
+
+    let mut request_line = String::new();
+    if buf_reader.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let method = parts.first().copied().unwrap_or("POST");
+    let path = parts.get(1).copied().unwrap_or("/");
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        if buf_reader.read_line(&mut line).await? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body_bytes = vec![0u8; content_len];
+    if content_len > 0 {
+        buf_reader.read_exact(&mut body_bytes).await?;
+    }
+
+    if let Some(expected) = api_key.as_deref() {
+        let bearer_ok = headers
+            .get("authorization")
+            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+            .is_some_and(|tok| tok.trim() == expected.as_str());
+        let x_api_ok = headers
+            .get("x-api-key")
+            .is_some_and(|tok| tok.trim() == expected.as_str());
+        if !bearer_ok && !x_api_ok {
+            let msg = r#"{"error":"Unauthorized: missing or invalid API key"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                msg.len(),
+                msg
+            );
+            writer.write_all(resp.as_bytes()).await?;
+            return Ok(());
+        }
+    }
+
+    if method == "GET" {
+        let endpoint = if path == "/" { "/mcp" } else { path };
+        let sse_body = format!("event: endpoint\ndata: {endpoint}\n\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        writer.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let req: JsonRpcRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("parse error: {e}") }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err.len(),
+                err
+            );
+            writer.write_all(resp.as_bytes()).await?;
+            return Ok(());
+        }
+    };
+
+    let Some(rpc_resp) = dispatch_rpc_async(app, req, &state).await else {
+        let resp = "HTTP/1.1 202 Accepted\r\nMcp-Session-Id: mock-session-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        writer.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    };
+
+    let json_text = rpc_resp.to_string();
+    let wants_sse = force_sse
+        || headers
+            .get("accept")
+            .is_some_and(|a| a.contains("text/event-stream") && !a.contains("application/json"));
+
+    if wants_sse {
+        let sse_body = format!("event: message\ndata: {json_text}\n\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: mock-session-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        writer.write_all(resp.as_bytes()).await?;
+    } else {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: mock-session-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_text.len(),
+            json_text
+        );
+        writer.write_all(resp.as_bytes()).await?;
+    }
+    Ok(())
 }
 
 fn maybe_crash_once(app: AppKind) {
@@ -161,7 +455,10 @@ fn maybe_crash_once(app: AppKind) {
             let _ = fs::create_dir_all(p);
         }
         let _ = fs::write(&marker, b"crashed");
-        eprintln!("mock-craft-mcp({}): simulated crash via MOCK_CRASH_ONCE", app.as_str());
+        eprintln!(
+            "mock-craft-mcp({}): simulated crash via MOCK_CRASH_ONCE",
+            app.as_str()
+        );
         std::process::exit(1);
     }
 }
@@ -278,10 +575,75 @@ fn tools_for_app(app: AppKind) -> Value {
                 }
             }
         ]),
+        AppKind::Jira | AppKind::Erp => json!([
+            {
+                "name": "search_issues",
+                "description": "Search issues or work orders in External Business MCP (Jira/ERP).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "get_issue",
+                "description": "Fetch full details of a Jira/ERP issue by key.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" }
+                    },
+                    "required": ["key"]
+                }
+            },
+            {
+                "name": "create_issue",
+                "description": "Create a new Jira/ERP ticket (Tier 3 ExternalSideEffect).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "assignee": { "type": "string" },
+                        "priority": { "type": "string" }
+                    },
+                    "required": ["project", "summary"]
+                }
+            },
+            {
+                "name": "update_status",
+                "description": "Update status of an existing Jira/ERP ticket (Tier 3 ExternalSideEffect).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "status": { "type": "string" }
+                    },
+                    "required": ["key", "status"]
+                }
+            },
+            {
+                "name": "delete_issue",
+                "description": "Delete a Jira/ERP ticket permanently (Tier 3 ExternalSideEffect).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" }
+                    },
+                    "required": ["key"]
+                }
+            }
+        ]),
     }
 }
 
-fn handle_tool_call(app: AppKind, name: &str, args: &Value) -> Result<Value, String> {
+fn handle_tool_call(
+    app: AppKind,
+    name: &str,
+    args: &Value,
+    state: &mut MockState,
+) -> Result<Value, String> {
     match (app, name) {
         (AppKind::Pdf, "extract_tables") => {
             let path = args
@@ -455,6 +817,102 @@ fn handle_tool_call(app: AppKind, name: &str, args: &Value) -> Result<Value, Str
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing `subject`".to_string())?;
             Ok(json!({ "sent": true, "to": to, "subject": subject }))
+        }
+        (AppKind::Jira | AppKind::Erp, "search_issues") => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let matches: Vec<Value> = state
+                .issues
+                .iter()
+                .filter(|item| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    item.to_string().to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect();
+            Ok(json!({ "total": matches.len(), "issues": matches }))
+        }
+        (AppKind::Jira | AppKind::Erp, "get_issue") => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `key` argument".to_string())?;
+            state
+                .issues
+                .iter()
+                .find(|i| i.get("key").and_then(|v| v.as_str()) == Some(key))
+                .cloned()
+                .ok_or_else(|| format!("issue `{key}` not found"))
+        }
+        (AppKind::Jira | AppKind::Erp, "create_issue") => {
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PROJ");
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `summary` argument".to_string())?;
+            let assignee = args
+                .get("assignee")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unassigned");
+            let priority = args
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .unwrap_or("normal");
+
+            let num = state.next_issue_num;
+            state.next_issue_num += 1;
+            let key = format!("{project}-{num}");
+            let created = json!({
+                "key": key,
+                "project": project,
+                "summary": summary,
+                "assignee": assignee,
+                "priority": priority,
+                "status": "Open"
+            });
+            state.issues.push(created.clone());
+            Ok(json!({ "created": true, "issue": created }))
+        }
+        (AppKind::Jira | AppKind::Erp, "update_status") => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `key` argument".to_string())?;
+            let status = args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `status` argument".to_string())?;
+            let issue = state
+                .issues
+                .iter_mut()
+                .find(|i| i.get("key").and_then(|v| v.as_str()) == Some(key))
+                .ok_or_else(|| format!("issue `{key}` not found"))?;
+            if let Some(obj) = issue.as_object_mut() {
+                obj.insert("status".to_string(), json!(status));
+            }
+            Ok(json!({ "updated": true, "issue": issue.clone() }))
+        }
+        (AppKind::Jira | AppKind::Erp, "delete_issue") => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `key` argument".to_string())?;
+            let before = state.issues.len();
+            state
+                .issues
+                .retain(|i| i.get("key").and_then(|v| v.as_str()) != Some(key));
+            if state.issues.len() == before {
+                return Err(format!("issue `{key}` not found"));
+            }
+            Ok(json!({ "deleted": true, "key": key }))
         }
         _ => Err(format!("unknown tool `{name}` for app `{}`", app.as_str())),
     }

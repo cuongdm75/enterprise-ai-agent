@@ -12,6 +12,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "agent-cli"
 version = "0.1.0"
 dependencies = [
+ "agent-flows",
  "agent-harness",
  "agent-knowledge",
  "agent-llm",
@@ -31,6 +32,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-flows"
+version = "0.1.0"
+dependencies = [
+ "agent-types",
+ "chrono",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "agent-harness"
 version = "0.1.0"
 dependencies = [
@@ -39,7 +54,9 @@ dependencies = [
  "agent-mcp",
  "agent-storage",
  "agent-types",
+ "base64 0.22.1",
  "chrono",
+ "png",
  "serde",
  "serde_json",
  "tempfile",
@@ -81,18 +98,24 @@ version = "0.1.0"
 dependencies = [
  "agent-types",
  "async-trait",
+ "base64 0.22.1",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
 name = "agent-runtime"
 version = "0.1.0"
 dependencies = [
+ "agent-flows",
  "agent-harness",
  "agent-knowledge",
  "agent-llm",
@@ -100,6 +123,7 @@ dependencies = [
  "agent-storage",
  "agent-types",
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "craft-installer",
  "directories",
@@ -1231,8 +1255,9 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enterprise-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "agent-flows",
  "agent-knowledge",
  "agent-llm",
  "agent-runtime",
@@ -2600,6 +2625,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3850,6 +3876,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "serialize-to-javascript"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4909,6 +4948,12 @@ name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

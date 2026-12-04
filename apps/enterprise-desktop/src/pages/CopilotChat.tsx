@@ -3,9 +3,10 @@ import { api, ChatMessageItem, JobDetailDto } from "../api";
 
 interface Props {
   initialJobId?: string | null;
+  onOpenFlow?: (flowId: string) => void;
 }
 
-export default function CopilotChat({ initialJobId }: Props) {
+export default function CopilotChat({ initialJobId, onOpenFlow }: Props) {
   const [input, setInput] = useState("");
   const [activeJobId, setActiveJobId] = useState<string | null>(initialJobId ?? null);
   const [detail, setDetail] = useState<JobDetailDto | null>(null);
@@ -35,7 +36,9 @@ export default function CopilotChat({ initialJobId }: Props) {
     const timer = setInterval(() => {
       if (
         detail &&
-        ["completed", "failed", "rolled_back", "waiting_approval"].includes(detail.job.status) &&
+        ["completed", "failed", "cancelled", "rolled_back", "waiting_approval"].includes(
+          detail.job.status,
+        ) &&
         detail.job.id === activeJobId
       ) {
         return;
@@ -64,6 +67,19 @@ export default function CopilotChat({ initialJobId }: Props) {
     }
   };
 
+  const handleSaveAsFlow = async () => {
+    if (!detail) return;
+    setError(null);
+    try {
+      const flow = await api.convertJobToFlow(detail.job.id);
+      if (onOpenFlow) {
+        onOpenFlow(flow.id);
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   let messages: ChatMessageItem[] = [];
   if (detail?.job.messages_json) {
     try {
@@ -80,7 +96,12 @@ export default function CopilotChat({ initialJobId }: Props) {
     <div className="chat-box">
       <div className="page-header" style={{ marginBottom: 4 }}>
         <h1>Copilot Chat</h1>
-        {detail && <span className="badge primary">Trạng thái: {detail.job.status}</span>}
+        <div className="toolbar">
+          {detail && <span className="badge primary">Trạng thái: {detail.job.status}</span>}
+          {detail && detail.job.status === "completed" && (
+            <button onClick={handleSaveAsFlow}>Lưu thành Flow mẫu</button>
+          )}
+        </div>
       </div>
 
       {error && <div className="alert-box">{error}</div>}

@@ -4,7 +4,9 @@ pub mod loop_detector;
 pub mod policy;
 pub mod trace;
 pub mod verifier;
+pub mod visual_verifier;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use agent_mcp::{McpCallResult, McpError, McpSupervisor};
 use agent_storage::{Storage, StorageError, normalize_absolute_path};
 use agent_types::{
     AppConfig, Approval, ApprovalDecision, DataPaths, FlowDefinition, HarnessConfig, Job,
-    JobStatus, Message, MessageRole, Step,
+    JobStatus, Message, MessageRole, PermissionTier, Step,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -27,6 +29,7 @@ use crate::loop_detector::LoopDetector;
 use crate::policy::{PolicyDecision, PolicyEngine, extract_and_validate_paths};
 use crate::trace::append_trace;
 use crate::verifier::verify_files;
+use crate::visual_verifier::verify_visual;
 
 const PAYLOAD_OFFLOAD_BYTES: usize = 8192;
 
@@ -70,7 +73,8 @@ pub struct Harness {
     llm: Arc<dyn LlmProvider>,
     paths: DataPaths,
     config: HarnessConfig,
-    global_tool_tiers: std::collections::BTreeMap<String, agent_types::PermissionTier>,
+    global_tool_tiers: std::collections::BTreeMap<String, PermissionTier>,
+    business_servers: BTreeSet<String>,
 }
 
 impl Harness {
@@ -82,6 +86,13 @@ impl Harness {
         paths: DataPaths,
         app_config: &AppConfig,
     ) -> Self {
+        let business_servers = app_config
+            .mcp
+            .servers
+            .iter()
+            .filter(|(_, c)| c.is_business)
+            .map(|(k, _)| k.clone())
+            .collect();
         Self {
             storage,
             knowledge,
@@ -90,6 +101,7 @@ impl Harness {
             paths,
             config: app_config.harness.clone(),
             global_tool_tiers: app_config.policy.tool_tiers.clone(),
+            business_servers,
         }
     }
 
@@ -203,7 +215,12 @@ impl Harness {
         let mut job = self.storage.get_job(job_id)?;
         if matches!(
             job.status,
-            JobStatus::Completed | JobStatus::Failed | JobStatus::RolledBack | JobStatus::WaitingApproval
+            JobStatus::Completed
+                | JobStatus::Failed
+                | JobStatus::Cancelled
+                | JobStatus::Paused
+                | JobStatus::RolledBack
+                | JobStatus::WaitingApproval
         ) {
             return Ok(job);
         }
@@ -238,10 +255,23 @@ impl Harness {
         let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
 
         let flow_tiers = flow.map(|f| f.tool_tiers.clone()).unwrap_or_default();
-        let policy = PolicyEngine::new(self.global_tool_tiers.clone(), flow_tiers);
+        let policy = PolicyEngine::with_business_servers(
+            self.global_tool_tiers.clone(),
+            flow_tiers,
+            self.business_servers.clone(),
+        );
+        tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
         let mut loop_detector = LoopDetector::new(self.config.loop_repeat_threshold);
 
         loop {
+            let live = self.storage.get_job(&job.id)?;
+            if matches!(live.status, JobStatus::Paused | JobStatus::Cancelled) {
+                job.status = live.status;
+                job.messages_json = serde_json::to_string(&messages)?;
+                self.storage.update_job(&job)?;
+                return Ok(job);
+            }
+
             let _ = self
                 .mcp
                 .shutdown_idle(Duration::from_secs(self.config.mcp_idle_shutdown_secs))
@@ -287,7 +317,33 @@ impl Harness {
                     .into_iter()
                     .map(|s| s.file_path)
                     .collect();
-                let issues = verify_files(&touched_files);
+                let mut issues = verify_files(&touched_files);
+
+                if self.config.enable_visual_verifier && !touched_files.is_empty() {
+                    let vision_opt = if self.config.vision_model.is_some()
+                        && !self.llm.model_name().starts_with("scripted")
+                    {
+                        Some(self.llm.as_ref())
+                    } else {
+                        None
+                    };
+                    let vis = verify_visual(
+                        Path::new(&job.workspace),
+                        &touched_files,
+                        vision_opt,
+                        self.config.vision_model.is_some(),
+                    )
+                    .await;
+                    if !vis.previews.is_empty() {
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "visual_preview_rendered",
+                            json!({ "previews": vis.previews }),
+                        )?;
+                    }
+                    issues.extend(vis.issues);
+                }
 
                 if issues.is_empty() {
                     job.status = JobStatus::Completed;
@@ -313,7 +369,7 @@ impl Harness {
 
                 if job.verify_attempts as usize >= self.config.max_verify_retries {
                     let msg = format!(
-                        "StructuralVerifier failed after {} retries: {}",
+                        "Verification failed after {} retries: {}",
                         self.config.max_verify_retries,
                         details.join("; ")
                     );
@@ -348,6 +404,14 @@ impl Harness {
             }
 
             for tc in &resp.tool_calls {
+                let live = self.storage.get_job(&job.id)?;
+                if matches!(live.status, JobStatus::Paused | JobStatus::Cancelled) {
+                    job.status = live.status;
+                    job.messages_json = serde_json::to_string(&messages)?;
+                    self.storage.update_job(&job)?;
+                    return Ok(job);
+                }
+
                 job.step_count += 1;
                 let step_no = job.step_count;
                 let step_id = Uuid::new_v4().to_string();
@@ -389,6 +453,38 @@ impl Harness {
                         ));
                         if let Some(reason) = loop_detector.record(&tc.name, &tc.arguments, true) {
                             return self.fail_job(job, messages, reason);
+                        }
+                        continue;
+                    }
+                    Ok((PolicyDecision::Denied { reason }, _)) => {
+                        let latency = started.elapsed().as_millis() as i64;
+                        self.storage.insert_step(&Step {
+                            id: step_id,
+                            job_id: job.id.clone(),
+                            step_no,
+                            phase: "executing".to_string(),
+                            tool_name: Some(tc.name.clone()),
+                            args_json: Some(tc.arguments.to_string()),
+                            result_ref: Some(reason.clone()),
+                            status: "policy_denied".to_string(),
+                            latency_ms: latency,
+                            created_at: Utc::now(),
+                        })?;
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "policy_denied",
+                            json!({ "step_no": step_no, "tool": tc.name, "reason": reason }),
+                        )?;
+                        messages.push(Message::tool_result(
+                            &tc.name,
+                            tc.id.clone(),
+                            format!("ERROR: {reason}"),
+                        ));
+                        if let Some(loop_reason) =
+                            loop_detector.record(&tc.name, &tc.arguments, true)
+                        {
+                            return self.fail_job(job, messages, loop_reason);
                         }
                         continue;
                     }
@@ -691,6 +787,64 @@ impl Harness {
             json!({ "restored_files": restored }),
         )?;
         Ok(restored)
+    }
+
+    pub fn pause_job(&self, job_id: &str) -> Result<Job> {
+        let mut job = self.storage.get_job(job_id)?;
+        if matches!(
+            job.status,
+            JobStatus::Queued | JobStatus::Planning | JobStatus::Executing | JobStatus::Verifying
+        ) {
+            job.status = JobStatus::Paused;
+            self.storage.update_job(&job)?;
+            append_trace(&self.paths.traces_dir, &job.id, "job_paused", json!({}))?;
+        }
+        Ok(job)
+    }
+
+    pub async fn resume_job(&self, job_id: &str, flow: Option<&FlowDefinition>) -> Result<Job> {
+        let mut job = self.storage.get_job(job_id)?;
+        if job.status == JobStatus::Paused {
+            job.status = JobStatus::Executing;
+            self.storage.update_job(&job)?;
+            append_trace(&self.paths.traces_dir, &job.id, "job_resumed", json!({}))?;
+        }
+        self.run_job(job_id, flow).await
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Result<Job> {
+        let mut job = self.storage.get_job(job_id)?;
+        if !matches!(
+            job.status,
+            JobStatus::Completed | JobStatus::RolledBack | JobStatus::Cancelled
+        ) {
+            if let Some(pending) = self.storage.get_pending_approval(job_id)? {
+                self.storage.decide_approval(
+                    &pending.id,
+                    ApprovalDecision::Rejected,
+                    Some("Cancelled by user".to_string()),
+                )?;
+            }
+            job.status = JobStatus::Cancelled;
+            self.storage.update_job(&job)?;
+            let _ = self
+                .storage
+                .set_task_status_for_job(job_id, "proposed", "cancelled");
+            append_trace(&self.paths.traces_dir, &job.id, "job_cancelled", json!({}))?;
+        }
+        Ok(job)
+    }
+
+    pub async fn retry_job(&self, job_id: &str, flow: Option<&FlowDefinition>) -> Result<Job> {
+        let mut job = self.storage.get_job(job_id)?;
+        if matches!(job.status, JobStatus::Failed | JobStatus::Cancelled) {
+            job.status = JobStatus::Executing;
+            job.last_error = None;
+            job.verify_attempts = 0;
+            self.storage.update_job(&job)?;
+            append_trace(&self.paths.traces_dir, &job.id, "job_retried", json!({}))?;
+        }
+        self.run_job(job_id, flow).await
     }
 
     fn fail_job(&self, mut job: Job, messages: Vec<Message>, reason: String) -> Result<Job> {

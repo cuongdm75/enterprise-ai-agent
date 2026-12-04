@@ -1,11 +1,16 @@
+pub mod auth;
+pub mod http;
+
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use agent_types::{McpServerConfig, ToolSpec};
+use agent_types::{McpServerConfig, McpTransportKind, ToolSpec};
 use async_trait::async_trait;
+use auth::{NoopSecretResolver, SecretResolver};
+use http::HttpMcpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -20,6 +25,8 @@ const MAX_CRASH_RESTARTS: usize = 2;
 pub enum McpError {
     #[error("unknown MCP server: {0}")]
     UnknownServer(String),
+    #[error("MCP server `{0}` is disabled")]
+    ServerDisabled(String),
     #[error("invalid namespaced tool name `{0}` (expected <server>__<tool>)")]
     InvalidToolName(String),
     #[error("failed to spawn MCP server `{server}`: {source}")]
@@ -33,6 +40,10 @@ pub enum McpError {
     Timeout(Duration),
     #[error("MCP protocol error: {0}")]
     Protocol(String),
+    #[error("MCP authentication error: {0}")]
+    Auth(String),
+    #[error("MCP HTTP transport error: {0}")]
+    Http(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -324,6 +335,7 @@ pub struct McpSupervisor {
     clients: Mutex<HashMap<String, ManagedClient>>,
     call_timeout: Duration,
     max_active_tools: usize,
+    secret_resolver: Arc<dyn SecretResolver>,
 }
 
 impl McpSupervisor {
@@ -332,12 +344,39 @@ impl McpSupervisor {
         call_timeout: Duration,
         max_active_tools: usize,
     ) -> Self {
+        Self::with_secret_resolver(
+            configs,
+            call_timeout,
+            max_active_tools,
+            Arc::new(NoopSecretResolver),
+        )
+    }
+
+    pub fn with_secret_resolver(
+        configs: BTreeMap<String, McpServerConfig>,
+        call_timeout: Duration,
+        max_active_tools: usize,
+        secret_resolver: Arc<dyn SecretResolver>,
+    ) -> Self {
         Self {
             configs,
             clients: Mutex::new(HashMap::new()),
             call_timeout,
             max_active_tools: max_active_tools.min(DEFAULT_MAX_ACTIVE_TOOLS),
+            secret_resolver,
         }
+    }
+
+    pub fn server_config(&self, server: &str) -> Option<&McpServerConfig> {
+        self.configs.get(server)
+    }
+
+    pub fn business_server_names(&self) -> Vec<String> {
+        self.configs
+            .iter()
+            .filter(|(_, c)| c.is_business)
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     async fn get_or_spawn(&self, server: &str) -> Result<Arc<dyn McpTransport>> {
@@ -358,8 +397,22 @@ impl McpSupervisor {
             .ok_or_else(|| McpError::UnknownServer(server.to_string()))?
             .clone();
 
-        let spawned: Arc<dyn McpTransport> =
-            Arc::new(StdioMcpClient::spawn(server, &cfg).await?);
+        if !cfg.enabled {
+            return Err(McpError::ServerDisabled(server.to_string()));
+        }
+
+        let spawned: Arc<dyn McpTransport> = match cfg.transport {
+            McpTransportKind::Stdio => Arc::new(StdioMcpClient::spawn(server, &cfg).await?),
+            McpTransportKind::StreamableHttp | McpTransportKind::Sse => Arc::new(
+                HttpMcpClient::connect(
+                    server,
+                    &cfg,
+                    Arc::clone(&self.secret_resolver),
+                    self.call_timeout,
+                )
+                .await?,
+            ),
+        };
 
         let mut guard = self.clients.lock().await;
         guard.insert(
@@ -370,6 +423,15 @@ impl McpSupervisor {
             },
         );
         Ok(spawned)
+    }
+
+    pub async fn discover_server_tools(&self, server: &str) -> Result<Vec<McpToolInfo>> {
+        self.drop_client(server).await;
+        let client = self.get_or_spawn(server).await?;
+        let tools = tokio::time::timeout(self.call_timeout, client.list_tools())
+            .await
+            .map_err(|_| McpError::Timeout(self.call_timeout))??;
+        Ok(tools)
     }
 
     async fn drop_client(&self, server: &str) {

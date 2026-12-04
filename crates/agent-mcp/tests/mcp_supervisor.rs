@@ -66,6 +66,7 @@ async fn supervisor_lists_tools_calls_and_restarts_after_crash() {
             command: bin.to_string_lossy().to_string(),
             args: vec!["--app".to_string(), "pdf".to_string()],
             env,
+            ..Default::default()
         },
     );
 

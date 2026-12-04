@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use agent_llm::{
     ChatRequest, LlmProvider, OllamaProvider, ProviderPingResult, ScriptedProvider,
-    scripted_chat_echo, scripted_mail_triage_responses, scripted_pdf_grid_word_responses,
-    scripted_resume_finish,
+    scripted_business_mcp_responses, scripted_chat_echo, scripted_mail_triage_responses,
+    scripted_pdf_grid_word_responses, scripted_resume_finish,
 };
 use agent_storage::secrets;
 use agent_types::{AppConfig, Message};
@@ -18,6 +18,9 @@ pub enum ProviderPurpose {
     MailTriage {
         message_json: Value,
         workspace: String,
+    },
+    BusinessFlow {
+        prompt: String,
     },
     Chat {
         prompt: String,
@@ -51,6 +54,7 @@ pub fn build_provider(
                 message_json,
                 workspace,
             } => scripted_mail_triage_responses(&message_json, &workspace),
+            ProviderPurpose::BusinessFlow { prompt } => scripted_business_mcp_responses(&prompt),
             ProviderPurpose::Chat { prompt } => scripted_chat_echo(&prompt),
             ProviderPurpose::ResumeFinish => scripted_resume_finish(),
         };

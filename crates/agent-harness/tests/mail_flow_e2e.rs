@@ -57,11 +57,10 @@ fn mock_servers_config(bin: &Path) -> BTreeMap<String, McpServerConfig> {
     for app in ["pdf", "grid", "word", "mail"] {
         map.insert(
             app.to_string(),
-            McpServerConfig {
-                command: bin.to_string_lossy().to_string(),
-                args: vec!["--app".to_string(), app.to_string()],
-                env: BTreeMap::new(),
-            },
+            McpServerConfig::stdio(
+                bin.to_string_lossy().to_string(),
+                vec!["--app".to_string(), app.to_string()],
+            ),
         );
     }
     map

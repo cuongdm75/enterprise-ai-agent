@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { api, SetupStateDto } from "./api";
 import AppManager from "./pages/AppManager";
+import BusinessMcps from "./pages/BusinessMcps";
 import ControlBoard from "./pages/ControlBoard";
 import CopilotChat from "./pages/CopilotChat";
+import FlowDesigner from "./pages/FlowDesigner";
 import KnowledgePage from "./pages/KnowledgePage";
 import Settings from "./pages/Settings";
 import SetupWizard from "./pages/SetupWizard";
 
-type TabKey = "board" | "chat" | "knowledge" | "apps" | "settings";
+type TabKey = "board" | "flows" | "chat" | "knowledge" | "business_mcps" | "apps" | "settings";
 
 export default function App() {
   const [setupState, setSetupState] = useState<SetupStateDto | null>(null);
@@ -15,6 +17,7 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [chatJobId, setChatJobId] = useState<string | null>(null);
+  const [flowIdToOpen, setFlowIdToOpen] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadSetup = async () => {
@@ -73,7 +76,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           Enterprise AI Agent
-          <small>v0.2.0 • User-Space</small>
+          <small>v0.3.0 • User-Space</small>
         </div>
 
         <button
@@ -81,6 +84,12 @@ export default function App() {
           onClick={() => setTab("board")}
         >
           Control Board
+        </button>
+        <button
+          className={`nav-item ${tab === "flows" ? "active" : ""}`}
+          onClick={() => setTab("flows")}
+        >
+          Flow Designer
         </button>
         <button
           className={`nav-item ${tab === "chat" ? "active" : ""}`}
@@ -93,6 +102,12 @@ export default function App() {
           onClick={() => setTab("knowledge")}
         >
           Source of Knowledge
+        </button>
+        <button
+          className={`nav-item ${tab === "business_mcps" ? "active" : ""}`}
+          onClick={() => setTab("business_mcps")}
+        >
+          Business MCPs
         </button>
         <button
           className={`nav-item ${tab === "apps" ? "active" : ""}`}
@@ -115,8 +130,23 @@ export default function App() {
 
       <main className="main-area">
         {tab === "board" && <ControlBoard />}
-        {tab === "chat" && <CopilotChat initialJobId={chatJobId} />}
+        {tab === "flows" && (
+          <FlowDesigner
+            initialFlowId={flowIdToOpen}
+            onFlowStarted={() => setTab("board")}
+          />
+        )}
+        {tab === "chat" && (
+          <CopilotChat
+            initialJobId={chatJobId}
+            onOpenFlow={(flowId) => {
+              setFlowIdToOpen(flowId);
+              setTab("flows");
+            }}
+          />
+        )}
         {tab === "knowledge" && <KnowledgePage />}
+        {tab === "business_mcps" && <BusinessMcps />}
         {tab === "apps" && <AppManager />}
         {tab === "settings" && <Settings />}
       </main>

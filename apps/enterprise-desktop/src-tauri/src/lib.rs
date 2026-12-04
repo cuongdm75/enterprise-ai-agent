@@ -5,9 +5,14 @@ use std::time::Duration;
 
 use agent_runtime::AgentRuntime;
 use commands::{
-    approve_job, assign_task, chat_send, check_mail, complete_setup, get_job_detail, get_settings,
-    get_setup_state, install_app, knowledge_index, knowledge_search, list_apps, list_jobs,
-    list_roles, llm_ping, reject_job, rollback_job, save_settings, spawn_job_run, start_flow1,
+    approve_job, assign_task, cancel_job, chat_send, check_mail, complete_setup,
+    convert_job_to_flow, delete_business_mcp, delete_flow, export_flow, get_flow,
+    get_job_detail, get_settings, get_setup_state, import_flow, install_app,
+    knowledge_index, knowledge_index_tagged, knowledge_search, knowledge_search_tagged,
+    list_apps, list_business_mcps, list_flows, list_jobs, list_roles, llm_ping, pause_job,
+    reject_job, resume_job, retry_job, rollback_job, save_business_mcp, save_flow,
+    save_settings, set_tool_policy, spawn_job_run, start_demo_business_mcp, start_flow,
+    start_flow1, test_business_mcp,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -48,6 +53,22 @@ pub fn run() {
                     }
                 }
             });
+            let app_handle2 = app.handle().clone();
+            let rt_triggers = Arc::clone(&runtime);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let cfg = rt_triggers.config_snapshot();
+                    if !cfg.setup.completed {
+                        continue;
+                    }
+                    if let Ok(new_ids) = rt_triggers.tick_flow_triggers() {
+                        for jid in new_ids {
+                            spawn_job_run(app_handle2.clone(), Arc::clone(&rt_triggers), jid);
+                        }
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -68,6 +89,26 @@ pub fn run() {
             assign_task,
             knowledge_index,
             knowledge_search,
+            knowledge_index_tagged,
+            knowledge_search_tagged,
+            pause_job,
+            resume_job,
+            cancel_job,
+            retry_job,
+            list_flows,
+            get_flow,
+            save_flow,
+            delete_flow,
+            export_flow,
+            import_flow,
+            start_flow,
+            convert_job_to_flow,
+            list_business_mcps,
+            save_business_mcp,
+            delete_business_mcp,
+            test_business_mcp,
+            set_tool_policy,
+            start_demo_business_mcp,
             get_settings,
             save_settings,
         ])

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use agent_storage::normalize_absolute_path;
@@ -11,6 +11,7 @@ pub const PATH_ARG_KEYS: &[&str] = &["path", "output", "file", "table_path"];
 pub struct PolicyEngine {
     global_tiers: BTreeMap<String, PermissionTier>,
     flow_tiers: BTreeMap<String, PermissionTier>,
+    business_servers: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum PolicyDecision {
     Allow,
     SnapshotThenAllow { paths: Vec<PathBuf> },
     RequireApproval { reason: String, tainted_guard: bool },
+    Denied { reason: String },
 }
 
 impl PolicyEngine {
@@ -28,6 +30,19 @@ impl PolicyEngine {
         Self {
             global_tiers,
             flow_tiers,
+            business_servers: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_business_servers(
+        global_tiers: BTreeMap<String, PermissionTier>,
+        flow_tiers: BTreeMap<String, PermissionTier>,
+        business_servers: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            global_tiers,
+            flow_tiers,
+            business_servers,
         }
     }
 
@@ -52,17 +67,21 @@ impl PolicyEngine {
             return PermissionTier::ExternalSideEffect;
         }
 
-        let raw_tool = tool_name
+        let (server, raw_tool) = tool_name
             .split_once("__")
-            .map(|(_, t)| t)
-            .unwrap_or(tool_name)
-            .to_ascii_lowercase();
+            .map(|(s, t)| (s, t.to_ascii_lowercase()))
+            .unwrap_or(("", tool_name.to_ascii_lowercase()));
 
-        let is_read_only = ["read", "extract", "list", "get", "search"]
+        let is_read_only = ["read", "extract", "list", "get", "search", "find", "query", "describe", "fetch"]
             .iter()
             .any(|kw| raw_tool.contains(kw));
         if is_read_only {
-            PermissionTier::ReadOnly
+            return PermissionTier::ReadOnly;
+        }
+
+        // External Business MCP write/mutate tools default to Tier 3 ExternalSideEffect.
+        if self.business_servers.contains(server) {
+            PermissionTier::ExternalSideEffect
         } else {
             PermissionTier::DraftWrite
         }
@@ -77,6 +96,15 @@ impl PolicyEngine {
         tainted: bool,
     ) -> std::result::Result<(PolicyDecision, Value), String> {
         let tier = self.classify(tool_name);
+        if tier == PermissionTier::Disabled {
+            return Ok((
+                PolicyDecision::Denied {
+                    reason: format!("Tool `{tool_name}` is Disabled by Policy Engine"),
+                },
+                args.clone(),
+            ));
+        }
+
         let (paths, normalized_args) =
             extract_and_validate_paths(args, workspace, allowed_input, tier)?;
 
@@ -96,6 +124,7 @@ impl PolicyEngine {
                     tainted_guard: tainted,
                 }
             }
+            PermissionTier::Disabled => unreachable!("handled above"),
         };
         Ok((decision, normalized_args))
     }

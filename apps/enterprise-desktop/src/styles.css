@@ -469,3 +469,155 @@ textarea {
   padding: 16px;
   box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
 }
+
+/* Flow Designer (M3) */
+.flow-workspace {
+  display: grid;
+  grid-template-columns: 220px 1fr 270px;
+  gap: 12px;
+  height: calc(100vh - 135px);
+  min-height: 480px;
+}
+
+.flow-palette,
+.flow-inspector {
+  overflow-y: auto;
+}
+
+.palette-item {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  cursor: grab;
+  user-select: none;
+}
+
+.palette-item:hover {
+  border-color: var(--primary);
+}
+
+.flow-canvas {
+  position: relative;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: #f8fafc;
+  background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.flow-edges-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+}
+
+.flow-node {
+  position: absolute;
+  background: var(--surface);
+  border: 2px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+  cursor: grab;
+  user-select: none;
+}
+
+.flow-node.selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+}
+
+.flow-node-head {
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border-radius: 8px 8px 0 0;
+  display: flex;
+  justify-content: space-between;
+}
+
+.flow-node-body {
+  padding: 8px 10px;
+}
+
+.flow-port {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  transform: translateY(-50%);
+  border: 2px solid #475569;
+  background: #fff;
+  cursor: crosshair;
+}
+
+.flow-port.in {
+  left: -8px;
+}
+
+.flow-port.out {
+  right: -8px;
+  background: #64748b;
+}
+
+.flow-port.out.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  transform: translateY(-50%) scale(1.25);
+}
+
+/* Business MCP Policy Segmented Toggle & Visual Preview */
+.policy-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.policy-seg button {
+  border: none;
+  border-radius: 0;
+  padding: 4px 9px;
+  font-size: 12px;
+  background: var(--surface);
+}
+
+.policy-seg button.active.ok {
+  background: var(--ok);
+  color: #fff;
+}
+
+.policy-seg button.active.warn {
+  background: var(--warn);
+  color: #fff;
+}
+
+.policy-seg button.active.danger {
+  background: var(--danger);
+  color: #fff;
+}
+
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.preview-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px;
+}
+
+.preview-card img {
+  width: 100%;
+  border-radius: 6px;
+  cursor: zoom-in;
+  display: block;
+}

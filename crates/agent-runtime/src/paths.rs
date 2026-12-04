@@ -49,11 +49,10 @@ pub fn default_mcp_servers(apps_dir: &Path) -> BTreeMap<String, McpServerConfig>
         } else {
             map.insert(
                 app.to_string(),
-                McpServerConfig {
-                    command: mock_cmd.clone(),
-                    args: vec!["--app".to_string(), app.to_string()],
-                    env: BTreeMap::new(),
-                },
+                McpServerConfig::stdio(
+                    mock_cmd.clone(),
+                    vec!["--app".to_string(), app.to_string()],
+                ),
             );
         }
     }

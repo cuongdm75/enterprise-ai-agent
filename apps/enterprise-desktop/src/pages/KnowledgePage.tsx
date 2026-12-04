@@ -2,10 +2,14 @@ import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, KnowledgeHit } from "../api";
 
+const TAGS = ["SOP", "Policy", "Template", "Pricing", "Technical Standard"];
+
 export default function KnowledgePage() {
   const [dir, setDir] = useState("");
+  const [indexTag, setIndexTag] = useState("SOP");
   const [indexMsg, setIndexMsg] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [filterTag, setFilterTag] = useState("ALL");
   const [hits, setHits] = useState<KnowledgeHit[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -21,8 +25,8 @@ export default function KnowledgePage() {
     setError(null);
     setIndexMsg(null);
     try {
-      const count = await api.knowledgeIndex(dir.trim());
-      setIndexMsg(`Đã lập chỉ mục ${count} mục tri thức từ ${dir.trim()}.`);
+      const count = await api.knowledgeIndexTagged(dir.trim(), indexTag);
+      setIndexMsg(`Đã lập chỉ mục ${count} mục tri thức [${indexTag}] từ ${dir.trim()}.`);
     } catch (e) {
       setError(String(e));
     }
@@ -32,7 +36,12 @@ export default function KnowledgePage() {
     if (!query.trim()) return;
     setError(null);
     try {
-      setHits(await api.knowledgeSearch(query.trim()));
+      setHits(
+        await api.knowledgeSearchTagged(
+          query.trim(),
+          filterTag === "ALL" ? undefined : filterTag,
+        ),
+      );
     } catch (e) {
       setError(String(e));
     }
@@ -41,7 +50,7 @@ export default function KnowledgePage() {
   return (
     <div>
       <div className="page-header">
-        <h1>Source of Knowledge (SOP & Quy trình nội bộ)</h1>
+        <h1>Source of Knowledge (Hybrid RAG: FTS5 + Vector)</h1>
       </div>
 
       {error && (
@@ -56,7 +65,7 @@ export default function KnowledgePage() {
       )}
 
       <div className="card" style={{ marginBottom: 16 }}>
-        <div className="section-title">Lập chỉ mục thư mục tài liệu (.md / .txt)</div>
+        <div className="section-title">Lập chỉ mục thư mục tài liệu (.md / .txt) theo Nhãn</div>
         <div style={{ display: "flex", gap: 8 }}>
           <input
             type="text"
@@ -64,6 +73,17 @@ export default function KnowledgePage() {
             value={dir}
             onChange={(e) => setDir(e.target.value)}
           />
+          <select
+            style={{ width: 180 }}
+            value={indexTag}
+            onChange={(e) => setIndexTag(e.target.value)}
+          >
+            {TAGS.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
           <button onClick={handleBrowse}>Chọn thư mục</button>
           <button className="primary" onClick={handleIndex}>
             Lập chỉ mục
@@ -72,17 +92,29 @@ export default function KnowledgePage() {
       </div>
 
       <div className="card">
-        <div className="section-title">Tìm kiếm kiểm chứng (FTS5)</div>
+        <div className="section-title">Tìm kiếm kiểm chứng (Hybrid BM25 + Vector)</div>
         <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
           <input
             type="text"
-            placeholder="VD: báo giá, ma trận phân công, email..."
+            placeholder="VD: báo giá, ma trận phân công, dieu phoi may chu..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") handleSearch();
             }}
           />
+          <select
+            style={{ width: 180 }}
+            value={filterTag}
+            onChange={(e) => setFilterTag(e.target.value)}
+          >
+            <option value="ALL">Tất cả nhãn</option>
+            {TAGS.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
           <button className="primary" onClick={handleSearch}>
             Tìm kiếm
           </button>
@@ -96,8 +128,12 @@ export default function KnowledgePage() {
               padding: "10px 0",
             }}
           >
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>
-              {h.file_path} &gt; {h.heading}
+            <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+              <strong>
+                {h.file_path} &gt; {h.heading}
+              </strong>
+              {h.tag && <span className="badge primary">{h.tag}</span>}
+              {h.match_source && <span className="badge">{h.match_source}</span>}
             </div>
             <div style={{ fontSize: 13, color: "var(--muted)", whiteSpace: "pre-wrap" }}>
               {h.content}

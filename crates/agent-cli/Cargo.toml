@@ -9,6 +9,7 @@ name = "eaa"
 path = "src/main.rs"
 
 [dependencies]
+agent-flows.workspace = true
 agent-harness.workspace = true
 agent-knowledge.workspace = true
 agent-llm.workspace = true

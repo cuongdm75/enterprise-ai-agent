@@ -187,10 +187,11 @@ impl CraftInstaller {
 
     pub fn resolve_mcp_command(&self, app_name: &str) -> Result<Option<McpServerConfig>> {
         let reg = self.load_registry()?;
-        Ok(reg.apps.get(app_name).map(|app| McpServerConfig {
-            command: app.binary_path.to_string_lossy().to_string(),
-            args: app.mcp_args.clone(),
-            env: BTreeMap::new(),
+        Ok(reg.apps.get(app_name).map(|app| {
+            McpServerConfig::stdio(
+                app.binary_path.to_string_lossy().to_string(),
+                app.mcp_args.clone(),
+            )
         }))
     }
 }

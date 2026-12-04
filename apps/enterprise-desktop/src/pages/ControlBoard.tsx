@@ -16,7 +16,7 @@ const COLUMNS: { key: ColumnKey; title: string }[] = [
 
 function classifyCard(card: JobCardDto): ColumnKey {
   const st = card.job.status;
-  if (st === "queued") return "queued";
+  if (st === "queued" || st === "paused") return "queued";
   if (st === "planning" || st === "executing" || st === "verifying") return "running";
   if (st === "waiting_approval") return "waiting_approval";
   if (st === "completed" && card.assignedTaskCount > 0) return "assigned";
@@ -31,6 +31,8 @@ function statusLabel(st: string): string {
       return "Lập kế hoạch";
     case "executing":
       return "Đang thực thi";
+    case "paused":
+      return "Tạm dừng";
     case "verifying":
       return "Kiểm chứng";
     case "waiting_approval":
@@ -39,6 +41,8 @@ function statusLabel(st: string): string {
       return "Hoàn thành";
     case "failed":
       return "Lỗi";
+    case "cancelled":
+      return "Đã hủy";
     case "rolled_back":
       return "Đã hoàn tác";
     default:
@@ -54,11 +58,15 @@ export default function ControlBoard() {
   const [assigneeEdits, setAssigneeEdits] = useState<Record<string, string>>({});
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [flows, setFlows] = useState<{ id: string; name: string }[]>([]);
+  const [selectedFlowId, setSelectedFlowId] = useState<string>("business-jira-triage");
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const list = await api.listJobs();
+      const [list, fl] = await Promise.all([api.listJobs(), api.listFlows()]);
       setCards(list);
+      setFlows(fl.map((f) => ({ id: f.id, name: f.name })));
     } catch (e) {
       setError(String(e));
     }
@@ -177,6 +185,78 @@ export default function ControlBoard() {
     }
   };
 
+  const handleStartSelectedFlow = async () => {
+    if (!selectedFlowId) return;
+    setError(null);
+    let inputPath: string | undefined;
+    if (selectedFlowId === "pdf-grid-word") {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "PDF / Text", extensions: ["pdf", "txt", "csv"] }],
+      });
+      if (typeof picked !== "string") return;
+      inputPath = picked;
+    }
+    setBusyMsg(`Đang chạy Flow "${selectedFlowId}"...`);
+    try {
+      const jid = await api.startFlow(selectedFlowId, inputPath);
+      await refresh();
+      setSelectedId(jid);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
+  const handlePause = async () => {
+    if (!detail) return;
+    setError(null);
+    try {
+      await api.pauseJob(detail.job.id);
+      await refresh();
+      await loadDetail(detail.job.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleResume = async () => {
+    if (!detail) return;
+    setError(null);
+    try {
+      await api.resumeJob(detail.job.id);
+      await refresh();
+      await loadDetail(detail.job.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!detail) return;
+    setError(null);
+    try {
+      await api.cancelJob(detail.job.id);
+      await refresh();
+      await loadDetail(detail.job.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleRetry = async () => {
+    if (!detail) return;
+    setError(null);
+    try {
+      await api.retryJob(detail.job.id);
+      await refresh();
+      await loadDetail(detail.job.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const handleAssignTask = async (taskId: string) => {
     if (!detail) return;
     const assignee = (assigneeEdits[taskId] ?? "").trim();
@@ -203,6 +283,18 @@ export default function ControlBoard() {
           <button className="primary" onClick={handleStartFlow1}>
             Chạy Luồng 1 (PDF→Grid→Word)
           </button>
+          <select
+            style={{ width: 210 }}
+            value={selectedFlowId}
+            onChange={(e) => setSelectedFlowId(e.target.value)}
+          >
+            {flows.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.name}
+              </option>
+            ))}
+          </select>
+          <button onClick={handleStartSelectedFlow}>Chạy Flow đã chọn</button>
           <button onClick={handleCheckMail}>Kiểm tra thư mới</button>
           <button onClick={refresh}>Làm mới</button>
         </div>
@@ -282,6 +374,28 @@ export default function ControlBoard() {
                   Lỗi: {detail.job.last_error}
                 </div>
               )}
+              <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                {["queued", "planning", "executing", "verifying"].includes(detail.job.status) && (
+                  <button className="warn" onClick={handlePause}>
+                    Tạm dừng (Pause)
+                  </button>
+                )}
+                {detail.job.status === "paused" && (
+                  <button className="primary" onClick={handleResume}>
+                    Tiếp tục (Resume)
+                  </button>
+                )}
+                {!["completed", "rolled_back", "cancelled"].includes(detail.job.status) && (
+                  <button className="danger" onClick={handleCancel}>
+                    Hủy công việc (Cancel)
+                  </button>
+                )}
+                {["failed", "cancelled"].includes(detail.job.status) && (
+                  <button className="primary" onClick={handleRetry}>
+                    Thử lại (Retry)
+                  </button>
+                )}
+              </div>
             </div>
 
             {detail.citations.length > 0 && (
@@ -380,6 +494,26 @@ export default function ControlBoard() {
               </div>
             )}
 
+            {detail.previews && detail.previews.length > 0 && (
+              <div>
+                <div className="section-title">Xem Preview (Visual Verifier PNG)</div>
+                <div className="preview-grid">
+                  {detail.previews.map((p) => (
+                    <div key={p.pngPath} className="preview-card">
+                      <img
+                        src={p.dataUrl}
+                        alt={p.filePath}
+                        onClick={() => setLightboxUrl(p.dataUrl)}
+                      />
+                      <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+                        {p.filePath.split(/[\\/]/).pop()}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {uniqueFiles.length > 0 && (
               <div>
                 <div className="section-title">Tệp đã tạo / chỉnh sửa & Snapshot</div>
@@ -432,6 +566,22 @@ export default function ControlBoard() {
                 </tbody>
               </table>
             </div>
+          </div>
+        </div>
+      )}
+
+      {lightboxUrl && (
+        <div className="palette-backdrop" onClick={() => setLightboxUrl(null)}>
+          <div
+            className="palette-box"
+            style={{ width: "min(860px, 95vw)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+              <strong>Xem Preview Tài liệu (Visual Verifier)</strong>
+              <button onClick={() => setLightboxUrl(null)}>Đóng</button>
+            </div>
+            <img src={lightboxUrl} alt="Document preview" style={{ width: "100%", borderRadius: 8 }} />
           </div>
         </div>
       )}

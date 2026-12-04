@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agent_flows::FlowFormat;
 use agent_knowledge::KnowledgeHit;
 use agent_llm::ProviderPingResult;
 use agent_runtime::{
-    AgentRuntime, AppStatusDto, JobDetailDto, RolePack, ping_llm, resolve_ollama_api_key,
-    role_packs,
+    AgentRuntime, AppStatusDto, BusinessMcpDto, BusinessMcpToolDto, JobDetailDto, RolePack,
+    SaveBusinessMcpInput, ping_llm, resolve_ollama_api_key, role_packs,
 };
 use agent_storage::secrets;
-use agent_types::{AppConfig, Job, Role};
+use agent_types::{AppConfig, FlowDefinition, FlowGraph, Job, PermissionTier, Role};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -333,6 +334,233 @@ pub fn knowledge_search(
     query: String,
 ) -> Result<Vec<KnowledgeHit>, String> {
     rt.knowledge_search(&query, 5).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn knowledge_index_tagged(
+    rt: State<'_, AppRuntime>,
+    dir: String,
+    tag: String,
+) -> Result<usize, String> {
+    let count = rt
+        .knowledge_index_tagged(PathBuf::from(&dir).as_path(), &tag)
+        .map_err(err_str)?;
+    rt.update_config(|cfg| {
+        if !cfg.setup.knowledge_dirs.contains(&dir) {
+            cfg.setup.knowledge_dirs.push(dir);
+        }
+    })
+    .map_err(err_str)?;
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn knowledge_search_tagged(
+    rt: State<'_, AppRuntime>,
+    query: String,
+    tag: Option<String>,
+) -> Result<Vec<KnowledgeHit>, String> {
+    rt.knowledge_search_tagged(&query, tag.as_deref(), 5)
+        .map_err(err_str)
+}
+
+// ---- Job Live Controls (M3) ----
+
+#[tauri::command]
+pub fn pause_job(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<Job, String> {
+    let job = rt.pause(&job_id).map_err(err_str)?;
+    let _ = app.emit(
+        "job-updated",
+        JobUpdatedEvent {
+            job_id: job.id.clone(),
+            status: job.status.as_str().to_string(),
+        },
+    );
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn resume_job(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<(), String> {
+    let rt_arc = Arc::clone(rt.inner());
+    tauri::async_runtime::spawn(async move {
+        let status = match rt_arc.resume(&job_id).await {
+            Ok(j) => j.status.as_str().to_string(),
+            Err(e) => {
+                tracing::error!(job_id = %job_id, error = %e, "resume job failed");
+                "failed".to_string()
+            }
+        };
+        let _ = app.emit("job-updated", JobUpdatedEvent { job_id, status });
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_job(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<Job, String> {
+    let job = rt.cancel(&job_id).map_err(err_str)?;
+    let _ = app.emit(
+        "job-updated",
+        JobUpdatedEvent {
+            job_id: job.id.clone(),
+            status: job.status.as_str().to_string(),
+        },
+    );
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn retry_job(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<(), String> {
+    let rt_arc = Arc::clone(rt.inner());
+    tauri::async_runtime::spawn(async move {
+        let status = match rt_arc.retry_job(&job_id).await {
+            Ok(j) => j.status.as_str().to_string(),
+            Err(e) => {
+                tracing::error!(job_id = %job_id, error = %e, "retry job failed");
+                "failed".to_string()
+            }
+        };
+        let _ = app.emit("job-updated", JobUpdatedEvent { job_id, status });
+    });
+    Ok(())
+}
+
+// ---- Visual Flow Designer (M3) ----
+
+#[tauri::command]
+pub fn list_flows(rt: State<'_, AppRuntime>) -> Result<Vec<FlowGraph>, String> {
+    rt.list_flows().map_err(err_str)
+}
+
+#[tauri::command]
+pub fn get_flow(rt: State<'_, AppRuntime>, id: String) -> Result<Option<FlowGraph>, String> {
+    rt.get_flow_graph(&id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn save_flow(
+    rt: State<'_, AppRuntime>,
+    graph: FlowGraph,
+) -> Result<FlowDefinition, String> {
+    rt.save_flow_graph(&graph).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn delete_flow(rt: State<'_, AppRuntime>, id: String) -> Result<(), String> {
+    rt.delete_flow(&id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn export_flow(
+    rt: State<'_, AppRuntime>,
+    id: String,
+    format: String,
+) -> Result<String, String> {
+    let fmt = if format.eq_ignore_ascii_case("yaml") {
+        FlowFormat::Yaml
+    } else {
+        FlowFormat::Json
+    };
+    rt.export_flow(&id, fmt).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn import_flow(
+    rt: State<'_, AppRuntime>,
+    raw: String,
+    format: Option<String>,
+) -> Result<FlowGraph, String> {
+    let fmt = format.as_deref().map(|f| {
+        if f.eq_ignore_ascii_case("yaml") {
+            FlowFormat::Yaml
+        } else {
+            FlowFormat::Json
+        }
+    });
+    rt.import_flow(&raw, fmt).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn start_flow(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    flow_id: String,
+    input_path: Option<String>,
+    prompt: Option<String>,
+) -> Result<String, String> {
+    let inp = input_path.map(PathBuf::from);
+    let job_id = rt
+        .start_custom_flow(&flow_id, inp.as_deref(), prompt.as_deref(), None)
+        .map_err(err_str)?;
+    spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
+    Ok(job_id)
+}
+
+#[tauri::command]
+pub fn convert_job_to_flow(
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+    name: Option<String>,
+) -> Result<FlowGraph, String> {
+    rt.convert_job_to_flow(&job_id, name.as_deref())
+        .map_err(err_str)
+}
+
+// ---- External Business MCPs (M3) ----
+
+#[tauri::command]
+pub fn list_business_mcps(rt: State<'_, AppRuntime>) -> Vec<BusinessMcpDto> {
+    rt.list_business_mcps()
+}
+
+#[tauri::command]
+pub fn save_business_mcp(
+    rt: State<'_, AppRuntime>,
+    input: SaveBusinessMcpInput,
+) -> Result<BusinessMcpDto, String> {
+    rt.save_business_mcp(input).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn delete_business_mcp(rt: State<'_, AppRuntime>, id: String) -> Result<(), String> {
+    rt.delete_business_mcp(&id).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn test_business_mcp(
+    rt: State<'_, AppRuntime>,
+    id: String,
+) -> Result<Vec<BusinessMcpToolDto>, String> {
+    rt.test_business_mcp(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub fn set_tool_policy(
+    rt: State<'_, AppRuntime>,
+    tool_name: String,
+    tier: PermissionTier,
+) -> Result<(), String> {
+    rt.set_tool_policy(&tool_name, tier).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn start_demo_business_mcp(rt: State<'_, AppRuntime>) -> Result<BusinessMcpDto, String> {
+    rt.start_demo_business_mcp().map_err(err_str)
 }
 
 #[tauri::command]

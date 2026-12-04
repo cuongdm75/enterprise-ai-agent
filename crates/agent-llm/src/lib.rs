@@ -140,10 +140,25 @@ pub fn build_ollama_payload(model: &str, messages: &[Message], tools: &[ToolSpec
                         })
                     })
                     .collect();
-                obj["tool_calls"] = Value::Array(tcs);
+                if !m.images.is_empty() {
+                obj["images"] = Value::Array(
+                    m.images.iter().map(|img| Value::String(img.clone())).collect(),
+                );
+            }
+            obj["tool_calls"] = Value::Array(tcs);
             }
             if let Some(ref tn) = m.tool_name {
-                obj["tool_name"] = Value::String(tn.clone());
+                if !m.images.is_empty() {
+                obj["images"] = Value::Array(
+                    m.images.iter().map(|img| Value::String(img.clone())).collect(),
+                );
+            }
+            obj["tool_name"] = Value::String(tn.clone());
+            }
+            if !m.images.is_empty() {
+                obj["images"] = Value::Array(
+                    m.images.iter().map(|img| Value::String(img.clone())).collect(),
+                );
             }
             obj
         })
@@ -546,6 +561,54 @@ pub fn scripted_chat_echo(text: &str) -> Vec<ChatResponse> {
             completion_tokens: 30,
         },
     }]
+}
+
+/// Deterministic scripted responses for the demo Business MCP (`jira`) flow.
+pub fn scripted_business_mcp_responses(prompt: &str) -> Vec<ChatResponse> {
+    let summary = if prompt.trim().is_empty() {
+        "Yêu cầu mới từ Business MCP Flow".to_string()
+    } else {
+        prompt.lines().next().unwrap_or("Yêu cầu mới").chars().take(80).collect()
+    };
+    vec![
+        ChatResponse {
+            content: "Bước 1: Tra cứu các ticket hiện có trên Jira (Tier 1 ReadOnly).".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("biz_tc_1".to_string()),
+                name: "jira__search_issues".to_string(),
+                arguments: json!({ "query": "" }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 90,
+                completion_tokens: 25,
+            },
+        },
+        ChatResponse {
+            content: "Bước 2: Đề xuất tạo ticket Jira mới (Tier 3 ExternalSideEffect - chờ phê duyệt).".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("biz_tc_2".to_string()),
+                name: "jira__create_issue".to_string(),
+                arguments: json!({
+                    "project": "PROJ",
+                    "summary": summary,
+                    "assignee": "Nguyễn Văn An",
+                    "priority": "high"
+                }),
+            }],
+            usage: TokenUsage {
+                prompt_tokens: 130,
+                completion_tokens: 35,
+            },
+        },
+        ChatResponse {
+            content: "Đã tạo ticket Jira thành công sau khi được quản lý phê duyệt.".to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 160,
+                completion_tokens: 20,
+            },
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
