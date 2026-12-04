@@ -1,0 +1,11 @@
+id = "eval-01"
+name = "Standard Server Quote"
+flow = "flows/pdf-grid-word.toml"
+input_content = """
+item,qty,price
+Server License,2,1500
+Setup Service,1,800
+Annual Support,3,300
+"""
+expected_files = ["quote_summary.csv", "quote_report.md"]
+expected_substrings = ["GRAND_TOTAL,,,4700.00", "Bao cao Du toan & Bao gia"]

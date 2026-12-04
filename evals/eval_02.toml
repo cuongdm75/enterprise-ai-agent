@@ -1,0 +1,10 @@
+id = "eval-02"
+name = "Hardware Procurement Quote"
+flow = "flows/pdf-grid-word.toml"
+input_content = """
+item,qty,price
+Workstation,4,2200
+Monitor,8,450
+"""
+expected_files = ["quote_summary.csv", "quote_report.md"]
+expected_substrings = ["GRAND_TOTAL,,,12400.00", "| Workstation |"]

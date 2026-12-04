@@ -1,0 +1,6 @@
+target/
+.craft-os/
+*.db
+*.db-wal
+*.db-shm
+.env

@@ -1,0 +1,28 @@
+id = "pdf-grid-word"
+name = "PDF to Grid to Word"
+description = "Extract tables from PDF input via PdfCraft, calculate totals in GridCraft, and generate an executive report in WordCraft."
+tainted_input = false
+servers = ["pdf", "grid", "word"]
+
+[tool_tiers]
+"pdf__extract_tables" = "ReadOnly"
+"grid__write_sheet" = "DraftWrite"
+"grid__read_sheet" = "ReadOnly"
+"word__write_report" = "DraftWrite"
+
+[[steps]]
+id = "extract_pdf"
+description = "Extract line items (item, qty, price) from the input PDF document."
+server = "pdf"
+
+[[steps]]
+id = "build_sheet"
+description = "Write calculated CSV spreadsheet with total column using GridCraft."
+server = "grid"
+expected_output = "quote_summary.csv"
+
+[[steps]]
+id = "write_report"
+description = "Generate Markdown executive summary report referencing the spreadsheet."
+server = "word"
+expected_output = "quote_report.md"

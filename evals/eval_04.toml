@@ -1,0 +1,10 @@
+id = "eval-04"
+name = "Training Package Quote"
+flow = "flows/pdf-grid-word.toml"
+input_content = """
+item,qty,price
+Workshop,2,1000
+Handbook,20,15
+"""
+expected_files = ["quote_summary.csv", "quote_report.md"]
+expected_substrings = ["GRAND_TOTAL", "Tom tat"]

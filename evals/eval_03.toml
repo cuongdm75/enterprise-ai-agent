@@ -1,0 +1,9 @@
+id = "eval-03"
+name = "Software Renewal Quote"
+flow = "flows/pdf-grid-word.toml"
+input_content = """
+item,qty,price
+CRM Seat,10,50
+"""
+expected_files = ["quote_summary.csv", "quote_report.md"]
+expected_substrings = ["GRAND_TOTAL", "Bang chi tiet"]

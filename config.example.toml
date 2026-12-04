@@ -1,0 +1,35 @@
+# Enterprise AI Agent Configuration (User-Space)
+
+[llm]
+provider = "ollama"
+base_url = "https://ollama.com"
+model = "gpt-oss:120b"
+# Backup fast model on Ollama Cloud: deepseek-v4.1-flash
+# API key is read from OLLAMA_API_KEY environment variable when using Ollama Cloud.
+# For local Ollama, set base_url = "http://localhost:11434" (no API key required).
+timeout_secs = 180
+
+[harness]
+max_steps = 25
+max_active_tools = 40
+max_verify_retries = 2
+loop_repeat_threshold = 3
+mcp_call_timeout_secs = 30
+mcp_idle_shutdown_secs = 300
+
+[policy]
+# Default tiers by tool name pattern, overridden per-tool below or per-flow.
+[policy.tool_tiers]
+"mail__send" = "ExternalSideEffect"
+
+[mcp.servers.pdf]
+command = "mock-craft-mcp"
+args = ["--app", "pdf"]
+
+[mcp.servers.grid]
+command = "mock-craft-mcp"
+args = ["--app", "grid"]
+
+[mcp.servers.word]
+command = "mock-craft-mcp"
+args = ["--app", "word"]

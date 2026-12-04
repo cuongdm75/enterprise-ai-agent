@@ -1,0 +1,27 @@
+[package]
+name = "agent-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "eaa"
+path = "src/main.rs"
+
+[dependencies]
+agent-harness.workspace = true
+agent-knowledge.workspace = true
+agent-llm.workspace = true
+agent-mcp.workspace = true
+agent-storage.workspace = true
+agent-types.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+craft-installer.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,5 @@
+# Sample Quote Input (Mock PDF)
+item,qty,price
+Server License,2,1500
+Setup Service,1,800
+Annual Support,3,300
