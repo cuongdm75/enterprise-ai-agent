@@ -224,7 +224,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           Enterprise AI Agent
-          <small>v0.3.0 • User-Space</small>
+          <small>v0.4.0 • User-Space</small>
         </div>
 
         <button
