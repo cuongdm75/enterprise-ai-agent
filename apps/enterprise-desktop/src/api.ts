@@ -267,6 +267,7 @@ export interface SetupStateDto {
   providerMode: "ollama_cloud" | "ollama_local" | "scripted";
   baseUrl: string;
   model: string;
+  visionModel: string | null;
   pollSecs: number;
   hasApiKey: boolean;
   allowExternalRead: boolean;
@@ -293,10 +294,23 @@ export interface CompleteSetupInput {
   knowledgeDir?: string;
 }
 
+export interface VisionStatusDto {
+  provider: string;
+  primaryModel: string;
+  primarySupportsVision: boolean;
+  visionModel: string | null;
+  visionModelSupportsVision: boolean;
+  effectiveVisionReady: boolean;
+  warningVi: string | null;
+  guidanceVi: string | null;
+  recommendedCloudModels: string[];
+}
+
 export interface SaveSettingsInput {
   provider: "ollama_cloud" | "ollama_local" | "scripted";
   baseUrl: string;
   model: string;
+  visionModel?: string;
   pollSecs: number;
   apiKey?: string;
   roles?: RoleId[];
@@ -612,6 +626,7 @@ export const api = {
   completeSetup: (input: CompleteSetupInput) =>
     invoke<AppStatusDto[]>("complete_setup", { input }),
   llmPing: () => invoke<ProviderPingResult>("llm_ping"),
+  checkVisionStatus: () => invoke<VisionStatusDto>("check_vision_status"),
   listApps: () => invoke<AppStatusDto[]>("list_apps"),
   installApp: (app: string, manifestPath?: string) =>
     invoke<AppStatusDto>("install_app", { app, manifestPath }),

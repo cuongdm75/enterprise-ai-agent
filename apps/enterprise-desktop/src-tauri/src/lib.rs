@@ -6,7 +6,7 @@ use std::time::Duration;
 use agent_runtime::AgentRuntime;
 use commands::{
     AppsUpdateEvent, apply_skill_proposal, approve_job, assign_task, cancel_job, cancel_swarm,
-    chat_send, check_app_updates, check_mail, complete_setup, convert_job_to_flow,
+    chat_send, check_app_updates, check_mail, check_vision_status, complete_setup, convert_job_to_flow,
     delete_business_mcp, delete_conversation, delete_flow, delete_skill, dismiss_skill_proposal,
     edit_artifact_with_eaa, export_flow, get_flow, get_job_detail, get_settings, get_setup_state,
     get_skill, get_swarm_by_job, get_swarm_detail, import_flow, import_skill_file, install_app,
@@ -128,6 +128,7 @@ pub fn run() {
             list_roles,
             complete_setup,
             llm_ping,
+            check_vision_status,
             list_apps,
             install_app,
             uninstall_app,

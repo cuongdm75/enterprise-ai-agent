@@ -18,8 +18,9 @@ loop_repeat_threshold = 3
 mcp_call_timeout_secs = 30
 mcp_idle_shutdown_secs = 300
 enable_visual_verifier = true
-# Optional dedicated multimodal vision model for visual verification (defaults to primary model if unset):
-# vision_model = "qwen2.5vl:7b"
+# Optional dedicated multimodal vision model for reading PDF/CAD page images and visual verification.
+# Verified Ollama Cloud Vision models: "gemma4:31b" (recommended), "kimi-k3", "glm-5.4", "mistral-large-4", "deepseek-v4.1-flash"
+vision_model = "gemma4:31b"
 # Context window, auto-compaction, tool/file chunking, and optional token budgets:
 context_window_tokens = 32768
 compact_trigger_ratio = 0.72

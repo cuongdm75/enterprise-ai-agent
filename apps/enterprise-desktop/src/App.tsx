@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, AppsUpdateEvent, ArtifactDto, SetupStateDto } from "./api";
+import { api, AppsUpdateEvent, ArtifactDto, SetupStateDto, VisionStatusDto } from "./api";
 import { confirmAction } from "./utils/dialog";
 import AgentRulesPage from "./pages/AgentRulesPage";
 import AppManager from "./pages/AppManager";
@@ -51,10 +51,24 @@ export default function App() {
     kind: "info" | "warn" | "error";
     text: string;
   } | null>(null);
+  const [visionStatus, setVisionStatus] = useState<VisionStatusDto | null>(null);
+  const [visionBannerDismissed, setVisionBannerDismissed] = useState(false);
 
   const loadSetup = async () => {
     try {
-      setSetupState(await api.getSetupState());
+      const state = await api.getSetupState();
+      setSetupState(state);
+      if (state.completed) {
+        api
+          .checkVisionStatus()
+          .then((vs) => {
+            setVisionStatus(vs);
+            setVisionBannerDismissed(false);
+          })
+          .catch(() => {
+            // ignore non-fatal capability probe errors
+          });
+      }
     } catch (e) {
       setLoadError(String(e));
     }
@@ -292,6 +306,42 @@ export default function App() {
       </aside>
 
       <main className="main-area">
+        {visionStatus && !visionStatus.effectiveVisionReady && !visionBannerDismissed && (
+          <div
+            className="warn-box"
+            style={{
+              marginBottom: 12,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 12,
+            }}
+          >
+            <div style={{ fontSize: 13, lineHeight: 1.45 }}>
+              <strong>⚠️ {visionStatus.warningVi}</strong>
+              {visionStatus.guidanceVi && (
+                <div style={{ marginTop: 2 }}>{visionStatus.guidanceVi}</div>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              {tab !== "settings" && (
+                <button
+                  className="primary"
+                  onClick={() => void switchTab("settings")}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                >
+                  Cấu hình Vision Model
+                </button>
+              )}
+              <button
+                onClick={() => setVisionBannerDismissed(true)}
+                style={{ padding: "4px 8px", fontSize: 12 }}
+              >
+                Đóng
+              </button>
+            </div>
+          </div>
+        )}
         {appsUpdateBanner && (
           <div
             className={appsUpdateBanner.kind === "error" ? "alert-box" : "warn-box"}

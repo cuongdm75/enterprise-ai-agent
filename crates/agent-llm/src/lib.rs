@@ -1616,6 +1616,134 @@ pub struct ProviderPingResult {
     pub reply: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    pub model: String,
+    pub supports_vision: bool,
+    pub supports_tools: bool,
+    pub capabilities: Vec<String>,
+    pub source: String,
+}
+
+pub fn infer_vision_support(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("gpt-oss")
+        || lower.contains("deepseek-r1")
+        || lower.contains("llama3.2")
+        || lower.contains("llama3.1")
+        || (lower.contains("qwen2.5") && !lower.contains("vl"))
+    {
+        return false;
+    }
+    lower.contains("vl")
+        || lower.contains("vision")
+        || lower.contains("llava")
+        || lower.contains("minicpm-v")
+        || lower.contains("pixtral")
+        || lower.contains("gemma4")
+        || lower.contains("gemma3")
+        || lower.contains("kimi-k3")
+        || lower.contains("glm-5")
+        || lower.contains("mistral-large-4")
+        || lower.contains("deepseek-v4")
+        || lower.contains("mimo-v2.6")
+        || lower.contains("minimax-m3")
+        || lower.contains("gpt-4o")
+        || lower.contains("claude-3")
+        || lower.contains("gemini")
+}
+
+pub fn is_image_unsupported_error(err: &LlmError) -> bool {
+    match err {
+        LlmError::Api {
+            status: 400 | 422,
+            body,
+        } => {
+            let lower = body.to_ascii_lowercase();
+            lower.contains("does not support image")
+                || lower.contains("image input")
+                || lower.contains("not support image")
+                || lower.contains("vision is not supported")
+                || lower.contains("multimodal")
+        }
+        _ => false,
+    }
+}
+
+pub async fn probe_ollama_model_capabilities(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> ModelCapabilities {
+    let model_trimmed = model.trim().to_string();
+    let base = base_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/api");
+    let url = format!("{base}/api/show");
+
+    let fallback = || ModelCapabilities {
+        model: model_trimmed.clone(),
+        supports_vision: infer_vision_support(&model_trimmed),
+        supports_tools: true,
+        capabilities: Vec::new(),
+        source: "heuristic".to_string(),
+    };
+
+    if base.is_empty() || model_trimmed.is_empty() {
+        return fallback();
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return fallback();
+    };
+
+    let mut req = client.post(&url).json(&json!({ "model": model_trimmed }));
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let Ok(resp) = req.send().await else {
+        return fallback();
+    };
+    if !resp.status().is_success() {
+        return fallback();
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return fallback();
+    };
+    let caps: Vec<String> = json
+        .get("capabilities")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if caps.is_empty() {
+        return fallback();
+    }
+
+    let supports_vision = caps.iter().any(|c| c.eq_ignore_ascii_case("vision"));
+    let supports_tools = caps.iter().any(|c| c.eq_ignore_ascii_case("tools"));
+    ModelCapabilities {
+        model: model_trimmed,
+        supports_vision,
+        supports_tools,
+        capabilities: caps,
+        source: "ollama_api".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,5 +2013,30 @@ mod tests {
             .await
             .expect("Ollama Cloud live ping should succeed when key is valid");
         assert!(!resp.content.is_empty());
+    }
+
+    #[test]
+    fn vision_support_heuristic_and_error_classifier() {
+        assert!(!infer_vision_support("gpt-oss:120b"));
+        assert!(!infer_vision_support("llama3.2"));
+        assert!(!infer_vision_support("qwen2.5:14b"));
+        assert!(infer_vision_support("gemma4:31b"));
+        assert!(infer_vision_support("qwen2.5vl:7b"));
+        assert!(infer_vision_support("kimi-k3"));
+        assert!(infer_vision_support("glm-5.4"));
+        assert!(infer_vision_support("mistral-large-4"));
+        assert!(infer_vision_support("deepseek-v4.1-flash"));
+
+        let img_err = LlmError::Api {
+            status: 400,
+            body: r#"{"error":"this model does not support image input (ref: 123)"}"#.to_string(),
+        };
+        assert!(is_image_unsupported_error(&img_err));
+
+        let other_err = LlmError::Api {
+            status: 500,
+            body: "internal error".to_string(),
+        };
+        assert!(!is_image_unsupported_error(&other_err));
     }
 }

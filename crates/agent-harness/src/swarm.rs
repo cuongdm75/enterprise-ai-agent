@@ -92,6 +92,7 @@ struct WorkerExecContext {
     storage: Storage,
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
+    vision_llm: Option<Arc<dyn LlmProvider>>,
     paths: DataPaths,
     app_config: AppConfig,
     user_rules: Vec<AgentRule>,
@@ -111,6 +112,7 @@ pub struct SwarmOrchestrator {
     knowledge: KnowledgeStore,
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
+    vision_llm: Option<Arc<dyn LlmProvider>>,
     paths: DataPaths,
     app_config: AppConfig,
     user_rules: Vec<AgentRule>,
@@ -131,11 +133,17 @@ impl SwarmOrchestrator {
             knowledge,
             mcp,
             llm,
+            vision_llm: None,
             paths,
             app_config: app_config.clone(),
             user_rules: Vec::new(),
             event_sink: Arc::new(NoopEventSink),
         }
+    }
+
+    pub fn with_vision_llm(mut self, vision_llm: Option<Arc<dyn LlmProvider>>) -> Self {
+        self.vision_llm = vision_llm;
+        self
     }
 
     pub fn with_user_rules(mut self, rules: Vec<AgentRule>) -> Self {
@@ -542,6 +550,7 @@ impl SwarmOrchestrator {
             storage: self.storage.clone(),
             mcp: Arc::clone(&self.mcp),
             llm: Arc::clone(&self.llm),
+            vision_llm: self.vision_llm.clone(),
             paths: self.paths.clone(),
             app_config: self.app_config.clone(),
             user_rules: self.user_rules.clone(),
@@ -641,6 +650,7 @@ impl SwarmOrchestrator {
         // ---------------------------------------------------------------------
         // Step 4: Orchestrator Review + Dedicated Evaluator Subagent + Rework Loop
         // ---------------------------------------------------------------------
+        let mut final_approved;
         loop {
             let live = self.storage.get_swarm_run(swarm_id)?;
             if live.status == SwarmStatus::Cancelled {
@@ -711,6 +721,7 @@ impl SwarmOrchestrator {
                 .await?;
 
             self.sync_run_tokens(&mut run)?;
+            final_approved = outcome.approved;
             run.evaluation_score = Some(outcome.score);
             run.evaluation_summary = Some(outcome.summary.clone());
             self.storage.update_swarm_run(&run)?;
@@ -881,7 +892,7 @@ impl SwarmOrchestrator {
             .into_iter()
             .filter(|a| a.role == SwarmAgentRole::Subagent)
             .collect();
-        let final_output = build_final_synthesis(&run, &final_workers, &proposals);
+        let final_output = build_final_synthesis(&run, &final_workers, &proposals, final_approved);
 
         self.storage.append_swarm_message(
             swarm_id,
@@ -1207,16 +1218,24 @@ impl SwarmOrchestrator {
             })
             .collect();
 
+        let valid_agent_keys: Vec<&str> = workers.iter().map(|w| w.agent_key.as_str()).collect();
+        let valid_keys_display = if valid_agent_keys.is_empty() {
+            "none".to_string()
+        } else {
+            valid_agent_keys.join(", ")
+        };
+        let example_key = valid_agent_keys.first().copied().unwrap_or("worker-1");
         let mut sys = format!(
             "You are the Swarm Quality Evaluator. Inspect the user prompt, plan, active skills, deterministic file verification results, worker outputs, and workspace files.\n\
             Reject (approved: false) if any worker failed, if deterministic verification reported issues, or if expected deliverables are missing or broken.\n\
+            Valid subagent `agentKey` values in this swarm: [{valid_keys_display}]. ONLY use exact `agentKey` values from this list in `reworkTargets` — NEVER invent new agent keys.\n\
             Respond ONLY with JSON matching:\n\
             {{\n\
               \"approved\": true/false,\n\
               \"score\": 0-100,\n\
               \"summary\": \"concise evaluation\",\n\
               \"findings\": [\"finding 1\"],\n\
-              \"reworkTargets\": [{{\"agentKey\": \"analyst\", \"feedback\": \"concrete fix\"}}]\n\
+              \"reworkTargets\": [{{\"agentKey\": \"{example_key}\", \"feedback\": \"concrete fix\"}}]\n\
             }}\n\n\
             ## ArtCraft / Craft Ecosystem\n{ecosystem}\n\n\
             ## App Playbooks\n{playbooks}"
@@ -1370,6 +1389,8 @@ impl SwarmOrchestrator {
                 }
             }
         }
+
+        outcome.rework_targets = normalize_rework_targets(outcome.rework_targets, workers);
 
         Ok((outcome, tok_in, tok_out))
     }
@@ -1950,13 +1971,44 @@ async fn execute_worker_body(
         }
 
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, true)?;
-        let req = ChatRequest {
-            messages: messages.clone(),
-            tools: tools.clone(),
-        };
-        let resp = ctx.llm.chat(req.clone()).await?;
+        let (resp, vision_warning) = crate::chat_with_image_fallback(
+            ctx.llm.as_ref(),
+            ctx.vision_llm.as_deref(),
+            &mut messages,
+            &tools,
+            Path::new(&ctx.workspace),
+        )
+        .await?;
+        if let Some(ref warn_msg) = vision_warning {
+            let _ = ctx.storage.append_swarm_message(
+                &ctx.swarm_id,
+                &worker.agent_key,
+                "orchestrator",
+                SwarmMessageKind::Error,
+                warn_msg,
+                Some(&json!({ "kind": "vision_unsupported" })),
+            );
+            let _ = append_trace(
+                &ctx.paths.traces_dir,
+                &ctx.job_id,
+                "vision_unsupported_warning",
+                json!({
+                    "agent_key": worker.agent_key,
+                    "model": ctx.llm.model_name(),
+                    "warning": warn_msg,
+                }),
+            );
+        }
 
-        let (d_in, d_out) = record_worker_tokens(ctx, &worker.agent_key, &req, &resp)?;
+        let (d_in, d_out) = record_worker_tokens(
+            ctx,
+            &worker.agent_key,
+            &ChatRequest {
+                messages: messages.clone(),
+                tools: tools.clone(),
+            },
+            &resp,
+        )?;
         tok_in += d_in;
         tok_out += d_out;
         final_text = resp.content.clone();
@@ -2118,6 +2170,16 @@ async fn execute_worker_body(
                         );
                     }
                     let mut result_for_llm = processed.text;
+                    let attached_images = crate::route_tool_images(
+                        &mut result_for_llm,
+                        &res.images,
+                        &tc.name,
+                        Path::new(&ctx.workspace),
+                        ctx.vision_llm.as_deref(),
+                        ctx.llm.model_name(),
+                        &worker.objective,
+                    )
+                    .await;
                     let is_ro = policy.classify_with_args(&tc.name, &normalized_args)
                         == PermissionTier::ReadOnly;
                     let loop_action = loop_detector.record_with_tier(
@@ -2130,7 +2192,9 @@ async fn execute_worker_body(
                         result_for_llm.push_str(&format!("\n\n[System Warning: {warn_msg}]"));
                     }
                     let mut tool_msg = Message::tool_result(&tc.name, tc.id.clone(), result_for_llm);
-                    tool_msg.images = res.images.into_iter().map(|i| i.data).collect();
+                    if !attached_images.is_empty() {
+                        tool_msg.images = attached_images;
+                    }
                     messages.push(tool_msg);
 
                     if let LoopAction::Fail(reason) = loop_action {
@@ -2803,17 +2867,93 @@ fn deterministic_skill_proposal(
     }
 }
 
+fn normalize_rework_targets(
+    targets: Vec<ReworkDirective>,
+    workers: &[SwarmAgentNode],
+) -> Vec<ReworkDirective> {
+    let subagents: Vec<&SwarmAgentNode> = workers
+        .iter()
+        .filter(|w| w.role == SwarmAgentRole::Subagent)
+        .collect();
+    if subagents.is_empty() {
+        return Vec::new();
+    }
+
+    let fallback_key = subagents
+        .iter()
+        .find(|w| w.status == SwarmAgentStatus::Failed)
+        .or_else(|| {
+            subagents
+                .iter()
+                .find(|w| w.status != SwarmAgentStatus::Skipped)
+        })
+        .unwrap_or(&subagents[0])
+        .agent_key
+        .clone();
+
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+
+    for directive in targets {
+        let raw = directive.agent_key.trim();
+        let resolved = if let Some(exact) = subagents.iter().find(|w| w.agent_key == raw) {
+            exact.agent_key.clone()
+        } else if let Some(ci) = subagents.iter().find(|w| {
+            w.agent_key.eq_ignore_ascii_case(raw) || w.name.eq_ignore_ascii_case(raw)
+        }) {
+            ci.agent_key.clone()
+        } else if subagents.len() == 1 {
+            subagents[0].agent_key.clone()
+        } else {
+            fallback_key.clone()
+        };
+
+        let fb = directive.feedback.trim().to_string();
+        if let Some(existing) = merged.get_mut(&resolved) {
+            if !fb.is_empty() && !existing.contains(&fb) {
+                if !existing.is_empty() {
+                    existing.push_str("\n- ");
+                }
+                existing.push_str(&fb);
+            }
+        } else {
+            order.push(resolved.clone());
+            merged.insert(resolved, fb);
+        }
+    }
+
+    order
+        .into_iter()
+        .map(|agent_key| {
+            let feedback = merged.remove(&agent_key).unwrap_or_default();
+            ReworkDirective {
+                agent_key,
+                feedback,
+            }
+        })
+        .collect()
+}
+
 fn build_final_synthesis(
     run: &SwarmRun,
     workers: &[SwarmAgentNode],
     proposals: &[SkillImprovementProposal],
+    final_approved: bool,
 ) -> String {
-    let mut out = format!(
+    let score = run.evaluation_score.unwrap_or(0);
+    let mut out = String::new();
+    if !final_approved || score < 60 {
+        out.push_str(&format!(
+            "> ⚠️ **Cảnh báo chất lượng Swarm**: Nhiệm vụ chưa đạt tiêu chuẩn hoàn thiện (Điểm Evaluator: **{score}/100**, Đạt: **{}**). Vui lòng kiểm tra nhận xét Evaluator và lịch sử lỗi bên dưới.\n\n",
+            if final_approved { "Có" } else { "Chưa" }
+        ));
+    }
+    out.push_str(&format!(
         "## Tổng hợp kết quả Swarm\n- **Mục tiêu**: {}\n- **Điểm đánh giá**: {}/100 (Vòng rework: {})\n",
         run.goal,
-        run.evaluation_score.unwrap_or(0),
+        score,
         run.rework_round
-    );
+    ));
     if let Some(ref eval_sum) = run.evaluation_summary {
         out.push_str(&format!("- **Nhận xét Evaluator**: {eval_sum}\n"));
     }
@@ -3323,5 +3463,165 @@ mod tests {
         assert!(artifacts.iter().any(|a| a.ends_with("merged.pdf")));
         assert!(artifacts.iter().any(|a| a.ends_with("page_1.pdf")));
         assert!(artifacts.iter().any(|a| a.ends_with("exported.pdf")));
+    }
+
+    #[test]
+    fn normalize_rework_targets_remaps_unknown_keys_and_deduplicates() {
+        let now = Utc::now();
+        let workers = vec![SwarmAgentNode {
+            id: "w1".into(),
+            swarm_id: "s1".into(),
+            agent_key: "converter".into(),
+            name: "PDF to CAD Converter".into(),
+            role: SwarmAgentRole::Subagent,
+            objective: "Convert PDF to DWG".into(),
+            status: SwarmAgentStatus::Completed,
+            attempt: 1,
+            assigned_skills: vec![],
+            servers: vec!["pdf".into(), "cad".into()],
+            depends_on: vec![],
+            output_summary: None,
+            artifacts: vec![],
+            error: None,
+            token_in: 0,
+            token_out: 0,
+            started_at: Some(now),
+            finished_at: Some(now),
+        }];
+
+        let directives = vec![
+            ReworkDirective {
+                agent_key: "analyst".into(),
+                feedback: "First fix".into(),
+            },
+            ReworkDirective {
+                agent_key: "Converter".into(),
+                feedback: "Second fix".into(),
+            },
+        ];
+        let normalized = normalize_rework_targets(directives, &workers);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].agent_key, "converter");
+        assert!(normalized[0].feedback.contains("First fix"));
+        assert!(normalized[0].feedback.contains("Second fix"));
+    }
+
+    #[tokio::test]
+    async fn chat_with_image_fallback_routes_via_vision_and_warns_without_vision() {
+        use agent_llm::{ChatResponse, LlmError, TokenUsage};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ImageRejectThenOkProvider {
+            calls: AtomicUsize,
+            model: String,
+        }
+
+        impl LlmProvider for ImageRejectThenOkProvider {
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    if req.messages.iter().any(|m| !m.images.is_empty()) {
+                        return Err(LlmError::Api {
+                            status: 400,
+                            body: r#"{"error":"this model does not support image input"}"#
+                                .to_string(),
+                        });
+                    }
+                    let combined = req
+                        .messages
+                        .iter()
+                        .map(|m| m.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(ChatResponse {
+                        content: combined,
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    })
+                })
+            }
+        }
+
+        struct MockVisionProvider;
+
+        impl LlmProvider for MockVisionProvider {
+            fn model_name(&self) -> &str {
+                "gemma4:31b"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    assert!(req.messages.iter().any(|m| !m.images.is_empty()));
+                    Ok(ChatResponse {
+                        content: "Detected rectangle 100x50".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    })
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+        // Case 1: With vision_llm configured -> analyzes via vision_llm and retries cleanly
+        let primary1 = ImageRejectThenOkProvider {
+            calls: AtomicUsize::new(0),
+            model: "gpt-oss:120b".into(),
+        };
+        let mut msgs1 = vec![Message::user_with_images(
+            "Inspect page",
+            vec![tiny_png_b64.into()],
+        )];
+        let (resp1, warn1) = crate::chat_with_image_fallback(
+            &primary1,
+            Some(&MockVisionProvider),
+            &mut msgs1,
+            &[],
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        assert!(warn1.is_none());
+        assert!(resp1.content.contains("Detected rectangle 100x50"));
+        assert!(msgs1[0].images.is_empty());
+
+        // Case 2: Without vision_llm -> strips images, injects Vietnamese warning, retries without crashing
+        let primary2 = ImageRejectThenOkProvider {
+            calls: AtomicUsize::new(0),
+            model: "gpt-oss:120b".into(),
+        };
+        let mut msgs2 = vec![Message::user_with_images(
+            "Inspect page",
+            vec![tiny_png_b64.into()],
+        )];
+        let (resp2, warn2) =
+            crate::chat_with_image_fallback(&primary2, None, &mut msgs2, &[], tmp.path())
+                .await
+                .unwrap();
+        let warn_text = warn2.expect("expected Vietnamese vision warning");
+        assert!(warn_text.contains("CẢNH BÁO VISION"));
+        assert!(warn_text.contains("gemma4:31b"));
+        assert!(resp2.content.contains("CẢNH BÁO VISION"));
     }
 }

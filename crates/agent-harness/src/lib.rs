@@ -19,13 +19,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_knowledge::KnowledgeStore;
-use agent_llm::{ChatRequest, LlmError, LlmProvider};
-use agent_mcp::{McpCallResult, McpError, McpSupervisor};
+use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider};
+use agent_mcp::{McpCallResult, McpError, McpImageContent, McpSupervisor};
 use agent_storage::{Storage, StorageError, normalize_absolute_path};
 use agent_types::{
     AgentRule, AppConfig, Approval, ApprovalDecision, DataPaths, FlowDefinition, HarnessConfig,
     Job, JobStatus, Message, MessageRole, PermissionTier, SkillDocument, Step, ToolCall, ToolSpec,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -77,6 +79,7 @@ pub struct Harness {
     knowledge: KnowledgeStore,
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
+    vision_llm: Option<Arc<dyn LlmProvider>>,
     paths: DataPaths,
     config: HarnessConfig,
     global_tool_tiers: std::collections::BTreeMap<String, PermissionTier>,
@@ -114,6 +117,7 @@ impl Harness {
             knowledge,
             mcp,
             llm,
+            vision_llm: None,
             paths,
             config: app_config.harness.clone(),
             global_tool_tiers: app_config.policy.tool_tiers.clone(),
@@ -123,6 +127,11 @@ impl Harness {
             user_rules: Vec::new(),
             active_skills: Vec::new(),
         }
+    }
+
+    pub fn with_vision_llm(mut self, vision_llm: Option<Arc<dyn LlmProvider>>) -> Self {
+        self.vision_llm = vision_llm;
+        self
     }
 
     pub fn with_user_rules(mut self, rules: Vec<AgentRule>) -> Self {
@@ -440,13 +449,30 @@ impl Harness {
                     )?;
                 }
 
-                let chat_req = ChatRequest {
-                    messages: messages.clone(),
-                    tools: tools.clone(),
-                };
-                let resp = self.llm.chat(chat_req.clone()).await?;
+                let (resp, vision_warning) = chat_with_image_fallback(
+                    self.llm.as_ref(),
+                    self.vision_llm.as_deref(),
+                    &mut messages,
+                    &tools,
+                    Path::new(&job.workspace),
+                )
+                .await?;
+                if let Some(ref warn_msg) = vision_warning {
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "vision_unsupported_warning",
+                        json!({ "model": self.llm.model_name(), "warning": warn_msg }),
+                    )?;
+                }
 
-                let (d_in, d_out) = context::resolve_token_usage(&chat_req, &resp);
+                let (d_in, d_out) = context::resolve_token_usage(
+                    &ChatRequest {
+                        messages: messages.clone(),
+                        tools: tools.clone(),
+                    },
+                    &resp,
+                );
                 job.token_in += d_in;
                 job.token_out += d_out;
                 self.storage.add_job_tokens(&job.id, d_in, d_out)?;
@@ -500,18 +526,22 @@ impl Harness {
                     }
 
                     if self.config.enable_visual_verifier && !touched_files.is_empty() {
-                        let vision_opt = if self.config.vision_model.is_some()
-                            && !self.llm.model_name().starts_with("scripted")
-                        {
-                            Some(self.llm.as_ref())
-                        } else {
-                            None
-                        };
+                        let vision_opt = self.vision_llm.as_deref().or_else(|| {
+                            if self.config.vision_model.is_some()
+                                && !self.llm.model_name().starts_with("scripted")
+                            {
+                                Some(self.llm.as_ref())
+                            } else {
+                                None
+                            }
+                        });
+                        let vision_enabled =
+                            self.vision_llm.is_some() || self.config.vision_model.is_some();
                         let vis = verify_visual(
                             Path::new(&job.workspace),
                             &touched_files,
                             vision_opt,
-                            self.config.vision_model.is_some(),
+                            vision_enabled,
                         )
                         .await;
                         if !vis.previews.is_empty() {
@@ -813,6 +843,16 @@ impl Harness {
                                 json!({ "step_no": step_no, "tool": tc.name }),
                             )?;
                         }
+                        let attached_images = route_tool_images(
+                            &mut result_for_llm,
+                            &res.images,
+                            &tc.name,
+                            Path::new(&job.workspace),
+                            self.vision_llm.as_deref(),
+                            self.llm.model_name(),
+                            &job.title,
+                        )
+                        .await;
 
                         let is_read_only = policy.classify_with_args(&tc.name, &normalized_args)
                             == PermissionTier::ReadOnly;
@@ -860,9 +900,8 @@ impl Harness {
 
                         let mut tool_msg =
                             Message::tool_result(&tc.name, tc.id.clone(), result_for_llm);
-                        if !res.images.is_empty() {
-                            tool_msg.images =
-                                res.images.iter().map(|i| i.data.clone()).collect();
+                        if !attached_images.is_empty() {
+                            tool_msg.images = attached_images;
                         }
                         messages.push(tool_msg);
 
@@ -1036,7 +1075,17 @@ impl Harness {
             &exec_args,
             &res,
         )?;
-        let result_for_llm = processed.text;
+        let mut result_for_llm = processed.text;
+        let attached_images = route_tool_images(
+            &mut result_for_llm,
+            &res.images,
+            &pending.tool_name,
+            Path::new(&job.workspace),
+            self.vision_llm.as_deref(),
+            self.llm.model_name(),
+            &job.title,
+        )
+        .await;
         if processed.tainted {
             job.tainted = true;
             append_trace(
@@ -1062,8 +1111,8 @@ impl Harness {
         })?;
 
         let mut tool_msg = Message::tool_result(&pending.tool_name, tc_id, result_for_llm);
-        if !res.images.is_empty() {
-            tool_msg.images = res.images.iter().map(|i| i.data.clone()).collect();
+        if !attached_images.is_empty() {
+            tool_msg.images = attached_images;
         }
         messages.push(tool_msg);
 
@@ -1658,6 +1707,216 @@ pub fn refresh_active_skills_block(system_content: &mut String, skills: &[SkillD
     block.push_str(formatted.trim());
     block.push_str(END_TAG);
     system_content.push_str(&block);
+}
+
+pub(crate) fn save_tool_images_to_workspace(
+    workspace: &Path,
+    tool_name: &str,
+    images: &[McpImageContent],
+) -> Vec<PathBuf> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let dir = workspace.join(".tool_images");
+    if fs::create_dir_all(&dir).is_err() {
+        return Vec::new();
+    }
+    let sanitized: String = tool_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+    let mut saved = Vec::new();
+    for (idx, img) in images.iter().enumerate() {
+        let Ok(bytes) = BASE64.decode(img.data.trim()) else {
+            continue;
+        };
+        let ext = if img.mime_type.to_ascii_lowercase().contains("jpeg")
+            || img.mime_type.to_ascii_lowercase().contains("jpg")
+        {
+            "jpg"
+        } else if img.mime_type.to_ascii_lowercase().contains("webp") {
+            "webp"
+        } else {
+            "png"
+        };
+        let out_path = dir.join(format!("{sanitized}_{stamp}_{idx}.{ext}"));
+        if fs::write(&out_path, bytes).is_ok() {
+            saved.push(out_path);
+        }
+    }
+    saved
+}
+
+pub(crate) async fn analyze_images_with_vision(
+    vision_llm: &dyn LlmProvider,
+    tool_name: &str,
+    images: &[McpImageContent],
+    context_hint: &str,
+) -> std::result::Result<String, String> {
+    if images.is_empty() {
+        return Ok(String::new());
+    }
+    let prompt = format!(
+        "Analyze the attached image(s) produced by tool `{tool_name}`{}. \
+        Extract all visible technical details faithfully: geometry, lines, shapes, dimensions, \
+        coordinates/scale, text labels, tables, title block, and layout structure so a downstream agent can work from this description accurately.",
+        if context_hint.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" for task `{}`", context_hint.trim())
+        }
+    );
+    let image_data: Vec<String> = images.iter().map(|i| i.data.clone()).collect();
+    let req = ChatRequest {
+        messages: vec![Message::user_with_images(prompt, image_data)],
+        tools: Vec::new(),
+    };
+    vision_llm
+        .chat(req)
+        .await
+        .map(|r| r.content)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn route_tool_images(
+    result_for_llm: &mut String,
+    images: &[McpImageContent],
+    tool_name: &str,
+    workspace: &Path,
+    vision_llm: Option<&dyn LlmProvider>,
+    primary_model_name: &str,
+    context_hint: &str,
+) -> Vec<String> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let saved = save_tool_images_to_workspace(workspace, tool_name, images);
+    if !saved.is_empty() {
+        let paths: Vec<String> = saved.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        result_for_llm.push_str(&format!(
+            "\n[Saved image(s) to workspace: {}]",
+            paths.join(", ")
+        ));
+    }
+    if let Some(vllm) = vision_llm
+        && !vllm.model_name().eq_ignore_ascii_case(primary_model_name)
+        && !vllm.model_name().starts_with("scripted")
+    {
+        match analyze_images_with_vision(vllm, tool_name, images, context_hint).await {
+            Ok(desc) => {
+                result_for_llm.push_str(&format!(
+                    "\n\n[Vision Analysis ({})]:\n{}",
+                    vllm.model_name(),
+                    desc
+                ));
+                return Vec::new();
+            }
+            Err(err) => {
+                result_for_llm.push_str(&format!(
+                    "\n\n[Vision Analysis Error ({})]: {}",
+                    vllm.model_name(),
+                    err
+                ));
+                if !agent_llm::infer_vision_support(primary_model_name) {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    images.iter().map(|i| i.data.clone()).collect()
+}
+
+pub(crate) async fn chat_with_image_fallback(
+    llm: &dyn LlmProvider,
+    vision_llm: Option<&dyn LlmProvider>,
+    messages: &mut Vec<Message>,
+    tools: &[ToolSpec],
+    workspace: &Path,
+) -> std::result::Result<(ChatResponse, Option<String>), LlmError> {
+    let req = ChatRequest {
+        messages: messages.clone(),
+        tools: tools.to_vec(),
+    };
+    match llm.chat(req).await {
+        Ok(resp) => Ok((resp, None)),
+        Err(err) if agent_llm::is_image_unsupported_error(&err) => {
+            let mut had_images = false;
+            let mut routed_with_vision = false;
+            for (idx, msg) in messages.iter_mut().enumerate() {
+                if msg.images.is_empty() {
+                    continue;
+                }
+                had_images = true;
+                let imgs: Vec<McpImageContent> = msg
+                    .images
+                    .iter()
+                    .map(|d| McpImageContent {
+                        mime_type: "image/png".to_string(),
+                        data: d.clone(),
+                    })
+                    .collect();
+                let saved =
+                    save_tool_images_to_workspace(workspace, &format!("msg_{idx}"), &imgs);
+                if !saved.is_empty() {
+                    let paths: Vec<String> =
+                        saved.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                    msg.content.push_str(&format!(
+                        "\n[Saved image(s) to workspace: {}]",
+                        paths.join(", ")
+                    ));
+                }
+                if let Some(vllm) = vision_llm
+                    && !vllm.model_name().eq_ignore_ascii_case(llm.model_name())
+                    && !vllm.model_name().starts_with("scripted")
+                {
+                    match analyze_images_with_vision(vllm, "tool_image", &imgs, "").await {
+                        Ok(desc) => {
+                            routed_with_vision = true;
+                            msg.content.push_str(&format!(
+                                "\n\n[Vision Analysis ({})]:\n{}",
+                                vllm.model_name(),
+                                desc
+                            ));
+                        }
+                        Err(verr) => {
+                            msg.content.push_str(&format!(
+                                "\n\n[Vision Analysis Error ({})]: {}",
+                                vllm.model_name(),
+                                verr
+                            ));
+                        }
+                    }
+                }
+                msg.images.clear();
+            }
+
+            if !had_images {
+                return Err(err);
+            }
+
+            let warning = if routed_with_vision {
+                None
+            } else {
+                let warn_msg = format!(
+                    "⚠️ CẢNH BÁO VISION: Model chính `{}` không hỗ trợ đọc ảnh (Vision). Vui lòng vào Cài đặt -> Vision Model để cấu hình model hỗ trợ Vision (ví dụ: gemma4:31b trên Ollama Cloud) hoặc đổi model chính sang model hỗ trợ Vision.",
+                    llm.model_name()
+                );
+                if let Some(last_msg) = messages.last_mut() {
+                    last_msg.content.push_str(&format!("\n\n{warn_msg}"));
+                }
+                Some(warn_msg)
+            };
+
+            let retry_req = ChatRequest {
+                messages: messages.clone(),
+                tools: tools.to_vec(),
+            };
+            let resp = llm.chat(retry_req).await?;
+            Ok((resp, warning))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

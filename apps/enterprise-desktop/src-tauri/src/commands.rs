@@ -7,7 +7,8 @@ use agent_llm::ProviderPingResult;
 use agent_runtime::{
     AgentRuntime, AppStatusDto, AppUpdateSummaryDto, ArtifactDto, ArtifactPreviewDto,
     BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto, RolePack,
-    SaveBusinessMcpInput, SwarmEventSink, ping_llm, resolve_ollama_api_key, role_packs,
+    SaveBusinessMcpInput, SwarmEventSink, VisionStatusDto, ping_llm, resolve_ollama_api_key,
+    role_packs,
 };
 use agent_storage::secrets;
 use agent_types::{
@@ -29,6 +30,7 @@ pub struct SetupStateDto {
     pub provider_mode: String,
     pub base_url: String,
     pub model: String,
+    pub vision_model: Option<String>,
     pub poll_secs: u64,
     pub has_api_key: bool,
     pub allow_external_read: bool,
@@ -55,6 +57,7 @@ pub struct SaveSettingsInput {
     pub provider: String,
     pub base_url: String,
     pub model: String,
+    pub vision_model: Option<String>,
     pub poll_secs: u64,
     pub api_key: Option<String>,
     pub roles: Option<Vec<Role>>,
@@ -153,6 +156,7 @@ fn config_to_state_dto(rt: &AgentRuntime, cfg: &AppConfig) -> SetupStateDto {
         provider_mode,
         base_url: cfg.llm.base_url.clone(),
         model: cfg.llm.model.clone(),
+        vision_model: cfg.harness.vision_model.clone(),
         poll_secs: cfg.mail.poll_secs,
         has_api_key: resolve_ollama_api_key().is_some(),
         allow_external_read: cfg.policy.allow_external_read,
@@ -249,6 +253,11 @@ pub async fn complete_setup(
 pub async fn llm_ping(rt: State<'_, AppRuntime>) -> Result<ProviderPingResult, String> {
     let cfg = rt.config_snapshot();
     ping_llm(&cfg).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn check_vision_status(rt: State<'_, AppRuntime>) -> Result<VisionStatusDto, String> {
+    Ok(rt.check_vision_status().await)
 }
 
 #[tauri::command]
@@ -739,6 +748,14 @@ pub async fn save_settings(
             }
             if let Some(auto_update) = input.auto_update_on_startup {
                 cfg.craft.auto_update_on_startup = auto_update;
+            }
+            if let Some(vm) = input.vision_model {
+                let trimmed = vm.trim().to_string();
+                cfg.harness.vision_model = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
             }
         })
         .map_err(err_str)?;

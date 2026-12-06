@@ -47,7 +47,10 @@ use crate::config::{
 };
 use crate::flows::get_flow;
 use crate::intent::{route_chat_servers, route_chat_servers_with_input};
-use crate::llm::{ProviderPurpose, build_provider, purpose_for_flow};
+use crate::llm::{
+    ProviderPurpose, VisionStatusDto, build_provider, build_vision_provider, check_vision_status,
+    purpose_for_flow,
+};
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::paths::resolve_data_dir;
 #[cfg(test)]
@@ -380,7 +383,40 @@ impl AgentRuntime {
             self.paths.clone(),
             cfg,
         )
+        .with_vision_llm(build_vision_provider(cfg))
         .with_user_rules(rules))
+    }
+
+    pub async fn check_vision_status(&self) -> VisionStatusDto {
+        let cfg = self.config_snapshot();
+        check_vision_status(&cfg).await
+    }
+
+    fn prepare_staged_input(
+        &self,
+        cfg: &AppConfig,
+        explicit_input: Option<&Path>,
+        prompt: &str,
+        workspace: &Path,
+    ) -> Result<(Option<PathBuf>, bool)> {
+        let ws_root = self.effective_workspaces_dir();
+        if let Some(inp) = explicit_input {
+            if let Some(staged) =
+                stage_input_file_if_external(inp, workspace, &ws_root, cfg, true)?
+            {
+                return Ok((Some(staged), true));
+            }
+            return Ok((Some(normalize_absolute_path(inp)?), false));
+        }
+        if let Some(found) = extract_external_file_path_from_prompt(prompt) {
+            if let Some(staged) =
+                stage_input_file_if_external(&found, workspace, &ws_root, cfg, false)?
+            {
+                return Ok((Some(staged), true));
+            }
+            return Ok((Some(normalize_absolute_path(&found)?), false));
+        }
+        Ok((None, false))
     }
 
     fn harness_for_with_skills(
@@ -574,19 +610,35 @@ impl AgentRuntime {
                 self.paths.clone(),
                 &cfg,
             )
+            .with_vision_llm(build_vision_provider(&cfg))
             .with_user_rules(user_rules)
             .with_event_sink(event_sink),
         );
 
-        let input_path = input
+        let raw_input_path = input
             .input_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(PathBuf::from);
+        let (effective_input, staged) = self.prepare_staged_input(
+            &cfg,
+            raw_input_path.as_deref(),
+            &input.prompt,
+            &ws_canon,
+        )?;
+        let input_path = effective_input
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        let mut effective_prompt = input.prompt;
+        if staged && let Some(ref staged_str) = input_path {
+            effective_prompt.push_str(&format!(
+                "\n\n[Hệ thống đã chép tệp nguồn vào workspace để Craft Apps đọc an toàn: {staged_str}]"
+            ));
+        }
 
         let run = orchestrator.create_run(CreateSwarmRequest {
-            prompt: input.prompt,
+            prompt: effective_prompt,
             input_path,
             workspace: ws_str,
             max_rework_rounds: input.max_rework_rounds.unwrap_or(2),
@@ -659,7 +711,9 @@ impl AgentRuntime {
             .resolve_compiled_flow("pdf-grid-word")
             .context("missing pdf-grid-word flow")?;
         let ws_canon = self.new_job_workspace("pdf-grid-word")?;
-        let input_canon = normalize_absolute_path(input_path)?;
+        let (staged_opt, _) =
+            self.prepare_staged_input(&cfg, Some(input_path), "", &ws_canon)?;
+        let input_canon = staged_opt.unwrap_or(normalize_absolute_path(input_path)?);
 
         let ws_str = ws_canon.to_string_lossy().to_string();
         let input_str = input_canon.to_string_lossy().to_string();
@@ -720,7 +774,12 @@ impl AgentRuntime {
             .with_context(|| format!("flow `{flow_id}` not found"))?;
         let ws_canon = self.new_job_workspace(flow_id)?;
         let ws_str = ws_canon.to_string_lossy().to_string();
-        let input_canon = input_path.map(normalize_absolute_path).transpose()?;
+        let (input_canon, _) = self.prepare_staged_input(
+            &cfg,
+            input_path,
+            prompt.unwrap_or_default(),
+            &ws_canon,
+        )?;
         let input_str = input_canon
             .as_ref()
             .map(|p| p.to_string_lossy().to_string());
@@ -839,10 +898,6 @@ impl AgentRuntime {
     ) -> Result<String> {
         self.paths.ensure_dirs()?;
         let cfg = self.config_snapshot();
-        let input_canon = input_path.map(normalize_absolute_path).transpose()?;
-        let input_str = input_canon
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string());
 
         let provider = build_provider(
             &cfg,
@@ -854,10 +909,23 @@ impl AgentRuntime {
 
         if let Some(conv_id) = conversation_id {
             let mut job = self.storage.get_job(conv_id)?;
+            let (input_canon, staged) = self.prepare_staged_input(
+                &cfg,
+                input_path,
+                text,
+                Path::new(&job.workspace),
+            )?;
+            let input_str = input_canon
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
             let mut messages: Vec<Message> =
                 serde_json::from_str(&job.messages_json).unwrap_or_default();
             let user_text = if let Some(ref inp) = input_str {
-                format!("{text}\n\n[Tệp đính kèm: {inp}]")
+                if staged {
+                    format!("{text}\n\n[Tệp đính kèm (đã chép vào workspace): {inp}]")
+                } else {
+                    format!("{text}\n\n[Tệp đính kèm: {inp}]")
+                }
             } else {
                 text.to_string()
             };
@@ -900,6 +968,11 @@ impl AgentRuntime {
 
         let ws_canon = self.new_job_workspace("chat")?;
         let ws_str = ws_canon.to_string_lossy().to_string();
+        let (input_canon, staged) =
+            self.prepare_staged_input(&cfg, input_path, text, &ws_canon)?;
+        let input_str = input_canon
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
         let short_title: String = text
             .lines()
             .next()
@@ -920,7 +993,11 @@ impl AgentRuntime {
             &cfg.mcp.servers,
         );
         let user_prompt = if let Some(ref inp) = input_str {
-            format!("{text}\n\n[Tệp đính kèm: {inp}]")
+            if staged {
+                format!("{text}\n\n[Tệp đính kèm (đã chép vào workspace): {inp}]")
+            } else {
+                format!("{text}\n\n[Tệp đính kèm: {inp}]")
+            }
         } else {
             text.to_string()
         };
@@ -2483,6 +2560,110 @@ fn is_valid_non_mock_server(srv: &McpServerConfig) -> bool {
     !p.is_absolute() || p.exists()
 }
 
+pub fn extract_external_file_path_from_prompt(prompt: &str) -> Option<PathBuf> {
+    for quote in ['"', '\''] {
+        let mut rest = prompt;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            let cand = after[..end].trim();
+            if !cand.is_empty() {
+                let p = Path::new(cand);
+                if p.is_absolute() && p.is_file() {
+                    return Some(p.to_path_buf());
+                }
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    for tok in prompt.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '`' | '"' | '\''));
+        if cleaned.len() >= 4 {
+            let p = Path::new(cleaned);
+            if p.is_absolute() && p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+pub fn stage_input_file_if_external(
+    input_path: &Path,
+    workspace: &Path,
+    workspaces_root: &Path,
+    cfg: &AppConfig,
+    explicit_attachment: bool,
+) -> Result<Option<PathBuf>> {
+    if !input_path.is_file() {
+        return Ok(None);
+    }
+    let canon_src = normalize_absolute_path(input_path)?;
+    let canon_ws_root =
+        normalize_absolute_path(workspaces_root).unwrap_or_else(|_| workspaces_root.to_path_buf());
+    let canon_ws = normalize_absolute_path(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    if canon_src.starts_with(&canon_ws_root) || canon_src.starts_with(&canon_ws) {
+        return Ok(None);
+    }
+
+    let allowed = if explicit_attachment {
+        true
+    } else if !cfg.policy.allow_external_read {
+        false
+    } else if cfg.policy.allowed_read_dirs.is_empty() {
+        true
+    } else {
+        cfg.policy.allowed_read_dirs.iter().any(|dir| {
+            normalize_absolute_path(Path::new(dir))
+                .is_ok_and(|allowed_dir| canon_src.starts_with(&allowed_dir))
+        })
+    };
+    if !allowed {
+        return Ok(None);
+    }
+
+    let max_bytes = (cfg.harness.max_read_file_bytes as u64).max(128 * 1024 * 1024);
+    let file_size = fs::metadata(&canon_src)?.len();
+    if file_size > max_bytes {
+        anyhow::bail!(
+            "Tệp nguồn `{}` ({} bytes) vượt quá giới hạn cho phép ({} bytes).",
+            canon_src.display(),
+            file_size,
+            max_bytes
+        );
+    }
+
+    let inputs_dir = canon_ws.join("inputs");
+    fs::create_dir_all(&inputs_dir)?;
+    let file_name = canon_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("input_file");
+    let mut dest = inputs_dir.join(file_name);
+    if dest.exists() {
+        let stem = Path::new(file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("input");
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let short_id = &Uuid::new_v4().to_string()[..6];
+        let unique_name = if ext.is_empty() {
+            format!("{stem}_{short_id}")
+        } else {
+            format!("{stem}_{short_id}.{ext}")
+        };
+        dest = inputs_dir.join(unique_name);
+    }
+    fs::copy(&canon_src, &dest)?;
+    Ok(Some(normalize_absolute_path(&dest)?))
+}
+
 pub fn read_compaction_count_from_trace(traces_dir: &Path, job_id: &str) -> usize {
     let path = traces_dir.join(format!("{job_id}.jsonl"));
     let Ok(file) = fs::File::open(path) else {
@@ -3288,5 +3469,56 @@ mod tests {
         let word_after = listed_after.iter().find(|a| a.name == "word").unwrap();
         assert_eq!(word_after.version.as_deref(), Some("0.21.0"));
         assert!(!word_after.update_available);
+    }
+
+    #[test]
+    fn stages_external_input_file_and_respects_policy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ext_dir = tmp.path().join("external");
+        let other_dir = tmp.path().join("other");
+        let ws_root = tmp.path().join("workspaces");
+        let job_ws = ws_root.join("job1");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::create_dir_all(&job_ws).unwrap();
+
+        let ext_pdf = ext_dir.join("1 Plot Plan.pdf");
+        let other_pdf = other_dir.join("blocked.pdf");
+        fs::write(&ext_pdf, b"%PDF-1.4 sample").unwrap();
+        fs::write(&other_pdf, b"%PDF-1.4 other").unwrap();
+
+        let prompt = format!("đọc file \"{}\" và chuyển sang dwg", ext_pdf.display());
+        assert_eq!(
+            extract_external_file_path_from_prompt(&prompt),
+            Some(ext_pdf.clone())
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.policy.allow_external_read = false;
+        // Prompt-referenced external file blocked when allow_external_read=false
+        assert!(
+            stage_input_file_if_external(&ext_pdf, &job_ws, &ws_root, &cfg, false)
+                .unwrap()
+                .is_none()
+        );
+        // Explicit user attachment allowed and copied into <workspace>/inputs/
+        let staged = stage_input_file_if_external(&ext_pdf, &job_ws, &ws_root, &cfg, true)
+            .unwrap()
+            .expect("explicit attachment should stage");
+        assert!(staged.exists());
+        assert!(staged.starts_with(normalize_absolute_path(&job_ws).unwrap()));
+
+        // Policy allow_external_read=true + allowed_read_dirs whitelist enforced
+        cfg.policy.allow_external_read = true;
+        cfg.policy.allowed_read_dirs = vec![ext_dir.to_string_lossy().to_string()];
+        assert!(
+            stage_input_file_if_external(&other_pdf, &job_ws, &ws_root, &cfg, false)
+                .unwrap()
+                .is_none()
+        );
+        let staged2 = stage_input_file_if_external(&ext_pdf, &job_ws, &ws_root, &cfg, false)
+            .unwrap()
+            .expect("whitelisted dir should stage");
+        assert!(staged2.exists());
     }
 }

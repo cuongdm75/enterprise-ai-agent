@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, RoleId, RolePack } from "../api";
+import { api, RoleId, RolePack, VisionStatusDto } from "../api";
 
 interface SettingsProps {
   onSaved?: () => void;
@@ -13,6 +13,8 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
   const [provider, setProvider] = useState<ProviderMode>("ollama_cloud");
   const [baseUrl, setBaseUrl] = useState("https://ollama.com");
   const [model, setModel] = useState("gpt-oss:120b");
+  const [visionModel, setVisionModel] = useState("");
+  const [visionStatus, setVisionStatus] = useState<VisionStatusDto | null>(null);
   const [pollSecs, setPollSecs] = useState(60);
   const [apiKey, setApiKey] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
@@ -38,6 +40,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         setProvider(s.providerMode);
         setBaseUrl(s.baseUrl);
         setModel(s.model);
+        setVisionModel(s.visionModel ?? "");
         setPollSecs(s.pollSecs);
         setHasApiKey(s.hasApiKey);
         setSelectedRoles(s.roles);
@@ -48,6 +51,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         setAutoUpdateOnStartup(s.autoUpdateOnStartup ?? true);
         setRoles(r);
         setDirty(false);
+        api.checkVisionStatus().then(setVisionStatus).catch(() => {});
       })
       .catch((e) => setError(String(e)));
   }, []);
@@ -81,6 +85,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         provider,
         baseUrl,
         model,
+        visionModel: visionModel.trim(),
         pollSecs: Number(pollSecs) || 0,
         apiKey: apiKey.trim() ? apiKey.trim() : undefined,
         roles: selectedRoles,
@@ -93,6 +98,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       setProvider(updated.providerMode);
       setBaseUrl(updated.baseUrl);
       setModel(updated.model);
+      setVisionModel(updated.visionModel ?? "");
       setHasApiKey(updated.hasApiKey);
       setAllowExternalRead(updated.allowExternalRead);
       setAllowedReadDirs(updated.allowedReadDirs);
@@ -102,6 +108,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       setApiKey("");
       setDirty(false);
       setStatusMsg("Đã lưu cấu hình.");
+      api.checkVisionStatus().then(setVisionStatus).catch(() => {});
       onSaved?.();
       return true;
     } catch (e) {
@@ -199,7 +206,19 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         </div>
 
         <div className="form-field">
-          <label>Model</label>
+          <label>
+            Model chính{" "}
+            {visionStatus && (
+              <span
+                className={`badge ${visionStatus.effectiveVisionReady ? "ok" : "warn"}`}
+                style={{ marginLeft: 6 }}
+              >
+                {visionStatus.effectiveVisionReady
+                  ? "✅ Sẵn sàng đọc ảnh (Vision)"
+                  : "⚠️ Chưa có Vision Model"}
+              </span>
+            )}
+          </label>
           <input
             type="text"
             value={model}
@@ -208,6 +227,51 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
               setDirty(true);
             }}
           />
+        </div>
+
+        <div className="form-field">
+          <label>Vision Model (đọc ảnh, bản vẽ PDF/CAD, Visual Verifier)</label>
+          <input
+            type="text"
+            placeholder="Ví dụ: gemma4:31b (Ollama Cloud) — để trống nếu Model chính đã hỗ trợ Vision"
+            value={visionModel}
+            onChange={(e) => {
+              setVisionModel(e.target.value);
+              setDirty(true);
+            }}
+          />
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6, alignItems: "center" }}>
+            <span style={{ fontSize: 12, color: "var(--muted)" }}>Gợi ý Ollama Cloud Vision:</span>
+            {(
+              visionStatus?.recommendedCloudModels ?? [
+                "gemma4:31b",
+                "kimi-k3",
+                "glm-5.4",
+                "mistral-large-4",
+                "deepseek-v4.1-flash",
+              ]
+            ).map((m) => (
+              <button
+                key={m}
+                type="button"
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                onClick={() => {
+                  setVisionModel(m);
+                  setDirty(true);
+                }}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+          {visionStatus && !visionStatus.effectiveVisionReady && (
+            <div className="warn-box" style={{ marginTop: 8, fontSize: 12 }}>
+              <strong>{visionStatus.warningVi}</strong>
+              {visionStatus.guidanceVi && (
+                <div style={{ marginTop: 4 }}>{visionStatus.guidanceVi}</div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="form-field">
