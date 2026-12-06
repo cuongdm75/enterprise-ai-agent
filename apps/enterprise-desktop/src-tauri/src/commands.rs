@@ -12,9 +12,9 @@ use agent_runtime::{
 };
 use agent_storage::secrets;
 use agent_types::{
-    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, Job, PermissionTier, Role,
-    SaveSkillInput, SkillDocument, SkillImprovementProposal, StartSwarmInput, SwarmDetailDto,
-    SwarmRun,
+    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, Job, LlmConfig,
+    LlmModelProfile, PermissionTier, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal,
+    StartSwarmInput, SwarmDetailDto, SwarmRun,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -30,6 +30,7 @@ pub struct SetupStateDto {
     pub provider_mode: String,
     pub base_url: String,
     pub model: String,
+    pub models: Vec<LlmModelProfile>,
     pub vision_model: Option<String>,
     pub poll_secs: u64,
     pub has_api_key: bool,
@@ -57,6 +58,7 @@ pub struct SaveSettingsInput {
     pub provider: String,
     pub base_url: String,
     pub model: String,
+    pub models: Option<Vec<LlmModelProfile>>,
     pub vision_model: Option<String>,
     pub poll_secs: u64,
     pub api_key: Option<String>,
@@ -156,6 +158,9 @@ fn config_to_state_dto(rt: &AgentRuntime, cfg: &AppConfig) -> SetupStateDto {
         provider_mode,
         base_url: cfg.llm.base_url.clone(),
         model: cfg.llm.model.clone(),
+        models: cfg
+            .llm
+            .effective_profiles(cfg.harness.vision_model.as_deref()),
         vision_model: cfg.harness.vision_model.clone(),
         poll_secs: cfg.mail.poll_secs,
         has_api_key: resolve_ollama_api_key().is_some(),
@@ -749,7 +754,24 @@ pub async fn save_settings(
             if let Some(auto_update) = input.auto_update_on_startup {
                 cfg.craft.auto_update_on_startup = auto_update;
             }
-            if let Some(vm) = input.vision_model {
+            let explicit_vision = input
+                .vision_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(raw_models) = input.models {
+                let normalized = LlmConfig::normalize_profiles(raw_models);
+                if let Some(first) = normalized.first() {
+                    cfg.llm.model = first.model.clone();
+                }
+                let synced_vision = normalized
+                    .iter()
+                    .find(|m| m.supports_vision || m.role.eq_ignore_ascii_case("vision"))
+                    .map(|m| m.model.clone());
+                cfg.llm.models = normalized;
+                cfg.harness.vision_model = explicit_vision.or(synced_vision);
+            } else if let Some(vm) = input.vision_model {
                 let trimmed = vm.trim().to_string();
                 cfg.harness.vision_model = if trimmed.is_empty() {
                     None

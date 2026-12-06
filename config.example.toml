@@ -9,6 +9,30 @@ model = "gpt-oss:120b"
 # For local Ollama, set base_url = "http://localhost:11434" (no API key required).
 timeout_secs = 120
 
+[[llm.models]]
+id = "primary"
+label = "Model chính (Suy luận sâu)"
+model = "gpt-oss:120b"
+role = "reasoning"
+strengths = "Suy luận sâu, lập kế hoạch, tổng hợp và gọi công cụ phức tạp"
+supportsVision = false
+
+[[llm.models]]
+id = "vision"
+label = "Vision Model (Đọc ảnh & Bản vẽ)"
+model = "gemma4:31b"
+role = "vision"
+strengths = "Đọc ảnh chụp màn hình, bản vẽ PDF/CAD và kiểm chứng trực quan"
+supportsVision = true
+
+[[llm.models]]
+id = "fast"
+label = "Model Nhanh (Soạn thảo & Tóm tắt)"
+model = "deepseek-v4.1-flash"
+role = "fast"
+strengths = "Tốc độ cao, phân loại, tóm tắt và định dạng tài liệu"
+supportsVision = false
+
 [harness]
 max_steps = 40
 max_active_tools = 96

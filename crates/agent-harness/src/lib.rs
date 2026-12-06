@@ -24,7 +24,8 @@ use agent_mcp::{McpCallResult, McpError, McpImageContent, McpSupervisor};
 use agent_storage::{Storage, StorageError, normalize_absolute_path};
 use agent_types::{
     AgentRule, AppConfig, Approval, ApprovalDecision, DataPaths, FlowDefinition, HarnessConfig,
-    Job, JobStatus, Message, MessageRole, PermissionTier, SkillDocument, Step, ToolCall, ToolSpec,
+    Job, JobStatus, LlmModelProfile, Message, MessageRole, PermissionTier, SkillDocument, Step,
+    ToolCall, ToolSpec,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -63,6 +64,217 @@ pub enum HarnessError {
 
 pub type Result<T> = std::result::Result<T, HarnessError>;
 
+pub type ModelFactory = Arc<dyn Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ModelPoolEntry {
+    pub profile: LlmModelProfile,
+    pub provider: Arc<dyn LlmProvider>,
+}
+
+#[derive(Clone)]
+pub struct ModelPool {
+    default_provider: Arc<dyn LlmProvider>,
+    entries: Vec<ModelPoolEntry>,
+    factory: Option<ModelFactory>,
+}
+
+impl ModelPool {
+    pub fn single(default_provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            default_provider,
+            entries: Vec::new(),
+            factory: None,
+        }
+    }
+
+    pub fn new(
+        default_provider: Arc<dyn LlmProvider>,
+        entries: Vec<ModelPoolEntry>,
+        factory: Option<ModelFactory>,
+    ) -> Self {
+        Self {
+            default_provider,
+            entries,
+            factory,
+        }
+    }
+
+    pub fn default_provider(&self) -> Arc<dyn LlmProvider> {
+        Arc::clone(&self.default_provider)
+    }
+
+    pub fn entries(&self) -> &[ModelPoolEntry] {
+        &self.entries
+    }
+
+    pub fn vision_provider(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.entries
+            .iter()
+            .find(|e| e.profile.supports_vision || e.profile.role.eq_ignore_ascii_case("vision"))
+            .map(|e| Arc::clone(&e.provider))
+    }
+
+    pub fn supports_vision(&self, model_name: &str) -> bool {
+        let trimmed = model_name.trim();
+        if let Some(entry) = self.entries.iter().find(|e| {
+            e.profile.model.eq_ignore_ascii_case(trimmed)
+                || e.profile.id.eq_ignore_ascii_case(trimmed)
+                || e.provider.model_name().eq_ignore_ascii_case(trimmed)
+        }) {
+            return entry.profile.supports_vision
+                || entry.profile.role.eq_ignore_ascii_case("vision");
+        }
+        agent_llm::infer_vision_support(trimmed)
+    }
+
+    pub fn resolve(&self, spec: &str) -> Option<(String, Arc<dyn LlmProvider>)> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("default")
+            || trimmed.eq_ignore_ascii_case("auto")
+        {
+            return None;
+        }
+
+        // (1) Exact profile.id
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.profile.id.eq_ignore_ascii_case(trimmed))
+        {
+            return Some((
+                entry.provider.model_name().to_string(),
+                Arc::clone(&entry.provider),
+            ));
+        }
+
+        // (2) Exact profile.model
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.profile.model.eq_ignore_ascii_case(trimmed))
+        {
+            return Some((
+                entry.provider.model_name().to_string(),
+                Arc::clone(&entry.provider),
+            ));
+        }
+
+        // (3) Exact profile.role (vision, reasoning, fast, coding, etc.)
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| !e.profile.role.trim().is_empty() && e.profile.role.eq_ignore_ascii_case(trimmed))
+        {
+            return Some((
+                entry.provider.model_name().to_string(),
+                Arc::clone(&entry.provider),
+            ));
+        }
+
+        // (4) Prefix then substring match on profile.model or profile.id
+        let needle = trimmed.to_ascii_lowercase();
+        if let Some(entry) = self.entries.iter().find(|e| {
+            e.profile.model.to_ascii_lowercase().starts_with(&needle)
+                || e.profile.id.to_ascii_lowercase().starts_with(&needle)
+        }) {
+            return Some((
+                entry.provider.model_name().to_string(),
+                Arc::clone(&entry.provider),
+            ));
+        }
+        if let Some(entry) = self.entries.iter().find(|e| {
+            e.profile.model.to_ascii_lowercase().contains(&needle)
+                || e.profile.id.to_ascii_lowercase().contains(&needle)
+        }) {
+            return Some((
+                entry.provider.model_name().to_string(),
+                Arc::clone(&entry.provider),
+            ));
+        }
+
+        // (5) Dynamic factory fallback
+        if let Some(ref factory) = self.factory
+            && let Some(provider) = factory(trimmed)
+        {
+            return Some((provider.model_name().to_string(), provider));
+        }
+
+        None
+    }
+
+    pub fn resolve_for_skills_and_hint(
+        &self,
+        skills: &[SkillDocument],
+        task_model_hint: Option<&str>,
+    ) -> (String, Arc<dyn LlmProvider>) {
+        for skill in skills.iter().filter(|s| s.frontmatter.enabled) {
+            if let Some(model_spec) = skill
+                .frontmatter
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                && let Some(resolved) = self.resolve(model_spec)
+            {
+                return resolved;
+            }
+        }
+
+        if let Some(hint) = task_model_hint
+            && let Some(resolved) = self.resolve(hint)
+        {
+            return resolved;
+        }
+
+        (
+            self.default_provider.model_name().to_string(),
+            Arc::clone(&self.default_provider),
+        )
+    }
+
+    pub fn catalog_prompt(&self) -> String {
+        if self.entries.is_empty() {
+            let model = self.default_provider.model_name();
+            let vision = if agent_llm::infer_vision_support(model) {
+                "yes"
+            } else {
+                "no"
+            };
+            return format!("- **default** (`{model}`) | role: reasoning | vision: {vision}\n");
+        }
+
+        let mut out = String::new();
+        for entry in self.entries.iter().take(agent_types::MAX_LLM_MODEL_PROFILES) {
+            let p = &entry.profile;
+            let vision = if p.supports_vision || p.role.eq_ignore_ascii_case("vision") {
+                "yes"
+            } else {
+                "no"
+            };
+            let role = if p.role.trim().is_empty() {
+                "general"
+            } else {
+                p.role.trim()
+            };
+            let strengths = p.strengths.trim();
+            if strengths.is_empty() {
+                out.push_str(&format!(
+                    "- **{}** (`{}`) | role: {} | vision: {}\n",
+                    p.id, p.model, role, vision
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- **{}** (`{}`) | role: {} | vision: {} | strengths: {}\n",
+                    p.id, p.model, role, vision, strengths
+                ));
+            }
+        }
+        out
+    }
+}
+
 pub struct CreateJobRequest {
     pub title: String,
     pub source: String,
@@ -80,6 +292,7 @@ pub struct Harness {
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
     vision_llm: Option<Arc<dyn LlmProvider>>,
+    model_pool: Option<Arc<ModelPool>>,
     paths: DataPaths,
     config: HarnessConfig,
     global_tool_tiers: std::collections::BTreeMap<String, PermissionTier>,
@@ -118,6 +331,7 @@ impl Harness {
             mcp,
             llm,
             vision_llm: None,
+            model_pool: None,
             paths,
             config: app_config.harness.clone(),
             global_tool_tiers: app_config.policy.tool_tiers.clone(),
@@ -131,6 +345,11 @@ impl Harness {
 
     pub fn with_vision_llm(mut self, vision_llm: Option<Arc<dyn LlmProvider>>) -> Self {
         self.vision_llm = vision_llm;
+        self
+    }
+
+    pub fn with_model_pool(mut self, pool: Arc<ModelPool>) -> Self {
+        self.model_pool = Some(pool);
         self
     }
 
@@ -271,6 +490,18 @@ impl Harness {
             job.status = JobStatus::Executing;
             self.storage.update_job(&job)?;
         }
+
+        let (effective_llm, pool_vision): (Arc<dyn LlmProvider>, Option<Arc<dyn LlmProvider>>) =
+            if let Some(ref pool) = self.model_pool {
+                (
+                    pool.resolve_for_skills_and_hint(&self.active_skills, None).1,
+                    pool.vision_provider(),
+                )
+            } else {
+                (Arc::clone(&self.llm), None)
+            };
+        let effective_vision_llm: Option<&dyn LlmProvider> =
+            self.vision_llm.as_deref().or(pool_vision.as_deref());
 
         let flow_tiers = flow.map(|f| f.tool_tiers.clone()).unwrap_or_default();
 
@@ -450,8 +681,8 @@ impl Harness {
                 }
 
                 let (resp, vision_warning) = chat_with_image_fallback(
-                    self.llm.as_ref(),
-                    self.vision_llm.as_deref(),
+                    effective_llm.as_ref(),
+                    effective_vision_llm,
                     &mut messages,
                     &tools,
                     Path::new(&job.workspace),
@@ -462,7 +693,7 @@ impl Harness {
                         &self.paths.traces_dir,
                         &job.id,
                         "vision_unsupported_warning",
-                        json!({ "model": self.llm.model_name(), "warning": warn_msg }),
+                        json!({ "model": effective_llm.model_name(), "warning": warn_msg }),
                     )?;
                 }
 
@@ -526,17 +757,22 @@ impl Harness {
                     }
 
                     if self.config.enable_visual_verifier && !touched_files.is_empty() {
-                        let vision_opt = self.vision_llm.as_deref().or_else(|| {
-                            if self.config.vision_model.is_some()
-                                && !self.llm.model_name().starts_with("scripted")
+                        let effective_supports_vision = self
+                            .model_pool
+                            .as_ref()
+                            .is_some_and(|p| p.supports_vision(effective_llm.model_name()));
+                        let vision_opt = effective_vision_llm.or_else(|| {
+                            if (self.config.vision_model.is_some() || effective_supports_vision)
+                                && !effective_llm.model_name().starts_with("scripted")
                             {
-                                Some(self.llm.as_ref())
+                                Some(effective_llm.as_ref())
                             } else {
                                 None
                             }
                         });
-                        let vision_enabled =
-                            self.vision_llm.is_some() || self.config.vision_model.is_some();
+                        let vision_enabled = effective_vision_llm.is_some()
+                            || self.config.vision_model.is_some()
+                            || effective_supports_vision;
                         let vis = verify_visual(
                             Path::new(&job.workspace),
                             &touched_files,
@@ -848,8 +1084,8 @@ impl Harness {
                             &res.images,
                             &tc.name,
                             Path::new(&job.workspace),
-                            self.vision_llm.as_deref(),
-                            self.llm.model_name(),
+                            effective_vision_llm,
+                            effective_llm.model_name(),
                             &job.title,
                         )
                         .await;
@@ -1076,13 +1312,24 @@ impl Harness {
             &res,
         )?;
         let mut result_for_llm = processed.text;
+        let (effective_llm, pool_vision): (Arc<dyn LlmProvider>, Option<Arc<dyn LlmProvider>>) =
+            if let Some(ref pool) = self.model_pool {
+                (
+                    pool.resolve_for_skills_and_hint(&self.active_skills, None).1,
+                    pool.vision_provider(),
+                )
+            } else {
+                (Arc::clone(&self.llm), None)
+            };
+        let effective_vision_llm: Option<&dyn LlmProvider> =
+            self.vision_llm.as_deref().or(pool_vision.as_deref());
         let attached_images = route_tool_images(
             &mut result_for_llm,
             &res.images,
             &pending.tool_name,
             Path::new(&job.workspace),
-            self.vision_llm.as_deref(),
-            self.llm.model_name(),
+            effective_vision_llm,
+            effective_llm.model_name(),
             &job.title,
         )
         .await;
@@ -2468,5 +2715,183 @@ mod tests {
                 .unwrap_or_default()
                 .contains("All executed tool calls failed")
         );
+    }
+
+    #[test]
+    fn model_pool_resolve_and_priority_rules() {
+        use agent_llm::{ChatRequest, ChatResponse, TokenUsage};
+        use agent_types::SkillFrontmatter;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct NamedMockProvider(&'static str);
+
+        impl LlmProvider for NamedMockProvider {
+            fn model_name(&self) -> &str {
+                self.0
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                _req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    Ok(ChatResponse {
+                        content: String::new(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    })
+                })
+            }
+        }
+
+        let primary: Arc<dyn LlmProvider> = Arc::new(NamedMockProvider("gpt-oss:120b"));
+        let vision: Arc<dyn LlmProvider> = Arc::new(NamedMockProvider("gemma4:31b"));
+        let fast: Arc<dyn LlmProvider> = Arc::new(NamedMockProvider("qwen2.5:7b"));
+
+        let entries = vec![
+            ModelPoolEntry {
+                profile: LlmModelProfile {
+                    id: "primary".into(),
+                    label: "Primary".into(),
+                    model: "gpt-oss:120b".into(),
+                    provider: None,
+                    base_url: None,
+                    role: "reasoning".into(),
+                    strengths: "Deep reasoning and planning".into(),
+                    supports_vision: false,
+                },
+                provider: Arc::clone(&primary),
+            },
+            ModelPoolEntry {
+                profile: LlmModelProfile {
+                    id: "vis-slot".into(),
+                    label: "Vision".into(),
+                    model: "gemma4:31b".into(),
+                    provider: None,
+                    base_url: None,
+                    role: "vision".into(),
+                    strengths: "Image and PDF inspection".into(),
+                    supports_vision: true,
+                },
+                provider: Arc::clone(&vision),
+            },
+            ModelPoolEntry {
+                profile: LlmModelProfile {
+                    id: "fast-slot".into(),
+                    label: "Fast".into(),
+                    model: "qwen2.5:7b".into(),
+                    provider: None,
+                    base_url: None,
+                    role: "fast".into(),
+                    strengths: "Quick formatting".into(),
+                    supports_vision: false,
+                },
+                provider: Arc::clone(&fast),
+            },
+        ];
+
+        let factory: ModelFactory = Arc::new(|spec: &str| {
+            if spec == "deepseek-r1:14b" {
+                Some(Arc::new(NamedMockProvider("deepseek-r1:14b")))
+            } else {
+                None
+            }
+        });
+
+        let pool = ModelPool::new(Arc::clone(&primary), entries, Some(factory));
+
+        // Empty / default / auto return None
+        assert!(pool.resolve("").is_none());
+        assert!(pool.resolve("   ").is_none());
+        assert!(pool.resolve("default").is_none());
+        assert!(pool.resolve("AUTO").is_none());
+
+        // (1) Exact id (case-insensitive)
+        assert_eq!(pool.resolve("VIS-SLOT").unwrap().0, "gemma4:31b");
+        // (2) Exact model
+        assert_eq!(pool.resolve("qwen2.5:7b").unwrap().0, "qwen2.5:7b");
+        // (3) Exact role
+        assert_eq!(pool.resolve("vision").unwrap().0, "gemma4:31b");
+        assert_eq!(pool.resolve("reasoning").unwrap().0, "gpt-oss:120b");
+        assert_eq!(pool.resolve("fast").unwrap().0, "qwen2.5:7b");
+        // (4) Prefix / substring match
+        assert_eq!(pool.resolve("gemma").unwrap().0, "gemma4:31b");
+        assert_eq!(pool.resolve("gpt-oss").unwrap().0, "gpt-oss:120b");
+        assert_eq!(pool.resolve("2.5:7b").unwrap().0, "qwen2.5:7b");
+        // (5) Dynamic factory fallback
+        assert_eq!(pool.resolve("deepseek-r1:14b").unwrap().0, "deepseek-r1:14b");
+        assert!(pool.resolve("unknown-model").is_none());
+
+        // vision_provider & supports_vision
+        assert_eq!(pool.vision_provider().unwrap().model_name(), "gemma4:31b");
+        assert!(pool.supports_vision("gemma4:31b"));
+        assert!(!pool.supports_vision("gpt-oss:120b"));
+
+        // catalog_prompt includes id, model, role, vision, strengths
+        let catalog = pool.catalog_prompt();
+        assert!(catalog.contains("vis-slot"));
+        assert!(catalog.contains("gemma4:31b"));
+        assert!(catalog.contains("vision: yes"));
+        assert!(catalog.contains("vision: no"));
+
+        // resolve_for_skills_and_hint priority:
+        // Skill frontmatter.model overrides task_model_hint
+        let skill_with_model = SkillDocument {
+            id: "cad-vision".into(),
+            frontmatter: SkillFrontmatter {
+                name: "cad-vision".into(),
+                description: "Read CAD drawings".into(),
+                allowed_tools: vec![],
+                tags: vec![],
+                model: Some("gemma4:31b".into()),
+                argument_hint: None,
+                user_invocable: true,
+                disable_model_invocation: false,
+                version: "1.0.0".into(),
+                enabled: true,
+                extra: Default::default(),
+            },
+            body: String::new(),
+            raw_markdown: String::new(),
+            file_path: String::new(),
+            source: "workspace".into(),
+            updated_at: Utc::now(),
+        };
+        let (chosen, _) = pool.resolve_for_skills_and_hint(&[skill_with_model], Some("fast"));
+        assert_eq!(chosen, "gemma4:31b");
+
+        // task_model_hint overrides default primary model when no skill sets model
+        let skill_no_model = SkillDocument {
+            id: "plain".into(),
+            frontmatter: SkillFrontmatter {
+                name: "plain".into(),
+                description: "Plain".into(),
+                allowed_tools: vec![],
+                tags: vec![],
+                model: None,
+                argument_hint: None,
+                user_invocable: true,
+                disable_model_invocation: false,
+                version: "1.0.0".into(),
+                enabled: true,
+                extra: Default::default(),
+            },
+            body: String::new(),
+            raw_markdown: String::new(),
+            file_path: String::new(),
+            source: "workspace".into(),
+            updated_at: Utc::now(),
+        };
+        let (chosen_hint, _) = pool.resolve_for_skills_and_hint(&[skill_no_model], Some("fast"));
+        assert_eq!(chosen_hint, "qwen2.5:7b");
+
+        // Fallback to default primary model
+        let (chosen_default, _) = pool.resolve_for_skills_and_hint(&[], None);
+        assert_eq!(chosen_default, "gpt-oss:120b");
     }
 }

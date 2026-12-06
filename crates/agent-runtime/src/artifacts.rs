@@ -1399,6 +1399,7 @@ mod tests {
             name: "Deliverable Drafter".to_string(),
             role: SwarmAgentRole::Subagent,
             status: SwarmAgentStatus::Completed,
+            model: None,
             assigned_skills: vec![],
             servers: vec![],
             depends_on: vec![],

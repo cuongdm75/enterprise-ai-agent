@@ -32,7 +32,7 @@ use crate::skills::{
 use crate::trace::append_trace;
 use crate::verifier::verify_files;
 use crate::{
-    HarnessError, Result, ToolOutputCtx, app_guides, builtin, dispatch_tool_call,
+    HarnessError, ModelPool, Result, ToolOutputCtx, app_guides, builtin, dispatch_tool_call,
     process_tool_success, toolset,
 };
 
@@ -93,6 +93,7 @@ struct WorkerExecContext {
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
     vision_llm: Option<Arc<dyn LlmProvider>>,
+    model_pool: Option<Arc<ModelPool>>,
     paths: DataPaths,
     app_config: AppConfig,
     user_rules: Vec<AgentRule>,
@@ -107,12 +108,20 @@ struct WorkerExecContext {
     server_locks: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
+impl WorkerExecContext {
+    fn with_model_pool(mut self, pool: Arc<ModelPool>) -> Self {
+        self.model_pool = Some(pool);
+        self
+    }
+}
+
 pub struct SwarmOrchestrator {
     storage: Storage,
     knowledge: KnowledgeStore,
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
     vision_llm: Option<Arc<dyn LlmProvider>>,
+    model_pool: Option<Arc<ModelPool>>,
     paths: DataPaths,
     app_config: AppConfig,
     user_rules: Vec<AgentRule>,
@@ -134,6 +143,7 @@ impl SwarmOrchestrator {
             mcp,
             llm,
             vision_llm: None,
+            model_pool: None,
             paths,
             app_config: app_config.clone(),
             user_rules: Vec::new(),
@@ -144,6 +154,18 @@ impl SwarmOrchestrator {
     pub fn with_vision_llm(mut self, vision_llm: Option<Arc<dyn LlmProvider>>) -> Self {
         self.vision_llm = vision_llm;
         self
+    }
+
+    pub fn with_model_pool(mut self, pool: Arc<ModelPool>) -> Self {
+        self.model_pool = Some(pool);
+        self
+    }
+
+    fn default_llm(&self) -> Arc<dyn LlmProvider> {
+        self.model_pool
+            .as_ref()
+            .map(|p| p.default_provider())
+            .unwrap_or_else(|| Arc::clone(&self.llm))
     }
 
     pub fn with_user_rules(mut self, rules: Vec<AgentRule>) -> Self {
@@ -223,6 +245,7 @@ impl SwarmOrchestrator {
         };
         self.storage.create_swarm_run(&run)?;
 
+        let system_model = self.default_llm().model_name().to_string();
         for (agent_key, name, role) in [
             ("orchestrator", "Orchestrator", SwarmAgentRole::Orchestrator),
             ("evaluator", "Evaluator", SwarmAgentRole::Evaluator),
@@ -235,6 +258,7 @@ impl SwarmOrchestrator {
                 name: name.to_string(),
                 role,
                 status: SwarmAgentStatus::Queued,
+                model: Some(system_model.clone()),
                 assigned_skills: Vec::new(),
                 servers: Vec::new(),
                 depends_on: Vec::new(),
@@ -489,6 +513,13 @@ impl SwarmOrchestrator {
             for srv in &task.servers {
                 all_servers.insert(srv.clone());
             }
+            let worker_skills = resolve_worker_skills(&all_skills, &task.assigned_skills);
+            let (effective_model, _) = resolve_model_for(
+                self.model_pool.as_ref(),
+                &self.llm,
+                &worker_skills,
+                task.model.as_deref(),
+            );
             let worker = SwarmAgentNode {
                 id: Uuid::new_v4().to_string(),
                 swarm_id: swarm_id.to_string(),
@@ -496,6 +527,7 @@ impl SwarmOrchestrator {
                 name: task.name.clone(),
                 role: SwarmAgentRole::Subagent,
                 status: SwarmAgentStatus::Queued,
+                model: Some(effective_model),
                 assigned_skills: task.assigned_skills.clone(),
                 servers: task.servers.clone(),
                 depends_on: task.depends_on.clone(),
@@ -546,11 +578,12 @@ impl SwarmOrchestrator {
         // ---------------------------------------------------------------------
         // Step 3: Parallel Subagent Execution in DAG Waves via tokio::task::JoinSet
         // ---------------------------------------------------------------------
-        let worker_ctx = WorkerExecContext {
+        let mut worker_ctx = WorkerExecContext {
             storage: self.storage.clone(),
             mcp: Arc::clone(&self.mcp),
             llm: Arc::clone(&self.llm),
             vision_llm: self.vision_llm.clone(),
+            model_pool: None,
             paths: self.paths.clone(),
             app_config: self.app_config.clone(),
             user_rules: self.user_rules.clone(),
@@ -564,6 +597,9 @@ impl SwarmOrchestrator {
             all_skills: all_skills.clone(),
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
         };
+        if let Some(ref pool) = self.model_pool {
+            worker_ctx = worker_ctx.with_model_pool(Arc::clone(pool));
+        }
 
         let workers_initial: Vec<SwarmAgentNode> = self
             .storage
@@ -1004,7 +1040,8 @@ impl SwarmOrchestrator {
         kb_block: &str,
         enabled_servers: &[String],
     ) -> Result<(SwarmPlan, i64, i64)> {
-        if self.llm.model_name().starts_with("scripted") {
+        let planner_llm = self.default_llm();
+        if planner_llm.model_name().starts_with("scripted") {
             let plan = deterministic_swarm_plan(
                 &run.user_prompt,
                 job.input_path.as_deref(),
@@ -1025,10 +1062,24 @@ impl SwarmOrchestrator {
 
         let ecosystem = app_guides::build_ecosystem_overview(enabled_servers);
         let max_worker_turns = self.app_config.harness.max_worker_tool_turns.max(1);
+        let models_catalog = self
+            .model_pool
+            .as_ref()
+            .map(|p| p.catalog_prompt())
+            .unwrap_or_else(|| {
+                let model = planner_llm.model_name();
+                let vision = if agent_llm::infer_vision_support(model) {
+                    "yes"
+                } else {
+                    "no"
+                };
+                format!("- **default** (`{model}`) | role: reasoning | vision: {vision}\n")
+            });
 
         let mut sys = format!(
             "You are the Swarm Orchestrator Planner. Analyze the user's goal, choose relevant Claude skills from the catalog, and decompose the work into a DAG of 1 to 4 specialized subagents (use 1 subagent for focused single-app/simple tasks; 2 to 4 only when distinct stages or apps truly benefit from parallelism).\n\
             Each subagent has a budget of {max_worker_turns} tool turns, so assign focused, achievable objectives and only the MCP servers each subagent actually needs.\n\
+            Model routing rules for each task's `model`: use \"reasoning\" (e.g. `gpt-oss`) for deep reasoning/planning/CAD logic, \"vision\" (e.g. `gemma4:31b`) for reading images/PDF drawings/visual inspection, and \"fast\" for quick formatting/triage; respect any skill's `model:` preference (omit or match it).\n\
             Return ONLY a valid JSON object matching this exact schema:\n\
             {{\n\
               \"goal\": \"concise goal string\",\n\
@@ -1042,12 +1093,14 @@ impl SwarmOrchestrator {
                   \"assignedSkills\": [\"skill-id\"],\n\
                   \"servers\": [\"pdf\", \"grid\"],\n\
                   \"dependsOn\": [],\n\
-                  \"expectedOutputs\": [\"analysis.md\"]\n\
+                  \"expectedOutputs\": [\"analysis.md\"],\n\
+                  \"model\": \"<optional model id/role/name>\"\n\
                 }}\n\
               ]\n\
             }}\n\
             Available MCP Servers: {servers_list}\n\
             Pre-matched candidate skills: {}\n\n\
+            ## Configured LLM Models (Max 3)\n{models_catalog}\n\
             ## ArtCraft / Craft Ecosystem\n{ecosystem}\n\n\
             ## Skills Catalog\n{catalog}\n",
             if candidate_names.is_empty() {
@@ -1076,7 +1129,7 @@ impl SwarmOrchestrator {
             messages,
             tools: Vec::new(),
         };
-        let resp = self.llm.chat(req.clone()).await?;
+        let resp = planner_llm.chat(req.clone()).await?;
 
         let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "orchestrator", tok_in, tok_out)?;
@@ -1115,7 +1168,8 @@ impl SwarmOrchestrator {
         active_skills: &[SkillDocument],
         workers: &[SwarmAgentNode],
     ) -> Result<(EvaluationOutcome, i64, i64)> {
-        if self.llm.model_name().starts_with("scripted") {
+        let eval_llm = self.default_llm();
+        if eval_llm.model_name().starts_with("scripted") {
             let lower = run.user_prompt.to_ascii_lowercase();
             let wants_rework = lower.contains("[demo-rework]") || lower.contains("[rework]");
             let outcome = if wants_rework && run.rework_round == 0 {
@@ -1281,7 +1335,7 @@ impl SwarmOrchestrator {
             messages,
             tools: Vec::new(),
         };
-        let resp = self.llm.chat(req.clone()).await?;
+        let resp = eval_llm.chat(req.clone()).await?;
 
         let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "evaluator", tok_in, tok_out)?;
@@ -1403,7 +1457,8 @@ impl SwarmOrchestrator {
         auto_apply: bool,
         skill_store: &SkillStore,
     ) -> Result<(Vec<SkillImprovementProposal>, i64, i64)> {
-        let (payload, tok_in, tok_out) = if self.llm.model_name().starts_with("scripted") {
+        let improver_llm = self.default_llm();
+        let (payload, tok_in, tok_out) = if improver_llm.model_name().starts_with("scripted") {
             let p = deterministic_skill_proposal(run, selected_skills, messages)?;
             self.persist_system_tokens(&run.id, "skill-improver", 70, 50)?;
             (p, 70i64, 50i64)
@@ -1488,7 +1543,7 @@ impl SwarmOrchestrator {
                 messages: llm_messages,
                 tools: Vec::new(),
             };
-            let resp = self.llm.chat(req.clone()).await?;
+            let resp = improver_llm.chat(req.clone()).await?;
             let (in_toks, out_toks) = context::resolve_token_usage(&req, &resp);
             self.persist_system_tokens(&run.id, "skill-improver", in_toks, out_toks)?;
 
@@ -1573,8 +1628,12 @@ impl SwarmOrchestrator {
         mark_finished: bool,
     ) -> Result<()> {
         let agents = self.storage.list_swarm_agents(swarm_id)?;
+        let default_model = self.default_llm().model_name().to_string();
         if let Some(mut node) = agents.into_iter().find(|a| a.agent_key == agent_key) {
             node.status = status;
+            if node.model.is_none() {
+                node.model = Some(default_model);
+            }
             if let Some(obj) = objective {
                 node.objective = obj.to_string();
             }
@@ -1670,6 +1729,38 @@ impl SwarmOrchestrator {
     }
 }
 
+fn resolve_worker_skills(
+    all_skills: &[SkillDocument],
+    assigned_skills: &[String],
+) -> Vec<SkillDocument> {
+    all_skills
+        .iter()
+        .filter(|s| {
+            assigned_skills.iter().any(|req| {
+                let slug = SkillStore::slugify(req);
+                s.id == *req || (!slug.is_empty() && s.id == slug)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_model_for(
+    model_pool: Option<&Arc<ModelPool>>,
+    fallback_llm: &Arc<dyn LlmProvider>,
+    skills: &[SkillDocument],
+    task_model_hint: Option<&str>,
+) -> (String, Arc<dyn LlmProvider>) {
+    if let Some(pool) = model_pool {
+        pool.resolve_for_skills_and_hint(skills, task_model_hint)
+    } else {
+        (
+            fallback_llm.model_name().to_string(),
+            Arc::clone(fallback_llm),
+        )
+    }
+}
+
 async fn run_worker_task(
     ctx: WorkerExecContext,
     mut worker: SwarmAgentNode,
@@ -1687,14 +1778,25 @@ async fn run_worker_task(
         return Ok(());
     }
 
+    let worker_skills = resolve_worker_skills(&ctx.all_skills, &worker.assigned_skills);
+    let (effective_model, worker_llm) = resolve_model_for(
+        ctx.model_pool.as_ref(),
+        &ctx.llm,
+        &worker_skills,
+        worker.model.as_deref(),
+    );
+
     let is_rework = rework_feedback.is_some();
     if !is_rework {
         worker.status = SwarmAgentStatus::Running;
         if worker.started_at.is_none() {
             worker.started_at = Some(Utc::now());
         }
-        ctx.storage.upsert_swarm_agent(&worker)?;
     }
+    if worker.model.as_deref() != Some(effective_model.as_str()) {
+        worker.model = Some(effective_model.clone());
+    }
+    ctx.storage.upsert_swarm_agent(&worker)?;
 
     ctx.storage.append_swarm_message(
         &ctx.swarm_id,
@@ -1702,12 +1804,13 @@ async fn run_worker_task(
         &worker.agent_key,
         SwarmMessageKind::Dispatch,
         &format!(
-            "Giao nhiệm vụ cho {} (lần {}): {}",
-            worker.name, worker.attempt, worker.objective
+            "Giao nhiệm vụ cho {} (lần {}) [model: {}]: {}",
+            worker.name, worker.attempt, effective_model, worker.objective
         ),
         Some(&json!({
             "agentKey": worker.agent_key,
             "attempt": worker.attempt,
+            "model": effective_model,
             "assignedSkills": worker.assigned_skills,
             "servers": worker.servers,
         })),
@@ -1715,7 +1818,15 @@ async fn run_worker_task(
     ctx.event_sink
         .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
 
-    let outcome = execute_worker_body(&ctx, &worker, &upstream_outputs, rework_feedback.as_deref()).await;
+    let outcome = execute_worker_body(
+        &ctx,
+        &worker,
+        &worker_skills,
+        worker_llm,
+        &upstream_outputs,
+        rework_feedback.as_deref(),
+    )
+    .await;
 
     if ctx
         .storage
@@ -1795,24 +1906,27 @@ fn refresh_worker_tokens_from_db(ctx: &WorkerExecContext, worker: &mut SwarmAgen
 async fn execute_worker_body(
     ctx: &WorkerExecContext,
     worker: &SwarmAgentNode,
+    worker_skills: &[SkillDocument],
+    worker_llm: Arc<dyn LlmProvider>,
     upstream_outputs: &[(String, String, Vec<String>)],
     rework_feedback: Option<&str>,
 ) -> Result<(String, Vec<String>, i64, i64)> {
-    if ctx.llm.model_name().starts_with("scripted") {
+    if worker_llm.model_name().starts_with("scripted") {
         return execute_scripted_worker(ctx, worker, upstream_outputs, rework_feedback).await;
     }
 
-    let worker_skills: Vec<SkillDocument> = ctx
-        .all_skills
-        .iter()
-        .filter(|s| {
-            worker.assigned_skills.iter().any(|req| {
-                let slug = SkillStore::slugify(req);
-                s.id == *req || (!slug.is_empty() && s.id == slug)
-            })
-        })
-        .cloned()
-        .collect();
+    let worker_supports_vision = ctx
+        .model_pool
+        .as_ref()
+        .map(|p| p.supports_vision(worker_llm.model_name()))
+        .unwrap_or_else(|| agent_llm::infer_vision_support(worker_llm.model_name()));
+    let effective_vision_llm: Option<Arc<dyn LlmProvider>> = if worker_supports_vision {
+        None
+    } else {
+        ctx.vision_llm
+            .clone()
+            .or_else(|| ctx.model_pool.as_ref().and_then(|p| p.vision_provider()))
+    };
 
     let business_servers: BTreeSet<String> = ctx
         .app_config
@@ -1877,7 +1991,7 @@ async fn execute_worker_body(
         .max_active_tools
         .min(agent_mcp::DEFAULT_MAX_ACTIVE_TOOLS);
     let mcp_cap = total_cap.saturating_sub(board_specs.len() + file_specs.len());
-    let preferred_tools = preferred_tools_for_worker(&worker_skills, &mcp_servers);
+    let preferred_tools = preferred_tools_for_worker(worker_skills, &mcp_servers);
     let selection = toolset::select_toolset(all_mcp_tools, &preferred_tools, mcp_cap);
     let mut tools: Vec<ToolSpec> = toolset::prune_tool_schemas(selection.tools);
     for spec in toolset::prune_tool_schemas(board_specs.into_iter().chain(file_specs).collect()) {
@@ -1911,7 +2025,7 @@ async fn execute_worker_body(
         &worker.servers,
     );
     crate::refresh_user_rules_block(&mut system_prompt, &ctx.user_rules, &worker.servers);
-    crate::refresh_active_skills_block(&mut system_prompt, &worker_skills);
+    crate::refresh_active_skills_block(&mut system_prompt, worker_skills);
 
     if !ctx.kb_block.is_empty() {
         let capped_kb = context::truncate_for_prompt(&ctx.kb_block, 6000);
@@ -1972,8 +2086,8 @@ async fn execute_worker_body(
 
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, true)?;
         let (resp, vision_warning) = crate::chat_with_image_fallback(
-            ctx.llm.as_ref(),
-            ctx.vision_llm.as_deref(),
+            worker_llm.as_ref(),
+            effective_vision_llm.as_deref(),
             &mut messages,
             &tools,
             Path::new(&ctx.workspace),
@@ -1994,7 +2108,7 @@ async fn execute_worker_body(
                 "vision_unsupported_warning",
                 json!({
                     "agent_key": worker.agent_key,
-                    "model": ctx.llm.model_name(),
+                    "model": worker_llm.model_name(),
                     "warning": warn_msg,
                 }),
             );
@@ -2175,8 +2289,8 @@ async fn execute_worker_body(
                         &res.images,
                         &tc.name,
                         Path::new(&ctx.workspace),
-                        ctx.vision_llm.as_deref(),
-                        ctx.llm.model_name(),
+                        effective_vision_llm.as_deref(),
+                        worker_llm.model_name(),
                         &worker.objective,
                     )
                     .await;
@@ -2232,7 +2346,7 @@ async fn execute_worker_body(
             messages: messages.clone(),
             tools: Vec::new(),
         };
-        let synth_resp = ctx.llm.chat(synth_req.clone()).await?;
+        let synth_resp = worker_llm.chat(synth_req.clone()).await?;
         let (d_in, d_out) = record_worker_tokens(ctx, &worker.agent_key, &synth_req, &synth_resp)?;
         tok_in += d_in;
         tok_out += d_out;
@@ -2570,6 +2684,7 @@ fn deterministic_swarm_plan(
             },
             depends_on: Vec::new(),
             expected_outputs: vec!["swarm_analyst.md".to_string()],
+            model: None,
         },
         SwarmPlanTask {
             agent_key: "drafter".to_string(),
@@ -2584,6 +2699,7 @@ fn deterministic_swarm_plan(
             },
             depends_on: Vec::new(),
             expected_outputs: vec!["swarm_drafter.md".to_string()],
+            model: None,
         },
     ];
 
@@ -2603,6 +2719,7 @@ fn deterministic_swarm_plan(
             servers: inferred_servers,
             depends_on: vec!["analyst".to_string(), "drafter".to_string()],
             expected_outputs: vec!["swarm_synthesizer.md".to_string()],
+            model: None,
         });
     }
 
@@ -2668,6 +2785,11 @@ fn sanitize_plan(
         task.servers.retain(|s| {
             s == "board" || enabled_servers.is_empty() || enabled_servers.iter().any(|e| e == s)
         });
+        task.model = task
+            .model
+            .take()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("null"));
         cleaned.push(task);
     }
 
@@ -3302,6 +3424,7 @@ mod tests {
             name: key.to_string(),
             role: SwarmAgentRole::Subagent,
             status: SwarmAgentStatus::Queued,
+            model: None,
             assigned_skills: Vec::new(),
             servers: Vec::new(),
             depends_on: deps.into_iter().map(String::from).collect(),
@@ -3386,6 +3509,7 @@ mod tests {
                     servers: vec!["pdf".into()],
                     depends_on: vec![],
                     expected_outputs: vec![],
+                    model: Some(" vision ".into()),
                 },
                 SwarmPlanTask {
                     agent_key: "Report_Writer".into(),
@@ -3395,14 +3519,17 @@ mod tests {
                     servers: vec!["word".into()],
                     depends_on: vec!["Data_Analyst".into()],
                     expected_outputs: vec![],
+                    model: Some("   ".into()),
                 },
             ],
         };
         let sanitized = sanitize_plan(raw_plan, "Prompt", &[], &["pdf".into(), "word".into()]);
         assert_eq!(sanitized.tasks[0].agent_key, "data-analyst");
         assert_eq!(sanitized.tasks[0].assigned_skills, vec!["quote-budget-report"]);
+        assert_eq!(sanitized.tasks[0].model.as_deref(), Some("vision"));
         assert_eq!(sanitized.tasks[1].agent_key, "report-writer");
         assert_eq!(sanitized.tasks[1].depends_on, vec!["data-analyst"]);
+        assert_eq!(sanitized.tasks[1].model, None);
     }
 
     #[test]
@@ -3476,6 +3603,7 @@ mod tests {
             role: SwarmAgentRole::Subagent,
             objective: "Convert PDF to DWG".into(),
             status: SwarmAgentStatus::Completed,
+            model: None,
             attempt: 1,
             assigned_skills: vec![],
             servers: vec!["pdf".into(), "cad".into()],
@@ -3623,5 +3751,352 @@ mod tests {
         assert!(warn_text.contains("CẢNH BÁO VISION"));
         assert!(warn_text.contains("gemma4:31b"));
         assert!(resp2.content.contains("CẢNH BÁO VISION"));
+    }
+
+    #[tokio::test]
+    async fn swarm_multi_model_routing_prioritizes_skill_then_task_and_routes_vision_directly() {
+        use crate::{ModelPool, ModelPoolEntry};
+        use agent_llm::{ChatResponse, TokenUsage};
+        use agent_types::{LlmModelProfile, ToolCall};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PrimaryPlannerAndWorkerProvider {
+            calls: AtomicUsize,
+        }
+
+        impl LlmProvider for PrimaryPlannerAndWorkerProvider {
+            fn model_name(&self) -> &str {
+                "gpt-oss:120b"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+                let resp = if sys.contains("Swarm Orchestrator Planner") {
+                    assert!(sys.contains("## Configured LLM Models (Max 3)"));
+                    assert!(sys.contains("gemma4:31b"));
+                    ChatResponse {
+                        content: json!({
+                            "goal": "Multi-model routing test",
+                            "analysis": "Route vision skill and fast task",
+                            "selectedSkills": ["cad-inspect"],
+                            "tasks": [
+                                {
+                                    "agentKey": "inspector",
+                                    "name": "CAD Inspector",
+                                    "objective": "Inspect image file",
+                                    "assignedSkills": ["cad-inspect"],
+                                    "servers": [],
+                                    "dependsOn": [],
+                                    "expectedOutputs": [],
+                                    "model": "fast"
+                                },
+                                {
+                                    "agentKey": "writer",
+                                    "name": "Quick Writer",
+                                    "objective": "Format output",
+                                    "assignedSkills": [],
+                                    "servers": [],
+                                    "dependsOn": ["inspector"],
+                                    "expectedOutputs": [],
+                                    "model": "fast"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            prompt_tokens: 40,
+                            completion_tokens: 20,
+                        },
+                    }
+                } else if sys.contains("Swarm Quality Evaluator") {
+                    ChatResponse {
+                        content: json!({
+                            "approved": true,
+                            "score": 95,
+                            "summary": "All routed workers succeeded",
+                            "findings": [],
+                            "reworkTargets": []
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            prompt_tokens: 30,
+                            completion_tokens: 10,
+                        },
+                    }
+                } else if sys.contains("Swarm Skill-Improver Agent") {
+                    ChatResponse {
+                        content: "fallback".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            prompt_tokens: 20,
+                            completion_tokens: 10,
+                        },
+                    }
+                } else {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    ChatResponse {
+                        content: "Default primary fallback".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    }
+                };
+                Box::pin(async move { Ok(resp) })
+            }
+        }
+
+        struct VisionWorkerProvider {
+            calls: AtomicUsize,
+        }
+
+        impl LlmProvider for VisionWorkerProvider {
+            fn model_name(&self) -> &str {
+                "gemma4:31b"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let _ = req;
+                Box::pin(async move {
+                    Ok(ChatResponse {
+                        content: "Inspected directly with gemma4:31b".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            prompt_tokens: 25,
+                            completion_tokens: 12,
+                        },
+                    })
+                })
+            }
+        }
+
+        struct FastWorkerProvider {
+            calls: AtomicUsize,
+        }
+
+        impl LlmProvider for FastWorkerProvider {
+            fn model_name(&self) -> &str {
+                "qwen2.5:7b"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                _req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(ChatResponse {
+                        content: "Formatted with qwen2.5:7b".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage {
+                            prompt_tokens: 15,
+                            completion_tokens: 8,
+                        },
+                    })
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let skill_store = SkillStore::new(paths.skills_dir.clone());
+        let (fm, body) = parse_skill_markdown(
+            "---\nname: cad-inspect\ndescription: Vision CAD check\nmodel: gemma4:31b\n---\nCheck drawing.",
+            None,
+        )
+        .unwrap();
+        skill_store
+            .save_skill(agent_types::SaveSkillInput {
+                id: Some("cad-inspect".into()),
+                frontmatter: Some(fm),
+                body: Some(body),
+                raw_markdown: None,
+            })
+            .unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let cfg = AppConfig::default();
+        let mcp = Arc::new(McpSupervisor::new(
+            cfg.mcp.servers.clone(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+
+        let primary = Arc::new(PrimaryPlannerAndWorkerProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let vision = Arc::new(VisionWorkerProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let fast = Arc::new(FastWorkerProvider {
+            calls: AtomicUsize::new(0),
+        });
+
+        let pool = Arc::new(ModelPool::new(
+            primary.clone(),
+            vec![
+                ModelPoolEntry {
+                    profile: LlmModelProfile {
+                        id: "primary".into(),
+                        label: "Primary".into(),
+                        model: "gpt-oss:120b".into(),
+                        provider: None,
+                        base_url: None,
+                        role: "reasoning".into(),
+                        strengths: "Planning".into(),
+                        supports_vision: false,
+                    },
+                    provider: primary.clone(),
+                },
+                ModelPoolEntry {
+                    profile: LlmModelProfile {
+                        id: "vision".into(),
+                        label: "Vision".into(),
+                        model: "gemma4:31b".into(),
+                        provider: None,
+                        base_url: None,
+                        role: "vision".into(),
+                        strengths: "Images".into(),
+                        supports_vision: true,
+                    },
+                    provider: vision.clone(),
+                },
+                ModelPoolEntry {
+                    profile: LlmModelProfile {
+                        id: "fast".into(),
+                        label: "Fast".into(),
+                        model: "qwen2.5:7b".into(),
+                        provider: None,
+                        base_url: None,
+                        role: "fast".into(),
+                        strengths: "Formatting".into(),
+                        supports_vision: false,
+                    },
+                    provider: fast.clone(),
+                },
+            ],
+            None,
+        ));
+
+        let orch = SwarmOrchestrator::new(storage.clone(), knowledge, mcp, primary.clone(), paths.clone(), &cfg)
+            .with_model_pool(pool.clone());
+
+        let req = CreateSwarmRequest {
+            prompt: "Inspect drawing and format report".into(),
+            input_path: None,
+            workspace: ws.to_string_lossy().to_string(),
+            max_rework_rounds: 0,
+            skill_hints: vec!["cad-inspect".into()],
+            auto_apply_skill_improvements: false,
+        };
+        let run = orch.create_run(req.clone()).unwrap();
+        let detail = orch.execute_run(&run.id, &req.skill_hints, false).await.unwrap();
+        assert_eq!(detail.run.status, SwarmStatus::Completed);
+
+        // Skill `model: gemma4:31b` overrode task.model `"fast"` on `inspector`
+        let inspector = detail.agents.iter().find(|a| a.agent_key == "inspector").unwrap();
+        assert_eq!(inspector.model.as_deref(), Some("gemma4:31b"));
+        // Task `model: "fast"` overrode primary `"gpt-oss:120b"` on `writer`
+        let writer = detail.agents.iter().find(|a| a.agent_key == "writer").unwrap();
+        assert_eq!(writer.model.as_deref(), Some("qwen2.5:7b"));
+        // System agents have `model: Some("gpt-oss:120b")`
+        let orchestrator = detail.agents.iter().find(|a| a.agent_key == "orchestrator").unwrap();
+        assert_eq!(orchestrator.model.as_deref(), Some("gpt-oss:120b"));
+
+        // Dispatch messages include [model: ...] and metadata.model
+        let dispatches: Vec<_> = detail
+            .messages
+            .iter()
+            .filter(|m| m.kind == SwarmMessageKind::Dispatch)
+            .collect();
+        assert!(dispatches.iter().any(|m| {
+            m.to_agent == "inspector"
+                && m.content.contains("[model: gemma4:31b]")
+                && m.metadata.as_ref().and_then(|v| v["model"].as_str()) == Some("gemma4:31b")
+        }));
+        assert!(dispatches.iter().any(|m| {
+            m.to_agent == "writer"
+                && m.content.contains("[model: qwen2.5:7b]")
+                && m.metadata.as_ref().and_then(|v| v["model"].as_str()) == Some("qwen2.5:7b")
+        }));
+
+        // Each routed provider was actually called (and primary was not called as a worker)
+        assert_eq!(vision.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fast.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 0);
+
+        // Verify vision-capable worker receives tool images directly without redundant vision_llm call
+        let vision_calls_before = vision.calls.load(Ordering::SeqCst);
+        let dummy_ctx = WorkerExecContext {
+            storage,
+            mcp: Arc::new(McpSupervisor::new(Default::default(), std::time::Duration::from_secs(5), 40)),
+            llm: primary,
+            vision_llm: Some(vision.clone()),
+            model_pool: Some(pool),
+            paths,
+            app_config: cfg,
+            user_rules: vec![],
+            event_sink: Arc::new(NoopEventSink),
+            swarm_id: run.id.clone(),
+            job_id: run.job_id.clone(),
+            workspace: ws.to_string_lossy().to_string(),
+            input_path: None,
+            user_prompt: "test".into(),
+            kb_block: String::new(),
+            all_skills: vec![],
+            server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        };
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let img = agent_mcp::McpImageContent {
+            mime_type: "image/png".into(),
+            data: tiny_png_b64.into(),
+        };
+        // Vision worker -> vision_llm is skipped, image passes straight through
+        let worker_supports = dummy_ctx
+            .model_pool
+            .as_ref()
+            .unwrap()
+            .supports_vision(vision.model_name());
+        assert!(worker_supports);
+        let mut msg_txt = String::new();
+        let passed_imgs = crate::route_tool_images(
+            &mut msg_txt,
+            &[img],
+            "pdf__render_page",
+            &ws,
+            if worker_supports { None } else { Some(vision.as_ref()) },
+            vision.model_name(),
+            "inspect",
+        )
+        .await;
+        assert_eq!(passed_imgs.len(), 1);
+        assert_eq!(vision.calls.load(Ordering::SeqCst), vision_calls_before);
+        let _ = ToolCall { id: None, name: String::new(), arguments: json!({}) };
     }
 }

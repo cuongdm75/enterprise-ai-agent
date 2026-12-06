@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, RoleId, RolePack, VisionStatusDto } from "../api";
+import { api, LlmModelProfile, RoleId, RolePack, VisionStatusDto } from "../api";
 
 interface SettingsProps {
   onSaved?: () => void;
@@ -9,11 +9,114 @@ interface SettingsProps {
 
 type ProviderMode = "ollama_cloud" | "ollama_local" | "scripted";
 
+const MAX_LLM_MODELS = 3;
+
+const MODEL_PRESET_CHIPS = [
+  "gpt-oss:120b",
+  "gemma4:31b",
+  "deepseek-v4.1-flash",
+  "kimi-k3",
+  "glm-5.4",
+  "mistral-large-4",
+];
+
+const MODEL_ROLE_OPTIONS: { value: string; label: string }[] = [
+  { value: "reasoning", label: "reasoning — Suy luận sâu & Lập kế hoạch" },
+  { value: "vision", label: "vision — Đọc ảnh, PDF & Visual Verifier" },
+  { value: "fast", label: "fast — Tốc độ cao, phân loại & tóm tắt" },
+  { value: "coding", label: "coding — Lập trình & Kỹ thuật" },
+  { value: "general", label: "general — Đa năng / Tổng quát" },
+];
+
+function isLikelyVisionModel(modelName: string): boolean {
+  const lower = modelName.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes("gemma4") ||
+    lower.includes("kimi") ||
+    lower.includes("glm") ||
+    lower.includes("mistral") ||
+    lower.includes("vision") ||
+    lower.includes("-vl") ||
+    lower.includes("vl:") ||
+    lower.includes("llava") ||
+    lower.includes("pixtral") ||
+    lower.includes("minicpm-v")
+  );
+}
+
+function defaultSlotTemplate(index: number, existing: LlmModelProfile[]): LlmModelProfile {
+  const hasVision = existing.some((m) => m.supportsVision || m.role === "vision");
+  if (index === 1 && !hasVision) {
+    return {
+      id: "model-2",
+      label: "Vision / Đọc ảnh",
+      model: "gemma4:31b",
+      provider: null,
+      baseUrl: null,
+      role: "vision",
+      strengths: "Đọc ảnh chụp màn hình, bản vẽ PDF/CAD & kiểm tra trực quan",
+      supportsVision: true,
+    };
+  }
+  return {
+    id: `model-${index + 1}`,
+    label: index === 1 ? "Model phụ 2" : "Tốc độ cao",
+    model: "deepseek-v4.1-flash",
+    provider: null,
+    baseUrl: null,
+    role: "fast",
+    strengths: "Xử lý nhanh, phân loại, tóm tắt & định dạng tài liệu",
+    supportsVision: false,
+  };
+}
+
+function normalizeInitialModels(
+  rawModels: LlmModelProfile[] | undefined,
+  fallbackModel: string,
+): LlmModelProfile[] {
+  if (rawModels && rawModels.length > 0) {
+    return rawModels.slice(0, MAX_LLM_MODELS).map((m, idx) => ({
+      id: m.id?.trim() || `model-${idx + 1}`,
+      label: m.label?.trim() || (idx === 0 ? "Model chính" : `Model ${idx + 1}`),
+      model: m.model ?? "",
+      provider: m.provider ?? null,
+      baseUrl: m.baseUrl ?? null,
+      role: m.role?.trim() || "general",
+      strengths: m.strengths ?? "",
+      supportsVision: Boolean(m.supportsVision),
+    }));
+  }
+  const primary = fallbackModel.trim() || "gpt-oss:120b";
+  return [
+    {
+      id: "model-1",
+      label: "Model chính",
+      model: primary,
+      provider: null,
+      baseUrl: null,
+      role: "reasoning",
+      strengths: "Suy luận sâu, lập kế hoạch & điều phối tổng hợp",
+      supportsVision: isLikelyVisionModel(primary),
+    },
+  ];
+}
+
+function findSyncedVisionModel(profiles: LlmModelProfile[]): string {
+  const found = profiles.find(
+    (m) => (m.supportsVision || m.role === "vision") && m.model.trim().length > 0,
+  );
+  return found ? found.model.trim() : "";
+}
+
 export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
   const [provider, setProvider] = useState<ProviderMode>("ollama_cloud");
   const [baseUrl, setBaseUrl] = useState("https://ollama.com");
   const [model, setModel] = useState("gpt-oss:120b");
   const [visionModel, setVisionModel] = useState("");
+  const [models, setModels] = useState<LlmModelProfile[]>(() =>
+    normalizeInitialModels(undefined, "gpt-oss:120b"),
+  );
   const [visionStatus, setVisionStatus] = useState<VisionStatusDto | null>(null);
   const [pollSecs, setPollSecs] = useState(60);
   const [apiKey, setApiKey] = useState("");
@@ -40,7 +143,10 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         setProvider(s.providerMode);
         setBaseUrl(s.baseUrl);
         setModel(s.model);
-        setVisionModel(s.visionModel ?? "");
+        const initialModels = normalizeInitialModels(s.models, s.model);
+        setModels(initialModels);
+        const syncedVision = findSyncedVisionModel(initialModels);
+        setVisionModel(s.visionModel ?? syncedVision);
         setPollSecs(s.pollSecs);
         setHasApiKey(s.hasApiKey);
         setSelectedRoles(s.roles);
@@ -56,6 +162,32 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       .catch((e) => setError(String(e)));
   }, []);
 
+  const applyModelsChange = (nextModels: LlmModelProfile[]) => {
+    const clamped = nextModels.slice(0, MAX_LLM_MODELS);
+    setModels(clamped);
+    if (clamped[0]) {
+      setModel(clamped[0].model);
+    }
+    setVisionModel(findSyncedVisionModel(clamped));
+    setDirty(true);
+  };
+
+  const updateModelSlot = (index: number, patch: Partial<LlmModelProfile>) => {
+    const next = models.map((item, i) => (i === index ? { ...item, ...patch } : item));
+    applyModelsChange(next);
+  };
+
+  const handleAddModelSlot = () => {
+    if (models.length >= MAX_LLM_MODELS) return;
+    const nextSlot = defaultSlotTemplate(models.length, models);
+    applyModelsChange([...models, nextSlot]);
+  };
+
+  const handleRemoveModelSlot = (index: number) => {
+    if (index === 0 || models.length <= 1) return;
+    applyModelsChange(models.filter((_, i) => i !== index));
+  };
+
   const handleProviderChange = (next: ProviderMode) => {
     setProvider(next);
     setDirty(true);
@@ -65,6 +197,9 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       }
       if (!model.trim() || model === "llama3.2") {
         setModel("gpt-oss:120b");
+        setModels((prev) =>
+          prev.map((m, i) => (i === 0 ? { ...m, model: "gpt-oss:120b" } : m)),
+        );
       }
     } else if (next === "ollama_local") {
       if (!baseUrl.trim() || baseUrl.includes("ollama.com")) {
@@ -72,6 +207,9 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       }
       if (!model.trim() || model === "gpt-oss:120b") {
         setModel("llama3.2");
+        setModels((prev) =>
+          prev.map((m, i) => (i === 0 ? { ...m, model: "llama3.2" } : m)),
+        );
       }
     }
   };
@@ -80,12 +218,27 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
     setError(null);
     setStatusMsg(null);
     setSaving(true);
+    const preparedModels: LlmModelProfile[] = models
+      .slice(0, MAX_LLM_MODELS)
+      .map((m, idx) => ({
+        ...m,
+        id: m.id.trim() || `model-${idx + 1}`,
+        label: m.label.trim() || (idx === 0 ? "Model chính" : `Model ${idx + 1}`),
+        model: (idx === 0 ? m.model.trim() || model.trim() : m.model.trim()),
+        role: m.role.trim() || "general",
+        strengths: m.strengths.trim(),
+        supportsVision: Boolean(m.supportsVision || m.role === "vision"),
+      }))
+      .filter((m, idx) => idx === 0 || m.model.length > 0);
+    const effectivePrimaryModel = preparedModels[0]?.model || model.trim();
+    const effectiveVisionModel = findSyncedVisionModel(preparedModels) || visionModel.trim();
     try {
       const updated = await api.saveSettings({
         provider,
         baseUrl,
-        model,
-        visionModel: visionModel.trim(),
+        model: effectivePrimaryModel,
+        visionModel: effectiveVisionModel,
+        models: preparedModels,
         pollSecs: Number(pollSecs) || 0,
         apiKey: apiKey.trim() ? apiKey.trim() : undefined,
         roles: selectedRoles,
@@ -98,7 +251,9 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       setProvider(updated.providerMode);
       setBaseUrl(updated.baseUrl);
       setModel(updated.model);
-      setVisionModel(updated.visionModel ?? "");
+      const savedModels = normalizeInitialModels(updated.models, updated.model);
+      setModels(savedModels);
+      setVisionModel(updated.visionModel ?? findSyncedVisionModel(savedModels));
       setHasApiKey(updated.hasApiKey);
       setAllowExternalRead(updated.allowExternalRead);
       setAllowedReadDirs(updated.allowedReadDirs);
@@ -160,6 +315,13 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
     }
   };
 
+  const hasVisionSlot = models.some(
+    (m) => (m.supportsVision || m.role === "vision") && m.model.trim().length > 0,
+  );
+  const effectiveVisionReady = dirty
+    ? hasVisionSlot || Boolean(visionModel.trim())
+    : (visionStatus?.effectiveVisionReady ?? (hasVisionSlot || Boolean(visionModel.trim())));
+
   return (
     <div>
       <div className="page-header">
@@ -180,7 +342,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         </div>
       )}
 
-      <div className="card" style={{ maxWidth: 680 }}>
+      <div className="card" style={{ maxWidth: 760 }}>
         <div className="form-field">
           <label>Nhà cung cấp LLM</label>
           <select
@@ -207,33 +369,239 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
 
         <div className="form-field">
           <label>
-            Model chính{" "}
-            {visionStatus && (
-              <span
-                className={`badge ${visionStatus.effectiveVisionReady ? "ok" : "warn"}`}
-                style={{ marginLeft: 6 }}
-              >
-                {visionStatus.effectiveVisionReady
-                  ? "✅ Sẵn sàng đọc ảnh (Vision)"
-                  : "⚠️ Chưa có Vision Model"}
-              </span>
-            )}
+            Model chính (Slot 1){" "}
+            <span
+              className={`badge ${effectiveVisionReady ? "ok" : "warn"}`}
+              style={{ marginLeft: 6 }}
+            >
+              {effectiveVisionReady
+                ? "✅ Sẵn sàng đọc ảnh (Vision)"
+                : "⚠️ Chưa có Vision Model"}
+            </span>
           </label>
           <input
             type="text"
             value={model}
             onChange={(e) => {
-              setModel(e.target.value);
+              const val = e.target.value;
+              setModel(val);
+              setModels((prev) =>
+                prev.map((item, idx) => (idx === 0 ? { ...item, model: val } : item)),
+              );
               setDirty(true);
             }}
           />
         </div>
 
+        {/* Multi-Model Configuration Section (Max 3 LLMs) */}
+        <div
+          className="form-field"
+          style={{
+            border: "1px solid var(--border)",
+            borderRadius: 10,
+            padding: 12,
+            background: "var(--surface-alt)",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 8,
+            }}
+          >
+            <div>
+              <label style={{ marginBottom: 2 }}>
+                Cấu hình Đa Model LLM (Tối đa 3 model)
+              </label>
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                Kết hợp tối đa 3 model bổ trợ nhau (suy luận sâu, Vision đọc ảnh, tốc độ cao) để
+                Orchestrator phân công tự động cho các Subagent.
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={models.length >= MAX_LLM_MODELS}
+              onClick={handleAddModelSlot}
+              style={{ whiteSpace: "nowrap" }}
+            >
+              + Thêm Model (tối đa 3)
+            </button>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {models.map((slot, idx) => (
+              <div
+                key={`${slot.id}-${idx}`}
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  padding: 10,
+                  background: "var(--surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className="badge primary">
+                      Slot {idx + 1} {idx === 0 ? "• Model chính" : ""}
+                    </span>
+                    <span className="badge">{slot.role || "general"}</span>
+                    {(slot.supportsVision || slot.role === "vision") && (
+                      <span className="badge ok">👁️ Vision</span>
+                    )}
+                  </div>
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      className="danger"
+                      style={{ padding: "3px 10px", fontSize: 12 }}
+                      onClick={() => handleRemoveModelSlot(idx)}
+                    >
+                      Xóa
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <label style={{ fontSize: 12 }}>Tên hiển thị (`label`)</label>
+                    <input
+                      type="text"
+                      value={slot.label}
+                      placeholder={idx === 0 ? "Model chính" : `Model ${idx + 1}`}
+                      onChange={(e) => updateModelSlot(idx, { label: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12 }}>Vai trò (`role`)</label>
+                    <select
+                      value={slot.role}
+                      onChange={(e) => {
+                        const nextRole = e.target.value;
+                        updateModelSlot(idx, {
+                          role: nextRole,
+                          supportsVision:
+                            nextRole === "vision" ? true : slot.supportsVision,
+                        });
+                      }}
+                    >
+                      {MODEL_ROLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 12 }}>Tên model (`model`)</label>
+                  <input
+                    type="text"
+                    value={slot.model}
+                    placeholder="Ví dụ: gpt-oss:120b, gemma4:31b, deepseek-v4.1-flash"
+                    onChange={(e) => updateModelSlot(idx, { model: e.target.value })}
+                  />
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 5,
+                      flexWrap: "wrap",
+                      marginTop: 5,
+                      alignItems: "center",
+                    }}
+                  >
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>Chọn nhanh:</span>
+                    {MODEL_PRESET_CHIPS.map((preset) => {
+                      const active = slot.model.trim() === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() =>
+                            updateModelSlot(idx, {
+                              model: preset,
+                              supportsVision: isLikelyVisionModel(preset)
+                                ? true
+                                : slot.supportsVision,
+                            })
+                          }
+                          style={{
+                            padding: "2px 8px",
+                            fontSize: 11,
+                            borderRadius: 999,
+                            background: active ? "#dbeafe" : "var(--surface-alt)",
+                            color: active ? "#1e40af" : "var(--text)",
+                            borderColor: active ? "#93c5fd" : "var(--border)",
+                          }}
+                        >
+                          {preset}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 12 }}>
+                    Điểm mạnh để Orchestrator phân công (`strengths`)
+                  </label>
+                  <input
+                    type="text"
+                    value={slot.strengths}
+                    placeholder="Ví dụ: Suy luận sâu, đọc bản vẽ kỹ thuật, hoặc phản hồi nhanh..."
+                    onChange={(e) => updateModelSlot(idx, { strengths: e.target.value })}
+                  />
+                </div>
+
+                <label
+                  style={{
+                    fontWeight: 500,
+                    fontSize: 12,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    marginBottom: 0,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={slot.supportsVision}
+                    onChange={(e) =>
+                      updateModelSlot(idx, { supportsVision: e.target.checked })
+                    }
+                  />
+                  Hỗ trợ Vision / đọc ảnh (`supportsVision`)
+                </label>
+              </div>
+            ))}
+          </div>
+        </div>
+
         <div className="form-field">
-          <label>Vision Model (đọc ảnh, bản vẽ PDF/CAD, Visual Verifier)</label>
+          <label>Vision Model dự phòng / đồng bộ (đọc ảnh, bản vẽ PDF/CAD, Visual Verifier)</label>
           <input
             type="text"
-            placeholder="Ví dụ: gemma4:31b (Ollama Cloud) — để trống nếu Model chính đã hỗ trợ Vision"
+            placeholder="Ví dụ: gemma4:31b (Ollama Cloud) — tự đồng bộ với slot hỗ trợ Vision"
             value={visionModel}
             onChange={(e) => {
               setVisionModel(e.target.value);
@@ -264,12 +632,16 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
               </button>
             ))}
           </div>
-          {visionStatus && !visionStatus.effectiveVisionReady && (
+          {!effectiveVisionReady && (
             <div className="warn-box" style={{ marginTop: 8, fontSize: 12 }}>
-              <strong>{visionStatus.warningVi}</strong>
-              {visionStatus.guidanceVi && (
-                <div style={{ marginTop: 4 }}>{visionStatus.guidanceVi}</div>
-              )}
+              <strong>
+                {visionStatus?.warningVi ??
+                  "⚠️ Chưa có model nào được cấu hình khả năng Vision (đọc ảnh/bản vẽ)."}
+              </strong>
+              <div style={{ marginTop: 4 }}>
+                {visionStatus?.guidanceVi ??
+                  "Hãy thêm một model hỗ trợ Vision (ví dụ: gemma4:31b) và bật checkbox 'Hỗ trợ Vision / đọc ảnh' hoặc điền Vision Model."}
+              </div>
             </div>
           )}
         </div>

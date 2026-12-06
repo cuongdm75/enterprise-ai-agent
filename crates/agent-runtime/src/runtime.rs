@@ -48,8 +48,8 @@ use crate::config::{
 use crate::flows::get_flow;
 use crate::intent::{route_chat_servers, route_chat_servers_with_input};
 use crate::llm::{
-    ProviderPurpose, VisionStatusDto, build_provider, build_vision_provider, check_vision_status,
-    purpose_for_flow,
+    ProviderPurpose, VisionStatusDto, build_model_pool, build_provider, build_vision_provider,
+    check_vision_status, purpose_for_flow,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::paths::resolve_data_dir;
@@ -327,6 +327,8 @@ impl AgentRuntime {
                 guard.llm.base_url.clone(),
                 guard.llm.model.clone(),
                 guard.llm.timeout_secs,
+                guard.llm.models.clone(),
+                guard.harness.vision_model.clone(),
             );
             f(&mut guard);
             let ws_dir = effective_workspaces_dir(&self.paths, &guard);
@@ -342,6 +344,8 @@ impl AgentRuntime {
                 guard.llm.base_url.clone(),
                 guard.llm.model.clone(),
                 guard.llm.timeout_secs,
+                guard.llm.models.clone(),
+                guard.harness.vision_model.clone(),
             );
             (guard.clone(), prev_llm != next_llm)
         };
@@ -375,6 +379,7 @@ impl AgentRuntime {
     fn harness_for(&self, cfg: &AppConfig, provider: Arc<dyn LlmProvider>) -> Result<Harness> {
         let kb = KnowledgeStore::new(self.storage.clone())?;
         let rules = self.load_rules_with_fallback();
+        let pool = build_model_pool(cfg, Arc::clone(&provider));
         Ok(Harness::new(
             self.storage.clone(),
             kb,
@@ -384,6 +389,7 @@ impl AgentRuntime {
             cfg,
         )
         .with_vision_llm(build_vision_provider(cfg))
+        .with_model_pool(pool)
         .with_user_rules(rules))
     }
 
@@ -601,6 +607,7 @@ impl AgentRuntime {
         let kb = KnowledgeStore::new(self.storage.clone())?;
         let user_rules = self.load_rules_with_fallback();
 
+        let pool = build_model_pool(&cfg, Arc::clone(&provider));
         let orchestrator = Arc::new(
             SwarmOrchestrator::new(
                 self.storage.clone(),
@@ -611,6 +618,7 @@ impl AgentRuntime {
                 &cfg,
             )
             .with_vision_llm(build_vision_provider(&cfg))
+            .with_model_pool(pool)
             .with_user_rules(user_rules)
             .with_event_sink(event_sink),
         );
@@ -3273,6 +3281,7 @@ mod tests {
                 name: "Worker A".to_string(),
                 role: SwarmAgentRole::Subagent,
                 status: SwarmAgentStatus::Completed,
+                model: None,
                 assigned_skills: vec![],
                 servers: vec![],
                 depends_on: vec![],
@@ -3295,6 +3304,7 @@ mod tests {
                 name: "Evaluator".to_string(),
                 role: SwarmAgentRole::Evaluator,
                 status: SwarmAgentStatus::Completed,
+                model: None,
                 assigned_skills: vec![],
                 servers: vec![],
                 depends_on: vec![],
@@ -3520,5 +3530,111 @@ mod tests {
             .unwrap()
             .expect("whitelisted dir should stage");
         assert!(staged2.exists());
+    }
+
+    #[tokio::test]
+    async fn build_model_pool_resolves_three_profiles_and_honors_skill_frontmatter_model() {
+        use agent_llm::{OllamaProvider, ScriptedProvider};
+        use agent_types::{LlmModelProfile, SkillFrontmatter};
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "ollama".to_string();
+        cfg.llm.base_url = "https://ollama.com".to_string();
+        cfg.llm.model = "gpt-oss:120b".to_string();
+        cfg.harness.vision_model = None;
+        cfg.llm.models = vec![
+            LlmModelProfile {
+                id: "primary".to_string(),
+                label: "Model chính (Suy luận sâu)".to_string(),
+                model: "gpt-oss:120b".to_string(),
+                provider: None,
+                base_url: None,
+                role: "reasoning".to_string(),
+                strengths: "Suy luận sâu, lập kế hoạch và gọi công cụ phức tạp".to_string(),
+                supports_vision: false,
+            },
+            LlmModelProfile {
+                id: "vision".to_string(),
+                label: "Vision Model (Đọc ảnh & Bản vẽ)".to_string(),
+                model: "gemma4:31b".to_string(),
+                provider: None,
+                base_url: None,
+                role: "vision".to_string(),
+                strengths: "Đọc hình ảnh, bản vẽ PDF/CAD và kiểm chứng trực quan".to_string(),
+                supports_vision: false, // enriched by role/infer_vision_support
+            },
+            LlmModelProfile {
+                id: "fast".to_string(),
+                label: "Model Nhanh (Soạn thảo & Tóm tắt)".to_string(),
+                model: "deepseek-v4.1-flash".to_string(),
+                provider: None,
+                base_url: None,
+                role: "fast".to_string(),
+                strengths: "Tốc độ cao, chi phí thấp cho tác vụ tóm tắt và định dạng".to_string(),
+                supports_vision: false,
+            },
+        ];
+
+        let default_provider: Arc<dyn LlmProvider> =
+            Arc::new(OllamaProvider::from_config(&cfg.llm, None).unwrap());
+        let pool = build_model_pool(&cfg, default_provider);
+
+        assert_eq!(pool.entries().len(), 3);
+        assert_eq!(pool.resolve("primary").unwrap().0, "gpt-oss:120b");
+        assert_eq!(pool.resolve("gpt-oss:120b").unwrap().0, "gpt-oss:120b");
+        assert_eq!(pool.resolve("vision").unwrap().0, "gemma4:31b");
+        assert_eq!(pool.resolve("gemma4:31b").unwrap().0, "gemma4:31b");
+        assert_eq!(pool.resolve("fast").unwrap().0, "deepseek-v4.1-flash");
+        assert_eq!(
+            pool.resolve("deepseek-v4.1-flash").unwrap().0,
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(pool.vision_provider().unwrap().model_name(), "gemma4:31b");
+        assert!(pool.supports_vision("gemma4:31b"));
+        assert!(!pool.supports_vision("gpt-oss:120b"));
+
+        let fast_skill = SkillDocument {
+            id: "quick-summary".to_string(),
+            frontmatter: SkillFrontmatter {
+                name: "quick-summary".to_string(),
+                description: "Fast summary".to_string(),
+                allowed_tools: Vec::new(),
+                tags: Vec::new(),
+                model: Some("deepseek-v4.1-flash".to_string()),
+                argument_hint: None,
+                user_invocable: true,
+                disable_model_invocation: false,
+                version: "1.0.0".to_string(),
+                enabled: true,
+                extra: BTreeMap::new(),
+            },
+            body: "Summarize quickly.".to_string(),
+            raw_markdown: String::new(),
+            file_path: "quick-summary/SKILL.md".to_string(),
+            source: "user".to_string(),
+            updated_at: Utc::now(),
+        };
+
+        // Skill frontmatter.model wins over task_model_hint
+        let (chosen_model, chosen_provider) =
+            pool.resolve_for_skills_and_hint(&[fast_skill], Some("vision"));
+        assert_eq!(chosen_model, "deepseek-v4.1-flash");
+        assert_eq!(chosen_provider.model_name(), "deepseek-v4.1-flash");
+
+        // Task hint wins when skill has no model override
+        let (hint_model, _) = pool.resolve_for_skills_and_hint(&[], Some("vision"));
+        assert_eq!(hint_model, "gemma4:31b");
+
+        // Vision status probes all 3 profiles even when harness.vision_model is None
+        let vision_status = check_vision_status(&cfg).await;
+        assert!(vision_status.effective_vision_ready);
+        assert_eq!(vision_status.vision_model.as_deref(), Some("gemma4:31b"));
+        assert!(vision_status.vision_model_supports_vision);
+
+        // Scripted provider yields a single-provider pool
+        let scripted_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider::new(Vec::new()));
+        let scripted_pool = build_model_pool(&cfg, scripted_provider);
+        assert!(scripted_pool.entries().is_empty());
+        assert_eq!(scripted_pool.default_provider().model_name(), "scripted-m1");
     }
 }

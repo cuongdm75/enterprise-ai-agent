@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { confirmAction } from "../utils/dialog";
 import {
   api,
+  LlmModelProfile,
   SaveSkillInput,
   SkillDocument,
   SkillFrontmatter,
@@ -47,6 +48,7 @@ function formatDateTime(iso: string | null | undefined): string {
 export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
   const [skills, setSkills] = useState<SkillDocument[]>([]);
   const [proposals, setProposals] = useState<SkillImprovementProposal[]>([]);
+  const [configuredModels, setConfiguredModels] = useState<LlmModelProfile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isNewDraft, setIsNewDraft] = useState(false);
 
@@ -130,6 +132,27 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
 
   useEffect(() => {
     void refreshAll();
+    api
+      .getSettings()
+      .then((s) => {
+        if (s.models && s.models.length > 0) {
+          setConfiguredModels(s.models.slice(0, 3));
+        } else if (s.model && s.model.trim()) {
+          setConfiguredModels([
+            {
+              id: "model-1",
+              label: "Model chính",
+              model: s.model.trim(),
+              provider: null,
+              baseUrl: null,
+              role: "reasoning",
+              strengths: "",
+              supportsVision: false,
+            },
+          ]);
+        }
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -143,7 +166,8 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
       const inDesc = s.frontmatter.description.toLowerCase().includes(q);
       const inTags = (s.frontmatter.tags ?? []).some((t) => t.toLowerCase().includes(q));
       const inTools = (s.frontmatter.allowedTools ?? []).some((t) => t.toLowerCase().includes(q));
-      return inName || inDesc || inTags || inTools;
+      const inModel = (s.frontmatter.model ?? "").toLowerCase().includes(q);
+      return inName || inDesc || inTags || inTools || inModel;
     });
   }, [skills, search, filter]);
 
@@ -625,6 +649,19 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                       skill.source !== ".md" && (
                         <span className="badge">{skill.source}</span>
                       )}
+                    {fm.model && fm.model.trim() && (
+                      <span
+                        className="badge"
+                        style={{
+                          background: "#ecfeff",
+                          color: "#0e7490",
+                          border: "1px solid #a5f3fc",
+                        }}
+                        title={`Model ưu tiên: ${fm.model}`}
+                      >
+                        🤖 {fm.model}
+                      </span>
+                    )}
                     {(fm.tags ?? []).slice(0, 2).map((tag) => (
                       <span key={tag} className="badge">
                         #{tag}
@@ -798,7 +835,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "1fr 130px 180px",
+                      gridTemplateColumns: "1fr 150px",
                       gap: 10,
                     }}
                   >
@@ -842,18 +879,156 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                         placeholder="1.0.0"
                       />
                     </div>
+                  </div>
 
-                    <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>Model ưu tiên (`model`)</label>
-                      <input
-                        type="text"
-                        value={draftFrontmatter.model ?? ""}
-                        onChange={(e) =>
-                          updateFrontmatter({ model: e.target.value ? e.target.value : null })
-                        }
-                        placeholder="Mặc định hệ thống"
-                      />
-                    </div>
+                  <div className="form-field" style={{ marginBottom: 0 }}>
+                    <label>Model ưu tiên (`model`)</label>
+                    {(() => {
+                      const currentModel = (draftFrontmatter.model ?? "").trim();
+                      const roleAliases = ["reasoning", "vision", "fast"];
+                      const configuredNames = configuredModels
+                        .map((m) => m.model.trim())
+                        .filter((m, i, arr) => m.length > 0 && arr.indexOf(m) === i);
+                      const fallbackPresets =
+                        configuredNames.length > 0
+                          ? configuredNames
+                          : ["gpt-oss:120b", "gemma4:31b", "deepseek-v4.1-flash"];
+                      const knownOptions = new Set([...fallbackPresets, ...roleAliases]);
+                      const selectValue =
+                        currentModel === ""
+                          ? ""
+                          : knownOptions.has(currentModel)
+                            ? currentModel
+                            : "__custom__";
+
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr 1fr",
+                              gap: 8,
+                            }}
+                          >
+                            <select
+                              value={selectValue}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === "__custom__") return;
+                                updateFrontmatter({ model: val ? val : null });
+                              }}
+                            >
+                              <option value="">Mặc định hệ thống</option>
+                              {configuredModels
+                                .filter((m) => m.model.trim().length > 0)
+                                .map((m, idx) => (
+                                  <option key={`${m.id}-${idx}`} value={m.model.trim()}>
+                                    {m.label ? `${m.label} (${m.model.trim()})` : m.model.trim()} •{" "}
+                                    {m.role}
+                                  </option>
+                                ))}
+                              {configuredModels.length === 0 && (
+                                <>
+                                  <option value="gpt-oss:120b">gpt-oss:120b (reasoning)</option>
+                                  <option value="gemma4:31b">gemma4:31b (vision)</option>
+                                  <option value="deepseek-v4.1-flash">
+                                    deepseek-v4.1-flash (fast)
+                                  </option>
+                                </>
+                              )}
+                              <option value="reasoning">Alias vai trò: reasoning</option>
+                              <option value="vision">Alias vai trò: vision</option>
+                              <option value="fast">Alias vai trò: fast</option>
+                              {selectValue === "__custom__" && (
+                                <option value="__custom__">Tùy chỉnh: {currentModel}</option>
+                              )}
+                            </select>
+
+                            <input
+                              type="text"
+                              value={draftFrontmatter.model ?? ""}
+                              onChange={(e) =>
+                                updateFrontmatter({
+                                  model: e.target.value ? e.target.value : null,
+                                })
+                              }
+                              placeholder="Mặc định hệ thống (hoặc nhập model / alias)"
+                            />
+                          </div>
+
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 5,
+                              flexWrap: "wrap",
+                              alignItems: "center",
+                            }}
+                          >
+                            <span style={{ fontSize: 11, color: "var(--muted)" }}>Chọn nhanh:</span>
+                            <button
+                              type="button"
+                              onClick={() => updateFrontmatter({ model: null })}
+                              style={{
+                                padding: "2px 8px",
+                                fontSize: 11,
+                                borderRadius: 999,
+                                background: currentModel === "" ? "#dbeafe" : "var(--surface-alt)",
+                                color: currentModel === "" ? "#1e40af" : "var(--muted)",
+                                borderColor: currentModel === "" ? "#93c5fd" : "var(--border)",
+                              }}
+                            >
+                              Mặc định hệ thống
+                            </button>
+                            {fallbackPresets.map((mName) => {
+                              const active = currentModel === mName;
+                              return (
+                                <button
+                                  key={mName}
+                                  type="button"
+                                  onClick={() => updateFrontmatter({ model: mName })}
+                                  style={{
+                                    padding: "2px 8px",
+                                    fontSize: 11,
+                                    borderRadius: 999,
+                                    fontFamily: "Consolas, monospace",
+                                    background: active ? "#ecfeff" : "var(--surface-alt)",
+                                    color: active ? "#0e7490" : "var(--text)",
+                                    borderColor: active ? "#67e8f9" : "var(--border)",
+                                  }}
+                                >
+                                  🤖 {mName}
+                                </button>
+                              );
+                            })}
+                            {roleAliases.map((alias) => {
+                              const active = currentModel === alias;
+                              return (
+                                <button
+                                  key={alias}
+                                  type="button"
+                                  onClick={() => updateFrontmatter({ model: alias })}
+                                  style={{
+                                    padding: "2px 8px",
+                                    fontSize: 11,
+                                    borderRadius: 999,
+                                    background: active ? "#ede9fe" : "var(--surface-alt)",
+                                    color: active ? "#5b21b6" : "var(--muted)",
+                                    borderColor: active ? "#c4b5fd" : "var(--border)",
+                                  }}
+                                >
+                                  @{alias}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                            Trường <code>model:</code> trong <code>SKILL.md</code> sẽ ghi đè model
+                            mặc định của Orchestrator/Chat mỗi khi Skill này được kích hoạt.
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>

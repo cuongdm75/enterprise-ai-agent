@@ -930,6 +930,21 @@ export function SwarmTopologyView({
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+          {agent.model && agent.model.trim() && (
+            <span
+              className="badge"
+              style={{
+                background: "#ecfeff",
+                color: "#0e7490",
+                border: "1px solid #a5f3fc",
+                fontSize: 10,
+                padding: "1px 6px",
+              }}
+              title={`Model thực thi: ${agent.model}`}
+            >
+              🤖 {agent.model}
+            </span>
+          )}
           {agent.assignedSkills.map((sk) => (
             <span
               key={sk}
@@ -1808,10 +1823,24 @@ export function SwarmTopologyView({
                             <strong>
                               Node đang chọn: {selectedAgent.agentKey} ({selectedAgent.name})
                             </strong>
-                            <span className="badge">
-                              {agentStatusMeta(selectedAgent.status).label} • Lần #
-                              {selectedAgent.attempt}
-                            </span>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                              {selectedAgent.model && selectedAgent.model.trim() && (
+                                <span
+                                  className="badge"
+                                  style={{
+                                    background: "#ecfeff",
+                                    color: "#0e7490",
+                                    border: "1px solid #a5f3fc",
+                                  }}
+                                >
+                                  🤖 {selectedAgent.model}
+                                </span>
+                              )}
+                              <span className="badge">
+                                {agentStatusMeta(selectedAgent.status).label} • Lần #
+                                {selectedAgent.attempt}
+                              </span>
+                            </div>
                           </div>
                           <div style={{ fontSize: 12, marginBottom: 4 }}>
                             <strong>Mục tiêu:</strong> {selectedAgent.objective}
@@ -2248,6 +2277,20 @@ export function SwarmTopologyView({
                                       <div style={{ fontSize: 11, color: "var(--muted)" }}>
                                         {ag.name}
                                       </div>
+                                    )}
+                                    {ag.model && ag.model.trim() && (
+                                      <span
+                                        className="badge"
+                                        style={{
+                                          marginTop: 2,
+                                          background: "#ecfeff",
+                                          color: "#0e7490",
+                                          border: "1px solid #a5f3fc",
+                                          fontSize: 10,
+                                        }}
+                                      >
+                                        🤖 {ag.model}
+                                      </span>
                                     )}
                                   </td>
                                   <td>

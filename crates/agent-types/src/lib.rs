@@ -539,6 +539,26 @@ pub struct AppConfig {
     pub craft: CraftConfig,
 }
 
+pub const MAX_LLM_MODEL_PROFILES: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmModelProfile {
+    pub id: String,
+    pub label: String,
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub strengths: String,
+    #[serde(default)]
+    pub supports_vision: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
     #[serde(default = "default_provider")]
@@ -549,6 +569,8 @@ pub struct LlmConfig {
     pub model: String,
     #[serde(default = "default_llm_timeout")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub models: Vec<LlmModelProfile>,
 }
 
 fn default_provider() -> String {
@@ -571,7 +593,135 @@ impl Default for LlmConfig {
             base_url: default_ollama_base_url(),
             model: default_ollama_model(),
             timeout_secs: default_llm_timeout(),
+            models: Vec::new(),
         }
+    }
+}
+
+impl LlmConfig {
+    /// Normalizes a list of model profiles: trims strings, drops entries with an
+    /// empty `model`, assigns fallback `id`/`role`/`label`, deduplicates `id`s,
+    /// and caps at [`MAX_LLM_MODEL_PROFILES`].
+    pub fn normalize_profiles(profiles: Vec<LlmModelProfile>) -> Vec<LlmModelProfile> {
+        let mut out = Vec::with_capacity(MAX_LLM_MODEL_PROFILES);
+        let mut seen_ids = std::collections::HashSet::new();
+
+        for profile in profiles {
+            if out.len() >= MAX_LLM_MODEL_PROFILES {
+                break;
+            }
+
+            let model = profile.model.trim().to_string();
+            if model.is_empty() {
+                continue;
+            }
+
+            let slot = out.len();
+            let raw_id = profile.id.trim().to_string();
+            let base_id = if raw_id.is_empty() {
+                if slot == 0 {
+                    "primary".to_string()
+                } else {
+                    format!("model-{}", slot + 1)
+                }
+            } else {
+                raw_id
+            };
+
+            let mut id = base_id.clone();
+            let mut suffix = 2usize;
+            while !seen_ids.insert(id.to_lowercase()) {
+                id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+
+            let label = {
+                let trimmed = profile.label.trim();
+                if trimmed.is_empty() {
+                    model.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+
+            let role = {
+                let trimmed = profile.role.trim();
+                if trimmed.is_empty() {
+                    if slot == 0 {
+                        "reasoning".to_string()
+                    } else {
+                        "general".to_string()
+                    }
+                } else {
+                    trimmed.to_string()
+                }
+            };
+
+            let provider = profile
+                .provider
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let base_url = profile
+                .base_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let strengths = profile.strengths.trim().to_string();
+
+            out.push(LlmModelProfile {
+                id,
+                label,
+                model,
+                provider,
+                base_url,
+                role,
+                strengths,
+                supports_vision: profile.supports_vision,
+            });
+        }
+
+        out
+    }
+
+    /// Returns the active normalized model profiles, synthesizing legacy
+    /// `primary` (and optional `vision`) profiles when `self.models` is empty.
+    pub fn effective_profiles(&self, legacy_vision_model: Option<&str>) -> Vec<LlmModelProfile> {
+        if !self.models.is_empty() {
+            return Self::normalize_profiles(self.models.clone());
+        }
+
+        let mut synthesized = Vec::new();
+        let primary_model = self.model.trim();
+        if !primary_model.is_empty() {
+            synthesized.push(LlmModelProfile {
+                id: "primary".to_string(),
+                label: "Model chính (Suy luận sâu)".to_string(),
+                model: primary_model.to_string(),
+                provider: None,
+                base_url: None,
+                role: "reasoning".to_string(),
+                strengths: "Suy luận sâu, lập kế hoạch, tổng hợp và gọi công cụ phức tạp"
+                    .to_string(),
+                supports_vision: false,
+            });
+        }
+
+        if let Some(vm) = legacy_vision_model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !vm.eq_ignore_ascii_case(primary_model) {
+                synthesized.push(LlmModelProfile {
+                    id: "vision".to_string(),
+                    label: "Vision Model (Đọc ảnh & Bản vẽ)".to_string(),
+                    model: vm.to_string(),
+                    provider: None,
+                    base_url: None,
+                    role: "vision".to_string(),
+                    strengths: "Đọc hình ảnh, bản vẽ PDF/CAD, OCR trực quan, kiểm chứng giao diện"
+                        .to_string(),
+                    supports_vision: true,
+                });
+            }
+        }
+
+        synthesized
     }
 }
 
@@ -801,5 +951,116 @@ mod tests {
         let disabled: CraftConfig =
             serde_json::from_str(r#"{"auto_update_on_startup":false}"#).unwrap();
         assert!(!disabled.auto_update_on_startup);
+    }
+
+    #[test]
+    fn llm_config_effective_profiles_legacy_fallback_and_dedup() {
+        let cfg = LlmConfig {
+            model: "  gpt-oss:120b  ".to_string(),
+            ..Default::default()
+        };
+
+        let profiles = cfg.effective_profiles(Some("  qwen3-vl:8b "));
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].id, "primary");
+        assert_eq!(profiles[0].label, "Model chính (Suy luận sâu)");
+        assert_eq!(profiles[0].model, "gpt-oss:120b");
+        assert_eq!(profiles[0].role, "reasoning");
+        assert!(!profiles[0].supports_vision);
+        assert_eq!(profiles[0].provider, None);
+        assert_eq!(profiles[0].base_url, None);
+
+        assert_eq!(profiles[1].id, "vision");
+        assert_eq!(profiles[1].label, "Vision Model (Đọc ảnh & Bản vẽ)");
+        assert_eq!(profiles[1].model, "qwen3-vl:8b");
+        assert_eq!(profiles[1].role, "vision");
+        assert!(profiles[1].supports_vision);
+
+        // Case-insensitive match with primary suppresses duplicate legacy vision slot.
+        let same_vision = cfg.effective_profiles(Some("GPT-OSS:120B"));
+        assert_eq!(same_vision.len(), 1);
+        assert_eq!(same_vision[0].id, "primary");
+
+        // Empty legacy vision also yields only primary.
+        let no_vision = cfg.effective_profiles(Some("   "));
+        assert_eq!(no_vision.len(), 1);
+    }
+
+    #[test]
+    fn llm_config_effective_profiles_normalizes_and_caps_at_three() {
+        let cfg = LlmConfig {
+            models: vec![
+                LlmModelProfile {
+                    id: "  ".to_string(),
+                    label: "  ".to_string(),
+                    model: "   ".to_string(), // dropped
+                    provider: None,
+                    base_url: None,
+                    role: "".to_string(),
+                    strengths: "".to_string(),
+                    supports_vision: false,
+                },
+                LlmModelProfile {
+                    id: "  ".to_string(),
+                    label: "  ".to_string(),
+                    model: "  deepseek-r1:70b ".to_string(),
+                    provider: Some("  ".to_string()),
+                    base_url: Some(" https://ollama.com ".to_string()),
+                    role: "  ".to_string(),
+                    strengths: "  deep reasoning ".to_string(),
+                    supports_vision: false,
+                },
+                LlmModelProfile {
+                    id: "primary".to_string(), // collides with slot 0 fallback "primary"
+                    label: "Fast".to_string(),
+                    model: "qwen2.5:7b".to_string(),
+                    provider: Some("ollama".to_string()),
+                    base_url: None,
+                    role: " ".to_string(),
+                    strengths: "".to_string(),
+                    supports_vision: false,
+                },
+                LlmModelProfile {
+                    id: "".to_string(),
+                    label: "Vision".to_string(),
+                    model: "qwen3-vl:32b".to_string(),
+                    provider: None,
+                    base_url: None,
+                    role: "vision".to_string(),
+                    strengths: "ocr".to_string(),
+                    supports_vision: true,
+                },
+                LlmModelProfile {
+                    id: "extra".to_string(),
+                    label: "Extra 4th".to_string(),
+                    model: "should-be-dropped".to_string(),
+                    provider: None,
+                    base_url: None,
+                    role: "coding".to_string(),
+                    strengths: "".to_string(),
+                    supports_vision: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let profiles = cfg.effective_profiles(Some("ignored-legacy-vision"));
+        assert_eq!(profiles.len(), MAX_LLM_MODEL_PROFILES);
+
+        assert_eq!(profiles[0].id, "primary");
+        assert_eq!(profiles[0].label, "deepseek-r1:70b");
+        assert_eq!(profiles[0].model, "deepseek-r1:70b");
+        assert_eq!(profiles[0].provider, None);
+        assert_eq!(profiles[0].base_url.as_deref(), Some("https://ollama.com"));
+        assert_eq!(profiles[0].role, "reasoning");
+        assert_eq!(profiles[0].strengths, "deep reasoning");
+
+        assert_eq!(profiles[1].id, "primary-2");
+        assert_eq!(profiles[1].label, "Fast");
+        assert_eq!(profiles[1].role, "general");
+
+        assert_eq!(profiles[2].id, "model-3");
+        assert_eq!(profiles[2].role, "vision");
+        assert!(profiles[2].supports_vision);
     }
 }

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use agent_harness::{ModelFactory, ModelPool, ModelPoolEntry};
 use agent_llm::{
     ChatRequest, LlmProvider, OllamaProvider, OpenAiCompatibleProvider, ProviderPingResult,
     ScriptedProvider, infer_vision_support, probe_ollama_model_capabilities,
@@ -8,7 +9,7 @@ use agent_llm::{
     scripted_pdf_grid_word_responses, scripted_resume_finish,
 };
 use agent_storage::secrets;
-use agent_types::{AppConfig, FlowDefinition, Message};
+use agent_types::{AppConfig, FlowDefinition, LlmModelProfile, Message};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -208,34 +209,129 @@ fn is_openai_compatible_mode(mode: &str) -> bool {
     )
 }
 
-pub fn build_vision_provider(cfg: &AppConfig) -> Option<Arc<dyn LlmProvider>> {
-    if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
+pub fn build_provider_for_profile(
+    cfg: &AppConfig,
+    profile: &LlmModelProfile,
+) -> Result<Arc<dyn LlmProvider>> {
+    let model = profile.model.trim();
+    if model.is_empty() {
+        anyhow::bail!("model profile `{}` has an empty model name", profile.id);
+    }
+
+    let mode = profile
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.llm.provider.as_str());
+    if mode.eq_ignore_ascii_case("scripted") {
+        return Ok(Arc::new(ScriptedProvider::new(scripted_chat_echo(model))));
+    }
+
+    let base_url = profile
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.llm.base_url.as_str());
+
+    let mut profile_cfg = cfg.llm.clone();
+    profile_cfg.provider = mode.to_string();
+    profile_cfg.base_url = base_url.to_string();
+    profile_cfg.model = model.to_string();
+
+    let api_key = resolve_provider_api_key(mode);
+    if is_openai_compatible_mode(mode) {
+        Ok(Arc::new(OpenAiCompatibleProvider::from_config(
+            &profile_cfg,
+            api_key,
+        )?))
+    } else {
+        Ok(Arc::new(OllamaProvider::from_config(
+            &profile_cfg,
+            api_key,
+        )?))
+    }
+}
+
+pub fn build_provider_for_model_name(
+    cfg: &AppConfig,
+    model_name: &str,
+) -> Option<Arc<dyn LlmProvider>> {
+    if cfg.llm.provider.trim().eq_ignore_ascii_case("scripted") {
         return None;
     }
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut model_cfg = cfg.llm.clone();
+    model_cfg.model = trimmed.to_string();
+    let api_key = resolve_provider_api_key(&model_cfg.provider);
+    if is_openai_compatible_mode(&model_cfg.provider) {
+        OpenAiCompatibleProvider::from_config(&model_cfg, api_key)
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+    } else {
+        OllamaProvider::from_config(&model_cfg, api_key)
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+    }
+}
+
+pub fn build_model_pool(
+    cfg: &AppConfig,
+    default_provider: Arc<dyn LlmProvider>,
+) -> Arc<ModelPool> {
+    if default_provider.model_name().starts_with("scripted") {
+        return Arc::new(ModelPool::single(default_provider));
+    }
+
+    let profiles = cfg
+        .llm
+        .effective_profiles(cfg.harness.vision_model.as_deref());
+    let mut entries = Vec::with_capacity(profiles.len());
+    for mut profile in profiles {
+        profile.supports_vision = profile.supports_vision
+            || profile.role.eq_ignore_ascii_case("vision")
+            || infer_vision_support(&profile.model);
+        match build_provider_for_profile(cfg, &profile) {
+            Ok(provider) => entries.push(ModelPoolEntry { profile, provider }),
+            Err(err) => {
+                tracing::warn!(
+                    profile_id = %profile.id,
+                    model = %profile.model,
+                    error = %err,
+                    "failed to build provider for model profile; skipping entry"
+                );
+            }
+        }
+    }
+
+    let cfg_clone = cfg.clone();
+    let factory: ModelFactory =
+        Arc::new(move |name: &str| build_provider_for_model_name(&cfg_clone, name));
+
+    Arc::new(ModelPool::new(default_provider, entries, Some(factory)))
+}
+
+pub fn build_vision_provider(cfg: &AppConfig) -> Option<Arc<dyn LlmProvider>> {
     let vm = cfg
         .harness
         .vision_model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-
-    let mut vision_llm_cfg = cfg.llm.clone();
-    vision_llm_cfg.model = vm.to_string();
-    let api_key = resolve_provider_api_key(&cfg.llm.provider);
-    if is_openai_compatible_mode(&cfg.llm.provider) {
-        OpenAiCompatibleProvider::from_config(&vision_llm_cfg, api_key)
-            .ok()
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-    } else {
-        OllamaProvider::from_config(&vision_llm_cfg, api_key)
-            .ok()
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
-    }
+    build_provider_for_model_name(cfg, vm)
 }
 
 pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
     let recommended = recommended_cloud_vision_models();
-    let vision_model = cfg
+    let profiles = cfg
+        .llm
+        .effective_profiles(cfg.harness.vision_model.as_deref());
+    let legacy_vision_model = cfg
         .harness
         .vision_model
         .as_deref()
@@ -244,6 +340,12 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
         .map(str::to_string);
 
     if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
+        let vision_model = legacy_vision_model.or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.supports_vision || p.role.eq_ignore_ascii_case("vision"))
+                .map(|p| p.model.clone())
+        });
         return VisionStatusDto {
             provider: cfg.llm.provider.clone(),
             primary_model: cfg.llm.model.clone(),
@@ -257,22 +359,61 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
         };
     }
 
-    let is_openai = is_openai_compatible_mode(&cfg.llm.provider);
-    let api_key = resolve_provider_api_key(&cfg.llm.provider);
+    let mut probed_profiles: Vec<(LlmModelProfile, bool)> = Vec::with_capacity(profiles.len());
+    for profile in &profiles {
+        let p_provider = profile
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cfg.llm.provider.as_str());
+        let p_base_url = profile
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cfg.llm.base_url.as_str());
+        let p_api_key = resolve_provider_api_key(p_provider);
+        let supports = if p_provider.eq_ignore_ascii_case("scripted") {
+            true
+        } else if is_openai_compatible_mode(p_provider) {
+            infer_vision_support(&profile.model)
+        } else {
+            probe_ollama_model_capabilities(p_base_url, &profile.model, p_api_key.as_deref())
+                .await
+                .supports_vision
+        };
+        probed_profiles.push((profile.clone(), supports));
+    }
 
-    let primary_supports_vision = if is_openai {
-        infer_vision_support(&cfg.llm.model)
+    let primary_supports_vision = if let Some((_, supports)) = probed_profiles
+        .iter()
+        .find(|(p, _)| p.model.eq_ignore_ascii_case(cfg.llm.model.trim()))
+    {
+        *supports
     } else {
-        probe_ollama_model_capabilities(&cfg.llm.base_url, &cfg.llm.model, api_key.as_deref())
-            .await
-            .supports_vision
+        let is_openai = is_openai_compatible_mode(&cfg.llm.provider);
+        let api_key = resolve_provider_api_key(&cfg.llm.provider);
+        if is_openai {
+            infer_vision_support(&cfg.llm.model)
+        } else {
+            probe_ollama_model_capabilities(&cfg.llm.base_url, &cfg.llm.model, api_key.as_deref())
+                .await
+                .supports_vision
+        }
     };
 
-    let vision_model_supports_vision = match vision_model.as_deref() {
+    let legacy_vision_supports = match legacy_vision_model.as_deref() {
         Some(vm) => {
-            if is_openai {
+            if let Some((_, supports)) = probed_profiles
+                .iter()
+                .find(|(p, _)| p.model.eq_ignore_ascii_case(vm))
+            {
+                *supports
+            } else if is_openai_compatible_mode(&cfg.llm.provider) {
                 infer_vision_support(vm)
             } else {
+                let api_key = resolve_provider_api_key(&cfg.llm.provider);
                 probe_ollama_model_capabilities(&cfg.llm.base_url, vm, api_key.as_deref())
                     .await
                     .supports_vision
@@ -281,7 +422,35 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
         None => false,
     };
 
-    let effective_vision_ready = primary_supports_vision || vision_model_supports_vision;
+    let vision_profile_match = probed_profiles
+        .iter()
+        .find(|(p, ok)| *ok && p.role.eq_ignore_ascii_case("vision"))
+        .or_else(|| {
+            probed_profiles
+                .iter()
+                .find(|(p, ok)| *ok && !p.model.eq_ignore_ascii_case(cfg.llm.model.trim()))
+        })
+        .or_else(|| probed_profiles.iter().find(|(_, ok)| *ok));
+
+    let (vision_model, vision_model_supports_vision) = if let Some(vm) =
+        legacy_vision_model.as_ref().filter(|_| legacy_vision_supports)
+    {
+        (Some(vm.clone()), true)
+    } else if let Some((profile, _)) = vision_profile_match {
+        (Some(profile.model.clone()), true)
+    } else {
+        let fallback_vm = legacy_vision_model.or_else(|| {
+            probed_profiles
+                .iter()
+                .find(|(p, _)| p.role.eq_ignore_ascii_case("vision"))
+                .map(|(p, _)| p.model.clone())
+        });
+        (fallback_vm, false)
+    };
+
+    let any_profile_vision = probed_profiles.iter().any(|(_, ok)| *ok);
+    let effective_vision_ready =
+        primary_supports_vision || vision_model_supports_vision || any_profile_vision;
     let (warning_vi, guidance_vi) = if effective_vision_ready {
         (None, None)
     } else {

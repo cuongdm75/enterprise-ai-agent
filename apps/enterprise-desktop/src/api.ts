@@ -260,6 +260,17 @@ export interface AppsUpdateEvent {
   error?: string | null;
 }
 
+export interface LlmModelProfile {
+  id: string;
+  label: string;
+  model: string;
+  provider?: string | null;
+  baseUrl?: string | null;
+  role: string;
+  strengths: string;
+  supportsVision: boolean;
+}
+
 export interface SetupStateDto {
   completed: boolean;
   roles: RoleId[];
@@ -268,6 +279,7 @@ export interface SetupStateDto {
   baseUrl: string;
   model: string;
   visionModel: string | null;
+  models: LlmModelProfile[];
   pollSecs: number;
   hasApiKey: boolean;
   allowExternalRead: boolean;
@@ -311,6 +323,7 @@ export interface SaveSettingsInput {
   baseUrl: string;
   model: string;
   visionModel?: string;
+  models?: LlmModelProfile[];
   pollSecs: number;
   apiKey?: string;
   roles?: RoleId[];
@@ -545,6 +558,7 @@ export interface SwarmPlanTask {
   servers: string[];
   dependsOn: string[];
   expectedOutputs: string[];
+  model?: string | null;
 }
 
 export interface SwarmPlan {
@@ -584,6 +598,7 @@ export interface SwarmAgentNode {
   servers: string[];
   dependsOn: string[];
   objective: string;
+  model?: string | null;
   attempt: number;
   outputSummary: string | null;
   artifacts: string[];

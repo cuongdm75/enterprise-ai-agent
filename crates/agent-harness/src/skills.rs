@@ -974,14 +974,21 @@ pub fn format_skills_catalog(skills: &[SkillDocument]) -> String {
         } else {
             format!(" | tags: {}", fm.tags.join(", "))
         };
+        let model_str = fm
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" | model: {m}"))
+            .unwrap_or_default();
         let manual_flag = if fm.disable_model_invocation {
             " | [manual-only]"
         } else {
             ""
         };
         out.push_str(&format!(
-            "- **{}** (v{}) [allowed-tools: {}{}]{}: {}\n",
-            fm.name, fm.version, tools_str, tags_str, manual_flag, fm.description
+            "- **{}** (v{}) [allowed-tools: {}{}{}]{}: {}\n",
+            fm.name, fm.version, tools_str, tags_str, model_str, manual_flag, fm.description
         ));
     }
     out
@@ -1382,6 +1389,24 @@ mod tests {
         let catalog = format_skills_catalog(&skills);
         assert!(catalog.contains("quote-budget-report"));
         assert!(catalog.contains("[manual-only]"));
+        assert!(!catalog.contains("| model:"));
+
+        let (vision_fm, vision_body) = parse_skill_markdown(
+            "---\nname: pdf-vision\ndescription: Read PDF drawings\nmodel: gemma4:31b\n---\nInspect pages.",
+            None,
+        )
+        .unwrap();
+        let vision_skill = SkillDocument {
+            id: "pdf-vision".to_string(),
+            frontmatter: vision_fm,
+            body: vision_body,
+            raw_markdown: String::new(),
+            file_path: String::new(),
+            source: "workspace".to_string(),
+            updated_at: Utc::now(),
+        };
+        let catalog_with_model = format_skills_catalog(&[vision_skill]);
+        assert!(catalog_with_model.contains("| model: gemma4:31b"));
 
         let prompt_block = format_active_skills_prompt(&explicit);
         assert!(prompt_block.contains("## Skill: strict-audit"));

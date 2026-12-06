@@ -202,7 +202,8 @@ impl Storage {
                 token_in INTEGER NOT NULL DEFAULT 0,
                 token_out INTEGER NOT NULL DEFAULT 0,
                 started_at TEXT,
-                finished_at TEXT
+                finished_at TEXT,
+                model TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_swarm_agents_swarm ON swarm_agents(swarm_id);
 
@@ -252,6 +253,18 @@ impl Storage {
         }
         if !existing_cols.contains("created_at") {
             conn.execute("ALTER TABLE tasks ADD COLUMN created_at TEXT", [])?;
+        }
+
+        // Migrate legacy `swarm_agents` table if `model` column is missing.
+        let mut swarm_stmt = conn.prepare("PRAGMA table_info(swarm_agents)")?;
+        let swarm_cols: HashSet<String> = swarm_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(swarm_stmt);
+
+        if !swarm_cols.contains("model") {
+            conn.execute("ALTER TABLE swarm_agents ADD COLUMN model TEXT", [])?;
         }
 
         Ok(())
@@ -1268,6 +1281,7 @@ mod tests {
                     servers: vec!["filesystem".to_string()],
                     depends_on: vec![],
                     expected_outputs: vec!["metrics.json".to_string()],
+                    model: None,
                 }],
             }),
             selected_skills: vec!["excel-analysis".to_string()],
@@ -1346,6 +1360,7 @@ mod tests {
             name: "Data Analyst".to_string(),
             role: agent_types::SwarmAgentRole::Subagent,
             status: agent_types::SwarmAgentStatus::Running,
+            model: None,
             assigned_skills: vec!["excel-analysis".to_string()],
             servers: vec!["filesystem".to_string()],
             depends_on: vec![],
@@ -1474,6 +1489,7 @@ mod tests {
                 name: "Worker 1".to_string(),
                 role: agent_types::SwarmAgentRole::Subagent,
                 status: agent_types::SwarmAgentStatus::Running,
+                model: None,
                 assigned_skills: vec![],
                 servers: vec![],
                 depends_on: vec![],

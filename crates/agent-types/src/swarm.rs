@@ -192,6 +192,8 @@ pub struct SwarmPlanTask {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub expected_outputs: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +238,8 @@ pub struct SwarmAgentNode {
     pub name: String,
     pub role: SwarmAgentRole,
     pub status: SwarmAgentStatus,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub assigned_skills: Vec<String>,
     #[serde(default)]

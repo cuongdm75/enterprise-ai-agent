@@ -17,7 +17,7 @@ const SWARM_RUN_COLS: &str = "id, job_id, user_prompt, goal, status, plan_json, 
 
 const SWARM_AGENT_COLS: &str = "id, swarm_id, agent_key, name, role, status, assigned_skills_json, \
     servers_json, depends_on_json, objective, attempt, output_summary, artifacts_json, error, \
-    token_in, token_out, started_at, finished_at";
+    token_in, token_out, started_at, finished_at, model";
 
 const SWARM_MESSAGE_COLS: &str =
     "id, swarm_id, from_agent, to_agent, kind, content, metadata_json, created_at";
@@ -154,8 +154,8 @@ impl Storage {
                     id, swarm_id, agent_key, name, role, status,
                     assigned_skills_json, servers_json, depends_on_json,
                     objective, attempt, output_summary, artifacts_json,
-                    error, token_in, token_out, started_at, finished_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                    error, token_in, token_out, started_at, finished_at, model
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                 ON CONFLICT(id) DO UPDATE SET
                     swarm_id = excluded.swarm_id,
                     agent_key = excluded.agent_key,
@@ -173,7 +173,8 @@ impl Storage {
                     token_in = excluded.token_in,
                     token_out = excluded.token_out,
                     started_at = excluded.started_at,
-                    finished_at = excluded.finished_at
+                    finished_at = excluded.finished_at,
+                    model = excluded.model
                 "#,
                 params![
                     agent.id,
@@ -194,6 +195,7 @@ impl Storage {
                     agent.token_out,
                     agent.started_at.map(|d| d.to_rfc3339()),
                     agent.finished_at.map(|d| d.to_rfc3339()),
+                    agent.model,
                 ],
             )?;
             Ok(())
@@ -559,6 +561,7 @@ fn row_to_swarm_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmAgentNode>
         token_out: r.get(15)?,
         started_at: started_str.as_deref().map(parse_dt),
         finished_at: finished_str.as_deref().map(parse_dt),
+        model: r.get(18)?,
     })
 }
 
@@ -666,6 +669,7 @@ mod tests {
             name: agent_key.to_string(),
             role: SwarmAgentRole::Subagent,
             status: SwarmAgentStatus::Running,
+            model: None,
             assigned_skills: vec![],
             servers: vec![],
             depends_on: vec![],
@@ -769,5 +773,90 @@ mod tests {
         let can_agents = storage.list_swarm_agents("sw-can").unwrap();
         assert_eq!(can_agents[0].status, SwarmAgentStatus::Skipped);
         assert!(can_agents[0].finished_at.is_some());
+    }
+
+    #[test]
+    fn swarm_agent_model_roundtrip_and_legacy_migration() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("swarm_model.db");
+        let snaps = tmp.path().join("snaps");
+        fs::create_dir_all(&snaps).unwrap();
+
+        // Simulate legacy swarm_agents table without `model` column.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE swarm_runs (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    user_prompt TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    plan_json TEXT,
+                    selected_skills_json TEXT NOT NULL,
+                    rework_round INTEGER NOT NULL DEFAULT 0,
+                    max_rework_rounds INTEGER NOT NULL DEFAULT 2,
+                    evaluation_score INTEGER,
+                    evaluation_summary TEXT,
+                    final_output TEXT,
+                    token_in INTEGER NOT NULL DEFAULT 0,
+                    token_out INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE swarm_agents (
+                    id TEXT PRIMARY KEY,
+                    swarm_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+                    agent_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    assigned_skills_json TEXT NOT NULL,
+                    servers_json TEXT NOT NULL,
+                    depends_on_json TEXT NOT NULL,
+                    objective TEXT NOT NULL,
+                    attempt INTEGER NOT NULL DEFAULT 1,
+                    output_summary TEXT,
+                    artifacts_json TEXT NOT NULL,
+                    error TEXT,
+                    token_in INTEGER NOT NULL DEFAULT 0,
+                    token_out INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening Storage runs idempotent migration (and second open stays idempotent).
+        let storage = Storage::open(&db_path, &snaps).unwrap();
+        drop(storage);
+        let storage = Storage::open(&db_path, &snaps).unwrap();
+
+        storage
+            .create_swarm_run(&test_swarm_run("sw-mod", "job-mod"))
+            .unwrap();
+
+        let mut agent = test_swarm_agent("sw-mod", "vision-worker");
+        agent.model = Some("qwen3-vl:8b".to_string());
+        storage.upsert_swarm_agent(&agent).unwrap();
+
+        let loaded = storage.list_swarm_agents("sw-mod").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].model.as_deref(), Some("qwen3-vl:8b"));
+
+        // Update model via ON CONFLICT DO UPDATE.
+        agent.model = Some("gpt-oss:120b".to_string());
+        storage.upsert_swarm_agent(&agent).unwrap();
+        let updated = storage.list_swarm_agents("sw-mod").unwrap();
+        assert_eq!(updated[0].model.as_deref(), Some("gpt-oss:120b"));
+
+        // Clear model back to None.
+        agent.model = None;
+        storage.upsert_swarm_agent(&agent).unwrap();
+        let cleared = storage.list_swarm_agents("sw-mod").unwrap();
+        assert_eq!(cleared[0].model, None);
     }
 }

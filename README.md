@@ -138,8 +138,8 @@ Toàn bộ 22 kho mã nguồn thuộc hệ sinh thái ArtCraft & Community đã 
    - Điều khiển Job theo thời gian thực: **Pause**, **Resume**, **Cancel**, **Retry**, **Rollback** và phê duyệt/từ chối yêu cầu hành động nhạy cảm Tier 3 (`Approve` / `Reject`).
    - Xem trực tiếp **Artifact Preview** (kèm gallery ảnh PNG render từ `.previews/`) và nút mở artifact sang Copilot Chat để chỉnh sửa tiếp.
 3. **Multi-Agent Swarm (`swarm.rs`, `SwarmTopologyView.tsx`):**
-   - Lập kế hoạch đa tác nhân, phân rã nhiệm vụ và điều phối nhiều agent thực thi song song, trực quan hóa topology trực tiếp trên Control Board.
-   - Tích hợp vòng đánh giá & sửa lại (`max_rework`), hỗ trợ kích hoạt kỹ năng (`--skill`) và đề xuất cải tiến kỹ năng tự động sau khi chạy xong (`SkillImprovementProposal`).
+   - Lập kế hoạch đa tác nhân, phân rã nhiệm vụ và điều phối nhiều agent thực thi song song, trực quan hóa topology trực tiếp trên Control Board (hiển thị badge model `🤖 <model>` trên từng agent node).
+   - Tích hợp vòng đánh giá & sửa lại (`max_rework`), hỗ trợ kích hoạt kỹ năng (`--skill`), định tuyến đa model theo vai trò và đề xuất cải tiến kỹ năng tự động sau khi chạy xong (`SkillImprovementProposal`).
 4. **Visual Flow Designer (`FlowDesigner.tsx`, `agent-flows`):**
    - Trình thiết kế luồng công việc kéo-thả gồm 6 nhóm node: `Trigger`, `Knowledge`, `Craft Action`, `Business MCP`, `Logic & AI`, `Human Gate`.
    - Kiểm tra đồ thị có hướng không chu trình (DAG) bằng thuật toán **Kahn topological sort**, hỗ trợ trigger `Manual`, `File Watcher`, `Mail`, `Cron`, Export/Import **JSON & YAML**, và 7 flow mẫu tích hợp sẵn: `pdf-grid-word`, `mail-triage`, `business-jira-triage`, `cad-qto`, `media-brief-review`, `meeting-notes-actions`, `doc-to-deck`.
@@ -150,7 +150,7 @@ Toàn bộ 22 kho mã nguồn thuộc hệ sinh thái ArtCraft & Community đã 
    - Lập chỉ mục tệp `.md` và `.txt` cục bộ, kết hợp tìm kiếm từ khóa **SQLite FTS5 BM25** và **vector embedding 256 chiều** qua công thức **Reciprocal Rank Fusion (RRF)**.
    - Gắn nhãn phân loại (`SOP`, `Policy`, `Template`, `Pricing`, `Technical Standard`) và trả về trích dẫn chính xác (`<tệp> > <tiêu đề mục>`).
 7. **Claude-compatible Skills & Agent Rules (`SkillsPage.tsx`, `AgentRulesPage.tsx`):**
-   - **Kỹ năng (Skills):** Tương thích định dạng Markdown kèm YAML frontmatter (`SKILL.md`), hỗ trợ khớp kỹ năng tự động có chuẩn hóa dấu tiếng Việt (`fold_vietnamese_ascii`).
+   - **Kỹ năng (Skills):** Tương thích định dạng Markdown kèm YAML frontmatter (`SKILL.md`), hỗ trợ khớp kỹ năng tự động có chuẩn hóa dấu tiếng Việt (`fold_vietnamese_ascii`) và trường `model:` để chỉ định model ưu tiên cho từng kỹ năng.
    - **Quy tắc Agent (Agent Rules):** Thiết lập quy chuẩn bắt buộc theo phạm vi `general` hoặc từng Craft App (`word`, `grid`, `deck`, `pdf`, `mail`, `note`, `cad`, `solid`, `photo`, v.v.).
 8. **External Business MCPs (`BusinessMcps.tsx`, `agent-mcp`):**
    - Kết nối tới các hệ thống nghiệp vụ bên ngoài (Jira, ERP, CRM...) qua **Stdio**, **Streamable HTTP** hoặc **SSE**.
@@ -164,6 +164,18 @@ Toàn bộ 22 kho mã nguồn thuộc hệ sinh thái ArtCraft & Community đã 
     - **Snapshot Rollback:** Trước mọi thao tác ghi (`DraftWrite`), tạo snapshot nội dung tệp bằng hàm băm **BLAKE3** + nén **zstd** để có thể khôi phục nguyên trạng toàn bộ workspace theo `job_id`.
     - **Policy 3 cấp (+ Disabled):** `ReadOnly` (cho phép đọc), `DraftWrite` (chụp snapshot rồi ghi trong sandbox workspace), `ExternalSideEffect` (Tier 3 — tạm dừng chờ người dùng duyệt, bắt buộc cho `mail__send` và các write tools của Business MCP), và `Disabled` (loại bỏ tool trước khi gửi cho LLM). Đọc file ngoài workspace mặc định bị tắt (`allow_external_read = false`).
     - **Prompt Injection Guard & Chống lặp:** Đánh dấu luồng dữ liệu ngoại lai không tin cậy (`tainted`: email đọc từ MailCraft hoặc dữ liệu đọc từ Business MCP), nhận diện mẫu injection tiếng Anh/tiếng Việt, chặn leo thang hành động nhạy cảm, tự động nén ngữ cảnh (`ContextManager`) và ngắt vòng lặp tool (`LoopDetector`).
+
+### 4.1. Đa Model LLM (tối đa 3 model) & Ghi đè `model:` trong `SKILL.md`
+
+- **Cấu hình tối đa 3 Model bổ trợ trong tab Cài đặt (`Settings.tsx`):**
+  - EAA cho phép khai báo từ **1 đến 3 hồ sơ model (`models`)** với các trường `label`, `model`, `role` (`reasoning` | `vision` | `fast` | `coding` | `general`), `strengths` và `supportsVision`:
+    - **Slot 1 — Suy luận sâu (`reasoning`):** ví dụ `gpt-oss:120b` làm model chính cho Orchestrator, lập kế hoạch và xử lý logic phức tạp.
+    - **Slot 2 — Đọc ảnh & bản vẽ (`vision`):** ví dụ `gemma4:31b` (bật `supportsVision`) dùng cho đọc ảnh, bản vẽ PDF/CAD và `VisualVerifier`.
+    - **Slot 3 — Tốc độ cao (`fast`):** ví dụ `deepseek-v4.1-flash` dùng cho phân loại nhanh, tóm tắt hoặc định dạng đầu ra.
+  - Khi chạy **Multi-Agent Swarm**, Planner/Orchestrator tự động chọn model phù hợp cho từng Worker Subagent và hiển thị trực tiếp badge `🤖 <model>` trên sơ đồ topology.
+- **Ghi đè model theo từng kỹ năng (`model:` trong `SKILL.md`):**
+  - Trong YAML frontmatter của `SKILL.md` (hoặc mục **Model ưu tiên (`model`)** ở tab **Skills**), có thể chỉ định tên model cụ thể (ví dụ `gemma4:31b`, `gpt-oss:120b`) hoặc alias vai trò (`reasoning`, `vision`, `fast`).
+  - Khi Skill được kích hoạt, giá trị `model:` của Skill sẽ được ưu tiên **ghi đè model mặc định** của Orchestrator/Chat cho tác vụ hoặc Worker Subagent sử dụng Skill đó.
 
 ---
 

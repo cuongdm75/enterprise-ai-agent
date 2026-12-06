@@ -1937,6 +1937,7 @@ mod tests {
             base_url: format!("http://{addr}"),
             model: "local-test".to_string(),
             timeout_secs: 5,
+            models: Vec::new(),
         };
         let ollama = OllamaProvider::from_config(&cfg, None)
             .unwrap()
@@ -1967,6 +1968,7 @@ mod tests {
             base_url: format!("http://{addr2}"),
             model: "gpt-4o-mini".to_string(),
             timeout_secs: 5,
+            models: Vec::new(),
         };
         let openai = OpenAiCompatibleProvider::from_config(&cfg2, Some("sk-test".into()))
             .unwrap()
