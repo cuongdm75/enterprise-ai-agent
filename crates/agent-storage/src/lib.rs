@@ -1,7 +1,9 @@
 pub mod secrets;
+pub mod swarm_store;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -27,9 +29,16 @@ pub enum StorageError {
     TaskNotFound(String),
     #[error("snapshot file missing for hash: {0}")]
     SnapshotBlobMissing(String),
+    #[error("swarm not found: {0}")]
+    SwarmNotFound(String),
+    #[error("skill proposal not found: {0}")]
+    ProposalNotFound(String),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+const MAX_SNAPSHOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const SNAPSHOT_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct Storage {
@@ -145,12 +154,85 @@ impl Storage {
                 summary TEXT,
                 created_at TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_tasks_job ON tasks(job_id);
+            CREATE INDEX IF NOT EXISTS idx_jobs_source_updated ON jobs(source, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS mail_seen (
                 message_id TEXT PRIMARY KEY,
                 job_id TEXT NOT NULL,
                 seen_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS swarm_runs (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                user_prompt TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL,
+                plan_json TEXT,
+                selected_skills_json TEXT NOT NULL,
+                rework_round INTEGER NOT NULL DEFAULT 0,
+                max_rework_rounds INTEGER NOT NULL DEFAULT 2,
+                evaluation_score INTEGER,
+                evaluation_summary TEXT,
+                final_output TEXT,
+                token_in INTEGER NOT NULL DEFAULT 0,
+                token_out INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_swarm_runs_job ON swarm_runs(job_id);
+            CREATE INDEX IF NOT EXISTS idx_swarm_runs_created ON swarm_runs(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS swarm_agents (
+                id TEXT PRIMARY KEY,
+                swarm_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+                agent_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                assigned_skills_json TEXT NOT NULL,
+                servers_json TEXT NOT NULL,
+                depends_on_json TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 1,
+                output_summary TEXT,
+                artifacts_json TEXT NOT NULL,
+                error TEXT,
+                token_in INTEGER NOT NULL DEFAULT 0,
+                token_out INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_swarm_agents_swarm ON swarm_agents(swarm_id);
+
+            CREATE TABLE IF NOT EXISTS swarm_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                swarm_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+                from_agent TEXT NOT NULL,
+                to_agent TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_swarm_messages_swarm ON swarm_messages(swarm_id, id);
+
+            CREATE TABLE IF NOT EXISTS skill_proposals (
+                id TEXT PRIMARY KEY,
+                swarm_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+                skill_name TEXT NOT NULL,
+                is_new_skill INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                diff_summary TEXT NOT NULL,
+                proposed_content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                decided_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_proposals_swarm ON skill_proposals(swarm_id);
+            CREATE INDEX IF NOT EXISTS idx_skill_proposals_status ON skill_proposals(status);
             "#,
         )?;
 
@@ -225,7 +307,8 @@ impl Storage {
                 token_out = ?10,
                 cost_usd = ?11,
                 last_error = ?12,
-                updated_at = ?13
+                updated_at = ?13,
+                input_path = ?14
             WHERE id = ?1
             "#,
             params![
@@ -242,6 +325,7 @@ impl Storage {
                 job.cost_usd,
                 job.last_error,
                 Utc::now().to_rfc3339(),
+                job.input_path,
             ],
         )?;
         if affected == 0 {
@@ -282,6 +366,72 @@ impl Storage {
             jobs.push(row?);
         }
         Ok(jobs)
+    }
+
+    pub fn list_chat_jobs(&self) -> Result<Vec<Job>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
+                   messages_json, active_servers_json, step_count, verify_attempts,
+                   token_in, token_out, cost_usd, last_error, created_at, updated_at
+            FROM jobs WHERE source = 'chat' ORDER BY updated_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_job)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            jobs.push(row?);
+        }
+        Ok(jobs)
+    }
+
+    pub fn rename_job(&self, job_id: &str, title: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE jobs SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![job_id, title, Utc::now().to_rfc3339()],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::JobNotFound(job_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn add_job_tokens(&self, job_id: &str, delta_in: i64, delta_out: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE jobs SET token_in = token_in + ?2, token_out = token_out + ?3, updated_at = ?4 WHERE id = ?1",
+            params![job_id, delta_in, delta_out, Utc::now().to_rfc3339()],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::JobNotFound(job_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn delete_job(&self, job_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let affected = conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
+        if affected == 0 {
+            return Err(StorageError::JobNotFound(job_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn recover_orphaned_jobs(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let affected = conn.execute(
+            r#"
+            UPDATE jobs
+            SET status = 'failed',
+                last_error = COALESCE(last_error, 'Phiên chạy trước bị gián đoạn khi đóng ứng dụng.'),
+                updated_at = ?1
+            WHERE status IN ('planning', 'executing', 'verifying')
+            "#,
+            params![Utc::now().to_rfc3339()],
+        )?;
+        Ok(affected)
     }
 
     pub fn insert_step(&self, step: &Step) -> Result<()> {
@@ -526,15 +676,36 @@ impl Storage {
         let canonical_str = canonical.to_string_lossy().to_string();
 
         let (existed, blake3_hash, compressed_size) = if canonical.exists() {
-            let bytes = fs::read(&canonical)?;
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            let blob_path = self.snapshots_dir.join(format!("{hash}.zst"));
-            let compressed = zstd::encode_all(bytes.as_slice(), 3)?;
-            let csize = compressed.len() as i64;
-            if !blob_path.exists() {
-                fs::write(&blob_path, &compressed)?;
+            let meta = fs::metadata(&canonical)?;
+            if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+                tracing::warn!(
+                    job_id = %job_id,
+                    file_path = %canonical_str,
+                    size_bytes = meta.len(),
+                    max_bytes = MAX_SNAPSHOT_FILE_BYTES,
+                    "skipping snapshot compression for file exceeding 64 MiB limit"
+                );
+                (true, None, 0)
+            } else {
+                let mut file = fs::File::open(&canonical)?;
+                let mut hasher = blake3::Hasher::new();
+                let mut buf = [0u8; SNAPSHOT_STREAM_BUF_BYTES];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let hash = hasher.finalize().to_hex().to_string();
+                let blob_path = self.snapshots_dir.join(format!("{hash}.zst"));
+                let csize = if blob_path.exists() {
+                    fs::metadata(&blob_path)?.len() as i64
+                } else {
+                    encode_snapshot_blob_atomic(&mut file, &self.snapshots_dir, &hash, &blob_path)?
+                };
+                (true, Some(hash), csize)
             }
-            (true, Some(hash), csize)
         } else {
             (false, None, 0)
         };
@@ -598,27 +769,107 @@ impl Storage {
 
     /// Restore all files touched by `job_id` in reverse order of snapshot creation,
     /// returning each file to its original byte state (or deleting newly created files).
+    /// Restores all eligible files even if an oversized (>64 MiB) snapshot lacks a blob.
     pub fn restore_job(&self, job_id: &str) -> Result<Vec<String>> {
         let _ = self.get_job(job_id)?;
         let snaps = self.list_snapshots(job_id)?;
         let mut restored = Vec::new();
+        let mut first_missing: Option<StorageError> = None;
 
         for snap in snaps {
             let target = PathBuf::from(&snap.file_path);
             if snap.existed {
-                let hash = snap
-                    .blake3_hash
-                    .ok_or_else(|| StorageError::SnapshotBlobMissing("<none>".to_string()))?;
+                let Some(hash) = snap.blake3_hash else {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        file_path = %snap.file_path,
+                        "skipping restore of oversized snapshot without compressed blob"
+                    );
+                    if first_missing.is_none() {
+                        first_missing =
+                            Some(StorageError::SnapshotBlobMissing("<none>".to_string()));
+                    }
+                    continue;
+                };
                 let blob_path = self.snapshots_dir.join(format!("{hash}.zst"));
                 if !blob_path.exists() {
-                    return Err(StorageError::SnapshotBlobMissing(hash));
+                    tracing::warn!(
+                        job_id = %job_id,
+                        file_path = %snap.file_path,
+                        hash = %hash,
+                        "snapshot blob missing during restore"
+                    );
+                    if first_missing.is_none() {
+                        first_missing = Some(StorageError::SnapshotBlobMissing(hash));
+                    }
+                    continue;
                 }
-                let compressed = fs::read(&blob_path)?;
-                let raw = zstd::decode_all(compressed.as_slice())?;
+                let blob_file = fs::File::open(&blob_path)?;
+                let mut reader = BufReader::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, blob_file);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&target, &raw)?;
+                let out_file = fs::File::create(&target)?;
+                let mut writer = BufWriter::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, out_file);
+                zstd::stream::copy_decode(&mut reader, &mut writer)?;
+                writer.flush()?;
+            } else if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            restored.push(snap.file_path);
+        }
+
+        if let Some(err) = first_missing {
+            return Err(err);
+        }
+
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![
+                job_id,
+                JobStatus::RolledBack.as_str(),
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(restored)
+    }
+
+    /// Best-effort rollback that returns `(restored_paths, skipped_warnings)` without failing
+    /// when a job also touched an oversized (>64 MiB) file whose snapshot blob was skipped.
+    pub fn restore_job_best_effort(&self, job_id: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let _ = self.get_job(job_id)?;
+        let snaps = self.list_snapshots(job_id)?;
+        let mut restored = Vec::new();
+        let mut warnings = Vec::new();
+
+        for snap in snaps {
+            let target = PathBuf::from(&snap.file_path);
+            if snap.existed {
+                let Some(hash) = snap.blake3_hash else {
+                    warnings.push(format!(
+                        "Bỏ qua khôi phục `{}` (vượt giới hạn snapshot 64 MiB)",
+                        snap.file_path
+                    ));
+                    continue;
+                };
+                let blob_path = self.snapshots_dir.join(format!("{hash}.zst"));
+                if !blob_path.exists() {
+                    warnings.push(format!(
+                        "Thiếu dữ liệu snapshot `{hash}` cho `{}`",
+                        snap.file_path
+                    ));
+                    continue;
+                }
+                let blob_file = fs::File::open(&blob_path)?;
+                let mut reader = BufReader::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, blob_file);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let out_file = fs::File::create(&target)?;
+                let mut writer = BufWriter::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, out_file);
+                zstd::stream::copy_decode(&mut reader, &mut writer)?;
+                writer.flush()?;
             } else if target.exists() {
                 fs::remove_file(&target)?;
             }
@@ -634,8 +885,40 @@ impl Storage {
                 Utc::now().to_rfc3339()
             ],
         )?;
-        Ok(restored)
+        Ok((restored, warnings))
     }
+}
+
+fn encode_snapshot_blob_atomic(
+    file: &mut fs::File,
+    snapshots_dir: &Path,
+    hash: &str,
+    blob_path: &Path,
+) -> Result<i64> {
+    file.seek(SeekFrom::Start(0))?;
+    let tmp_path = snapshots_dir.join(format!(".{hash}.{}.tmp", Uuid::new_v4()));
+    let res = (|| -> Result<i64> {
+        let mut reader = BufReader::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, file);
+        let out = fs::File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, out);
+        zstd::stream::copy_encode(&mut reader, &mut writer, 3)?;
+        writer.flush()?;
+        drop(writer);
+        let csize = fs::metadata(&tmp_path)?.len() as i64;
+        match fs::rename(&tmp_path, blob_path) {
+            Ok(()) => Ok(csize),
+            Err(err) if blob_path.exists() => {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = err;
+                Ok(fs::metadata(blob_path)?.len() as i64)
+            }
+            Err(err) => Err(err.into()),
+        }
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 pub fn normalize_absolute_path(path: &Path) -> std::io::Result<PathBuf> {
@@ -688,10 +971,14 @@ fn clean_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn parse_dt(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+pub(crate) fn parse_dt(s: &str) -> DateTime<Utc> {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(d) => d.with_timezone(&Utc),
+        Err(err) => {
+            tracing::warn!(raw = %s, error = %err, "failed to parse RFC3339 timestamp; falling back to Utc::now()");
+            Utc::now()
+        }
+    }
 }
 
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -699,6 +986,10 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let tainted_int: i64 = r.get(7)?;
     let created_str: String = r.get(16)?;
     let updated_str: String = r.get(17)?;
+    let status = JobStatus::parse(&status_str).unwrap_or_else(|| {
+        tracing::warn!(status = %status_str, "unknown job status in DB; defaulting to Failed");
+        JobStatus::Failed
+    });
     Ok(Job {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -706,7 +997,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         flow_id: r.get(3)?,
         workspace: r.get(4)?,
         input_path: r.get(5)?,
-        status: JobStatus::parse(&status_str).unwrap_or(JobStatus::Failed),
+        status,
         tainted: tainted_int != 0,
         messages_json: r.get(8)?,
         active_servers_json: r.get(9)?,
@@ -898,5 +1189,431 @@ mod tests {
         assert!(!storage.is_mail_seen("msg-1").unwrap());
         storage.mark_mail_seen("msg-1", "job-mig").unwrap();
         assert!(storage.is_mail_seen("msg-1").unwrap());
+    }
+
+    #[test]
+    fn list_rename_and_delete_chat_jobs() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("chat.db"), &tmp.path().join("snaps")).unwrap();
+
+        let mut chat1 = sample_job("chat-1", tmp.path());
+        chat1.source = "chat".to_string();
+        chat1.title = "First chat".to_string();
+        storage.create_job(&chat1).unwrap();
+
+        let flow_job = sample_job("flow-1", tmp.path());
+        storage.create_job(&flow_job).unwrap();
+
+        let chats = storage.list_chat_jobs().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, "chat-1");
+
+        storage.rename_job("chat-1", "Renamed chat").unwrap();
+        let reloaded = storage.get_job("chat-1").unwrap();
+        assert_eq!(reloaded.title, "Renamed chat");
+
+        storage.delete_job("chat-1").unwrap();
+        assert!(storage.list_chat_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recover_orphaned_jobs_marks_stuck_jobs_failed_only() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("recover.db"), &tmp.path().join("snaps")).unwrap();
+
+        let mut executing = sample_job("exec-1", tmp.path());
+        executing.status = JobStatus::Executing;
+        storage.create_job(&executing).unwrap();
+
+        let mut completed = sample_job("done-1", tmp.path());
+        completed.status = JobStatus::Completed;
+        storage.create_job(&completed).unwrap();
+
+        let mut waiting = sample_job("wait-1", tmp.path());
+        waiting.status = JobStatus::WaitingApproval;
+        storage.create_job(&waiting).unwrap();
+
+        let recovered = storage.recover_orphaned_jobs().unwrap();
+        assert_eq!(recovered, 1);
+        assert_eq!(storage.get_job("exec-1").unwrap().status, JobStatus::Failed);
+        assert_eq!(
+            storage.get_job("done-1").unwrap().status,
+            JobStatus::Completed
+        );
+        assert_eq!(
+            storage.get_job("wait-1").unwrap().status,
+            JobStatus::WaitingApproval
+        );
+    }
+
+    fn sample_swarm_run(id: &str, job_id: &str, status: agent_types::SwarmStatus) -> agent_types::SwarmRun {
+        let now = Utc::now();
+        agent_types::SwarmRun {
+            id: id.to_string(),
+            job_id: job_id.to_string(),
+            user_prompt: "Analyze Q4 sales and draft report".to_string(),
+            goal: "Produce Q4 sales executive report".to_string(),
+            status,
+            plan: Some(agent_types::SwarmPlan {
+                goal: "Produce Q4 sales executive report".to_string(),
+                analysis: "Split into data extraction and report drafting".to_string(),
+                selected_skills: vec!["excel-analysis".to_string()],
+                tasks: vec![agent_types::SwarmPlanTask {
+                    agent_key: "analyst".to_string(),
+                    name: "Data Analyst".to_string(),
+                    objective: "Extract Q4 metrics".to_string(),
+                    assigned_skills: vec!["excel-analysis".to_string()],
+                    servers: vec!["filesystem".to_string()],
+                    depends_on: vec![],
+                    expected_outputs: vec!["metrics.json".to_string()],
+                }],
+            }),
+            selected_skills: vec!["excel-analysis".to_string()],
+            rework_round: 0,
+            max_rework_rounds: 2,
+            evaluation_score: None,
+            evaluation_summary: None,
+            final_output: None,
+            token_in: 120,
+            token_out: 45,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn swarm_run_crud_and_lookup_by_job() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("swarm.db"), &tmp.path().join("snaps")).unwrap();
+
+        let mut run = sample_swarm_run("swarm-1", "job-s1", agent_types::SwarmStatus::Planning);
+        storage.create_swarm_run(&run).unwrap();
+
+        let fetched = storage.get_swarm_run("swarm-1").unwrap();
+        assert_eq!(fetched.goal, run.goal);
+        assert_eq!(fetched.status, agent_types::SwarmStatus::Planning);
+        assert_eq!(fetched.selected_skills, vec!["excel-analysis".to_string()]);
+        assert_eq!(fetched.plan.as_ref().unwrap().tasks.len(), 1);
+
+        let by_job = storage.get_swarm_run_by_job("job-s1").unwrap().unwrap();
+        assert_eq!(by_job.id, "swarm-1");
+        assert!(storage.get_swarm_run_by_job("missing-job").unwrap().is_none());
+
+        run.status = agent_types::SwarmStatus::Completed;
+        run.rework_round = 1;
+        run.evaluation_score = Some(92);
+        run.evaluation_summary = Some("High quality output".to_string());
+        run.final_output = Some("Done".to_string());
+        run.token_in = 500;
+        run.token_out = 250;
+        storage.update_swarm_run(&run).unwrap();
+
+        let runs = storage.list_swarm_runs().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, agent_types::SwarmStatus::Completed);
+        assert_eq!(runs[0].evaluation_score, Some(92));
+        assert_eq!(runs[0].rework_round, 1);
+
+        assert!(matches!(
+            storage.get_swarm_run("no-such-swarm"),
+            Err(StorageError::SwarmNotFound(_))
+        ));
+        let mut missing_run = run.clone();
+        missing_run.id = "no-such-swarm".to_string();
+        assert!(matches!(
+            storage.update_swarm_run(&missing_run),
+            Err(StorageError::SwarmNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn swarm_agents_messages_proposals_and_detail() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("swarm_detail.db"), &tmp.path().join("snaps")).unwrap();
+
+        let run = sample_swarm_run("swarm-d1", "job-d1", agent_types::SwarmStatus::Executing);
+        storage.create_swarm_run(&run).unwrap();
+
+        let now = Utc::now();
+        let mut agent = agent_types::SwarmAgentNode {
+            id: "swarm-d1:analyst".to_string(),
+            swarm_id: "swarm-d1".to_string(),
+            agent_key: "analyst".to_string(),
+            name: "Data Analyst".to_string(),
+            role: agent_types::SwarmAgentRole::Subagent,
+            status: agent_types::SwarmAgentStatus::Running,
+            assigned_skills: vec!["excel-analysis".to_string()],
+            servers: vec!["filesystem".to_string()],
+            depends_on: vec![],
+            objective: "Extract metrics".to_string(),
+            attempt: 1,
+            output_summary: None,
+            artifacts: vec![],
+            error: None,
+            token_in: 100,
+            token_out: 20,
+            started_at: Some(now),
+            finished_at: None,
+        };
+        storage.upsert_swarm_agent(&agent).unwrap();
+
+        agent.status = agent_types::SwarmAgentStatus::Completed;
+        agent.output_summary = Some("Extracted 12 rows".to_string());
+        agent.artifacts = vec!["metrics.json".to_string()];
+        agent.finished_at = Some(Utc::now());
+        storage.upsert_swarm_agent(&agent).unwrap();
+
+        let agents = storage.list_swarm_agents("swarm-d1").unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].status, agent_types::SwarmAgentStatus::Completed);
+        assert_eq!(agents[0].artifacts, vec!["metrics.json".to_string()]);
+
+        let m1 = storage
+            .append_swarm_message(
+                "swarm-d1",
+                "orchestrator",
+                "analyst",
+                agent_types::SwarmMessageKind::Dispatch,
+                "Start extraction",
+                Some(&serde_json::json!({ "wave": 1 })),
+            )
+            .unwrap();
+        let m2 = storage
+            .append_swarm_message(
+                "swarm-d1",
+                "analyst",
+                "orchestrator",
+                agent_types::SwarmMessageKind::Result,
+                "Finished extraction",
+                None,
+            )
+            .unwrap();
+        assert!(m2.id > m1.id);
+
+        let proposal = agent_types::SkillImprovementProposal {
+            id: "prop-1".to_string(),
+            swarm_id: "swarm-d1".to_string(),
+            skill_name: "excel-analysis".to_string(),
+            is_new_skill: false,
+            title: "Clarify currency normalization".to_string(),
+            rationale: "Avoid mixed VND/USD columns".to_string(),
+            diff_summary: "+ Normalize currency column before summing".to_string(),
+            proposed_content: "---\nname: excel-analysis\n---\nBody".to_string(),
+            status: "pending".to_string(),
+            created_at: now,
+            decided_at: None,
+        };
+        storage.create_skill_proposal(&proposal).unwrap();
+        storage
+            .update_skill_proposal_status("prop-1", "applied")
+            .unwrap();
+
+        let loaded_prop = storage.get_skill_proposal("prop-1").unwrap();
+        assert_eq!(loaded_prop.status, "applied");
+        assert!(loaded_prop.decided_at.is_some());
+        assert_eq!(storage.list_skill_proposals(None).unwrap().len(), 1);
+        assert!(matches!(
+            storage.update_skill_proposal_status("missing-prop", "dismissed"),
+            Err(StorageError::ProposalNotFound(_))
+        ));
+
+        let detail = storage.get_swarm_detail("swarm-d1").unwrap();
+        assert_eq!(detail.run.id, "swarm-d1");
+        assert_eq!(detail.agents.len(), 1);
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(detail.messages[0].metadata, Some(serde_json::json!({ "wave": 1 })));
+        assert_eq!(detail.proposals.len(), 1);
+        assert_eq!(detail.proposals[0].status, "applied");
+    }
+
+    #[test]
+    fn recover_orphaned_swarms_marks_active_swarms_failed_only() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("recover_swarm.db"), &tmp.path().join("snaps"))
+                .unwrap();
+
+        storage
+            .create_swarm_run(&sample_swarm_run(
+                "sw-exec",
+                "j1",
+                agent_types::SwarmStatus::Executing,
+            ))
+            .unwrap();
+        storage
+            .create_swarm_run(&sample_swarm_run(
+                "sw-rework",
+                "j2",
+                agent_types::SwarmStatus::Reworking,
+            ))
+            .unwrap();
+        storage
+            .create_swarm_run(&sample_swarm_run(
+                "sw-done",
+                "j3",
+                agent_types::SwarmStatus::Completed,
+            ))
+            .unwrap();
+        storage
+            .create_swarm_run(&sample_swarm_run(
+                "sw-cancel",
+                "j4",
+                agent_types::SwarmStatus::Cancelled,
+            ))
+            .unwrap();
+
+        storage
+            .upsert_swarm_agent(&agent_types::SwarmAgentNode {
+                id: "sw-exec:w1".to_string(),
+                swarm_id: "sw-exec".to_string(),
+                agent_key: "w1".to_string(),
+                name: "Worker 1".to_string(),
+                role: agent_types::SwarmAgentRole::Subagent,
+                status: agent_types::SwarmAgentStatus::Running,
+                assigned_skills: vec![],
+                servers: vec![],
+                depends_on: vec![],
+                objective: "Work".to_string(),
+                attempt: 1,
+                output_summary: None,
+                artifacts: vec![],
+                error: None,
+                token_in: 0,
+                token_out: 0,
+                started_at: Some(Utc::now()),
+                finished_at: None,
+            })
+            .unwrap();
+
+        let recovered = storage.recover_orphaned_swarms().unwrap();
+        assert_eq!(recovered, 2);
+        assert_eq!(
+            storage.get_swarm_run("sw-exec").unwrap().status,
+            agent_types::SwarmStatus::Failed
+        );
+        assert_eq!(
+            storage.get_swarm_run("sw-rework").unwrap().status,
+            agent_types::SwarmStatus::Failed
+        );
+        assert_eq!(
+            storage.get_swarm_run("sw-done").unwrap().status,
+            agent_types::SwarmStatus::Completed
+        );
+        assert_eq!(
+            storage.get_swarm_run("sw-cancel").unwrap().status,
+            agent_types::SwarmStatus::Cancelled
+        );
+        let agents = storage.list_swarm_agents("sw-exec").unwrap();
+        assert_eq!(agents[0].status, agent_types::SwarmAgentStatus::Failed);
+    }
+
+    #[test]
+    fn add_job_tokens_increments_atomically_and_errors_when_missing() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("tok.db"), &tmp.path().join("snaps")).unwrap();
+
+        let mut job = sample_job("job-tok", tmp.path());
+        job.token_in = 10;
+        job.token_out = 5;
+        storage.create_job(&job).unwrap();
+
+        storage.add_job_tokens("job-tok", 120, 45).unwrap();
+        storage.add_job_tokens("job-tok", 80, 15).unwrap();
+
+        let loaded = storage.get_job("job-tok").unwrap();
+        assert_eq!(loaded.token_in, 210);
+        assert_eq!(loaded.token_out, 65);
+
+        assert!(matches!(
+            storage.add_job_tokens("missing-job", 1, 2),
+            Err(StorageError::JobNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn streaming_snapshot_and_restore_handles_multichunk_and_oversized_files() {
+        let tmp = TempDir::new().unwrap();
+        let snaps_dir = tmp.path().join("snaps");
+        let storage = Storage::open(&tmp.path().join("stream_snap.db"), &snaps_dir).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let job = sample_job("job-stream", &ws);
+        storage.create_job(&job).unwrap();
+
+        // Multi-chunk file (> 4 * 64 KiB) to exercise streaming hashing and compression.
+        let large_file = ws.join("large.bin");
+        let original: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&large_file, &original).unwrap();
+
+        let rec = storage.snapshot_file("job-stream", &large_file).unwrap();
+        assert!(rec.existed);
+        let expected_hash = blake3::hash(&original).to_hex().to_string();
+        assert_eq!(rec.blake3_hash.as_deref(), Some(expected_hash.as_str()));
+        assert!(rec.compressed_size > 0);
+        assert!(snaps_dir.join(format!("{expected_hash}.zst")).exists());
+
+        // Ensure no leftover .tmp files remain in snapshots_dir.
+        let tmp_files: Vec<_> = fs::read_dir(&snaps_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_files.is_empty());
+
+        fs::write(&large_file, b"corrupted").unwrap();
+        storage.restore_job("job-stream").unwrap();
+        assert_eq!(fs::read(&large_file).unwrap(), original);
+
+        // Oversized file (> 64 MiB) records existed=true, blake3_hash=None, compressed_size=0 without OOM.
+        let huge_job = sample_job("job-huge", &ws);
+        storage.create_job(&huge_job).unwrap();
+        let huge_file = ws.join("huge.bin");
+        let f = fs::File::create(&huge_file).unwrap();
+        f.set_len(MAX_SNAPSHOT_FILE_BYTES + 1).unwrap();
+        drop(f);
+
+        let huge_rec = storage.snapshot_file("job-huge", &huge_file).unwrap();
+        assert!(huge_rec.existed);
+        assert_eq!(huge_rec.blake3_hash, None);
+        assert_eq!(huge_rec.compressed_size, 0);
+        assert!(matches!(
+            storage.restore_job("job-huge"),
+            Err(StorageError::SnapshotBlobMissing(_))
+        ));
+
+        // Mixed job: normal file + oversized file (> 64 MiB) -> normal file IS still restored!
+        let mixed_job = sample_job("job-mixed", &ws);
+        storage.create_job(&mixed_job).unwrap();
+        let small_file = ws.join("notes.txt");
+        fs::write(&small_file, b"important original text").unwrap();
+        storage.snapshot_file("job-mixed", &small_file).unwrap();
+        storage.snapshot_file("job-mixed", &huge_file).unwrap();
+        fs::write(&small_file, b"overwritten text").unwrap();
+
+        assert!(matches!(
+            storage.restore_job("job-mixed"),
+            Err(StorageError::SnapshotBlobMissing(_))
+        ));
+        assert_eq!(
+            fs::read(&small_file).unwrap(),
+            b"important original text",
+            "normal file must still be restored even when job also had an oversized snapshot"
+        );
+
+        fs::write(&small_file, b"overwritten again").unwrap();
+        let (restored, warnings) = storage.restore_job_best_effort("job-mixed").unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(fs::read(&small_file).unwrap(), b"important original text");
+        assert_eq!(
+            storage.get_job("job-mixed").unwrap().status,
+            JobStatus::RolledBack
+        );
     }
 }

@@ -567,3 +567,108 @@ async fn path_traversal_outside_workspace_is_sandbox_denied() {
 
     mcp.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn real_artcraft_schema_word_docx_and_pdf_lifecycle_verify_and_rollback() {
+    let bin = mock_craft_bin();
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_real");
+    fs::create_dir_all(&ws).unwrap();
+
+    let paths = DataPaths::from_root(tmp.path().join("data"));
+    paths.ensure_dirs().unwrap();
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+    let kb = KnowledgeStore::new(storage.clone()).unwrap();
+
+    let mut cfg = AppConfig::default();
+    for app in ["word", "pdf"] {
+        cfg.mcp.servers.insert(
+            app.to_string(),
+            McpServerConfig::stdio(
+                bin.to_string_lossy().to_string(),
+                vec![
+                    "--app".to_string(),
+                    app.to_string(),
+                    "--real-schema".to_string(),
+                ],
+            ),
+        );
+    }
+
+    let mcp = Arc::new(McpSupervisor::new(
+        cfg.mcp.servers.clone(),
+        Duration::from_secs(15),
+        40,
+    ));
+
+    let docx_out = ws.join("memo.docx");
+    let pdf_out = ws.join("memo.pdf");
+    let llm = Arc::new(ScriptedProvider::new(vec![
+        ChatResponse {
+            content: "Creating Word doc & PDF via real ArtCraft schemas".to_string(),
+            tool_calls: vec![
+                ToolCall {
+                    id: Some("r1".to_string()),
+                    name: "word__new_document".to_string(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: Some("r2".to_string()),
+                    name: "word__type_text".to_string(),
+                    arguments: json!({ "doc": "word-1", "text": "Bao cao doanh thu Q4" }),
+                },
+                ToolCall {
+                    id: Some("r3".to_string()),
+                    name: "word__save_document".to_string(),
+                    arguments: json!({ "doc": "word-1", "path": docx_out.to_string_lossy() }),
+                },
+                ToolCall {
+                    id: Some("r4".to_string()),
+                    name: "pdf__tool_search".to_string(),
+                    arguments: json!({ "query": "combine" }),
+                },
+                ToolCall {
+                    id: Some("r5".to_string()),
+                    name: "pdf__doc_save".to_string(),
+                    arguments: json!({ "doc": "pdf-1", "path": pdf_out.to_string_lossy() }),
+                },
+            ],
+            usage: TokenUsage::default(),
+        },
+        ChatResponse {
+            content: "Saved .docx and .pdf.".to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+        },
+    ]));
+
+    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm.clone(), paths, &cfg);
+    let job = harness
+        .create_job(CreateJobRequest {
+            title: "Real ArtCraft schema lifecycle".to_string(),
+            source: "test".to_string(),
+            flow: None,
+            workspace: ws.to_string_lossy().to_string(),
+            input_path: None,
+            tainted: false,
+            servers: vec!["word".to_string(), "pdf".to_string()],
+            user_prompt: "Create memo.docx and memo.pdf".to_string(),
+        })
+        .unwrap();
+
+    let finished = harness.run_job(&job.id, None).await.unwrap();
+    assert_eq!(finished.status, JobStatus::Completed);
+    assert!(docx_out.exists());
+    assert!(pdf_out.exists());
+
+    // Confirm real ArtCraft schema tools were exposed to LLM
+    let reqs = llm.recorded_requests();
+    assert!(reqs[0].tools.iter().any(|t| t.name == "word__save_document"));
+    assert!(reqs[0].tools.iter().any(|t| t.name == "pdf__tool_search"));
+
+    harness.rollback_job(&job.id).unwrap();
+    assert!(!docx_out.exists());
+    assert!(!pdf_out.exists());
+
+    mcp.shutdown_all().await;
+}

@@ -5,6 +5,21 @@ tainted_input = false
 servers = ["cad", "grid"]
 
 [tool_tiers]
+"cad__open" = "DraftWrite"
+"cad__inspect_drawing" = "ReadOnly"
+"cad__query_entities" = "ReadOnly"
+"cad__find_text" = "ReadOnly"
+"cad__list_commands" = "ReadOnly"
+"cad__command_line" = "DraftWrite"
+"cad__execute" = "DraftWrite"
+"cad__render" = "DraftWrite"
+"cad__save" = "DraftWrite"
+"grid__new_workbook" = "DraftWrite"
+"grid__write_range" = "DraftWrite"
+"grid__format_range" = "DraftWrite"
+"grid__read_range" = "ReadOnly"
+"grid__save_workbook" = "DraftWrite"
+# Mock-craft-mcp compatibility
 "cad__check_drawing_standards" = "ReadOnly"
 "cad__extract_quantities" = "ReadOnly"
 "grid__write_sheet" = "DraftWrite"
@@ -12,22 +27,22 @@ servers = ["cad", "grid"]
 
 [[steps]]
 id = "cad_check"
-description = "Check CAD drawing standards (title block, units mm, scale, layer prefixes, placeholders) using `cad__check_drawing_standards`."
+description = "Open drawing via `cad__open` and check standards (title block, units mm, scale, layers, text) using `cad__inspect_drawing` / `cad__query_entities` / `cad__find_text` (or `cad__check_drawing_standards` on mock)."
 server = "cad"
 
 [[steps]]
 id = "cad_qto"
-description = "Extract block counts and A-WALL length using `cad__extract_quantities`."
+description = "Extract block counts and A-WALL lengths using `cad__query_entities` / `cad__inspect_drawing` (or `cad__extract_quantities` on mock)."
 server = "cad"
 
 [[steps]]
 id = "cad_sheet"
-description = "Write calculated quantity take-off spreadsheet using `grid__write_sheet`."
+description = "Write calculated quantity take-off spreadsheet using `grid__new_workbook` + `grid__write_range` + `grid__save_workbook` (or `grid__write_sheet` on mock)."
 server = "grid"
 expected_output = "khoi_luong_du_toan.csv"
 
 [[steps]]
 id = "cad_markup"
-description = "Write CAD review markup report using `cad__write_markup`."
+description = "Render/save CAD review output via `cad__render` / `cad__save` (or `cad__write_markup` on mock)."
 server = "cad"
 expected_output = "ban_ve_review.md"

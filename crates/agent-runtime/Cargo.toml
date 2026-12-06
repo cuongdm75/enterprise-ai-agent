@@ -17,6 +17,7 @@ base64.workspace = true
 chrono.workspace = true
 craft-installer.workspace = true
 directories.workspace = true
+flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

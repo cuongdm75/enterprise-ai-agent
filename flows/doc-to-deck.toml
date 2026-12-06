@@ -1,0 +1,27 @@
+id = "doc-to-deck"
+name = "Tài liệu -> Slide thuyết trình"
+description = "Trích xuất ý chính từ tài liệu nguồn (PDF/Word/Markdown) và tạo bộ slide thuyết trình chuẩn DeckCraft."
+tainted_input = false
+servers = ["pdf", "deck"]
+
+[tool_tiers]
+"pdf__doc_open" = "DraftWrite"
+"pdf__text_extract" = "ReadOnly"
+"pdf__doc_close" = "DraftWrite"
+"deck__new_presentation" = "DraftWrite"
+"deck__add_slide" = "DraftWrite"
+"deck__add_text_box" = "DraftWrite"
+"deck__inspect_slide" = "ReadOnly"
+"deck__render_slide" = "ReadOnly"
+"deck__save_presentation" = "DraftWrite"
+
+[[steps]]
+id = "extract_doc"
+description = "Đọc và trích xuất nội dung trọng tâm từ tài liệu PDF/văn bản nguồn."
+server = "pdf"
+
+[[steps]]
+id = "build_deck"
+description = "Dựng slide mở đầu, các slide nội dung action-title và slide đề xuất, kiểm tra trực quan rồi lưu .pptx."
+server = "deck"
+expected_output = "presentation.pptx"

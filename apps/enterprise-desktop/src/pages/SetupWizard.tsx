@@ -39,6 +39,7 @@ export default function SetupWizard({ onComplete }: Props) {
   const [pinging, setPinging] = useState(false);
 
   const [knowledgeDir, setKnowledgeDir] = useState("");
+  const [appErrors, setAppErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -62,21 +63,48 @@ export default function SetupWizard({ onComplete }: Props) {
 
   const enterStep2 = async () => {
     setError(null);
+    setAppErrors({});
     setStep(2);
     setInstallingApps(true);
     try {
       const current = await api.listApps();
+      const errs: Record<string, string> = {};
       for (const appName of derivedAppNames) {
         const found = current.find((a) => a.name === appName);
         if (found && found.status === "NotInstalled") {
-          await api.installApp(appName);
+          try {
+            await api.installApp(appName);
+          } catch (e) {
+            errs[appName] = String(e);
+          }
         }
       }
+      setAppErrors(errs);
       setApps(await api.listApps());
     } catch (e) {
       setError(String(e));
     } finally {
       setInstallingApps(false);
+    }
+  };
+
+  const handlePickAppBinary = async (appName: string) => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "Executable", extensions: ["exe", "bin", "sh", "bat", "cmd"] }],
+    });
+    if (typeof selected !== "string") return;
+    setError(null);
+    try {
+      await api.installApp(appName, selected);
+      setAppErrors((prev) => {
+        const next = { ...prev };
+        delete next[appName];
+        return next;
+      });
+      setApps(await api.listApps());
+    } catch (e) {
+      setAppErrors((prev) => ({ ...prev, [appName]: String(e) }));
     }
   };
 
@@ -90,7 +118,7 @@ export default function SetupWizard({ onComplete }: Props) {
       setBaseUrl("http://localhost:11434");
       setModel("llama3.2");
     } else {
-      setBaseUrl("https://ollama.com");
+      setBaseUrl("http://localhost:11434");
       setModel("scripted-m1");
     }
   };
@@ -106,7 +134,6 @@ export default function SetupWizard({ onComplete }: Props) {
         model,
         pollSecs: 60,
         apiKey: apiKey.trim() ? apiKey.trim() : undefined,
-        roles: selectedRoles,
       });
       const res = await api.llmPing();
       setPingResult(`Kết nối thành công (${res.model}): ${res.reply}`);
@@ -232,7 +259,8 @@ export default function SetupWizard({ onComplete }: Props) {
               <tbody>
                 {derivedAppNames.map((name) => {
                   const info = apps.find((a) => a.name === name);
-                  const st = info?.status ?? "NotAvailable";
+                  const st = info?.status ?? "NotInstalled";
+                  const appErr = appErrors[name];
                   return (
                     <tr key={name}>
                       <td>
@@ -240,16 +268,30 @@ export default function SetupWizard({ onComplete }: Props) {
                         {HEAVY_APPS.has(name) && (
                           <span className="badge primary">CAD/Media · Timeout 120s</span>
                         )}
+                        {appErr && (
+                          <div style={{ fontSize: 11, color: "var(--danger)", marginTop: 2 }}>
+                            {appErr}
+                          </div>
+                        )}
                       </td>
                       <td>{info?.source ?? "none"}</td>
                       <td>
-                        {st === "Ready" || st === "Running" ? (
-                          <span className="badge ok">Sẵn sàng ({st})</span>
-                        ) : st === "NotAvailable" ? (
-                          <span className="badge">Chưa khả dụng</span>
-                        ) : (
-                          <span className="badge warn">{st}</span>
-                        )}
+                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                          {st === "Ready" || st === "Running" ? (
+                            <span className="badge ok">Sẵn sàng ({st})</span>
+                          ) : (
+                            <>
+                              <span className="badge warn">{st}</span>
+                              <button
+                                type="button"
+                                style={{ padding: "2px 8px", fontSize: 11 }}
+                                onClick={() => void handlePickAppBinary(name)}
+                              >
+                                Chọn .exe...
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -280,12 +322,11 @@ export default function SetupWizard({ onComplete }: Props) {
               >
                 <option value="ollama_cloud">Ollama Cloud (Khuyên dùng — mặc định)</option>
                 <option value="ollama_local">Local Ollama (Chạy cục bộ)</option>
-                <option value="scripted">Offline Demo (Scripted — không cần API key)</option>
+                <option value="scripted">Scripted (Chạy thử Offline không cần API Key)</option>
               </select>
             </div>
 
-            {provider !== "scripted" && (
-              <>
+            <>
                 <div className="form-field">
                   <label>Endpoint URL</label>
                   <input
@@ -313,8 +354,7 @@ export default function SetupWizard({ onComplete }: Props) {
                     onChange={(e) => setApiKey(e.target.value)}
                   />
                 </div>
-              </>
-            )}
+            </>
 
             <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10 }}>
               <button onClick={handlePing} disabled={pinging}>

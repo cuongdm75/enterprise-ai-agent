@@ -214,7 +214,8 @@ async fn e2e_lazy_toolset_caps_at_40_reserves_board_and_prioritizes_preferred() 
         "mail".to_string(),
         "board".to_string(),
     ];
-    let cfg = build_cfg(&["photo", "vector", "fig", "film", "deck", "mail"]);
+    let mut cfg = build_cfg(&["photo", "vector", "fig", "film", "deck", "mail"]);
+    cfg.harness.max_active_tools = 40;
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
     let kb = KnowledgeStore::new(storage.clone()).unwrap();
     let mcp = Arc::new(McpSupervisor::new(
@@ -223,7 +224,7 @@ async fn e2e_lazy_toolset_caps_at_40_reserves_board_and_prioritizes_preferred() 
         40,
     ));
 
-    // Run 1: no flow -> 42 MCP tools + 1 board tool = 43 available, must cap at 40 and keep board.
+    // Run 1: no flow -> 42 MCP tools + 1 board tool + 2 builtin file tools = 45 available, must cap at 40 and keep board & file tools.
     let llm1 = Arc::new(ScriptedProvider::new(scripted_chat_echo("test lazy")));
     let harness1 = Harness::new(
         storage.clone(),
@@ -256,6 +257,14 @@ async fn e2e_lazy_toolset_caps_at_40_reserves_board_and_prioritizes_preferred() 
             req.tools.iter().any(|t| t.name == "board__create_task"),
             "board__create_task must be reserved"
         );
+        assert!(
+            req.tools.iter().any(|t| t.name == "file__inspect"),
+            "file__inspect must be reserved"
+        );
+        assert!(
+            req.tools.iter().any(|t| t.name == "file__read_chunk"),
+            "file__read_chunk must be reserved"
+        );
     }
 
     let trace_raw =
@@ -267,7 +276,7 @@ async fn e2e_lazy_toolset_caps_at_40_reserves_board_and_prioritizes_preferred() 
         .expect("toolset_loaded trace event");
     let dropped = loaded_event["data"]["dropped"].as_array().unwrap();
     assert!(!dropped.is_empty(), "expected non-empty dropped tools");
-    assert_eq!(loaded_event["data"]["available"].as_u64(), Some(43));
+    assert_eq!(loaded_event["data"]["available"].as_u64(), Some(45));
     assert_eq!(loaded_event["data"]["active"].as_u64(), Some(40));
 
     // Run 2: with preferred tool_tiers including mail__send and deck__create_deck (which were at the tail).

@@ -12,11 +12,37 @@ pub fn builtin_flow_graphs() -> Vec<FlowGraph> {
         default_business_jira_triage_graph(),
         default_cad_qto_graph(),
         default_media_brief_graph(),
+        default_meeting_notes_actions_graph(),
+        default_doc_to_deck_graph(),
     ]
 }
 
 pub fn default_pdf_grid_word_graph() -> FlowGraph {
     let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert("pdf__doc_open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__doc_info".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__text_extract".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__text_find".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__page_render".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__tool_search".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__tool_call".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__doc_close".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__new_workbook".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__write_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__set_cell".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__format_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__read_range".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__evaluate_formula".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__save_workbook".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__new_document".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__type_text".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__insert_table".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__list_commands".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("word__execute".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__inspect_document".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("word__render_page".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("word__save_document".into(), PermissionTier::DraftWrite);
+    // Mock-craft-mcp compatibility
     tool_tiers.insert("pdf__extract_tables".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("grid__write_sheet".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("grid__read_sheet".into(), PermissionTier::ReadOnly);
@@ -58,8 +84,8 @@ pub fn default_pdf_grid_word_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "pdf",
-                    "tool": "pdf__extract_tables",
-                    "description": "Extract line items (item, qty, price) from the input PDF document."
+                    "tool": "pdf__text_extract",
+                    "description": "Open PDF via `pdf__doc_open`, extract line items (item, qty, price) with `pdf__text_extract` / `pdf__text_find` (or `pdf__tool_search` + `pdf__tool_call` for OCR, or `pdf__extract_tables` on mock), then `pdf__doc_close`."
                 }),
             },
             FlowNode {
@@ -70,8 +96,8 @@ pub fn default_pdf_grid_word_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "grid",
-                    "tool": "grid__write_sheet",
-                    "description": "Write calculated CSV spreadsheet with total column using GridCraft.",
+                    "tool": "grid__write_range",
+                    "description": "Create calculated spreadsheet via GridCraft (`grid__new_workbook` -> `grid__write_range` with `=` formulas -> `grid__format_range` -> `grid__save_workbook`, or `grid__write_sheet` on mock).",
                     "expected_output": "quote_summary.csv"
                 }),
             },
@@ -83,8 +109,8 @@ pub fn default_pdf_grid_word_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "word",
-                    "tool": "word__write_report",
-                    "description": "Generate Markdown executive summary report referencing the spreadsheet.",
+                    "tool": "word__save_document",
+                    "description": "Generate executive summary report via WordCraft (`word__new_document` -> `word__type_text` / `word__insert_table` / `word__execute` -> `word__inspect_document` -> `word__save_document`, or `word__write_report` on mock).",
                     "expected_output": "quote_report.md"
                 }),
             },
@@ -355,6 +381,21 @@ pub fn default_business_jira_triage_graph() -> FlowGraph {
 
 pub fn default_cad_qto_graph() -> FlowGraph {
     let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert("cad__open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__inspect_drawing".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__query_entities".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__find_text".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__list_commands".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__command_line".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__execute".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__render".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__save".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__new_workbook".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__write_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__format_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__read_range".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__save_workbook".into(), PermissionTier::DraftWrite);
+    // Mock-craft-mcp compatibility
     tool_tiers.insert(
         "cad__check_drawing_standards".into(),
         PermissionTier::ReadOnly,
@@ -399,8 +440,8 @@ pub fn default_cad_qto_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "cad",
-                    "tool": "cad__check_drawing_standards",
-                    "description": "Kiểm tra khung tên, đơn vị mm, tỷ lệ, tên layer và ghi chú trên bản vẽ."
+                    "tool": "cad__inspect_drawing",
+                    "description": "Mở bản vẽ bằng `cad__open` và kiểm tra khung tên, đơn vị mm, tỷ lệ, layer, text bằng `cad__inspect_drawing` / `cad__query_entities` / `cad__find_text` (hoặc `cad__check_drawing_standards` nếu dùng mock)."
                 }),
             },
             FlowNode {
@@ -411,8 +452,8 @@ pub fn default_cad_qto_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "cad",
-                    "tool": "cad__extract_quantities",
-                    "description": "Thống kê số lượng block và tổng chiều dài tường A-WALL."
+                    "tool": "cad__query_entities",
+                    "description": "Thống kê số lượng block và tổng chiều dài tường A-WALL bằng `cad__query_entities` / `cad__inspect_drawing` (hoặc `cad__extract_quantities` nếu dùng mock)."
                 }),
             },
             FlowNode {
@@ -423,8 +464,8 @@ pub fn default_cad_qto_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "grid",
-                    "tool": "grid__write_sheet",
-                    "description": "Lập bảng tính khối lượng và đơn giá vật tư.",
+                    "tool": "grid__write_range",
+                    "description": "Lập bảng tính khối lượng và đơn giá vật tư bằng `grid__new_workbook` + `grid__write_range` + `grid__save_workbook` (hoặc `grid__write_sheet` nếu dùng mock).",
                     "expected_output": "khoi_luong_du_toan.csv"
                 }),
             },
@@ -436,8 +477,8 @@ pub fn default_cad_qto_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "cad",
-                    "tool": "cad__write_markup",
-                    "description": "Ghi biên bản các lỗi tiêu chuẩn bản vẽ ra file Markdown.",
+                    "tool": "cad__save",
+                    "description": "Ghi biên bản / bản vẽ review bằng `cad__render` / `cad__save` (hoặc `cad__write_markup` nếu dùng mock).",
                     "expected_output": "ban_ve_review.md"
                 }),
             },
@@ -456,15 +497,29 @@ pub fn default_cad_qto_graph() -> FlowGraph {
 
 pub fn default_media_brief_graph() -> FlowGraph {
     let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert("vector__read_svg".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("vector__check_brand_palette".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("vector__create_banner".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("photo__get_image_info".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("photo__check_brand_colors".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("photo__resize_image".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("film__add_subtitles".into(), PermissionTier::DraftWrite);
     tool_tiers.insert(
         "film__generate_storyboard".into(),
         PermissionTier::DraftWrite,
     );
-    tool_tiers.insert("deck__create_deck".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__new_presentation".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__add_slide".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__add_text_box".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__insert_picture".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__inspect_slide".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("deck__render_slide".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("deck__save_presentation".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__export".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("mail__save_draft".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("mail__send".into(), PermissionTier::ExternalSideEffect);
+    // Mock-craft-mcp compatibility
+    tool_tiers.insert("deck__create_deck".into(), PermissionTier::DraftWrite);
 
     FlowGraph {
         id: "media-brief-review".to_string(),
@@ -553,8 +608,8 @@ pub fn default_media_brief_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "deck",
-                    "tool": "deck__create_deck",
-                    "description": "Tổng hợp tài nguyên thành slide thuyết trình.",
+                    "tool": "deck__save_presentation",
+                    "description": "Tổng hợp tài nguyên thành slide thuyết trình via `deck__new_presentation` -> `deck__add_slide` -> `deck__insert_picture` / `deck__add_text_box` -> `deck__render_slide` -> `deck__save_presentation` / `deck__export` (hoặc `deck__create_deck` nếu dùng mock).",
                     "expected_output": "review_deck.md"
                 }),
             },
@@ -581,6 +636,147 @@ pub fn default_media_brief_graph() -> FlowGraph {
             FlowEdge { id: "d6".into(), source: "film_srt".into(), target: "deck_review".into(), condition: None },
             FlowEdge { id: "d7".into(), source: "film_story".into(), target: "deck_review".into(), condition: None },
             FlowEdge { id: "d8".into(), source: "deck_review".into(), target: "gate_media".into(), condition: None },
+        ],
+        tool_tiers,
+        updated_at: None,
+    }
+}
+
+pub fn default_meeting_notes_actions_graph() -> FlowGraph {
+    let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert("note__list_notes".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("note__read_note".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("note__write_note".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("board__create_task".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__new_document".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__type_text".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__insert_table".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__save_document".into(), PermissionTier::DraftWrite);
+
+    FlowGraph {
+        id: "meeting-notes-actions".to_string(),
+        name: "Biên bản họp -> Action Items".to_string(),
+        description: "Tổng hợp ghi chú cuộc họp vào NoteCraft, tạo đầu việc trên Control Board và xuất biên bản Word (.docx/.md).".to_string(),
+        tainted_input: false,
+        nodes: vec![
+            FlowNode {
+                id: "trig_meet".into(),
+                kind: FlowNodeKind::Trigger,
+                label: "Nhận ghi chú cuộc họp".into(),
+                x: 40.0,
+                y: 120.0,
+                config: json!({
+                    "trigger_type": "manual",
+                    "extensions": ["txt", "md", "docx"]
+                }),
+            },
+            FlowNode {
+                id: "note_save".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "NoteCraft: Lưu ghi chú họp".into(),
+                x: 280.0,
+                y: 120.0,
+                config: json!({
+                    "server": "note",
+                    "tool": "note__write_note",
+                    "description": "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_note`.",
+                    "expected_output": "meeting_notes.md"
+                }),
+            },
+            FlowNode {
+                id: "board_actions".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "Control Board: Tạo Action Items".into(),
+                x: 520.0,
+                y: 120.0,
+                config: json!({
+                    "server": "board",
+                    "tool": "board__create_task",
+                    "description": "Tạo thẻ công việc trên Control Board cho từng action item có người phụ trách và hạn xử lý."
+                }),
+            },
+            FlowNode {
+                id: "word_minutes".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "WordCraft: Xuất biên bản họp".into(),
+                x: 760.0,
+                y: 120.0,
+                config: json!({
+                    "server": "word",
+                    "tool": "word__save_document",
+                    "description": "Xuất biên bản cuộc họp chuẩn doanh nghiệp vào workspace.",
+                    "expected_output": "bien_ban_hop.docx"
+                }),
+            },
+        ],
+        edges: vec![
+            FlowEdge { id: "mn1".into(), source: "trig_meet".into(), target: "note_save".into(), condition: None },
+            FlowEdge { id: "mn2".into(), source: "note_save".into(), target: "board_actions".into(), condition: None },
+            FlowEdge { id: "mn3".into(), source: "board_actions".into(), target: "word_minutes".into(), condition: None },
+        ],
+        tool_tiers,
+        updated_at: None,
+    }
+}
+
+pub fn default_doc_to_deck_graph() -> FlowGraph {
+    let mut tool_tiers = BTreeMap::new();
+    tool_tiers.insert("pdf__doc_open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__text_extract".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__doc_close".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__new_presentation".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__add_slide".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__add_text_box".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("deck__inspect_slide".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("deck__render_slide".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("deck__save_presentation".into(), PermissionTier::DraftWrite);
+
+    FlowGraph {
+        id: "doc-to-deck".to_string(),
+        name: "Tài liệu -> Slide thuyết trình".to_string(),
+        description: "Trích xuất ý chính từ tài liệu nguồn (PDF/Word/Markdown) và tạo bộ slide thuyết trình chuẩn DeckCraft.".to_string(),
+        tainted_input: false,
+        nodes: vec![
+            FlowNode {
+                id: "trig_deck".into(),
+                kind: FlowNodeKind::Trigger,
+                label: "Nhận tài liệu nguồn".into(),
+                x: 40.0,
+                y: 120.0,
+                config: json!({
+                    "trigger_type": "manual",
+                    "extensions": ["pdf", "docx", "md", "txt"]
+                }),
+            },
+            FlowNode {
+                id: "extract_doc".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "PdfCraft: Đọc tài liệu".into(),
+                x: 280.0,
+                y: 120.0,
+                config: json!({
+                    "server": "pdf",
+                    "tool": "pdf__text_extract",
+                    "description": "Đọc và trích xuất nội dung trọng tâm từ tài liệu PDF/văn bản nguồn."
+                }),
+            },
+            FlowNode {
+                id: "build_deck".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "DeckCraft: Tạo bộ Slide".into(),
+                x: 540.0,
+                y: 120.0,
+                config: json!({
+                    "server": "deck",
+                    "tool": "deck__save_presentation",
+                    "description": "Dựng slide mở đầu, các slide nội dung action-title và slide đề xuất, kiểm tra trực quan rồi lưu .pptx.",
+                    "expected_output": "presentation.pptx"
+                }),
+            },
+        ],
+        edges: vec![
+            FlowEdge { id: "dd1".into(), source: "trig_deck".into(), target: "extract_doc".into(), condition: None },
+            FlowEdge { id: "dd2".into(), source: "extract_doc".into(), target: "build_deck".into(), condition: None },
         ],
         tool_tiers,
         updated_at: None,

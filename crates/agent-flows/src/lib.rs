@@ -8,8 +8,8 @@ pub use compiler::{
 pub use store::{FlowFormat, FlowStore};
 pub use templates::{
     builtin_flow_graphs, default_business_jira_triage_graph, default_cad_qto_graph,
-    default_mail_triage_graph, default_media_brief_graph, default_pdf_grid_word_graph,
-    flow_graph_from_job,
+    default_doc_to_deck_graph, default_mail_triage_graph, default_media_brief_graph,
+    default_meeting_notes_actions_graph, default_pdf_grid_word_graph, flow_graph_from_job,
 };
 
 #[cfg(test)]
@@ -164,5 +164,45 @@ mod tests {
         assert_eq!(graph.name, "Báo giá tự động");
         let compiled = compile_graph(&graph).unwrap();
         assert!(compiled.servers.contains(&"grid".to_string()));
+    }
+
+    #[test]
+    fn compiles_meeting_notes_doc_to_deck_and_business_read_verbs() {
+        let m = compile_graph(&default_meeting_notes_actions_graph()).unwrap();
+        assert_eq!(m.id, "meeting-notes-actions");
+        assert!(m.servers.contains(&"note".to_string()));
+        assert!(m.servers.contains(&"board".to_string()));
+        assert!(m.servers.contains(&"word".to_string()));
+
+        let d = compile_graph(&default_doc_to_deck_graph()).unwrap();
+        assert_eq!(d.id, "doc-to-deck");
+        assert!(d.servers.contains(&"pdf".to_string()));
+        assert!(d.servers.contains(&"deck".to_string()));
+
+        let g = FlowGraph {
+            id: "biz-ro".into(),
+            name: "Business Read Check".into(),
+            description: "Check read verbs".into(),
+            tainted_input: false,
+            nodes: vec![FlowNode {
+                id: "n1".into(),
+                kind: FlowNodeKind::BusinessMcpAction,
+                label: "Fetch customer".into(),
+                x: 0.0,
+                y: 0.0,
+                config: json!({
+                    "server": "erp",
+                    "tool": "erp__fetch_customer_status"
+                }),
+            }],
+            edges: vec![],
+            tool_tiers: BTreeMap::new(),
+            updated_at: None,
+        };
+        let compiled = compile_graph(&g).unwrap();
+        assert!(
+            !compiled.tool_tiers.contains_key("erp__fetch_customer_status"),
+            "fetch/status read verb must not auto-escalate to ExternalSideEffect"
+        );
     }
 }

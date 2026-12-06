@@ -1,8 +1,48 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
-import { api, JobCardDto, JobDetailDto } from "../api";
+import {
+  api,
+  ArtifactDto,
+  FlowGraph,
+  formatCostUsd,
+  formatTokens,
+  JobCardDto,
+  JobDetailDto,
+  JobUpdatedEvent,
+  SwarmRun,
+  SwarmStatus,
+} from "../api";
+import {
+  badgeClassForKind,
+  fallbackArtifactsFromSnapshots,
+  openArtifactExternal,
+} from "../utils/artifacts";
+import ArtifactPreviewPanel from "../components/ArtifactPreviewPanel";
+import SwarmTopologyView from "../components/SwarmTopologyView";
+
+export interface ControlBoardProps {
+  initialViewMode?: "kanban" | "swarm";
+  initialSwarmId?: string | null;
+  onViewModeChange?: (mode: "kanban" | "swarm") => void;
+  onOpenSkills?: () => void;
+  onOpenChatJob?: (jobId: string) => void;
+  onEditArtifactInChat?: (
+    jobId: string,
+    artifact: ArtifactDto,
+    instruction: string,
+  ) => Promise<void>;
+}
+
+const ACTIVE_SWARM_STATUSES = new Set<SwarmStatus>([
+  "analyzing",
+  "planning",
+  "executing",
+  "reviewing",
+  "evaluating",
+  "reworking",
+  "improving_skills",
+]);
 
 type ColumnKey = "queued" | "running" | "waiting_approval" | "assigned" | "done";
 
@@ -50,31 +90,91 @@ function statusLabel(st: string): string {
   }
 }
 
-export default function ControlBoard() {
+export default function ControlBoard({
+  initialViewMode = "kanban",
+  initialSwarmId = null,
+  onViewModeChange,
+  onOpenSkills,
+  onOpenChatJob,
+  onEditArtifactInChat,
+}: ControlBoardProps) {
+  const [viewMode, setViewMode] = useState<"kanban" | "swarm">(initialViewMode);
+  const [focusedSwarmId, setFocusedSwarmId] = useState<string | null>(initialSwarmId);
+  const [swarmRuns, setSwarmRuns] = useState<SwarmRun[]>([]);
   const [cards, setCards] = useState<JobCardDto[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<JobDetailDto | null>(null);
   const [note, setNote] = useState("");
+  const [approvalBusy, setApprovalBusy] = useState(false);
   const [assigneeEdits, setAssigneeEdits] = useState<Record<string, string>>({});
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [flows, setFlows] = useState<{ id: string; name: string }[]>([]);
+  const [flows, setFlows] = useState<FlowGraph[]>([]);
   const [selectedFlowId, setSelectedFlowId] = useState<string>("business-jira-triage");
+  const [boardSearch, setBoardSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "waiting_approval" | "failed">("all");
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [previewArtifacts, setPreviewArtifacts] = useState<ArtifactDto[]>([]);
+  const [previewArtifactPath, setPreviewArtifactPath] = useState<string | null>(null);
+  const [previewJobId, setPreviewJobId] = useState<string | null>(null);
+
+  const selectedIdRef = useRef<string | null>(selectedId);
+  const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (busyTimerRef.current) clearTimeout(busyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setViewMode(initialViewMode);
+  }, [initialViewMode]);
+
+  useEffect(() => {
+    if (initialSwarmId !== undefined) {
+      setFocusedSwarmId(initialSwarmId);
+    }
+  }, [initialSwarmId]);
+
+  const switchViewMode = useCallback(
+    (next: "kanban" | "swarm") => {
+      setViewMode(next);
+      onViewModeChange?.(next);
+    },
+    [onViewModeChange],
+  );
 
   const refresh = useCallback(async () => {
     try {
-      const [list, fl] = await Promise.all([api.listJobs(), api.listFlows()]);
+      const [list, fl, runs] = await Promise.all([
+        api.listJobs(),
+        api.listFlows(),
+        api.listSwarmRuns().catch(() => [] as SwarmRun[]),
+      ]);
+      if (!mountedRef.current) return;
       setCards(list);
-      setFlows(fl.map((f) => ({ id: f.id, name: f.name })));
+      setFlows(fl);
+      if (fl.length > 0) {
+        setSelectedFlowId((prev) => (fl.some((f) => f.id === prev) ? prev : fl[0].id));
+      }
+      setSwarmRuns(runs);
     } catch (e) {
-      setError(String(e));
+      if (mountedRef.current) setError(String(e));
     }
   }, []);
 
   const loadDetail = useCallback(async (id: string) => {
     try {
       const d = await api.getJobDetail(id);
+      if (!mountedRef.current) return;
       setDetail(d);
       const map: Record<string, string> = {};
       for (const t of d.tasks) {
@@ -82,24 +182,30 @@ export default function ControlBoard() {
       }
       setAssigneeEdits(map);
     } catch (e) {
-      setError(String(e));
+      if (mountedRef.current) setError(String(e));
     }
   }, []);
 
+  // Register event listeners once on mount
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 1500);
-    const unlistenPromise = listen("job-updated", () => {
+    const timer = setInterval(refresh, 2500);
+    const unlistenJobPromise = listen<JobUpdatedEvent>("job-updated", (ev) => {
       refresh();
-      if (selectedId) {
-        loadDetail(selectedId);
+      const curSelected = selectedIdRef.current;
+      if (curSelected && (!ev.payload?.jobId || ev.payload.jobId === curSelected)) {
+        loadDetail(curSelected);
       }
+    });
+    const unlistenSwarmPromise = listen("swarm-updated", () => {
+      refresh();
     });
     return () => {
       clearInterval(timer);
-      unlistenPromise.then((u) => u());
+      unlistenJobPromise.then((u) => u());
+      unlistenSwarmPromise.then((u) => u());
     };
-  }, [refresh, loadDetail, selectedId]);
+  }, [refresh, loadDetail]);
 
   useEffect(() => {
     if (selectedId) {
@@ -138,7 +244,10 @@ export default function ControlBoard() {
         setSelectedId(created[0]);
       } else {
         setBusyMsg("Không có email mới chưa xử lý.");
-        setTimeout(() => setBusyMsg(null), 2500);
+        if (busyTimerRef.current) clearTimeout(busyTimerRef.current);
+        busyTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setBusyMsg(null);
+        }, 2500);
         return;
       }
     } catch (e) {
@@ -148,7 +257,8 @@ export default function ControlBoard() {
   };
 
   const handleApprove = async () => {
-    if (!detail) return;
+    if (!detail || approvalBusy) return;
+    setApprovalBusy(true);
     setError(null);
     try {
       await api.approveJob(detail.job.id, note.trim() ? note.trim() : undefined);
@@ -157,11 +267,14 @@ export default function ControlBoard() {
       await loadDetail(detail.job.id);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setApprovalBusy(false);
     }
   };
 
   const handleReject = async () => {
-    if (!detail) return;
+    if (!detail || approvalBusy) return;
+    setApprovalBusy(true);
     setError(null);
     try {
       await api.rejectJob(detail.job.id, note.trim() ? note.trim() : undefined);
@@ -170,11 +283,14 @@ export default function ControlBoard() {
       await loadDetail(detail.job.id);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setApprovalBusy(false);
     }
   };
 
   const handleRollback = async () => {
-    if (!detail) return;
+    if (!detail || approvalBusy) return;
+    setApprovalBusy(true);
     setError(null);
     try {
       await api.rollbackJob(detail.job.id);
@@ -182,23 +298,37 @@ export default function ControlBoard() {
       await loadDetail(detail.job.id);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setApprovalBusy(false);
     }
   };
 
   const runFlowWithOptionalFile = async (flowId: string) => {
     setError(null);
-    let inputPath: string | undefined;
-    if (
+    const flowObj = flows.find((f) => f.id === flowId);
+    const triggerNode = flowObj?.nodes.find((n) => n.kind === "trigger");
+    const triggerType = String(triggerNode?.config?.trigger_type ?? "");
+    const triggerExts = Array.isArray(triggerNode?.config?.extensions)
+      ? (triggerNode!.config.extensions as unknown[]).map((x) => String(x)).filter(Boolean)
+      : [];
+    const needsFilePicker =
       flowId === "pdf-grid-word" ||
       flowId === "cad-qto" ||
-      flowId === "media-brief-review"
-    ) {
+      flowId === "media-brief-review" ||
+      triggerType === "file_watcher" ||
+      triggerExts.length > 0;
+    let inputPath: string | undefined;
+    if (needsFilePicker) {
+      const extensions =
+        triggerExts.length > 0
+          ? triggerExts
+          : ["pdf", "txt", "csv", "dxf", "dwg", "md", "docx", "xlsx"];
       const picked = await open({
         multiple: false,
         filters: [
           {
-            name: "Tài liệu / Bản vẽ / Brief",
-            extensions: ["pdf", "txt", "csv", "dxf", "dwg", "md"],
+            name: "Tài liệu / Dữ liệu đầu vào",
+            extensions,
           },
         ],
       });
@@ -284,39 +414,155 @@ export default function ControlBoard() {
     }
   };
 
-  const uniqueFiles = detail
-    ? Array.from(new Set(detail.snapshots.map((s) => s.file_path)))
-    : [];
+  const handleOpenJobInSwarm = async (jobId: string) => {
+    setError(null);
+    try {
+      const run = await api.getSwarmByJob(jobId);
+      if (!run) {
+        setError("Không tìm thấy phiên Swarm tương ứng với công việc này.");
+        return;
+      }
+      setFocusedSwarmId(run.id);
+      setSelectedId(null);
+      switchViewMode("swarm");
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const activeSwarmCount = useMemo(
+    () => swarmRuns.filter((r) => ACTIVE_SWARM_STATUSES.has(r.status)).length,
+    [swarmRuns],
+  );
+
+  const boardTokenStats = useMemo(() => {
+    let activeJobs = 0;
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalTokens = 0;
+    let totalCostUsd = 0;
+    for (const c of cards) {
+      if (!["completed", "failed", "cancelled", "rolled_back"].includes(c.job.status)) {
+        activeJobs += 1;
+      }
+      totalIn += c.job.token_in;
+      totalOut += c.job.token_out;
+      totalTokens += c.totalTokens ?? c.job.token_in + c.job.token_out;
+      totalCostUsd += c.job.cost_usd ?? 0;
+    }
+    return {
+      totalJobs: cards.length,
+      activeJobs,
+      totalIn,
+      totalOut,
+      totalTokens,
+      totalCostUsd,
+    };
+  }, [cards]);
+
+  const filteredCards = useMemo(() => {
+    const q = boardSearch.trim().toLowerCase();
+    return cards.filter((c) => {
+      if (statusFilter === "active" && ["completed", "failed", "cancelled", "rolled_back"].includes(c.job.status)) {
+        return false;
+      }
+      if (statusFilter === "waiting_approval" && c.job.status !== "waiting_approval") {
+        return false;
+      }
+      if (statusFilter === "failed" && c.job.status !== "failed") {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        c.job.title.toLowerCase().includes(q) ||
+        c.job.source.toLowerCase().includes(q) ||
+        c.job.id.toLowerCase().includes(q)
+      );
+    });
+  }, [cards, boardSearch, statusFilter]);
+
+  const detailTotalTokens = detail
+    ? (detail.totalTokens ?? detail.job.token_in + detail.job.token_out)
+    : 0;
+  const detailAgentTokens = detail?.agentTokens ?? [];
+  const detailCompactionCount = detail?.compactionCount ?? 0;
+
+  const openArtifactPreview = (jobId: string, list: ArtifactDto[], filePath: string) => {
+    setPreviewJobId(jobId);
+    setPreviewArtifacts(list);
+    setPreviewArtifactPath(filePath);
+  };
+
+  const detailArtifacts: ArtifactDto[] = useMemo(() => {
+    if (detail?.artifacts && detail.artifacts.length > 0) {
+      return detail.artifacts;
+    }
+    return fallbackArtifactsFromSnapshots(detail?.snapshots, detail?.job.id ?? null);
+  }, [detail]);
 
   return (
     <div>
-      <div className="page-header">
-        <h1>Control Board — Giám sát & Duyệt công việc</h1>
-        <div className="toolbar">
-          <button className="primary" onClick={handleStartFlow1}>
-            Chạy Luồng 1 (PDF→Grid→Word)
-          </button>
-          <button onClick={() => runFlowWithOptionalFile("cad-qto")}>
-            Chạy CAD QTO
-          </button>
-          <button onClick={() => runFlowWithOptionalFile("media-brief-review")}>
-            Chạy Media Brief
-          </button>
-          <select
-            style={{ width: 210 }}
-            value={selectedFlowId}
-            onChange={(e) => setSelectedFlowId(e.target.value)}
-          >
-            {flows.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.name}
-              </option>
-            ))}
-          </select>
-          <button onClick={handleStartSelectedFlow}>Chạy Flow đã chọn</button>
-          <button onClick={handleCheckMail}>Kiểm tra thư mới</button>
-          <button onClick={refresh}>Làm mới</button>
+      <div className="page-header" style={viewMode === "swarm" ? { marginBottom: 12 } : undefined}>
+        <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+          <h1>Control Board — Giám sát & Duyệt công việc</h1>
+          <div className="view-switcher" role="tablist" aria-label="Chế độ hiển thị Control Board">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "kanban"}
+              className={viewMode === "kanban" ? "active" : ""}
+              onClick={() => switchViewMode("kanban")}
+            >
+              Bảng Kanban
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "swarm"}
+              className={viewMode === "swarm" ? "active" : ""}
+              onClick={() => switchViewMode("swarm")}
+            >
+              <span>Sơ đồ Swarm Multi-Agent</span>
+              {activeSwarmCount > 0 && (
+                <span className="badge swarm-count-pill">{activeSwarmCount} đang chạy</span>
+              )}
+            </button>
+          </div>
         </div>
+
+        {viewMode === "kanban" ? (
+          <div className="toolbar">
+            <button className="primary" onClick={handleStartFlow1}>
+              Chạy Luồng 1 (PDF→Grid→Word)
+            </button>
+            <button onClick={() => runFlowWithOptionalFile("cad-qto")}>
+              Chạy CAD QTO
+            </button>
+            <button onClick={() => runFlowWithOptionalFile("media-brief-review")}>
+              Chạy Media Brief
+            </button>
+            <select
+              style={{ width: 210 }}
+              value={selectedFlowId}
+              onChange={(e) => setSelectedFlowId(e.target.value)}
+            >
+              {flows.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+            <button onClick={handleStartSelectedFlow}>Chạy Flow đã chọn</button>
+            <button onClick={handleCheckMail}>Kiểm tra thư mới</button>
+            <button onClick={refresh}>Làm mới</button>
+          </div>
+        ) : (
+          <div className="toolbar">
+            {onOpenSkills && (
+              <button onClick={onOpenSkills}>Quản lý Skills (.md)</button>
+            )}
+          </div>
+        )}
       </div>
 
       {busyMsg && (
@@ -330,40 +576,166 @@ export default function ControlBoard() {
         </div>
       )}
 
-      <div className="kanban-grid">
-        {COLUMNS.map((col) => {
-          const items = cards.filter((c) => classifyCard(c) === col.key);
-          return (
-            <div key={col.key} className="kanban-col">
-              <div className="kanban-col-header">
-                <span>{col.title}</span>
-                <span className="badge">{items.length}</span>
+      {viewMode === "swarm" ? (
+        <SwarmTopologyView
+          initialSwarmId={focusedSwarmId}
+          onOpenSkillManager={onOpenSkills}
+          onEditArtifactInChat={onEditArtifactInChat}
+        />
+      ) : (
+        <>
+          <div className="token-summary-bar" aria-label="Thống kê Token toàn bảng Kanban">
+            <div className="token-summary-group">
+              <div className="token-summary-metric">
+                <span>Tổng công việc:</span>
+                <strong>{boardTokenStats.totalJobs}</strong>
               </div>
-              {items.map((c) => (
-                <div
-                  key={c.job.id}
-                  className="job-card"
-                  onClick={() => setSelectedId(c.job.id)}
-                >
-                  <div className="job-card-title">{c.job.title}</div>
-                  <div className="job-card-meta">
-                    <span className="badge primary">{c.job.source}</span>
-                    {c.job.tainted && <span className="badge tainted">⚠ Dữ liệu ngoài</span>}
-                    <span>Bước: {c.job.step_count}</span>
-                    <span>{statusLabel(c.job.status)}</span>
-                  </div>
-                  {c.pendingApprovalSummary &&
-                    c.pendingApprovalSummary.toLowerCase().includes("prompt injection") && (
-                      <div style={{ marginTop: 6 }}>
-                        <span className="badge danger">⚠ Cảnh báo Prompt Injection</span>
-                      </div>
-                    )}
-                </div>
-              ))}
+              <div className="token-summary-metric">
+                <span>Đang hoạt động:</span>
+                <strong>{boardTokenStats.activeJobs}</strong>
+              </div>
+              <input
+                type="text"
+                style={{ width: 190, padding: "4px 8px", fontSize: 12 }}
+                placeholder="Lọc theo tên / nguồn..."
+                value={boardSearch}
+                onChange={(e) => setBoardSearch(e.target.value)}
+              />
+              <select
+                style={{ width: 145, padding: "4px 8px", fontSize: 12 }}
+                value={statusFilter}
+                onChange={(e) =>
+                  setStatusFilter(e.target.value as "all" | "active" | "waiting_approval" | "failed")
+                }
+              >
+                <option value="all">Tất cả trạng thái</option>
+                <option value="active">Đang hoạt động</option>
+                <option value="waiting_approval">Chờ duyệt</option>
+                <option value="failed">Lỗi</option>
+              </select>
             </div>
-          );
-        })}
-      </div>
+            <div className="token-summary-group">
+              <div
+                className="token-summary-metric"
+                title={`Tổng Input: ${boardTokenStats.totalIn.toLocaleString()} tokens`}
+              >
+                <span>Input:</span>
+                <strong>{formatTokens(boardTokenStats.totalIn)}</strong>
+              </div>
+              <div
+                className="token-summary-metric"
+                title={`Tổng Output: ${boardTokenStats.totalOut.toLocaleString()} tokens`}
+              >
+                <span>Output:</span>
+                <strong>{formatTokens(boardTokenStats.totalOut)}</strong>
+              </div>
+              <span
+                className="token-pill prominent"
+                title={`Tổng toàn bảng: ${boardTokenStats.totalTokens.toLocaleString()} tokens (${boardTokenStats.totalIn.toLocaleString()} in / ${boardTokenStats.totalOut.toLocaleString()} out)`}
+              >
+                🪙 Tổng Token: <strong>{formatTokens(boardTokenStats.totalTokens)}</strong>
+              </span>
+              {boardTokenStats.totalCostUsd > 0 && (
+                <span className="token-pill" title="Tổng chi phí ước tính">
+                  💵 {formatCostUsd(boardTokenStats.totalCostUsd)}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="kanban-grid">
+            {COLUMNS.map((col) => {
+              const items = filteredCards.filter((c) => classifyCard(c) === col.key);
+              return (
+                <div key={col.key} className="kanban-col">
+                  <div className="kanban-col-header">
+                    <span>{col.title}</span>
+                    <span className="badge">{items.length}</span>
+                  </div>
+                  {items.map((c) => {
+                    const cardTotalTokens =
+                      c.totalTokens ?? c.job.token_in + c.job.token_out;
+                    const cardAgents = c.agentTokens ?? [];
+                    return (
+                      <div
+                        key={c.job.id}
+                        className="job-card"
+                        onClick={() => setSelectedId(c.job.id)}
+                      >
+                        <div className="job-card-title">{c.job.title}</div>
+                        <div className="job-card-meta">
+                          {c.job.source === "swarm" ? (
+                            <span className="badge swarm">Swarm</span>
+                          ) : (
+                            <span className="badge primary">{c.job.source}</span>
+                          )}
+                          {c.job.tainted && (
+                            <span className="badge tainted">⚠ Dữ liệu ngoài</span>
+                          )}
+                          <span>Bước: {c.job.step_count}</span>
+                          <span>{statusLabel(c.job.status)}</span>
+                          <span
+                            className="token-pill"
+                            title={`Tổng: ${cardTotalTokens.toLocaleString()} tokens (Input: ${c.job.token_in.toLocaleString()} / Output: ${c.job.token_out.toLocaleString()})`}
+                          >
+                            🪙 {formatTokens(cardTotalTokens)}
+                          </span>
+                        </div>
+                        {cardAgents.length > 1 && (
+                          <div className="job-card-agent-tokens">
+                            {cardAgents.map((ag) => (
+                              <span
+                                key={ag.agentKey}
+                                className="job-card-agent-badge"
+                                title={`${ag.name || ag.agentKey} (${ag.role}): ${ag.totalTokens.toLocaleString()} tokens (in: ${ag.tokenIn.toLocaleString()} / out: ${ag.tokenOut.toLocaleString()})`}
+                              >
+                                <span>{ag.name || ag.agentKey}:</span>
+                                <strong>{formatTokens(ag.totalTokens)}</strong>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {c.artifacts && c.artifacts.length > 0 && (
+                          <div
+                            className="job-card-artifacts"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {c.artifacts.slice(0, 3).map((art) => (
+                              <button
+                                key={art.filePath}
+                                type="button"
+                                className="artifact-pill compact"
+                                title={`${art.name} (${art.appLabel}) — Xem nhanh & chỉnh sửa`}
+                                onClick={() =>
+                                  openArtifactPreview(c.job.id, c.artifacts, art.filePath)
+                                }
+                              >
+                                <span className={`artifact-ext-badge ${badgeClassForKind(art.kind)}`}>
+                                  {(art.extension || "FILE").toUpperCase()}
+                                </span>
+                                <span className="artifact-pill-name">{art.name}</span>
+                              </button>
+                            ))}
+                            {c.artifacts.length > 3 && (
+                              <span className="badge">+{c.artifacts.length - 3}</span>
+                            )}
+                          </div>
+                        )}
+                        {c.pendingApprovalSummary &&
+                          c.pendingApprovalSummary.toLowerCase().includes("prompt injection") && (
+                            <div style={{ marginTop: 6 }}>
+                              <span className="badge danger">⚠ Cảnh báo Prompt Injection</span>
+                            </div>
+                          )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
 
       {detail && (
         <div className="drawer-backdrop" onClick={() => setSelectedId(null)}>
@@ -373,21 +745,44 @@ export default function ControlBoard() {
                 <h2 style={{ margin: "0 0 4px" }}>{detail.job.title}</h2>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <span className="badge primary">{statusLabel(detail.job.status)}</span>
-                  <span className="badge">{detail.job.source}</span>
+                  {detail.job.source === "swarm" ? (
+                    <span className="badge swarm">Swarm</span>
+                  ) : (
+                    <span className="badge">{detail.job.source}</span>
+                  )}
                   {detail.job.tainted && (
                     <span className="badge tainted">⚠ Dữ liệu ngoài (tainted)</span>
                   )}
                 </div>
               </div>
-              <button onClick={() => setSelectedId(null)}>Đóng</button>
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+                {detail.job.source === "chat" && onOpenChatJob && (
+                  <button
+                    className="primary"
+                    onClick={() => {
+                      const jid = detail.job.id;
+                      setSelectedId(null);
+                      onOpenChatJob(jid);
+                    }}
+                  >
+                    Mở trong Copilot Chat
+                  </button>
+                )}
+                {detail.job.source === "swarm" && (
+                  <button
+                    className="primary"
+                    onClick={() => void handleOpenJobInSwarm(detail.job.id)}
+                  >
+                    Mở trên Sơ đồ Swarm
+                  </button>
+                )}
+                <button onClick={() => setSelectedId(null)}>Đóng</button>
+              </div>
             </div>
 
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
               <div>Job ID: {detail.job.id}</div>
               <div>Workspace: {detail.job.workspace}</div>
-              <div>
-                Tokens: in={detail.job.token_in} / out={detail.job.token_out}
-              </div>
               {detail.job.last_error && (
                 <div className="alert-box" style={{ marginTop: 8 }}>
                   Lỗi: {detail.job.last_error}
@@ -417,6 +812,104 @@ export default function ControlBoard() {
               </div>
             </div>
 
+            <div className="token-telemetry-card">
+              <div className="token-telemetry-header">
+                <div className="section-title" style={{ margin: 0 }}>
+                  Thống kê Token &amp; Ngữ cảnh
+                </div>
+                <span
+                  className="token-pill"
+                  title={`Tổng: ${detailTotalTokens.toLocaleString()} tokens`}
+                >
+                  🪙 {detailTotalTokens.toLocaleString()} tokens
+                  {detail.job.cost_usd > 0 ? ` • ${formatCostUsd(detail.job.cost_usd)}` : ""}
+                </span>
+              </div>
+
+              <div className="token-telemetry-kpis">
+                <div
+                  className="token-telemetry-kpi"
+                  title={`${detailTotalTokens.toLocaleString()} tokens`}
+                >
+                  <div className="token-telemetry-kpi-label">Tổng Tokens</div>
+                  <div className="token-telemetry-kpi-val">{formatTokens(detailTotalTokens)}</div>
+                </div>
+                <div
+                  className="token-telemetry-kpi"
+                  title={`${detail.job.token_in.toLocaleString()} input tokens`}
+                >
+                  <div className="token-telemetry-kpi-label">Input</div>
+                  <div className="token-telemetry-kpi-val">{formatTokens(detail.job.token_in)}</div>
+                </div>
+                <div
+                  className="token-telemetry-kpi"
+                  title={`${detail.job.token_out.toLocaleString()} output tokens`}
+                >
+                  <div className="token-telemetry-kpi-label">Output</div>
+                  <div className="token-telemetry-kpi-val">{formatTokens(detail.job.token_out)}</div>
+                </div>
+                <div
+                  className="token-telemetry-kpi"
+                  title="Số lần tự động nén ngữ cảnh (Context Compaction)"
+                >
+                  <div className="token-telemetry-kpi-label">Nén ngữ cảnh</div>
+                  <div className="token-telemetry-kpi-val">{detailCompactionCount} lần</div>
+                </div>
+              </div>
+
+              {detailAgentTokens.length > 0 && (
+                <table className="agent-token-table">
+                  <thead>
+                    <tr>
+                      <th>Agent</th>
+                      <th className="num">Input</th>
+                      <th className="num">Output</th>
+                      <th className="num">Tổng</th>
+                      <th style={{ width: 120 }}>Tỉ lệ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detailAgentTokens.map((ag) => {
+                      const pct =
+                        detailTotalTokens > 0
+                          ? Math.min(100, (ag.totalTokens / detailTotalTokens) * 100)
+                          : 0;
+                      return (
+                        <tr key={ag.agentKey}>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{ag.name || ag.agentKey}</div>
+                            <div style={{ fontSize: 10, color: "var(--muted)" }}>{ag.role}</div>
+                          </td>
+                          <td className="num" title={ag.tokenIn.toLocaleString()}>
+                            {formatTokens(ag.tokenIn)}
+                          </td>
+                          <td className="num" title={ag.tokenOut.toLocaleString()}>
+                            {formatTokens(ag.tokenOut)}
+                          </td>
+                          <td className="num" title={ag.totalTokens.toLocaleString()}>
+                            <strong>{formatTokens(ag.totalTokens)}</strong>
+                          </td>
+                          <td>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <div className="token-bar-track" style={{ flex: 1 }}>
+                                <div
+                                  className="token-bar-fill"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                              <span style={{ fontSize: 11, minWidth: 34, textAlign: "right" }}>
+                                {pct.toFixed(0)}%
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
             {detail.citations.length > 0 && (
               <div>
                 <div className="section-title">Trích dẫn tri thức doanh nghiệp</div>
@@ -435,6 +928,12 @@ export default function ControlBoard() {
                 <div className="section-title">Phê duyệt Human Gate (Tier 3)</div>
                 {detail.approvals.map((ap) => {
                   const hasInj = ap.summary.toLowerCase().includes("prompt injection");
+                  let formattedArgs = ap.args_json;
+                  try {
+                    formattedArgs = JSON.stringify(JSON.parse(ap.args_json), null, 2);
+                  } catch {
+                    // keep raw
+                  }
                   return (
                     <div
                       key={ap.id}
@@ -453,9 +952,11 @@ export default function ControlBoard() {
                           background: "rgba(255,255,255,0.6)",
                           padding: 8,
                           borderRadius: 6,
+                          maxHeight: 220,
+                          overflow: "auto",
                         }}
                       >
-                        {ap.args_json}
+                        {formattedArgs}
                       </pre>
                     </div>
                   );
@@ -467,13 +968,14 @@ export default function ControlBoard() {
                       type="text"
                       placeholder="Ghi chú duyệt hoặc yêu cầu sửa lại (tùy chọn)"
                       value={note}
+                      disabled={approvalBusy}
                       onChange={(e) => setNote(e.target.value)}
                     />
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button className="primary" onClick={handleApprove}>
-                        Approve & Thực thi
+                      <button className="primary" disabled={approvalBusy} onClick={handleApprove}>
+                        {approvalBusy ? "Đang thực thi..." : "Approve & Thực thi"}
                       </button>
-                      <button className="danger" onClick={handleReject}>
+                      <button className="danger" disabled={approvalBusy} onClick={handleReject}>
                         Yêu cầu sửa lại (Reject & Rollback)
                       </button>
                     </div>
@@ -533,26 +1035,54 @@ export default function ControlBoard() {
               </div>
             )}
 
-            {uniqueFiles.length > 0 && (
+            {detailArtifacts.length > 0 && (
               <div>
-                <div className="section-title">Tệp đã tạo / chỉnh sửa & Snapshot</div>
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {uniqueFiles.map((fp) => (
-                    <div
-                      key={fp}
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 8,
-                      }}
-                    >
-                      <span style={{ fontSize: 12, wordBreak: "break-all" }}>{fp}</span>
-                      <button onClick={() => openPath(fp)}>Mở file</button>
+                <div className="section-title">
+                  Artifacts kết quả ({detailArtifacts.length})
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {detailArtifacts.map((art) => (
+                    <div key={art.filePath} className="artifact-card">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className={`artifact-ext-badge ${badgeClassForKind(art.kind)}`}>
+                            {(art.extension || "FILE").toUpperCase()}
+                          </span>
+                          <strong style={{ fontSize: 13 }}>{art.name}</strong>
+                          <span className="badge primary">{art.appLabel}</span>
+                          {art.producer && <span className="badge">@{art.producer}</span>}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3, wordBreak: "break-all" }}>
+                          {art.filePath}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          className="primary"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          onClick={() => openArtifactPreview(detail.job.id, detailArtifacts, art.filePath)}
+                        >
+                          Xem nhanh
+                        </button>
+                        <button
+                          style={{ padding: "5px 9px", fontSize: 12 }}
+                          onClick={() =>
+                            void openArtifactExternal(art.filePath).catch((e) => setError(String(e)))
+                          }
+                        >
+                          Mở bằng {art.appLabel}
+                        </button>
+                        <button
+                          style={{ padding: "5px 9px", fontSize: 12 }}
+                          onClick={() => api.revealArtifactInFolder(art.filePath).catch((e) => setError(String(e)))}
+                        >
+                          Thư mục
+                        </button>
+                      </div>
                     </div>
                   ))}
                   {detail.job.status !== "rolled_back" && (
-                    <div style={{ marginTop: 6 }}>
+                    <div style={{ marginTop: 4 }}>
                       <button className="warn" onClick={handleRollback}>
                         Hoàn tác toàn bộ (Rollback 1 chạm)
                       </button>
@@ -587,6 +1117,27 @@ export default function ControlBoard() {
             </div>
           </div>
         </div>
+      )}
+
+      {previewArtifactPath && previewArtifacts.length > 0 && (
+        <ArtifactPreviewPanel
+          artifacts={previewArtifacts}
+          selectedPath={previewArtifactPath}
+          onSelectPath={(fp) => setPreviewArtifactPath(fp)}
+          onClose={() => {
+            setPreviewArtifactPath(null);
+            setPreviewArtifacts([]);
+            setPreviewJobId(null);
+          }}
+          mode="drawer"
+          onRequestEdit={
+            onEditArtifactInChat && previewJobId
+              ? async (art, instr) => {
+                  await onEditArtifactInChat(previewJobId, art, instr);
+                }
+              : undefined
+          }
+        />
       )}
 
       {lightboxUrl && (

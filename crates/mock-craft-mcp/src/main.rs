@@ -66,7 +66,14 @@ struct Args {
         help = "Always frame HTTP MCP responses as text/event-stream SSE"
     )]
     sse: bool,
+    #[arg(
+        long,
+        help = "Expose real ArtCraft CLI lifecycle/meta tool schemas in tools/list alongside flat mock tools"
+    )]
+    real_schema: bool,
 }
+
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -83,6 +90,8 @@ struct JsonRpcRequest {
 struct MockState {
     issues: Vec<Value>,
     next_issue_num: usize,
+    docs: HashMap<String, Value>,
+    next_doc_num: usize,
 }
 
 impl Default for MockState {
@@ -107,12 +116,16 @@ impl Default for MockState {
                 }),
             ],
             next_issue_num: 103,
+            docs: HashMap::new(),
+            next_doc_num: 1,
         }
     }
 }
 
 fn main() {
     let args = Args::parse();
+    let real_schema =
+        args.real_schema || std::env::var("MOCK_REAL_SCHEMA").ok().as_deref() == Some("1");
     let state = Arc::new(Mutex::new(MockState::default()));
 
     if let Some(bind_addr) = args.http_bind.clone() {
@@ -125,6 +138,7 @@ fn main() {
             &bind_addr,
             args.api_key,
             args.sse,
+            real_schema,
             state,
         ));
         return;
@@ -158,7 +172,7 @@ fn main() {
             }
         };
 
-        let Some(resp) = dispatch_rpc_blocking(args.app, req, &state) else {
+        let Some(resp) = dispatch_rpc_blocking(args.app, req, real_schema, &state) else {
             continue;
         };
 
@@ -168,10 +182,12 @@ fn main() {
     }
 }
 
-fn dispatch_rpc_blocking(
+fn dispatch_rpc_with_guard(
     app: AppKind,
     req: JsonRpcRequest,
-    state: &Arc<Mutex<MockState>>,
+    real_schema: bool,
+    allow_crash: bool,
+    guard: &mut MockState,
 ) -> Option<Value> {
     let id = req.id?;
     let resp = match req.method.as_str() {
@@ -191,11 +207,13 @@ fn dispatch_rpc_blocking(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": tools_for_app(app)
+                "tools": tools_for_app(app, real_schema)
             }
         }),
         "tools/call" => {
-            maybe_crash_once(app);
+            if allow_crash {
+                maybe_crash_once(app);
+            }
             let name = req
                 .params
                 .get("name")
@@ -207,8 +225,7 @@ fn dispatch_rpc_blocking(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let mut guard = state.blocking_lock();
-            match handle_tool_call(app, name, &arguments, &mut guard) {
+            match handle_tool_call(app, name, &arguments, guard) {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_default();
                     json!({
@@ -240,75 +257,24 @@ fn dispatch_rpc_blocking(
     Some(resp)
 }
 
+fn dispatch_rpc_blocking(
+    app: AppKind,
+    req: JsonRpcRequest,
+    real_schema: bool,
+    state: &Arc<Mutex<MockState>>,
+) -> Option<Value> {
+    let mut guard = state.blocking_lock();
+    dispatch_rpc_with_guard(app, req, real_schema, true, &mut guard)
+}
+
 async fn dispatch_rpc_async(
     app: AppKind,
     req: JsonRpcRequest,
+    real_schema: bool,
     state: &Arc<Mutex<MockState>>,
 ) -> Option<Value> {
-    let id = req.id?;
-    let resp = match req.method.as_str() {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": format!("mock-{}-mcp", app.as_str()),
-                    "version": "0.3.0"
-                }
-            }
-        }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": tools_for_app(app)
-            }
-        }),
-        "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let arguments = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-
-            let mut guard = state.lock().await;
-            match handle_tool_call(app, name, &arguments, &mut guard) {
-                Ok(payload) => {
-                    let text = serde_json::to_string(&payload).unwrap_or_default();
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": payload,
-                            "isError": false
-                        }
-                    })
-                }
-                Err(msg) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": msg }],
-                        "isError": true
-                    }
-                }),
-            }
-        }
-        other => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("method not found: {other}") }
-        }),
-    };
-    Some(resp)
+    let mut guard = state.lock().await;
+    dispatch_rpc_with_guard(app, req, real_schema, false, &mut guard)
 }
 
 async fn run_http_server(
@@ -316,6 +282,7 @@ async fn run_http_server(
     bind_addr: &str,
     api_key: Option<String>,
     force_sse: bool,
+    real_schema: bool,
     state: Arc<Mutex<MockState>>,
 ) {
     let listener = TcpListener::bind(bind_addr)
@@ -333,7 +300,7 @@ async fn run_http_server(
         let state = Arc::clone(&state);
         let api_key = api_key.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, app, api_key, force_sse, state).await;
+            let _ = handle_http_conn(stream, app, api_key, force_sse, real_schema, state).await;
         });
     }
 }
@@ -343,6 +310,7 @@ async fn handle_http_conn(
     app: AppKind,
     api_key: Option<Arc<String>>,
     force_sse: bool,
+    real_schema: bool,
     state: Arc<Mutex<MockState>>,
 ) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -375,6 +343,16 @@ async fn handle_http_conn(
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        let msg = r#"{"error":"Payload Too Large"}"#;
+        let resp = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            msg.len(),
+            msg
+        );
+        writer.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
     let mut body_bytes = vec![0u8; content_len];
     if content_len > 0 {
         buf_reader.read_exact(&mut body_bytes).await?;
@@ -434,7 +412,7 @@ async fn handle_http_conn(
         }
     };
 
-    let Some(rpc_resp) = dispatch_rpc_async(app, req, &state).await else {
+    let Some(rpc_resp) = dispatch_rpc_async(app, req, real_schema, &state).await else {
         let resp = "HTTP/1.1 202 Accepted\r\nMcp-Session-Id: mock-session-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         writer.write_all(resp.as_bytes()).await?;
         return Ok(());
@@ -487,183 +465,191 @@ fn maybe_crash_once(app: AppKind) {
     }
 }
 
-fn tools_for_app(app: AppKind) -> Value {
-    if let Some(ext) = extended::extended_tools_for_app(app) {
-        return ext;
-    }
-    match app {
-        AppKind::Pdf => json!([
-            {
-                "name": "extract_tables",
-                "description": "Extract CSV-like line items (item,qty,price) from a PDF/text document.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Path to input document inside workspace" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        ]),
-        AppKind::Grid => json!([
-            {
-                "name": "write_sheet",
-                "description": "Write line items into a CSV spreadsheet with computed total column.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "output": { "type": "string" },
-                        "rows": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "item": { "type": "string" },
-                                    "qty": { "type": "number" },
-                                    "price": { "type": "number" }
-                                },
-                                "required": ["item", "qty", "price"]
-                            }
-                        }
-                    },
-                    "required": ["output", "rows"]
-                }
-            },
-            {
-                "name": "read_sheet",
-                "description": "Read a CSV spreadsheet from workspace.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        ]),
-        AppKind::Word => json!([
-            {
-                "name": "write_report",
-                "description": "Write a Markdown executive report embedding data from table_path.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "output": { "type": "string" },
-                        "title": { "type": "string" },
-                        "summary": { "type": "string" },
-                        "table_path": { "type": "string" }
-                    },
-                    "required": ["output", "title", "summary", "table_path"]
-                }
-            }
-        ]),
-        AppKind::Mail => json!([
-            {
-                "name": "read_inbox",
-                "description": "Read recent emails from MailCraft inbox.",
-                "inputSchema": { "type": "object", "properties": {} }
-            },
-            {
-                "name": "get_message",
-                "description": "Fetch a single email message by ID from MailCraft.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string" }
-                    },
-                    "required": ["id"]
-                }
-            },
-            {
-                "name": "save_draft",
-                "description": "Save a draft reply email as a Markdown file inside workspace.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "output": { "type": "string" },
-                        "to": { "type": "string" },
-                        "subject": { "type": "string" },
-                        "body": { "type": "string" }
-                    },
-                    "required": ["output", "to", "subject", "body"]
-                }
-            },
-            {
-                "name": "send",
-                "description": "Send an outbound email via MailCraft.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "to": { "type": "string" },
-                        "subject": { "type": "string" },
-                        "body": { "type": "string" }
-                    },
-                    "required": ["to", "subject", "body"]
-                }
-            }
-        ]),
-        AppKind::Jira | AppKind::Erp => json!([
-            {
-                "name": "search_issues",
-                "description": "Search issues or work orders in External Business MCP (Jira/ERP).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" }
+fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
+    let mut list = if let Some(ext) = extended::extended_tools_for_app(app) {
+        ext
+    } else {
+        match app {
+            AppKind::Pdf => json!([
+                {
+                    "name": "extract_tables",
+                    "description": "Extract CSV-like line items (item,qty,price) from a PDF/text document.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Path to input document inside workspace" }
+                        },
+                        "required": ["path"]
                     }
                 }
-            },
-            {
-                "name": "get_issue",
-                "description": "Fetch full details of a Jira/ERP issue by key.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "key": { "type": "string" }
-                    },
-                    "required": ["key"]
+            ]),
+            AppKind::Grid => json!([
+                {
+                    "name": "write_sheet",
+                    "description": "Write line items into a CSV spreadsheet with computed total column.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "output": { "type": "string" },
+                            "rows": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "item": { "type": "string" },
+                                        "qty": { "type": "number" },
+                                        "price": { "type": "number" }
+                                    },
+                                    "required": ["item", "qty", "price"]
+                                }
+                            }
+                        },
+                        "required": ["output", "rows"]
+                    }
+                },
+                {
+                    "name": "read_sheet",
+                    "description": "Read a CSV spreadsheet from workspace.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }
                 }
-            },
-            {
-                "name": "create_issue",
-                "description": "Create a new Jira/ERP ticket (Tier 3 ExternalSideEffect).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "project": { "type": "string" },
-                        "summary": { "type": "string" },
-                        "assignee": { "type": "string" },
-                        "priority": { "type": "string" }
-                    },
-                    "required": ["project", "summary"]
+            ]),
+            AppKind::Word => json!([
+                {
+                    "name": "write_report",
+                    "description": "Write a Markdown executive report embedding data from table_path.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "output": { "type": "string" },
+                            "title": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "table_path": { "type": "string" }
+                        },
+                        "required": ["output", "title", "summary", "table_path"]
+                    }
                 }
-            },
-            {
-                "name": "update_status",
-                "description": "Update status of an existing Jira/ERP ticket (Tier 3 ExternalSideEffect).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "key": { "type": "string" },
-                        "status": { "type": "string" }
-                    },
-                    "required": ["key", "status"]
+            ]),
+            AppKind::Mail => json!([
+                {
+                    "name": "read_inbox",
+                    "description": "Read recent emails from MailCraft inbox.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "get_message",
+                    "description": "Fetch a single email message by ID from MailCraft.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" }
+                        },
+                        "required": ["id"]
+                    }
+                },
+                {
+                    "name": "save_draft",
+                    "description": "Save a draft reply email as a Markdown file inside workspace.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "output": { "type": "string" },
+                            "to": { "type": "string" },
+                            "subject": { "type": "string" },
+                            "body": { "type": "string" }
+                        },
+                        "required": ["output", "to", "subject", "body"]
+                    }
+                },
+                {
+                    "name": "send",
+                    "description": "Send an outbound email via MailCraft.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "to": { "type": "string" },
+                            "subject": { "type": "string" },
+                            "body": { "type": "string" }
+                        },
+                        "required": ["to", "subject", "body"]
+                    }
                 }
-            },
-            {
-                "name": "delete_issue",
-                "description": "Delete a Jira/ERP ticket permanently (Tier 3 ExternalSideEffect).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "key": { "type": "string" }
-                    },
-                    "required": ["key"]
+            ]),
+            AppKind::Jira | AppKind::Erp => json!([
+                {
+                    "name": "search_issues",
+                    "description": "Search issues or work orders in External Business MCP (Jira/ERP).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "get_issue",
+                    "description": "Fetch full details of a Jira/ERP issue by key.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string" }
+                        },
+                        "required": ["key"]
+                    }
+                },
+                {
+                    "name": "create_issue",
+                    "description": "Create a new Jira/ERP ticket (Tier 3 ExternalSideEffect).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "project": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "assignee": { "type": "string" },
+                            "priority": { "type": "string" }
+                        },
+                        "required": ["project", "summary"]
+                    }
+                },
+                {
+                    "name": "update_status",
+                    "description": "Update status of an existing Jira/ERP ticket (Tier 3 ExternalSideEffect).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string" },
+                            "status": { "type": "string" }
+                        },
+                        "required": ["key", "status"]
+                    }
+                },
+                {
+                    "name": "delete_issue",
+                    "description": "Delete a Jira/ERP ticket permanently (Tier 3 ExternalSideEffect).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string" }
+                        },
+                        "required": ["key"]
+                    }
                 }
-            }
-        ]),
-        _ => json!([]),
+            ]),
+            _ => json!([]),
+        }
+    };
+    if real_schema
+        && let Some(arr) = list.as_array_mut()
+        && let Some(extra) = extended::real_artcraft_schema_tools(app)
+    {
+        arr.extend(extra);
     }
+    list
 }
 
 fn handle_tool_call(
@@ -673,6 +659,9 @@ fn handle_tool_call(
     state: &mut MockState,
 ) -> Result<Value, String> {
     if let Some(res) = extended::handle_extended_tool_call(app, name, args) {
+        return res;
+    }
+    if let Some(res) = extended::handle_real_artcraft_tool_call(app, name, args, &mut state.docs, &mut state.next_doc_num) {
         return res;
     }
     match (app, name) {

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Read};
 use std::path::Path;
 
 use agent_llm::{ChatRequest, LlmProvider};
@@ -9,7 +9,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::verifier::VerificationIssue;
+use crate::verifier::{
+    MAX_TEXT_VERIFY_BYTES, VerificationIssue, read_bounded_utf8,
+    validate_binary_office_or_pdf_file,
+};
+
+const MAX_PNG_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 const CANVAS_W: u32 = 800;
 const CANVAS_H: u32 = 600;
@@ -67,11 +72,34 @@ pub async fn verify_visual(
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "md" | "txt" | "csv" | "docx" | "xlsx") {
+        if !matches!(
+            ext.as_str(),
+            "md" | "txt" | "csv" | "docx" | "xlsx" | "pptx" | "pdf"
+        ) {
             continue;
         }
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
+
+        let mut is_binary_summary = false;
+        let content = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
+            match validate_binary_office_or_pdf_file(&raw, &ext, path) {
+                Err(issue) => {
+                    outcome.issues.push(issue);
+                    continue;
+                }
+                Ok(Some(summary)) => {
+                    is_binary_summary = true;
+                    summary
+                }
+                Ok(None) => match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
+                    Ok(Some(s)) => s,
+                    _ => continue,
+                },
+            }
+        } else {
+            match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
+                Ok(Some(s)) => s,
+                _ => continue,
+            }
         };
 
         let file_name = path
@@ -80,7 +108,15 @@ pub async fn verify_visual(
             .unwrap_or("preview");
         let png_path = previews_dir.join(format!("{file_name}.png"));
 
-        let layout = inspect_layout(&content, &ext);
+        let layout = if is_binary_summary {
+            LayoutAudit {
+                overflow_lines: 0,
+                broken_tables: 0,
+                messages: Vec::new(),
+            }
+        } else {
+            inspect_layout(&content, &ext)
+        };
         if let Err(e) = render_text_to_png(file_name, &content, &png_path) {
             outcome.issues.push(VerificationIssue {
                 file_path: raw.clone(),
@@ -114,9 +150,10 @@ pub async fn verify_visual(
             broken_tables: layout.broken_tables,
         };
 
-        if vision_model_enabled
+        if !is_binary_summary
+            && vision_model_enabled
             && let Some(llm) = vision_llm
-            && let Ok(bytes) = fs::read(&png_path)
+            && let Ok(bytes) = read_bounded_png(&png_path)
         {
             let b64 = BASE64.encode(&bytes);
             let prompt = format!(
@@ -179,8 +216,16 @@ fn inspect_layout(content: &str, ext: &str) -> LayoutAudit {
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
+            expected_table_cols = None;
+            continue;
         }
-        if trimmed.chars().count() > max_cols_chars * 2 {
+        if in_fence {
+            continue;
+        }
+        let has_unbreakable_overflow = trimmed
+            .split_whitespace()
+            .any(|tok| tok.chars().count() > max_cols_chars * 2);
+        if has_unbreakable_overflow {
             overflow_lines += 1;
         }
 
@@ -213,11 +258,6 @@ fn inspect_layout(content: &str, ext: &str) -> LayoutAudit {
 
     if in_fence {
         messages.push("Visual layout error: unclosed code fence ```".to_string());
-    }
-    if overflow_lines > 0 {
-        messages.push(format!(
-            "Visual layout warning: {overflow_lines} line(s) severely overflow page width"
-        ));
     }
 
     LayoutAudit {
@@ -255,9 +295,33 @@ fn parse_vision_issues(raw: &str) -> Option<Vec<String>> {
     }
 }
 
-fn validate_png_file(path: &Path) -> Result<(), String> {
+fn read_bounded_png(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    let len = meta.len();
+    if len > MAX_PNG_READ_BYTES {
+        tracing::warn!(
+            path = %path.display(),
+            bytes = len,
+            cap = MAX_PNG_READ_BYTES,
+            "PNG preview exceeds 16 MiB cap; skipping read"
+        );
+        return Err(format!("PNG exceeds {} bytes cap", MAX_PNG_READ_BYTES));
+    }
     let file = File::open(path).map_err(|e| e.to_string())?;
-    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_PNG_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn validate_png_file(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_PNG_READ_BYTES {
+        return Err(format!("PNG exceeds {} bytes cap", MAX_PNG_READ_BYTES));
+    }
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(file.take(MAX_PNG_READ_BYTES)));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
@@ -290,12 +354,8 @@ pub fn render_text_to_png(title: &str, content: &str, out_path: &Path) -> Result
     let max_chars = ((CANVAS_W - 2 * MARGIN_X) / CHAR_ADVANCE) as usize;
     let max_lines = ((CANVAS_H - HEADER_H - 36) / LINE_HEIGHT) as usize;
     let mut y = HEADER_H + 18;
-    let mut line_count = 0usize;
 
-    for raw_line in content.lines() {
-        if line_count >= max_lines {
-            break;
-        }
+    for raw_line in content.lines().take(max_lines) {
         let ascii = fold_ascii(raw_line);
         if ascii.trim().starts_with('|') {
             fill_rect(
@@ -315,7 +375,6 @@ pub fn render_text_to_png(title: &str, content: &str, out_path: &Path) -> Result
         let clipped: String = ascii.chars().take(max_chars).collect();
         draw_text(&mut img, MARGIN_X, y, &clipped, color, 1);
         y += LINE_HEIGHT;
-        line_count += 1;
     }
 
     if let Some(parent) = out_path.parent() {
@@ -472,5 +531,24 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x00, 0x0E, 0x0A, 0x0A, 0x0A, 0x0E, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_markdown_prose_and_fenced_pipes_do_not_false_positive() {
+        let long_para = "Đây là một đoạn văn bản tiếng Việt hoàn toàn bình thường dài hơn hai trăm mười hai ký tự để kiểm tra rằng visual verifier không báo lỗi tràn trang giả mạo khi người dùng viết báo cáo dài trong file Markdown.";
+        let doc = format!(
+            "# Report\n\n{long_para}\n\n```bash\n| grep foo\necho ok\n```\n"
+        );
+        let audit = inspect_layout(&doc, "md");
+        assert!(
+            audit.messages.is_empty(),
+            "unexpected layout issues: {:?}",
+            audit.messages
+        );
     }
 }

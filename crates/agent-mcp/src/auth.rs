@@ -141,6 +141,34 @@ pub async fn exchange_oauth_code(
         .map_err(|e| McpError::Auth(format!("invalid OAuth token response: {e}")))
 }
 
+pub async fn refresh_oauth_token(
+    client: &reqwest::Client,
+    oauth: &OAuthConfig,
+    refresh_token: &str,
+) -> Result<OAuthTokenResponse> {
+    let resp = client
+        .post(&oauth.token_url)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", oauth.client_id.as_str()),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .map_err(|e| McpError::Auth(format!("token refresh request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(McpError::Auth(format!(
+            "OAuth token refresh failed ({status}): {body}"
+        )));
+    }
+    resp.json::<OAuthTokenResponse>()
+        .await
+        .map_err(|e| McpError::Auth(format!("invalid OAuth refresh response: {e}")))
+}
+
 pub fn apply_auth_headers(
     req: reqwest::RequestBuilder,
     cfg: &McpServerConfig,

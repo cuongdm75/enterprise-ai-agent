@@ -5,6 +5,30 @@ tainted_input = false
 servers = ["pdf", "grid", "word"]
 
 [tool_tiers]
+"pdf__doc_open" = "DraftWrite"
+"pdf__doc_info" = "ReadOnly"
+"pdf__text_extract" = "ReadOnly"
+"pdf__text_find" = "ReadOnly"
+"pdf__page_render" = "ReadOnly"
+"pdf__tool_search" = "ReadOnly"
+"pdf__tool_call" = "DraftWrite"
+"pdf__doc_close" = "DraftWrite"
+"grid__new_workbook" = "DraftWrite"
+"grid__write_range" = "DraftWrite"
+"grid__set_cell" = "DraftWrite"
+"grid__format_range" = "DraftWrite"
+"grid__read_range" = "ReadOnly"
+"grid__evaluate_formula" = "ReadOnly"
+"grid__save_workbook" = "DraftWrite"
+"word__new_document" = "DraftWrite"
+"word__type_text" = "DraftWrite"
+"word__insert_table" = "DraftWrite"
+"word__list_commands" = "ReadOnly"
+"word__execute" = "DraftWrite"
+"word__inspect_document" = "ReadOnly"
+"word__render_page" = "ReadOnly"
+"word__save_document" = "DraftWrite"
+# Mock-craft-mcp compatibility
 "pdf__extract_tables" = "ReadOnly"
 "grid__write_sheet" = "DraftWrite"
 "grid__read_sheet" = "ReadOnly"
@@ -12,17 +36,17 @@ servers = ["pdf", "grid", "word"]
 
 [[steps]]
 id = "extract_pdf"
-description = "Extract line items (item, qty, price) from the input PDF document."
+description = "Open the input PDF with `pdf__doc_open`, extract line items (item, qty, price) using `pdf__text_extract` / `pdf__text_find` (or `pdf__tool_search` + `pdf__tool_call` for OCR, or `pdf__extract_tables` on mock), then `pdf__doc_close`."
 server = "pdf"
 
 [[steps]]
 id = "build_sheet"
-description = "Write calculated CSV spreadsheet with total column using GridCraft."
+description = "Create a calculated spreadsheet in GridCraft (`grid__new_workbook` -> `grid__write_range` with `=` formulas -> `grid__format_range` -> `grid__read_range` to verify -> `grid__save_workbook`, or `grid__write_sheet` on mock)."
 server = "grid"
 expected_output = "quote_summary.csv"
 
 [[steps]]
 id = "write_report"
-description = "Generate Markdown executive summary report referencing the spreadsheet."
+description = "Generate an executive summary report in WordCraft (`word__new_document` -> `word__type_text` / `word__insert_table` / `word__execute` -> `word__inspect_document` -> `word__save_document`, or `word__write_report` on mock)."
 server = "word"
 expected_output = "quote_report.md"

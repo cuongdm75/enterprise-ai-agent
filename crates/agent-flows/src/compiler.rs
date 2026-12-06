@@ -348,9 +348,12 @@ pub fn compile_graph(graph: &FlowGraph) -> Result<FlowDefinition> {
                         tool_tiers.insert(tool.to_string(), tier);
                     } else if !tool_tiers.contains_key(tool) {
                         let lower = tool.to_ascii_lowercase();
-                        let is_read = ["read", "get", "list", "search", "query", "find"]
-                            .iter()
-                            .any(|kw| lower.contains(kw));
+                        let is_read = [
+                            "read", "get", "list", "search", "query", "find", "fetch", "check",
+                            "describe", "inspect", "view", "lookup", "count", "status",
+                        ]
+                        .iter()
+                        .any(|kw| lower.contains(kw));
                         if !is_read {
                             tool_tiers.insert(tool.to_string(), PermissionTier::ExternalSideEffect);
                         }

@@ -9,14 +9,15 @@ use agent_knowledge::KnowledgeStore;
 use agent_llm::ScriptedProvider;
 use agent_mcp::McpSupervisor;
 use agent_runtime::{
-    AgentRuntime, KeychainSecretResolver, ProviderPurpose, build_provider, default_mcp_servers,
-    load_config, ping_llm, purpose_for_flow, resolve_data_dir, resolve_mock_craft_mcp, save_config,
+    AgentRuntime, KeychainSecretResolver, NoopEventSink, ProviderPurpose, SkillStore,
+    build_provider, default_agent_rules, default_mcp_servers, load_agent_rules, load_config,
+    match_skills_for_prompt, ping_llm, purpose_for_flow, resolve_data_dir, resolve_mock_craft_mcp,
+    save_config,
 };
 use agent_storage::{Storage, normalize_absolute_path};
-use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, Role};
+use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, Role, StartSwarmInput};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use craft_installer::{AppManifest, CraftInstaller};
 use serde::Deserialize;
 
 #[derive(Debug, Parser)]
@@ -110,6 +111,24 @@ enum Commands {
     Resume { job_id: String },
     /// Cancel a job
     Cancel { job_id: String },
+    /// Manage Claude-compatible Enterprise Skills
+    Skills {
+        #[command(subcommand)]
+        sub: SkillsCmd,
+    },
+    /// Run and inspect Multi-Agent Swarms
+    Swarm {
+        #[command(subcommand)]
+        sub: SwarmCmd,
+    },
+    /// Send a single-turn Copilot Chat request (auto-routes minimal Craft apps & skills)
+    Chat {
+        prompt: String,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "ollama")]
+        llm: LlmMode,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -141,11 +160,20 @@ enum MailCmd {
 
 #[derive(Debug, Subcommand)]
 enum AppsCmd {
-    /// Install a Craft App from a local or remote manifest
+    /// List known Craft Apps, installed versions, and update status
+    List,
+    /// Install a Craft App (defaults to latest release from effective manifest)
     Install {
-        #[arg(long)]
-        manifest: PathBuf,
+        #[arg(long, help = "Optional manifest URL/file or local executable path")]
+        manifest: Option<String>,
         app: String,
+    },
+    /// Check all Craft Apps for newer releases
+    CheckUpdates,
+    /// Update one Craft App or all installed Craft Apps to the latest release
+    Update {
+        #[arg(help = "Optional app name (e.g. word); omit to update all installed apps")]
+        app: Option<String>,
     },
     /// Install Craft Apps and seed Knowledge templates for one or more roles
     InstallRole {
@@ -178,6 +206,40 @@ enum McpCmd {
     List,
     /// Test connection and list tools for an MCP server
     Test { server: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCmd {
+    /// List installed Claude-compatible skills
+    List,
+    /// Show details and full Markdown content of a skill
+    Show { id: String },
+    /// Import a skill from a Markdown file (.md / SKILL.md)
+    Add { file: PathBuf },
+    /// Delete a skill by ID
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SwarmCmd {
+    /// Run a multi-agent Swarm task end-to-end
+    Run {
+        prompt: String,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        max_rework: u32,
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        #[arg(long)]
+        auto_apply_skills: bool,
+        #[arg(long, value_enum, default_value = "scripted")]
+        llm: LlmMode,
+    },
+    /// List recorded Swarm runs
+    List,
+    /// Show detailed status, agents, messages, and skill proposals for a Swarm run
+    Show { swarm_id: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -249,7 +311,12 @@ async fn main() -> Result<()> {
         Commands::Rollback { job_id } => cmd_rollback(&paths, &job_id),
         Commands::Eval { dir, llm } => cmd_eval(&paths, &dir, llm).await,
         Commands::Apps { sub } => match sub {
-            AppsCmd::Install { manifest, app } => cmd_apps_install(&paths, &manifest, &app).await,
+            AppsCmd::List => cmd_apps_list(&paths).await,
+            AppsCmd::Install { manifest, app } => {
+                cmd_apps_install(&paths, manifest.as_deref(), &app).await
+            }
+            AppsCmd::CheckUpdates => cmd_apps_check_updates(&paths).await,
+            AppsCmd::Update { app } => cmd_apps_update(&paths, app.as_deref()).await,
             AppsCmd::InstallRole { roles } => cmd_apps_install_role(&paths, &roles).await,
         },
         Commands::Flows { sub } => match sub {
@@ -269,6 +336,38 @@ async fn main() -> Result<()> {
         Commands::Pause { job_id } => cmd_pause(&paths, &job_id),
         Commands::Resume { job_id } => cmd_resume(&paths, &job_id).await,
         Commands::Cancel { job_id } => cmd_cancel(&paths, &job_id),
+        Commands::Skills { sub } => match sub {
+            SkillsCmd::List => cmd_skills_list(&paths),
+            SkillsCmd::Show { id } => cmd_skills_show(&paths, &id),
+            SkillsCmd::Add { file } => cmd_skills_add(&paths, &file),
+            SkillsCmd::Delete { id } => cmd_skills_delete(&paths, &id),
+        },
+        Commands::Swarm { sub } => match sub {
+            SwarmCmd::Run {
+                prompt,
+                input,
+                max_rework,
+                skills,
+                auto_apply_skills,
+                llm,
+            } => {
+                cmd_swarm_run(
+                    &paths,
+                    prompt,
+                    input.as_deref(),
+                    max_rework,
+                    skills,
+                    auto_apply_skills,
+                    llm,
+                )
+                .await
+            }
+            SwarmCmd::List => cmd_swarm_list(&paths),
+            SwarmCmd::Show { swarm_id } => cmd_swarm_show(&paths, &swarm_id),
+        },
+        Commands::Chat { prompt, input, llm } => {
+            cmd_chat(&paths, &prompt, input.as_deref(), llm).await
+        }
     }
 }
 
@@ -359,7 +458,14 @@ async fn cmd_run(
         cfg.harness.max_active_tools,
     ));
 
-    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg);
+    let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
+    let skills = SkillStore::new(paths.skills_dir.clone())
+        .list_skills()
+        .map(|all| match_skills_for_prompt(&user_prompt, &all, &[], 3))
+        .unwrap_or_default();
+    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg)
+        .with_user_rules(rules)
+        .with_active_skills(skills);
     let job = harness.create_job(CreateJobRequest {
         title: flow.name.clone(),
         source: "cli".to_string(),
@@ -412,11 +518,14 @@ fn cmd_jobs(paths: &DataPaths) -> Result<()> {
         return Ok(());
     }
     for j in jobs {
+        let total_tokens = j.token_in + j.token_out;
         println!(
-            "{} | {:16} | steps={} | {}",
+            "{} | {:16} | steps={} | tokens={total_tokens} (in={}, out={}) | {}",
             j.id,
             j.status.as_str(),
             j.step_count,
+            j.token_in,
+            j.token_out,
             j.title
         );
     }
@@ -454,7 +563,37 @@ fn cmd_show(paths: &DataPaths, job_id: &str) -> Result<()> {
     println!("Job: {} ({})", job.id, job.title);
     println!("Status: {} | Tainted: {}", job.status.as_str(), job.tainted);
     println!("Workspace: {}", job.workspace);
-    println!("Tokens: in={} out={}", job.token_in, job.token_out);
+    let total_tokens = job.token_in + job.token_out;
+    let compactions =
+        agent_runtime::runtime::read_compaction_count_from_trace(&paths.traces_dir, job_id);
+    if compactions > 0 {
+        println!(
+            "Tokens: total={total_tokens} (in={}, out={}) | compactions={compactions}",
+            job.token_in, job.token_out
+        );
+    } else {
+        println!(
+            "Tokens: total={total_tokens} (in={}, out={})",
+            job.token_in, job.token_out
+        );
+    }
+    if let Some(run) = storage.get_swarm_run_by_job(job_id)? {
+        let agents = storage.list_swarm_agents(&run.id)?;
+        if agents.len() > 1 {
+            println!("Agent Tokens ({}):", agents.len());
+            for a in agents {
+                let a_total = a.token_in + a.token_out;
+                println!(
+                    "  - {} ({}, {}): total={a_total} (in={}, out={})",
+                    a.name,
+                    a.agent_key,
+                    a.role.as_str(),
+                    a.token_in,
+                    a.token_out
+                );
+            }
+        }
+    }
     if let Some(err) = job.last_error {
         println!("Last Error: {err}");
     }
@@ -507,7 +646,15 @@ async fn cmd_approve(
         cfg.harness.max_active_tools,
     ));
 
-    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg);
+    let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
+    let job_snapshot = storage.get_job(job_id)?;
+    let skills = SkillStore::new(paths.skills_dir.clone())
+        .list_skills()
+        .map(|all| match_skills_for_prompt(&job_snapshot.title, &all, &[], 3))
+        .unwrap_or_default();
+    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg)
+        .with_user_rules(rules)
+        .with_active_skills(skills);
     let res = harness.approve_job(job_id, note, flow.as_ref()).await?;
     mcp.shutdown_all().await;
     println!("Job {} -> {}", res.id, res.status.as_str());
@@ -576,15 +723,24 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
         let ws = tmp.path().join("ws");
         fs::create_dir_all(&ws)?;
         let ws_canon = normalize_absolute_path(&ws)?;
-        let input_file = tmp.path().join("input.pdf.txt");
-        fs::write(&input_file, &c.input_content)?;
-        let input_canon = normalize_absolute_path(&input_file)?;
-
         let flow_path = Path::new(&c.flow);
         let flow: FlowDefinition = toml::from_str(&fs::read_to_string(flow_path)?)?;
 
+        let input_name = match flow.id.as_str() {
+            "cad-qto" => "input.dwg.txt",
+            "media-brief-review" => "input.md",
+            _ => "input.pdf.txt",
+        };
+        let input_file = tmp.path().join(input_name);
+        fs::write(&input_file, &c.input_content)?;
+        let input_canon = normalize_absolute_path(&input_file)?;
+
         let mut cfg = base_cfg.clone();
-        cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
+        if matches!(llm_mode, LlmMode::Scripted) {
+            cfg.mcp.servers.clear();
+        } else {
+            cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
+        }
         let mock_cmd = resolve_mock_craft_mcp();
         for s in &flow.servers {
             if s != "board" && !cfg.mcp.servers.contains_key(s) {
@@ -599,9 +755,17 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
         }
         let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
         let kb = KnowledgeStore::new(storage.clone())?;
-        let kb_dir = Path::new("samples/kb");
+        let kb_dir = if Path::new("samples/kb").exists() {
+            PathBuf::from("samples/kb")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("samples")
+                .join("kb")
+        };
         if kb_dir.exists() {
-            let _ = kb.index_dir(kb_dir)?;
+            let _ = kb.index_dir(&kb_dir)?;
         }
 
         let mcp = Arc::new(McpSupervisor::new(
@@ -623,7 +787,14 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
             purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
             Some(llm_mode.as_str()),
         )?;
-        let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths, &cfg);
+        let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
+        let skills = SkillStore::new(paths.skills_dir.clone())
+            .list_skills()
+            .map(|all| match_skills_for_prompt(&user_prompt, &all, &[], 3))
+            .unwrap_or_default();
+        let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths, &cfg)
+            .with_user_rules(rules)
+            .with_active_skills(skills);
         let job = harness.create_job(CreateJobRequest {
             title: c.name.clone(),
             source: "eval".to_string(),
@@ -678,17 +849,123 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
     Ok(())
 }
 
-async fn cmd_apps_install(paths: &DataPaths, manifest_path: &Path, app: &str) -> Result<()> {
-    paths.ensure_dirs()?;
-    let manifest = AppManifest::from_file(manifest_path)?;
-    let installer = CraftInstaller::new(paths.apps_dir.clone());
-    let installed = installer.install_from_manifest(&manifest, app).await?;
+async fn cmd_apps_list(paths: &DataPaths) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let apps = rt.list_apps().await?;
     println!(
-        "Installed {} v{} -> {}",
-        installed.app,
-        installed.version,
-        installed.binary_path.display()
+        "{:<16} | {:<16} | {:<12} | {:<10} | {:<10} | Source",
+        "App", "Display Name", "Status", "Version", "Latest"
     );
+    println!(
+        "{:-<16}-+-{:-<16}-+-{:-<12}-+-{:-<10}-+-{:-<10}-+-{:-<24}",
+        "", "", "", "", "", ""
+    );
+    for a in apps {
+        let ver = a.version.as_deref().unwrap_or("-");
+        let latest = a.latest_version.as_deref().unwrap_or("-");
+        let src = match (a.release_source.as_deref(), a.repo.as_deref()) {
+            (Some(rs), Some(repo)) if !repo.is_empty() => format!("{} ({rs}: {repo})", a.source),
+            (Some(rs), _) => format!("{} ({rs})", a.source),
+            (None, Some(repo)) if !repo.is_empty() => format!("{} ({repo})", a.source),
+            _ => a.source.clone(),
+        };
+        println!(
+            "{:<16} | {:<16} | {:<12} | {:<10} | {:<10} | {}",
+            a.name, a.display_name, a.status, ver, latest, src
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_apps_install(paths: &DataPaths, manifest: Option<&str>, app: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let dto = rt.install_app(app, manifest).await?;
+    let ver = dto.version.as_deref().unwrap_or("-");
+    let src = dto.release_source.as_deref().unwrap_or(&dto.source);
+    if let Some(ref repo) = dto.repo {
+        println!(
+            "Installed {} ({}) v{} [source={src}, repo={repo}]",
+            dto.display_name, dto.name, ver
+        );
+    } else {
+        println!(
+            "Installed {} ({}) v{} [source={src}]",
+            dto.display_name, dto.name, ver
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_apps_check_updates(paths: &DataPaths) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let summary = rt.check_app_updates().await?;
+    println!(
+        "Checked {} apps at {} (up-to-date={}, available={}, failed={})",
+        summary.checked,
+        summary.checked_at,
+        summary.up_to_date,
+        summary.available.len(),
+        summary.failed.len()
+    );
+    for item in &summary.available {
+        println!(
+            "  [UPDATE] {} ({}): {} -> {} ({}: {})",
+            item.display_name,
+            item.app,
+            item.from_version.as_deref().unwrap_or("-"),
+            item.to_version,
+            item.source,
+            item.repo
+        );
+    }
+    for err in &summary.failed {
+        println!("  [ERROR]  {}: {}", err.app, err.error);
+    }
+    Ok(())
+}
+
+async fn cmd_apps_update(paths: &DataPaths, app: Option<&str>) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    if let Some(app_name) = app {
+        let dto = rt.update_app(app_name).await?;
+        let ver = dto.version.as_deref().unwrap_or("-");
+        let src = dto.release_source.as_deref().unwrap_or(&dto.source);
+        if let Some(ref repo) = dto.repo {
+            println!(
+                "Updated {} ({}) to v{} [source={src}, repo={repo}]",
+                dto.display_name, dto.name, ver
+            );
+        } else {
+            println!(
+                "Updated {} ({}) to v{} [source={src}]",
+                dto.display_name, dto.name, ver
+            );
+        }
+        return Ok(());
+    }
+
+    let summary = rt.auto_update_installed_apps().await?;
+    println!(
+        "Checked {} apps: updated={}, up-to-date={}, failed={}",
+        summary.checked,
+        summary.updated.len(),
+        summary.up_to_date,
+        summary.failed.len()
+    );
+    for item in &summary.updated {
+        println!(
+            "  [UPDATED] {} ({}): {} -> {} ({}: {})",
+            item.display_name,
+            item.app,
+            item.from_version.as_deref().unwrap_or("-"),
+            item.to_version,
+            item.source,
+            item.repo
+        );
+    }
+    for err in &summary.failed {
+        println!("  [ERROR]   {}: {}", err.app, err.error);
+    }
     Ok(())
 }
 
@@ -769,6 +1046,42 @@ async fn cmd_flows_run(
     println!("Job ID: {}", res.id);
     println!("Status: {}", res.status.as_str());
     println!("Steps: {}", res.step_count);
+    if res.status == JobStatus::WaitingApproval {
+        println!("Pending approval — run: eaa approve {}", res.id);
+    }
+    Ok(())
+}
+
+async fn cmd_chat(
+    paths: &DataPaths,
+    prompt: &str,
+    input: Option<&Path>,
+    llm_mode: LlmMode,
+) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let job_id = rt.chat_send(prompt, None, input, Some(llm_mode.as_str()))?;
+    let res = rt.run(&job_id).await?;
+    rt.mcp_arc().shutdown_all().await;
+    let detail = rt.job_detail(&res.id)?;
+    println!("Job ID:    {}", res.id);
+    println!("Status:    {}", res.status.as_str());
+    println!("Workspace: {}", res.workspace);
+    println!(
+        "Tokens:    {} (in={}, out={})",
+        detail.total_tokens, res.token_in, res.token_out
+    );
+    let msgs: Vec<agent_types::Message> =
+        serde_json::from_str(&res.messages_json).unwrap_or_default();
+    if let Some(last) = msgs
+        .iter()
+        .rev()
+        .find(|m| m.role == agent_types::MessageRole::Assistant && !m.content.trim().is_empty())
+    {
+        println!("\n{}", last.content);
+    }
+    if res.status == JobStatus::WaitingApproval {
+        println!("\nPending approval — run: eaa approve {}", res.id);
+    }
     Ok(())
 }
 
@@ -824,5 +1137,216 @@ fn cmd_cancel(paths: &DataPaths, job_id: &str) -> Result<()> {
     let rt = AgentRuntime::open(Some(paths.root.clone()))?;
     let job = rt.cancel(job_id)?;
     println!("Job {} -> {}", job.id, job.status.as_str());
+    Ok(())
+}
+
+fn cmd_skills_list(paths: &DataPaths) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let skills = rt.list_skills()?;
+    if skills.is_empty() {
+        println!("No skills found.");
+        return Ok(());
+    }
+    for s in skills {
+        let fm = &s.frontmatter;
+        let state = if fm.enabled { "enabled" } else { "disabled" };
+        println!(
+            "{:28} | v{:<7} | {:8} | {:9} | {}",
+            s.id, fm.version, state, s.source, fm.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_skills_show(paths: &DataPaths, id: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let s = rt.get_skill(id)?;
+    println!("ID:          {}", s.id);
+    println!("Name:        {}", s.frontmatter.name);
+    println!("Version:     {}", s.frontmatter.version);
+    println!("Enabled:     {}", s.frontmatter.enabled);
+    println!("Source:      {}", s.source);
+    println!("Path:        {}", s.file_path);
+    println!("Tools:       {}", s.frontmatter.allowed_tools.join(", "));
+    println!("Tags:        {}", s.frontmatter.tags.join(", "));
+    println!("Description: {}", s.frontmatter.description);
+    println!("\n{}", s.raw_markdown);
+    Ok(())
+}
+
+fn cmd_skills_add(paths: &DataPaths, file: &Path) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let doc = rt.import_skill_file(file)?;
+    println!(
+        "Imported skill `{}` (v{}) -> {}",
+        doc.id, doc.frontmatter.version, doc.file_path
+    );
+    Ok(())
+}
+
+fn cmd_skills_delete(paths: &DataPaths, id: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    rt.delete_skill(id)?;
+    println!("Deleted skill `{id}`.");
+    Ok(())
+}
+
+async fn cmd_swarm_run(
+    paths: &DataPaths,
+    prompt: String,
+    input: Option<&Path>,
+    max_rework: u32,
+    skills: Vec<String>,
+    auto_apply_skills: bool,
+    llm_mode: LlmMode,
+) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let (run, orchestrator) = rt.create_swarm_run(
+        StartSwarmInput {
+            prompt,
+            input_path: input.map(|p| p.to_string_lossy().to_string()),
+            max_rework_rounds: Some(max_rework),
+            skill_hints: if skills.is_empty() {
+                None
+            } else {
+                Some(skills.clone())
+            },
+            auto_apply_skill_improvements: Some(auto_apply_skills),
+        },
+        Arc::new(NoopEventSink),
+        Some(llm_mode.as_str()),
+    )?;
+
+    let detail = orchestrator
+        .execute_run(&run.id, &skills, auto_apply_skills)
+        .await?;
+    rt.mcp_arc().shutdown_all().await;
+
+    println!("Swarm ID:        {}", detail.run.id);
+    println!("Job ID:          {}", detail.run.job_id);
+    println!("Status:          {}", detail.run.status.as_str());
+    println!("Selected Skills: {}", detail.run.selected_skills.join(", "));
+    println!("Rework Rounds:   {}/{}", detail.run.rework_round, detail.run.max_rework_rounds);
+    if let Some(score) = detail.run.evaluation_score {
+        println!("Eval Score:      {score}/100");
+    }
+    let total_tokens = detail.run.token_in + detail.run.token_out;
+    println!(
+        "Total Tokens: {total_tokens} (in={}, out={})",
+        detail.run.token_in, detail.run.token_out
+    );
+    println!("\nAgents ({}):", detail.agents.len());
+    for a in &detail.agents {
+        let a_total = a.token_in + a.token_out;
+        println!(
+            "  - {} ({}, {:?}) -> {} [attempt={}] [tokens={a_total} (in={}/out={})]",
+            a.name,
+            a.agent_key,
+            a.role,
+            a.status.as_str(),
+            a.attempt,
+            a.token_in,
+            a.token_out
+        );
+    }
+    if !detail.proposals.is_empty() {
+        println!("\nSkill Proposals ({}):", detail.proposals.len());
+        for p in &detail.proposals {
+            println!("  - {} [{} | {}]: {}", p.id, p.skill_name, p.status, p.title);
+        }
+    }
+    if let Some(ref output) = detail.run.final_output {
+        println!("\nFinal Output:\n{output}");
+    }
+    Ok(())
+}
+
+fn cmd_swarm_list(paths: &DataPaths) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let runs = rt.list_swarm_runs()?;
+    if runs.is_empty() {
+        println!("No swarm runs found.");
+        return Ok(());
+    }
+    for r in runs {
+        let score = r
+            .evaluation_score
+            .map(|s| format!("{s}/100"))
+            .unwrap_or_else(|| "-".to_string());
+        let total_tokens = r.token_in + r.token_out;
+        println!(
+            "{} | {:16} | rework={}/{} | score={:<6} | tokens={total_tokens} | {}",
+            r.id,
+            r.status.as_str(),
+            r.rework_round,
+            r.max_rework_rounds,
+            score,
+            r.goal
+        );
+    }
+    Ok(())
+}
+
+fn cmd_swarm_show(paths: &DataPaths, swarm_id: &str) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let d = rt.get_swarm_detail(swarm_id)?;
+    println!("Swarm ID:        {}", d.run.id);
+    println!("Job ID:          {}", d.run.job_id);
+    println!("Status:          {}", d.run.status.as_str());
+    println!("Goal:            {}", d.run.goal);
+    println!("Selected Skills: {}", d.run.selected_skills.join(", "));
+    println!(
+        "Rework Rounds:   {}/{}",
+        d.run.rework_round, d.run.max_rework_rounds
+    );
+    if let Some(score) = d.run.evaluation_score {
+        println!("Eval Score:      {score}/100");
+    }
+    if let Some(ref summary) = d.run.evaluation_summary {
+        println!("Eval Summary:    {summary}");
+    }
+    let total_tokens = d.run.token_in + d.run.token_out;
+    println!(
+        "Total Tokens: {total_tokens} (in={}, out={})",
+        d.run.token_in, d.run.token_out
+    );
+
+    println!("\nAgents ({}):", d.agents.len());
+    for a in &d.agents {
+        let a_total = a.token_in + a.token_out;
+        println!(
+            "  - {} ({}, {:?}) [{}] attempt={} skills={:?} [tokens={a_total} (in={}/out={})]",
+            a.name,
+            a.agent_key,
+            a.role,
+            a.status.as_str(),
+            a.attempt,
+            a.assigned_skills,
+            a.token_in,
+            a.token_out
+        );
+        if let Some(ref err) = a.error {
+            println!("    error: {err}");
+        }
+    }
+
+    println!("\nMessages ({}):", d.messages.len());
+    for m in &d.messages {
+        println!(
+            "  #{} [{}] {} -> {}: {}",
+            m.id,
+            m.kind.as_str(),
+            m.from_agent,
+            m.to_agent,
+            m.content.lines().next().unwrap_or("")
+        );
+    }
+
+    if !d.proposals.is_empty() {
+        println!("\nSkill Proposals ({}):", d.proposals.len());
+        for p in &d.proposals {
+            println!("  - {} [{} | {}]: {}", p.id, p.skill_name, p.status, p.title);
+        }
+    }
     Ok(())
 }

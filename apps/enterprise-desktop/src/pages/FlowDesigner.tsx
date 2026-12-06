@@ -5,6 +5,7 @@ import { api, BusinessMcpDto, FlowEdge, FlowGraph, FlowNode, FlowNodeKind } from
 interface Props {
   initialFlowId?: string | null;
   onFlowStarted?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const PALETTE: {
@@ -77,13 +78,22 @@ function nodeColor(kind: FlowNodeKind): string {
   return PALETTE.find((p) => p.kind === kind)?.color ?? "#475569";
 }
 
-export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
+export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChange }: Props) {
   const [flows, setFlows] = useState<FlowGraph[]>([]);
   const [active, setActive] = useState<FlowGraph | null>(null);
+  const [dirty, setDirty] = useState(false);
   const [bizMcps, setBizMcps] = useState<BusinessMcpDto[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [connectFromId, setConnectFromId] = useState<string | null>(null);
+  const [connectTargetSelect, setConnectTargetSelect] = useState<string>("");
+  const [connectDrag, setConnectDrag] = useState<{
+    sourceId: string;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ioModal, setIoModal] = useState<{ mode: "export" | "import"; text: string } | null>(
@@ -97,36 +107,102 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
     origX: number;
     origY: number;
   } | null>(null);
+  const connectDragRef = useRef<{
+    sourceId: string;
+    x1: number;
+    y1: number;
+    startClientX: number;
+    startClientY: number;
+    moved: boolean;
+  } | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
-
-  const loadAll = useCallback(
-    async (preferId?: string | null) => {
-      try {
-        const [list, mcps] = await Promise.all([api.listFlows(), api.listBusinessMcps()]);
-        setFlows(list);
-        setBizMcps(mcps);
-        const targetId = preferId ?? active?.id;
-        const found = list.find((f) => f.id === targetId) ?? list[0] ?? null;
-        if (found) {
-          setActive(structuredClone(found));
-        }
-      } catch (e) {
-        setError(String(e));
-      }
-    },
-    [active?.id],
-  );
+  const activeIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    loadAll(initialFlowId);
-  }, [initialFlowId]);
+    activeIdRef.current = active?.id ?? null;
+  }, [active?.id]);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  const connectEdge = useCallback((sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    let createdEdgeId: string | null = null;
+    let edgeLabelMsg: string | null = null;
+    setActive((prev) => {
+      if (!prev) return prev;
+      const exists = prev.edges.some(
+        (ed) => ed.source === sourceId && ed.target === targetId,
+      );
+      if (exists) return prev;
+      const edge: FlowEdge = {
+        id: `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        source: sourceId,
+        target: targetId,
+        condition: null,
+      };
+      const srcLabel = prev.nodes.find((n) => n.id === sourceId)?.label ?? sourceId;
+      const dstLabel = prev.nodes.find((n) => n.id === targetId)?.label ?? targetId;
+      createdEdgeId = edge.id;
+      edgeLabelMsg = `Đã nối "${srcLabel}" → "${dstLabel}".`;
+      return { ...prev, edges: [...prev.edges, edge] };
+    });
+    if (createdEdgeId) {
+      setStatusMsg(edgeLabelMsg);
+      setSelectedEdgeId(createdEdgeId);
+      setSelectedNodeId(null);
+      setDirty(true);
+    }
+    setConnectFromId(null);
+  }, []);
+
+  const loadAll = useCallback(async (preferId?: string | null) => {
+    try {
+      const [list, mcps] = await Promise.all([api.listFlows(), api.listBusinessMcps()]);
+      setFlows(list);
+      setBizMcps(mcps);
+      const targetId = preferId ?? activeIdRef.current;
+      const found = list.find((f) => f.id === targetId) ?? list[0] ?? null;
+      if (found) {
+        setActive(structuredClone(found));
+        setDirty(false);
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll(initialFlowId);
+  }, [initialFlowId, loadAll]);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
+      const cd = connectDragRef.current;
+      if (cd && canvasRef.current) {
+        const dist = Math.hypot(e.clientX - cd.startClientX, e.clientY - cd.startClientY);
+        if (dist > 5) {
+          cd.moved = true;
+        }
+        const rect = canvasRef.current.getBoundingClientRect();
+        const x2 = e.clientX - rect.left + canvasRef.current.scrollLeft;
+        const y2 = e.clientY - rect.top + canvasRef.current.scrollTop;
+        setConnectDrag({
+          sourceId: cd.sourceId,
+          x1: cd.x1,
+          y1: cd.y1,
+          x2,
+          y2,
+        });
+        return;
+      }
+
       const d = dragRef.current;
       if (!d) return;
       const dx = e.clientX - d.startX;
       const dy = e.clientY - d.startY;
+      setDirty(true);
       setActive((prev) => {
         if (!prev) return prev;
         return {
@@ -143,32 +219,102 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
         };
       });
     };
-    const onUp = () => {
+
+    const onUp = (e: PointerEvent) => {
       dragRef.current = null;
+
+      const cd = connectDragRef.current;
+      if (!cd) return;
+      connectDragRef.current = null;
+      setConnectDrag(null);
+
+      if (cd.moved) {
+        const els = document.elementsFromPoint(e.clientX, e.clientY);
+        let targetId: string | null = null;
+        for (const el of els) {
+          const portAttr = el.getAttribute("data-port-in");
+          if (portAttr && portAttr !== cd.sourceId) {
+            targetId = portAttr;
+            break;
+          }
+          const nodeAttr = el.getAttribute("data-node-id");
+          if (nodeAttr && nodeAttr !== cd.sourceId) {
+            targetId = nodeAttr;
+            break;
+          }
+        }
+        if (targetId) {
+          connectEdge(cd.sourceId, targetId);
+        }
+      } else {
+        setConnectFromId((prev) => (prev === cd.sourceId ? null : cd.sourceId));
+      }
     };
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, []);
+  }, [connectEdge]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (selectedEdgeId) {
+        setActive((prev) =>
+          prev
+            ? { ...prev, edges: prev.edges.filter((ed) => ed.id !== selectedEdgeId) }
+            : prev,
+        );
+        setSelectedEdgeId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedEdgeId]);
 
   const addNode = (kind: FlowNodeKind, x?: number, y?: number) => {
     if (!active) return;
     const spec = PALETTE.find((p) => p.kind === kind)!;
-    const idx = active.nodes.length + 1;
+    const idx = active.nodes.length;
+    let nx = x;
+    let ny = y;
+    if (nx === undefined || ny === undefined) {
+      const col = idx % 4;
+      const row = Math.floor(idx / 4);
+      let candidateX = 60 + col * 236;
+      let candidateY = 80 + row * 124;
+      // Nudge forward if another node occupies a nearby slot so clicked nodes never stack.
+      for (let guard = 0; guard < 12; guard += 1) {
+        const collides = active.nodes.some(
+          (n) => Math.abs(n.x - candidateX) < 160 && Math.abs(n.y - candidateY) < 80,
+        );
+        if (!collides) break;
+        candidateX += 236;
+        if (candidateX > 820) {
+          candidateX = 60;
+          candidateY += 124;
+        }
+      }
+      nx = candidateX;
+      ny = candidateY;
+    }
     const newNode: FlowNode = {
-      id: `${kind}_${Date.now().toString(36)}_${idx}`,
+      id: `${kind}_${Date.now().toString(36)}_${idx + 1}`,
       kind,
       label: spec.defaultLabel,
-      x: x ?? 60 + ((idx * 45) % 480),
-      y: y ?? 80 + ((idx * 35) % 260),
+      x: nx,
+      y: ny,
       config: structuredClone(spec.defaultConfig),
     };
     setActive({ ...active, nodes: [...active.nodes, newNode] });
     setSelectedNodeId(newNode.id);
     setSelectedEdgeId(null);
+    setDirty(true);
   };
 
   const handleCanvasDrop = (e: React.DragEvent) => {
@@ -176,33 +322,44 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
     const kind = e.dataTransfer.getData("application/x-flow-node-kind") as FlowNodeKind;
     if (!kind || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
-    const x = Math.max(12, Math.round(e.clientX - rect.left + canvasRef.current.scrollLeft - NODE_W / 2));
-    const y = Math.max(12, Math.round(e.clientY - rect.top + canvasRef.current.scrollTop - NODE_H / 2));
+    const x = Math.max(
+      12,
+      Math.round(e.clientX - rect.left + canvasRef.current.scrollLeft - NODE_W / 2),
+    );
+    const y = Math.max(
+      12,
+      Math.round(e.clientY - rect.top + canvasRef.current.scrollTop - NODE_H / 2),
+    );
     addNode(kind, x, y);
   };
 
-  const handlePortClick = (nodeId: string, port: "in" | "out", e: React.MouseEvent) => {
+  const handleInPortClick = (nodeId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!active) return;
-    if (port === "out") {
-      setConnectFromId(connectFromId === nodeId ? null : nodeId);
-      return;
+    if (connectFromId && connectFromId !== nodeId) {
+      connectEdge(connectFromId, nodeId);
     }
-    if (port === "in" && connectFromId && connectFromId !== nodeId) {
-      const exists = active.edges.some(
-        (ed) => ed.source === connectFromId && ed.target === nodeId,
-      );
-      if (!exists) {
-        const edge: FlowEdge = {
-          id: `edge_${Date.now().toString(36)}`,
-          source: connectFromId,
-          target: nodeId,
-          condition: null,
-        };
-        setActive({ ...active, edges: [...active.edges, edge] });
-      }
-      setConnectFromId(null);
-    }
+  };
+
+  const handleOutPortPointerDown = (node: FlowNode, e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const x1 = node.x + NODE_W;
+    const y1 = node.y + NODE_H / 2;
+    connectDragRef.current = {
+      sourceId: node.id,
+      x1,
+      y1,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      moved: false,
+    };
+    setConnectDrag({
+      sourceId: node.id,
+      x1,
+      y1,
+      x2: x1,
+      y2: y1,
+    });
   };
 
   const handleSave = async () => {
@@ -211,6 +368,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
     setStatusMsg(null);
     try {
       await api.saveFlow(active);
+      setDirty(false);
       setStatusMsg(`Đã lưu và kiểm tra DAG thành công (${active.name}).`);
       await loadAll(active.id);
     } catch (e) {
@@ -241,6 +399,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
     setActive(blank);
     setSelectedNodeId("start_1");
     setSelectedEdgeId(null);
+    setConnectFromId(null);
     setError(null);
     setStatusMsg("Đã tạo bản nháp luồng mới — hãy thêm node và bấm Lưu.");
   };
@@ -262,11 +421,27 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
     setError(null);
     try {
       await api.saveFlow(active);
+      setDirty(false);
+      const triggerNode = active.nodes.find((n) => n.kind === "trigger");
+      const triggerType = String(triggerNode?.config?.trigger_type ?? "");
+      const triggerExts = Array.isArray(triggerNode?.config?.extensions)
+        ? (triggerNode!.config.extensions as unknown[]).map((x) => String(x)).filter(Boolean)
+        : [];
+      const needsFile =
+        active.id === "pdf-grid-word" ||
+        active.id === "cad-qto" ||
+        active.id === "media-brief-review" ||
+        triggerType === "file_watcher" ||
+        triggerExts.length > 0;
       let inputPath: string | undefined;
-      if (active.id === "pdf-grid-word") {
+      if (needsFile) {
+        const extensions =
+          triggerExts.length > 0
+            ? triggerExts
+            : ["pdf", "txt", "csv", "dxf", "dwg", "md", "docx", "xlsx"];
         const picked = await open({
           multiple: false,
-          filters: [{ name: "PDF / Text", extensions: ["pdf", "txt", "csv"] }],
+          filters: [{ name: "Tài liệu / Dữ liệu đầu vào", extensions }],
         });
         if (typeof picked !== "string") return;
         inputPath = picked;
@@ -293,14 +468,20 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
 
   const handleSaveExportFile = async () => {
     if (!ioModal || !active) return;
+    setError(null);
     const ext = ioModal.text.trimStart().startsWith("{") ? "json" : "yaml";
     const dest = await save({
       defaultPath: `${active.id}.${ext}`,
       filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
     });
     if (dest) {
-      await navigator.clipboard?.writeText(ioModal.text).catch(() => {});
-      setStatusMsg(`Đã sao chép nội dung Flow (${ext.toUpperCase()}).`);
+      try {
+        await api.writeFlowExportFile(dest, ioModal.text);
+        await navigator.clipboard?.writeText(ioModal.text).catch(() => {});
+        setStatusMsg(`Đã lưu Flow ra tệp: ${dest}`);
+      } catch (e) {
+        setError(String(e));
+      }
     }
   };
 
@@ -319,9 +500,21 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
 
   const selectedNode = active?.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const selectedEdge = active?.edges.find((e) => e.id === selectedEdgeId) ?? null;
+  const availableTargets =
+    active && selectedNode ? active.nodes.filter((n) => n.id !== selectedNode.id) : [];
+
+  const svgWidth = Math.max(
+    1600,
+    ...(active?.nodes.map((n) => n.x + NODE_W + 140) ?? [1600]),
+  );
+  const svgHeight = Math.max(
+    900,
+    ...(active?.nodes.map((n) => n.y + NODE_H + 140) ?? [900]),
+  );
 
   const updateSelectedNode = (patch: Partial<FlowNode>) => {
     if (!active || !selectedNode) return;
+    setDirty(true);
     setActive({
       ...active,
       nodes: active.nodes.map((n) => (n.id === selectedNode.id ? { ...n, ...patch } : n)),
@@ -347,6 +540,23 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
     setSelectedNodeId(null);
   };
 
+  const renderPreviewCurve = () => {
+    if (!connectDrag) return null;
+    const { x1, y1, x2, y2 } = connectDrag;
+    const cx = Math.max(40, Math.abs(x2 - x1) * 0.5);
+    const d = `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2} ${y2}`;
+    return (
+      <path
+        d={d}
+        fill="none"
+        stroke="#2563eb"
+        strokeWidth={2.5}
+        strokeDasharray="6 4"
+        markerEnd="url(#flow-arrow)"
+      />
+    );
+  };
+
   return (
     <div>
       <div className="page-header">
@@ -361,6 +571,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
                 setActive(structuredClone(found));
                 setSelectedNodeId(null);
                 setSelectedEdgeId(null);
+                setConnectFromId(null);
               }
             }}
           >
@@ -413,13 +624,13 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
             </div>
           ))}
           <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 10 }}>
-            <strong>Nối dây:</strong> Bấm chấm tròn phải (●) của node nguồn, rồi bấm chấm trái (○)
-            của node đích.
+            <strong>Nối dây:</strong> Kéo từ chấm phải (●) của node nguồn sang node đích, hoặc bấm
+            chấm phải (●) rồi bấm vào cổng vào (○) / node đích.
           </div>
           {connectFromId && (
             <div className="warn-box" style={{ marginTop: 8, fontSize: 12 }}>
-              Đang nối từ <code>{connectFromId}</code> — chọn cổng vào (○) đích hoặc bấm lại để
-              hủy.
+              Đang nối từ <code>{connectFromId}</code> — bấm cổng vào (○) hoặc thân node đích, hoặc
+              bấm lại để hủy.
             </div>
           )}
         </div>
@@ -436,7 +647,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
             setConnectFromId(null);
           }}
         >
-          <svg className="flow-edges-svg" width="1600" height="900">
+          <svg className="flow-edges-svg" width={svgWidth} height={svgHeight}>
             <defs>
               <marker
                 id="flow-arrow"
@@ -474,9 +685,17 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
                   <path
                     d={pathD}
                     fill="none"
+                    stroke="transparent"
+                    strokeWidth={14}
+                    style={{ pointerEvents: "stroke" }}
+                  />
+                  <path
+                    d={pathD}
+                    fill="none"
                     stroke={isSel ? "#2563eb" : "#64748b"}
                     strokeWidth={isSel ? 3 : 2}
                     markerEnd="url(#flow-arrow)"
+                    style={{ pointerEvents: "stroke" }}
                   />
                   {ed.condition && (
                     <text
@@ -492,21 +711,30 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
                 </g>
               );
             })}
+            {renderPreviewCurve()}
           </svg>
 
           {active?.nodes.map((node) => {
             const color = nodeColor(node.kind);
             const isSel = selectedNodeId === node.id;
+            const isConnectTarget = Boolean(connectFromId && connectFromId !== node.id);
             return (
               <div
                 key={node.id}
+                data-node-id={node.id}
                 className={`flow-node ${isSel ? "selected" : ""}`}
                 style={{ left: node.x, top: node.y, width: NODE_W, minHeight: NODE_H }}
                 onPointerDown={(e) => {
                   if ((e.target as HTMLElement).classList.contains("flow-port")) return;
+                  if (connectFromId && connectFromId !== node.id) {
+                    e.stopPropagation();
+                    connectEdge(connectFromId, node.id);
+                    return;
+                  }
                   e.stopPropagation();
                   setSelectedNodeId(node.id);
                   setSelectedEdgeId(null);
+                  setConnectTargetSelect("");
                   dragRef.current = {
                     nodeId: node.id,
                     startX: e.clientX,
@@ -528,14 +756,17 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
                   )}
                 </div>
                 <div
-                  className="flow-port in"
+                  data-port-in={node.id}
+                  className={`flow-port in ${isConnectTarget ? "connect-target" : ""}`}
                   title="Cổng vào"
-                  onClick={(e) => handlePortClick(node.id, "in", e)}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => handleInPortClick(node.id, e)}
                 />
                 <div
                   className={`flow-port out ${connectFromId === node.id ? "active" : ""}`}
-                  title="Bấm để nối tới node tiếp theo"
-                  onClick={(e) => handlePortClick(node.id, "out", e)}
+                  title="Kéo hoặc bấm để nối tới node tiếp theo"
+                  onPointerDown={(e) => handleOutPortPointerDown(node, e)}
+                  onClick={(e) => e.stopPropagation()}
                 />
               </div>
             );
@@ -563,6 +794,36 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
                   onChange={(e) => updateNodeConfig("description", e.target.value)}
                 />
               </div>
+
+              {availableTargets.length > 0 && (
+                <div className="form-field">
+                  <label>Nối nhanh tới Node</label>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <select
+                      value={connectTargetSelect}
+                      onChange={(e) => setConnectTargetSelect(e.target.value)}
+                    >
+                      <option value="">-- Chọn node đích --</option>
+                      {availableTargets.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label} ({t.id})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      disabled={!connectTargetSelect}
+                      onClick={() => {
+                        if (connectTargetSelect) {
+                          connectEdge(selectedNode.id, connectTargetSelect);
+                          setConnectTargetSelect("");
+                        }
+                      }}
+                    >
+                      Nối
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {selectedNode.kind === "trigger" && (
                 <>
@@ -776,9 +1037,15 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted }: Props) {
 
       {ioModal && (
         <div className="palette-backdrop" onClick={() => setIoModal(null)}>
-          <div className="palette-box" style={{ width: "min(680px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+          <div
+            className="palette-box"
+            style={{ width: "min(680px, 94vw)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div style={{ fontWeight: 700, marginBottom: 8 }}>
-              {ioModal.mode === "export" ? "Export Flow (JSON / YAML)" : "Import Flow (Dán JSON hoặc YAML)"}
+              {ioModal.mode === "export"
+                ? "Export Flow (JSON / YAML)"
+                : "Import Flow (Dán JSON hoặc YAML)"}
             </div>
             <textarea
               rows={14}

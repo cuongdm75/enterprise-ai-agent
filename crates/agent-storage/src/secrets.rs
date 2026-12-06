@@ -16,10 +16,20 @@ pub fn set_secret(key: &str, value: &str) -> Result<(), SecretError> {
 }
 
 pub fn get_secret(key: &str) -> Option<String> {
-    let entry = Entry::new(SERVICE_NAME, key).ok()?;
+    let entry = match Entry::new(SERVICE_NAME, key) {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::warn!(key = %key, error = %err, "failed to create keyring entry");
+            return None;
+        }
+    };
     match entry.get_password() {
         Ok(val) if !val.trim().is_empty() => Some(val),
-        _ => None,
+        Ok(_) | Err(keyring::Error::NoEntry) => None,
+        Err(err) => {
+            tracing::warn!(key = %key, error = %err, "keyring lookup failed");
+            None
+        }
     }
 }
 

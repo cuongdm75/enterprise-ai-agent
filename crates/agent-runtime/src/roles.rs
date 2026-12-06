@@ -1,7 +1,7 @@
 use agent_types::Role;
 use serde::{Deserialize, Serialize};
 
-pub const MOCK_SUPPORTED_APPS: &[&str] = &[
+pub const CRAFT_APPS: &[&str] = &[
     "pdf", "grid", "word", "mail", "deck", "note", "cad", "solid", "photo", "vector", "fig", "film",
 ];
 
@@ -9,6 +9,14 @@ pub const HEAVY_APPS: &[&str] = &["cad", "solid", "photo", "vector", "fig", "fil
 
 pub fn is_heavy_app(app: &str) -> bool {
     HEAVY_APPS.contains(&app)
+}
+
+pub fn app_call_timeout_secs(app: &str) -> Option<u64> {
+    if is_heavy_app(app) || matches!(app, "pdf" | "word") {
+        Some(120)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,8 +113,8 @@ pub fn role_packs() -> Vec<RolePack> {
     ]
 }
 
-pub fn is_mock_supported(app: &str) -> bool {
-    MOCK_SUPPORTED_APPS.contains(&app)
+pub fn is_craft_app(app: &str) -> bool {
+    CRAFT_APPS.contains(&app)
 }
 
 pub fn app_display_name(app: &str) -> &'static str {

@@ -1,8 +1,564 @@
-use agent_storage::Storage;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{TaskRecord, ToolSpec};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+const DEFAULT_SCRATCH_CHUNK_BYTES: usize = 4096;
+const MAX_SCRATCH_CHUNK_BYTES: usize = 16384;
+const DEFAULT_FILE_CHUNK_BYTES: usize = 8192;
+const INSPECT_MAX_SCAN_BYTES: usize = 1024 * 1024;
+const MAX_SINGLE_LINE_BYTES: usize = 4096;
+const DEFAULT_READ_LINES: usize = 100;
+const MAX_READ_LINES: usize = 400;
+
+pub fn scratch_tool_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "scratch__read_chunk".to_string(),
+        description: "Read a chunk (by byte offset or 1-based line range) of an offloaded payload file inside this job's scratch directory.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path (or filename) of the offloaded scratch file for this job"
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Byte offset to start reading from (default: 0)"
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16384,
+                    "description": "Maximum bytes to return per chunk (default: 4096, max: 16384)"
+                },
+                "start_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional 1-based line number to read in line-range mode"
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 400,
+                    "description": "Maximum lines to return in line-range mode (default: 100, max: 400)"
+                }
+            },
+            "required": ["path"]
+        }),
+    }]
+}
+
+pub fn execute_scratch_tool(
+    scratch_dir: &Path,
+    job_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    match tool_name {
+        "scratch__read_chunk" => {
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing `path` argument".to_string())?;
+
+            let job_scratch_raw = scratch_dir.join(job_id);
+            fs::create_dir_all(&job_scratch_raw)
+                .map_err(|e| format!("failed to access scratch dir: {e}"))?;
+            let job_scratch = normalize_absolute_path(&job_scratch_raw)
+                .map_err(|e| format!("failed to canonicalize scratch dir: {e}"))?;
+
+            let candidate = Path::new(raw_path);
+            let resolved = if candidate.is_absolute() {
+                normalize_absolute_path(candidate)
+            } else {
+                normalize_absolute_path(&job_scratch.join(candidate))
+            }
+            .map_err(|e| format!("invalid scratch path `{raw_path}`: {e}"))?;
+
+            if !resolved.starts_with(&job_scratch) {
+                return Err(format!(
+                    "sandbox violation: scratch path `{raw_path}` resolves outside `{}`",
+                    job_scratch.display()
+                ));
+            }
+            if !resolved.exists() || !resolved.is_file() {
+                return Err(format!("scratch file not found: `{}`", resolved.display()));
+            }
+
+            read_file_chunk_streaming(
+                &resolved,
+                args,
+                DEFAULT_SCRATCH_CHUNK_BYTES,
+                MAX_SCRATCH_CHUNK_BYTES,
+            )
+        }
+        other => Err(format!("unknown builtin scratch tool `{other}`")),
+    }
+}
+
+pub fn file_tool_specs(max_chunk_bytes: usize) -> Vec<ToolSpec> {
+    let cap = max_chunk_bytes.max(1024);
+    vec![
+        ToolSpec {
+            name: "file__inspect".to_string(),
+            description: "Inspect a file's size, binary/text status, estimated line count, and 600-char preview without loading the whole file.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file to inspect"
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "file__read_chunk".to_string(),
+            description: "Stream-read a chunk of a file by byte offset (UTF-8 safe) or 1-based line range.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file to read"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Byte offset to start reading from (default: 0)"
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": cap,
+                        "description": format!("Maximum bytes to return per chunk (default: {}, max: {})", DEFAULT_FILE_CHUNK_BYTES.min(cap), cap)
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based line number to read in line-range mode"
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_READ_LINES,
+                        "description": "Maximum lines to return in line-range mode (default: 100, max: 400)"
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+    ]
+}
+
+pub fn execute_file_tool(
+    tool_name: &str,
+    args: &Value,
+    max_chunk_bytes: usize,
+) -> std::result::Result<String, String> {
+    let raw_path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `path` argument".to_string())?;
+    let path = Path::new(raw_path);
+    if !path.exists() || !path.is_file() {
+        return Err(format!("file not found: `{}`", path.display()));
+    }
+
+    match tool_name {
+        "file__inspect" => inspect_file_streaming(path, max_chunk_bytes.max(1024)),
+        "file__read_chunk" => {
+            let cap = max_chunk_bytes.max(1024);
+            read_file_chunk_streaming(path, args, DEFAULT_FILE_CHUNK_BYTES.min(cap), cap)
+        }
+        other => Err(format!("unknown builtin file tool `{other}`")),
+    }
+}
+
+fn inspect_file_streaming(
+    path: &Path,
+    recommended_chunk_bytes: usize,
+) -> std::result::Result<String, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to stat file `{}`: {e}", path.display()))?;
+    let size_bytes = meta.len();
+
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open file `{}`: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((size_bytes as usize).min(INSPECT_MAX_SCAN_BYTES));
+    file.take(INSPECT_MAX_SCAN_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to scan file `{}`: {e}", path.display()))?;
+
+    let has_utf16_le_bom = buf.starts_with(&[0xFF, 0xFE]);
+    let has_utf16_be_bom = buf.starts_with(&[0xFE, 0xFF]);
+    let decoded_utf16 = if has_utf16_le_bom && buf.len() >= 2 {
+        let units: Vec<u16> = buf[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        String::from_utf16(&units).ok()
+    } else if has_utf16_be_bom && buf.len() >= 2 {
+        let units: Vec<u16> = buf[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        String::from_utf16(&units).ok()
+    } else {
+        None
+    };
+
+    let has_nul = buf.contains(&0);
+    let valid_text: Option<&str> = if let Some(ref s) = decoded_utf16 {
+        Some(s.as_str())
+    } else if has_nul {
+        None
+    } else {
+        match std::str::from_utf8(&buf) {
+            Ok(s) => Some(s),
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&buf[..e.valid_up_to()]).ok(),
+            Err(_) => None,
+        }
+    };
+
+    let is_binary = valid_text.is_none();
+    let lines_exact = (buf.len() as u64) >= size_bytes;
+    let (scanned_lines, estimated_total_lines, preview) = match valid_text {
+        Some(text) => {
+            let scanned = text.lines().count();
+            let est = if lines_exact {
+                scanned as u64
+            } else if !buf.is_empty() {
+                ((scanned as f64 / buf.len() as f64) * size_bytes as f64)
+                    .round()
+                    .max(scanned as f64) as u64
+            } else {
+                0
+            };
+            let prev: String = text.chars().take(600).collect();
+            (scanned, est, prev)
+        }
+        None => {
+            let hex: Vec<String> = buf.iter().take(32).map(|b| format!("{b:02x}")).collect();
+            (
+                0usize,
+                0u64,
+                format!("[Binary file ({size_bytes} bytes); head hex: {}]", hex.join(" ")),
+            )
+        }
+    };
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "size_bytes": size_bytes,
+        "is_binary": is_binary,
+        "scanned_bytes": buf.len(),
+        "scanned_lines": scanned_lines,
+        "lines_exact": lines_exact,
+        "estimated_total_lines": estimated_total_lines,
+        "recommended_chunk_bytes": recommended_chunk_bytes,
+        "preview": preview,
+    })
+    .to_string())
+}
+
+fn read_file_chunk_streaming(
+    path: &Path,
+    args: &Value,
+    default_bytes: usize,
+    max_bytes_cap: usize,
+) -> std::result::Result<String, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to stat file `{}`: {e}", path.display()))?;
+    let total_bytes = meta.len();
+
+    if let Some(start_line_raw) = args.get("start_line").and_then(|v| v.as_u64()) {
+        let start_line = start_line_raw.max(1) as usize;
+        let max_lines = args
+            .get("max_lines")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, MAX_READ_LINES))
+            .unwrap_or(DEFAULT_READ_LINES);
+        return read_lines_streaming(path, total_bytes, start_line, max_lines);
+    }
+
+    let req_offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, max_bytes_cap))
+        .unwrap_or_else(|| default_bytes.clamp(1, max_bytes_cap));
+
+    let start = req_offset.min(total_bytes);
+    let remaining = total_bytes.saturating_sub(start) as usize;
+    let to_read = remaining.min(max_bytes.max(4));
+
+    let mut file = File::open(path)
+        .map_err(|e| format!("failed to open file `{}`: {e}", path.display()))?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("failed to seek file `{}`: {e}", path.display()))?;
+
+    let mut buf = Vec::with_capacity(to_read);
+    file.take(to_read as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read file `{}`: {e}", path.display()))?;
+
+    let (actual_start, actual_end, content) = decode_utf8_chunk(start, &buf, max_bytes);
+    let total_chunks = if total_bytes == 0 {
+        1
+    } else {
+        (total_bytes as usize).div_ceil(max_bytes).max(1)
+    };
+    let chunk_index = if total_bytes == 0 {
+        1
+    } else {
+        ((actual_start as usize) / max_bytes) + 1
+    };
+    let progress_pct = if total_bytes == 0 {
+        100.0
+    } else {
+        ((actual_end as f64 / total_bytes as f64) * 1000.0).round() / 10.0
+    };
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "offset": actual_start,
+        "next_offset": actual_end,
+        "total_bytes": total_bytes,
+        "eof": actual_end >= total_bytes,
+        "chunk_index": chunk_index,
+        "total_chunks": total_chunks,
+        "progress_pct": progress_pct,
+        "content": content,
+    })
+    .to_string())
+}
+
+fn decode_utf8_chunk(start: u64, buf: &[u8], max_bytes: usize) -> (u64, u64, String) {
+    if buf.is_empty() {
+        return (start, start, String::new());
+    }
+
+    let mut lead_skip = 0usize;
+    if start > 0 {
+        while lead_skip < buf.len().min(3) && (buf[lead_skip] & 0b1100_0000) == 0b1000_0000 {
+            lead_skip += 1;
+        }
+    }
+
+    let slice_full = &buf[lead_skip..];
+    let capped_len = slice_full.len().min(max_bytes);
+    let candidate = &slice_full[..capped_len];
+    let actual_start = start + lead_skip as u64;
+
+    match std::str::from_utf8(candidate) {
+        Ok(s) => (actual_start, actual_start + candidate.len() as u64, s.to_string()),
+        Err(e) if e.error_len().is_none() => {
+            if e.valid_up_to() > 0 {
+                let valid = &candidate[..e.valid_up_to()];
+                let text = std::str::from_utf8(valid).unwrap_or_default().to_string();
+                (actual_start, actual_start + valid.len() as u64, text)
+            } else {
+                // First char is wider than max_bytes (e.g. max_bytes < 4); advance by one char.
+                match std::str::from_utf8(slice_full) {
+                    Ok(full) => {
+                        let first = full.chars().next().map(char::len_utf8).unwrap_or(1);
+                        let valid = &slice_full[..first];
+                        (
+                            actual_start,
+                            actual_start + first as u64,
+                            std::str::from_utf8(valid).unwrap_or_default().to_string(),
+                        )
+                    }
+                    Err(e2) if e2.valid_up_to() > 0 => {
+                        let first = std::str::from_utf8(&slice_full[..e2.valid_up_to()])
+                            .ok()
+                            .and_then(|s| s.chars().next().map(char::len_utf8))
+                            .unwrap_or(1);
+                        let valid = &slice_full[..first];
+                        (
+                            actual_start,
+                            actual_start + first as u64,
+                            std::str::from_utf8(valid).unwrap_or_default().to_string(),
+                        )
+                    }
+                    Err(_) => (
+                        actual_start,
+                        actual_start + candidate.len() as u64,
+                        String::from_utf8_lossy(candidate).to_string(),
+                    ),
+                }
+            }
+        }
+        Err(_) => (
+            actual_start,
+            actual_start + candidate.len() as u64,
+            String::from_utf8_lossy(candidate).to_string(),
+        ),
+    }
+}
+
+fn read_lines_streaming(
+    path: &Path,
+    total_bytes: u64,
+    start_line: usize,
+    max_lines: usize,
+) -> std::result::Result<String, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open file `{}`: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+
+    let mut current_line = 0usize;
+    let mut bytes_cursor = 0u64;
+    let mut start_offset = None;
+    let mut end_offset = 0u64;
+    let mut actual_end_line = start_line.saturating_sub(1);
+    let mut collected = String::new();
+    let target_end_line = start_line.saturating_add(max_lines).saturating_sub(1);
+
+    loop {
+        let (consumed, line_text, saw_eof) = read_bounded_line(&mut reader, MAX_SINGLE_LINE_BYTES)
+            .map_err(|e| format!("failed to read file `{}`: {e}", path.display()))?;
+        if consumed == 0 && saw_eof {
+            break;
+        }
+        current_line += 1;
+        if current_line == start_line {
+            start_offset = Some(bytes_cursor);
+        }
+        bytes_cursor += consumed as u64;
+
+        if current_line >= start_line && current_line <= target_end_line {
+            collected.push_str(&line_text);
+            actual_end_line = current_line;
+            end_offset = bytes_cursor;
+            if current_line == target_end_line {
+                break;
+            }
+        }
+        if saw_eof {
+            break;
+        }
+    }
+
+    let has_more = !reader
+        .fill_buf()
+        .map_err(|e| format!("failed to probe EOF `{}`: {e}", path.display()))?
+        .is_empty();
+    let eof = !has_more;
+
+    let actual_start_offset = start_offset.unwrap_or(total_bytes);
+    let actual_end_offset = if start_offset.is_some() {
+        end_offset
+    } else {
+        total_bytes
+    };
+
+    let chunk_index = ((start_line - 1) / max_lines) + 1;
+    let total_chunks = if eof {
+        chunk_index
+    } else if actual_end_offset > 0 {
+        let avg_chunk_bytes = (actual_end_offset as f64 / chunk_index as f64).max(1.0);
+        (total_bytes as f64 / avg_chunk_bytes)
+            .ceil()
+            .max(chunk_index as f64) as usize
+    } else {
+        1
+    };
+    let progress_pct = if total_bytes == 0 {
+        100.0
+    } else {
+        ((actual_end_offset as f64 / total_bytes as f64) * 1000.0).round() / 10.0
+    };
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "mode": "lines",
+        "start_line": start_line,
+        "end_line": actual_end_line,
+        "next_line": actual_end_line + 1,
+        "max_lines": max_lines,
+        "offset": actual_start_offset,
+        "next_offset": actual_end_offset,
+        "total_bytes": total_bytes,
+        "eof": eof,
+        "chunk_index": chunk_index,
+        "total_chunks": total_chunks,
+        "progress_pct": progress_pct,
+        "content": collected,
+    })
+    .to_string())
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+) -> std::io::Result<(usize, String, bool)> {
+    let mut line_buf = Vec::new();
+    let mut total_consumed = 0usize;
+    let mut hit_newline = false;
+    let mut hit_eof = false;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            hit_eof = true;
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            let room = max_line_bytes.saturating_sub(line_buf.len());
+            if room > 0 {
+                line_buf.extend_from_slice(&avail[..take.min(room)]);
+            }
+            reader.consume(take);
+            total_consumed += take;
+            hit_newline = true;
+            break;
+        } else {
+            let avail_len = avail.len();
+            let room = max_line_bytes.saturating_sub(line_buf.len());
+            if room > 0 {
+                line_buf.extend_from_slice(&avail[..avail_len.min(room)]);
+            }
+            reader.consume(avail_len);
+            total_consumed += avail_len;
+        }
+    }
+
+    let truncated = total_consumed > max_line_bytes;
+    let valid_end = match std::str::from_utf8(&line_buf) {
+        Ok(_) => line_buf.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => line_buf.len(),
+    };
+    let mut text = String::from_utf8_lossy(&line_buf[..valid_end]).to_string();
+    if truncated {
+        if hit_newline {
+            text.push_str("... [line truncated at 4096 bytes]\n");
+        } else {
+            text.push_str("... [line truncated at 4096 bytes]");
+        }
+    }
+
+    Ok((total_consumed, text, hit_eof))
+}
 
 pub fn board_tool_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -192,5 +748,180 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].assignee, "Phòng Kinh doanh");
         assert!(tasks[0].due_at.is_some());
+    }
+
+    #[test]
+    fn scratch_read_chunk_paginates_utf8_and_blocks_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let scratch_root = tmp.path().join("scratch");
+        let job_dir = scratch_root.join("job-1");
+        fs::create_dir_all(&job_dir).unwrap();
+        let target = job_dir.join("step_3.json");
+        fs::write(&target, "Xin chào thế giới! 0123456789ABCDEF").unwrap();
+
+        let outside = tmp.path().join("secret.txt");
+        fs::write(&outside, "top-secret").unwrap();
+
+        // First chunk using relative filename
+        let c1 = execute_scratch_tool(
+            &scratch_root,
+            "job-1",
+            "scratch__read_chunk",
+            &json!({ "path": "step_3.json", "offset": 0, "max_bytes": 16 }),
+        )
+        .unwrap();
+        let v1: Value = serde_json::from_str(&c1).unwrap();
+        assert_eq!(v1["eof"], false);
+        let next = v1["next_offset"].as_u64().unwrap();
+
+        // Second chunk using absolute path
+        let c2 = execute_scratch_tool(
+            &scratch_root,
+            "job-1",
+            "scratch__read_chunk",
+            &json!({ "path": target.to_string_lossy(), "offset": next, "max_bytes": 1024 }),
+        )
+        .unwrap();
+        let v2: Value = serde_json::from_str(&c2).unwrap();
+        assert_eq!(v2["eof"], true);
+        let combined = format!(
+            "{}{}",
+            v1["content"].as_str().unwrap(),
+            v2["content"].as_str().unwrap()
+        );
+        assert_eq!(combined, "Xin chào thế giới! 0123456789ABCDEF");
+
+        // Reject traversal & external paths
+        assert!(
+            execute_scratch_tool(
+                &scratch_root,
+                "job-1",
+                "scratch__read_chunk",
+                &json!({ "path": "../secret.txt" }),
+            )
+            .is_err()
+        );
+        assert!(
+            execute_scratch_tool(
+                &scratch_root,
+                "job-1",
+                "scratch__read_chunk",
+                &json!({ "path": outside.to_string_lossy() }),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scratch_read_chunk_supports_line_range_and_progress_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let scratch_root = tmp.path().join("scratch");
+        let job_dir = scratch_root.join("job-lines");
+        fs::create_dir_all(&job_dir).unwrap();
+        let content: String = (1..=10).map(|i| format!("Dòng số {i}\n")).collect();
+        fs::write(job_dir.join("out.txt"), &content).unwrap();
+
+        let r1 = execute_scratch_tool(
+            &scratch_root,
+            "job-lines",
+            "scratch__read_chunk",
+            &json!({ "path": "out.txt", "start_line": 1, "max_lines": 4 }),
+        )
+        .unwrap();
+        let v1: Value = serde_json::from_str(&r1).unwrap();
+        assert_eq!(v1["start_line"], 1);
+        assert_eq!(v1["end_line"], 4);
+        assert_eq!(v1["next_line"], 5);
+        assert_eq!(v1["eof"], false);
+        assert_eq!(v1["chunk_index"], 1);
+        assert!(v1["total_chunks"].as_u64().unwrap() >= 2);
+        assert!(v1["progress_pct"].as_f64().unwrap() > 0.0);
+        assert!(v1["content"].as_str().unwrap().contains("Dòng số 4"));
+
+        let r2 = execute_scratch_tool(
+            &scratch_root,
+            "job-lines",
+            "scratch__read_chunk",
+            &json!({ "path": "out.txt", "start_line": 5, "max_lines": 10 }),
+        )
+        .unwrap();
+        let v2: Value = serde_json::from_str(&r2).unwrap();
+        assert_eq!(v2["eof"], true);
+        assert_eq!(v2["progress_pct"], 100.0);
+        assert!(v2["content"].as_str().unwrap().contains("Dòng số 10"));
+    }
+
+    #[test]
+    fn file_inspect_and_read_chunk_handle_utf8_binary_and_long_lines() {
+        let tmp = TempDir::new().unwrap();
+        let text_file = tmp.path().join("doc.txt");
+        let mut text = String::new();
+        for i in 1..=25 {
+            text.push_str(&format!("Line {i}: Xin chào Việt Nam — dữ liệu mẫu\n"));
+        }
+        fs::write(&text_file, &text).unwrap();
+
+        let specs = file_tool_specs(16384);
+        assert_eq!(specs.len(), 2);
+        assert!(specs.iter().any(|s| s.name == "file__inspect"));
+        assert!(specs.iter().any(|s| s.name == "file__read_chunk"));
+
+        let insp = execute_file_tool(
+            "file__inspect",
+            &json!({ "path": text_file.to_string_lossy() }),
+            16384,
+        )
+        .unwrap();
+        let iv: Value = serde_json::from_str(&insp).unwrap();
+        assert_eq!(iv["is_binary"], false);
+        assert_eq!(iv["scanned_lines"], 25);
+        assert_eq!(iv["lines_exact"], true);
+        assert!(iv["preview"].as_str().unwrap().contains("Xin chào Việt Nam"));
+
+        // Binary detection
+        let bin_file = tmp.path().join("blob.bin");
+        fs::write(&bin_file, b"\x00\x01\x02\xFF\xFE").unwrap();
+        let bin_insp = execute_file_tool(
+            "file__inspect",
+            &json!({ "path": bin_file.to_string_lossy() }),
+            16384,
+        )
+        .unwrap();
+        let bv: Value = serde_json::from_str(&bin_insp).unwrap();
+        assert_eq!(bv["is_binary"], true);
+
+        // Byte-offset UTF-8 safe roundtrip
+        let mut rebuilt = String::new();
+        let mut offset = 0u64;
+        loop {
+            let res = execute_file_tool(
+                "file__read_chunk",
+                &json!({ "path": text_file.to_string_lossy(), "offset": offset, "max_bytes": 64 }),
+                16384,
+            )
+            .unwrap();
+            let v: Value = serde_json::from_str(&res).unwrap();
+            rebuilt.push_str(v["content"].as_str().unwrap());
+            offset = v["next_offset"].as_u64().unwrap();
+            if v["eof"].as_bool().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(rebuilt, text);
+
+        // Long single line capped at 4096 bytes in line mode
+        let long_line_file = tmp.path().join("huge_line.txt");
+        let huge = format!("{}\nsecond line\n", "A".repeat(9000));
+        fs::write(&long_line_file, huge).unwrap();
+        let lr = execute_file_tool(
+            "file__read_chunk",
+            &json!({ "path": long_line_file.to_string_lossy(), "start_line": 1, "max_lines": 2 }),
+            16384,
+        )
+        .unwrap();
+        let lv: Value = serde_json::from_str(&lr).unwrap();
+        let content_str = lv["content"].as_str().unwrap();
+        assert!(content_str.contains("line truncated at 4096 bytes"));
+        assert!(content_str.contains("second line"));
     }
 }

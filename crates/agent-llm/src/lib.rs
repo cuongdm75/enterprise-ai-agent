@@ -1,12 +1,17 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_types::{LlmConfig, Message, MessageRole, ToolCall, ToolSpec};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+const MAX_REQUEST_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_RETRIES: usize = 2;
+const DEFAULT_RETRY_BASE_MS: u64 = 400;
+const MAX_RETRY_DELAY_MS: u64 = 5_000;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -18,11 +23,16 @@ pub enum LlmError {
     Json(#[from] serde_json::Error),
     #[error("missing API key for Ollama Cloud (set OLLAMA_API_KEY)")]
     MissingApiKey,
+    #[error("missing API key for provider `{0}`")]
+    MissingProviderApiKey(String),
+    #[error("request payload too large ({size_bytes} bytes > {max_bytes} bytes)")]
+    PayloadTooLarge { size_bytes: usize, max_bytes: usize },
     #[error("scripted provider exhausted all responses")]
     ScriptExhausted,
 }
 
 pub type Result<T> = std::result::Result<T, LlmError>;
+pub type StreamChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -46,7 +56,133 @@ pub struct ChatResponse {
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn chat(&self, req: ChatRequest) -> Result<ChatResponse>;
+
+    async fn chat_stream(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> Result<ChatResponse> {
+        let resp = self.chat(req).await?;
+        if let Some(cb) = on_chunk
+            && !resp.content.is_empty()
+        {
+            cb(&resp.content);
+        }
+        Ok(resp)
+    }
+
     fn model_name(&self) -> &str;
+}
+
+fn is_local_url(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_retryable_reqwest(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+fn retry_delay(attempt: usize, base_ms: u64, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        let ms = secs.saturating_mul(1000).clamp(50, MAX_RETRY_DELAY_MS);
+        return Duration::from_millis(ms);
+    }
+    let exp = base_ms.saturating_mul(1u64 << attempt.min(6));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos()))
+        .unwrap_or(0);
+    let jitter = if base_ms == 0 {
+        0
+    } else {
+        nanos % (base_ms / 2 + 1)
+    };
+    Duration::from_millis((exp + jitter).min(MAX_RETRY_DELAY_MS))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn check_payload_size(payload: &Value) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(payload)?;
+    if bytes.len() > MAX_REQUEST_PAYLOAD_BYTES {
+        return Err(LlmError::PayloadTooLarge {
+            size_bytes: bytes.len(),
+            max_bytes: MAX_REQUEST_PAYLOAD_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+async fn send_json_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    body_bytes: &[u8],
+    max_retries: usize,
+    retry_base_ms: u64,
+) -> Result<String> {
+    let mut attempt = 0usize;
+    loop {
+        let mut builder = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes.to_vec());
+        if let Some(key) = api_key {
+            builder = builder.bearer_auth(key);
+        }
+
+        match builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers());
+                let body = resp.text().await?;
+                if status.is_success() {
+                    return Ok(body);
+                }
+                let code = status.as_u16();
+                if attempt < max_retries && is_retryable_status(code) {
+                    let delay = retry_delay(attempt, retry_base_ms, retry_after);
+                    tracing::warn!(
+                        url = %url,
+                        status = code,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        "retrying transient LLM API error"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LlmError::Api { status: code, body });
+            }
+            Err(err) => {
+                if attempt < max_retries && is_retryable_reqwest(&err) {
+                    let delay = retry_delay(attempt, retry_base_ms, None);
+                    tracing::warn!(
+                        url = %url,
+                        error = %err,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        "retrying transient LLM transport error"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LlmError::Http(err));
+            }
+        }
+    }
 }
 
 pub struct OllamaProvider {
@@ -54,6 +190,8 @@ pub struct OllamaProvider {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    max_retries: usize,
+    retry_base_ms: u64,
 }
 
 impl OllamaProvider {
@@ -65,7 +203,9 @@ impl OllamaProvider {
             client,
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             model: cfg.model.clone(),
-            api_key,
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_base_ms: DEFAULT_RETRY_BASE_MS,
         })
     }
 
@@ -76,9 +216,14 @@ impl OllamaProvider {
         Self::from_config(cfg, key)
     }
 
+    pub fn with_retry_policy(mut self, max_retries: usize, retry_base_ms: u64) -> Self {
+        self.max_retries = max_retries;
+        self.retry_base_ms = retry_base_ms;
+        self
+    }
+
     fn requires_api_key(&self) -> bool {
-        let lower = self.base_url.to_ascii_lowercase();
-        !(lower.contains("localhost") || lower.contains("127.0.0.1"))
+        !is_local_url(&self.base_url)
     }
 }
 
@@ -95,23 +240,54 @@ impl LlmProvider for OllamaProvider {
 
         let url = format!("{}/api/chat", self.base_url);
         let payload = build_ollama_payload(&self.model, &req.messages, &req.tools);
-
-        let mut builder = self.client.post(&url).json(&payload);
-        if let Some(ref key) = self.api_key {
-            builder = builder.bearer_auth(key);
-        }
-
-        let resp = builder.send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            return Err(LlmError::Api {
-                status: status.as_u16(),
-                body,
-            });
-        }
+        let body_bytes = check_payload_size(&payload)?;
+        let body = send_json_with_retry(
+            &self.client,
+            &url,
+            self.api_key.as_deref(),
+            &body_bytes,
+            self.max_retries,
+            self.retry_base_ms,
+        )
+        .await?;
 
         parse_ollama_response(&body)
+    }
+
+    async fn chat_stream(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> Result<ChatResponse> {
+        if self.requires_api_key() && self.api_key.is_none() {
+            return Err(LlmError::MissingApiKey);
+        }
+
+        let url = format!("{}/api/chat", self.base_url);
+        let mut payload = build_ollama_payload(&self.model, &req.messages, &req.tools);
+        payload["stream"] = Value::Bool(true);
+        let body_bytes = check_payload_size(&payload)?;
+        let body = send_json_with_retry(
+            &self.client,
+            &url,
+            self.api_key.as_deref(),
+            &body_bytes,
+            self.max_retries,
+            self.retry_base_ms,
+        )
+        .await?;
+
+        if body.trim_start().starts_with('{') && body.lines().count() <= 1 {
+            let resp = parse_ollama_response(&body)?;
+            if let Some(cb) = on_chunk
+                && !resp.content.is_empty()
+            {
+                cb(&resp.content);
+            }
+            return Ok(resp);
+        }
+
+        parse_ollama_ndjson_stream(&body, on_chunk.as_deref())
     }
 }
 
@@ -134,34 +310,25 @@ pub fn build_ollama_payload(model: &str, messages: &[Message], tools: &[ToolSpec
                     .tool_calls
                     .iter()
                     .map(|tc| {
-                        json!({
+                        let mut tc_obj = json!({
                             "function": {
                                 "name": tc.name,
                                 "arguments": tc.arguments,
                             }
-                        })
+                        });
+                        if let Some(ref id) = tc.id {
+                            tc_obj["id"] = Value::String(id.clone());
+                        }
+                        tc_obj
                     })
                     .collect();
-                if !m.images.is_empty() {
-                    obj["images"] = Value::Array(
-                        m.images
-                            .iter()
-                            .map(|img| Value::String(img.clone()))
-                            .collect(),
-                    );
-                }
                 obj["tool_calls"] = Value::Array(tcs);
             }
             if let Some(ref tn) = m.tool_name {
-                if !m.images.is_empty() {
-                    obj["images"] = Value::Array(
-                        m.images
-                            .iter()
-                            .map(|img| Value::String(img.clone()))
-                            .collect(),
-                    );
-                }
                 obj["tool_name"] = Value::String(tn.clone());
+            }
+            if let Some(ref tc_id) = m.tool_call_id {
+                obj["tool_call_id"] = Value::String(tc_id.clone());
             }
             if !m.images.is_empty() {
                 obj["images"] = Value::Array(
@@ -231,28 +398,469 @@ struct OllamaRawFunction {
     arguments: Value,
 }
 
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let after_lang = match after_open.find('\n') {
+            Some(idx) => &after_open[idx + 1..],
+            None => after_open,
+        };
+        if let Some(before_close) = after_lang.strip_suffix("```") {
+            return before_close.trim();
+        }
+    }
+    trimmed
+}
+
+fn strip_trailing_commas(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut in_str = false;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_tool_arguments(raw: Value) -> Value {
+    match raw {
+        Value::Null => json!({}),
+        Value::Object(_) => raw,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return json!({});
+            }
+            let cleaned = strip_code_fences(trimmed);
+            if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
+                return match parsed {
+                    Value::Null => json!({}),
+                    Value::Object(_) => parsed,
+                    other => json!({ "_value": other }),
+                };
+            }
+            let repaired = strip_trailing_commas(cleaned);
+            if let Ok(parsed) = serde_json::from_str::<Value>(&repaired) {
+                return match parsed {
+                    Value::Null => json!({}),
+                    Value::Object(_) => parsed,
+                    other => json!({ "_value": other }),
+                };
+            }
+            json!({ "_raw_arguments": s })
+        }
+        other => json!({ "_value": other }),
+    }
+}
+
+fn extract_inline_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+    if !content.contains(OPEN) {
+        return (content.to_string(), Vec::new());
+    }
+    let mut cleaned = String::with_capacity(content.len());
+    let mut extracted = Vec::new();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
+
+    while let Some(rel_start) = content[cursor..].find(OPEN) {
+        let start = cursor + rel_start;
+        cleaned.push_str(&content[cursor..start]);
+        let inner_start = start + OPEN.len();
+        let Some(rel_end) = content[inner_start..].find(CLOSE) else {
+            cleaned.push_str(&content[start..]);
+            cursor = content.len();
+            break;
+        };
+        let inner = strip_code_fences(content[inner_start..inner_start + rel_end].trim());
+        let repaired = strip_trailing_commas(inner);
+        let parsed_opt = serde_json::from_str::<Value>(inner)
+            .or_else(|_| serde_json::from_str::<Value>(&repaired))
+            .ok();
+        if let Some(v) = parsed_opt {
+            let fn_obj = v.get("function").unwrap_or(&v);
+            if let Some(name) = fn_obj.get("name").and_then(|n| n.as_str()) {
+                let args = fn_obj
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let id = v
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("inline_tc_{idx}"));
+                idx += 1;
+                extracted.push(ToolCall {
+                    id: Some(id),
+                    name: name.to_string(),
+                    arguments: normalize_tool_arguments(args),
+                });
+            }
+        }
+        cursor = inner_start + rel_end + CLOSE.len();
+    }
+    if cursor < content.len() {
+        cleaned.push_str(&content[cursor..]);
+    }
+    (cleaned.trim().to_string(), extracted)
+}
+
 pub fn parse_ollama_response(raw_json: &str) -> Result<ChatResponse> {
     let parsed: OllamaRawResponse = serde_json::from_str(raw_json)?;
     let mut tool_calls = Vec::with_capacity(parsed.message.tool_calls.len());
 
     for tc in parsed.message.tool_calls {
-        let args = match tc.function.arguments {
-            Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
-            other => other,
-        };
         tool_calls.push(ToolCall {
             id: tc.id,
             name: tc.function.name,
-            arguments: args,
+            arguments: normalize_tool_arguments(tc.function.arguments),
         });
     }
 
+    let mut content = parsed.message.content;
+    if tool_calls.is_empty() {
+        let (stripped, inline_tcs) = extract_inline_tool_calls(&content);
+        if !inline_tcs.is_empty() {
+            content = stripped;
+            tool_calls = inline_tcs;
+        }
+    }
+
     Ok(ChatResponse {
-        content: parsed.message.content,
+        content,
         tool_calls,
         usage: TokenUsage {
             prompt_tokens: parsed.prompt_eval_count.unwrap_or(0),
             completion_tokens: parsed.eval_count.unwrap_or(0),
+        },
+    })
+}
+
+fn parse_ollama_ndjson_stream(
+    ndjson: &str,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<ChatResponse> {
+    let mut full_content = String::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+
+    for line in ndjson.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let chunk: OllamaRawResponse = serde_json::from_str(trimmed)?;
+        if !chunk.message.content.is_empty() {
+            if let Some(cb) = on_chunk {
+                cb(&chunk.message.content);
+            }
+            full_content.push_str(&chunk.message.content);
+        }
+        for tc in chunk.message.tool_calls {
+            tool_calls.push(ToolCall {
+                id: tc.id,
+                name: tc.function.name,
+                arguments: normalize_tool_arguments(tc.function.arguments),
+            });
+        }
+        if let Some(pt) = chunk.prompt_eval_count {
+            prompt_tokens = pt;
+        }
+        if let Some(ct) = chunk.eval_count {
+            completion_tokens = ct;
+        }
+    }
+
+    if tool_calls.is_empty() {
+        let (stripped, inline_tcs) = extract_inline_tool_calls(&full_content);
+        if !inline_tcs.is_empty() {
+            full_content = stripped;
+            tool_calls = inline_tcs;
+        }
+    }
+
+    Ok(ChatResponse {
+        content: full_content,
+        tool_calls,
+        usage: TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+        },
+    })
+}
+
+/// OpenAI-compatible `/v1/chat/completions` provider (supports OpenAI, OpenRouter, vLLM, LM Studio, llama.cpp).
+pub struct OpenAiCompatibleProvider {
+    client: reqwest::Client,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    provider_label: String,
+    max_retries: usize,
+    retry_base_ms: u64,
+}
+
+impl OpenAiCompatibleProvider {
+    pub fn from_config(cfg: &LlmConfig, api_key: Option<String>) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.timeout_secs))
+            .build()?;
+        Ok(Self {
+            client,
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            model: cfg.model.clone(),
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            provider_label: cfg.provider.clone(),
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_base_ms: DEFAULT_RETRY_BASE_MS,
+        })
+    }
+
+    pub fn with_retry_policy(mut self, max_retries: usize, retry_base_ms: u64) -> Self {
+        self.max_retries = max_retries;
+        self.retry_base_ms = retry_base_ms;
+        self
+    }
+
+    fn endpoint_url(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompatibleProvider {
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn chat(&self, req: ChatRequest) -> Result<ChatResponse> {
+        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+            return Err(LlmError::MissingProviderApiKey(self.provider_label.clone()));
+        }
+
+        let url = self.endpoint_url();
+        let payload = build_openai_payload(&self.model, &req.messages, &req.tools);
+        let body_bytes = check_payload_size(&payload)?;
+        let body = send_json_with_retry(
+            &self.client,
+            &url,
+            self.api_key.as_deref(),
+            &body_bytes,
+            self.max_retries,
+            self.retry_base_ms,
+        )
+        .await?;
+
+        parse_openai_response(&body)
+    }
+}
+
+pub fn build_openai_payload(model: &str, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    let openai_messages: Vec<Value> = messages
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let role = match m.role {
+                MessageRole::System => "system",
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                MessageRole::Tool => "tool",
+            };
+            let content_val = if m.images.is_empty() {
+                Value::String(m.content.clone())
+            } else {
+                let mut parts = Vec::with_capacity(m.images.len() + 1);
+                if !m.content.is_empty() {
+                    parts.push(json!({ "type": "text", "text": m.content }));
+                }
+                for img in &m.images {
+                    let url = if img.starts_with("data:") {
+                        img.clone()
+                    } else {
+                        format!("data:image/png;base64,{img}")
+                    };
+                    parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                }
+                Value::Array(parts)
+            };
+
+            let mut obj = json!({
+                "role": role,
+                "content": content_val,
+            });
+            if !m.tool_calls.is_empty() {
+                let tcs: Vec<Value> = m
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(tc_idx, tc)| {
+                        let id = tc
+                            .id
+                            .clone()
+                            .unwrap_or_else(|| format!("call_{idx}_{tc_idx}"));
+                        let args_str = match &tc.arguments {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": args_str,
+                            }
+                        })
+                    })
+                    .collect();
+                obj["tool_calls"] = Value::Array(tcs);
+            }
+            if m.role == MessageRole::Tool {
+                let tc_id = m
+                    .tool_call_id
+                    .clone()
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                obj["tool_call_id"] = Value::String(tc_id);
+                if let Some(ref tn) = m.tool_name {
+                    obj["name"] = Value::String(tn.clone());
+                }
+            }
+            obj
+        })
+        .collect();
+
+    let openai_tools: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                }
+            })
+        })
+        .collect();
+
+    let mut body = json!({
+        "model": model,
+        "messages": openai_messages,
+        "stream": false,
+    });
+    if !openai_tools.is_empty() {
+        body["tools"] = Value::Array(openai_tools);
+    }
+    body
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawResponse {
+    #[serde(default)]
+    choices: Vec<OpenAiRawChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiRawUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawChoice {
+    message: OpenAiRawMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawMessage {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OllamaRawToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+}
+
+pub fn parse_openai_response(raw_json: &str) -> Result<ChatResponse> {
+    let parsed: OpenAiRawResponse = serde_json::from_str(raw_json)?;
+    let msg = parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message)
+        .unwrap_or(OpenAiRawMessage {
+            content: None,
+            tool_calls: Vec::new(),
+        });
+
+    let mut tool_calls = Vec::with_capacity(msg.tool_calls.len());
+    for tc in msg.tool_calls {
+        tool_calls.push(ToolCall {
+            id: tc.id,
+            name: tc.function.name,
+            arguments: normalize_tool_arguments(tc.function.arguments),
+        });
+    }
+
+    let mut content = msg.content.unwrap_or_default();
+    if tool_calls.is_empty() {
+        let (stripped, inline_tcs) = extract_inline_tool_calls(&content);
+        if !inline_tcs.is_empty() {
+            content = stripped;
+            tool_calls = inline_tcs;
+        }
+    }
+
+    let usage = parsed.usage.unwrap_or(OpenAiRawUsage {
+        prompt_tokens: None,
+        completion_tokens: None,
+    });
+
+    Ok(ChatResponse {
+        content,
+        tool_calls,
+        usage: TokenUsage {
+            prompt_tokens: usage.prompt_tokens.unwrap_or(0),
+            completion_tokens: usage.completion_tokens.unwrap_or(0),
         },
     })
 }
@@ -1043,6 +1651,218 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].arguments["path"], "quote.pdf");
         assert_eq!(parsed.usage.prompt_tokens, 42);
         assert_eq!(parsed.usage.completion_tokens, 15);
+    }
+
+    #[test]
+    fn ollama_payload_preserves_tool_call_ids_and_deduplicates_images() {
+        let mut tool_msg = Message::tool_result("word__save", Some("call_99".into()), "ok");
+        tool_msg.images = vec!["img_b64".into()];
+        let msgs = vec![
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: Some("call_99".into()),
+                    name: "word__save".into(),
+                    arguments: json!({ "path": "a.docx" }),
+                }],
+            ),
+            tool_msg,
+        ];
+        let payload = build_ollama_payload("qwen3", &msgs, &[]);
+        assert_eq!(payload["messages"][0]["tool_calls"][0]["id"], "call_99");
+        assert_eq!(payload["messages"][1]["tool_call_id"], "call_99");
+        assert_eq!(payload["messages"][1]["tool_name"], "word__save");
+        assert_eq!(payload["messages"][1]["images"][0], "img_b64");
+    }
+
+    #[test]
+    fn parses_malformed_string_args_null_args_and_inline_tool_calls() {
+        let sample = r#"{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc_fenced",
+                        "function": {
+                            "name": "grid__write_range",
+                            "arguments": "```json\n{\"sheet\": \"Sheet1\",}\n```"
+                        }
+                    },
+                    {
+                        "id": "tc_null",
+                        "function": {
+                            "name": "word__inspect_document",
+                            "arguments": null
+                        }
+                    },
+                    {
+                        "id": "tc_bad",
+                        "function": {
+                            "name": "note__write",
+                            "arguments": "not valid json"
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let parsed = parse_ollama_response(sample).unwrap();
+        assert_eq!(parsed.tool_calls[0].arguments, json!({"sheet": "Sheet1"}));
+        assert_eq!(parsed.tool_calls[1].arguments, json!({}));
+        assert_eq!(
+            parsed.tool_calls[2].arguments,
+            json!({"_raw_arguments": "not valid json"})
+        );
+
+        let inline_sample = r#"{
+            "message": {
+                "role": "assistant",
+                "content": "Đang mở tài liệu.\n<tool_call>{\"name\": \"pdf__doc_open\", \"arguments\": {\"path\": \"a.pdf\",}}</tool_call>"
+            },
+            "prompt_eval_count": 10,
+            "eval_count": 8
+        }"#;
+        let inline_parsed = parse_ollama_response(inline_sample).unwrap();
+        assert_eq!(inline_parsed.content, "Đang mở tài liệu.");
+        assert_eq!(inline_parsed.tool_calls.len(), 1);
+        assert_eq!(inline_parsed.tool_calls[0].name, "pdf__doc_open");
+        assert_eq!(inline_parsed.tool_calls[0].arguments["path"], "a.pdf");
+    }
+
+    #[test]
+    fn openai_compatible_payload_and_response_roundtrip() {
+        let msgs = vec![
+            Message::system("Sys"),
+            Message::user_with_images("Look", vec!["AAAA".to_string()]),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: Some("call_abc".into()),
+                    name: "grid__read".into(),
+                    arguments: json!({"range": "A1:B2"}),
+                }],
+            ),
+            Message::tool_result("grid__read", Some("call_abc".into()), "42"),
+        ];
+        let payload = build_openai_payload("gpt-4o-mini", &msgs, &[]);
+        assert_eq!(payload["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(payload["messages"][2]["tool_calls"][0]["id"], "call_abc");
+        assert_eq!(payload["messages"][3]["tool_call_id"], "call_abc");
+
+        let raw = r#"{
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_xyz",
+                        "type": "function",
+                        "function": {
+                            "name": "word__save_document",
+                            "arguments": "{\"path\": \"out.docx\"}"
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 111, "completion_tokens": 22 }
+        }"#;
+        let parsed = parse_openai_response(raw).unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].id.as_deref(), Some("call_xyz"));
+        assert_eq!(parsed.tool_calls[0].arguments["path"], "out.docx");
+        assert_eq!(parsed.usage.prompt_tokens, 111);
+        assert_eq!(parsed.usage.completion_tokens, 22);
+    }
+
+    #[tokio::test]
+    async fn retries_transient_429_and_503_then_succeeds_and_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = match attempt {
+                    0 => "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nbusy"
+                        .to_string(),
+                    1 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\ndown"
+                        .to_string(),
+                    _ => {
+                        let body = r#"{"message":{"role":"assistant","content":"Xin chao"},"prompt_eval_count":15,"eval_count":4}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = LlmConfig {
+            provider: "openai_compatible".to_string(),
+            base_url: format!("http://{addr}"),
+            model: "local-test".to_string(),
+            timeout_secs: 5,
+        };
+        let ollama = OllamaProvider::from_config(&cfg, None)
+            .unwrap()
+            .with_retry_policy(2, 10);
+        let resp = ollama
+            .chat(ChatRequest {
+                messages: vec![Message::user("hi")],
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "Xin chao");
+        assert_eq!(resp.usage.prompt_tokens, 15);
+        server.await.unwrap();
+
+        // Also verify OpenAiCompatibleProvider fails fast on 400 without retrying
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nbad request";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let cfg2 = LlmConfig {
+            provider: "openai".to_string(),
+            base_url: format!("http://{addr2}"),
+            model: "gpt-4o-mini".to_string(),
+            timeout_secs: 5,
+        };
+        let openai = OpenAiCompatibleProvider::from_config(&cfg2, Some("sk-test".into()))
+            .unwrap()
+            .with_retry_policy(2, 10);
+        let err = openai
+            .chat(ChatRequest {
+                messages: vec![Message::user("hi")],
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Api { status: 400, .. }));
+        server2.await.unwrap();
+
+        // Verify payload size guard
+        let huge = Message::user("x".repeat(MAX_REQUEST_PAYLOAD_BYTES + 1024));
+        let err_big = openai
+            .chat(ChatRequest {
+                messages: vec![huge],
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err_big, LlmError::PayloadTooLarge { .. }));
     }
 
     #[tokio::test]

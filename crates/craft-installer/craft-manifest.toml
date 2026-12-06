@@ -1,0 +1,502 @@
+# Bundled ArtCraft & Community Craft Suite Manifest
+# Resolution order: personal fork (`repo`) -> official upstream (`upstream_repo`) -> static fallback (`targets`).
+
+[[apps]]
+app = "word"
+display_name = "WordCraft"
+version = "0.20.1"
+repo = "cuongdm75/wordcraft"
+upstream_repo = "storytold/wordcraft"
+asset_stem = "wordcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/wordcraft/releases/download/v0.20.1/wordcraft-0.20.1-windows-x64-portable.zip"
+sha256 = "7b1c94e508c971306dd7dbfa2cbdc9c5aaab2f3b6338475a4b305668ba084dd9"
+binary_name = "wordcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/wordcraft/releases/download/v0.20.1/wordcraft-cli-0.20.1-macos-universal.zip"
+sha256 = "939bcb44ba1530862e772e3733d99973206078add13b363b9db0d4f7c9d02f6d"
+binary_name = "wordcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/wordcraft/releases/download/v0.20.1/wordcraft-0.20.1-linux-x86_64.tar.gz"
+sha256 = "346ef3944f238783afbaff5eb4f48cda1a01a2429505b3b4104a5b40eeb8cfb2"
+binary_name = "wordcraft-cli"
+
+[[apps]]
+app = "grid"
+display_name = "GridCraft"
+version = "0.20.0"
+repo = "cuongdm75/gridcraft"
+upstream_repo = "storytold/gridcraft"
+asset_stem = "gridcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-windows-x64-portable.zip"
+sha256 = "947fc02b71b3b9a7ee69fa4e3f3c769427349f2e2da588a2c06bf471021563ca"
+binary_name = "gridcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-cli-0.20.0-macos-universal.zip"
+sha256 = "bc35bdc767ee4e058688d4c96b70946163bfb2ed5aea009af6d9521d2b14f9cd"
+binary_name = "gridcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-x86_64.tar.gz"
+sha256 = "c990bb81168d50382ac5194b09cb93db4cd37a21ccd517c190f5557f57233165"
+binary_name = "gridcraft-cli"
+
+[[apps]]
+app = "deck"
+display_name = "DeckCraft"
+version = "0.20.0"
+repo = "cuongdm75/deckcraft"
+upstream_repo = "storytold/deckcraft"
+asset_stem = "deckcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-windows-x64-portable.zip"
+sha256 = "742230a2cc80460cac8346d91454e80bdde6b3d722055a517cf61ab8aa9e14b5"
+binary_name = "deckcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-cli-0.20.0-macos-universal.zip"
+sha256 = "bf4bbf5e44cc6f764c6ef8b6c1aad1479e7ea10871177b0aee752aeeec567dc0"
+binary_name = "deckcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.tar.gz"
+sha256 = "3ba276cb994b598aa20dfc3d32aaa39a025deeac59aeaba2c55c120b07d920c8"
+binary_name = "deckcraft-cli"
+
+[[apps]]
+app = "pdf"
+display_name = "PdfCraft"
+version = "0.23.2"
+repo = "cuongdm75/pdfcraft"
+upstream_repo = "storytold/pdfcraft"
+asset_stem = "pdfcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-windows-x64-portable.zip"
+sha256 = "8ff837be2c27953da6e22eea943915e491352eb0c7e70440850d88712ab17f4d"
+binary_name = "pdfcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-cli-0.23.2-macos-universal.zip"
+sha256 = "f071830bfe1db6511787296131abba08a6ba450a1871da2c10fe7b6377141bf4"
+binary_name = "pdfcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-linux-x86_64.tar.gz"
+sha256 = "82285d45bd9ca450ac4531328d45bb25f1a6063ce9a8ef3e80ca76578ea4857e"
+binary_name = "pdfcraft-cli"
+
+[[apps]]
+app = "mail"
+display_name = "MailCraft"
+version = "0.16.0"
+repo = "cuongdm75/mailcraft"
+upstream_repo = "UCSLabs/mailcraft"
+asset_stem = "mailcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.16.0/mailcraft-0.16.0-windows-x64-portable.zip"
+sha256 = "74a45ce27e63a36b07e5279e29898914e7b0fb42e92cb1af6c043d793882f8af"
+binary_name = "mailcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.16.0/mailcraft-cli-0.16.0-macos-universal.zip"
+sha256 = "a9f3f906b3696cd0d17b60b049e9cdf6df56a37c619ebdf00b8d59b9598fb6cd"
+binary_name = "mailcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.16.0/mailcraft-0.16.0-linux-x86_64.tar.gz"
+sha256 = "7b2b686ee9277773af6006b86f31cec7370cb93315b080ebf677f4f346fd1695"
+binary_name = "mailcraft-cli"
+
+[[apps]]
+app = "note"
+display_name = "NoteCraft"
+version = "0.0.30"
+repo = "cuongdm75/notecraft"
+upstream_repo = "AlienTechSoftware/notecraft"
+asset_stem = "notecraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.30/notecraft-0.0.30-windows-x64-portable.zip"
+sha256 = "89b4c074537fa6f902a0210688ca2cee76694d867bd99f1a5042b6665306add7"
+binary_name = "notecraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.30/NoteCraft-cli-0.0.30-macos-aarch64.zip"
+sha256 = "325045af8628730727d95c51a116a8566ddd68efca6fba9026ab72d52857bd4a"
+binary_name = "notecraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.30/notecraft-0.0.30-linux-x86_64.tar.gz"
+sha256 = "81dbfb417132e2277f06e6a7d558ea71c1c50bedf4bcf1d46bfa008ff48b95af"
+binary_name = "notecraft-cli"
+
+[[apps]]
+app = "cad"
+display_name = "CADCraft"
+version = "0.21.0"
+repo = "cuongdm75/cadcraft"
+upstream_repo = "storytold/cadcraft"
+asset_stem = "cadcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/cadcraft/releases/download/v0.21.0/cadcraft-0.21.0-windows-x64-portable.zip"
+sha256 = "643844ba39f53e830cc950a31be0219b1768fd9ef250964ce0d417115be79ef"
+binary_name = "cadcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/cadcraft/releases/download/v0.21.0/cadcraft-cli-0.21.0-macos-universal.zip"
+sha256 = "18419d96cc384c04c1939c35e3e73fd1958f195440a36d67004469122ff4b202"
+binary_name = "cadcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/cadcraft/releases/download/v0.21.0/cadcraft-0.21.0-linux-x86_64.tar.gz"
+sha256 = "b636a7e7e5a417f3f3425167013b848a9829b961f21372603654a5523524dff4"
+binary_name = "cadcraft-cli"
+
+[[apps]]
+app = "solid"
+display_name = "SolidCraft"
+version = "0.56.0"
+repo = "cuongdm75/solidcraft"
+upstream_repo = "tangency-labs/solidcraft"
+asset_stem = "solidcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.56.0/solidcraft-0.56.0-windows-x64-portable.zip"
+sha256 = "09bdc3c28c3e0422d60fd6bd9185341ae58c6ebe081191e67547a126094b1c25"
+binary_name = "solidcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.56.0/solidcraft-cli-0.56.0-macos-universal.zip"
+sha256 = "011a6e0f3a4e5c22da14263dd6dcaeb4056d8c04a46acb127941371da2243d73"
+binary_name = "solidcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.56.0/solidcraft-0.56.0-linux-x86_64.tar.gz"
+sha256 = "facfd3a39a6fb3e65d64b133a80afc5001c6abc94f8be3d8148ac9e99b47bfa8"
+binary_name = "solidcraft-cli"
+
+[[apps]]
+app = "photo"
+display_name = "PhotoCraft"
+version = "0.24.1"
+repo = "cuongdm75/photocraft"
+upstream_repo = "storytold/photocraft"
+asset_stem = "photocraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/photocraft/releases/download/v0.24.1/photocraft-0.24.1-windows-x64-portable.zip"
+sha256 = "816ab59bd9f198df85be8306c41793c3e15d642e443d302f77c93e05636408c7"
+binary_name = "photocraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/photocraft/releases/download/v0.24.1/photocraft-cli-0.24.1-macos-universal.zip"
+sha256 = "6bb23e6736f00d0afdac67db81ff234f5dc94a1da4ba537b642eb4faaacfebfe"
+binary_name = "photocraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/photocraft/releases/download/v0.24.1/photocraft-0.24.1-linux-x86_64.tar.gz"
+sha256 = "4fb3c548c8c1590252e174730659258c03ba31f1272a33ff146685d373720d4f"
+binary_name = "photocraft-cli"
+
+[[apps]]
+app = "vector"
+display_name = "VectorCraft"
+version = "0.25.2"
+repo = "cuongdm75/vectorcraft"
+upstream_repo = "storytold/vectorcraft"
+asset_stem = "vectorcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/vectorcraft/releases/download/v0.25.2/vectorcraft-0.25.2-windows-x64-portable.zip"
+sha256 = "f54a1d01ec29655173078e9632f239d7349ba5a1965531bb2ed06c0e414486fe"
+binary_name = "vectorcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/vectorcraft/releases/download/v0.25.2/vectorcraft-cli-0.25.2-macos-universal.zip"
+sha256 = "8961ff1b74fe508cd115a860e48d1697167eeb8e3b8e66e477c37d09837a5607"
+binary_name = "vectorcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/vectorcraft/releases/download/v0.25.2/vectorcraft-0.25.2-linux-x86_64.tar.gz"
+sha256 = "41d607979bdbe012f8cd601ea23762123026a4db0ed4471aaee82d1146331037"
+binary_name = "vectorcraft-cli"
+
+[[apps]]
+app = "fig"
+display_name = "FigCraft"
+version = "0.19.0"
+repo = "cuongdm75/figcraft"
+upstream_repo = "storytold/figcraft"
+asset_stem = "figcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/figcraft/releases/download/v0.19.0/figcraft-0.19.0-windows-x64-portable.zip"
+sha256 = "d7139c1cd72fc07aa48e703a0916ed89ec6df1a276e15ea034fcb45372e32e6c"
+binary_name = "figcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/figcraft/releases/download/v0.19.0/figcraft-cli-0.19.0-macos-universal.zip"
+sha256 = "435a282994cbcdb35d6dfbf9d52e303fce7b3ab47ed21b8759723704d1a546e7"
+binary_name = "figcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/figcraft/releases/download/v0.19.0/figcraft-0.19.0-linux-x86_64.tar.gz"
+sha256 = "fd640e7b3af81a5a8661c808f353ce4f0902d2e05af111f61af9e8d603433b60"
+binary_name = "figcraft-cli"
+
+[[apps]]
+app = "film"
+display_name = "FilmCraft"
+version = "0.21.0"
+repo = "cuongdm75/filmcraft"
+upstream_repo = "storytold/filmcraft"
+asset_stem = "filmcraft"
+mcp_args = ["mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/storytold/filmcraft/releases/download/v0.21.0/filmcraft-0.21.0-windows-x64-portable.zip"
+sha256 = "59aa7c7f8e4ad2bb14ce58622b4d22d7ed0142172c5597a6a3f81f6eb20862da"
+binary_name = "filmcraft-cli.exe"
+
+[apps.targets.macos]
+url = "https://github.com/storytold/filmcraft/releases/download/v0.21.0/filmcraft-cli-0.21.0-macos-universal.zip"
+sha256 = "edabb29c2e2ff310e34fde6507283d2f56bda784231ac487719c2f755bfe0085"
+binary_name = "filmcraft-cli"
+
+[apps.targets.linux]
+url = "https://github.com/storytold/filmcraft/releases/download/v0.21.0/filmcraft-0.21.0-linux-x86_64.tar.gz"
+sha256 = "4023f8c864ee2bf9b66319cd5b6e719e66c5f49b892720ae78bf62253af8d39d"
+binary_name = "filmcraft-cli"
+
+# --- Extra 10 ArtCraft Suite Apps ---
+
+[[extra_apps]]
+app = "light"
+display_name = "LightCraft"
+version = "0.22.0"
+repo = "cuongdm75/lightcraft"
+upstream_repo = "storytold/lightcraft"
+asset_stem = "lightcraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/lightcraft/releases/download/v0.22.0/lightcraft-0.22.0-windows-x64-portable.zip"
+sha256 = "7be5bb8028fc79345483e0312a9c9114e62a211e505d4b59bf09474a61032f19"
+binary_name = "lightcraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/lightcraft/releases/download/v0.22.0/lightcraft-cli-0.22.0-macos-universal.zip"
+sha256 = "ebe8f7f8f8e552d95cb46a5c698c4841e6028430882b5c30f2efed01ea4d6fb0"
+binary_name = "lightcraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/lightcraft/releases/download/v0.22.0/lightcraft-0.22.0-linux-x86_64.tar.gz"
+sha256 = "103b3178047be768d29f88616308604a3474c305575bd42f922103939f15246c"
+binary_name = "lightcraft-cli"
+
+[[extra_apps]]
+app = "effect"
+display_name = "EffectCraft"
+version = "0.26.0"
+repo = "cuongdm75/effectcraft"
+upstream_repo = "storytold/effectcraft"
+asset_stem = "effectcraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-0.26.0-windows-x64-portable.zip"
+sha256 = "f644a1b66f91051e338f01370fb05932f6115dbfefb197f82d8fa6afa5bea20d"
+binary_name = "effectcraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-cli-0.26.0-macos-universal.zip"
+sha256 = "07bab56824ada3801cefee396beb901b275196fcbe9da80dc967744dc1703a90"
+binary_name = "effectcraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-0.26.0-linux-x86_64.tar.gz"
+sha256 = "d176035efd5abb0a8b55e387504aa9cf71d00b4fbd562d20f68fadf6fec73757"
+binary_name = "effectcraft-cli"
+
+[[extra_apps]]
+app = "ani"
+display_name = "AniCraft"
+version = "0.3.0"
+repo = "cuongdm75/anicraft"
+upstream_repo = "storytold/anicraft"
+asset_stem = "anicraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/anicraft/releases/download/v0.3.0/anicraft-0.3.0-windows-x64-portable.zip"
+sha256 = "0517bb09cd3ba8a053b7f8d44d3c34b5cda834f27501fcb8279b1ae2b6828514"
+binary_name = "anicraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/anicraft/releases/download/v0.3.0/anicraft-cli-0.3.0-macos-universal.zip"
+sha256 = "98cad0029ea455448c737bcefa0abac257dd8728fb25147d349a2af52e688607"
+binary_name = "anicraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/anicraft/releases/download/v0.3.0/anicraft-0.3.0-linux-x86_64.tar.gz"
+sha256 = "c83b78c1293bf37920aefe8bdca4443cf1d53fec450499872fc7fe5243eb114d"
+binary_name = "anicraft-cli"
+
+[[extra_apps]]
+app = "design"
+display_name = "DesignCraft"
+version = "0.22.0"
+repo = "cuongdm75/designcraft"
+upstream_repo = "storytold/designcraft"
+asset_stem = "designcraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-0.22.0-windows-x64-portable.zip"
+sha256 = "975b67734e1c8f681d31ee070811d30655d7443ece5dafa2598783af818c2b9c"
+binary_name = "designcraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-cli-0.22.0-macos-universal.zip"
+sha256 = "f960151bfabac87b6aa413a7ebe92722127db3c9ce2d02b2b6353627ef0e5680"
+binary_name = "designcraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-0.22.0-linux-x86_64.tar.gz"
+sha256 = "cef3956cbbd4df1087bc845200e59e5c478666a40b1829d4b96592e007fd9ba6"
+binary_name = "designcraft-cli"
+
+[[extra_apps]]
+app = "sound"
+display_name = "SoundCraft"
+version = "0.21.0"
+repo = "cuongdm75/soundcraft"
+upstream_repo = "storytold/soundcraft"
+asset_stem = "soundcraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-0.21.0-windows-x64-portable.zip"
+sha256 = "52d35b6977e48404110b3a70f5b817191543d51906da609e12940d0abd89ae90"
+binary_name = "soundcraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-cli-0.21.0-macos-universal.zip"
+sha256 = "8f765ae92917254b5231d75e89acf903f7258f23d1604305385fbe93efcdb6a7"
+binary_name = "soundcraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-0.21.0-linux-x86_64.tar.gz"
+sha256 = "865c004305f8704fc5568b94a28db6f6ce5c2809a0a3ce34a02f62c07fdacf98"
+binary_name = "soundcraft-cli"
+
+[[extra_apps]]
+app = "texture"
+display_name = "TextureCraft"
+version = "0.6.1"
+repo = "cuongdm75/texturecraft"
+upstream_repo = "storytold/texturecraft"
+asset_stem = "texturecraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/texturecraft/releases/download/v0.6.1/texturecraft-0.6.1-windows-x64-portable.zip"
+sha256 = "0f17a4be9464f4280f7a930bd06ca99b22bd99db5c0b2fc61ea15253a7e96024"
+binary_name = "texturecraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/texturecraft/releases/download/v0.6.1/texturecraft-cli-0.6.1-macos-universal.zip"
+sha256 = "80a65494a740d100797d54a55c43ff32ee40ee19678eebae8200f52cbba33bdc"
+binary_name = "texturecraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/texturecraft/releases/download/v0.6.1/texturecraft-0.6.1-linux-x86_64.tar.gz"
+sha256 = "e17d14a1ebb9f611da461708c29888750f982fdd7f0cd11e1690ec4a84068600"
+binary_name = "texturecraft-cli"
+
+[[extra_apps]]
+app = "material"
+display_name = "MaterialCraft"
+version = "0.4.1"
+repo = "cuongdm75/materialcraft"
+upstream_repo = "storytold/materialcraft"
+asset_stem = "materialcraft"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/materialcraft/releases/download/v0.4.1/materialcraft-0.4.1-windows-x64-portable.zip"
+sha256 = "81199fccf991f940d591af150f550a89e5376463c025c4ee7d3eb9492a30caa1"
+binary_name = "materialcraft-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/materialcraft/releases/download/v0.4.1/materialcraft-cli-0.4.1-macos-universal.zip"
+sha256 = "bcf0e87191dfca39ba14c8110823b21ed5bc5078ad7ae8e4cff380d83fec6edc"
+binary_name = "materialcraft-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/materialcraft/releases/download/v0.4.1/materialcraft-0.4.1-linux-x86_64.tar.gz"
+sha256 = "43115f8d3e2fee8f9f29bc07b03c984c2e8f6d04e0e1959439d73ec5cdf6830e"
+binary_name = "materialcraft-cli"
+
+[[extra_apps]]
+app = "craft-anything"
+display_name = "Craft Anything"
+version = "0.6.1"
+repo = "cuongdm75/craft-anything"
+upstream_repo = "storytold/craft-anything"
+asset_stem = "craft-anything"
+mcp_args = ["mcp"]
+
+[extra_apps.targets.windows]
+url = "https://github.com/storytold/craft-anything/releases/download/v0.6.1/craft-anything-0.6.1-windows-x64-portable.zip"
+sha256 = "bd370fbaa2b44dbc13581db5ffd2bf66924ed40e433c7902212aa17ca781de54"
+binary_name = "craft-anything-cli.exe"
+
+[extra_apps.targets.macos]
+url = "https://github.com/storytold/craft-anything/releases/download/v0.6.1/craft-anything-cli-0.6.1-macos-universal.zip"
+sha256 = "ddbae05f52a5526e149f656b0b44cf73a60ad9ec0a33d718f330bf231b988c2f"
+binary_name = "craft-anything-cli"
+
+[extra_apps.targets.linux]
+url = "https://github.com/storytold/craft-anything/releases/download/v0.6.1/craft-anything-0.6.1-linux-x86_64.tar.gz"
+sha256 = "83ec0730c9117f399122b315c63ed4c3a8d31ac55bddd74cb8b33cd2f76ef704"
+binary_name = "craft-anything-cli"
+
+[[extra_apps]]
+app = "stencil"
+display_name = "StencilCraft"
+version = "0.1.0"
+repo = "cuongdm75/stencilcraft"
+upstream_repo = "storytold/stencilcraft"
+asset_stem = "stencilcraft"
+mcp_args = ["mcp"]
+
+[[extra_apps]]
+app = "loop"
+display_name = "LoopCraft"
+version = "0.1.0"
+repo = "cuongdm75/loopcraft"
+upstream_repo = "storytold/loopcraft"
+asset_stem = "loopcraft"
+mcp_args = ["mcp"]

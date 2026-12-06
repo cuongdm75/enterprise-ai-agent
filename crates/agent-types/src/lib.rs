@@ -5,6 +5,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod skill;
+pub mod swarm;
+
+pub use skill::*;
+pub use swarm::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -466,6 +472,18 @@ pub struct SetupConfig {
     pub roles: Vec<Role>,
     #[serde(default)]
     pub knowledge_dirs: Vec<String>,
+    #[serde(default)]
+    pub workspaces_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRule {
+    pub id: String,
+    pub name: String,
+    pub scope: String,
+    pub enabled: bool,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +504,23 @@ impl Default for MailConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraftConfig {
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_update_on_startup: bool,
+}
+
+impl Default for CraftConfig {
+    fn default() -> Self {
+        Self {
+            manifest_url: None,
+            auto_update_on_startup: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -500,6 +535,8 @@ pub struct AppConfig {
     pub setup: SetupConfig,
     #[serde(default)]
     pub mail: MailConfig,
+    #[serde(default)]
+    pub craft: CraftConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,13 +593,31 @@ pub struct HarnessConfig {
     pub enable_visual_verifier: bool,
     #[serde(default)]
     pub vision_model: Option<String>,
+    #[serde(default = "default_max_worker_tool_turns")]
+    pub max_worker_tool_turns: usize,
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: usize,
+    #[serde(default = "default_compact_trigger_ratio")]
+    pub compact_trigger_ratio: f64,
+    #[serde(default = "default_compact_keep_recent_messages")]
+    pub compact_keep_recent_messages: usize,
+    #[serde(default = "default_max_tool_result_bytes")]
+    pub max_tool_result_bytes: usize,
+    #[serde(default = "default_max_file_chunk_bytes")]
+    pub max_file_chunk_bytes: usize,
+    #[serde(default = "default_max_read_file_bytes")]
+    pub max_read_file_bytes: usize,
+    #[serde(default = "default_max_tokens_per_job")]
+    pub max_tokens_per_job: Option<u64>,
+    #[serde(default = "default_max_tokens_per_agent")]
+    pub max_tokens_per_agent: Option<u64>,
 }
 
 fn default_max_steps() -> usize {
-    25
+    40
 }
 fn default_max_active_tools() -> usize {
-    40
+    96
 }
 fn default_max_verify_retries() -> usize {
     2
@@ -576,6 +631,33 @@ fn default_mcp_timeout() -> u64 {
 fn default_mcp_idle() -> u64 {
     300
 }
+fn default_max_worker_tool_turns() -> usize {
+    14
+}
+fn default_context_window_tokens() -> usize {
+    32_768
+}
+fn default_compact_trigger_ratio() -> f64 {
+    0.72
+}
+fn default_compact_keep_recent_messages() -> usize {
+    8
+}
+fn default_max_tool_result_bytes() -> usize {
+    8_192
+}
+fn default_max_file_chunk_bytes() -> usize {
+    16_384
+}
+fn default_max_read_file_bytes() -> usize {
+    33_554_432
+}
+fn default_max_tokens_per_job() -> Option<u64> {
+    None
+}
+fn default_max_tokens_per_agent() -> Option<u64> {
+    None
+}
 
 impl Default for HarnessConfig {
     fn default() -> Self {
@@ -588,14 +670,38 @@ impl Default for HarnessConfig {
             mcp_idle_shutdown_secs: default_mcp_idle(),
             enable_visual_verifier: true,
             vision_model: None,
+            max_worker_tool_turns: default_max_worker_tool_turns(),
+            context_window_tokens: default_context_window_tokens(),
+            compact_trigger_ratio: default_compact_trigger_ratio(),
+            compact_keep_recent_messages: default_compact_keep_recent_messages(),
+            max_tool_result_bytes: default_max_tool_result_bytes(),
+            max_file_chunk_bytes: default_max_file_chunk_bytes(),
+            max_read_file_bytes: default_max_read_file_bytes(),
+            max_tokens_per_job: default_max_tokens_per_job(),
+            max_tokens_per_agent: default_max_tokens_per_agent(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTokenUsage {
+    pub agent_key: String,
+    pub name: String,
+    pub role: String,
+    pub token_in: i64,
+    pub token_out: i64,
+    pub total_tokens: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub tool_tiers: BTreeMap<String, PermissionTier>,
+    #[serde(default)]
+    pub allow_external_read: bool,
+    #[serde(default)]
+    pub allowed_read_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -614,6 +720,7 @@ pub struct DataPaths {
     pub apps_dir: PathBuf,
     pub workspaces_dir: PathBuf,
     pub flows_dir: PathBuf,
+    pub skills_dir: PathBuf,
     pub config_path: PathBuf,
 }
 
@@ -627,6 +734,7 @@ impl DataPaths {
             apps_dir: root.join("apps"),
             workspaces_dir: root.join("workspaces"),
             flows_dir: root.join("flows"),
+            skills_dir: root.join("skills"),
             config_path: root.join("config.toml"),
             root,
         }
@@ -640,6 +748,58 @@ impl DataPaths {
         std::fs::create_dir_all(&self.apps_dir)?;
         std::fs::create_dir_all(&self.workspaces_dir)?;
         std::fs::create_dir_all(&self.flows_dir)?;
+        std::fs::create_dir_all(&self.skills_dir)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_config_defaults_and_serde_fallback() {
+        let def = HarnessConfig::default();
+        assert_eq!(def.max_steps, 40);
+        assert_eq!(def.max_active_tools, 96);
+        assert_eq!(def.max_worker_tool_turns, 14);
+        assert_eq!(def.max_verify_retries, 2);
+        assert_eq!(def.loop_repeat_threshold, 3);
+        assert_eq!(def.context_window_tokens, 32_768);
+        assert!((def.compact_trigger_ratio - 0.72).abs() < f64::EPSILON);
+        assert_eq!(def.compact_keep_recent_messages, 8);
+        assert_eq!(def.max_tool_result_bytes, 8_192);
+        assert_eq!(def.max_file_chunk_bytes, 16_384);
+        assert_eq!(def.max_read_file_bytes, 33_554_432);
+        assert_eq!(def.max_tokens_per_job, None);
+        assert_eq!(def.max_tokens_per_agent, None);
+
+        let parsed: HarnessConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.max_steps, 40);
+        assert_eq!(parsed.max_active_tools, 96);
+        assert_eq!(parsed.max_worker_tool_turns, 14);
+        assert_eq!(parsed.context_window_tokens, 32_768);
+        assert!((parsed.compact_trigger_ratio - 0.72).abs() < f64::EPSILON);
+        assert_eq!(parsed.compact_keep_recent_messages, 8);
+        assert_eq!(parsed.max_tool_result_bytes, 8_192);
+        assert_eq!(parsed.max_file_chunk_bytes, 16_384);
+        assert_eq!(parsed.max_read_file_bytes, 33_554_432);
+        assert_eq!(parsed.max_tokens_per_job, None);
+        assert_eq!(parsed.max_tokens_per_agent, None);
+    }
+
+    #[test]
+    fn craft_config_defaults_and_serde_fallback() {
+        let def = CraftConfig::default();
+        assert_eq!(def.manifest_url, None);
+        assert!(def.auto_update_on_startup);
+
+        let parsed: CraftConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.manifest_url, None);
+        assert!(parsed.auto_update_on_startup);
+
+        let disabled: CraftConfig =
+            serde_json::from_str(r#"{"auto_update_on_startup":false}"#).unwrap();
+        assert!(!disabled.auto_update_on_startup);
     }
 }

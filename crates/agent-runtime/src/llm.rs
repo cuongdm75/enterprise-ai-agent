@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use agent_llm::{
-    ChatRequest, LlmProvider, OllamaProvider, ProviderPingResult, ScriptedProvider,
-    scripted_business_mcp_responses, scripted_cad_qto_responses, scripted_chat_echo,
-    scripted_mail_triage_responses, scripted_media_brief_responses,
+    ChatRequest, LlmProvider, OllamaProvider, OpenAiCompatibleProvider, ProviderPingResult,
+    ScriptedProvider, scripted_business_mcp_responses, scripted_cad_qto_responses,
+    scripted_chat_echo, scripted_mail_triage_responses, scripted_media_brief_responses,
     scripted_pdf_grid_word_responses, scripted_resume_finish,
 };
 use agent_storage::secrets;
@@ -87,6 +87,25 @@ pub fn resolve_ollama_api_key() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn resolve_provider_api_key(provider: &str) -> Option<String> {
+    let lower = provider.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "openai" | "openai_compatible" | "openai-compatible" | "openrouter"
+    ) {
+        if let Some(val) = secrets::get_secret("openai_api_key") {
+            return Some(val);
+        }
+        if let Ok(val) = std::env::var("OPENAI_API_KEY") {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    resolve_ollama_api_key()
+}
+
 pub fn build_provider(
     cfg: &AppConfig,
     purpose: ProviderPurpose,
@@ -118,7 +137,14 @@ pub fn build_provider(
         return Ok(Arc::new(ScriptedProvider::new(responses)));
     }
 
-    let api_key = resolve_ollama_api_key();
+    let api_key = resolve_provider_api_key(mode);
+    if matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "openai" | "openai_compatible" | "openai-compatible" | "openrouter"
+    ) {
+        let provider = OpenAiCompatibleProvider::from_config(&cfg.llm, api_key)?;
+        return Ok(Arc::new(provider));
+    }
     let provider = OllamaProvider::from_config(&cfg.llm, api_key)?;
     Ok(Arc::new(provider))
 }
@@ -130,7 +156,13 @@ pub async fn ping_llm(cfg: &AppConfig) -> Result<ProviderPingResult> {
             reply: "pong (offline scripted)".to_string(),
         });
     }
-    let provider = OllamaProvider::from_config(&cfg.llm, resolve_ollama_api_key())?;
+    let provider = build_provider(
+        cfg,
+        ProviderPurpose::Chat {
+            prompt: "ping".to_string(),
+        },
+        None,
+    )?;
     let resp = provider
         .chat(ChatRequest {
             messages: vec![Message::user("Reply with: pong")],

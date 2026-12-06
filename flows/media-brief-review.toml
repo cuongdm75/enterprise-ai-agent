@@ -1,16 +1,30 @@
 id = "media-brief-review"
 name = "Nhận brief -> Xử lý tài nguyên -> Trình duyệt"
 description = "Nhận brief chiến dịch, tạo banner SVG đa kích thước, phụ đề SRT, storyboard, deck trình bày và trình duyệt gửi khách hàng."
-tainted_input = false
+tainted_input = true
 servers = ["vector", "photo", "film", "deck", "mail"]
 
 [tool_tiers]
+"vector__read_svg" = "ReadOnly"
+"vector__check_brand_palette" = "ReadOnly"
 "vector__create_banner" = "DraftWrite"
+"photo__get_image_info" = "ReadOnly"
+"photo__check_brand_colors" = "ReadOnly"
 "photo__resize_image" = "DraftWrite"
 "film__add_subtitles" = "DraftWrite"
 "film__generate_storyboard" = "DraftWrite"
-"deck__create_deck" = "DraftWrite"
+"deck__new_presentation" = "DraftWrite"
+"deck__add_slide" = "DraftWrite"
+"deck__add_text_box" = "DraftWrite"
+"deck__insert_picture" = "DraftWrite"
+"deck__inspect_slide" = "ReadOnly"
+"deck__render_slide" = "ReadOnly"
+"deck__save_presentation" = "DraftWrite"
+"deck__export" = "DraftWrite"
+"mail__save_draft" = "DraftWrite"
 "mail__send" = "ExternalSideEffect"
+# Mock-craft-mcp compatibility
+"deck__create_deck" = "DraftWrite"
 
 [[steps]]
 id = "vec_banner"
@@ -37,11 +51,11 @@ expected_output = "storyboard.md"
 
 [[steps]]
 id = "deck_review"
-description = "Create campaign review deck via `deck__create_deck`."
+description = "Create campaign review presentation via `deck__new_presentation` -> `deck__add_slide` -> `deck__insert_picture` / `deck__add_text_box` -> `deck__render_slide` -> `deck__save_presentation` / `deck__export` (or `deck__create_deck` on mock)."
 server = "deck"
 expected_output = "review_deck.md"
 
 [[steps]]
 id = "gate_media"
-description = "Propose sending campaign package to client via `mail__send` (requires Human Approval)."
+description = "Save reply draft via `mail__save_draft` and propose sending campaign package to client via `mail__send` (requires Human Approval)."
 server = "mail"

@@ -40,6 +40,136 @@ fn unescape_xml(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
+fn strip_inner_xml_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_font_size(open_tag: &str) -> f64 {
+    if let Some(fs) = extract_attr(open_tag, "font-size")
+        .map(|s| s.trim().trim_end_matches("px"))
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        return fs;
+    }
+    if let Some(style) = extract_attr(open_tag, "style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':')
+                && k.trim().eq_ignore_ascii_case("font-size")
+                && let Ok(fs) = v.trim().trim_end_matches("px").parse::<f64>()
+            {
+                return fs;
+            }
+        }
+    }
+    16.0
+}
+
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                cols.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cols.push(cur.trim().to_string());
+    cols
+}
+
+fn parse_svg_dim(raw: Option<&str>) -> Result<Option<f64>, ()> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.ends_with('%') {
+        let num = s.trim_end_matches('%').trim().parse::<f64>().map_err(|_| ())?;
+        return if num.is_finite() && num > 0.0 {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let cleaned = s
+        .trim_end_matches("px")
+        .trim_end_matches("pt")
+        .trim_end_matches("pc")
+        .trim_end_matches("cm")
+        .trim_end_matches("mm")
+        .trim_end_matches("in")
+        .trim();
+    let val = cleaned.parse::<f64>().map_err(|_| ())?;
+    if val.is_finite() && val > 0.0 {
+        Ok(Some(val))
+    } else {
+        Err(())
+    }
+}
+
+fn split_tspan_segments(inner_xml: &str, parent_font_size: f64) -> Vec<(String, f64)> {
+    if !inner_xml.contains("<tspan") {
+        let text = unescape_xml(strip_inner_xml_tags(inner_xml).trim());
+        return vec![(text, parent_font_size)];
+    }
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = inner_xml[cursor..].find("<tspan") {
+        let start = cursor + rel;
+        let Some(gt_rel) = inner_xml[start..].find('>') else {
+            break;
+        };
+        let open = &inner_xml[start..start + gt_rel + 1];
+        let body_start = start + gt_rel + 1;
+        if open.trim_end().ends_with("/>") {
+            cursor = body_start;
+            continue;
+        }
+        let Some(close_rel) = inner_xml[body_start..].find("</tspan>") else {
+            break;
+        };
+        let seg_fs = if extract_attr(open, "font-size").is_some()
+            || extract_attr(open, "style").is_some_and(|s| s.contains("font-size"))
+        {
+            extract_font_size(open)
+        } else {
+            parent_font_size
+        };
+        let seg_text = unescape_xml(strip_inner_xml_tags(&inner_xml[body_start..body_start + close_rel]).trim());
+        if !seg_text.is_empty() {
+            segments.push((seg_text, seg_fs));
+        }
+        cursor = body_start + close_rel + "</tspan>".len();
+    }
+    if segments.is_empty() {
+        let fallback = unescape_xml(strip_inner_xml_tags(inner_xml).trim());
+        vec![(fallback, parent_font_size)]
+    } else {
+        segments
+    }
+}
+
 pub fn verify_svg(file_path: &str, content: &str) -> Vec<VerificationIssue> {
     let mut issues = Vec::new();
     if content.contains("[TODO]") || content.contains("{{") {
@@ -62,24 +192,22 @@ pub fn verify_svg(file_path: &str, content: &str) -> Vec<VerificationIssue> {
     };
     let root_tag = &content[svg_start..svg_start + tag_end_rel + 1];
 
-    let width = extract_attr(root_tag, "width")
-        .map(|s| s.trim().trim_end_matches("px"))
-        .and_then(|s| s.parse::<f64>().ok());
-    if !width.is_some_and(|w| w.is_finite() && w > 0.0) {
+    let parsed_width = parse_svg_dim(extract_attr(root_tag, "width"));
+    if parsed_width.is_err() {
         issues.push(issue(file_path, "SVG root `width` must be numeric and > 0"));
     }
-
-    let height = extract_attr(root_tag, "height")
-        .map(|s| s.trim().trim_end_matches("px"))
-        .and_then(|s| s.parse::<f64>().ok());
-    if !height.is_some_and(|h| h.is_finite() && h > 0.0) {
+    let parsed_height = parse_svg_dim(extract_attr(root_tag, "height"));
+    if parsed_height.is_err() {
         issues.push(issue(
             file_path,
             "SVG root `height` must be numeric and > 0",
         ));
     }
 
+    let width = parsed_width.ok().flatten();
+    let height = parsed_height.ok().flatten();
     let mut vb_width = width.unwrap_or(0.0);
+    let mut has_valid_vb = false;
     match extract_attr(root_tag, "viewBox") {
         None => issues.push(issue(file_path, "SVG missing required `viewBox` attribute")),
         Some(vb) => {
@@ -92,8 +220,18 @@ pub fn verify_svg(file_path: &str, content: &str) -> Vec<VerificationIssue> {
                 issues.push(issue(file_path, format!("SVG invalid viewBox `{vb}`")));
             } else {
                 vb_width = nums[2];
+                has_valid_vb = true;
             }
         }
+    }
+    if width.is_none() && !has_valid_vb && parsed_width.is_ok() {
+        issues.push(issue(file_path, "SVG root `width` must be numeric and > 0"));
+    }
+    if height.is_none() && !has_valid_vb && parsed_height.is_ok() {
+        issues.push(issue(
+            file_path,
+            "SVG root `height` must be numeric and > 0",
+        ));
     }
 
     let mut search_from = 0usize;
@@ -104,29 +242,36 @@ pub fn verify_svg(file_path: &str, content: &str) -> Vec<VerificationIssue> {
             break;
         };
         let open_tag = &content[start..start + gt_rel + 1];
+        if open_tag.trim_end().ends_with("/>") {
+            search_from = start + gt_rel + 1;
+            continue;
+        }
         let body_start = start + gt_rel + 1;
         let Some(close_rel) = content[body_start..].find("</text>") else {
             issues.push(issue(file_path, "SVG <text> missing closing </text>"));
             break;
         };
-        let raw_inner = &content[body_start..body_start + close_rel];
-        let text = unescape_xml(raw_inner.trim());
-        if text.is_empty() {
+        let inner_slice = &content[body_start..body_start + close_rel];
+        let parent_fs = extract_font_size(open_tag);
+        let skip_fit_check = open_tag.contains("textLength=") || open_tag.contains("scale(");
+        let segments = split_tspan_segments(inner_slice, parent_fs);
+        if segments.iter().all(|(t, _)| t.is_empty()) {
             issues.push(issue(file_path, "SVG contains empty <text> element"));
-        } else if vb_width > 0.0 {
-            let font_size = extract_attr(open_tag, "font-size")
-                .map(|s| s.trim().trim_end_matches("px"))
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(16.0);
-            let est_width = (text.chars().count() as f64) * font_size * SVG_CHAR_WIDTH_RATIO;
-            if est_width > vb_width * 0.95 {
-                issues.push(issue(
-                    file_path,
-                    format!(
-                        "SVG text tràn khung: `{text}` (~{est_width:.1}px > {:.1}px)",
-                        vb_width * 0.95
-                    ),
-                ));
+        } else if vb_width > 0.0 && !skip_fit_check {
+            for (seg_text, seg_fs) in segments {
+                if seg_text.is_empty() {
+                    continue;
+                }
+                let est_width = (seg_text.chars().count() as f64) * seg_fs * SVG_CHAR_WIDTH_RATIO;
+                if est_width > vb_width * 0.95 {
+                    issues.push(issue(
+                        file_path,
+                        format!(
+                            "SVG text tràn khung: `{seg_text}` (~{est_width:.1}px > {:.1}px)",
+                            vb_width * 0.95
+                        ),
+                    ));
+                }
             }
         }
         search_from = body_start + close_rel + "</text>".len();
@@ -137,7 +282,7 @@ pub fn verify_svg(file_path: &str, content: &str) -> Vec<VerificationIssue> {
 
 fn parse_srt_timestamp(s: &str) -> Option<u64> {
     let s = s.trim();
-    let (hms, ms_str) = s.split_once(',')?;
+    let (hms, ms_str) = s.split_once(',').or_else(|| s.split_once('.'))?;
     if ms_str.len() != 3 {
         return None;
     }
@@ -157,12 +302,23 @@ fn parse_srt_timestamp(s: &str) -> Option<u64> {
 
 pub fn verify_srt(file_path: &str, content: &str) -> Vec<VerificationIssue> {
     let mut issues = Vec::new();
-    let normalized = content.replace("\r\n", "\n");
-    let blocks: Vec<&str> = normalized
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .collect();
+    let cleaned = content.trim_start_matches('\u{FEFF}');
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(current);
+                current = Vec::new();
+            }
+        } else {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
 
     if blocks.is_empty() {
         issues.push(issue(file_path, "SRT file contains no subtitle cues"));
@@ -170,9 +326,8 @@ pub fn verify_srt(file_path: &str, content: &str) -> Vec<VerificationIssue> {
     }
 
     let mut prev_end_ms: Option<u64> = None;
-    for (idx, block) in blocks.iter().enumerate() {
+    for (idx, lines) in blocks.iter().enumerate() {
         let expected_no = idx + 1;
-        let lines: Vec<&str> = block.lines().collect();
         if lines.len() < 3 {
             issues.push(issue(
                 file_path,
@@ -252,19 +407,21 @@ pub fn verify_srt(file_path: &str, content: &str) -> Vec<VerificationIssue> {
 
 pub fn verify_csv(file_path: &str, content: &str) -> Vec<VerificationIssue> {
     let mut issues = Vec::new();
-    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let cleaned = content.trim_start_matches('\u{FEFF}');
+    let mut lines = cleaned.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(header) = lines.next() else {
         return issues;
     };
+    let header_lower = header.to_ascii_lowercase();
 
-    if header.starts_with("item,qty,price,total") {
+    if header_lower.starts_with("item,qty,price,total") {
         let mut sum_totals = 0.0_f64;
         let mut row_count = 0usize;
         let mut found_grand: Option<f64> = None;
 
         for (idx, line) in lines.enumerate() {
             let line_no = idx + 2;
-            let cols: Vec<&str> = line.rsplitn(4, ',').collect();
+            let cols = split_csv_row(line);
             if cols.len() < 4 {
                 issues.push(issue(
                     file_path,
@@ -272,11 +429,10 @@ pub fn verify_csv(file_path: &str, content: &str) -> Vec<VerificationIssue> {
                 ));
                 continue;
             }
-            // rsplitn reverses column order: [total, price, qty, item_prefix]
-            let total_str = cols[0].trim();
-            let price_str = cols[1].trim();
-            let qty_str = cols[2].trim();
-            let item_str = cols[3].trim();
+            let item_str = cols[0].trim();
+            let qty_str = cols[1].trim();
+            let price_str = cols[2].trim();
+            let total_str = cols[3].trim();
 
             if item_str.eq_ignore_ascii_case("GRAND_TOTAL") {
                 match total_str.parse::<f64>() {
@@ -285,6 +441,23 @@ pub fn verify_csv(file_path: &str, content: &str) -> Vec<VerificationIssue> {
                         file_path,
                         format!("CSV GRAND_TOTAL invalid `{total_str}`"),
                     )),
+                }
+                continue;
+            }
+
+            let item_lower = item_str.to_ascii_lowercase();
+            let is_adjustment_row = matches!(
+                item_lower.as_str(),
+                "discount" | "tax" | "vat" | "shipping" | "subtotal" | "fee"
+            );
+            if is_adjustment_row && qty_str.is_empty() && price_str.is_empty() {
+                if let Ok(adj) = total_str.parse::<f64>()
+                    && adj.is_finite()
+                {
+                    if item_lower != "subtotal" {
+                        sum_totals += adj;
+                    }
+                    row_count += 1;
                 }
                 continue;
             }
@@ -336,10 +509,10 @@ pub fn verify_csv(file_path: &str, content: &str) -> Vec<VerificationIssue> {
                 ));
             }
         }
-    } else if header == "part,material,qty,mass_kg" {
+    } else if header_lower == "part,material,qty,mass_kg" {
         for (idx, line) in lines.enumerate() {
             let line_no = idx + 2;
-            let cols: Vec<&str> = line.split(',').collect();
+            let cols = split_csv_row(line);
             if cols.len() != 4 {
                 issues.push(issue(
                     file_path,
@@ -412,5 +585,21 @@ mod tests {
 
         let bom_bad = "part,material,qty,mass_kg\nBase Plate,SS400,0,-1.0\n";
         assert_eq!(verify_csv("bom_bad.csv", bom_bad).len(), 2);
+
+        // Quoted comma inside item & adjustment row
+        let quoted_csv = "item,qty,price,total\n\"Server, Dual CPU\",2,1500,3000.00\nDiscount,,,-200.00\nGRAND_TOTAL,,,2800.00\n";
+        assert!(verify_csv("quoted.csv", quoted_csv).is_empty());
+    }
+
+    #[test]
+    fn svg_tspan_multiline_and_percentage_width_do_not_false_positive() {
+        let multiline = r#"<svg width="100%" height="100%" viewBox="0 0 600 400" xmlns="http://www.w3.org/2000/svg"><text x="20" y="60" font-size="24"><tspan x="20" dy="0">Quarterly Revenue Overview</tspan><tspan x="20" dy="30">APAC &amp; Enterprise Segment</tspan></text></svg>"#;
+        assert!(verify_svg("multi.svg", multiline).is_empty());
+    }
+
+    #[test]
+    fn srt_handles_bom_and_whitespace_blank_lines() {
+        let srt = "\u{FEFF}1\r\n00:00:00.000 --> 00:00:02.500\r\nXin chao\r\n \r\n2\r\n00:00:03,000 --> 00:00:05,000\r\nTam biet\r\n";
+        assert!(verify_srt("bom.srt", srt).is_empty());
     }
 }

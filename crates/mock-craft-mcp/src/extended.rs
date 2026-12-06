@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -1533,4 +1533,318 @@ fn note_write_note(args: &Value) -> Result<Value, String> {
     let title = require_str(args, "title")?;
     let body = require_str(args, "body")?;
     write_simple_file(output, &format!("# {title}\n\n{body}\n"))
+}
+
+// --- Real ArtCraft CLI Schema & Lifecycle Aliases ---
+
+fn schema_tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": desc,
+        "inputSchema": {
+            "type": "object",
+            "properties": props,
+            "required": required
+        }
+    })
+}
+
+pub fn real_artcraft_schema_tools(app: AppKind) -> Option<Vec<Value>> {
+    let tools = match app {
+        AppKind::Word => vec![
+            schema_tool("new_document", "Create a new WordCraft document in memory.", json!({}), &[]),
+            schema_tool("open_document", "Open an existing document.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool("list_documents", "List open WordCraft documents.", json!({}), &[]),
+            schema_tool("type_text", "Insert text into the active document.", json!({ "doc": { "type": "string" }, "text": { "type": "string" } }), &["text"]),
+            schema_tool("get_text", "Get plain text of the active document.", json!({ "doc": { "type": "string" } }), &[]),
+            schema_tool("list_commands", "List WordCraft meta-commands.", json!({ "query": { "type": "string" } }), &[]),
+            schema_tool("execute", "Execute a WordCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" }, "doc": { "type": "string" } }), &["command"]),
+            schema_tool("save_document", "Save the active document to disk (.docx/.md).", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["path"]),
+        ],
+        AppKind::Grid => vec![
+            schema_tool("new_workbook", "Create a new GridCraft workbook.", json!({}), &[]),
+            schema_tool("open_workbook", "Open an existing workbook.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool("write_range", "Write a 2D values array to an A1 range.", json!({ "doc": { "type": "string" }, "range": { "type": "string" }, "values": { "type": "array" } }), &["range", "values"]),
+            schema_tool("read_range", "Read values from an A1 range.", json!({ "doc": { "type": "string" }, "range": { "type": "string" } }), &["range"]),
+            schema_tool("list_commands", "List GridCraft meta-commands.", json!({ "query": { "type": "string" } }), &[]),
+            schema_tool("execute_command", "Execute a GridCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" }, "doc": { "type": "string" } }), &["command"]),
+            schema_tool("save_workbook", "Save workbook to .xlsx or .csv.", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["path"]),
+        ],
+        AppKind::Deck => vec![
+            schema_tool("new_presentation", "Create a new DeckCraft presentation.", json!({}), &[]),
+            schema_tool("open_presentation", "Open an existing presentation.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool("list_commands", "List DeckCraft commands.", json!({ "query": { "type": "string" } }), &[]),
+            schema_tool("run_command", "Run a DeckCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"]),
+            schema_tool("save_presentation", "Save presentation to .pptx or .deckcraft.", json!({ "path": { "type": "string" } }), &["path"]),
+        ],
+        AppKind::Pdf => vec![
+            schema_tool("doc_open", "Open a PDF document (supports #page=N).", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool("doc_info", "Inspect open PDF document metadata.", json!({ "doc": { "type": "string" } }), &["doc"]),
+            schema_tool("text_extract", "Extract text from an open PDF.", json!({ "doc": { "type": "string" }, "page": { "type": "integer" } }), &["doc"]),
+            schema_tool("tool_search", "Search PdfCraft compact tools.", json!({ "query": { "type": "string" }, "category": { "type": "string" } }), &[]),
+            schema_tool("tool_call", "Invoke any PdfCraft tool by name.", json!({ "name": { "type": "string" }, "arguments": { "type": "object" } }), &["name"]),
+            schema_tool("command_list", "List PdfCraft commands.", json!({}), &[]),
+            schema_tool("command_run", "Run a PdfCraft command.", json!({ "id": { "type": "string" }, "params": { "type": "object" } }), &["id"]),
+            schema_tool("doc_save", "Save open PDF document to path.", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["doc", "path"]),
+            schema_tool("doc_close", "Close open PDF document handle.", json!({ "doc": { "type": "string" } }), &["doc"]),
+        ],
+        AppKind::Cad => vec![
+            schema_tool("new_drawing", "Create a new CADCraft drawing.", json!({ "metric": { "type": "boolean" } }), &[]),
+            schema_tool("open", "Open a CAD drawing file.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool("command_line", "Run AutoCAD-syntax command line text.", json!({ "text": { "type": "string" } }), &["text"]),
+            schema_tool("list_commands", "List CADCraft commands.", json!({ "query": { "type": "string" } }), &[]),
+            schema_tool("execute", "Execute a CADCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"]),
+            schema_tool("save", "Save CAD drawing (.dxf/.dwg/.svg/.pdf).", json!({ "path": { "type": "string" } }), &["path"]),
+        ],
+        AppKind::Fig => vec![
+            schema_tool("open_file", "Open a FigCraft design file.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool("list_commands", "List FigCraft commands.", json!({ "query": { "type": "string" } }), &[]),
+            schema_tool("run_command", "Run a FigCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"]),
+            schema_tool("batch", "Run atomic FigCraft batch commands.", json!({ "commands": { "type": "array" } }), &["commands"]),
+            schema_tool("save_file", "Save FigCraft file.", json!({ "path": { "type": "string" } }), &["path"]),
+        ],
+        _ => return None,
+    };
+    Some(tools)
+}
+
+pub fn handle_real_artcraft_tool_call(
+    app: AppKind,
+    name: &str,
+    args: &Value,
+    docs: &mut HashMap<String, Value>,
+    next_doc_num: &mut usize,
+) -> Option<Result<Value, String>> {
+    let alloc_doc = |docs: &mut HashMap<String, Value>, next: &mut usize, kind: &str, path: Option<&str>| -> String {
+        let id = format!("{kind}-{}", *next);
+        *next += 1;
+        let text = path
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        docs.insert(
+            id.clone(),
+            json!({ "id": id, "kind": kind, "path": path, "text": text, "commands": [] }),
+        );
+        id
+    };
+
+    let res = match (app, name) {
+        (AppKind::Word, "new_document") => {
+            let id = alloc_doc(docs, next_doc_num, "word", None);
+            Ok(json!({ "doc": id, "ok": true }))
+        }
+        (AppKind::Word, "open_document") => require_str(args, "path").map(|p| {
+            let id = alloc_doc(docs, next_doc_num, "word", Some(p));
+            json!({ "doc": id, "path": p, "ok": true })
+        }),
+        (AppKind::Word, "list_documents") => Ok(json!({
+            "documents": docs.values().filter(|d| d["kind"] == "word").cloned().collect::<Vec<_>>()
+        })),
+        (AppKind::Word, "type_text") => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).map(str::to_string)
+                .unwrap_or_else(|| "word-1".to_string());
+            let entry = docs.entry(doc_id.clone()).or_insert_with(|| json!({ "id": doc_id, "kind": "word", "text": "" }));
+            let prev = entry["text"].as_str().unwrap_or("").to_string();
+            entry["text"] = json!(format!("{prev}{text}"));
+            Ok(json!({ "doc": doc_id, "ok": true }))
+        }
+        (AppKind::Word, "get_text") => {
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("word-1");
+            let text = docs.get(doc_id).and_then(|d| d["text"].as_str()).unwrap_or("").to_string();
+            Ok(json!({ "doc": doc_id, "text": text }))
+        }
+        (AppKind::Word, "list_commands") => Ok(json!({
+            "commands": ["para.style", "format.bold", "text.newParagraph", "file.exportPdf"]
+        })),
+        (AppKind::Word, "execute") => {
+            let cmd = require_str(args, "command");
+            cmd.map(|c| json!({ "executed": c, "ok": true }))
+        }
+        (AppKind::Word, "save_document") => require_str(args, "path").and_then(|out| {
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("word-1");
+            let body = docs.get(doc_id).and_then(|d| d["text"].as_str()).unwrap_or("WordCraft Document");
+            if out.to_ascii_lowercase().ends_with(".docx") {
+                write_minimal_ooxml(out, "word/document.xml", &format!("<w:document><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>", xml_escape(body)))
+            } else {
+                write_simple_file(out, body)
+            }
+        }),
+
+        (AppKind::Grid, "new_workbook") => {
+            let id = alloc_doc(docs, next_doc_num, "grid", None);
+            Ok(json!({ "doc": id, "ok": true }))
+        }
+        (AppKind::Grid, "open_workbook") => require_str(args, "path").map(|p| {
+            let id = alloc_doc(docs, next_doc_num, "grid", Some(p));
+            json!({ "doc": id, "path": p, "ok": true })
+        }),
+        (AppKind::Grid, "write_range") => {
+            let range = args.get("range").and_then(|v| v.as_str()).unwrap_or("A1");
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("grid-1").to_string();
+            let entry = docs.entry(doc_id.clone()).or_insert_with(|| json!({ "id": doc_id, "kind": "grid", "values": [] }));
+            entry["values"] = args.get("values").cloned().unwrap_or_else(|| json!([]));
+            Ok(json!({ "doc": doc_id, "range": range, "ok": true }))
+        }
+        (AppKind::Grid, "read_range") => {
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("grid-1");
+            let vals = docs.get(doc_id).map(|d| d["values"].clone()).unwrap_or_else(|| json!([]));
+            Ok(json!({ "doc": doc_id, "values": vals }))
+        }
+        (AppKind::Grid, "list_commands") => Ok(json!({
+            "commands": ["range.format", "sheet.add", "file.exportPdf"]
+        })),
+        (AppKind::Grid, "execute_command") => require_str(args, "command").map(|c| json!({ "executed": c, "ok": true })),
+        (AppKind::Grid, "save_workbook") => require_str(args, "path").and_then(|out| {
+            if out.to_ascii_lowercase().ends_with(".xlsx") {
+                write_minimal_ooxml(out, "xl/workbook.xml", "<workbook><sheets><sheet name=\"Sheet1\" sheetId=\"1\"/></sheets></workbook>")
+            } else {
+                write_simple_file(out, "item,qty,price,total\n")
+            }
+        }),
+
+        (AppKind::Deck, "new_presentation") => {
+            let id = alloc_doc(docs, next_doc_num, "deck", None);
+            Ok(json!({ "doc": id, "ok": true }))
+        }
+        (AppKind::Deck, "open_presentation") => require_str(args, "path").map(|p| {
+            let id = alloc_doc(docs, next_doc_num, "deck", Some(p));
+            json!({ "doc": id, "path": p, "ok": true })
+        }),
+        (AppKind::Deck, "list_commands") => Ok(json!({
+            "commands": ["slide.add", "shape.insert", "edit.select"]
+        })),
+        (AppKind::Deck, "run_command") => require_str(args, "command").map(|c| json!({ "executed": c, "ok": true })),
+        (AppKind::Deck, "save_presentation") => require_str(args, "path").and_then(|out| {
+            if out.to_ascii_lowercase().ends_with(".pptx") {
+                write_minimal_ooxml(out, "ppt/presentation.xml", "<p:presentation/>")
+            } else {
+                write_simple_file(out, "# DeckCraft Presentation\n")
+            }
+        }),
+
+        (AppKind::Pdf, "doc_open") => require_str(args, "path").map(|p| {
+            let clean = p.split('#').next().unwrap_or(p);
+            let id = alloc_doc(docs, next_doc_num, "pdf", Some(clean));
+            json!({ "doc": id, "path": p, "pages": 1 })
+        }),
+        (AppKind::Pdf, "doc_info") => {
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("pdf-1");
+            Ok(json!({ "doc": doc_id, "pages": 1 }))
+        }
+        (AppKind::Pdf, "text_extract") => {
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("pdf-1");
+            let text = docs.get(doc_id).and_then(|d| d["text"].as_str()).unwrap_or("").to_string();
+            Ok(json!({ "doc": doc_id, "text": text }))
+        }
+        (AppKind::Pdf, "tool_search") => Ok(json!({
+            "tools": [
+                { "name": "doc_combine", "category": "document" },
+                { "name": "redact_apply", "category": "security" },
+                { "name": "ocr_recognize", "category": "ocr" }
+            ]
+        })),
+        (AppKind::Pdf, "tool_call") => require_str(args, "name").map(|n| json!({ "tool": n, "ok": true })),
+        (AppKind::Pdf, "command_list") => Ok(json!({
+            "commands": ["doc_info", "text_extract", "doc_save"]
+        })),
+        (AppKind::Pdf, "command_run") => require_str(args, "id").map(|id| json!({ "id": id, "ok": true })),
+        (AppKind::Pdf, "doc_save") => require_str(args, "path").and_then(|out| {
+            ensure_parent(out)?;
+            let bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+            fs::write(out, bytes).map_err(|e| format!("failed to write `{out}`: {e}"))?;
+            Ok(json!({ "output": out, "bytes": bytes.len() }))
+        }),
+        (AppKind::Pdf, "doc_close") => {
+            if let Some(doc_id) = args.get("doc").and_then(|v| v.as_str()) {
+                docs.remove(doc_id);
+            }
+            Ok(json!({ "closed": true }))
+        }
+
+        (AppKind::Cad, "new_drawing") => {
+            let id = alloc_doc(docs, next_doc_num, "cad", None);
+            Ok(json!({ "doc": id, "ok": true }))
+        }
+        (AppKind::Cad, "open") => require_str(args, "path").map(|p| {
+            let id = alloc_doc(docs, next_doc_num, "cad", Some(p));
+            json!({ "doc": id, "path": p })
+        }),
+        (AppKind::Cad, "command_line") => require_str(args, "text").map(|t| json!({ "command_line": t, "ok": true })),
+        (AppKind::Cad, "list_commands") => Ok(json!({ "commands": ["line", "circle", "rectang", "zoom"] })),
+        (AppKind::Cad, "execute") => require_str(args, "command").map(|c| json!({ "executed": c, "ok": true })),
+        (AppKind::Cad, "save") => require_str(args, "path").and_then(|out| write_simple_file(out, "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")),
+
+        (AppKind::Fig, "open_file") => require_str(args, "path").map(|p| {
+            let id = alloc_doc(docs, next_doc_num, "fig", Some(p));
+            json!({ "document": id, "path": p })
+        }),
+        (AppKind::Fig, "list_commands") => Ok(json!({ "commands": ["design.audit", "design.fix", "design.assert"] })),
+        (AppKind::Fig, "run_command") => require_str(args, "command").map(|c| json!({ "executed": c, "ok": true })),
+        (AppKind::Fig, "batch") => Ok(json!({ "ok": true })),
+        (AppKind::Fig, "save_file") => require_str(args, "path").and_then(|out| write_simple_file(out, "{\"type\":\"figcraft\",\"nodes\":[]}\n")),
+
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn write_minimal_ooxml(output: &str, part_name: &str, part_xml: &str) -> Result<Value, String> {
+    let entries: [(&str, &[u8]); 2] = [
+        ("[Content_Types].xml", b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"),
+        (part_name, part_xml.as_bytes()),
+    ];
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in entries {
+        let local_offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&local_offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    ensure_parent(output)?;
+    fs::write(output, &out).map_err(|e| format!("failed to write `{output}`: {e}"))?;
+    Ok(json!({ "output": output, "bytes": out.len() }))
 }

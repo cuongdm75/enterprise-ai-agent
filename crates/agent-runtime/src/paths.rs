@@ -41,19 +41,30 @@ pub fn resolve_mock_craft_mcp() -> String {
 
 pub fn default_mcp_servers(apps_dir: &Path) -> BTreeMap<String, McpServerConfig> {
     let installer = CraftInstaller::new(apps_dir.to_path_buf());
-    let mock_cmd = resolve_mock_craft_mcp();
+    let workspaces_dir = apps_dir.parent().unwrap_or(apps_dir).join("workspaces");
+    let _ = std::fs::create_dir_all(&workspaces_dir);
     let mut map = BTreeMap::new();
-    for app in ["pdf", "grid", "word", "mail"] {
-        if let Ok(Some(installed)) = installer.resolve_mcp_command(app) {
-            map.insert(app.to_string(), installed);
-        } else {
-            map.insert(
-                app.to_string(),
-                McpServerConfig::stdio(
-                    mock_cmd.clone(),
-                    vec!["--app".to_string(), app.to_string()],
-                ),
+    for app in crate::roles::CRAFT_APPS {
+        if let Ok(Some(mut installed)) = installer.resolve_mcp_command(app) {
+            if let Some(secs) = crate::roles::app_call_timeout_secs(app)
+                && installed.call_timeout_secs.is_none()
+            {
+                installed.call_timeout_secs = Some(secs);
+            }
+            map.insert((*app).to_string(), installed);
+        } else if let Some(bin) = installer.discover_local_binary(app) {
+            let resolved = craft_installer::resolve_cli_sibling(&bin);
+            let args = craft_installer::default_artcraft_mcp_args(
+                app,
+                &resolved,
+                &workspaces_dir,
+                &workspaces_dir,
             );
+            let mut cfg = McpServerConfig::stdio(resolved.to_string_lossy().to_string(), args);
+            if let Some(secs) = crate::roles::app_call_timeout_secs(app) {
+                cfg.call_timeout_secs = Some(secs);
+            }
+            map.insert((*app).to_string(), cfg);
         }
     }
     map

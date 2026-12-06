@@ -1,10 +1,13 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::domain_verifier::verify_domain_file;
 
 const SPREADSHEET_ERRORS: &[&str] = &["#REF!", "#DIV/0!", "#VALUE!", "#NAME?"];
 const DOC_PLACEHOLDERS: &[&str] = &["[TODO]", "{{"];
+pub(crate) const MAX_OOXML_VERIFY_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_TEXT_VERIFY_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct VerificationIssue {
@@ -25,7 +28,20 @@ pub fn verify_files(paths: &[String]) -> Vec<VerificationIssue> {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        let Ok(content) = fs::read_to_string(path) else {
+        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
+            match validate_binary_office_or_pdf_file(raw, &ext, path) {
+                Err(issue) => {
+                    issues.push(issue);
+                    continue;
+                }
+                Ok(Some(_summary)) => {
+                    continue;
+                }
+                Ok(None) => {}
+            }
+        }
+
+        let Ok(Some(content)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) else {
             continue;
         };
 
@@ -39,17 +55,626 @@ pub fn verify_files(paths: &[String]) -> Vec<VerificationIssue> {
                 }
             }
         } else if matches!(ext.as_str(), "md" | "docx" | "txt") {
-            for marker in DOC_PLACEHOLDERS {
-                if content.contains(marker) {
-                    issues.push(VerificationIssue {
-                        file_path: raw.clone(),
-                        message: format!("Document contains unresolved placeholder `{marker}`"),
-                    });
-                }
+            issues.extend(check_doc_placeholders(raw, &content));
+            if ext == "md" {
+                issues.extend(check_markdown_content(raw, &content));
             }
         }
 
         issues.extend(verify_domain_file(raw, &ext, &content));
     }
     issues
+}
+
+/// Detect empty Markdown outputs or degenerated Markdown files containing only an empty table shell
+/// (e.g., header + separator + blank `|  |  |` data rows without actual content).
+fn check_markdown_content(file_path: &str, content: &str) -> Vec<VerificationIssue> {
+    let non_empty: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return vec![VerificationIssue {
+            file_path: file_path.to_string(),
+            message: "Markdown output file is empty".to_string(),
+        }];
+    }
+
+    let all_table_lines = non_empty.iter().all(|l| l.starts_with('|'));
+    if all_table_lines && non_empty.len() >= 2 {
+        let is_separator = |line: &str| {
+            let inner = line.trim_matches('|').trim();
+            !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| matches!(c, '-' | ':' | '|' | ' ' | '\t'))
+        };
+        let has_separator = non_empty.iter().any(|l| is_separator(l));
+        if has_separator {
+            let mut body_rows = 0usize;
+            let mut non_empty_body_rows = 0usize;
+            let mut seen_sep = false;
+            for line in &non_empty {
+                if !seen_sep {
+                    if is_separator(line) {
+                        seen_sep = true;
+                    }
+                    continue;
+                }
+                body_rows += 1;
+                let has_cell_text = line
+                    .trim_matches('|')
+                    .split('|')
+                    .any(|cell| !cell.trim().is_empty());
+                if has_cell_text {
+                    non_empty_body_rows += 1;
+                }
+            }
+            if body_rows == 0 || non_empty_body_rows == 0 {
+                return vec![VerificationIssue {
+                    file_path: file_path.to_string(),
+                    message: "Markdown output contains only an empty table shell with no body content; write real content or export `.docx`"
+                        .to_string(),
+                }];
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn check_doc_placeholders(file_path: &str, content: &str) -> Vec<VerificationIssue> {
+    let mut issues = Vec::new();
+    let mut has_todo = false;
+    let mut has_brace = false;
+    let mut in_fence = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !has_todo && line.contains(DOC_PLACEHOLDERS[0]) {
+            has_todo = true;
+        }
+        // Only flag `{{` outside fenced code blocks and outside inline `` `...` `` spans
+        // so technical docs/JSON/template snippets do not trigger false-positive retries.
+        if !in_fence && !has_brace {
+            let outside_inline = strip_inline_backticks(line);
+            if outside_inline.contains(DOC_PLACEHOLDERS[1]) {
+                has_brace = true;
+            }
+        }
+    }
+    if has_todo {
+        issues.push(VerificationIssue {
+            file_path: file_path.to_string(),
+            message: format!("Document contains unresolved placeholder `{}`", DOC_PLACEHOLDERS[0]),
+        });
+    }
+    if has_brace {
+        issues.push(VerificationIssue {
+            file_path: file_path.to_string(),
+            message: format!("Document contains unresolved placeholder `{}`", DOC_PLACEHOLDERS[1]),
+        });
+    }
+    issues
+}
+
+fn strip_inline_backticks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_code = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+        } else if !in_code {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let meta = fs::metadata(path)?;
+    let file_len = meta.len();
+    let file = File::open(path)?;
+    let mut buf = Vec::with_capacity(file_len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    match std::str::from_utf8(&buf) {
+        Ok(s) => Ok(Some(s.to_string())),
+        Err(e) if e.error_len().is_none() && file_len > max_bytes => {
+            Ok(Some(
+                std::str::from_utf8(&buf[..e.valid_up_to()])
+                    .unwrap_or_default()
+                    .to_string(),
+            ))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn validate_binary_office_or_pdf_file(
+    raw: &str,
+    ext: &str,
+    path: &Path,
+) -> Result<Option<String>, VerificationIssue> {
+    let err = |msg: String| VerificationIssue {
+        file_path: raw.to_string(),
+        message: msg,
+    };
+
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err(err(format!("Output file `.{ext}` is empty (0 bytes)")));
+    }
+
+    if ext == "pdf" {
+        let Ok(mut file) = File::open(path) else {
+            return Ok(None);
+        };
+        let mut head = Vec::with_capacity(file_len.min(1024) as usize);
+        if (&mut file).take(1024).read_to_end(&mut head).is_err() {
+            return Ok(None);
+        }
+        let tail_start = file_len.saturating_sub(2048);
+        if file.seek(SeekFrom::Start(tail_start)).is_err() {
+            return Ok(None);
+        }
+        let mut tail = Vec::with_capacity(file_len.min(2048) as usize);
+        if (&mut file).take(2048).read_to_end(&mut tail).is_err() {
+            return Ok(None);
+        }
+
+        let has_header = head.windows(5).any(|w| w == b"%PDF-");
+        let has_eof = tail.windows(5).any(|w| w == b"%%EOF");
+        if !has_header || !has_eof {
+            return Err(err(
+                "PDF file is malformed (missing `%PDF-` header or `%%EOF` trailer)".to_string(),
+            ));
+        }
+        let version = head
+            .windows(5)
+            .position(|w| w == b"%PDF-")
+            .and_then(|pos| std::str::from_utf8(&head[pos..head.len().min(pos + 8)]).ok())
+            .unwrap_or("%PDF-?")
+            .trim()
+            .to_string();
+        return Ok(Some(format!(
+            "Valid PDF document ({version}, {file_len} bytes)"
+        )));
+    }
+
+    if matches!(ext, "docx" | "xlsx" | "pptx") {
+        if file_len > MAX_OOXML_VERIFY_BYTES {
+            let Ok(file) = File::open(path) else {
+                return Ok(None);
+            };
+            let mut head = Vec::with_capacity(4);
+            if file.take(4).read_to_end(&mut head).is_err() {
+                return Ok(None);
+            }
+            if head.starts_with(b"PK\x03\x04") {
+                return Ok(Some(format!(
+                    "Valid OOXML `.{ext}` archive ({file_len} bytes; central directory scan skipped above 32 MiB cap)"
+                )));
+            }
+            if read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Ok(None);
+            }
+            return Err(err(format!(
+                "File `.{ext}` has invalid binary header (expected ZIP/OOXML `PK\\x03\\x04`)"
+            )));
+        }
+
+        let Ok(file) = File::open(path) else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        if file
+            .take(MAX_OOXML_VERIFY_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        return validate_binary_office_or_pdf(raw, ext, &bytes);
+    }
+
+    Ok(None)
+}
+
+/// Validates binary OOXML (`.docx`, `.xlsx`, `.pptx`) ZIP containers and `.pdf` files.
+/// Returns:
+/// - `Ok(Some(summary))` when the file is a valid binary OOXML or PDF document.
+/// - `Ok(None)` when an Office-extension file is plain UTF-8 text (e.g., mock outputs) so text checks apply.
+/// - `Err(VerificationIssue)` when the file is empty or structurally invalid.
+pub(crate) fn validate_binary_office_or_pdf(
+    raw: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<Option<String>, VerificationIssue> {
+    let err = |msg: String| VerificationIssue {
+        file_path: raw.to_string(),
+        message: msg,
+    };
+
+    if bytes.is_empty() {
+        return Err(err(format!("Output file `.{ext}` is empty (0 bytes)")));
+    }
+
+    if ext == "pdf" {
+        let head = &bytes[..bytes.len().min(1024)];
+        let has_header = head.windows(5).any(|w| w == b"%PDF-");
+        let tail_start = bytes.len().saturating_sub(2048);
+        let tail = &bytes[tail_start..];
+        let has_eof = tail.windows(5).any(|w| w == b"%%EOF");
+        if !has_header || !has_eof {
+            return Err(err(
+                "PDF file is malformed (missing `%PDF-` header or `%%EOF` trailer)".to_string(),
+            ));
+        }
+        let version = head
+            .windows(5)
+            .position(|w| w == b"%PDF-")
+            .and_then(|pos| std::str::from_utf8(&head[pos..head.len().min(pos + 8)]).ok())
+            .unwrap_or("%PDF-?")
+            .trim()
+            .to_string();
+        return Ok(Some(format!(
+            "Valid PDF document ({version}, {} bytes)",
+            bytes.len()
+        )));
+    }
+
+    if matches!(ext, "docx" | "xlsx" | "pptx") {
+        if bytes.starts_with(b"PK\x03\x04") {
+            let entries = parse_zip_central_directory_entries(bytes).map_err(err)?;
+            if !entries.iter().any(|e| e.name == "[Content_Types].xml") {
+                return Err(err(format!(
+                    "OOXML `.{ext}` archive missing `[Content_Types].xml`"
+                )));
+            }
+            let required_part = match ext {
+                "docx" => "word/document.xml",
+                "xlsx" => "xl/workbook.xml",
+                "pptx" => "ppt/presentation.xml",
+                _ => unreachable!(),
+            };
+            if !entries.iter().any(|e| e.name == required_part) {
+                return Err(err(format!(
+                    "OOXML `.{ext}` archive missing required part `{required_part}`"
+                )));
+            }
+            // Inspect stored (uncompressed) XML parts for formula errors or unresolved placeholders
+            for entry in &entries {
+                if entry.compression == 0
+                    && entry.name.ends_with(".xml")
+                    && let Some(xml_bytes) = extract_stored_zip_entry(bytes, entry)
+                    && let Ok(xml_str) = std::str::from_utf8(xml_bytes)
+                {
+                    if ext == "xlsx" {
+                        for marker in SPREADSHEET_ERRORS {
+                            if xml_str.contains(marker) {
+                                return Err(err(format!(
+                                    "OOXML `.xlsx` part `{}` contains formula error `{marker}`",
+                                    entry.name
+                                )));
+                            }
+                        }
+                    } else if matches!(ext, "docx" | "pptx") {
+                        for marker in DOC_PLACEHOLDERS {
+                            if xml_str.contains(marker) {
+                                return Err(err(format!(
+                                    "OOXML `.{ext}` part `{}` contains unresolved placeholder `{marker}`",
+                                    entry.name
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(Some(format!(
+                "Valid OOXML `.{ext}` archive ({} bytes, {} entries, verified `{required_part}`)",
+                bytes.len(),
+                entries.len()
+            )));
+        }
+
+        if std::str::from_utf8(bytes).is_ok() {
+            return Ok(None);
+        }
+
+        return Err(err(format!(
+            "File `.{ext}` has invalid binary header (expected ZIP/OOXML `PK\\x03\\x04`)"
+        )));
+    }
+
+    Ok(None)
+}
+
+struct ZipEntryMeta {
+    name: String,
+    compression: u16,
+    compressed_size: usize,
+    local_header_offset: usize,
+}
+
+fn extract_stored_zip_entry<'a>(bytes: &'a [u8], entry: &ZipEntryMeta) -> Option<&'a [u8]> {
+    if entry.compression != 0 {
+        return None;
+    }
+    let off = entry.local_header_offset;
+    if off + 30 > bytes.len() || &bytes[off..off + 4] != b"PK\x03\x04" {
+        return None;
+    }
+    let name_len = u16::from_le_bytes([bytes[off + 26], bytes[off + 27]]) as usize;
+    let extra_len = u16::from_le_bytes([bytes[off + 28], bytes[off + 29]]) as usize;
+    let data_start = off + 30 + name_len + extra_len;
+    let data_end = data_start.checked_add(entry.compressed_size)?;
+    if data_end > bytes.len() {
+        return None;
+    }
+    Some(&bytes[data_start..data_end])
+}
+
+fn parse_zip_central_directory_entries(bytes: &[u8]) -> Result<Vec<ZipEntryMeta>, String> {
+    if bytes.len() < 22 {
+        return Err("ZIP archive too small (< 22 bytes)".to_string());
+    }
+    let search_start = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for i in (search_start..=bytes.len() - 22).rev() {
+        if &bytes[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([bytes[i + 20], bytes[i + 21]]) as usize;
+            if i + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "ZIP End-of-Central-Directory (EOCD) not found".to_string())?;
+    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_size =
+        u32::from_le_bytes([bytes[eocd + 12], bytes[eocd + 13], bytes[eocd + 14], bytes[eocd + 15]])
+            as usize;
+    let cd_offset =
+        u32::from_le_bytes([bytes[eocd + 16], bytes[eocd + 17], bytes[eocd + 18], bytes[eocd + 19]])
+            as usize;
+
+    if cd_offset.saturating_add(cd_size) > eocd {
+        return Err("ZIP Central Directory exceeds archive bounds".to_string());
+    }
+
+    let mut entries = Vec::with_capacity(total_entries);
+    let mut cursor = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    while cursor + 46 <= cd_end {
+        if &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+            return Err("Corrupt ZIP Central Directory entry header".to_string());
+        }
+        let compression = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
+        let compressed_size = u32::from_le_bytes([
+            bytes[cursor + 20],
+            bytes[cursor + 21],
+            bytes[cursor + 22],
+            bytes[cursor + 23],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let local_header_offset = u32::from_le_bytes([
+            bytes[cursor + 42],
+            bytes[cursor + 43],
+            bytes[cursor + 44],
+            bytes[cursor + 45],
+        ]) as usize;
+        let name_start = cursor + 46;
+        let next = name_start + name_len + extra_len + comment_len;
+        if next > cd_end {
+            return Err("Truncated ZIP Central Directory entry".to_string());
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_start + name_len]).to_string();
+        entries.push(ZipEntryMeta {
+            name,
+            compression,
+            compressed_size,
+            local_header_offset,
+        });
+        cursor = next;
+    }
+    if entries.is_empty() {
+        return Err("ZIP archive contains zero entries".to_string());
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn build_minimal_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let local_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // EOCD
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn verifies_binary_ooxml_and_pdf_and_catches_corruption() {
+        let tmp = TempDir::new().unwrap();
+        let good_docx = tmp.path().join("good.docx");
+        fs::write(
+            &good_docx,
+            build_minimal_zip(&[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("word/document.xml", b"<w:document/>"),
+            ]),
+        )
+        .unwrap();
+
+        let bad_docx = tmp.path().join("bad.docx");
+        fs::write(
+            &bad_docx,
+            build_minimal_zip(&[("[Content_Types].xml", b"<Types/>")]),
+        )
+        .unwrap();
+
+        let good_xlsx = tmp.path().join("good.xlsx");
+        fs::write(
+            &good_xlsx,
+            build_minimal_zip(&[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("xl/workbook.xml", b"<workbook/>"),
+            ]),
+        )
+        .unwrap();
+
+        let good_pdf = tmp.path().join("good.pdf");
+        fs::write(&good_pdf, b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+
+        let bad_pdf = tmp.path().join("bad.pdf");
+        fs::write(&bad_pdf, b"NOT A PDF").unwrap();
+
+        assert!(verify_files(&[good_docx.to_string_lossy().to_string()]).is_empty());
+        assert!(verify_files(&[good_xlsx.to_string_lossy().to_string()]).is_empty());
+        assert!(verify_files(&[good_pdf.to_string_lossy().to_string()]).is_empty());
+
+        let bad_docx_issues = verify_files(&[bad_docx.to_string_lossy().to_string()]);
+        assert_eq!(bad_docx_issues.len(), 1);
+        assert!(bad_docx_issues[0].message.contains("word/document.xml"));
+
+        let bad_pdf_issues = verify_files(&[bad_pdf.to_string_lossy().to_string()]);
+        assert_eq!(bad_pdf_issues.len(), 1);
+        assert!(bad_pdf_issues[0].message.contains("PDF"));
+
+        // Bounded PDF streaming works even with large filler between %PDF- header and %%EOF trailer
+        let big_pdf = tmp.path().join("big.pdf");
+        {
+            use std::io::Write;
+            let mut f = File::create(&big_pdf).unwrap();
+            f.write_all(b"%PDF-1.7\n").unwrap();
+            let chunk = vec![b' '; 64 * 1024];
+            for _ in 0..32 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"\n%%EOF\n").unwrap();
+        }
+        assert!(verify_files(&[big_pdf.to_string_lossy().to_string()]).is_empty());
+
+        // Stored OOXML formula error & placeholder detection
+        let bad_xlsx = tmp.path().join("err.xlsx");
+        fs::write(
+            &bad_xlsx,
+            build_minimal_zip(&[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("xl/workbook.xml", b"<workbook/>"),
+                ("xl/worksheets/sheet1.xml", b"<worksheet><c><v>#DIV/0!</v></c></worksheet>"),
+            ]),
+        )
+        .unwrap();
+        let xlsx_issues = verify_files(&[bad_xlsx.to_string_lossy().to_string()]);
+        assert!(xlsx_issues.iter().any(|i| i.message.contains("#DIV/0!")));
+
+        // Fenced & inline `{{var}}` in Markdown must NOT false-positive, while prose `{{name}}` is caught
+        let tech_md = tmp.path().join("tech.md");
+        fs::write(
+            &tech_md,
+            "# Template Guide\n\nUse `{{variable}}` in code:\n\n```handlebars\nHello {{user}}\n```\n",
+        )
+        .unwrap();
+        assert!(verify_files(&[tech_md.to_string_lossy().to_string()]).is_empty());
+
+        let unfinished_md = tmp.path().join("unfinished.md");
+        fs::write(&unfinished_md, "# Letter\n\nDear {{client_name}},\n").unwrap();
+        let md_issues = verify_files(&[unfinished_md.to_string_lossy().to_string()]);
+        assert!(md_issues.iter().any(|i| i.message.contains("{{")));
+
+        // Empty Markdown and empty-table-only Markdown must fail verification; valid short Markdown passes
+        let empty_md = tmp.path().join("empty.md");
+        fs::write(&empty_md, "   \n\n").unwrap();
+        assert!(
+            verify_files(&[empty_md.to_string_lossy().to_string()])
+                .iter()
+                .any(|i| i.message.contains("empty"))
+        );
+
+        let empty_table_md = tmp.path().join("empty_table.md");
+        fs::write(
+            &empty_table_md,
+            "| BAO GIA DICH VU |  |\n| --- | --- |\n|  |  |\n",
+        )
+        .unwrap();
+        assert!(
+            verify_files(&[empty_table_md.to_string_lossy().to_string()])
+                .iter()
+                .any(|i| i.message.contains("empty table shell"))
+        );
+
+        let valid_table_md = tmp.path().join("valid_table.md");
+        fs::write(
+            &valid_table_md,
+            "| Hang muc | Thanh tien |\n| --- | --- |\n| Server | 3000 |\n",
+        )
+        .unwrap();
+        assert!(verify_files(&[valid_table_md.to_string_lossy().to_string()]).is_empty());
+    }
 }

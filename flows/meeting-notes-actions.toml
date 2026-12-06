@@ -1,0 +1,32 @@
+id = "meeting-notes-actions"
+name = "Biên bản họp -> Action Items"
+description = "Tổng hợp ghi chú cuộc họp vào NoteCraft, tạo đầu việc trên Control Board và xuất biên bản Word (.docx/.md)."
+tainted_input = false
+servers = ["note", "board", "word"]
+
+[tool_tiers]
+"note__list_notes" = "ReadOnly"
+"note__read_note" = "ReadOnly"
+"note__write_note" = "DraftWrite"
+"board__create_task" = "DraftWrite"
+"word__new_document" = "DraftWrite"
+"word__type_text" = "DraftWrite"
+"word__insert_table" = "DraftWrite"
+"word__save_document" = "DraftWrite"
+
+[[steps]]
+id = "note_save"
+description = "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_note`."
+server = "note"
+expected_output = "meeting_notes.md"
+
+[[steps]]
+id = "board_actions"
+description = "Tạo thẻ công việc trên Control Board cho từng action item có người phụ trách và hạn xử lý."
+server = "board"
+
+[[steps]]
+id = "word_minutes"
+description = "Xuất biên bản cuộc họp chuẩn doanh nghiệp vào workspace."
+server = "word"
+expected_output = "bien_ban_hop.docx"

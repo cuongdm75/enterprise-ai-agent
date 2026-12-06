@@ -7,29 +7,45 @@ model = "gpt-oss:120b"
 # Backup fast model on Ollama Cloud: deepseek-v4.1-flash
 # API key is read from OLLAMA_API_KEY environment variable when using Ollama Cloud.
 # For local Ollama, set base_url = "http://localhost:11434" (no API key required).
-timeout_secs = 180
+timeout_secs = 120
 
 [harness]
-max_steps = 25
-max_active_tools = 40
+max_steps = 40
+max_active_tools = 96
+max_worker_tool_turns = 14
 max_verify_retries = 2
 loop_repeat_threshold = 3
 mcp_call_timeout_secs = 30
 mcp_idle_shutdown_secs = 300
+enable_visual_verifier = true
+# Optional dedicated multimodal vision model for visual verification (defaults to primary model if unset):
+# vision_model = "qwen2.5vl:7b"
+# Context window, auto-compaction, tool/file chunking, and optional token budgets:
+context_window_tokens = 32768
+compact_trigger_ratio = 0.72
+compact_keep_recent_messages = 8
+max_tool_result_bytes = 8192
+max_file_chunk_bytes = 16384
+max_read_file_bytes = 33554432
+# Optional token budgets (unset = unlimited):
+# max_tokens_per_job = 500000
+# max_tokens_per_agent = 150000
 
 [policy]
+# Allow agent to read files outside the job workspace (read-only; writes are always sandboxed).
+# Note: Only DeckCraft and FigCraft support repeatable --automation-read-root CLI flags for external dirs;
+# single-root ArtCraft CLIs (WordCraft, PdfCraft, CADCraft) confine reads to workspaces_dir, and GridCraft uses `mcp` without root flags.
+allow_external_read = false
+# Optional directory whitelist when allow_external_read is true (empty = any readable path).
+allowed_read_dirs = []
+
 # Default tiers by tool name pattern, overridden per-tool below or per-flow.
 [policy.tool_tiers]
 "mail__send" = "ExternalSideEffect"
 
-[mcp.servers.pdf]
-command = "mock-craft-mcp"
-args = ["--app", "pdf"]
+[craft]
+# Optional custom manifest URL (TOML/JSON) overriding the built-in ArtCraft/Craft App manifest.
+# manifest_url = "https://example.com/craft-manifest.toml"
+# Automatically check and update installed Craft Apps on EAA startup.
+auto_update_on_startup = true
 
-[mcp.servers.grid]
-command = "mock-craft-mcp"
-args = ["--app", "grid"]
-
-[mcp.servers.word]
-command = "mock-craft-mcp"
-args = ["--app", "word"]

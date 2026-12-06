@@ -67,25 +67,6 @@ export default function BusinessMcps() {
     }
   };
 
-  const handleStartDemo = async () => {
-    setError(null);
-    setMsg(null);
-    setBusy("Đang khởi chạy Mock Jira MCP (Streamable HTTP + Bearer Auth)...");
-    try {
-      const dto = await api.startDemoBusinessMcp();
-      await refresh();
-      const tools = await api.testBusinessMcp(dto.id);
-      setToolsByServer((prev) => ({ ...prev, [dto.id]: tools }));
-      setMsg(
-        `Đã kết nối Jira Demo tại ${dto.url} và quét được ${tools.length} tools (write tools tự động chặn duyệt Tier 3).`,
-      );
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const handleDiscover = async (serverId: string) => {
     setError(null);
     setMsg(null);
@@ -136,7 +117,6 @@ export default function BusinessMcps() {
       <div className="page-header">
         <h1>External Business MCPs (ERP / CRM / Jira)</h1>
         <div className="toolbar">
-          <button onClick={handleStartDemo}>Khởi chạy Mock Jira MCP (Demo)</button>
           <button className="primary" onClick={() => setShowForm((v) => !v)}>
             {showForm ? "Đóng biểu mẫu" : "+ Thêm Business MCP"}
           </button>
@@ -266,8 +246,7 @@ export default function BusinessMcps() {
       {servers.length === 0 ? (
         <div className="card" style={{ color: "var(--muted)" }}>
           Chưa có kết nối Business MCP nào. Hãy bấm{" "}
-          <strong>Khởi chạy Mock Jira MCP (Demo)</strong> hoặc{" "}
-          <strong>+ Thêm Business MCP</strong> để bắt đầu.
+          <strong>+ Thêm Business MCP</strong> để kết nối hệ thống nghiệp vụ của bạn.
         </div>
       ) : (
         servers.map((srv) => {

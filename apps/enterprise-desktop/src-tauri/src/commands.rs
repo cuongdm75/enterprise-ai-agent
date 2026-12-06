@@ -5,11 +5,16 @@ use agent_flows::FlowFormat;
 use agent_knowledge::KnowledgeHit;
 use agent_llm::ProviderPingResult;
 use agent_runtime::{
-    AgentRuntime, AppStatusDto, BusinessMcpDto, BusinessMcpToolDto, JobDetailDto, RolePack,
-    SaveBusinessMcpInput, ping_llm, resolve_ollama_api_key, role_packs,
+    AgentRuntime, AppStatusDto, AppUpdateSummaryDto, ArtifactDto, ArtifactPreviewDto,
+    BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto, RolePack,
+    SaveBusinessMcpInput, SwarmEventSink, ping_llm, resolve_ollama_api_key, role_packs,
 };
 use agent_storage::secrets;
-use agent_types::{AppConfig, FlowDefinition, FlowGraph, Job, PermissionTier, Role};
+use agent_types::{
+    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, Job, PermissionTier, Role,
+    SaveSkillInput, SkillDocument, SkillImprovementProposal, StartSwarmInput, SwarmDetailDto,
+    SwarmRun,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -26,6 +31,11 @@ pub struct SetupStateDto {
     pub model: String,
     pub poll_secs: u64,
     pub has_api_key: bool,
+    pub allow_external_read: bool,
+    pub allowed_read_dirs: Vec<String>,
+    pub manifest_url: Option<String>,
+    pub workspaces_dir: String,
+    pub auto_update_on_startup: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +58,21 @@ pub struct SaveSettingsInput {
     pub poll_secs: u64,
     pub api_key: Option<String>,
     pub roles: Option<Vec<Role>>,
+    pub allow_external_read: Option<bool>,
+    pub allowed_read_dirs: Option<Vec<String>>,
+    pub manifest_url: Option<String>,
+    pub workspaces_dir: Option<String>,
+    pub auto_update_on_startup: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppsUpdateEvent {
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<AppUpdateSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +82,9 @@ pub struct JobCardDto {
     pub task_count: usize,
     pub assigned_task_count: usize,
     pub pending_approval_summary: Option<String>,
+    pub artifacts: Vec<ArtifactDto>,
+    pub total_tokens: i64,
+    pub agent_tokens: Vec<AgentTokenUsage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,13 +92,52 @@ pub struct JobCardDto {
 struct JobUpdatedEvent {
     job_id: String,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn emit_job_updated(app: &AppHandle, job_id: &str, status: &str, error: Option<String>) {
+    let _ = app.emit(
+        "job-updated",
+        JobUpdatedEvent {
+            job_id: job_id.to_string(),
+            status: status.to_string(),
+            error,
+        },
+    );
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwarmUpdatedEvent {
+    swarm_id: String,
+    job_id: String,
+    status: String,
+}
+
+struct TauriSwarmEventSink {
+    app: AppHandle,
+}
+
+impl SwarmEventSink for TauriSwarmEventSink {
+    fn on_update(&self, swarm_id: &str, job_id: &str, status: &str) {
+        let _ = self.app.emit(
+            "swarm-updated",
+            SwarmUpdatedEvent {
+                swarm_id: swarm_id.to_string(),
+                job_id: job_id.to_string(),
+                status: status.to_string(),
+            },
+        );
+        emit_job_updated(&self.app, job_id, status, None);
+    }
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn config_to_state_dto(cfg: &AppConfig) -> SetupStateDto {
+fn config_to_state_dto(rt: &AgentRuntime, cfg: &AppConfig) -> SetupStateDto {
     let provider_mode = if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
         "scripted".to_string()
     } else if cfg.llm.base_url.contains("localhost") || cfg.llm.base_url.contains("127.0.0.1") {
@@ -88,6 +155,11 @@ fn config_to_state_dto(cfg: &AppConfig) -> SetupStateDto {
         model: cfg.llm.model.clone(),
         poll_secs: cfg.mail.poll_secs,
         has_api_key: resolve_ollama_api_key().is_some(),
+        allow_external_read: cfg.policy.allow_external_read,
+        allowed_read_dirs: cfg.policy.allowed_read_dirs.clone(),
+        manifest_url: cfg.craft.manifest_url.clone(),
+        workspaces_dir: rt.effective_workspaces_dir().to_string_lossy().to_string(),
+        auto_update_on_startup: cfg.craft.auto_update_on_startup,
     }
 }
 
@@ -107,21 +179,21 @@ fn apply_provider_mode(cfg: &mut AppConfig, mode: &str, base_url: String, model:
 
 pub fn spawn_job_run(app: AppHandle, rt: Arc<AgentRuntime>, job_id: String) {
     tauri::async_runtime::spawn(async move {
-        let status = match rt.run(&job_id).await {
-            Ok(j) => j.status.as_str().to_string(),
+        let (status, error) = match rt.run(&job_id).await {
+            Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "background job run failed");
-                "failed".to_string()
+                ("failed".to_string(), Some(e.to_string()))
             }
         };
-        let _ = app.emit("job-updated", JobUpdatedEvent { job_id, status });
+        emit_job_updated(&app, &job_id, &status, error);
     });
 }
 
 #[tauri::command]
 pub fn get_setup_state(rt: State<'_, AppRuntime>) -> Result<SetupStateDto, String> {
     let cfg = rt.config_snapshot();
-    Ok(config_to_state_dto(&cfg))
+    Ok(config_to_state_dto(rt.inner(), &cfg))
 }
 
 #[tauri::command]
@@ -190,10 +262,36 @@ pub async fn install_app(
     app: String,
     manifest_path: Option<String>,
 ) -> Result<AppStatusDto, String> {
-    let mpath = manifest_path.map(PathBuf::from);
-    rt.install_app(&app, mpath.as_deref())
+    rt.install_app(&app, manifest_path.as_deref())
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn uninstall_app(rt: State<'_, AppRuntime>, app: String) -> Result<(), String> {
+    rt.uninstall_app(&app).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn check_app_updates(
+    rt: State<'_, AppRuntime>,
+) -> Result<AppUpdateSummaryDto, String> {
+    rt.check_app_updates().await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn update_app(
+    rt: State<'_, AppRuntime>,
+    app: String,
+) -> Result<AppStatusDto, String> {
+    rt.update_app(&app).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn update_all_apps(
+    rt: State<'_, AppRuntime>,
+) -> Result<AppUpdateSummaryDto, String> {
+    rt.auto_update_installed_apps().await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -208,10 +306,16 @@ pub fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
             .get_pending_approval(&job.id)
             .map_err(err_str)?
             .map(|a| a.summary);
+        let artifacts = rt.list_job_artifacts(&job.id).unwrap_or_default();
+        let total_tokens = job.token_in + job.token_out;
+        let agent_tokens = rt.job_agent_tokens(&job.id, &job);
         out.push(JobCardDto {
             task_count: tasks.len(),
             assigned_task_count,
             pending_approval_summary,
+            artifacts,
+            total_tokens,
+            agent_tokens,
             job,
         });
     }
@@ -250,10 +354,38 @@ pub fn chat_send(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
     text: String,
+    conversation_id: Option<String>,
+    input_path: Option<String>,
 ) -> Result<String, String> {
-    let job_id = rt.chat(&text).map_err(err_str)?;
+    let inp = input_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let job_id = rt
+        .chat_send(&text, conversation_id.as_deref(), inp.as_deref(), None)
+        .map_err(err_str)?;
     spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
     Ok(job_id)
+}
+
+#[tauri::command]
+pub fn list_conversations(rt: State<'_, AppRuntime>) -> Result<Vec<ConversationSummaryDto>, String> {
+    rt.list_conversations().map_err(err_str)
+}
+
+#[tauri::command]
+pub fn rename_conversation(
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+    title: String,
+) -> Result<(), String> {
+    rt.rename_conversation(&job_id, &title).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn delete_conversation(rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
+    rt.delete_conversation(&job_id).map_err(err_str)
 }
 
 #[tauri::command]
@@ -263,15 +395,18 @@ pub async fn approve_job(
     job_id: String,
     note: Option<String>,
 ) -> Result<Job, String> {
-    let job = rt.approve(&job_id, note).await.map_err(err_str)?;
-    let _ = app.emit(
-        "job-updated",
-        JobUpdatedEvent {
-            job_id: job.id.clone(),
-            status: job.status.as_str().to_string(),
-        },
-    );
-    Ok(job)
+    emit_job_updated(&app, &job_id, "executing", None);
+    match rt.approve(&job_id, note).await {
+        Ok(job) => {
+            emit_job_updated(&app, &job.id, job.status.as_str(), None);
+            Ok(job)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            emit_job_updated(&app, &job_id, "failed", Some(msg.clone()));
+            Err(msg)
+        }
+    }
 }
 
 #[tauri::command]
@@ -282,13 +417,7 @@ pub fn reject_job(
     note: Option<String>,
 ) -> Result<Job, String> {
     let job = rt.reject(&job_id, note).map_err(err_str)?;
-    let _ = app.emit(
-        "job-updated",
-        JobUpdatedEvent {
-            job_id: job.id.clone(),
-            status: job.status.as_str().to_string(),
-        },
-    );
+    emit_job_updated(&app, &job.id, job.status.as_str(), None);
     Ok(job)
 }
 
@@ -299,13 +428,7 @@ pub fn rollback_job(
     job_id: String,
 ) -> Result<Vec<String>, String> {
     let restored = rt.rollback(&job_id).map_err(err_str)?;
-    let _ = app.emit(
-        "job-updated",
-        JobUpdatedEvent {
-            job_id,
-            status: "rolled_back".to_string(),
-        },
-    );
+    emit_job_updated(&app, &job_id, "rolled_back", None);
     Ok(restored)
 }
 
@@ -373,28 +496,23 @@ pub fn knowledge_search_tagged(
 #[tauri::command]
 pub fn pause_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<Job, String> {
     let job = rt.pause(&job_id).map_err(err_str)?;
-    let _ = app.emit(
-        "job-updated",
-        JobUpdatedEvent {
-            job_id: job.id.clone(),
-            status: job.status.as_str().to_string(),
-        },
-    );
+    emit_job_updated(&app, &job.id, job.status.as_str(), None);
     Ok(job)
 }
 
 #[tauri::command]
 pub fn resume_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
     let rt_arc = Arc::clone(rt.inner());
+    emit_job_updated(&app, &job_id, "executing", None);
     tauri::async_runtime::spawn(async move {
-        let status = match rt_arc.resume(&job_id).await {
-            Ok(j) => j.status.as_str().to_string(),
+        let (status, error) = match rt_arc.resume(&job_id).await {
+            Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "resume job failed");
-                "failed".to_string()
+                ("failed".to_string(), Some(e.to_string()))
             }
         };
-        let _ = app.emit("job-updated", JobUpdatedEvent { job_id, status });
+        emit_job_updated(&app, &job_id, &status, error);
     });
     Ok(())
 }
@@ -406,28 +524,23 @@ pub fn cancel_job(
     job_id: String,
 ) -> Result<Job, String> {
     let job = rt.cancel(&job_id).map_err(err_str)?;
-    let _ = app.emit(
-        "job-updated",
-        JobUpdatedEvent {
-            job_id: job.id.clone(),
-            status: job.status.as_str().to_string(),
-        },
-    );
+    emit_job_updated(&app, &job.id, job.status.as_str(), None);
     Ok(job)
 }
 
 #[tauri::command]
 pub fn retry_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
     let rt_arc = Arc::clone(rt.inner());
+    emit_job_updated(&app, &job_id, "queued", None);
     tauri::async_runtime::spawn(async move {
-        let status = match rt_arc.retry_job(&job_id).await {
-            Ok(j) => j.status.as_str().to_string(),
+        let (status, error) = match rt_arc.retry_job(&job_id).await {
+            Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "retry job failed");
-                "failed".to_string()
+                ("failed".to_string(), Some(e.to_string()))
             }
         };
-        let _ = app.emit("job-updated", JobUpdatedEvent { job_id, status });
+        emit_job_updated(&app, &job_id, &status, error);
     });
     Ok(())
 }
@@ -482,6 +595,29 @@ pub fn import_flow(
         }
     });
     rt.import_flow(&raw, fmt).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn write_flow_export_file(file_path: String, content: String) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Đường dẫn tệp xuất không hợp lệ.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "json" | "yaml" | "yml") {
+        return Err("Chỉ hỗ trợ xuất Flow ra định dạng .json, .yaml hoặc .yml.".to_string());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(err_str)?;
+    }
+    std::fs::write(&path, content.as_bytes()).map_err(err_str)
 }
 
 #[tauri::command]
@@ -548,14 +684,9 @@ pub fn set_tool_policy(
 }
 
 #[tauri::command]
-pub fn start_demo_business_mcp(rt: State<'_, AppRuntime>) -> Result<BusinessMcpDto, String> {
-    rt.start_demo_business_mcp().map_err(err_str)
-}
-
-#[tauri::command]
 pub fn get_settings(rt: State<'_, AppRuntime>) -> Result<SetupStateDto, String> {
     let cfg = rt.config_snapshot();
-    Ok(config_to_state_dto(&cfg))
+    Ok(config_to_state_dto(rt.inner(), &cfg))
 }
 
 #[tauri::command]
@@ -580,6 +711,35 @@ pub async fn save_settings(
             if let Some(roles) = input.roles {
                 cfg.setup.roles = roles;
             }
+            if let Some(allow_ext) = input.allow_external_read {
+                cfg.policy.allow_external_read = allow_ext;
+            }
+            if let Some(dirs) = input.allowed_read_dirs {
+                cfg.policy.allowed_read_dirs = dirs
+                    .into_iter()
+                    .map(|d| d.trim().to_string())
+                    .filter(|d| !d.is_empty())
+                    .collect();
+            }
+            if let Some(url) = input.manifest_url {
+                let trimmed = url.trim().to_string();
+                cfg.craft.manifest_url = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(ws) = input.workspaces_dir {
+                let trimmed = ws.trim().to_string();
+                cfg.setup.workspaces_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(auto_update) = input.auto_update_on_startup {
+                cfg.craft.auto_update_on_startup = auto_update;
+            }
         })
         .map_err(err_str)?;
 
@@ -590,5 +750,228 @@ pub async fn save_settings(
         rt.seed_role_knowledge(roles).map_err(err_str)?;
     }
 
-    Ok(config_to_state_dto(&updated))
+    Ok(config_to_state_dto(rt.inner(), &updated))
+}
+
+#[tauri::command]
+pub fn open_file_in_craft(
+    rt: State<'_, AppRuntime>,
+    file_path: String,
+) -> Result<String, String> {
+    rt.open_file_in_craft(PathBuf::from(&file_path).as_path())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn list_agent_rules(rt: State<'_, AppRuntime>) -> Result<Vec<AgentRule>, String> {
+    rt.list_agent_rules().map_err(err_str)
+}
+
+#[tauri::command]
+pub fn save_agent_rules(
+    rt: State<'_, AppRuntime>,
+    rules: Vec<AgentRule>,
+) -> Result<(), String> {
+    rt.save_agent_rules(&rules).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn reset_agent_rules(rt: State<'_, AppRuntime>) -> Result<Vec<AgentRule>, String> {
+    rt.reset_agent_rules().map_err(err_str)
+}
+
+// ---- Claude-Compatible Skills & Improvement Proposals ----
+
+#[tauri::command]
+pub fn list_skills(rt: State<'_, AppRuntime>) -> Result<Vec<SkillDocument>, String> {
+    rt.list_skills().map_err(err_str)
+}
+
+#[tauri::command]
+pub fn get_skill(rt: State<'_, AppRuntime>, id: String) -> Result<SkillDocument, String> {
+    rt.get_skill(&id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn save_skill(
+    rt: State<'_, AppRuntime>,
+    input: SaveSkillInput,
+) -> Result<SkillDocument, String> {
+    rt.save_skill(input).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn delete_skill(rt: State<'_, AppRuntime>, id: String) -> Result<(), String> {
+    rt.delete_skill(&id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn import_skill_file(
+    rt: State<'_, AppRuntime>,
+    file_path: String,
+) -> Result<SkillDocument, String> {
+    rt.import_skill_file(PathBuf::from(&file_path).as_path())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn reset_default_skills(rt: State<'_, AppRuntime>) -> Result<Vec<SkillDocument>, String> {
+    rt.reset_default_skills().map_err(err_str)
+}
+
+#[tauri::command]
+pub fn list_skill_proposals(
+    rt: State<'_, AppRuntime>,
+    swarm_id: Option<String>,
+) -> Result<Vec<SkillImprovementProposal>, String> {
+    rt.list_skill_proposals(swarm_id.as_deref())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn apply_skill_proposal(
+    rt: State<'_, AppRuntime>,
+    proposal_id: String,
+) -> Result<SkillDocument, String> {
+    rt.apply_skill_proposal(&proposal_id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn dismiss_skill_proposal(
+    rt: State<'_, AppRuntime>,
+    proposal_id: String,
+) -> Result<(), String> {
+    rt.dismiss_skill_proposal(&proposal_id).map_err(err_str)
+}
+
+// ---- Multi-Agent Swarm Orchestration ----
+
+#[tauri::command]
+pub fn start_swarm(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    input: StartSwarmInput,
+) -> Result<SwarmRun, String> {
+    let skill_hints = input.skill_hints.clone().unwrap_or_default();
+    let auto_apply = input.auto_apply_skill_improvements.unwrap_or(false);
+    let sink: Arc<dyn SwarmEventSink> = Arc::new(TauriSwarmEventSink { app: app.clone() });
+    let (run, orchestrator) = rt.create_swarm_run(input, sink, None).map_err(err_str)?;
+
+    let swarm_id = run.id.clone();
+    let job_id = run.job_id.clone();
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let final_status = match orchestrator
+            .execute_run(&swarm_id, &skill_hints, auto_apply)
+            .await
+        {
+            Ok(detail) => detail.run.status.as_str().to_string(),
+            Err(e) => {
+                tracing::error!(swarm_id = %swarm_id, error = %e, "background swarm run failed");
+                "failed".to_string()
+            }
+        };
+        let _ = app_bg.emit(
+            "swarm-updated",
+            SwarmUpdatedEvent {
+                swarm_id,
+                job_id: job_id.clone(),
+                status: final_status.clone(),
+            },
+        );
+        emit_job_updated(&app_bg, &job_id, &final_status, None);
+    });
+
+    Ok(run)
+}
+
+#[tauri::command]
+pub fn list_swarm_runs(rt: State<'_, AppRuntime>) -> Result<Vec<SwarmRun>, String> {
+    rt.list_swarm_runs().map_err(err_str)
+}
+
+#[tauri::command]
+pub fn get_swarm_detail(
+    rt: State<'_, AppRuntime>,
+    swarm_id: String,
+) -> Result<SwarmDetailDto, String> {
+    rt.get_swarm_detail(&swarm_id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn get_swarm_by_job(
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<Option<SwarmRun>, String> {
+    rt.get_swarm_by_job(&job_id)
+        .map(|opt| opt.map(|d| d.run))
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn cancel_swarm(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    swarm_id: String,
+) -> Result<SwarmRun, String> {
+    let run = rt.cancel_swarm(&swarm_id).map_err(err_str)?;
+    let status = run.status.as_str().to_string();
+    let _ = app.emit(
+        "swarm-updated",
+        SwarmUpdatedEvent {
+            swarm_id: run.id.clone(),
+            job_id: run.job_id.clone(),
+            status: status.clone(),
+        },
+    );
+    emit_job_updated(&app, &run.job_id, &status, None);
+    Ok(run)
+}
+
+// ---- Unified Artifacts & Interactive Preview ----
+
+#[tauri::command]
+pub fn list_job_artifacts(
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<Vec<ArtifactDto>, String> {
+    rt.list_job_artifacts(&job_id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn read_artifact_preview(
+    rt: State<'_, AppRuntime>,
+    file_path: String,
+) -> Result<ArtifactPreviewDto, String> {
+    rt.read_artifact_preview(PathBuf::from(&file_path).as_path())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn reveal_artifact_in_folder(
+    rt: State<'_, AppRuntime>,
+    file_path: String,
+) -> Result<(), String> {
+    rt.reveal_artifact_in_folder(PathBuf::from(&file_path).as_path())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn edit_artifact_with_eaa(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    conversation_id: Option<String>,
+    file_path: String,
+    instruction: String,
+) -> Result<String, String> {
+    let job_id = rt
+        .edit_artifact_in_chat(
+            conversation_id.as_deref(),
+            PathBuf::from(&file_path).as_path(),
+            &instruction,
+            None,
+        )
+        .map_err(err_str)?;
+    spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
+    Ok(job_id)
 }

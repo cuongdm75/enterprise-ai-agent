@@ -4,9 +4,9 @@
   "version": "0.3.0",
   "identifier": "vn.enterpriseaiagent.desktop",
   "build": {
-    "beforeDevCommand": "node scripts/prepare-sidecar.mjs && npm run dev",
+    "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "node scripts/prepare-sidecar.mjs && npm run build",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -30,9 +30,6 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "externalBin": [
-      "binaries/mock-craft-mcp"
     ],
     "windows": {
       "nsis": {

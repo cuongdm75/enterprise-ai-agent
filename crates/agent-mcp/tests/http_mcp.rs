@@ -163,3 +163,151 @@ fn pkce_challenge_builds_valid_oauth_authorize_url() {
     assert!(url.contains("client_id=eaa-desktop"));
     assert!(url.contains("response_type=code"));
 }
+
+#[tokio::test]
+async fn persistent_sse_stream_delivers_responses_after_202_accepted() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    let server_task = tokio::spawn(async move {
+        let mut sse_tx_opt = Some(tx);
+        if let Ok((stream, _)) = listener.accept().await {
+            let sse_tx = sse_tx_opt.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut br = TokioBufReader::new(reader);
+                let mut req_line = String::new();
+                if br.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if br.read_line(&mut h).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = h.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if req_line.starts_with("GET ") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: /messages\n\n";
+                    let _ = writer.write_all(head.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    while let Some(msg) = rx.recv().await {
+                        let frame = format!("event: message\ndata: {msg}\n\n");
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = writer.flush().await;
+                    }
+                    return;
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = br.read_exact(&mut body).await;
+                }
+                let _ = writer
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nMcp-Session-Id: s1\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = sse_tx;
+            });
+        }
+        // Keep accepting POST/DELETE connections after GET took rx
+        let sender = sse_tx_opt.take().unwrap();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut br = TokioBufReader::new(reader);
+                let mut req_line = String::new();
+                if br.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if br.read_line(&mut h).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = h.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = br.read_exact(&mut body).await;
+                }
+                if req_line.starts_with("DELETE ") {
+                    let _ = writer
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let _ = writer
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nMcp-Session-Id: s1\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = writer.flush().await;
+                if let Ok(req) = serde_json::from_slice::<serde_json::Value>(&body)
+                    && let Some(id) = req.get("id").cloned()
+                {
+                    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let result = match method {
+                        "initialize" => json!({
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "serverInfo": { "name": "sse-test", "version": "1.0" }
+                        }),
+                        "tools/list" => json!({
+                            "tools": [{ "name": "ping", "description": "Ping", "inputSchema": { "type": "object" } }]
+                        }),
+                        "tools/call" => json!({
+                            "content": [{ "type": "text", "text": "pong" }],
+                            "isError": false
+                        }),
+                        _ => json!({}),
+                    };
+                    let _ = sender.send(
+                        json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+                    );
+                }
+            });
+        }
+    });
+
+    let mut servers = BTreeMap::new();
+    let mut cfg = McpServerConfig::http(format!("http://{addr}/sse"), McpAuthKind::None);
+    cfg.transport = McpTransportKind::Sse;
+    servers.insert("sse_srv".to_string(), cfg);
+
+    let sup = McpSupervisor::new(servers, Duration::from_secs(5), 40);
+    let tools = sup.list_active_tools(&["sse_srv".to_string()]).await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "sse_srv__ping");
+
+    let res = sup.call_tool("sse_srv__ping", json!({})).await.unwrap();
+    assert_eq!(res.text, "pong");
+
+    sup.shutdown_all().await;
+    server_task.abort();
+}

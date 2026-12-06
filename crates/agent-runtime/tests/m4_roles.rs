@@ -1,11 +1,13 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use agent_runtime::{AgentRuntime, HEAVY_APPS, is_mock_supported, role_packs};
+use agent_runtime::{AgentRuntime, CRAFT_APPS, HEAVY_APPS, is_craft_app, role_packs};
 use agent_types::{JobStatus, Role};
+use craft_installer::{AppManifest, AppManifestEntry, OsArtifact, current_os_key, sha256_hex};
 use tempfile::TempDir;
 
-fn ensure_mock_built() {
+fn ensure_mock_built() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
     let status = Command::new("cargo")
@@ -14,6 +16,21 @@ fn ensure_mock_built() {
         .status()
         .expect("build mock-craft-mcp");
     assert!(status.success(), "mock-craft-mcp build failed");
+    let bin_name = if cfg!(windows) {
+        "mock-craft-mcp.exe"
+    } else {
+        "mock-craft-mcp"
+    };
+    workspace_root.join("target").join("debug").join(bin_name)
+}
+
+fn make_file_url(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
 }
 
 fn sample_path(rel: &str) -> PathBuf {
@@ -24,20 +41,60 @@ fn sample_path(rel: &str) -> PathBuf {
 
 #[tokio::test]
 async fn engineer_and_designer_packs_install_seed_knowledge_and_run_cad_qto() {
-    ensure_mock_built();
+    let mock_bin = ensure_mock_built();
+    let mock_bytes = std::fs::read(&mock_bin).unwrap();
+    let mock_sha = sha256_hex(&mock_bytes);
+    let mock_url = make_file_url(&mock_bin);
 
     let packs = role_packs();
     for role in [Role::Engineer, Role::Designer] {
         let pack = packs.iter().find(|p| p.role == role).expect("role pack");
         assert!(
-            pack.apps.iter().all(|a| is_mock_supported(a)),
-            "all pack apps must be mock supported: {:?}",
+            pack.apps.iter().all(|a| is_craft_app(a)),
+            "all pack apps must be Craft apps: {:?}",
             pack.apps
         );
     }
 
     let tmp = TempDir::new().unwrap();
+    let manifest_path = tmp.path().join("test-craft-manifest.toml");
+    let os_key = current_os_key().to_string();
+    let entries = CRAFT_APPS
+        .iter()
+        .map(|app| {
+            let mut targets = BTreeMap::new();
+            targets.insert(
+                os_key.clone(),
+                OsArtifact {
+                    url: mock_url.clone(),
+                    sha256: mock_sha.clone(),
+                    binary_name: Some(format!(
+                        "{app}-test{}",
+                        if cfg!(windows) { ".exe" } else { "" }
+                    )),
+                },
+            );
+            AppManifestEntry {
+                app: (*app).to_string(),
+                version: "0.1.0-test".to_string(),
+                mcp_args: vec!["--app".to_string(), (*app).to_string()],
+                targets,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let test_manifest = AppManifest {
+        apps: entries,
+        ..Default::default()
+    };
+    std::fs::write(&manifest_path, toml::to_string_pretty(&test_manifest).unwrap()).unwrap();
+
     let rt = AgentRuntime::open(Some(tmp.path().join("data"))).unwrap();
+    rt.update_config(|cfg| {
+        cfg.mcp.servers.clear();
+        cfg.craft.manifest_url = Some(make_file_url(&manifest_path));
+    })
+    .unwrap();
 
     let apps = rt
         .install_role_apps(&[Role::Engineer, Role::Designer])

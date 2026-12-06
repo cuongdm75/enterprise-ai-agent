@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -5,10 +6,42 @@ use std::time::Duration;
 use agent_types::{McpServerConfig, McpTransportKind};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{SecretResolver, apply_auth_headers};
-use crate::{McpCallResult, McpError, McpToolInfo, McpTransport, Result};
+use crate::{McpCallResult, McpError, McpToolInfo, McpTransport, Result, parse_call_tool_result};
+
+type HttpPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+
+struct HttpPendingGuard {
+    id: u64,
+    pending: HttpPendingMap,
+    armed: bool,
+}
+
+impl HttpPendingGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HttpPendingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut map) = self.pending.try_lock() {
+                map.remove(&self.id);
+            } else {
+                let pending = Arc::clone(&self.pending);
+                let id = self.id;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        pending.lock().await.remove(&id);
+                    });
+                }
+            }
+        }
+    }
+}
 
 pub struct HttpMcpClient {
     server_name: String,
@@ -19,6 +52,9 @@ pub struct HttpMcpClient {
     secret_resolver: Arc<dyn SecretResolver>,
     next_id: AtomicU64,
     alive: AtomicBool,
+    instructions: Option<String>,
+    pending: HttpPendingMap,
+    sse_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl HttpMcpClient {
@@ -43,13 +79,24 @@ impl HttpMcpClient {
             .build()
             .map_err(|e| McpError::Http(format!("failed to build HTTP client: {e}")))?;
 
+        let pending: HttpPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut sse_handle: Option<tokio::task::JoinHandle<()>> = None;
         let post_url = if cfg.transport == McpTransportKind::Sse {
-            resolve_sse_post_url(&client, &base_url, cfg, secret_resolver.as_ref()).await
+            let (resolved, handle) = start_sse_listener(
+                server_name,
+                &base_url,
+                cfg,
+                secret_resolver.as_ref(),
+                Arc::clone(&pending),
+            )
+            .await?;
+            sse_handle = handle;
+            resolved
         } else {
             base_url
         };
 
-        let instance = Self {
+        let mut instance = Self {
             server_name: server_name.to_string(),
             cfg: cfg.clone(),
             post_url: Mutex::new(post_url),
@@ -58,14 +105,25 @@ impl HttpMcpClient {
             secret_resolver,
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
+            instructions: None,
+            pending,
+            sse_task: Mutex::new(sse_handle),
         };
 
-        instance.initialize().await?;
-        Ok(instance)
+        match instance.initialize().await {
+            Ok(instr) => {
+                instance.instructions = instr;
+                Ok(instance)
+            }
+            Err(err) => {
+                let _ = instance.shutdown().await;
+                Err(err)
+            }
+        }
     }
 
-    async fn initialize(&self) -> Result<()> {
-        let _ = self
+    async fn initialize(&self) -> Result<Option<String>> {
+        let res = self
             .request(
                 "initialize",
                 json!({
@@ -79,8 +137,15 @@ impl HttpMcpClient {
             )
             .await?;
 
+        let instructions = res
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         self.notify("notifications/initialized", json!({})).await?;
-        Ok(())
+        Ok(instructions)
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -130,6 +195,14 @@ impl HttpMcpClient {
             return Err(McpError::TransportClosed);
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let mut guard = HttpPendingGuard {
+            id,
+            pending: Arc::clone(&self.pending),
+            armed: true,
+        };
+
         let url = self.post_url.lock().await.clone();
         let body = json!({
             "jsonrpc": "2.0",
@@ -188,6 +261,19 @@ impl HttpMcpClient {
             )));
         }
 
+        // Standard MCP HTTP+SSE servers return 202 Accepted (empty body) and deliver
+        // the JSON-RPC response on the persistent GET SSE stream.
+        if (status.as_u16() == 202 || text.trim().is_empty())
+            && self.cfg.transport == McpTransportKind::Sse
+        {
+            let val = rx.await.map_err(|_| McpError::TransportClosed)??;
+            guard.disarm();
+            return Ok(val);
+        }
+
+        guard.disarm();
+        self.pending.lock().await.remove(&id);
+
         let rpc_val = if content_type.contains("text/event-stream")
             || text.trim_start().starts_with("data:")
             || text.trim_start().starts_with("event:")
@@ -210,23 +296,39 @@ impl HttpMcpClient {
     }
 }
 
-async fn resolve_sse_post_url(
-    client: &reqwest::Client,
+async fn start_sse_listener(
+    server_name: &str,
     base_url: &str,
     cfg: &McpServerConfig,
     resolver: &dyn SecretResolver,
-) -> String {
-    let mut builder = client.get(base_url).header("Accept", "text/event-stream");
+    pending: HttpPendingMap,
+) -> Result<(String, Option<tokio::task::JoinHandle<()>>)> {
+    // Use a separate client without an overall request timeout for the long-lived SSE stream.
+    let sse_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| McpError::Http(format!("failed to build SSE HTTP client: {e}")))?;
+
+    let mut builder = sse_client
+        .get(base_url)
+        .header("Accept", "text/event-stream");
     builder = apply_auth_headers(builder, cfg, resolver);
     let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(3), builder.send()).await
     else {
-        return base_url.to_string();
+        return Ok((base_url.to_string(), None));
     };
-    if !resp.status().is_success() {
-        return base_url.to_string();
+    let status = resp.status();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(McpError::Auth(format!(
+            "MCP server `{server_name}` SSE authentication failed ({status})"
+        )));
+    }
+    if !status.is_success() {
+        return Ok((base_url.to_string(), None));
     }
 
     let mut buffer = String::new();
+    let mut resolved_endpoint: Option<String> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         let Ok(Ok(Some(chunk))) =
@@ -236,10 +338,66 @@ async fn resolve_sse_post_url(
         };
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         if let Some(endpoint) = extract_sse_endpoint(&buffer, base_url) {
-            return endpoint;
+            resolved_endpoint = Some(endpoint);
+            break;
         }
     }
-    base_url.to_string()
+
+    let post_url = resolved_endpoint.unwrap_or_else(|| base_url.to_string());
+    let base_owned = base_url.to_string();
+    let handle = tokio::spawn(async move {
+        let mut stream_buf = buffer;
+        dispatch_complete_sse_events(&mut stream_buf, &pending).await;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            stream_buf.push_str(&String::from_utf8_lossy(&chunk));
+            dispatch_complete_sse_events(&mut stream_buf, &pending).await;
+        }
+        let _ = base_owned;
+    });
+
+    Ok((post_url, Some(handle)))
+}
+
+async fn dispatch_complete_sse_events(buf: &mut String, pending: &HttpPendingMap) {
+    let normalized = buf.replace("\r\n", "\n");
+    let mut consumed = 0usize;
+    while let Some(rel_sep) = normalized[consumed..].find("\n\n") {
+        let event_block = &normalized[consumed..consumed + rel_sep];
+        consumed += rel_sep + 2;
+
+        let mut data_lines = Vec::new();
+        for line in event_block.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                data_lines.push(data.trim());
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let payload = data_lines.join("\n");
+        let Ok(val) = serde_json::from_str::<Value>(&payload) else {
+            continue;
+        };
+        let Some(id) = val.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        if let Some(tx) = pending.lock().await.remove(&id) {
+            if let Some(err) = val.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown json-rpc error")
+                    .to_string();
+                let _ = tx.send(Err(McpError::Protocol(msg)));
+            } else {
+                let result = val.get("result").cloned().unwrap_or(Value::Null);
+                let _ = tx.send(Ok(result));
+            }
+        }
+    }
+    if consumed > 0 {
+        *buf = normalized[consumed..].to_string();
+    }
 }
 
 fn extract_sse_endpoint(raw: &str, base_url: &str) -> Option<String> {
@@ -315,34 +473,11 @@ impl McpTransport for HttpMcpClient {
             )
             .await?;
 
-        let is_error = res
-            .get("isError")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let structured = res.get("structuredContent").cloned();
+        Ok(parse_call_tool_result(&res))
+    }
 
-        let mut text_parts = Vec::new();
-        if let Some(arr) = res.get("content").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                    text_parts.push(t.to_string());
-                }
-            }
-        }
-        let text = if text_parts.is_empty() {
-            structured
-                .as_ref()
-                .map(|s| serde_json::to_string(s).unwrap_or_default())
-                .unwrap_or_default()
-        } else {
-            text_parts.join("\n")
-        };
-
-        Ok(McpCallResult {
-            text,
-            structured,
-            is_error,
-        })
+    async fn server_instructions(&self) -> Option<String> {
+        self.instructions.clone()
     }
 
     async fn is_alive(&self) -> bool {
@@ -351,6 +486,24 @@ impl McpTransport for HttpMcpClient {
 
     async fn shutdown(&self) -> Result<()> {
         self.alive.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.sse_task.lock().await.take() {
+            handle.abort();
+        }
+        let mut pending = self.pending.lock().await;
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(McpError::TransportClosed));
+        }
+        drop(pending);
+        if let Some(sid) = self.session_id.lock().await.take() {
+            let url = self.post_url.lock().await.clone();
+            let mut builder = self
+                .client
+                .delete(&url)
+                .header("Mcp-Session-Id", sid)
+                .timeout(Duration::from_secs(2));
+            builder = apply_auth_headers(builder, &self.cfg, self.secret_resolver.as_ref());
+            let _ = builder.send().await;
+        }
         Ok(())
     }
 }

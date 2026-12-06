@@ -1,12 +1,26 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_types::McpServerConfig;
 use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tar::Archive;
 use thiserror::Error;
+use zip::ZipArchive;
+
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+const SIDECAR_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum InstallerError {
@@ -20,39 +34,91 @@ pub enum InstallerError {
     AppNotInManifest(String),
     #[error("no artifact defined in manifest for current OS `{0}`")]
     UnsupportedOs(String),
+    #[error("sha256 checksum missing for `{app}` ({url}); refusing unverified install")]
+    MissingChecksum { app: String, url: String },
     #[error("sha256 mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("invalid file:// url: {0}")]
     InvalidFileUrl(String),
+    #[error("local binary not found: {0}")]
+    BinaryNotFound(String),
+    #[error("binary health check failed for `{path}`: {reason}")]
+    HealthCheckFailed { path: String, reason: String },
+    #[error("archive extraction error: {0}")]
+    Archive(String),
+    #[error("path traversal rejected in archive: {0}")]
+    PathTraversal(String),
+    #[error("release resolution failed for `{app}`: {reason}")]
+    ResolveFailed { app: String, reason: String },
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
 pub type Result<T> = std::result::Result<T, InstallerError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChecksumPolicy {
+    /// Require a valid SHA-256 from the manifest entry or a sidecar `.sha256` / `SHA256SUMS`.
+    RequireSha256,
+    /// Verify SHA-256 whenever provided by manifest or sidecar; allow install if none is published.
+    #[default]
+    AllowUnverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryHealth {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub healthy: bool,
+    pub version: Option<String>,
+    pub supports_automation_roots: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsArtifact {
     pub url: String,
+    #[serde(default)]
     pub sha256: String,
     #[serde(default)]
     pub binary_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppManifestEntry {
     pub app: String,
     pub version: String,
     #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub upstream_repo: Option<String>,
+    #[serde(default)]
+    pub asset_stem: Option<String>,
+    #[serde(default)]
     pub mcp_args: Vec<String>,
+    #[serde(default)]
     pub targets: BTreeMap<String, OsArtifact>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppManifest {
+    #[serde(default)]
     pub apps: Vec<AppManifestEntry>,
+    #[serde(default)]
+    pub extra_apps: Vec<AppManifestEntry>,
 }
 
 impl AppManifest {
+    pub fn find_entry(&self, app: &str) -> Option<&AppManifestEntry> {
+        self.all_entries().find(|a| a.app == app)
+    }
+
+    pub fn all_entries(&self) -> impl Iterator<Item = &AppManifestEntry> {
+        self.apps.iter().chain(self.extra_apps.iter())
+    }
+
     pub fn parse_str(raw: &str) -> Result<Self> {
         if let Ok(m) = toml::from_str::<Self>(raw) {
             return Ok(m);
@@ -62,10 +128,16 @@ impl AppManifest {
         }
         // Also support single AppManifestEntry
         if let Ok(entry) = toml::from_str::<AppManifestEntry>(raw) {
-            return Ok(Self { apps: vec![entry] });
+            return Ok(Self {
+                apps: vec![entry],
+                extra_apps: Vec::new(),
+            });
         }
         if let Ok(entry) = serde_json::from_str::<AppManifestEntry>(raw) {
-            return Ok(Self { apps: vec![entry] });
+            return Ok(Self {
+                apps: vec![entry],
+                extra_apps: Vec::new(),
+            });
         }
         Err(InstallerError::ManifestParse(
             "expected TOML or JSON manifest".to_string(),
@@ -76,6 +148,30 @@ impl AppManifest {
         let content = fs::read_to_string(path)?;
         Self::parse_str(&content)
     }
+
+    pub fn bundled() -> Result<Self> {
+        Self::parse_str(include_str!("../craft-manifest.toml"))
+    }
+
+    pub async fn from_url(url: &str) -> Result<Self> {
+        let bytes = fetch_bytes(url).await?;
+        let content = String::from_utf8(bytes)
+            .map_err(|e| InstallerError::ManifestParse(format!("non-UTF8 manifest: {e}")))?;
+        Self::parse_str(&content)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRelease {
+    pub app: String,
+    pub version: String,
+    pub tag: String,
+    pub repo: String,
+    pub source_kind: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub sha256: Option<String>,
+    pub binary_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +182,10 @@ pub struct InstalledApp {
     pub mcp_args: Vec<String>,
     pub sha256: String,
     pub installed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub release_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,7 +215,7 @@ impl CraftInstaller {
         Ok(serde_json::from_str(&raw)?)
     }
 
-    fn save_registry(&self, reg: &InstalledRegistry) -> Result<()> {
+    pub fn save_registry(&self, reg: &InstalledRegistry) -> Result<()> {
         fs::create_dir_all(&self.apps_dir)?;
         let raw = serde_json::to_string_pretty(reg)?;
         fs::write(self.registry_path(), raw)?;
@@ -127,10 +227,18 @@ impl CraftInstaller {
         manifest: &AppManifest,
         app_name: &str,
     ) -> Result<InstalledApp> {
+        self.install_from_manifest_with_policy(manifest, app_name, ChecksumPolicy::AllowUnverified)
+            .await
+    }
+
+    pub async fn install_from_manifest_with_policy(
+        &self,
+        manifest: &AppManifest,
+        app_name: &str,
+        checksum_policy: ChecksumPolicy,
+    ) -> Result<InstalledApp> {
         let entry = manifest
-            .apps
-            .iter()
-            .find(|a| a.app == app_name)
+            .find_entry(app_name)
             .ok_or_else(|| InstallerError::AppNotInManifest(app_name.to_string()))?;
 
         let os_key = current_os_key();
@@ -139,61 +247,666 @@ impl CraftInstaller {
             .get(os_key)
             .ok_or_else(|| InstallerError::UnsupportedOs(os_key.to_string()))?;
 
-        let bytes = fetch_bytes(&artifact.url).await?;
-        let actual_sha = sha256_hex(&bytes);
-        let expected_sha = artifact.sha256.trim().to_ascii_lowercase();
-        if actual_sha != expected_sha {
-            return Err(InstallerError::ChecksumMismatch {
-                expected: expected_sha,
-                actual: actual_sha,
-            });
-        }
+        let bin_name = artifact
+            .binary_name
+            .clone()
+            .unwrap_or_else(|| default_cli_binary_name(&entry.app, entry.asset_stem.as_deref()));
+        let url_file_name = artifact
+            .url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&bin_name)
+            .to_string();
 
-        let install_dir = self.apps_dir.join(&entry.app).join(&entry.version);
-        fs::create_dir_all(&install_dir)?;
-
-        let default_bin = if cfg!(windows) {
-            format!("{}-cli.exe", entry.app)
-        } else {
-            format!("{}-cli", entry.app)
-        };
-        let bin_name = artifact.binary_name.as_deref().unwrap_or(&default_bin);
-        let bin_path = install_dir.join(bin_name);
-        fs::write(&bin_path, &bytes)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&bin_path)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&bin_path, perms)?;
-        }
-
-        let installed = InstalledApp {
+        let manifest_sha = artifact.sha256.trim().to_ascii_lowercase();
+        let resolved = ResolvedRelease {
             app: entry.app.clone(),
             version: entry.version.clone(),
+            tag: format!("v{}", entry.version.trim_start_matches('v')),
+            repo: entry
+                .repo
+                .clone()
+                .or_else(|| entry.upstream_repo.clone())
+                .unwrap_or_default(),
+            source_kind: "manifest".to_string(),
+            asset_name: url_file_name,
+            download_url: artifact.url.clone(),
+            sha256: (!manifest_sha.is_empty()).then_some(manifest_sha),
+            binary_name: bin_name,
+        };
+
+        self.install_resolved_release(entry, &resolved, checksum_policy)
+            .await
+    }
+
+    pub async fn install_latest_from_manifest(
+        &self,
+        manifest: &AppManifest,
+        app_name: &str,
+        checksum_policy: ChecksumPolicy,
+    ) -> Result<(InstalledApp, ResolvedRelease)> {
+        let entry = manifest
+            .find_entry(app_name)
+            .ok_or_else(|| InstallerError::AppNotInManifest(app_name.to_string()))?;
+        let resolved = resolve_latest_release(entry).await?;
+        let installed = self
+            .install_resolved_release(entry, &resolved, checksum_policy)
+            .await?;
+        Ok((installed, resolved))
+    }
+
+    pub async fn install_resolved_release(
+        &self,
+        entry: &AppManifestEntry,
+        resolved: &ResolvedRelease,
+        checksum_policy: ChecksumPolicy,
+    ) -> Result<InstalledApp> {
+        let bytes = fetch_bytes(&resolved.download_url).await?;
+        let actual_sha = sha256_hex(&bytes);
+        let expected_sha = match resolved
+            .sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            Some(sha) => Some(sha),
+            None => {
+                fetch_sidecar_sha256(
+                    &resolved.download_url,
+                    &[&resolved.asset_name, &resolved.binary_name],
+                )
+                .await
+            }
+        };
+
+        match expected_sha {
+            Some(exp) => {
+                if actual_sha != exp {
+                    return Err(InstallerError::ChecksumMismatch {
+                        expected: exp,
+                        actual: actual_sha,
+                    });
+                }
+            }
+            None => {
+                if checksum_policy == ChecksumPolicy::RequireSha256 {
+                    return Err(InstallerError::MissingChecksum {
+                        app: entry.app.clone(),
+                        url: resolved.download_url.clone(),
+                    });
+                }
+            }
+        }
+
+        let app_dir = self.apps_dir.join(&entry.app);
+        fs::create_dir_all(&app_dir)?;
+        let staging = StagingDirGuard::new_in(&app_dir)?;
+
+        match detect_archive_kind(&resolved.asset_name, &resolved.download_url, &bytes) {
+            ArchiveKind::Zip => extract_zip_to_dir(&bytes, staging.path())?,
+            ArchiveKind::TarGz => extract_tar_gz_to_dir(&bytes, staging.path())?,
+            ArchiveKind::RawBinary => {
+                let raw_bin = staging.path().join(&resolved.binary_name);
+                if let Some(parent) = raw_bin.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&raw_bin, &bytes)?;
+            }
+        }
+
+        flatten_single_top_dir(staging.path())?;
+
+        let rel_bin_path = find_installed_binary_rel(
+            staging.path(),
+            &entry.app,
+            &resolved.binary_name,
+        )
+        .ok_or_else(|| {
+            InstallerError::BinaryNotFound(format!(
+                "{} in staged archive {}",
+                resolved.binary_name, resolved.asset_name
+            ))
+        })?;
+
+        #[cfg(unix)]
+        ensure_unix_executables(staging.path(), &rel_bin_path, &entry.app)?;
+
+        let install_dir = app_dir.join(&resolved.version);
+        atomic_replace_dir(staging.path(), &install_dir)?;
+        staging.disarm();
+
+        let bin_path = install_dir.join(&rel_bin_path);
+        let installed = InstalledApp {
+            app: entry.app.clone(),
+            version: resolved.version.clone(),
             binary_path: bin_path,
             mcp_args: entry.mcp_args.clone(),
             sha256: actual_sha,
             installed_at: Utc::now(),
+            repo: (!resolved.repo.is_empty()).then(|| resolved.repo.clone()),
+            release_source: Some(resolved.source_kind.clone()),
         };
 
         let mut reg = self.load_registry()?;
         reg.apps.insert(entry.app.clone(), installed.clone());
         self.save_registry(&reg)?;
 
+        self.cleanup_old_versions(&entry.app, &resolved.version);
+
         Ok(installed)
+    }
+
+    pub fn cleanup_old_versions(&self, app_name: &str, keep_version: &str) {
+        let app_dir = self.apps_dir.join(app_name);
+        let Ok(entries) = fs::read_dir(&app_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == keep_version || name.starts_with('.') {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 
     pub fn resolve_mcp_command(&self, app_name: &str) -> Result<Option<McpServerConfig>> {
         let reg = self.load_registry()?;
-        Ok(reg.apps.get(app_name).map(|app| {
-            McpServerConfig::stdio(
+        Ok(reg.apps.get(app_name).and_then(|app| {
+            if !app.binary_path.is_file() {
+                return None;
+            }
+            Some(McpServerConfig::stdio(
                 app.binary_path.to_string_lossy().to_string(),
                 app.mcp_args.clone(),
-            )
+            ))
         }))
     }
+
+    pub fn discover_local_binary(&self, app_name: &str) -> Option<PathBuf> {
+        let (cli_candidates, fallback_candidates) = candidate_binary_names(app_name);
+        let app_dir_name = artcraft_app_dir_name(app_name);
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+
+        // Check installed apps subdirs first (sorted descending by semver so 0.10.0 > 0.9.0)
+        let app_dir = self.apps_dir.join(app_name);
+        if app_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&app_dir)
+        {
+            let mut version_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            version_dirs.sort_by(|a, b| compare_version_dirs_desc(a, b));
+            search_dirs.extend(version_dirs);
+        }
+        search_dirs.push(self.apps_dir.clone());
+
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            search_dirs.push(PathBuf::from(pf).join("ArtCraft").join(app_dir_name));
+        } else if cfg!(windows) {
+            search_dirs.push(
+                PathBuf::from(r"C:\Program Files")
+                    .join("ArtCraft")
+                    .join(app_dir_name),
+            );
+        }
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+            search_dirs.push(PathBuf::from(pf86).join("ArtCraft").join(app_dir_name));
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            search_dirs.push(base.join("Programs").join("ArtCraft").join(app_dir_name));
+            search_dirs.push(base.join("ArtCraft").join(app_dir_name));
+            search_dirs.push(base.join("ArtCraft").join("bin"));
+            search_dirs.push(base.join("Craft").join("bin"));
+            search_dirs.push(base.join("Programs").join("ArtCraft"));
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let h = PathBuf::from(home);
+            search_dirs.push(h.join(".local").join("bin"));
+            search_dirs.push(h.join(".artcraft").join("bin"));
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            search_dirs.extend(std::env::split_paths(&path_var));
+        }
+
+        // Prioritize CLI binaries across all search directories before GUI executables
+        for name in &cli_candidates {
+            for dir in &search_dirs {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for name in &fallback_candidates {
+            for dir in &search_dirs {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn register_local_binary(
+        &self,
+        app_name: &str,
+        binary_path: &Path,
+        mcp_args: Vec<String>,
+        version: Option<String>,
+    ) -> Result<InstalledApp> {
+        let resolved_path = resolve_cli_sibling(binary_path);
+        if !resolved_path.is_file() {
+            return Err(InstallerError::BinaryNotFound(
+                resolved_path.display().to_string(),
+            ));
+        }
+        let bytes = fs::read(&resolved_path)?;
+        let sha256 = sha256_hex(&bytes);
+        let resolved_version = version
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| probe_binary_version(&resolved_path))
+            .unwrap_or_else(|| "local".to_string());
+        let installed = InstalledApp {
+            app: app_name.to_string(),
+            version: resolved_version,
+            binary_path: resolved_path,
+            mcp_args,
+            sha256,
+            installed_at: Utc::now(),
+            repo: None,
+            release_source: Some("local".to_string()),
+        };
+        let mut reg = self.load_registry()?;
+        reg.apps.insert(app_name.to_string(), installed.clone());
+        self.save_registry(&reg)?;
+        Ok(installed)
+    }
+
+    pub fn uninstall(&self, app_name: &str) -> Result<()> {
+        let mut reg = self.load_registry()?;
+        reg.apps.remove(app_name);
+        self.save_registry(&reg)?;
+        let app_dir = self.apps_dir.join(app_name);
+        if app_dir.exists() {
+            let _ = fs::remove_dir_all(&app_dir);
+        }
+        Ok(())
+    }
+}
+
+pub fn artcraft_app_dir_name(app_name: &str) -> &'static str {
+    match app_name {
+        "word" => "WordCraft",
+        "grid" => "GridCraft",
+        "deck" => "DeckCraft",
+        "pdf" => "PdfCraft",
+        "mail" => "MailCraft",
+        "note" => "NoteCraft",
+        "cad" => "CADCraft",
+        "solid" => "SolidCraft",
+        "photo" => "PhotoCraft",
+        "vector" => "VectorCraft",
+        "fig" => "FigCraft",
+        "film" => "FilmCraft",
+        "light" => "LightCraft",
+        "effect" => "EffectCraft",
+        "ani" => "AniCraft",
+        "design" => "DesignCraft",
+        "sound" => "SoundCraft",
+        "texture" => "TextureCraft",
+        "material" => "MaterialCraft",
+        "craft-anything" => "CraftAnything",
+        "stencil" => "StencilCraft",
+        "loop" => "LoopCraft",
+        "craft" | "craft-ai-mcp" => "Launcher",
+        _ => "ArtCraft",
+    }
+}
+
+pub fn resolve_gui_sibling(cli_path: &Path) -> Option<PathBuf> {
+    let stem = cli_path.file_stem().and_then(|s| s.to_str())?;
+    if !stem.to_ascii_lowercase().ends_with("-cli") {
+        return cli_path.is_file().then(|| cli_path.to_path_buf());
+    }
+    let base_stem = &stem[..stem.len() - 4];
+    let parent = cli_path.parent()?;
+    let gui_name = match cli_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{base_stem}.{ext}"),
+        _ => base_stem.to_string(),
+    };
+    let candidate = parent.join(gui_name);
+    candidate.is_file().then_some(candidate)
+}
+
+pub fn resolve_cli_sibling(binary_path: &Path) -> PathBuf {
+    let Some(stem) = binary_path.file_stem().and_then(|s| s.to_str()) else {
+        return binary_path.to_path_buf();
+    };
+    if stem.to_ascii_lowercase().ends_with("-cli") {
+        return binary_path.to_path_buf();
+    }
+    let Some(parent) = binary_path.parent() else {
+        return binary_path.to_path_buf();
+    };
+    let cli_name = match binary_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{stem}-cli.{ext}"),
+        _ => format!("{stem}-cli"),
+    };
+    let sibling = parent.join(cli_name);
+    if sibling.is_file() {
+        sibling
+    } else {
+        binary_path.to_path_buf()
+    }
+}
+
+pub fn is_artcraft_app_binary(app_name: &str, binary_path: &Path) -> bool {
+    let Some(stem) = binary_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if stem.contains("mock") || stem.ends_with("-test") {
+        return false;
+    }
+    let app = app_name.to_ascii_lowercase();
+    if app == "craft" || app == "craft-ai-mcp" {
+        return stem == "craft-ai-mcp";
+    }
+    stem.ends_with("-cli")
+        || stem == format!("{app}craft")
+        || stem == format!("artcraft-{app}")
+        || stem == app
+}
+
+pub fn default_artcraft_mcp_args(
+    app_name: &str,
+    binary_path: &Path,
+    read_root: &Path,
+    write_root: &Path,
+) -> Vec<String> {
+    let stem_lower = binary_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if app_name == "craft" || app_name == "craft-ai-mcp" || stem_lower == "craft-ai-mcp" {
+        return vec!["--stdio".to_string()];
+    }
+    if !is_artcraft_app_binary(app_name, binary_path) {
+        return vec!["mcp".to_string()];
+    }
+    let read_str = read_root.to_string_lossy().to_string();
+    let write_str = write_root.to_string_lossy().to_string();
+    match app_name {
+        "word" | "cad" | "deck" => vec![
+            "mcp".to_string(),
+            "--automation-read-root".to_string(),
+            read_str,
+            "--automation-write-root".to_string(),
+            write_str,
+        ],
+        "pdf" => vec![
+            "mcp".to_string(),
+            "--compact".to_string(),
+            "--automation-read-root".to_string(),
+            read_str,
+            "--automation-write-root".to_string(),
+            write_str,
+        ],
+        "fig" => vec![
+            "mcp".to_string(),
+            "--headless".to_string(),
+            "--automation-read-root".to_string(),
+            read_str,
+            "--automation-write-root".to_string(),
+            write_str,
+        ],
+        // gridcraft-cli rejects --automation-read-root / --automation-write-root (exits 1).
+        "grid" => vec!["mcp".to_string()],
+        _ => {
+            if probe_mcp_supports_automation_roots(binary_path) {
+                vec![
+                    "mcp".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string()]
+            }
+        }
+    }
+}
+
+/// Variant of `default_artcraft_mcp_args` that also forwards additional `read_roots`
+/// for apps supporting `--automation-read-root`.
+pub fn default_artcraft_mcp_args_with_roots(
+    app_name: &str,
+    binary_path: &Path,
+    read_roots: &[PathBuf],
+    write_root: &Path,
+) -> Vec<String> {
+    let primary_read = read_roots.first().map(PathBuf::as_path).unwrap_or(write_root);
+    let mut args = default_artcraft_mcp_args(app_name, binary_path, primary_read, write_root);
+    if args.iter().any(|a| a == "--automation-read-root") && read_roots.len() > 1 {
+        let mut extra = Vec::new();
+        for dir in &read_roots[1..] {
+            extra.push("--automation-read-root".to_string());
+            extra.push(dir.to_string_lossy().to_string());
+        }
+        if let Some(pos) = args.iter().position(|a| a == "--automation-write-root") {
+            args.splice(pos..pos, extra);
+        } else {
+            args.extend(extra);
+        }
+    }
+    args
+}
+
+pub fn probe_binary_version(binary_path: &Path) -> Option<String> {
+    let out = run_probe_command(binary_path, &["--version"], PROBE_TIMEOUT)?;
+    if !out.success {
+        return None;
+    }
+    extract_version_token(&out.combined_output)
+}
+
+pub fn probe_mcp_supports_automation_roots(binary_path: &Path) -> bool {
+    if !binary_path.is_file() {
+        return false;
+    }
+    let Some(out) = run_probe_command(binary_path, &["mcp", "--help"], PROBE_TIMEOUT) else {
+        return false;
+    };
+    out.combined_output.contains("--automation-read-root")
+        && out.combined_output.contains("--automation-write-root")
+}
+
+pub fn probe_binary_health(binary_path: &Path) -> BinaryHealth {
+    if !binary_path.is_file() {
+        return BinaryHealth {
+            path: binary_path.to_path_buf(),
+            exists: false,
+            healthy: false,
+            version: None,
+            supports_automation_roots: false,
+            detail: "binary does not exist".to_string(),
+        };
+    }
+    let version = probe_binary_version(binary_path);
+    let help = run_probe_command(binary_path, &["mcp", "--help"], PROBE_TIMEOUT);
+    let supports_automation_roots = help
+        .as_ref()
+        .is_some_and(|h| h.combined_output.contains("--automation-read-root"));
+    let healthy = version.is_some() || help.as_ref().is_some_and(|h| h.success);
+    let detail = if healthy {
+        version
+            .as_ref()
+            .map(|v| format!("ok (version {v})"))
+            .unwrap_or_else(|| "ok".to_string())
+    } else {
+        "failed --version and `mcp --help` probe".to_string()
+    };
+    BinaryHealth {
+        path: binary_path.to_path_buf(),
+        exists: true,
+        healthy,
+        version,
+        supports_automation_roots,
+        detail,
+    }
+}
+
+struct ProbeOutput {
+    success: bool,
+    combined_output: String,
+}
+
+fn run_probe_command(binary_path: &Path, args: &[&str], timeout: Duration) -> Option<ProbeOutput> {
+    if !binary_path.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(binary_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child.wait_with_output().ok()?;
+                let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
+                if !output.stderr.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                return Some(ProbeOutput {
+                    success: output.status.success(),
+                    combined_output: combined,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn extract_version_token(raw: &str) -> Option<String> {
+    for tok in raw.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        if stripped.split('.').count() >= 2
+            && stripped.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return Some(stripped.to_string());
+        }
+    }
+    None
+}
+
+fn parse_semver_tuple(name: &str) -> Option<(u64, u64, u64, String)> {
+    let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, p.to_string()),
+        None => (trimmed, String::new()),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Some((major, minor, patch, pre))
+}
+
+fn compare_version_dirs_desc(a: &Path, b: &Path) -> Ordering {
+    let a_name = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let b_name = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match (parse_semver_tuple(a_name), parse_semver_tuple(b_name)) {
+        (Some((amaj, amin, apatch, apre)), Some((bmaj, bmin, bpatch, bpre))) => {
+            (bmaj, bmin, bpatch)
+                .cmp(&(amaj, amin, apatch))
+                .then_with(|| match (apre.is_empty(), bpre.is_empty()) {
+                    // Stable release (empty prerelease) beats prerelease
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => bpre.cmp(&apre),
+                })
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
+fn candidate_binary_names(app_name: &str) -> (Vec<String>, Vec<String>) {
+    if app_name == "craft" || app_name == "craft-ai-mcp" {
+        let bin = if cfg!(windows) {
+            "craft-ai-mcp.exe".to_string()
+        } else {
+            "craft-ai-mcp".to_string()
+        };
+        return (vec![bin], Vec::new());
+    }
+    let craft_stem = if app_name.contains("craft") {
+        app_name.to_string()
+    } else {
+        format!("{app_name}craft")
+    };
+    let cli_stems = [
+        format!("{craft_stem}-cli"),
+        format!("{app_name}-cli"),
+        format!("artcraft-{app_name}-cli"),
+    ];
+    let fallback_stems = [craft_stem, format!("artcraft-{app_name}")];
+    let format_names = |stems: &[String]| -> Vec<String> {
+        stems
+            .iter()
+            .map(|stem| {
+                if cfg!(windows) {
+                    format!("{stem}.exe")
+                } else {
+                    stem.clone()
+                }
+            })
+            .collect()
+    };
+    (format_names(&cli_stems), format_names(&fallback_stems))
 }
 
 pub fn current_os_key() -> &'static str {
@@ -206,6 +919,965 @@ pub fn current_os_key() -> &'static str {
     }
 }
 
+pub fn current_arch_key() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+fn default_cli_binary_name(app_name: &str, asset_stem: Option<&str>) -> String {
+    let stem = asset_stem
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if app_name.contains("craft") {
+                app_name.to_ascii_lowercase()
+            } else {
+                format!("{}craft", app_name.to_ascii_lowercase())
+            }
+        });
+    if cfg!(windows) {
+        format!("{stem}-cli.exe")
+    } else {
+        format!("{stem}-cli")
+    }
+}
+
+fn strip_version_prefix(s: &str) -> &str {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('v').or_else(|| s.strip_prefix('V'))
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return rest;
+    }
+    if let Some((_, rest)) = s.split_once("-v").or_else(|| s.split_once("-V"))
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return rest;
+    }
+    s
+}
+
+fn normalize_version_tag(app: &str, stem: &str, tag: &str) -> String {
+    let t = tag.trim();
+    for prefix in [
+        format!("{stem}-v"),
+        format!("{stem}-V"),
+        format!("{stem}-"),
+        format!("{app}-v"),
+        format!("{app}-V"),
+        format!("{app}-"),
+    ] {
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            return rest.trim_start_matches(['v', 'V']).to_string();
+        }
+    }
+    strip_version_prefix(t).to_string()
+}
+
+pub fn is_newer_version(installed: &str, latest: &str) -> bool {
+    let Some((lmaj, lmin, lpatch, lpre)) = parse_semver_tuple(strip_version_prefix(latest)) else {
+        return false;
+    };
+    let installed_trimmed = installed.trim();
+    if installed_trimmed.eq_ignore_ascii_case("local") {
+        return true;
+    }
+    let Some((imaj, imin, ipatch, ipre)) = parse_semver_tuple(strip_version_prefix(installed_trimmed))
+    else {
+        return true;
+    };
+    match (lmaj, lmin, lpatch).cmp(&(imaj, imin, ipatch)) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match (ipre.is_empty(), lpre.is_empty()) {
+            (false, true) => true,
+            (true, false) => false,
+            (true, true) => false,
+            (false, false) => lpre > ipre,
+        },
+    }
+}
+
+pub fn select_best_asset(
+    stem: &str,
+    filenames: &[String],
+    os: &str,
+    arch: &str,
+) -> Option<String> {
+    let stem_lower = stem.trim().to_ascii_lowercase();
+    let os_lower = os.trim().to_ascii_lowercase();
+    let arch_lower = arch.trim().to_ascii_lowercase();
+
+    let is_excluded = |name_lower: &str| -> bool {
+        let rest = name_lower
+            .strip_prefix(&stem_lower)
+            .unwrap_or(name_lower);
+        let bad_ext = [
+            ".asc",
+            ".sig",
+            ".zsync",
+            ".sha256",
+            ".sha512",
+            ".msi",
+            ".dmg",
+            ".deb",
+            ".rpm",
+            ".flatpak",
+            ".appimage",
+            ".pkg.tar.zst",
+            ".snap",
+            ".oci-manifest.json",
+        ];
+        if bad_ext.iter().any(|ext| name_lower.ends_with(ext)) {
+            return true;
+        }
+        let bad_tokens = ["symbols", "pdb", "policy", "server", "web"];
+        bad_tokens.iter().any(|tok| {
+            rest.contains(&format!("-{tok}-"))
+                || rest.contains(&format!("-{tok}."))
+                || rest.contains(&format!("_{tok}_"))
+                || rest.contains(&format!("_{tok}."))
+                || rest.starts_with(&format!("{tok}-"))
+                || rest.ends_with(&format!("-{tok}"))
+        })
+    };
+
+    let matches_stem = |name_lower: &str| -> bool {
+        if stem_lower.is_empty() {
+            return true;
+        }
+        let Some(after) = name_lower.strip_prefix(&stem_lower) else {
+            return false;
+        };
+        after.is_empty()
+            || after.starts_with('-')
+            || after.starts_with('_')
+            || after.starts_with('.')
+    };
+
+    let mut candidates: Vec<(&str, String)> = filenames
+        .iter()
+        .filter_map(|orig| {
+            let lower = orig.to_ascii_lowercase();
+            if !matches_stem(&lower) || is_excluded(&lower) {
+                return None;
+            }
+            Some((orig.as_str(), lower))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer deterministic order: versioned names before unversioned if equal rank.
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let is_arm = matches!(arch_lower.as_str(), "aarch64" | "arm64");
+
+    match os_lower.as_str() {
+        "windows" => {
+            let arch_groups: Vec<&[&str]> = if is_arm {
+                vec![&["arm64", "aarch64"], &["x64", "x86_64"]]
+            } else {
+                vec![&["x64", "x86_64"]]
+            };
+            for arch_toks in arch_groups {
+                let has_arch = |l: &str| arch_toks.iter().any(|t| l.contains(t));
+                // Tier 1: *-windows-{arch}-portable.zip
+                if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                    l.contains("windows")
+                        && has_arch(l)
+                        && l.ends_with("-portable.zip")
+                }) {
+                    return Some((*orig).to_string());
+                }
+                // Tier 2: *-cli-*-windows-{arch}.zip
+                if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                    l.contains("-cli-")
+                        && l.contains("windows")
+                        && has_arch(l)
+                        && l.ends_with(".zip")
+                }) {
+                    return Some((*orig).to_string());
+                }
+                // Tier 3: *windows*{arch}*.zip
+                if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                    l.contains("windows") && has_arch(l) && l.ends_with(".zip")
+                }) {
+                    return Some((*orig).to_string());
+                }
+                // Tier 4: *windows*{arch}*.exe
+                if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                    l.contains("windows") && has_arch(l) && l.ends_with(".exe")
+                }) {
+                    return Some((*orig).to_string());
+                }
+            }
+            None
+        }
+        "macos" | "darwin" => {
+            let arch_toks: &[&str] = if is_arm {
+                &["aarch64", "arm64"]
+            } else {
+                &["x86_64", "x64"]
+            };
+            let has_arch = |l: &str| arch_toks.iter().any(|t| l.contains(t));
+            // Tier 1: *-cli-*-macos-universal.zip
+            if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                l.contains("-cli-") && l.ends_with("-macos-universal.zip")
+            }) {
+                return Some((*orig).to_string());
+            }
+            // Tier 2: *-cli-*-macos-{arch}.zip
+            if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                l.contains("-cli-")
+                    && l.contains("macos")
+                    && has_arch(l)
+                    && l.ends_with(".zip")
+            }) {
+                return Some((*orig).to_string());
+            }
+            // Tier 3: *-macos-universal.zip / *-macos-{arch}.zip
+            if let Some((orig, _)) = candidates
+                .iter()
+                .find(|(_, l)| l.ends_with("-macos-universal.zip"))
+            {
+                return Some((*orig).to_string());
+            }
+            if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                l.contains("macos") && has_arch(l) && l.ends_with(".zip")
+            }) {
+                return Some((*orig).to_string());
+            }
+            None
+        }
+        "linux" => {
+            let arch_toks: &[&str] = if is_arm {
+                &["aarch64", "arm64"]
+            } else {
+                &["x86_64", "amd64", "x64"]
+            };
+            let has_arch = |l: &str| arch_toks.iter().any(|t| l.contains(t));
+            let is_tarball = |l: &str| l.ends_with(".tar.gz") || l.ends_with(".tgz");
+            // Tier 1: *-linux-{arch}.tar.gz (non-cli)
+            if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                !l.contains("-cli-") && l.contains("linux") && has_arch(l) && is_tarball(l)
+            }) {
+                return Some((*orig).to_string());
+            }
+            // Tier 2: *-cli-*-linux-{arch}.tar.gz
+            if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                l.contains("-cli-") && l.contains("linux") && has_arch(l) && is_tarball(l)
+            }) {
+                return Some((*orig).to_string());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub async fn resolve_latest_release(entry: &AppManifestEntry) -> Result<ResolvedRelease> {
+    let stem = entry
+        .asset_stem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if entry.app.contains("craft") {
+                entry.app.clone()
+            } else {
+                format!("{}craft", entry.app)
+            }
+        });
+    let os_key = current_os_key();
+    let arch_key = current_arch_key();
+    let binary_name = entry
+        .targets
+        .get(os_key)
+        .and_then(|t| t.binary_name.clone())
+        .unwrap_or_else(|| default_cli_binary_name(&entry.app, Some(&stem)));
+
+    let mut repos: Vec<(&str, &str)> = Vec::new();
+    if let Some(fork) = entry.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        repos.push((fork, "fork"));
+    }
+    if let Some(upstream) = entry
+        .upstream_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !repos.iter().any(|(r, _)| *r == upstream) {
+            repos.push((upstream, "upstream"));
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(RESOLVE_TIMEOUT)
+        .timeout(RESOLVE_TIMEOUT)
+        .build()?;
+
+    let mut errors: Vec<String> = Vec::new();
+
+    for (repo, source_kind) in repos {
+        match resolve_repo_quota_free(&client, repo, source_kind, entry, &stem, os_key, arch_key, &binary_name).await {
+            Ok(Some(resolved)) => return Ok(resolved),
+            Ok(None) => {
+                // Fork/upstream has no releases at all (skip API call to preserve quota)
+                continue;
+            }
+            Err(err) => {
+                errors.push(format!("{repo} primary: {err}"));
+                match resolve_repo_github_api(&client, repo, source_kind, entry, &stem, os_key, arch_key, &binary_name).await {
+                    Ok(Some(resolved)) => return Ok(resolved),
+                    Ok(None) => {}
+                    Err(api_err) => errors.push(format!("{repo} api: {api_err}")),
+                }
+            }
+        }
+    }
+
+    // Final fallback: manifest entry targets
+    if let Some(artifact) = entry.targets.get(os_key) {
+        let asset_name = artifact
+            .url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&binary_name)
+            .to_string();
+        let sha = artifact.sha256.trim().to_ascii_lowercase();
+        let fallback_repo = entry
+            .repo
+            .clone()
+            .or_else(|| entry.upstream_repo.clone())
+            .unwrap_or_default();
+        return Ok(ResolvedRelease {
+            app: entry.app.clone(),
+            version: entry.version.clone(),
+            tag: format!("v{}", entry.version.trim_start_matches('v')),
+            repo: fallback_repo,
+            source_kind: "manifest".to_string(),
+            asset_name,
+            download_url: artifact.url.clone(),
+            sha256: (!sha.is_empty()).then_some(sha),
+            binary_name,
+        });
+    }
+
+    Err(InstallerError::ResolveFailed {
+        app: entry.app.clone(),
+        reason: if errors.is_empty() {
+            format!("no release or target found for OS `{os_key}`")
+        } else {
+            errors.join("; ")
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_repo_quota_free(
+    client: &reqwest::Client,
+    repo: &str,
+    source_kind: &str,
+    entry: &AppManifestEntry,
+    stem: &str,
+    os_key: &str,
+    arch_key: &str,
+    binary_name: &str,
+) -> std::result::Result<Option<ResolvedRelease>, String> {
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let resp = client
+        .get(&latest_url)
+        .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
+        .send()
+        .await
+        .map_err(|e| format!("GET releases/latest failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("releases/latest HTTP {}", resp.status()));
+    }
+    let final_path = resp.url().path().to_string();
+    let tag = match final_path.rsplit_once("/releases/tag/") {
+        Some((_, t)) if !t.trim_end_matches('/').is_empty() => {
+            t.trim_end_matches('/').to_string()
+        }
+        _ => {
+            // Check whether /releases page lists any tag (e.g. prerelease-only repo).
+            let body = resp.text().await.unwrap_or_default();
+            if body.contains("/releases/tag/") {
+                return Err("no stable /releases/latest tag (prerelease candidate)".to_string());
+            }
+            return Ok(None);
+        }
+    };
+
+    let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt");
+    let sums_resp = client
+        .get(&sums_url)
+        .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
+        .send()
+        .await
+        .map_err(|e| format!("GET SHA256SUMS.txt failed: {e}"))?;
+    if !sums_resp.status().is_success() {
+        return Err(format!("SHA256SUMS.txt HTTP {}", sums_resp.status()));
+    }
+    let sums_text = sums_resp
+        .text()
+        .await
+        .map_err(|e| format!("read SHA256SUMS.txt failed: {e}"))?;
+    let pairs = parse_sha256sums_pairs(&sums_text);
+    if pairs.is_empty() {
+        return Err("SHA256SUMS.txt contained no valid entries".to_string());
+    }
+    let filenames: Vec<String> = pairs.iter().map(|(_, f)| f.clone()).collect();
+    let Some(asset_name) = select_best_asset(stem, &filenames, os_key, arch_key) else {
+        return Err(format!("no matching asset for {os_key}/{arch_key}"));
+    };
+    let sha256 = pairs
+        .iter()
+        .find(|(_, f)| f == &asset_name)
+        .map(|(h, _)| h.clone());
+
+    Ok(Some(ResolvedRelease {
+        app: entry.app.clone(),
+        version: normalize_version_tag(&entry.app, stem, &tag),
+        tag: tag.clone(),
+        repo: repo.to_string(),
+        source_kind: source_kind.to_string(),
+        download_url: format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}"),
+        asset_name,
+        sha256,
+        binary_name: binary_name.to_string(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct GhReleaseItem {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GhReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_repo_github_api(
+    client: &reqwest::Client,
+    repo: &str,
+    source_kind: &str,
+    entry: &AppManifestEntry,
+    stem: &str,
+    os_key: &str,
+    arch_key: &str,
+    binary_name: &str,
+) -> std::result::Result<Option<ResolvedRelease>, String> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let mut req = client
+        .get(&api_url)
+        .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    if let Ok(token) = std::env::var("GITHUB_TOKEN")
+        && !token.trim().is_empty()
+    {
+        req = req.bearer_auth(token.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GitHub API request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API HTTP {}", resp.status()));
+    }
+    let releases: Vec<GhReleaseItem> = resp
+        .json()
+        .await
+        .map_err(|e| format!("GitHub API JSON parse failed: {e}"))?;
+    for rel in releases {
+        if rel.draft || rel.assets.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = rel.assets.iter().map(|a| a.name.clone()).collect();
+        let Some(asset_name) = select_best_asset(stem, &names, os_key, arch_key) else {
+            continue;
+        };
+        let Some(asset) = rel.assets.iter().find(|a| a.name == asset_name) else {
+            continue;
+        };
+        let mut sha256 = asset
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| is_sha256_hex(h));
+
+        if sha256.is_none()
+            && let Some(sums_asset) = rel
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") || a.name == "SHA256SUMS")
+            && let Ok(r) = client
+                .get(&sums_asset.browser_download_url)
+                .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
+                .send()
+                .await
+            && r.status().is_success()
+            && let Ok(txt) = r.text().await
+        {
+            sha256 = parse_sha256_sidecar(&txt, &[&asset.name]);
+        }
+
+        return Ok(Some(ResolvedRelease {
+            app: entry.app.clone(),
+            version: normalize_version_tag(&entry.app, stem, &rel.tag_name),
+            tag: rel.tag_name,
+            repo: repo.to_string(),
+            source_kind: source_kind.to_string(),
+            asset_name: asset.name.clone(),
+            download_url: asset.browser_download_url.clone(),
+            sha256,
+            binary_name: binary_name.to_string(),
+        }));
+    }
+    Ok(None)
+}
+
+fn parse_sha256sums_pairs(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Some(rest) = line.strip_prefix("SHA256 (")
+            && let Some((fname, hash_part)) = rest.split_once(") = ")
+        {
+            let h = hash_part.trim();
+            if is_sha256_hex(h) {
+                let clean_name = fname.trim().trim_start_matches("./").to_string();
+                out.push((h.to_ascii_lowercase(), clean_name));
+            }
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        if let (Some(hash), Some(rest)) = (parts.next(), parts.next()) {
+            let h = hash.trim();
+            let fname = rest.trim().trim_start_matches('*').trim_start_matches("./");
+            if is_sha256_hex(h) && !fname.is_empty() {
+                out.push((h.to_ascii_lowercase(), fname.to_string()));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    Zip,
+    TarGz,
+    RawBinary,
+}
+
+fn detect_archive_kind(asset_name: &str, url: &str, bytes: &[u8]) -> ArchiveKind {
+    for name in [asset_name, url] {
+        let base = name
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase();
+        if base.ends_with(".zip") {
+            return ArchiveKind::Zip;
+        }
+        if base.ends_with(".tar.gz") || base.ends_with(".tgz") {
+            return ArchiveKind::TarGz;
+        }
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return ArchiveKind::Zip;
+    }
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return ArchiveKind::TarGz;
+    }
+    ArchiveKind::RawBinary
+}
+
+struct StagingDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDirGuard {
+    fn new_in(parent: &Path) -> Result<Self> {
+        let seq = STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = parent.join(format!(".staging-{}-{ts}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            path: dir,
+            armed: true,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.armed && self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn sanitize_archive_rel_path(raw: &str) -> Result<Option<PathBuf>> {
+    if raw.contains('\0') {
+        return Err(InstallerError::PathTraversal(raw.to_string()));
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(InstallerError::PathTraversal(raw.to_string()));
+    }
+    let mut rel = PathBuf::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || (rel.as_os_str().is_empty() && seg.contains(':')) {
+            return Err(InstallerError::PathTraversal(raw.to_string()));
+        }
+        rel.push(seg);
+    }
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    // Double check using std::path::Path components
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(InstallerError::PathTraversal(raw.to_string()));
+            }
+            Component::CurDir => {}
+        }
+    }
+    Ok(Some(rel))
+}
+
+fn validate_link_target(entry_rel: &Path, target_raw: &str, from_archive_root: bool) -> Result<()> {
+    if target_raw.is_empty() || target_raw.contains('\0') {
+        return Err(InstallerError::PathTraversal(target_raw.to_string()));
+    }
+    let normalized = target_raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(InstallerError::PathTraversal(target_raw.to_string()));
+    }
+    let mut depth: usize = if from_archive_root {
+        0
+    } else {
+        entry_rel
+            .parent()
+            .map(|p| p.components().filter(|c| matches!(c, Component::Normal(_))).count())
+            .unwrap_or(0)
+    };
+    for (idx, seg) in normalized.split('/').enumerate() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if idx == 0 && seg.contains(':') {
+            return Err(InstallerError::PathTraversal(target_raw.to_string()));
+        }
+        if seg == ".." {
+            if depth == 0 {
+                return Err(InstallerError::PathTraversal(target_raw.to_string()));
+            }
+            depth -= 1;
+        } else {
+            depth += 1;
+        }
+    }
+    Ok(())
+}
+
+fn extract_zip_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| InstallerError::Archive(format!("invalid zip archive: {e}")))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| InstallerError::Archive(format!("zip entry error: {e}")))?;
+        let raw_name = entry.name().to_string();
+        let Some(rel) = sanitize_archive_rel_path(&raw_name)? else {
+            continue;
+        };
+        let out_path = dest.join(&rel);
+        if entry.is_symlink() {
+            let mut target = String::new();
+            entry
+                .read_to_string(&mut target)
+                .map_err(|e| InstallerError::Archive(format!("zip symlink read error: {e}")))?;
+            validate_link_target(&rel, target.trim(), false)?;
+            #[cfg(unix)]
+            {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if out_path.exists() {
+                    let _ = fs::remove_file(&out_path);
+                }
+                std::os::unix::fs::symlink(target.trim(), &out_path)?;
+            }
+            continue;
+        }
+        if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = fs::File::create(&out_path)?;
+        std::io::copy(&mut entry, &mut out_file)?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode()
+            && (mode & 0o111) != 0
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&out_path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&out_path, perms)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
+    let gz = GzDecoder::new(Cursor::new(bytes));
+    let mut archive = Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| InstallerError::Archive(format!("invalid tar.gz archive: {e}")))?;
+    for entry_res in entries {
+        let mut entry = entry_res
+            .map_err(|e| InstallerError::Archive(format!("tar entry error: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|e| InstallerError::Archive(format!("tar path error: {e}")))?
+            .to_string_lossy()
+            .into_owned();
+        let Some(rel) = sanitize_archive_rel_path(&raw_path)? else {
+            continue;
+        };
+        let out_path = dest.join(&rel);
+
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            let link_target = entry
+                .link_name()
+                .map_err(|e| InstallerError::Archive(format!("tar link error: {e}")))?
+                .ok_or_else(|| InstallerError::PathTraversal(raw_path.clone()))?
+                .to_string_lossy()
+                .into_owned();
+            validate_link_target(&rel, &link_target, entry_type.is_hard_link())?;
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if entry_type.is_hard_link() {
+                let Some(target_rel) = sanitize_archive_rel_path(&link_target)? else {
+                    return Err(InstallerError::PathTraversal(link_target));
+                };
+                let target_abs = dest.join(target_rel);
+                if target_abs.exists() {
+                    if out_path.exists() {
+                        let _ = fs::remove_file(&out_path);
+                    }
+                    fs::hard_link(&target_abs, &out_path)?;
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    if out_path.exists() {
+                        let _ = fs::remove_file(&out_path);
+                    }
+                    std::os::unix::fs::symlink(&link_target, &out_path)?;
+                }
+            }
+            continue;
+        }
+
+        if entry_type.is_dir() {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if entry_type.is_file() {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode()
+                && (mode & 0o111) != 0
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&out_path)?.permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&out_path, perms)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn flatten_single_top_dir(staging_dir: &Path) -> Result<()> {
+    let entries: Vec<PathBuf> = fs::read_dir(staging_dir)?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    if entries.len() != 1 || !entries[0].is_dir() {
+        return Ok(());
+    }
+    let top_dir = &entries[0];
+    let top_name = top_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if top_name.ends_with(".app") {
+        return Ok(());
+    }
+    // Move top_dir aside first in case a child has the same name as top_dir
+    let temp_top = staging_dir.join(format!(".flatten-{}", std::process::id()));
+    fs::rename(top_dir, &temp_top)?;
+    for child in fs::read_dir(&temp_top)? {
+        let child = child?;
+        let dest = staging_dir.join(child.file_name());
+        fs::rename(child.path(), dest)?;
+    }
+    fs::remove_dir_all(&temp_top)?;
+    Ok(())
+}
+
+fn collect_files_relative(root: &Path, current: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_files_relative(root, &path, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+}
+
+fn find_installed_binary_rel(
+    staging_dir: &Path,
+    app_name: &str,
+    expected_bin_name: &str,
+) -> Option<PathBuf> {
+    let direct = staging_dir.join(expected_bin_name);
+    if direct.is_file() {
+        return Some(PathBuf::from(expected_bin_name));
+    }
+
+    let mut all_files = Vec::new();
+    collect_files_relative(staging_dir, staging_dir, &mut all_files);
+
+    // 1. Exact or case-insensitive match on expected_bin_name anywhere in staging_dir
+    if let Some(found) = all_files.iter().find(|rel| {
+        rel.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(expected_bin_name))
+    }) {
+        return Some(found.clone());
+    }
+
+    // 2. Candidate CLI names, then fallback candidate names
+    let (cli_candidates, fallback_candidates) = candidate_binary_names(app_name);
+    for cand in cli_candidates.iter().chain(fallback_candidates.iter()) {
+        if let Some(found) = all_files.iter().find(|rel| {
+            rel.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(cand))
+        }) {
+            return Some(found.clone());
+        }
+    }
+
+    None
+}
+
+#[cfg(unix)]
+fn ensure_unix_executables(staging_dir: &Path, cli_rel: &Path, app_name: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut all_files = Vec::new();
+    collect_files_relative(staging_dir, staging_dir, &mut all_files);
+    let (cli_cands, fb_cands) = candidate_binary_names(app_name);
+    for rel in all_files {
+        let name = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_exec_candidate = rel == cli_rel
+            || cli_cands.iter().any(|c| c.eq_ignore_ascii_case(name))
+            || fb_cands.iter().any(|c| c.eq_ignore_ascii_case(name))
+            || (!name.contains('.') && !name.is_empty())
+            || name.ends_with(".sh");
+        if is_exec_candidate {
+            let abs = staging_dir.join(&rel);
+            let mut perms = fs::metadata(&abs)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&abs, perms)?;
+        }
+    }
+    Ok(())
+}
+
+fn atomic_replace_dir(staging_dir: &Path, install_dir: &Path) -> Result<()> {
+    if !install_dir.exists() {
+        if let Some(parent) = install_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(staging_dir, install_dir)?;
+        return Ok(());
+    }
+
+    let parent = install_dir.parent().unwrap_or(install_dir);
+    let backup = parent.join(format!(
+        ".backup-{}-{}",
+        std::process::id(),
+        STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    fs::rename(install_dir, &backup)?;
+    if let Err(err) = fs::rename(staging_dir, install_dir) {
+        let _ = fs::rename(&backup, install_dir);
+        return Err(err.into());
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -214,17 +1886,22 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
+    fetch_bytes_with_timeout(url, DOWNLOAD_TIMEOUT).await
+}
+
+async fn fetch_bytes_with_timeout(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     if let Some(rest) = url.strip_prefix("file://") {
+        let decoded = percent_decode(rest);
         let path_str = if cfg!(windows) {
             // Handle file:///C:/... or file://C:/...
-            let trimmed = rest.trim_start_matches('/');
+            let trimmed = decoded.trim_start_matches('/');
             if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
                 trimmed.to_string()
             } else {
-                rest.to_string()
+                decoded
             }
         } else {
-            rest.to_string()
+            decoded
         };
         let p = PathBuf::from(path_str);
         if !p.exists() {
@@ -233,8 +1910,109 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
         return Ok(fs::read(p)?);
     }
 
-    let resp = reqwest::get(url).await?.error_for_status()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .build()?;
+    let resp = client.get(url).send().await?.error_for_status()?;
     Ok(resp.bytes().await?.to_vec())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn fetch_sidecar_sha256(artifact_url: &str, candidate_names: &[&str]) -> Option<String> {
+    let mut candidates = vec![format!("{artifact_url}.sha256")];
+    if let Some((base, _)) = artifact_url.rsplit_once('/') {
+        candidates.push(format!("{base}/SHA256SUMS.txt"));
+        candidates.push(format!("{base}/SHA256SUMS"));
+        candidates.push(format!("{base}/sha256sums.txt"));
+    }
+    for url in candidates {
+        if let Ok(bytes) = fetch_bytes_with_timeout(&url, SIDECAR_TIMEOUT).await
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Some(hash) = parse_sha256_sidecar(text, candidate_names)
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn parse_sha256_sidecar(raw: &str, candidate_names: &[&str]) -> Option<String> {
+    let non_empty: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+
+    // Single bare hash in `<artifact>.sha256`
+    if non_empty.len() == 1 && is_sha256_hex(non_empty[0]) {
+        return Some(non_empty[0].to_ascii_lowercase());
+    }
+
+    for line in &non_empty {
+        // BSD style: `SHA256 (filename) = <hex>`
+        if let Some(rest) = line.strip_prefix("SHA256 (")
+            && let Some((fname, hash_part)) = rest.split_once(") = ")
+        {
+            let h = hash_part.trim();
+            if is_sha256_hex(h)
+                && candidate_names
+                    .iter()
+                    .any(|n| fname == *n || fname.ends_with(&format!("/{n}")))
+            {
+                return Some(h.to_ascii_lowercase());
+            }
+        }
+        // GNU sha256sum style: `<hex>  <filename>` or `<hex> *<filename>`
+        let mut parts = line.splitn(2, char::is_whitespace);
+        if let (Some(hash), Some(rest)) = (parts.next(), parts.next()) {
+            let h = hash.trim();
+            let fname = rest.trim().trim_start_matches('*');
+            if is_sha256_hex(h)
+                && (non_empty.len() == 1
+                    || candidate_names
+                        .iter()
+                        .any(|n| fname == *n || fname.ends_with(&format!("/{n}"))))
+            {
+                return Some(h.to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -280,7 +2058,9 @@ mod tests {
                 version: "0.1.0".to_string(),
                 mcp_args: vec!["mcp".to_string()],
                 targets,
+                ..Default::default()
             }],
+            ..Default::default()
         };
 
         let installer = CraftInstaller::new(apps_dir.clone());
@@ -305,7 +2085,9 @@ mod tests {
                 version: "0.1.0".to_string(),
                 mcp_args: vec!["mcp".to_string()],
                 targets: good_targets,
+                ..Default::default()
             }],
+            ..Default::default()
         };
 
         let installed = installer
@@ -317,5 +2099,589 @@ mod tests {
 
         let cmd = installer.resolve_mcp_command("wordcraft").unwrap().unwrap();
         assert_eq!(cmd.args, vec!["mcp".to_string()]);
+    }
+
+    #[test]
+    fn bundled_manifest_parses_all_12_apps() {
+        let manifest = AppManifest::bundled().unwrap();
+        assert_eq!(manifest.apps.len(), 12);
+        assert_eq!(manifest.extra_apps.len(), 10);
+        for app in [
+            "word", "grid", "deck", "pdf", "mail", "note", "cad", "solid", "photo", "vector",
+            "fig", "film",
+        ] {
+            let entry = manifest.apps.iter().find(|a| a.app == app).unwrap();
+            assert!(entry.targets.contains_key(current_os_key()));
+            assert!(entry.repo.as_deref().is_some_and(|r| r.starts_with("cuongdm75/")));
+            assert!(entry.upstream_repo.is_some());
+            assert!(entry.asset_stem.is_some());
+        }
+        for extra in [
+            "light",
+            "effect",
+            "ani",
+            "design",
+            "sound",
+            "texture",
+            "material",
+            "craft-anything",
+            "stencil",
+            "loop",
+        ] {
+            let entry = manifest.find_entry(extra).unwrap();
+            assert!(entry.repo.as_deref().is_some_and(|r| r.starts_with("cuongdm75/")));
+            assert!(
+                entry
+                    .upstream_repo
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("storytold/"))
+            );
+        }
+        assert_eq!(manifest.all_entries().count(), 22);
+    }
+
+    #[test]
+    fn register_local_binary_and_uninstall_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let bin = tmp.path().join("wordcraft-cli.exe");
+        fs::write(&bin, b"real-binary").unwrap();
+
+        let installer = CraftInstaller::new(apps_dir);
+        let inst = installer
+            .register_local_binary("word", &bin, vec!["mcp".to_string()], None)
+            .unwrap();
+        assert_eq!(inst.version, "local");
+        assert!(installer.resolve_mcp_command("word").unwrap().is_some());
+
+        installer.uninstall("word").unwrap();
+        assert!(installer.resolve_mcp_command("word").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_cli_sibling_and_default_artcraft_mcp_args() {
+        let tmp = TempDir::new().unwrap();
+        let gui_bin = tmp.path().join("wordcraft.exe");
+        let cli_bin = tmp.path().join("wordcraft-cli.exe");
+        fs::write(&gui_bin, b"gui").unwrap();
+        fs::write(&cli_bin, b"cli").unwrap();
+
+        assert_eq!(resolve_cli_sibling(&gui_bin), cli_bin);
+
+        let root = tmp.path().join("ws");
+        assert_eq!(
+            default_artcraft_mcp_args("word", &cli_bin, &root, &root),
+            vec![
+                "mcp".to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("pdf", &tmp.path().join("pdfcraft-cli.exe"), &root, &root),
+            vec![
+                "mcp".to_string(),
+                "--compact".to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("fig", &tmp.path().join("figcraft-cli.exe"), &root, &root),
+            vec![
+                "mcp".to_string(),
+                "--headless".to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("grid", &tmp.path().join("gridcraft-cli.exe"), &root, &root),
+            vec!["mcp".to_string()]
+        );
+
+        // Non-`-cli` ArtCraft binaries also receive root confinement args (except grid & mocks).
+        let non_cli_word = tmp.path().join("wordcraft.exe");
+        assert_eq!(
+            default_artcraft_mcp_args("word", &non_cli_word, &root, &root),
+            vec![
+                "mcp".to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("word", &tmp.path().join("mock-craft-mcp.exe"), &root, &root),
+            vec!["mcp".to_string()]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("craft", &tmp.path().join("craft-ai-mcp.exe"), &root, &root),
+            vec!["--stdio".to_string()]
+        );
+    }
+
+    #[test]
+    fn discover_local_binary_prefers_newer_version_and_supports_craft_bridge() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let old_dir = apps_dir.join("word").join("0.19.0");
+        let new_dir = apps_dir.join("word").join("0.20.1");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let bin_name = if cfg!(windows) {
+            "wordcraft-cli.exe"
+        } else {
+            "wordcraft-cli"
+        };
+        fs::write(old_dir.join(bin_name), b"old").unwrap();
+        fs::write(new_dir.join(bin_name), b"new").unwrap();
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        assert_eq!(
+            installer.discover_local_binary("word"),
+            Some(new_dir.join(bin_name))
+        );
+
+        let craft_dir = apps_dir.join("craft").join("0.1.0");
+        fs::create_dir_all(&craft_dir).unwrap();
+        let craft_bin = if cfg!(windows) {
+            "craft-ai-mcp.exe"
+        } else {
+            "craft-ai-mcp"
+        };
+        fs::write(craft_dir.join(craft_bin), b"bridge").unwrap();
+        assert_eq!(
+            installer.discover_local_binary("craft"),
+            Some(craft_dir.join(craft_bin))
+        );
+    }
+
+    #[tokio::test]
+    async fn require_sha256_enforces_checksum_and_supports_sidecar_sha256sums() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let dist_dir = tmp.path().join("dist with spaces");
+        fs::create_dir_all(&dist_dir).unwrap();
+
+        let payload_path = dist_dir.join("gridcraft-cli-windows.exe");
+        let payload = b"gridcraft-cli-payload";
+        fs::write(&payload_path, payload).unwrap();
+
+        let url = make_file_url(&payload_path).replace(' ', "%20");
+        let os = current_os_key();
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            os.to_string(),
+            OsArtifact {
+                url: url.clone(),
+                sha256: String::new(),
+                binary_name: Some("gridcraft-cli.exe".to_string()),
+            },
+        );
+        let manifest = AppManifest {
+            apps: vec![AppManifestEntry {
+                app: "grid".to_string(),
+                version: "0.2.0".to_string(),
+                mcp_args: vec!["mcp".to_string()],
+                targets,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let installer = CraftInstaller::new(apps_dir);
+
+        // No sha256 and no sidecar -> RequireSha256 must fail
+        let err = installer
+            .install_from_manifest_with_policy(&manifest, "grid", ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallerError::MissingChecksum { .. }));
+
+        // Publish bad SHA256SUMS sidecar -> even AllowUnverified must reject mismatch!
+        let sums_path = dist_dir.join("SHA256SUMS");
+        fs::write(
+            &sums_path,
+            "0000000000000000000000000000000000000000000000000000000000000000  gridcraft-cli-windows.exe\n",
+        )
+        .unwrap();
+        let mismatch = installer
+            .install_from_manifest(&manifest, "grid")
+            .await
+            .unwrap_err();
+        assert!(matches!(mismatch, InstallerError::ChecksumMismatch { .. }));
+
+        // Publish valid SHA256SUMS sidecar -> RequireSha256 succeeds!
+        let good_sha = sha256_hex(payload);
+        fs::write(
+            &sums_path,
+            format!("{good_sha}  gridcraft-cli-windows.exe\n"),
+        )
+        .unwrap();
+        let installed = installer
+            .install_from_manifest_with_policy(&manifest, "grid", ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap();
+        assert_eq!(installed.sha256, good_sha);
+        assert!(installer.resolve_mcp_command("grid").unwrap().is_some());
+
+        // Deleting binary makes resolve_mcp_command return None instead of stale broken path
+        fs::remove_file(&installed.binary_path).unwrap();
+        assert!(installer.resolve_mcp_command("grid").unwrap().is_none());
+    }
+
+    #[test]
+    fn discover_local_binary_sorts_semver_numerically_and_adds_extra_roots() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let v9 = apps_dir.join("word").join("0.9.0");
+        let v10 = apps_dir.join("word").join("0.10.0");
+        fs::create_dir_all(&v9).unwrap();
+        fs::create_dir_all(&v10).unwrap();
+        let bin_name = if cfg!(windows) {
+            "wordcraft-cli.exe"
+        } else {
+            "wordcraft-cli"
+        };
+        fs::write(v9.join(bin_name), b"v9").unwrap();
+        fs::write(v10.join(bin_name), b"v10").unwrap();
+
+        let installer = CraftInstaller::new(apps_dir);
+        assert_eq!(
+            installer.discover_local_binary("word"),
+            Some(v10.join(bin_name))
+        );
+
+        let r1 = tmp.path().join("ws");
+        let r2 = tmp.path().join("shared");
+        let args = default_artcraft_mcp_args_with_roots(
+            "word",
+            &v10.join(bin_name),
+            &[r1.clone(), r2.clone()],
+            &r1,
+        );
+        assert_eq!(
+            args.iter().filter(|a| a.as_str() == "--automation-read-root").count(),
+            2
+        );
+        assert!(args.contains(&r2.to_string_lossy().to_string()));
+    }
+
+    #[tokio::test]
+    async fn zip_extraction_flattens_nested_dir_preserves_siblings_and_rejects_zip_slip() {
+        use std::io::Write;
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let zip_path = tmp.path().join("wordcraft-0.20.1-windows-x64-portable.zip");
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("wordcraft-0.20.1-windows-x64-portable/wordcraft-cli.exe", opts)
+                .unwrap();
+            zw.write_all(b"cli-binary-bytes").unwrap();
+            zw.start_file("wordcraft-0.20.1-windows-x64-portable/wordcraft.exe", opts)
+                .unwrap();
+            zw.write_all(b"gui-binary-bytes").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = buf.into_inner();
+        fs::write(&zip_path, &zip_bytes).unwrap();
+        let good_sha = sha256_hex(&zip_bytes);
+
+        let entry = AppManifestEntry {
+            app: "word".to_string(),
+            version: "0.20.1".to_string(),
+            repo: Some("cuongdm75/wordcraft".to_string()),
+            upstream_repo: Some("storytold/wordcraft".to_string()),
+            asset_stem: Some("wordcraft".to_string()),
+            mcp_args: vec!["mcp".to_string()],
+            ..Default::default()
+        };
+        let resolved = ResolvedRelease {
+            app: "word".to_string(),
+            version: "0.20.1".to_string(),
+            tag: "v0.20.1".to_string(),
+            repo: "storytold/wordcraft".to_string(),
+            source_kind: "upstream".to_string(),
+            asset_name: "wordcraft-0.20.1-windows-x64-portable.zip".to_string(),
+            download_url: make_file_url(&zip_path),
+            sha256: Some(good_sha.clone()),
+            binary_name: "wordcraft-cli.exe".to_string(),
+        };
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        // Seed an old version dir to verify cleanup_old_versions removes it
+        let old_dir = apps_dir.join("word").join("0.19.0");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("wordcraft-cli.exe"), b"old").unwrap();
+
+        let installed = installer
+            .install_resolved_release(&entry, &resolved, ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap();
+        assert_eq!(installed.version, "0.20.1");
+        assert_eq!(installed.sha256, good_sha);
+        assert_eq!(installed.repo.as_deref(), Some("storytold/wordcraft"));
+        assert_eq!(installed.release_source.as_deref(), Some("upstream"));
+        assert_eq!(
+            installed.binary_path,
+            apps_dir.join("word").join("0.20.1").join("wordcraft-cli.exe")
+        );
+        assert!(installed.binary_path.is_file());
+        // Sibling GUI executable must sit next to CLI binary after flattening
+        let gui_sibling = resolve_gui_sibling(&installed.binary_path).unwrap();
+        assert_eq!(
+            gui_sibling,
+            apps_dir.join("word").join("0.20.1").join("wordcraft.exe")
+        );
+        assert!(!old_dir.exists(), "old version should be cleaned up");
+
+        // Now test zip-slip rejection
+        let bad_zip_path = tmp.path().join("evil.zip");
+        let mut bad_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut bad_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escaped.exe", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let bad_bytes = bad_buf.into_inner();
+        fs::write(&bad_zip_path, &bad_bytes).unwrap();
+        let bad_resolved = ResolvedRelease {
+            download_url: make_file_url(&bad_zip_path),
+            sha256: Some(sha256_hex(&bad_bytes)),
+            ..resolved
+        };
+        let err = installer
+            .install_resolved_release(&entry, &bad_resolved, ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, InstallerError::PathTraversal(_)));
+        assert!(!tmp.path().join("apps").join("escaped.exe").exists());
+    }
+
+    #[tokio::test]
+    async fn tar_gz_extraction_and_path_traversal_rejection() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let tgz_path = tmp.path().join("wordcraft-0.20.1-linux-x86_64.tar.gz");
+
+        let mut tar_gz_bytes = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut tar_gz_bytes, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let cli_data = b"#!/bin/sh\necho cli\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(cli_data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    "wordcraft-0.20.1-linux-x86_64/wordcraft-cli",
+                    &cli_data[..],
+                )
+                .unwrap();
+
+            let gui_data = b"gui-bin";
+            let mut gui_header = tar::Header::new_gnu();
+            gui_header.set_size(gui_data.len() as u64);
+            gui_header.set_mode(0o755);
+            gui_header.set_cksum();
+            builder
+                .append_data(
+                    &mut gui_header,
+                    "wordcraft-0.20.1-linux-x86_64/wordcraft",
+                    &gui_data[..],
+                )
+                .unwrap();
+
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        fs::write(&tgz_path, &tar_gz_bytes).unwrap();
+
+        let entry = AppManifestEntry {
+            app: "word".to_string(),
+            version: "0.20.1".to_string(),
+            mcp_args: vec!["mcp".to_string()],
+            ..Default::default()
+        };
+        let resolved = ResolvedRelease {
+            app: "word".to_string(),
+            version: "0.20.1".to_string(),
+            tag: "v0.20.1".to_string(),
+            repo: "storytold/wordcraft".to_string(),
+            source_kind: "upstream".to_string(),
+            asset_name: "wordcraft-0.20.1-linux-x86_64.tar.gz".to_string(),
+            download_url: make_file_url(&tgz_path),
+            sha256: Some(sha256_hex(&tar_gz_bytes)),
+            binary_name: "wordcraft-cli".to_string(),
+        };
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        let installed = installer
+            .install_resolved_release(&entry, &resolved, ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap();
+        assert_eq!(
+            installed.binary_path,
+            apps_dir.join("word").join("0.20.1").join("wordcraft-cli")
+        );
+        assert!(installed.binary_path.is_file());
+        assert!(
+            apps_dir
+                .join("word")
+                .join("0.20.1")
+                .join("wordcraft")
+                .is_file()
+        );
+
+        // Escaping symlink in tar.gz must be rejected
+        assert!(matches!(
+            validate_link_target(Path::new("sub/link"), "../../outside", false),
+            Err(InstallerError::PathTraversal(_))
+        ));
+        assert!(validate_link_target(Path::new("sub/link"), "../wordcraft-cli", false).is_ok());
+    }
+
+    #[test]
+    fn select_best_asset_picks_expected_platform_packages() {
+        let word_files = vec![
+            "wordcraft-0.20.1-windows-x64.msi".to_string(),
+            "wordcraft-0.20.1-windows-x64-symbols.zip".to_string(),
+            "wordcraft-0.20.1-windows-x64-portable.zip".to_string(),
+            "wordcraft-cli-0.20.1-macos-universal.zip".to_string(),
+            "wordcraft-0.20.1-macos-universal.dmg".to_string(),
+            "wordcraft-0.20.1-linux-x86_64.tar.gz".to_string(),
+            "wordcraft-0.20.1-linux-x86_64.tar.gz.asc".to_string(),
+            "wordcraft-server-0.20.1-linux-x86_64.tar.gz".to_string(),
+        ];
+        assert_eq!(
+            select_best_asset("wordcraft", &word_files, "windows", "x86_64").as_deref(),
+            Some("wordcraft-0.20.1-windows-x64-portable.zip")
+        );
+        assert_eq!(
+            select_best_asset("wordcraft", &word_files, "macos", "aarch64").as_deref(),
+            Some("wordcraft-cli-0.20.1-macos-universal.zip")
+        );
+        assert_eq!(
+            select_best_asset("wordcraft", &word_files, "linux", "x86_64").as_deref(),
+            Some("wordcraft-0.20.1-linux-x86_64.tar.gz")
+        );
+
+        // Case-insensitive NoteCraft & SolidCraft + Linux server exclusion
+        let note_files = vec![
+            "NoteCraft-0.0.30-macos-aarch64.dmg".to_string(),
+            "NoteCraft-cli-0.0.30-macos-aarch64.zip".to_string(),
+            "NoteCraft-cli-0.0.30-macos-x86_64.zip".to_string(),
+            "notecraft-0.0.30-windows-x64-portable.zip".to_string(),
+        ];
+        assert_eq!(
+            select_best_asset("notecraft", &note_files, "macos", "aarch64").as_deref(),
+            Some("NoteCraft-cli-0.0.30-macos-aarch64.zip")
+        );
+        assert_eq!(
+            select_best_asset("notecraft", &note_files, "windows", "x64").as_deref(),
+            Some("notecraft-0.0.30-windows-x64-portable.zip")
+        );
+
+        let solid_files = vec![
+            "SolidCraft-0.56.0-windows-x64.exe".to_string(),
+            "solidcraft-cli-0.56.0-windows-x64.zip".to_string(),
+            "solidcraft-0.56.0-windows-x64-portable.zip".to_string(),
+            "solidcraft-cli-0.56.0-linux-x86_64.tar.gz".to_string(),
+            "solidcraft-0.56.0-linux-x86_64.tar.gz".to_string(),
+        ];
+        assert_eq!(
+            select_best_asset("solidcraft", &solid_files, "windows", "x86_64").as_deref(),
+            Some("solidcraft-0.56.0-windows-x64-portable.zip")
+        );
+        assert_eq!(
+            select_best_asset("solidcraft", &solid_files, "linux", "x86_64").as_deref(),
+            Some("solidcraft-0.56.0-linux-x86_64.tar.gz")
+        );
+
+        let fig_files = vec![
+            "figcraft-server-0.19.0-linux-x86_64.tar.gz".to_string(),
+            "figcraft-0.19.0-linux-x86_64.tar.gz".to_string(),
+        ];
+        assert_eq!(
+            select_best_asset("figcraft", &fig_files, "linux", "x86_64").as_deref(),
+            Some("figcraft-0.19.0-linux-x86_64.tar.gz")
+        );
+    }
+
+    #[test]
+    fn is_newer_version_handles_prefixes_prereleases_and_local() {
+        assert!(is_newer_version("0.19.0", "0.20.1"));
+        assert!(is_newer_version("0.20.1", "v0.20.2"));
+        assert!(is_newer_version("v0.20.1", "wordcraft-v0.21.0"));
+        assert!(is_newer_version("local", "0.0.1"));
+        assert!(is_newer_version("0.20.1-rc1", "0.20.1"));
+        assert!(!is_newer_version("0.20.1", "v0.20.1"));
+        assert!(!is_newer_version("0.20.1", "0.20.1-rc1"));
+        assert!(!is_newer_version("0.21.0", "0.20.1"));
+        assert!(!is_newer_version("0.20.1", "local"));
+    }
+
+    #[tokio::test]
+    async fn resolve_latest_release_falls_back_to_manifest_targets_and_installs() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let bin_path = tmp.path().join("customcraft-cli.exe");
+        let payload = b"custom-manifest-fallback-bin";
+        fs::write(&bin_path, payload).unwrap();
+        let sha = sha256_hex(payload);
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            current_os_key().to_string(),
+            OsArtifact {
+                url: make_file_url(&bin_path),
+                sha256: sha.clone(),
+                binary_name: Some("customcraft-cli.exe".to_string()),
+            },
+        );
+        let manifest = AppManifest {
+            apps: vec![AppManifestEntry {
+                app: "custom".to_string(),
+                version: "1.2.3".to_string(),
+                display_name: Some("CustomCraft".to_string()),
+                repo: None,
+                upstream_repo: None,
+                asset_stem: Some("customcraft".to_string()),
+                mcp_args: vec!["mcp".to_string()],
+                targets,
+            }],
+            extra_apps: Vec::new(),
+        };
+
+        let installer = CraftInstaller::new(apps_dir);
+        let (installed, resolved) = installer
+            .install_latest_from_manifest(&manifest, "custom", ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap();
+        assert_eq!(resolved.source_kind, "manifest");
+        assert_eq!(resolved.version, "1.2.3");
+        assert_eq!(installed.version, "1.2.3");
+        assert_eq!(installed.sha256, sha);
+        assert_eq!(installed.release_source.as_deref(), Some("manifest"));
+        assert!(installed.binary_path.is_file());
     }
 }
