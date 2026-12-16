@@ -528,7 +528,7 @@ async fn path_traversal_outside_workspace_is_sandbox_denied() {
                 id: Some("t1".to_string()),
                 name: "grid__write_sheet".to_string(),
                 arguments: json!({
-                    "output": "..\\escape.csv",
+                    "output": "../escape.csv",
                     "rows": [{ "item": "X", "qty": 1, "price": 1.0 }]
                 }),
             }],
