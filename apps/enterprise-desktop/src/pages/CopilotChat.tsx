@@ -317,6 +317,8 @@ export default function CopilotChat({
   const prevMsgCountRef = useRef<number>(0);
   const dismissedApprovalIdRef = useRef<string | null>(null);
   const approvedApprovalIdRef = useRef<string | null>(null);
+  const lastStreamDeltaAtRef = useRef<number>(0);
+  const lastRefreshTriggerRef = useRef<{ sig: string; at: number }>({ sig: "", at: 0 });
 
   useEffect(() => {
     activeConvRef.current = activeConversationId;
@@ -419,6 +421,25 @@ export default function CopilotChat({
     }
   }, []);
 
+  const refreshAfterJobUpdate = useCallback(
+    (jobId: string | undefined, status: string | undefined, reloadActiveSession: boolean) => {
+      const sig = `${jobId ?? "*"}:${status ?? "*"}`;
+      const now = Date.now();
+      const prev = lastRefreshTriggerRef.current;
+      if (prev.sig === sig && now - prev.at < 250) {
+        return;
+      }
+      lastRefreshTriggerRef.current = { sig, at: now };
+      void loadConversations();
+      void loadCheckpoints();
+      const curId = activeConvRef.current;
+      if (reloadActiveSession && curId && (!jobId || jobId === curId)) {
+        void loadSession(curId);
+      }
+    },
+    [loadCheckpoints, loadConversations, loadSession],
+  );
+
   // Register listeners for agent://stream, job-updated, and tools-synced once on mount
   useEffect(() => {
     void loadConversations();
@@ -504,12 +525,7 @@ export default function CopilotChat({
     );
 
     const unlistenJobPromise = listen<JobUpdatedEvent>("job-updated", (ev) => {
-      void loadConversations();
-      void loadCheckpoints();
-      const curId = activeConvRef.current;
-      if (curId && (!ev.payload?.jobId || ev.payload.jobId === curId)) {
-        void loadSession(curId);
-      }
+      refreshAfterJobUpdate(ev.payload?.jobId, ev.payload?.status, true);
     });
 
     const unlistenToolsPromise = listen<SyncToolsReport>("tools-synced", (ev) => {
@@ -593,6 +609,36 @@ export default function CopilotChat({
       }
 
       switch (payload.kind) {
+        case "thoughtDelta": {
+          if (payload.role !== "assistant" || !payload.delta) {
+            break;
+          }
+          lastStreamDeltaAtRef.current = Date.now();
+          const key = `${payload.messageIndex}:${payload.role}`;
+          setStreamingThoughts((prev) => {
+            const idx = prev.findIndex((t) => t.key === key);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = {
+                ...copy[idx],
+                content: copy[idx].content + payload.delta,
+                timestamp: payload.timestamp,
+              };
+              return copy;
+            }
+            return [
+              ...prev,
+              {
+                key,
+                messageIndex: payload.messageIndex,
+                role: payload.role,
+                content: payload.delta,
+                timestamp: payload.timestamp,
+              },
+            ];
+          });
+          break;
+        }
         case "thought": {
           if (payload.role !== "assistant" || isSyntheticRetryPrompt(payload.content)) {
             break;
@@ -721,10 +767,9 @@ export default function CopilotChat({
           );
           if (!RUNNING_STATUSES.has(payload.status)) {
             setStreamingThoughts([]);
+            lastStreamDeltaAtRef.current = 0;
           }
-          void loadSession(payload.jobId);
-          void loadConversations();
-          void loadCheckpoints();
+          refreshAfterJobUpdate(payload.jobId, payload.status, true);
           break;
         }
       }
@@ -741,7 +786,7 @@ export default function CopilotChat({
       void unlistenWebStatusPromise.then((u) => u());
       void unlistenWebAttentionPromise.then((u) => u());
     };
-  }, [loadConversations, loadCheckpoints, loadSession]);
+  }, [loadCheckpoints, loadConversations, loadSession, refreshAfterJobUpdate]);
 
   const isRunning = Boolean(
     detail && detail.job.id === activeConversationId && RUNNING_STATUSES.has(detail.job.status),
@@ -756,6 +801,7 @@ export default function CopilotChat({
     setError(null);
     setStreamError(null);
     setStreamingThoughts([]);
+    lastStreamDeltaAtRef.current = 0;
     setLiveToolCalls([]);
     setStreamPlan(null);
     setStreamStepIndex(0);
@@ -787,10 +833,13 @@ export default function CopilotChat({
     };
   }, [activeConversationId, loadSession]);
 
-  // Light fallback poll while running in case a stream event was missed
+  // Light fallback poll while running; suppressed while live thoughtDelta chunks are flowing
   useEffect(() => {
     if (!activeConversationId || !isRunning) return;
     const timer = setInterval(() => {
+      if (Date.now() - lastStreamDeltaAtRef.current < 4000) {
+        return;
+      }
       void loadSession(activeConversationId);
     }, 1800);
     return () => {
@@ -904,6 +953,7 @@ export default function CopilotChat({
     setError(null);
     setStreamError(null);
     setStreamingThoughts([]);
+    lastStreamDeltaAtRef.current = 0;
     setLiveToolCalls([]);
     setInlineOptimizations([]);
     setResearchProgress(null);
@@ -979,6 +1029,7 @@ export default function CopilotChat({
         approvedApprovalIdRef.current = null;
       }
 
+      lastStreamDeltaAtRef.current = 0;
       const resp = await api.sendMessage(
         text,
         activeConversationId ?? undefined,
@@ -992,9 +1043,12 @@ export default function CopilotChat({
       }
       activeConvRef.current = resp.jobId;
       onSelectConversation(resp.jobId);
-      await loadSession(resp.jobId);
-      await loadConversations();
-      await loadCheckpoints();
+      lastRefreshTriggerRef.current = { sig: `${resp.jobId}:${resp.status}`, at: Date.now() };
+      await Promise.all([
+        loadSession(resp.jobId),
+        loadConversations(),
+        loadCheckpoints(),
+      ]);
     } catch (e) {
       setError(String(e));
     } finally {

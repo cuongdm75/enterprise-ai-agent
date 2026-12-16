@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -13,8 +14,8 @@ use crate::types::{
     StreamEvent, StreamEventCallback, UsageStats,
 };
 use crate::web_tool_polyfill::{
-    StreamXmlToolParser, XmlParserEvent, build_tool_polyfill_system_prompt,
-    format_tool_result_message,
+    StreamXmlToolParser, XmlParserEvent, build_incremental_tools_prompt,
+    build_tool_polyfill_system_prompt, format_tool_result_message,
 };
 use crate::web_transport::{
     WebProviderKind, WebSessionTransport, WebStreamEvent, estimate_tokens_local,
@@ -27,7 +28,8 @@ struct ConversationSyncState {
     last_input_hash: String,
     last_input_len: usize,
     last_assistant_hash: String,
-    last_tools_hash: String,
+    known_tool_hashes: HashMap<String, String>,
+    has_sent_tool_protocol: bool,
 }
 
 /// Computes a deterministic BLAKE3 hex hash over a slice of conversation messages.
@@ -77,19 +79,37 @@ fn hash_assistant_reply(content: &str, tool_calls: &[ToolCall]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn hash_tools(tools: &[ToolSpec]) -> String {
+fn hash_single_tool(tool: &ToolSpec) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&(tools.len() as u64).to_le_bytes());
-    for t in tools {
-        hasher.update(t.name.as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(t.description.as_bytes());
-        hasher.update(b"\x1f");
-        let schema_str = serde_json::to_string(&t.input_schema).unwrap_or_default();
-        hasher.update(schema_str.as_bytes());
-        hasher.update(b"\x1d");
-    }
+    hasher.update(tool.name.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(tool.description.as_bytes());
+    hasher.update(b"\x1f");
+    let schema_str = serde_json::to_string(&tool.input_schema).unwrap_or_default();
+    hasher.update(schema_str.as_bytes());
     hasher.finalize().to_hex().to_string()
+}
+
+fn collect_tool_hashes(tools: &[ToolSpec]) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(tools.len());
+    for t in tools {
+        map.insert(t.name.clone(), hash_single_tool(t));
+    }
+    map
+}
+
+fn diff_changed_tools<'a>(
+    tools: &'a [ToolSpec],
+    known_tool_hashes: &HashMap<String, String>,
+) -> Vec<ToolSpec> {
+    let mut changed = Vec::new();
+    for t in tools {
+        let h = hash_single_tool(t);
+        if known_tool_hashes.get(&t.name) != Some(&h) {
+            changed.push(t.clone());
+        }
+    }
+    changed
 }
 
 /// Composes a full context prompt for a fresh web chat (`is_new_chat = true`).
@@ -117,10 +137,26 @@ pub fn compose_incremental_prompt(
     tools: &[ToolSpec],
     tools_changed: bool,
 ) -> String {
+    let delta_tools = if tools_changed { tools } else { &[] };
+    compose_incremental_prompt_with_delta(new_messages, delta_tools, true)
+}
+
+fn compose_incremental_prompt_with_delta(
+    new_messages: &[Message],
+    delta_tools: &[ToolSpec],
+    send_full_protocol: bool,
+) -> String {
     let mut sections: Vec<String> = Vec::new();
 
-    if tools_changed && let Some(polyfill) = build_tool_polyfill_system_prompt(tools) {
-        sections.push(polyfill);
+    if !delta_tools.is_empty() {
+        let header = if send_full_protocol {
+            build_tool_polyfill_system_prompt(delta_tools)
+        } else {
+            build_incremental_tools_prompt(delta_tools)
+        };
+        if let Some(polyfill) = header {
+            sections.push(polyfill);
+        }
     }
 
     for msg in new_messages {
@@ -232,7 +268,6 @@ impl WebAccountProvider {
     /// (`is_new_chat = false`) or requires a fresh chat (`is_new_chat = true`), returning
     /// `(is_new_chat, prompt_text)`.
     pub fn prepare_prompt(&self, req: &ChatRequest) -> (bool, String) {
-        let tools_hash = hash_tools(&req.tools);
         let state_opt = self
             .sync_state
             .lock()
@@ -254,19 +289,24 @@ impl WebAccountProvider {
                         && req.messages.len() > state.last_input_len + 1
                     {
                         let new_msgs = &req.messages[state.last_input_len + 1..];
-                        let tools_changed =
-                            !req.tools.is_empty() && tools_hash != state.last_tools_hash;
-                        let prompt =
-                            compose_incremental_prompt(new_msgs, &req.tools, tools_changed);
+                        let delta_tools =
+                            diff_changed_tools(&req.tools, &state.known_tool_hashes);
+                        let prompt = compose_incremental_prompt_with_delta(
+                            new_msgs,
+                            &delta_tools,
+                            !state.has_sent_tool_protocol,
+                        );
                         return (false, prompt);
                     }
                 } else {
                     // Caller appended a new message directly without echoing our assistant turn.
                     let new_msgs = &req.messages[state.last_input_len..];
-                    let tools_changed =
-                        !req.tools.is_empty() && tools_hash != state.last_tools_hash;
-                    let prompt =
-                        compose_incremental_prompt(new_msgs, &req.tools, tools_changed);
+                    let delta_tools = diff_changed_tools(&req.tools, &state.known_tool_hashes);
+                    let prompt = compose_incremental_prompt_with_delta(
+                        new_msgs,
+                        &delta_tools,
+                        !state.has_sent_tool_protocol,
+                    );
                     return (false, prompt);
                 }
             }
@@ -417,11 +457,33 @@ impl WebAccountProvider {
         }
 
         // Persist stateful conversation sync snapshot for incremental follow-up turns.
+        let mut known_tool_hashes = if is_new_chat {
+            HashMap::new()
+        } else {
+            self.sync_state
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.known_tool_hashes.clone()))
+                .unwrap_or_default()
+        };
+        let prev_has_sent_protocol = if is_new_chat {
+            false
+        } else {
+            self.sync_state
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.has_sent_tool_protocol))
+                .unwrap_or(false)
+        };
+        known_tool_hashes.extend(collect_tool_hashes(&req.tools));
+        let has_sent_tool_protocol = prev_has_sent_protocol || !req.tools.is_empty();
+
         let new_state = ConversationSyncState {
             last_input_hash: compute_conversation_hash(&req.messages),
             last_input_len: req.messages.len(),
             last_assistant_hash: hash_assistant_reply(&full_content, &tool_calls),
-            last_tools_hash: hash_tools(&req.tools),
+            known_tool_hashes,
+            has_sent_tool_protocol,
         };
         if let Ok(mut guard) = self.sync_state.lock() {
             *guard = Some(new_state);
@@ -737,5 +799,80 @@ mod tests {
             1,
             "per-provider mutex must allow at most 1 in-flight request per WebView tab"
         );
+    }
+
+    #[tokio::test]
+    async fn incremental_tool_changes_send_only_delta_without_repeating_protocol_header() {
+        let transport = Arc::new(RecordingMockTransport::new(vec![
+            vec![WebStreamEvent::Delta("Initial reply".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Delta("Second reply".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Delta("Third reply".into()), WebStreamEvent::Done],
+        ]));
+        let provider = WebAccountProvider::new(WebProviderKind::ChatGptWeb, transport.clone());
+
+        let tool_a = ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        };
+        let tool_b = ToolSpec {
+            name: "write_file".into(),
+            description: "Write a file".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        };
+
+        let mut msgs = vec![Message::system("sys"), Message::user("turn 1")];
+        let r1 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs.clone(),
+                    tools: vec![tool_a.clone()],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        msgs.push(Message::assistant(r1.content, r1.tool_calls));
+        msgs.push(Message::user("turn 2 with new tool_b"));
+        let r2 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs.clone(),
+                    tools: vec![tool_a.clone(), tool_b.clone()],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        msgs.push(Message::assistant(r2.content, r2.tool_calls));
+        msgs.push(Message::user("turn 3 with subset [tool_b]"));
+        provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs,
+                    tools: vec![tool_b],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let calls = transport.recorded_calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].2);
+        assert!(calls[0].1.contains("## Tools (EAA XML Protocol)"));
+        assert!(calls[0].1.contains("read_file(path: string)"));
+
+        assert!(!calls[1].2);
+        assert!(calls[1].1.contains("[Additional Tools]"));
+        assert!(calls[1].1.contains("write_file(path: string)"));
+        assert!(!calls[1].1.contains("read_file("));
+        assert!(!calls[1].1.contains("## Tools (EAA XML Protocol)"));
+
+        assert!(!calls[2].2);
+        assert!(!calls[2].1.contains("[Additional Tools]"));
+        assert!(!calls[2].1.contains("## Tools (EAA XML Protocol)"));
     }
 }

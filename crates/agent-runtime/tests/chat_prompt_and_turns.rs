@@ -189,6 +189,8 @@ async fn runtime_wires_capability_cache_survives_config_update_and_restarts_clea
         let rt = agent_runtime::AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
         let cache_before = rt.capability_cache();
         rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.clear();
             cfg.mcp.servers.insert("word".to_string(), word_cfg.clone());
         })
         .unwrap();

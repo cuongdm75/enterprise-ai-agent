@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounting::{CallRecord, ModelPricing, PricingCatalog, UsageLedger};
 use crate::providers::{
     AnthropicProvider, GatewayBackend, GeminiProvider, LocalBridgeProvider, OpenAiGatewayProvider,
+    scope_healthy_fallback,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, FallbackPolicy, GatewayChatResponse, GatewayError,
@@ -314,7 +315,11 @@ impl LlmGateway {
                 }
             }
 
-            let result = route.backend.embed_batch(effective_req.clone()).await;
+            let result = scope_healthy_fallback(
+                has_more,
+                route.backend.embed_batch(effective_req.clone()),
+            )
+            .await;
             let latency_ms = started.elapsed().as_millis() as u64;
 
             match result {
@@ -417,33 +422,36 @@ impl LlmGateway {
                     None
                 };
 
-            let result = match (&on_event, &deferred_terminal_events) {
-                (Some(cb), Some(deferred)) => {
-                    let cb_inner = Arc::clone(cb);
-                    let deferred_inner = Arc::clone(deferred);
-                    let wrapped: StreamEventCallback = Arc::new(move |ev: StreamEvent| {
-                        match ev {
-                            StreamEvent::Usage(_) | StreamEvent::Done { .. } => {
-                                if let Ok(mut guard) = deferred_inner.lock() {
-                                    guard.push(ev);
+            let result = scope_healthy_fallback(has_more, async {
+                match (&on_event, &deferred_terminal_events) {
+                    (Some(cb), Some(deferred)) => {
+                        let cb_inner = Arc::clone(cb);
+                        let deferred_inner = Arc::clone(deferred);
+                        let wrapped: StreamEventCallback = Arc::new(move |ev: StreamEvent| {
+                            match ev {
+                                StreamEvent::Usage(_) | StreamEvent::Done { .. } => {
+                                    if let Ok(mut guard) = deferred_inner.lock() {
+                                        guard.push(ev);
+                                    }
                                 }
+                                other => cb_inner(other),
                             }
-                            other => cb_inner(other),
-                        }
-                    });
-                    route
-                        .backend
-                        .chat_stream_normalized(req.clone(), &opts, Some(wrapped))
-                        .await
+                        });
+                        route
+                            .backend
+                            .chat_stream_normalized(req.clone(), &opts, Some(wrapped))
+                            .await
+                    }
+                    (Some(cb), None) => {
+                        route
+                            .backend
+                            .chat_stream_normalized(req.clone(), &opts, Some(Arc::clone(cb)))
+                            .await
+                    }
+                    (None, _) => route.backend.chat_normalized(req.clone(), &opts).await,
                 }
-                (Some(cb), None) => {
-                    route
-                        .backend
-                        .chat_stream_normalized(req.clone(), &opts, Some(Arc::clone(cb)))
-                        .await
-                }
-                (None, _) => route.backend.chat_normalized(req.clone(), &opts).await,
-            };
+            })
+            .await;
 
             let latency_ms = started.elapsed().as_millis() as u64;
 
@@ -1470,5 +1478,91 @@ mod tests {
             .unwrap();
         assert_eq!(pinned.provider_id, "ollama-vision");
         assert_eq!(pinned.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn fast_failover_skips_retry_backoff_when_fallback_route_exists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_srv = Arc::clone(&primary_hits);
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let (mut sock, _) = p_listener.accept().await.unwrap();
+            primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 4\r\n\r\nbusy";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let f_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f_addr = f_listener.local_addr().unwrap();
+        let f_srv = tokio::spawn(async move {
+            let (mut sock, _) = f_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"model":"gpt-4o-mini","choices":[{"message":{"content":"fallback ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut primary_cfg = GatewayProviderConfig::new(
+            "primary",
+            ProviderKind::OpenAiCompatible,
+            format!("http://{p_addr}"),
+            "gpt-4o",
+        );
+        primary_cfg.api_key = Some("sk-p".to_string());
+        let mut fallback_cfg = GatewayProviderConfig::new(
+            "fallback",
+            ProviderKind::OpenAiCompatible,
+            format!("http://{f_addr}"),
+            "gpt-4o-mini",
+        );
+        fallback_cfg.api_key = Some("sk-f".to_string());
+
+        let gw = LlmGateway::builder()
+            .add_providers([primary_cfg, fallback_cfg])
+            .primary_route("primary")
+            .fallback_routes(vec!["fallback".to_string()])
+            .retry_policy(RetryPolicy {
+                max_retries: 2,
+                base_delay_ms: 5_000,
+                max_delay_ms: 5_000,
+            })
+            .build()
+            .unwrap();
+
+        let started = Instant::now();
+        let res = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        p_srv.await.unwrap();
+        f_srv.await.unwrap();
+
+        assert_eq!(res.provider_id, "fallback");
+        assert!(res.fallback_used);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected fast failover without retry backoff, took {elapsed:?}"
+        );
     }
 }

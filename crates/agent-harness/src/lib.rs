@@ -298,6 +298,8 @@ pub struct CreateJobRequest {
     pub user_prompt: String,
 }
 
+pub type HarnessStreamCallback = Arc<dyn Fn(&str, usize, &str) + Send + Sync>;
+
 pub struct Harness {
     storage: Storage,
     knowledge: KnowledgeStore,
@@ -319,6 +321,7 @@ pub struct Harness {
     embedder: Option<Arc<dyn mcp_router::Embedder>>,
     hybrid_executor: hybrid_dispatch::HybridExecutor,
     research_executor: Option<Arc<dyn research_tools::ResearchToolExecutor>>,
+    stream_callback: Option<HarnessStreamCallback>,
 }
 
 impl Harness {
@@ -364,7 +367,13 @@ impl Harness {
             embedder: None,
             hybrid_executor: hybrid_dispatch::HybridExecutor::default(),
             research_executor: None,
+            stream_callback: None,
         }
+    }
+
+    pub fn with_stream_callback(mut self, cb: HarnessStreamCallback) -> Self {
+        self.stream_callback = Some(cb);
+        self
     }
 
     pub fn with_research_executor(
@@ -1375,12 +1384,17 @@ impl Harness {
                     } else {
                         tools.clone()
                     };
-                    match chat_with_image_fallback_with_meta(
+                    let stream_ctx = self
+                        .stream_callback
+                        .as_ref()
+                        .map(|cb| (cb, job.id.as_str(), messages.len()));
+                    match chat_with_image_fallback_with_meta_stream(
                         effective_llm.as_ref(),
                         effective_vision_llm,
                         &mut messages,
                         &tools_for_llm,
                         Path::new(&job.workspace),
+                        stream_ctx,
                     )
                     .await
                     {
@@ -5327,11 +5341,39 @@ pub(crate) async fn chat_with_image_fallback_with_meta(
     tools: &[ToolSpec],
     workspace: &Path,
 ) -> std::result::Result<(ChatResponse, Option<String>, Option<String>), LlmError> {
+    chat_with_image_fallback_with_meta_stream(llm, vision_llm, messages, tools, workspace, None)
+        .await
+}
+
+pub(crate) async fn chat_with_image_fallback_with_meta_stream(
+    llm: &dyn LlmProvider,
+    vision_llm: Option<&dyn LlmProvider>,
+    messages: &mut [Message],
+    tools: &[ToolSpec],
+    workspace: &Path,
+    stream_ctx: Option<(&HarnessStreamCallback, &str, usize)>,
+) -> std::result::Result<(ChatResponse, Option<String>, Option<String>), LlmError> {
     let req = ChatRequest {
         messages: messages.to_vec(),
         tools: tools.to_vec(),
     };
-    match llm.chat_with_meta(req).await {
+    let make_chunk_cb = || -> Option<agent_llm::StreamChunkCallback> {
+        stream_ctx.map(|(cb, job_id, msg_idx)| {
+            let cb = Arc::clone(cb);
+            let job_id = job_id.to_string();
+            Arc::new(move |chunk: &str| {
+                if !chunk.is_empty() {
+                    cb(&job_id, msg_idx, chunk);
+                }
+            }) as agent_llm::StreamChunkCallback
+        })
+    };
+    let llm_result = if let Some(on_chunk) = make_chunk_cb() {
+        llm.chat_stream_with_meta(req, Some(on_chunk)).await
+    } else {
+        llm.chat_with_meta(req).await
+    };
+    match llm_result {
         Ok((resp, fr)) => Ok((resp, None, fr)),
         Err(err) if agent_llm::is_image_unsupported_error(&err) => {
             let mut had_images = false;
@@ -5405,7 +5447,11 @@ pub(crate) async fn chat_with_image_fallback_with_meta(
                 messages: messages.to_vec(),
                 tools: tools.to_vec(),
             };
-            let (resp, fr) = llm.chat_with_meta(retry_req).await?;
+            let (resp, fr) = if let Some(on_chunk) = make_chunk_cb() {
+                llm.chat_stream_with_meta(retry_req, Some(on_chunk)).await?
+            } else {
+                llm.chat_with_meta(retry_req).await?
+            };
             Ok((resp, warning, fr))
         }
         Err(err) => Err(err),

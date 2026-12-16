@@ -142,6 +142,14 @@ pub enum AgentStreamEvent {
         timestamp: String,
     },
     #[serde(rename_all = "camelCase")]
+    ThoughtDelta {
+        job_id: String,
+        message_index: usize,
+        role: String,
+        delta: String,
+        timestamp: String,
+    },
+    #[serde(rename_all = "camelCase")]
     PlanCommitted {
         job_id: String,
         plan: ExecutionPlan,

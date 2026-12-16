@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_types::{ToolCall, ToolSpec};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::normalize::{compact_json_schema, normalize_tool_arguments, strip_code_fences, strip_trailing_commas};
+use crate::normalize::{normalize_tool_arguments, strip_code_fences, strip_trailing_commas};
 
 pub const EAA_TOOL_OPEN_TAG: &str = "<eaa_tool>";
 pub const EAA_TOOL_CLOSE_TAG: &str = "</eaa_tool>";
@@ -26,33 +27,181 @@ pub fn build_tool_polyfill_system_prompt(tools: &[ToolSpec]) -> Option<String> {
         return None;
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(256 + tools.len() * 128);
     out.push_str(
-        "## Tool Calling Protocol (EAA Web Polyfill)\n\
-You have access to the following local enterprise tools. When you need to invoke a tool, output ONLY a single XML block in this exact format:\n\
+        "## Tools (EAA XML Protocol)\n\
+To invoke a tool, emit:\n\
 <eaa_tool>\n\
 {\"name\": \"<tool_name>\", \"arguments\": {<json_arguments>}}\n\
-</eaa_tool>\n\n\
-Strict rules:\n\
-1. The JSON inside `<eaa_tool>...</eaa_tool>` MUST be valid JSON with keys `\"name\"` (string) and `\"arguments\"` (object).\n\
-2. Do NOT wrap the JSON in markdown code fences if possible, and STOP generating immediately right after `</eaa_tool>` so the host can execute the tool and return the result.\n\
-3. If you do not need any tool to answer the user, reply directly in plain text without `<eaa_tool>` tags.\n\n\
-Available tools:\n",
+</eaa_tool>\n\
+Rules:\n\
+1. Valid JSON only (`\"name\"` string + `\"arguments\"` object), no markdown code fences.\n\
+2. You may emit multiple `<eaa_tool>...</eaa_tool>` blocks in one reply for independent tool calls, then stop right after the final `</eaa_tool>`.\n\
+3. If no tool is needed, reply directly in plain text.\n\n\
+Tools:\n",
     );
 
-    for tool in tools {
-        let compact_schema = compact_json_schema(&tool.input_schema);
-        let schema_str =
-            serde_json::to_string(&compact_schema).unwrap_or_else(|_| "{}".to_string());
-        out.push_str(&format!(
-            "- `{}`: {}\n  Parameters JSON Schema: {}\n",
-            tool.name,
-            tool.description.trim(),
-            schema_str
-        ));
+    append_compact_tool_signatures(&mut out, tools);
+    Some(out)
+}
+
+/// Builds a lightweight delta prompt listing only newly added or updated tools for an existing
+/// chat where the `<eaa_tool>` protocol header was already sent.
+pub fn build_incremental_tools_prompt(tools: &[ToolSpec]) -> Option<String> {
+    if tools.is_empty() {
+        return None;
     }
 
+    let mut out = String::with_capacity(32 + tools.len() * 128);
+    out.push_str("[Additional Tools]\n");
+    append_compact_tool_signatures(&mut out, tools);
     Some(out)
+}
+
+fn append_compact_tool_signatures(out: &mut String, tools: &[ToolSpec]) {
+    for tool in tools {
+        let sig = format_compact_tool_signature(tool);
+        let desc = truncate_inline_text(tool.description.trim(), 160);
+        if desc.is_empty() {
+            out.push_str(&format!("- `{sig}`\n"));
+        } else {
+            out.push_str(&format!("- `{sig}`: {desc}\n"));
+        }
+    }
+}
+
+fn truncate_inline_text(text: &str, max_chars: usize) -> String {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let truncated: String = normalized.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{truncated}...")
+}
+
+/// Renders a JSON Schema `ToolSpec` as a compact TypeScript-style signature, e.g.
+/// `word_write_docx(path: string, content?: string)`.
+fn format_compact_tool_signature(tool: &ToolSpec) -> String {
+    let params = format_object_params(&tool.input_schema, 0);
+    format!("{}({})", tool.name, params)
+}
+
+fn format_object_params(schema: &Value, depth: usize) -> String {
+    let Some(obj) = schema.as_object() else {
+        return String::new();
+    };
+    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+        return match obj.get("type").and_then(Value::as_str) {
+            Some("object") | None => String::new(),
+            Some(other) => format!("input: {other}"),
+        };
+    };
+    if props.is_empty() {
+        return String::new();
+    }
+
+    let required: HashSet<&str> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    // Sort required parameters first, then alphabetically for deterministic hashing/prompting.
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort_by(|a, b| {
+        let a_req = required.contains(a.as_str());
+        let b_req = required.contains(b.as_str());
+        b_req.cmp(&a_req).then_with(|| a.cmp(b))
+    });
+
+    let mut parts = Vec::with_capacity(keys.len());
+    for key in keys {
+        let prop_schema = &props[key];
+        let opt = if required.contains(key.as_str()) {
+            ""
+        } else {
+            "?"
+        };
+        let ty = format_schema_type(prop_schema, depth + 1);
+        parts.push(format!("{key}{opt}: {ty}"));
+    }
+    parts.join(", ")
+}
+
+fn format_schema_type(schema: &Value, depth: usize) -> String {
+    let Some(obj) = schema.as_object() else {
+        return "any".to_string();
+    };
+
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array)
+        && !enum_vals.is_empty()
+        && enum_vals.len() <= 4
+    {
+        let rendered: Vec<String> = enum_vals
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => format!("\"{s}\""),
+                other => other.to_string(),
+            })
+            .collect();
+        let joined = rendered.join("|");
+        if joined.len() <= 48 {
+            return joined;
+        }
+    }
+
+    if let Some(any_of) = obj
+        .get("anyOf")
+        .or_else(|| obj.get("oneOf"))
+        .and_then(Value::as_array)
+        && !any_of.is_empty()
+    {
+        let mut variants: Vec<String> = any_of
+            .iter()
+            .take(3)
+            .map(|v| format_schema_type(v, depth + 1))
+            .collect();
+        variants.dedup();
+        return variants.join("|");
+    }
+
+    let ty = obj.get("type").and_then(|t| match t {
+        Value::String(s) => Some(s.as_str()),
+        Value::Array(arr) => arr.iter().find_map(Value::as_str),
+        _ => None,
+    });
+
+    match ty {
+        Some("array") => {
+            if depth <= 2
+                && let Some(items) = obj.get("items")
+            {
+                let item_ty = format_schema_type(items, depth + 1);
+                return format!("{item_ty}[]");
+            }
+            "any[]".to_string()
+        }
+        Some("object") => {
+            if depth <= 2
+                && obj
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| !p.is_empty() && p.len() <= 4)
+            {
+                let inner = format_object_params(schema, depth);
+                return format!("{{{inner}}}");
+            }
+            "object".to_string()
+        }
+        Some(other) => other.to_string(),
+        None => {
+            if obj.contains_key("properties") {
+                "object".to_string()
+            } else {
+                "any".to_string()
+            }
+        }
+    }
 }
 
 /// Formats a tool execution result (`role: "tool"`) for injection into a follow-up web chat turn.
@@ -65,11 +214,11 @@ pub fn format_tool_result_message(
     match tool_call_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => format!(
             "<eaa_tool_result name=\"{name}\" id=\"{id}\">\n{content}\n</eaa_tool_result>\n\
-Continue solving the user's request using this tool result. If another tool is needed, emit `<eaa_tool>...</eaa_tool>` and stop."
+Use this result to continue; emit `<eaa_tool>...</eaa_tool>` if more tools are needed."
         ),
         None => format!(
             "<eaa_tool_result name=\"{name}\">\n{content}\n</eaa_tool_result>\n\
-Continue solving the user's request using this tool result. If another tool is needed, emit `<eaa_tool>...</eaa_tool>` and stop."
+Use this result to continue; emit `<eaa_tool>...</eaa_tool>` if more tools are needed."
         ),
     }
 }
@@ -332,10 +481,16 @@ mod tests {
         let prompt = build_tool_polyfill_system_prompt(&tools).unwrap();
         assert!(prompt.contains("<eaa_tool>"));
         assert!(prompt.contains("</eaa_tool>"));
-        assert!(prompt.contains("word_write_docx"));
-        assert!(prompt.contains("grid_read_sheet"));
-        // $schema should be compacted away
+        assert!(prompt.contains("word_write_docx(path: string)"));
+        assert!(prompt.contains("grid_read_sheet()"));
+        assert!(prompt.contains("multiple `<eaa_tool>...</eaa_tool>`"));
+        // $schema and verbose JSON Schema boilerplate should be compacted away
         assert!(!prompt.contains("json-schema.org"));
+        assert!(!prompt.contains("Parameters JSON Schema"));
+
+        let delta = build_incremental_tools_prompt(&tools[..1]).unwrap();
+        assert!(delta.contains("word_write_docx(path: string)"));
+        assert!(!delta.contains("## Tools (EAA XML Protocol)"));
     }
 
     #[test]

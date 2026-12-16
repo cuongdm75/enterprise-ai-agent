@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 use agent_llm::ChatRequest;
 use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
@@ -14,8 +16,9 @@ use crate::normalize::{
     uses_max_completion_tokens,
 };
 use crate::providers::{
-    GatewayBackend, apply_extra_headers, build_http_client, emit_normalized_fallback_events,
-    resolve_effective_max_output_tokens, resolve_effective_model, send_request_with_retry,
+    DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
+    emit_normalized_fallback_events, resolve_effective_max_output_tokens, resolve_effective_model,
+    send_request_with_retry, shared_http_client_for_url,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
@@ -26,12 +29,13 @@ use crate::types::{
 pub struct OpenAiGatewayProvider {
     id: String,
     kind: ProviderKind,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    timeout: Duration,
     base_url: String,
     model: String,
-    api_key: Option<String>,
     max_output_tokens: Option<u64>,
-    extra_headers: BTreeMap<String, String>,
+    base_headers: HeaderMap,
+    requires_api_key: bool,
     retry: RetryPolicy,
 }
 
@@ -51,16 +55,32 @@ impl OpenAiGatewayProvider {
                 cfg.id
             )));
         }
-        let client = build_http_client(cfg.timeout_secs)?;
+        let api_key = cfg.api_key.filter(|k| !k.trim().is_empty());
+        let requires_api_key = !is_local_url(&base_url) && api_key.is_none();
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(ref key) = api_key {
+            let val = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|e| {
+                GatewayError::InvalidConfig(format!(
+                    "invalid api_key header for provider `{}`: {e}",
+                    cfg.id
+                ))
+            })?;
+            base_headers.insert(AUTHORIZATION, val);
+        }
+        apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
+
+        let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             id: cfg.id,
             kind: cfg.kind,
             client,
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             base_url,
             model,
-            api_key: cfg.api_key.filter(|k| !k.trim().is_empty()),
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
-            extra_headers: cfg.extra_headers,
+            base_headers,
+            requires_api_key,
             retry,
         })
     }
@@ -82,24 +102,12 @@ impl OpenAiGatewayProvider {
     }
 
     fn build_headers(&self) -> GatewayResult<HeaderMap> {
-        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+        if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(ref key) = self.api_key {
-            let val = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|e| {
-                GatewayError::InvalidConfig(format!(
-                    "invalid api_key header for provider `{}`: {e}",
-                    self.id
-                ))
-            })?;
-            headers.insert(AUTHORIZATION, val);
-        }
-        apply_extra_headers(&mut headers, &self.extra_headers)?;
-        Ok(headers)
+        Ok(self.base_headers.clone())
     }
 }
 
@@ -147,11 +155,12 @@ impl GatewayBackend for OpenAiGatewayProvider {
         let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let resp = send_request_with_retry(
-            &self.client,
+            self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
+            self.timeout,
             &self.retry,
         )
         .await?;
@@ -183,11 +192,12 @@ impl GatewayBackend for OpenAiGatewayProvider {
         let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let resp = send_request_with_retry(
-            &self.client,
+            self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
+            self.timeout,
             &self.retry,
         )
         .await?;
@@ -209,48 +219,45 @@ impl GatewayBackend for OpenAiGatewayProvider {
             });
         }
 
-        let headers = self.build_headers()?;
-        let url = self.embeddings_endpoint_url();
-        let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(req.inputs.len());
-        let mut total_usage = UsageStats::default();
-        let mut resolved_model = model.to_string();
-        let mut resolved_dim = req.dimensions.unwrap_or(0);
+        let headers = Arc::new(self.build_headers()?);
+        let url: Arc<str> = Arc::from(self.embeddings_endpoint_url());
+        let provider_id: Arc<str> = Arc::from(self.id.as_str());
+        let model_owned: Arc<str> = Arc::from(model);
+        let client = self.client;
+        let timeout = self.timeout;
+        let retry = self.retry;
+        let dimensions = req.dimensions;
 
-        for chunk in req.inputs.chunks(DEFAULT_EMBEDDING_BATCH_SIZE) {
-            let payload = build_openai_embeddings_payload(model, chunk, req.dimensions);
-            let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-            let resp = send_request_with_retry(
-                &self.client,
-                &self.id,
-                &url,
-                &headers,
-                &body_bytes,
-                &self.retry,
-            )
-            .await?;
-            let raw_body = resp.text().await?;
-            let parsed = parse_openai_embeddings_response(&raw_body, model, chunk.len())?;
-            if resolved_dim == 0 {
-                resolved_dim = parsed.dim;
-            }
-            if !parsed.model.is_empty() {
-                resolved_model = parsed.model;
-            }
-            total_usage.prompt_tokens = total_usage
-                .prompt_tokens
-                .saturating_add(parsed.usage.prompt_tokens);
-            total_usage.completion_tokens = total_usage
-                .completion_tokens
-                .saturating_add(parsed.usage.completion_tokens);
-            all_embeddings.extend(parsed.embeddings);
-        }
-
-        Ok(EmbeddingResponse {
-            embeddings: all_embeddings,
-            dim: resolved_dim,
-            model: resolved_model,
-            usage: total_usage,
-        })
+        embed_chunks_concurrently(
+            &req.inputs,
+            DEFAULT_EMBEDDING_BATCH_SIZE,
+            DEFAULT_EMBED_CONCURRENCY,
+            model,
+            dimensions.unwrap_or(0),
+            move |chunk| {
+                let headers = Arc::clone(&headers);
+                let url = Arc::clone(&url);
+                let provider_id = Arc::clone(&provider_id);
+                let model_owned = Arc::clone(&model_owned);
+                async move {
+                    let payload = build_openai_embeddings_payload(&model_owned, &chunk, dimensions);
+                    let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                    let resp = send_request_with_retry(
+                        client,
+                        &provider_id,
+                        &url,
+                        &headers,
+                        &body_bytes,
+                        timeout,
+                        &retry,
+                    )
+                    .await?;
+                    let raw_body = resp.text().await?;
+                    parse_openai_embeddings_response(&raw_body, &model_owned, chunk.len())
+                }
+            },
+        )
+        .await
     }
 }
 
@@ -1140,5 +1147,89 @@ mod tests {
             provider.embeddings_endpoint_url(),
             "https://api.openai.com/v1/embeddings"
         );
+    }
+
+    #[tokio::test]
+    async fn embed_batch_runs_multiple_chunks_concurrently_preserving_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let srv_in_flight = Arc::clone(&in_flight);
+        let srv_max = Arc::clone(&max_in_flight);
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let in_flight = Arc::clone(&srv_in_flight);
+                let max_in_flight = Arc::clone(&srv_max);
+                tokio::spawn(async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    let req_json: Value = serde_json::from_str(body_str).unwrap();
+                    let inputs = req_json["input"].as_array().unwrap();
+                    let items: Vec<Value> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let idx_val: f32 = v.as_str().unwrap().parse().unwrap();
+                            json!({
+                                "object": "embedding",
+                                "index": i,
+                                "embedding": [idx_val + 1.0, 0.0]
+                            })
+                        })
+                        .collect();
+                    // Delay chunk 0 slightly to exercise out-of-order completion.
+                    if inputs[0].as_str() == Some("0") {
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    }
+                    let resp_body = json!({
+                        "model": "text-embedding-3-small",
+                        "data": items,
+                        "usage": { "prompt_tokens": inputs.len() as u64, "total_tokens": inputs.len() as u64 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let mut cfg = GatewayProviderConfig::new(
+            "oa-embed",
+            ProviderKind::OpenAiCompatible,
+            format!("http://{addr}"),
+            "text-embedding-3-small",
+        );
+        cfg.api_key = Some("sk-test".to_string());
+        let provider = OpenAiGatewayProvider::from_config(cfg, RetryPolicy::default()).unwrap();
+
+        let total = DEFAULT_EMBEDDING_BATCH_SIZE * 2 + 5;
+        let inputs: Vec<String> = (0..total).map(|i| i.to_string()).collect();
+        let resp = provider
+            .embed_batch(EmbeddingRequest::new("text-embedding-3-small", inputs))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(resp.embeddings.len(), total);
+        assert_eq!(resp.usage.prompt_tokens, total as u64);
+        assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
+        for (i, emb) in resp.embeddings.iter().enumerate() {
+            assert!((emb[0] - 1.0).abs() < 1e-5, "idx {i} normalized={emb:?}");
+        }
     }
 }

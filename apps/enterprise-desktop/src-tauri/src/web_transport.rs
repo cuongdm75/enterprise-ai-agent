@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use agent_runtime::AgentRuntime;
@@ -14,7 +15,7 @@ use llm_gateway::{GatewayError, GatewayResult};
 use serde::{Deserialize, Serialize};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use url::Url;
 
 pub const DEFAULT_WEB_ADAPTERS_TOML: &str = include_str!("../assets/web_adapters.toml");
@@ -124,6 +125,15 @@ pub struct WebProviderAttentionEvent {
     pub message: String,
 }
 
+static BUNDLED_WEB_ADAPTERS: OnceLock<WebAdaptersConfig> = OnceLock::new();
+
+fn bundled_web_adapters() -> &'static WebAdaptersConfig {
+    BUNDLED_WEB_ADAPTERS.get_or_init(|| {
+        toml::from_str::<WebAdaptersConfig>(DEFAULT_WEB_ADAPTERS_TOML)
+            .expect("bundled assets/web_adapters.toml must be valid TOML")
+    })
+}
+
 pub fn load_web_adapters(app_data_dir: &Path) -> WebAdaptersConfig {
     let custom_path = app_data_dir.join("web_adapters.toml");
     if custom_path.exists() {
@@ -147,8 +157,7 @@ pub fn load_web_adapters(app_data_dir: &Path) -> WebAdaptersConfig {
             }
         }
     }
-    toml::from_str::<WebAdaptersConfig>(DEFAULT_WEB_ADAPTERS_TOML)
-        .expect("bundled assets/web_adapters.toml must be valid TOML")
+    bundled_web_adapters().clone()
 }
 
 pub fn window_label_for_provider(provider: WebProviderKind) -> &'static str {
@@ -212,20 +221,151 @@ fn url_matches_any_pattern(url_str: &str, patterns: &[String]) -> bool {
         .any(|p| !p.trim().is_empty() && lower.contains(&p.trim().to_ascii_lowercase()))
 }
 
+fn provider_index(provider: WebProviderKind) -> usize {
+    match provider {
+        WebProviderKind::ChatGptWeb => 0,
+        WebProviderKind::ClaudeWeb => 1,
+        WebProviderKind::GeminiWeb => 2,
+    }
+}
+
+struct ProviderSync {
+    ready: AtomicBool,
+    notify: Notify,
+    tab_sem: Arc<Semaphore>,
+}
+
+impl ProviderSync {
+    fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            notify: Notify::new(),
+            tab_sem: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+struct StreamEntry {
+    tx: mpsc::Sender<WebStreamEvent>,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
 pub struct TauriWebSessionTransport {
     app: AppHandle,
     runtime: Arc<AgentRuntime>,
-    streams: Arc<Mutex<HashMap<String, mpsc::Sender<WebStreamEvent>>>>,
+    streams: Arc<Mutex<HashMap<String, StreamEntry>>>,
     active_requests_by_provider: Arc<Mutex<HashMap<WebProviderKind, String>>>,
+    adapters_cache: Arc<OnceLock<WebAdaptersConfig>>,
+    account_cache: Arc<[StdMutex<Option<WebAccountInfo>>; 3]>,
+    provider_syncs: Arc<[Arc<ProviderSync>; 3]>,
 }
 
 impl TauriWebSessionTransport {
     pub fn new(app: AppHandle, runtime: Arc<AgentRuntime>) -> Self {
-        Self {
+        let transport = Self {
             app,
             runtime,
             streams: Arc::new(Mutex::new(HashMap::new())),
             active_requests_by_provider: Arc::new(Mutex::new(HashMap::new())),
+            adapters_cache: Arc::new(OnceLock::new()),
+            account_cache: Arc::new([
+                StdMutex::new(None),
+                StdMutex::new(None),
+                StdMutex::new(None),
+            ]),
+            provider_syncs: Arc::new([
+                Arc::new(ProviderSync::new()),
+                Arc::new(ProviderSync::new()),
+                Arc::new(ProviderSync::new()),
+            ]),
+        };
+
+        // Pre-warm hidden WebView windows in background for already-connected providers so the
+        // first user turn avoids cold-starting WebView2 and SPA hydration.
+        let prewarm = transport.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            prewarm.prewarm_connected_providers().await;
+        });
+
+        transport
+    }
+
+    async fn prewarm_connected_providers(&self) {
+        for kind in WebProviderKind::ALL {
+            if self.read_account_info(kind).status == WebProviderStatus::Connected
+                && self
+                    .app
+                    .get_webview_window(window_label_for_provider(kind))
+                    .is_none()
+            {
+                let transport_clone = self.clone();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    transport_clone.ensure_webview_window(kind, false, false)
+                })
+                .await
+                {
+                    tracing::debug!(
+                        provider = kind.as_str(),
+                        error = %err,
+                        "background WebView pre-warm join failed"
+                    );
+                }
+            }
+        }
+    }
+
+    fn provider_sync(&self, provider: WebProviderKind) -> &Arc<ProviderSync> {
+        &self.provider_syncs[provider_index(provider)]
+    }
+
+    fn set_provider_ready(&self, provider: WebProviderKind, is_ready: bool) {
+        let sync = self.provider_sync(provider);
+        sync.ready.store(is_ready, Ordering::Release);
+        sync.notify.notify_waiters();
+    }
+
+    async fn wait_until_ready(
+        &self,
+        provider: WebProviderKind,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let sync = self.provider_sync(provider);
+        if sync.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = sync.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if sync.ready.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let status = self.read_account_info(provider).status;
+            if status != WebProviderStatus::Connected {
+                return Err(format!(
+                    "Phiên {} cần xác minh lại hoặc đã ngắt kết nối (trạng thái: {}).",
+                    provider.display_label(),
+                    status.as_str()
+                ));
+            }
+            match tokio::time::timeout_at(deadline, notified).await {
+                Ok(()) => {
+                    if sync.ready.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "WebView {} chưa sẵn sàng sau {}s (chưa nhận được tín hiệu ready từ bridge).",
+                        provider.display_label(),
+                        timeout.as_secs()
+                    ));
+                }
+            }
         }
     }
 
@@ -234,15 +374,16 @@ impl TauriWebSessionTransport {
     }
 
     fn adapter_for(&self, provider: WebProviderKind) -> (WebAdaptersConfig, WebProviderAdapterConfig) {
-        let cfg = load_web_adapters(&self.app_data_dir());
+        let cfg = self
+            .adapters_cache
+            .get_or_init(|| load_web_adapters(&self.app_data_dir()))
+            .clone();
         let adapter = cfg
             .providers
             .get(provider.as_str())
             .cloned()
             .unwrap_or_else(|| {
-                let fallback = toml::from_str::<WebAdaptersConfig>(DEFAULT_WEB_ADAPTERS_TOML)
-                    .expect("bundled default web_adapters.toml must parse");
-                fallback
+                bundled_web_adapters()
                     .providers
                     .get(provider.as_str())
                     .cloned()
@@ -252,7 +393,18 @@ impl TauriWebSessionTransport {
     }
 
     pub fn read_account_info(&self, provider: WebProviderKind) -> WebAccountInfo {
-        match self.runtime.storage().get_web_provider_account(provider.as_str()) {
+        let idx = provider_index(provider);
+        if let Ok(guard) = self.account_cache[idx].lock()
+            && let Some(ref cached) = *guard
+        {
+            return cached.clone();
+        }
+
+        let fresh = match self
+            .runtime
+            .storage()
+            .get_web_provider_account(provider.as_str())
+        {
             Ok(Some(rec)) => WebAccountInfo {
                 provider,
                 status: WebProviderStatus::parse(&rec.status)
@@ -266,7 +418,12 @@ impl TauriWebSessionTransport {
                 display_name: Some(provider.display_label().to_string()),
                 last_verified_at: None,
             },
+        };
+
+        if let Ok(mut guard) = self.account_cache[idx].lock() {
+            *guard = Some(fresh.clone());
         }
+        fresh
     }
 
     pub fn list_all_accounts(&self) -> Vec<WebAccountInfoDto> {
@@ -274,6 +431,13 @@ impl TauriWebSessionTransport {
             .iter()
             .map(|&provider| WebAccountInfoDto::from(self.read_account_info(provider)))
             .collect()
+    }
+
+    fn update_account_cache(&self, info: &WebAccountInfo) {
+        let idx = provider_index(info.provider);
+        if let Ok(mut guard) = self.account_cache[idx].lock() {
+            *guard = Some(info.clone());
+        }
     }
 
     fn persist_status(
@@ -302,6 +466,10 @@ impl TauriWebSessionTransport {
             display_name,
             last_verified_at: verified,
         };
+        self.update_account_cache(&info);
+        if status != WebProviderStatus::Connected {
+            self.set_provider_ready(provider, false);
+        }
         let dto = WebAccountInfoDto::from(info.clone());
         let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
         Ok(info)
@@ -322,12 +490,12 @@ impl TauriWebSessionTransport {
             active.remove(&provider)
         };
         if let Some(req_id) = maybe_req_id {
-            let tx_opt = {
+            let entry_opt = {
                 let mut streams = self.streams.lock().await;
                 streams.remove(&req_id)
             };
-            if let Some(tx) = tx_opt {
-                let _ = tx.send(WebStreamEvent::AuthRequired).await;
+            if let Some(entry) = entry_opt {
+                let _ = entry.tx.send(WebStreamEvent::AuthRequired).await;
             }
         }
     }
@@ -379,6 +547,8 @@ impl TauriWebSessionTransport {
         let runtime_for_nav = Arc::clone(&self.runtime);
         let streams_for_nav = Arc::clone(&self.streams);
         let active_for_nav = Arc::clone(&self.active_requests_by_provider);
+        let account_cache_for_nav = Arc::clone(&self.account_cache);
+        let syncs_for_nav = Arc::clone(&self.provider_syncs);
         let login_patterns = adapter.login_url_patterns.clone();
         let label_owned = label.to_string();
 
@@ -410,6 +580,17 @@ impl TauriWebSessionTransport {
                             WebProviderStatus::RequiresAttention.as_str(),
                             None,
                         );
+                        if let Ok(mut guard) = account_cache_for_nav[provider_index(provider)].lock() {
+                            *guard = Some(WebAccountInfo {
+                                provider,
+                                status: WebProviderStatus::RequiresAttention,
+                                display_name: Some(provider.display_label().to_string()),
+                                last_verified_at: None,
+                            });
+                        }
+                        let sync = &syncs_for_nav[provider_index(provider)];
+                        sync.ready.store(false, Ordering::Release);
+                        sync.notify.notify_waiters();
                         let _ = win.show();
                         let _ = win.set_focus();
                         let dto = WebAccountInfoDto {
@@ -440,12 +621,12 @@ impl TauriWebSessionTransport {
                                 active.remove(&provider)
                             };
                             if let Some(rid) = req_id {
-                                let tx_opt = {
+                                let entry_opt = {
                                     let mut map = streams_clone.lock().await;
                                     map.remove(&rid)
                                 };
-                                if let Some(tx) = tx_opt {
-                                    let _ = tx.send(WebStreamEvent::AuthRequired).await;
+                                if let Some(entry) = entry_opt {
+                                    let _ = entry.tx.send(WebStreamEvent::AuthRequired).await;
                                 }
                             }
                         });
@@ -472,17 +653,24 @@ impl TauriWebSessionTransport {
 
         // Keep connected webviews warm in background if user clicks the window close button
         let app_for_close = self.app.clone();
+        let account_cache_for_close = Arc::clone(&self.account_cache);
         let runtime_for_close = Arc::clone(&self.runtime);
         let label_for_close = label.to_string();
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let status = runtime_for_close
-                    .storage()
-                    .get_web_provider_account(provider.as_str())
+                let cached_status = account_cache_for_close[provider_index(provider)]
+                    .lock()
                     .ok()
-                    .flatten()
-                    .and_then(|r| WebProviderStatus::parse(&r.status))
-                    .unwrap_or(WebProviderStatus::Disconnected);
+                    .and_then(|g| g.as_ref().map(|info| info.status));
+                let status = cached_status.unwrap_or_else(|| {
+                    runtime_for_close
+                        .storage()
+                        .get_web_provider_account(provider.as_str())
+                        .ok()
+                        .flatten()
+                        .and_then(|r| WebProviderStatus::parse(&r.status))
+                        .unwrap_or(WebProviderStatus::Disconnected)
+                });
                 if status == WebProviderStatus::Connected {
                     api.prevent_close();
                     if let Some(win) = app_for_close.get_webview_window(&label_for_close) {
@@ -520,6 +708,11 @@ impl TauriWebSessionTransport {
             .get_webview_window(window_label_for_provider(provider))
         {
             let _ = win.hide();
+            let _ = win.eval(
+                "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.detectPageState === 'function') { window.__EAA_BRIDGE__.detectPageState(true); }",
+            );
+        } else {
+            let _ = self.ensure_webview_window(provider, false, false);
         }
         if let Some(popup) = self
             .app
@@ -536,6 +729,7 @@ impl TauriWebSessionTransport {
     ) -> Result<WebAccountInfoDto, String> {
         // Cancel any active stream
         self.fail_active_request_auth_required(provider).await;
+        self.set_provider_ready(provider, false);
 
         // Destroy both main provider WebView and any OAuth popup
         if let Some(popup) = self
@@ -587,6 +781,7 @@ impl TauriWebSessionTransport {
             display_name: Some(provider.display_label().to_string()),
             last_verified_at: None,
         };
+        self.update_account_cache(&info);
         let dto = WebAccountInfoDto::from(info);
         let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
         Ok(dto)
@@ -601,7 +796,7 @@ impl TauriWebSessionTransport {
     ) {
         let tx_opt = {
             let streams = self.streams.lock().await;
-            streams.get(&request_id).cloned()
+            streams.get(&request_id).map(|entry| entry.tx.clone())
         };
         let Some(tx) = tx_opt else {
             return;
@@ -671,8 +866,10 @@ impl TauriWebSessionTransport {
                         let _ = popup.close();
                     }
                 }
+                self.set_provider_ready(provider, true);
             }
             "attention_needed" | "login_required" => {
+                self.set_provider_ready(provider, false);
                 let current = self.read_account_info(provider);
                 let has_active_request = {
                     let active = self.active_requests_by_provider.lock().await;
@@ -732,28 +929,92 @@ impl WebSessionTransport for TauriWebSessionTransport {
             });
         }
 
-        let win = self
-            .ensure_webview_window(provider, false, false)
+        // Guard single-in-flight per provider tab cleanly across transport callers.
+        let sem = Arc::clone(&self.provider_sync(provider).tab_sem);
+        let permit = tokio::time::timeout(Duration::from_secs(120), sem.acquire_owned())
+            .await
+            .map_err(|_| GatewayError::Timeout {
+                provider: provider.as_str().to_string(),
+                timeout_secs: 120,
+            })?
+            .map_err(|_| GatewayError::Api {
+                provider: provider.as_str().to_string(),
+                status: 500,
+                body: "WebView tab semaphore closed".to_string(),
+            })?;
+
+        let label = window_label_for_provider(provider);
+        let win = if let Some(existing) = self.app.get_webview_window(label) {
+            existing
+        } else {
+            let transport_clone = self.clone();
+            tokio::task::spawn_blocking(move || {
+                transport_clone.ensure_webview_window(provider, false, false)
+            })
+            .await
+            .map_err(|e| GatewayError::Api {
+                provider: provider.as_str().to_string(),
+                status: 500,
+                body: format!("Lỗi khởi tạo cửa sổ WebView: {e}"),
+            })?
             .map_err(|msg| GatewayError::Api {
                 provider: provider.as_str().to_string(),
                 status: 500,
                 body: msg,
-            })?;
+            })?
+        };
+
+        // Ensure the WebView bridge has loaded and signaled ready before evaluating JS,
+        // avoiding silent no-op win.eval calls that otherwise stall for 120s.
+        if let Err(msg) = self.wait_until_ready(provider, Duration::from_secs(15)).await {
+            let status = self.read_account_info(provider).status;
+            return Err(if status != WebProviderStatus::Connected {
+                GatewayError::AuthenticationRequired {
+                    provider: provider.as_str().to_string(),
+                    message: msg,
+                }
+            } else {
+                GatewayError::Timeout {
+                    provider: provider.as_str().to_string(),
+                    timeout_secs: 15,
+                }
+            });
+        }
 
         let (tx, rx) = mpsc::channel(128);
+        let tx_drop_watch = tx.clone();
         {
             let mut streams = self.streams.lock().await;
-            streams.insert(request_id.to_string(), tx);
+            streams.insert(
+                request_id.to_string(),
+                StreamEntry {
+                    tx,
+                    _permit: permit,
+                },
+            );
         }
         {
             let mut active = self.active_requests_by_provider.lock().await;
             active.insert(provider, request_id.to_string());
         }
 
+        // Release tab permit automatically if the consumer drops `rx` (e.g. on timeout/cancel).
+        let streams_for_drop = Arc::clone(&self.streams);
+        let active_for_drop = Arc::clone(&self.active_requests_by_provider);
+        let req_id_for_drop = request_id.to_string();
+        tauri::async_runtime::spawn(async move {
+            tx_drop_watch.closed().await;
+            let mut streams = streams_for_drop.lock().await;
+            if streams.remove(&req_id_for_drop).is_some() {
+                let mut active = active_for_drop.lock().await;
+                active.retain(|_, rid| rid != &req_id_for_drop);
+            }
+        });
+
         let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
         let prompt_json = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".to_string());
         let eval_script = format!(
-            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}); }}"
+            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}); }} else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{ window.__TAURI_INTERNALS__.invoke('on_web_stream_chunk', {{ requestId: {req_json}, delta: '', isDone: true, error: 'BRIDGE_NOT_READY' }}); }}"
         );
 
         if let Err(err) = win.eval(&eval_script) {

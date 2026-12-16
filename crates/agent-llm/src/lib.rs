@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_types::{LlmConfig, Message, MessageRole, ToolCall, ToolSpec};
@@ -192,12 +192,48 @@ fn is_local_url(base_url: &str) -> bool {
     lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
 }
 
+static REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LOCAL_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn build_pooled_http_client(is_local: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10));
+    if is_local {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|err| {
+        tracing::warn!(error = %err, is_local, "failed to build pooled reqwest client; falling back to default");
+        reqwest::Client::new()
+    })
+}
+
+/// Returns a process-wide pooled `reqwest::Client` with keep-alive, HTTP/2 ALPN,
+/// and `.no_proxy()` for local endpoints. Callers set per-request `.timeout(...)`.
+pub fn shared_http_client(is_local: bool) -> &'static reqwest::Client {
+    if is_local {
+        LOCAL_HTTP_CLIENT.get_or_init(|| build_pooled_http_client(true))
+    } else {
+        REMOTE_HTTP_CLIENT.get_or_init(|| build_pooled_http_client(false))
+    }
+}
+
+/// Returns the shared pooled `reqwest::Client` appropriate for `base_url`.
+pub fn shared_http_client_for_url(base_url: &str) -> &'static reqwest::Client {
+    shared_http_client(is_local_url(base_url))
+}
+
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
-fn is_retryable_reqwest(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
+fn is_retryable_reqwest(err: &reqwest::Error, request_timeout: Duration) -> bool {
+    // Do not retry long full-request timeouts (e.g., 120s), which would multiply into minutes.
+    err.is_connect()
+        || err.is_request()
+        || (err.is_timeout() && request_timeout <= Duration::from_secs(10))
 }
 
 fn retry_delay(attempt: usize, base_ms: u64, retry_after_secs: Option<u64>) -> Duration {
@@ -236,18 +272,20 @@ fn check_payload_size(payload: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn send_json_with_retry(
+async fn send_response_with_retry(
     client: &reqwest::Client,
     url: &str,
     api_key: Option<&str>,
     body_bytes: &[u8],
+    timeout: Duration,
     max_retries: usize,
     retry_base_ms: u64,
-) -> Result<String> {
+) -> Result<reqwest::Response> {
     let mut attempt = 0usize;
     loop {
         let mut builder = client
             .post(url)
+            .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body_bytes.to_vec());
         if let Some(key) = api_key {
@@ -257,11 +295,11 @@ async fn send_json_with_retry(
         match builder.send().await {
             Ok(resp) => {
                 let status = resp.status();
-                let retry_after = parse_retry_after(resp.headers());
-                let body = resp.text().await?;
                 if status.is_success() {
-                    return Ok(body);
+                    return Ok(resp);
                 }
+                let retry_after = parse_retry_after(resp.headers());
+                let body = resp.text().await.unwrap_or_default();
                 let code = status.as_u16();
                 if attempt < max_retries && is_retryable_status(code) {
                     let delay = retry_delay(attempt, retry_base_ms, retry_after);
@@ -279,7 +317,7 @@ async fn send_json_with_retry(
                 return Err(LlmError::Api { status: code, body });
             }
             Err(err) => {
-                if attempt < max_retries && is_retryable_reqwest(&err) {
+                if attempt < max_retries && is_retryable_reqwest(&err, timeout) {
                     let delay = retry_delay(attempt, retry_base_ms, None);
                     tracing::warn!(
                         url = %url,
@@ -298,8 +336,60 @@ async fn send_json_with_retry(
     }
 }
 
+async fn stream_response_lines(
+    mut resp: reqwest::Response,
+    mut on_line: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut line_buf = Vec::<u8>::new();
+    while let Some(chunk) = resp.chunk().await? {
+        line_buf.extend_from_slice(&chunk);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = line_buf[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_nl;
+            let raw = line_buf[consumed..line_end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&line_buf[consumed..line_end]);
+            let line = String::from_utf8_lossy(raw);
+            on_line(&line)?;
+            consumed = line_end + 1;
+        }
+        if consumed > 0 {
+            line_buf.drain(..consumed);
+        }
+    }
+    if !line_buf.is_empty() {
+        let raw = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
+        let line = String::from_utf8_lossy(raw);
+        on_line(&line)?;
+    }
+    Ok(())
+}
+
+async fn send_json_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    body_bytes: &[u8],
+    timeout: Duration,
+    max_retries: usize,
+    retry_base_ms: u64,
+) -> Result<String> {
+    let resp = send_response_with_retry(
+        client,
+        url,
+        api_key,
+        body_bytes,
+        timeout,
+        max_retries,
+        retry_base_ms,
+    )
+    .await?;
+    Ok(resp.text().await?)
+}
+
 pub struct OllamaProvider {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    timeout: Duration,
     base_url: String,
     model: String,
     api_key: Option<String>,
@@ -310,12 +400,12 @@ pub struct OllamaProvider {
 
 impl OllamaProvider {
     pub fn from_config(cfg: &LlmConfig, api_key: Option<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_secs))
-            .build()?;
+        let base_url = cfg.base_url.trim_end_matches('/').to_string();
+        let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             client,
-            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
+            base_url,
             model: cfg.model.clone(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -371,10 +461,11 @@ impl LlmProvider for OllamaProvider {
         );
         let body_bytes = check_payload_size(&payload)?;
         let body = send_json_with_retry(
-            &self.client,
+            self.client,
             &url,
             self.api_key.as_deref(),
             &body_bytes,
+            self.timeout,
             self.max_retries,
             self.retry_base_ms,
         )
@@ -388,6 +479,15 @@ impl LlmProvider for OllamaProvider {
         req: ChatRequest,
         on_chunk: Option<StreamChunkCallback>,
     ) -> Result<ChatResponse> {
+        let (resp, _) = self.chat_stream_with_meta(req, on_chunk).await?;
+        Ok(resp)
+    }
+
+    async fn chat_stream_with_meta(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> Result<(ChatResponse, Option<String>)> {
         if self.requires_api_key() && self.api_key.is_none() {
             return Err(LlmError::MissingApiKey);
         }
@@ -401,27 +501,38 @@ impl LlmProvider for OllamaProvider {
         );
         payload["stream"] = Value::Bool(true);
         let body_bytes = check_payload_size(&payload)?;
-        let body = send_json_with_retry(
-            &self.client,
+        let resp = send_response_with_retry(
+            self.client,
             &url,
             self.api_key.as_deref(),
             &body_bytes,
+            self.timeout,
             self.max_retries,
             self.retry_base_ms,
         )
         .await?;
 
-        if body.trim_start().starts_with('{') && body.lines().count() <= 1 {
-            let resp = parse_ollama_response(&body)?;
+        let is_single_json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+        if is_single_json {
+            let body = resp.text().await?;
+            let parsed = parse_ollama_response(&body)?;
             if let Some(cb) = on_chunk
-                && !resp.content.is_empty()
+                && !parsed.content.is_empty()
             {
-                cb(&resp.content);
+                cb(&parsed.content);
             }
-            return Ok(resp);
+            return Ok((parsed, None));
         }
 
-        parse_ollama_ndjson_stream(&body, on_chunk.as_deref())
+        let mut acc = OllamaStreamAccumulator::default();
+        stream_response_lines(resp, |line| acc.process_line(line, on_chunk.as_deref())).await?;
+
+        Ok(acc.finalize())
     }
 }
 
@@ -571,14 +682,17 @@ pub fn build_ollama_payload_with_options(
 
 #[derive(Debug, Deserialize)]
 struct OllamaRawResponse {
+    #[serde(default)]
     message: OllamaRawMessage,
+    #[serde(default)]
+    done_reason: Option<String>,
     #[serde(default)]
     prompt_eval_count: Option<u64>,
     #[serde(default)]
     eval_count: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct OllamaRawMessage {
     #[serde(default)]
     content: String,
@@ -586,6 +700,8 @@ struct OllamaRawMessage {
     thinking: String,
     #[serde(default)]
     reasoning: String,
+    #[serde(default)]
+    reasoning_content: String,
     #[serde(default)]
     tool_calls: Vec<OllamaRawToolCall>,
 }
@@ -802,77 +918,319 @@ pub fn parse_ollama_response(raw_json: &str) -> Result<ChatResponse> {
     })
 }
 
-fn parse_ollama_ndjson_stream(
-    ndjson: &str,
-    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
-) -> Result<ChatResponse> {
-    let mut full_content = String::new();
-    let mut full_thinking = String::new();
-    let mut full_reasoning = String::new();
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
-    let mut prompt_tokens = 0u64;
-    let mut completion_tokens = 0u64;
+#[derive(Default)]
+struct OllamaStreamAccumulator {
+    full_content: String,
+    full_thinking: String,
+    full_reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    finish_reason: Option<String>,
+}
 
-    for line in ndjson.lines() {
+impl OllamaStreamAccumulator {
+    fn process_line(
+        &mut self,
+        line: &str,
+        on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<()> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return Ok(());
         }
         let chunk: OllamaRawResponse = serde_json::from_str(trimmed)?;
         if !chunk.message.content.is_empty() {
             if let Some(cb) = on_chunk {
                 cb(&chunk.message.content);
             }
-            full_content.push_str(&chunk.message.content);
+            self.full_content.push_str(&chunk.message.content);
         }
         if !chunk.message.thinking.is_empty() {
-            full_thinking.push_str(&chunk.message.thinking);
+            self.full_thinking.push_str(&chunk.message.thinking);
         }
         if !chunk.message.reasoning.is_empty() {
-            full_reasoning.push_str(&chunk.message.reasoning);
+            self.full_reasoning.push_str(&chunk.message.reasoning);
+        }
+        if !chunk.message.reasoning_content.is_empty() {
+            self.full_reasoning.push_str(&chunk.message.reasoning_content);
         }
         for tc in chunk.message.tool_calls {
-            tool_calls.push(ToolCall {
+            self.tool_calls.push(ToolCall {
                 id: tc.id,
                 name: tc.function.name,
                 arguments: normalize_tool_arguments(tc.function.arguments),
             });
         }
+        if let Some(reason) = chunk.done_reason
+            && !reason.is_empty()
+        {
+            self.finish_reason = Some(reason);
+        }
         if let Some(pt) = chunk.prompt_eval_count {
-            prompt_tokens = pt;
+            self.prompt_tokens = pt;
         }
         if let Some(ct) = chunk.eval_count {
-            completion_tokens = ct;
+            self.completion_tokens = ct;
         }
+        Ok(())
     }
 
-    if tool_calls.is_empty() {
-        let (stripped, inline_tcs) = extract_inline_tool_calls(&full_content);
-        if !inline_tcs.is_empty() {
-            full_content = stripped;
-            tool_calls = inline_tcs;
+    fn finalize(mut self) -> (ChatResponse, Option<String>) {
+        if self.tool_calls.is_empty() {
+            let (stripped, inline_tcs) = extract_inline_tool_calls(&self.full_content);
+            if !inline_tcs.is_empty() {
+                self.full_content = stripped;
+                self.tool_calls = inline_tcs;
+            }
         }
-    }
-    recover_tool_calls_from_reasoning(
-        &mut tool_calls,
-        &full_content,
-        &full_thinking,
-        &full_reasoning,
-    );
+        recover_tool_calls_from_reasoning(
+            &mut self.tool_calls,
+            &self.full_content,
+            &self.full_thinking,
+            &self.full_reasoning,
+        );
 
-    Ok(ChatResponse {
-        content: full_content,
-        tool_calls,
-        usage: TokenUsage {
-            prompt_tokens,
-            completion_tokens,
-        },
-    })
+        (
+            ChatResponse {
+                content: self.full_content,
+                tool_calls: self.tool_calls,
+                usage: TokenUsage {
+                    prompt_tokens: self.prompt_tokens,
+                    completion_tokens: self.completion_tokens,
+                },
+            },
+            self.finish_reason,
+        )
+    }
+}
+
+#[cfg(test)]
+fn parse_ollama_ndjson_stream(
+    ndjson: &str,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<ChatResponse> {
+    let mut acc = OllamaStreamAccumulator::default();
+    for line in ndjson.lines() {
+        acc.process_line(line, on_chunk)?;
+    }
+    Ok(acc.finalize().0)
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiStreamChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiRawUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChoice {
+    #[serde(default)]
+    delta: Option<OpenAiStreamDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiStreamToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamToolCallDelta {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<OpenAiStreamFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct OpenAiStreamToolCallAcc {
+    id: Option<String>,
+    name: String,
+    arguments_buf: String,
+}
+
+#[derive(Default)]
+struct OpenAiStreamAccumulator {
+    content: String,
+    thinking: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, OpenAiStreamToolCallAcc>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    finish_reason: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl OpenAiStreamAccumulator {
+    fn process_sse_line(
+        &mut self,
+        line: &str,
+        on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<()> {
+        if line.is_empty() {
+            return self.flush_event(on_chunk);
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        if field == "data" {
+            self.data_lines.push(value.to_string());
+        }
+        Ok(())
+    }
+
+    fn flush_event(
+        &mut self,
+        on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<()> {
+        if self.data_lines.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.data_lines).join("\n");
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+
+        let chunk: OpenAiStreamChunk = serde_json::from_str(trimmed)?;
+        if let Some(choice) = chunk.choices.into_iter().next() {
+            if let Some(reason) = choice.finish_reason
+                && !reason.is_empty()
+            {
+                self.finish_reason = Some(reason);
+            }
+            if let Some(delta) = choice.delta {
+                if let Some(text) = delta.content
+                    && !text.is_empty()
+                {
+                    if let Some(cb) = on_chunk {
+                        cb(&text);
+                    }
+                    self.content.push_str(&text);
+                }
+                if let Some(rc) = delta.reasoning_content
+                    && !rc.is_empty()
+                {
+                    self.thinking.push_str(&rc);
+                }
+                if let Some(t) = delta.thinking
+                    && !t.is_empty()
+                {
+                    self.thinking.push_str(&t);
+                }
+                if let Some(r) = delta.reasoning
+                    && !r.is_empty()
+                {
+                    self.reasoning.push_str(&r);
+                }
+                for tc in delta.tool_calls {
+                    let index = tc.index.unwrap_or(0);
+                    let entry = self.tool_calls.entry(index).or_default();
+                    if let Some(id) = tc.id
+                        && !id.is_empty()
+                    {
+                        entry.id = Some(id);
+                    }
+                    if let Some(fn_delta) = tc.function {
+                        if let Some(name) = fn_delta.name
+                            && !name.is_empty()
+                        {
+                            entry.name.push_str(&name);
+                        }
+                        if let Some(args) = fn_delta.arguments
+                            && !args.is_empty()
+                        {
+                            entry.arguments_buf.push_str(&args);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(u) = chunk.usage {
+            if let Some(pt) = u.prompt_tokens {
+                self.prompt_tokens = pt;
+            }
+            if let Some(ct) = u.completion_tokens {
+                self.completion_tokens = ct;
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        mut self,
+        on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<(ChatResponse, Option<String>)> {
+        self.flush_event(on_chunk)?;
+        let mut tool_calls: Vec<ToolCall> = self
+            .tool_calls
+            .into_values()
+            .filter(|acc| !acc.name.is_empty())
+            .map(|acc| ToolCall {
+                id: acc.id,
+                name: acc.name,
+                arguments: normalize_tool_arguments(Value::String(acc.arguments_buf)),
+            })
+            .collect();
+        let mut content = self.content;
+        if tool_calls.is_empty() {
+            let (stripped, inline_tcs) = extract_inline_tool_calls(&content);
+            if !inline_tcs.is_empty() {
+                content = stripped;
+                tool_calls = inline_tcs;
+            }
+        }
+        recover_tool_calls_from_reasoning(
+            &mut tool_calls,
+            &content,
+            &self.thinking,
+            &self.reasoning,
+        );
+        Ok((
+            ChatResponse {
+                content,
+                tool_calls,
+                usage: TokenUsage {
+                    prompt_tokens: self.prompt_tokens,
+                    completion_tokens: self.completion_tokens,
+                },
+            },
+            self.finish_reason,
+        ))
+    }
 }
 
 /// OpenAI-compatible `/v1/chat/completions` provider (supports OpenAI, OpenRouter, vLLM, LM Studio, llama.cpp).
 pub struct OpenAiCompatibleProvider {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    timeout: Duration,
     base_url: String,
     model: String,
     api_key: Option<String>,
@@ -884,12 +1242,12 @@ pub struct OpenAiCompatibleProvider {
 
 impl OpenAiCompatibleProvider {
     pub fn from_config(cfg: &LlmConfig, api_key: Option<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_secs))
-            .build()?;
+        let base_url = cfg.base_url.trim_end_matches('/').to_string();
+        let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             client,
-            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
+            base_url,
             model: cfg.model.clone(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             provider_label: cfg.provider.clone(),
@@ -943,16 +1301,82 @@ impl LlmProvider for OpenAiCompatibleProvider {
         );
         let body_bytes = check_payload_size(&payload)?;
         let body = send_json_with_retry(
-            &self.client,
+            self.client,
             &url,
             self.api_key.as_deref(),
             &body_bytes,
+            self.timeout,
             self.max_retries,
             self.retry_base_ms,
         )
         .await?;
 
         parse_openai_response(&body)
+    }
+
+    async fn chat_stream(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> Result<ChatResponse> {
+        let (resp, _) = self.chat_stream_with_meta(req, on_chunk).await?;
+        Ok(resp)
+    }
+
+    async fn chat_stream_with_meta(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> Result<(ChatResponse, Option<String>)> {
+        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+            return Err(LlmError::MissingProviderApiKey(self.provider_label.clone()));
+        }
+
+        let url = self.endpoint_url();
+        let mut payload = build_openai_payload_with_options(
+            &self.model,
+            &req.messages,
+            &req.tools,
+            self.max_output_tokens,
+        );
+        payload["stream"] = Value::Bool(true);
+        payload["stream_options"] = json!({ "include_usage": true });
+        let body_bytes = check_payload_size(&payload)?;
+        let resp = send_response_with_retry(
+            self.client,
+            &url,
+            self.api_key.as_deref(),
+            &body_bytes,
+            self.timeout,
+            self.max_retries,
+            self.retry_base_ms,
+        )
+        .await?;
+
+        let is_plain_json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let lower = ct.to_ascii_lowercase();
+                lower.contains("application/json") && !lower.contains("text/event-stream")
+            });
+
+        if is_plain_json {
+            let body = resp.text().await?;
+            let parsed = parse_openai_response(&body)?;
+            if let Some(cb) = on_chunk
+                && !parsed.content.is_empty()
+            {
+                cb(&parsed.content);
+            }
+            return Ok((parsed, None));
+        }
+
+        let mut acc = OpenAiStreamAccumulator::default();
+        stream_response_lines(resp, |line| acc.process_sse_line(line, on_chunk.as_deref())).await?;
+
+        acc.finalize(on_chunk.as_deref())
     }
 }
 
@@ -2043,14 +2467,11 @@ pub async fn probe_ollama_model_capabilities(
         return fallback();
     }
 
-    let Ok(client) = reqwest::Client::builder()
+    let client = shared_http_client_for_url(base);
+    let mut req = client
+        .post(&url)
         .timeout(Duration::from_secs(8))
-        .build()
-    else {
-        return fallback();
-    };
-
-    let mut req = client.post(&url).json(&json!({ "model": model_trimmed }));
+        .json(&json!({ "model": model_trimmed }));
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.bearer_auth(key);
     }
@@ -2775,5 +3196,135 @@ mod tests {
         assert_eq!(asst_id_1, "call_1_1");
         assert_eq!(tool_id_0, asst_id_0);
         assert_eq!(tool_id_1, asst_id_1);
+    }
+
+    #[tokio::test]
+    async fn ollama_and_openai_compatible_stream_chunks_incrementally() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1) Ollama NDJSON incremental streaming: first chunk arrives before second is flushed
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_continue, rx_continue) = tokio::sync::oneshot::channel::<()>();
+        let (tx_first_chunk, rx_first_chunk) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            let line1 = "{\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"done\":false}\n";
+            let f1 = format!("{:X}\r\n{}\r\n", line1.len(), line1);
+            sock.write_all(f1.as_bytes()).await.unwrap();
+            let _ = rx_continue.await;
+            let line2 = "{\"message\":{\"role\":\"assistant\",\"content\":\"world\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":7,\"eval_count\":2}\n";
+            let f2 = format!("{:X}\r\n{}\r\n0\r\n\r\n", line2.len(), line2);
+            sock.write_all(f2.as_bytes()).await.unwrap();
+        });
+
+        let cfg = LlmConfig {
+            provider: "ollama".to_string(),
+            base_url: format!("http://{addr}"),
+            model: "qwen3:8b".to_string(),
+            timeout_secs: 5,
+            models: Vec::new(),
+            fast_model: None,
+        };
+        let ollama = OllamaProvider::from_config(&cfg, None).unwrap();
+        let chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let chunks_cb = Arc::clone(&chunks);
+        let first_tx = Arc::new(Mutex::new(Some(tx_first_chunk)));
+        let cb: StreamChunkCallback = Arc::new(move |s| {
+            chunks_cb.lock().unwrap().push(s.to_string());
+            if let Some(tx) = first_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        });
+
+        let handle = tokio::spawn(async move {
+            ollama
+                .chat_stream_with_meta(
+                    ChatRequest {
+                        messages: vec![Message::user("hi")],
+                        tools: Vec::new(),
+                    },
+                    Some(cb),
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), rx_first_chunk)
+            .await
+            .expect("first NDJSON chunk must arrive before stream closes")
+            .unwrap();
+        let _ = tx_continue.send(());
+
+        let (resp, finish) = handle.await.unwrap().unwrap();
+        server.await.unwrap();
+        assert_eq!(resp.content, "Hello world");
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert_eq!(resp.usage.prompt_tokens, 7);
+        assert_eq!(resp.usage.completion_tokens, 2);
+        assert_eq!(*chunks.lock().unwrap(), vec!["Hello ", "world"]);
+
+        // 2) OpenAiCompatibleProvider SSE incremental streaming with tool calls + usage
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            let events = [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"function\":{\"name\":\"file__read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8}}\n\n",
+                "data: [DONE]\n\n",
+            ];
+            for ev in events {
+                let frame = format!("{:X}\r\n{}\r\n", ev.len(), ev);
+                sock.write_all(frame.as_bytes()).await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let cfg2 = LlmConfig {
+            provider: "openai".to_string(),
+            base_url: format!("http://{addr2}"),
+            model: "gpt-4o-mini".to_string(),
+            timeout_secs: 5,
+            models: Vec::new(),
+            fast_model: None,
+        };
+        let openai = OpenAiCompatibleProvider::from_config(&cfg2, Some("sk-test".into())).unwrap();
+        let oai_chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let oai_cb_ref = Arc::clone(&oai_chunks);
+        let oai_cb: StreamChunkCallback = Arc::new(move |s| {
+            oai_cb_ref.lock().unwrap().push(s.to_string());
+        });
+        let (oai_resp, oai_finish) = openai
+            .chat_stream_with_meta(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: Vec::new(),
+                },
+                Some(oai_cb),
+            )
+            .await
+            .unwrap();
+        server2.await.unwrap();
+        assert_eq!(oai_resp.content, "Hi ");
+        assert_eq!(oai_finish.as_deref(), Some("tool_calls"));
+        assert_eq!(oai_resp.tool_calls.len(), 1);
+        assert_eq!(oai_resp.tool_calls[0].id.as_deref(), Some("call_9"));
+        assert_eq!(oai_resp.tool_calls[0].name, "file__read");
+        assert_eq!(oai_resp.tool_calls[0].arguments["path"], "a.txt");
+        assert_eq!(oai_resp.usage.prompt_tokens, 20);
+        assert_eq!(oai_resp.usage.completion_tokens, 8);
+        assert_eq!(*oai_chunks.lock().unwrap(), vec!["Hi "]);
     }
 }

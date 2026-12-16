@@ -60,16 +60,54 @@
     lastCumulativeText: "",
     lastReportedStatus: null,
     streamCompletedForRequest: false,
+    hasSentMessageInTab: false,
+    pendingDelta: "",
+    flushTimer: null,
+    ipcChain: Promise.resolve(),
   };
 
-  function emitChunk(requestId, delta, isDone, error) {
-    if (!requestId) return;
-    tauriInvoke("on_web_stream_chunk", {
+  function enqueueInvokeChunk(requestId, delta, isDone, error) {
+    const payload = {
       requestId: String(requestId),
       delta: delta || "",
       isDone: Boolean(isDone),
       error: error ? String(error) : null,
-    });
+    };
+    state.ipcChain = state.ipcChain
+      .then(() => tauriInvoke("on_web_stream_chunk", payload))
+      .catch(() => {});
+  }
+
+  function flushChunkBuffer(requestId, isDone, error) {
+    if (state.flushTimer) {
+      clearTimeout(state.flushTimer);
+      state.flushTimer = null;
+    }
+    const delta = state.pendingDelta;
+    state.pendingDelta = "";
+    if (!delta && !isDone && !error) return;
+    enqueueInvokeChunk(requestId, delta, isDone, error);
+  }
+
+  function emitChunk(requestId, delta, isDone, error) {
+    if (!requestId) return;
+    const reqId = String(requestId);
+    if (delta) {
+      state.pendingDelta += delta;
+    }
+    if (isDone || error) {
+      flushChunkBuffer(reqId, isDone, error);
+      if (state.activeRequestId === reqId) {
+        state.activeRequestId = null;
+      }
+      return;
+    }
+    if (!state.flushTimer) {
+      state.flushTimer = setTimeout(() => {
+        state.flushTimer = null;
+        flushChunkBuffer(reqId, false, null);
+      }, 20);
+    }
   }
 
   function emitBridgeEvent(eventName, detail) {
@@ -92,9 +130,14 @@
   }
 
   function computeCumulativeDelta(fullText) {
-    if (typeof fullText !== "string") return "";
+    if (typeof fullText !== "string" || !fullText) return "";
     const prev = state.lastCumulativeText || "";
-    if (fullText.length <= prev.length && prev.startsWith(fullText)) {
+    if (fullText === prev) return "";
+    if (!prev) {
+      state.lastCumulativeText = fullText;
+      return fullText;
+    }
+    if (fullText.length < prev.length && prev.startsWith(fullText)) {
       return "";
     }
     if (fullText.startsWith(prev)) {
@@ -338,8 +381,55 @@
     return rect.width > 0 && rect.height > 0;
   }
 
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  function waitForCondition(predicate, timeoutMs, observerOpts) {
+    try {
+      const immediate = predicate();
+      if (immediate) return Promise.resolve(immediate);
+    } catch (_) {}
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let observer = null;
+      let timer = null;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (observer) {
+          try {
+            observer.disconnect();
+          } catch (_) {}
+        }
+        if (timer) clearTimeout(timer);
+        resolve(val || null);
+      };
+      const check = () => {
+        try {
+          const hit = predicate();
+          if (hit) finish(hit);
+        } catch (_) {}
+      };
+      try {
+        const root = document.body || document.documentElement;
+        if (root && typeof MutationObserver === "function") {
+          observer = new MutationObserver(check);
+          observer.observe(
+            root,
+            observerOpts || { childList: true, subtree: true, attributes: true }
+          );
+        }
+      } catch (_) {}
+      queueMicrotask(check);
+      timer = setTimeout(() => finish(null), Math.max(0, timeoutMs || 0));
+    });
+  }
+
+  function isFreshChatUrl() {
+    try {
+      const p = window.location.pathname || "/";
+      return p === "/" || p === "/new" || p === "/app" || /^\/u\/\d+\/app\/?$/.test(p);
+    } catch (_) {
+      return false;
+    }
   }
 
   function setInputText(el, text) {
@@ -404,7 +494,33 @@
       inputEl.dispatchEvent(dropEvent);
     } catch (_) {}
 
-    await sleep(600);
+    await waitForCondition(
+      () => {
+        if (
+          queryFirst([
+            "button[aria-label*='Remove']",
+            "[data-testid*='attachment']",
+            ".file-attachment",
+          ])
+        ) {
+          return true;
+        }
+        const btn = queryFirst(adapter.sendButtonSelectors);
+        return (
+          btn &&
+          isVisible(btn) &&
+          !btn.disabled &&
+          btn.getAttribute("aria-disabled") !== "true"
+        );
+      },
+      450,
+      {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["disabled", "aria-disabled", "class"],
+      }
+    );
     setInputText(
       inputEl,
       "Please read the attached context.txt file and respond strictly following all instructions inside it."
@@ -413,27 +529,54 @@
 
   async function sendPrompt(requestId, promptText, isNewChat) {
     const adapter = getAdapter();
+    if (state.flushTimer) {
+      clearTimeout(state.flushTimer);
+      state.flushTimer = null;
+    }
+    state.pendingDelta = "";
     state.activeRequestId = String(requestId);
     state.lastCumulativeText = "";
     state.streamCompletedForRequest = false;
 
     try {
-      if (isNewChat) {
+      if (isNewChat && (state.hasSentMessageInTab || !isFreshChatUrl())) {
         const newChatBtn = queryFirst(adapter.newChatSelectors);
         if (newChatBtn && isVisible(newChatBtn)) {
+          const prevHref = window.location.href;
+          const prevInput = queryFirst(adapter.inputSelectors);
+          const hadNonFreshUrl = !isFreshChatUrl();
           newChatBtn.click();
-          await sleep(700);
+          await waitForCondition(
+            () => {
+              const el = queryFirst(adapter.inputSelectors);
+              if (!el || !isVisible(el)) return null;
+              if (window.location.href !== prevHref || el !== prevInput) {
+                return el;
+              }
+              return null;
+            },
+            hadNonFreshUrl ? 800 : 180,
+            { childList: true, subtree: true }
+          );
         }
       }
 
-      let inputEl = null;
-      for (let attempt = 0; attempt < 20; attempt++) {
-        inputEl = queryFirst(adapter.inputSelectors);
-        if (inputEl && isVisible(inputEl)) break;
-        await sleep(250);
-      }
+      const inputEl = await waitForCondition(
+        () => {
+          const el = queryFirst(adapter.inputSelectors);
+          return el && isVisible(el) ? el : null;
+        },
+        8000,
+        {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["style", "class", "hidden"],
+        }
+      );
 
       if (!inputEl) {
+        state.lastReportedStatus = "attention_needed";
         emitBridgeEvent("attention_needed", "Chat input box not found");
         emitChunk(requestId, "", true, "AUTH_REQUIRED: Chat input box not found");
         return false;
@@ -446,18 +589,29 @@
         setInputText(inputEl, String(promptText || ""));
       }
 
-      await sleep(250);
-
-      let sendBtn = null;
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const candidate = queryFirst(adapter.sendButtonSelectors);
-        if (candidate && isVisible(candidate) && !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true") {
-          sendBtn = candidate;
-          break;
+      const sendBtn = await waitForCondition(
+        () => {
+          const candidate = queryFirst(adapter.sendButtonSelectors);
+          if (
+            candidate &&
+            isVisible(candidate) &&
+            !candidate.disabled &&
+            candidate.getAttribute("aria-disabled") !== "true"
+          ) {
+            return candidate;
+          }
+          return null;
+        },
+        1200,
+        {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["disabled", "aria-disabled", "class"],
         }
-        await sleep(150);
-      }
+      );
 
+      state.hasSentMessageInTab = true;
       if (sendBtn) {
         sendBtn.click();
       } else {
@@ -480,25 +634,34 @@
     }
   }
 
-  function detectPageState() {
+  function detectPageState(force) {
     const adapter = getAdapter();
     const href = String(window.location.href || "");
 
-    // Check Cloudflare Turnstile / CAPTCHA first
+    // Fast string URL check before any DOM queries/reflows
+    const onLoginUrl = (adapter.loginUrlPatterns || []).some((p) => p && href.includes(p));
+    if (onLoginUrl) {
+      if (force || state.lastReportedStatus !== "login_required") {
+        state.lastReportedStatus = "login_required";
+        emitBridgeEvent("login_required", "Login page detected: " + href);
+      }
+      return;
+    }
+
+    // Check Cloudflare Turnstile / CAPTCHA
     const captchaEl = queryFirst(adapter.captchaSelectors);
     if (captchaEl) {
-      if (state.lastReportedStatus !== "attention_needed") {
+      if (force || state.lastReportedStatus !== "attention_needed") {
         state.lastReportedStatus = "attention_needed";
         emitBridgeEvent("attention_needed", "CAPTCHA or Cloudflare verification detected");
       }
       return;
     }
 
-    // Check login URL patterns or explicit login DOM elements
-    const onLoginUrl = (adapter.loginUrlPatterns || []).some((p) => p && href.includes(p));
+    // Check explicit login DOM elements
     const loginDomEl = queryFirst(adapter.loginDomSelectors);
-    if (onLoginUrl || (loginDomEl && isVisible(loginDomEl))) {
-      if (state.lastReportedStatus !== "login_required") {
+    if (loginDomEl && isVisible(loginDomEl)) {
+      if (force || state.lastReportedStatus !== "login_required") {
         state.lastReportedStatus = "login_required";
         emitBridgeEvent("login_required", "Login page detected: " + href);
       }
@@ -508,7 +671,7 @@
     // Check if chat input box is ready
     const inputEl = queryFirst(adapter.inputSelectors);
     if (inputEl && isVisible(inputEl)) {
-      if (state.lastReportedStatus !== "ready") {
+      if (force || state.lastReportedStatus !== "ready") {
         state.lastReportedStatus = "ready";
         emitBridgeEvent("ready", href);
       }
@@ -518,9 +681,12 @@
   function startDomWatcher() {
     let debounceTimer = null;
     const scheduleDetect = () => {
+      // Pause DOM layout checks (getComputedStyle/getBoundingClientRect) while streaming
+      if (state.activeRequestId !== null) return;
       if (debounceTimer) return;
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
+        if (state.activeRequestId !== null) return;
         try {
           detectPageState();
         } catch (_) {}
@@ -538,10 +704,11 @@
       }
     } catch (_) {}
     setInterval(() => {
+      if (state.activeRequestId !== null) return;
       try {
         detectPageState();
       } catch (_) {}
-    }, 2000);
+    }, 5000);
   }
 
   if (document.readyState === "loading") {

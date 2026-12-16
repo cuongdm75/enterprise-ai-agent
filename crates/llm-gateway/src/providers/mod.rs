@@ -4,15 +4,20 @@ pub mod local_bridge;
 pub mod openai;
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_llm::ChatRequest;
 use async_trait::async_trait;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayRequestOptions, GatewayResult,
     NormalizedChatResponse, ProviderKind, RetryPolicy, StreamEvent, StreamEventCallback,
+    UsageStats,
 };
 
 pub use anthropic::AnthropicProvider;
@@ -51,11 +56,22 @@ pub trait GatewayBackend: Send + Sync {
     }
 }
 
-pub(crate) fn build_http_client(timeout_secs: u64) -> GatewayResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(1)))
-        .build()
-        .map_err(GatewayError::from)
+pub(crate) const DEFAULT_EMBED_CONCURRENCY: usize = 4;
+
+tokio::task_local! {
+    static HAS_HEALTHY_FALLBACK: bool;
+}
+
+pub(crate) async fn scope_healthy_fallback<F: Future>(has_more: bool, fut: F) -> F::Output {
+    HAS_HEALTHY_FALLBACK.scope(has_more, fut).await
+}
+
+pub(crate) fn has_healthy_fallback() -> bool {
+    HAS_HEALTHY_FALLBACK.try_with(|v| *v).unwrap_or(false)
+}
+
+pub(crate) fn shared_http_client_for_url(base_url: &str) -> &'static reqwest::Client {
+    agent_llm::shared_http_client_for_url(base_url)
 }
 
 pub(crate) fn apply_extra_headers(
@@ -131,8 +147,10 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
-fn is_retryable_reqwest(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
+fn is_retryable_reqwest(err: &reqwest::Error, timeout: Duration) -> bool {
+    err.is_connect()
+        || err.is_request()
+        || (err.is_timeout() && timeout <= Duration::from_secs(10))
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
@@ -169,8 +187,10 @@ pub(crate) async fn send_request_with_retry(
     url: &str,
     headers: &HeaderMap,
     body_bytes: &[u8],
+    timeout: Duration,
     retry: &RetryPolicy,
 ) -> GatewayResult<reqwest::Response> {
+    let fast_failover = has_healthy_fallback();
     let mut attempt = 0usize;
     loop {
         let mut req_headers = headers.clone();
@@ -180,6 +200,7 @@ pub(crate) async fn send_request_with_retry(
 
         let builder = client
             .post(url)
+            .timeout(timeout)
             .headers(req_headers)
             .body(body_bytes.to_vec());
 
@@ -192,7 +213,7 @@ pub(crate) async fn send_request_with_retry(
                 let code = status.as_u16();
                 let retry_after = parse_retry_after(resp.headers());
                 let body = resp.text().await.unwrap_or_default();
-                if attempt < retry.max_retries && is_retryable_status(code) {
+                if !fast_failover && attempt < retry.max_retries && is_retryable_status(code) {
                     let delay = retry_delay(attempt, retry, retry_after);
                     tracing::warn!(
                         provider = %provider_id,
@@ -206,6 +227,14 @@ pub(crate) async fn send_request_with_retry(
                     attempt += 1;
                     continue;
                 }
+                if fast_failover && is_retryable_status(code) {
+                    tracing::warn!(
+                        provider = %provider_id,
+                        url = %url,
+                        status = code,
+                        "fast-failing over to healthy fallback route"
+                    );
+                }
                 return Err(GatewayError::Api {
                     provider: provider_id.to_string(),
                     status: code,
@@ -213,7 +242,7 @@ pub(crate) async fn send_request_with_retry(
                 });
             }
             Err(err) => {
-                if attempt < retry.max_retries && is_retryable_reqwest(&err) {
+                if !fast_failover && attempt < retry.max_retries && is_retryable_reqwest(&err, timeout) {
                     let delay = retry_delay(attempt, retry, None);
                     tracing::warn!(
                         provider = %provider_id,
@@ -227,8 +256,106 @@ pub(crate) async fn send_request_with_retry(
                     attempt += 1;
                     continue;
                 }
+                if fast_failover && (err.is_timeout() || err.is_connect() || err.is_request()) {
+                    tracing::warn!(
+                        provider = %provider_id,
+                        url = %url,
+                        error = %err,
+                        "fast-failing over transport/timeout error to healthy fallback route"
+                    );
+                }
                 return Err(GatewayError::Http(err));
             }
         }
     }
+}
+
+pub(crate) async fn embed_chunks_concurrently<F, Fut>(
+    inputs: &[String],
+    chunk_size: usize,
+    concurrency: usize,
+    fallback_model: &str,
+    default_dim: usize,
+    make_fut: F,
+) -> GatewayResult<EmbeddingResponse>
+where
+    F: Fn(Vec<String>) -> Fut + Send + Sync,
+    Fut: Future<Output = GatewayResult<EmbeddingResponse>> + Send + 'static,
+{
+    let chunks: Vec<Vec<String>> = inputs
+        .chunks(chunk_size.max(1))
+        .map(|c| c.to_vec())
+        .collect();
+    if chunks.len() <= 1 {
+        return match chunks.into_iter().next() {
+            Some(single) => make_fut(single).await,
+            None => Ok(EmbeddingResponse {
+                embeddings: Vec::new(),
+                dim: default_dim,
+                model: fallback_model.to_string(),
+                usage: UsageStats::default(),
+            }),
+        };
+    }
+
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut join_set = JoinSet::new();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let sem_ref = Arc::clone(&sem);
+        let fut = make_fut(chunk);
+        join_set.spawn(async move {
+            let _permit = sem_ref.acquire_owned().await.map_err(|_| {
+                GatewayError::InvalidConfig("embedding semaphore closed".to_string())
+            })?;
+            let res = fut.await?;
+            Ok::<(usize, EmbeddingResponse), GatewayError>((idx, res))
+        });
+    }
+
+    let mut ordered: Vec<(usize, EmbeddingResponse)> = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(pair)) => ordered.push(pair),
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                return Err(err);
+            }
+            Err(join_err) => {
+                join_set.abort_all();
+                return Err(GatewayError::InvalidConfig(format!(
+                    "embedding batch worker failed: {join_err}"
+                )));
+            }
+        }
+    }
+
+    ordered.sort_by_key(|(idx, _)| *idx);
+
+    let mut all_embeddings = Vec::with_capacity(inputs.len());
+    let mut total_usage = UsageStats::default();
+    let mut resolved_model = fallback_model.to_string();
+    let mut resolved_dim = default_dim;
+
+    for (_, parsed) in ordered {
+        if resolved_dim == 0 {
+            resolved_dim = parsed.dim;
+        }
+        if !parsed.model.is_empty() {
+            resolved_model = parsed.model;
+        }
+        total_usage.prompt_tokens = total_usage
+            .prompt_tokens
+            .saturating_add(parsed.usage.prompt_tokens);
+        total_usage.completion_tokens = total_usage
+            .completion_tokens
+            .saturating_add(parsed.usage.completion_tokens);
+        all_embeddings.extend(parsed.embeddings);
+    }
+
+    Ok(EmbeddingResponse {
+        embeddings: all_embeddings,
+        dim: resolved_dim,
+        model: resolved_model,
+        usage: total_usage,
+    })
 }

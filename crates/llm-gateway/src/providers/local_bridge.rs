@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_llm::{
     ChatRequest, LlmProvider, StreamChunkCallback, build_ollama_payload_with_options,
@@ -22,8 +22,9 @@ use crate::providers::openai::{
     parse_openai_embeddings_response, parse_openai_response,
 };
 use crate::providers::{
-    GatewayBackend, apply_extra_headers, build_http_client, emit_normalized_fallback_events,
-    resolve_effective_max_output_tokens, resolve_effective_model, send_request_with_retry,
+    DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
+    emit_normalized_fallback_events, resolve_effective_max_output_tokens, resolve_effective_model,
+    send_request_with_retry, shared_http_client_for_url,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
@@ -54,12 +55,13 @@ impl fmt::Debug for LocalBridgeProtocol {
 pub struct LocalBridgeProvider {
     id: String,
     kind: ProviderKind,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    timeout: Duration,
     base_url: String,
     model: String,
-    api_key: Option<String>,
     max_output_tokens: Option<u64>,
-    extra_headers: BTreeMap<String, String>,
+    base_headers: HeaderMap,
+    requires_api_key: bool,
     retry: RetryPolicy,
     protocol: LocalBridgeProtocol,
 }
@@ -87,16 +89,32 @@ impl LocalBridgeProvider {
         } else {
             LocalBridgeProtocol::OllamaNative
         };
-        let client = build_http_client(cfg.timeout_secs)?;
+        let api_key = cfg.api_key.filter(|k| !k.trim().is_empty());
+        let requires_api_key = !is_local_url(&base_url) && api_key.is_none();
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(ref key) = api_key {
+            let val = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|e| {
+                GatewayError::InvalidConfig(format!(
+                    "invalid api_key header for provider `{}`: {e}",
+                    cfg.id
+                ))
+            })?;
+            base_headers.insert(AUTHORIZATION, val);
+        }
+        apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
+
+        let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             id: cfg.id,
             kind: cfg.kind,
             client,
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             base_url,
             model,
-            api_key: cfg.api_key.filter(|k| !k.trim().is_empty()),
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
-            extra_headers: cfg.extra_headers,
+            base_headers,
+            requires_api_key,
             retry,
             protocol,
         })
@@ -104,15 +122,18 @@ impl LocalBridgeProvider {
 
     pub fn from_wrapped(id: impl Into<String>, provider: Arc<dyn LlmProvider>) -> Self {
         let model = provider.model_name().to_string();
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         Self {
             id: id.into(),
             kind: ProviderKind::LocalBridge,
-            client: reqwest::Client::new(),
+            client: shared_http_client_for_url("http://127.0.0.1:0"),
+            timeout: Duration::from_secs(120),
             base_url: "http://127.0.0.1:0".to_string(),
             model,
-            api_key: None,
             max_output_tokens: None,
-            extra_headers: BTreeMap::new(),
+            base_headers,
+            requires_api_key: false,
             retry: RetryPolicy::default(),
             protocol: LocalBridgeProtocol::WrappedProvider(provider),
         }
@@ -156,24 +177,12 @@ impl LocalBridgeProvider {
     }
 
     fn build_headers(&self) -> GatewayResult<HeaderMap> {
-        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+        if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(ref key) = self.api_key {
-            let val = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|e| {
-                GatewayError::InvalidConfig(format!(
-                    "invalid api_key header for provider `{}`: {e}",
-                    self.id
-                ))
-            })?;
-            headers.insert(AUTHORIZATION, val);
-        }
-        apply_extra_headers(&mut headers, &self.extra_headers)?;
-        Ok(headers)
+        Ok(self.base_headers.clone())
     }
 }
 
@@ -244,11 +253,12 @@ impl GatewayBackend for LocalBridgeProvider {
                 let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.openai_endpoint_url();
                 let resp = send_request_with_retry(
-                    &self.client,
+                    self.client,
                     &self.id,
                     &url,
                     &headers,
                     &body_bytes,
+                    self.timeout,
                     &self.retry,
                 )
                 .await?;
@@ -263,11 +273,12 @@ impl GatewayBackend for LocalBridgeProvider {
                 let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.ollama_endpoint_url();
                 let resp = send_request_with_retry(
-                    &self.client,
+                    self.client,
                     &self.id,
                     &url,
                     &headers,
                     &body_bytes,
+                    self.timeout,
                     &self.retry,
                 )
                 .await?;
@@ -340,11 +351,12 @@ impl GatewayBackend for LocalBridgeProvider {
                 let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.openai_endpoint_url();
                 let resp = send_request_with_retry(
-                    &self.client,
+                    self.client,
                     &self.id,
                     &url,
                     &headers,
                     &body_bytes,
+                    self.timeout,
                     &self.retry,
                 )
                 .await?;
@@ -359,11 +371,12 @@ impl GatewayBackend for LocalBridgeProvider {
                 let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.ollama_endpoint_url();
                 let mut resp = send_request_with_retry(
-                    &self.client,
+                    self.client,
                     &self.id,
                     &url,
                     &headers,
                     &body_bytes,
+                    self.timeout,
                     &self.retry,
                 )
                 .await?;
@@ -417,90 +430,63 @@ impl GatewayBackend for LocalBridgeProvider {
                 provider: self.id.clone(),
                 operation: "embed_batch".to_string(),
             }),
-            LocalBridgeProtocol::OpenAiCompatible => {
-                let headers = self.build_headers()?;
-                let url = self.openai_embed_endpoint_url();
-                let mut all_embeddings = Vec::with_capacity(req.inputs.len());
-                let mut total_usage = UsageStats::default();
-                let mut resolved_model = model.to_string();
-                let mut resolved_dim = req.dimensions.unwrap_or(0);
+            LocalBridgeProtocol::OpenAiCompatible | LocalBridgeProtocol::OllamaNative => {
+                let is_openai = matches!(self.protocol, LocalBridgeProtocol::OpenAiCompatible);
+                let headers = Arc::new(self.build_headers()?);
+                let url: Arc<str> = Arc::from(if is_openai {
+                    self.openai_embed_endpoint_url()
+                } else {
+                    self.ollama_embed_endpoint_url()
+                });
+                let provider_id: Arc<str> = Arc::from(self.id.as_str());
+                let model_owned: Arc<str> = Arc::from(model);
+                let client = self.client;
+                let timeout = self.timeout;
+                let retry = self.retry;
+                let dimensions = req.dimensions;
 
-                for chunk in req.inputs.chunks(DEFAULT_EMBEDDING_BATCH_SIZE) {
-                    let payload = build_openai_embeddings_payload(model, chunk, req.dimensions);
-                    let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-                    let resp = send_request_with_retry(
-                        &self.client,
-                        &self.id,
-                        &url,
-                        &headers,
-                        &body_bytes,
-                        &self.retry,
-                    )
-                    .await?;
-                    let raw = resp.text().await?;
-                    let parsed = parse_openai_embeddings_response(&raw, model, chunk.len())?;
-                    if resolved_dim == 0 {
-                        resolved_dim = parsed.dim;
-                    }
-                    if !parsed.model.is_empty() {
-                        resolved_model = parsed.model;
-                    }
-                    total_usage.prompt_tokens = total_usage
-                        .prompt_tokens
-                        .saturating_add(parsed.usage.prompt_tokens);
-                    all_embeddings.extend(parsed.embeddings);
-                }
-
-                Ok(EmbeddingResponse {
-                    embeddings: all_embeddings,
-                    dim: resolved_dim,
-                    model: resolved_model,
-                    usage: total_usage,
-                })
-            }
-            LocalBridgeProtocol::OllamaNative => {
-                let headers = self.build_headers()?;
-                let url = self.ollama_embed_endpoint_url();
-                let mut all_embeddings = Vec::with_capacity(req.inputs.len());
-                let mut total_usage = UsageStats::default();
-                let mut resolved_model = model.to_string();
-                let mut resolved_dim = req.dimensions.unwrap_or(0);
-
-                for chunk in req.inputs.chunks(DEFAULT_EMBEDDING_BATCH_SIZE) {
-                    let payload = json!({
-                        "model": model,
-                        "input": chunk,
-                    });
-                    let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-                    let resp = send_request_with_retry(
-                        &self.client,
-                        &self.id,
-                        &url,
-                        &headers,
-                        &body_bytes,
-                        &self.retry,
-                    )
-                    .await?;
-                    let raw = resp.text().await?;
-                    let parsed = parse_ollama_embed_response(&raw, model, chunk)?;
-                    if resolved_dim == 0 {
-                        resolved_dim = parsed.dim;
-                    }
-                    if !parsed.model.is_empty() {
-                        resolved_model = parsed.model;
-                    }
-                    total_usage.prompt_tokens = total_usage
-                        .prompt_tokens
-                        .saturating_add(parsed.usage.prompt_tokens);
-                    all_embeddings.extend(parsed.embeddings);
-                }
-
-                Ok(EmbeddingResponse {
-                    embeddings: all_embeddings,
-                    dim: resolved_dim,
-                    model: resolved_model,
-                    usage: total_usage,
-                })
+                embed_chunks_concurrently(
+                    &req.inputs,
+                    DEFAULT_EMBEDDING_BATCH_SIZE,
+                    DEFAULT_EMBED_CONCURRENCY,
+                    model,
+                    dimensions.unwrap_or(0),
+                    move |chunk| {
+                        let headers = Arc::clone(&headers);
+                        let url = Arc::clone(&url);
+                        let provider_id = Arc::clone(&provider_id);
+                        let model_owned = Arc::clone(&model_owned);
+                        async move {
+                            let payload = if is_openai {
+                                build_openai_embeddings_payload(&model_owned, &chunk, dimensions)
+                            } else {
+                                json!({
+                                    "model": model_owned.as_ref(),
+                                    "input": chunk,
+                                })
+                            };
+                            let body_bytes =
+                                check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                            let resp = send_request_with_retry(
+                                client,
+                                &provider_id,
+                                &url,
+                                &headers,
+                                &body_bytes,
+                                timeout,
+                                &retry,
+                            )
+                            .await?;
+                            let raw = resp.text().await?;
+                            if is_openai {
+                                parse_openai_embeddings_response(&raw, &model_owned, chunk.len())
+                            } else {
+                                parse_ollama_embed_response(&raw, &model_owned, &chunk)
+                            }
+                        }
+                    },
+                )
+                .await
             }
         }
     }

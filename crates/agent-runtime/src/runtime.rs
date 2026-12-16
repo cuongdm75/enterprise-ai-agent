@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 #[cfg(test)]
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_flows::{
     FlowFormat, FlowStore, TriggerSpec, compile_graph, extract_triggers, flow_graph_from_job,
@@ -80,7 +81,7 @@ use crate::knowledge_service::{
     default_workspace_name_for_folder, validate_restore_confirmed, workspace_id_for_folder,
 };
 use crate::llm::{
-    ProviderPurpose, VisionStatusDto, build_model_pool, build_provider,
+    ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool, build_provider,
     build_provider_with_web_transport, build_vision_provider, check_vision_status, purpose_for_flow,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
@@ -297,6 +298,21 @@ pub struct SyncToolsReport {
 const MCP_WARMUP_PER_SERVER_TIMEOUT_SECS: u64 = 6;
 const MIN_REAL_WARMUP_BINARY_BYTES: u64 = 4096;
 
+#[derive(Debug, Clone)]
+pub struct RuntimeStreamDelta {
+    pub job_id: String,
+    pub message_index: usize,
+    pub role: String,
+    pub delta: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TraceSummary {
+    citations: Vec<String>,
+    previews: Vec<PreviewImageDto>,
+    compaction_count: usize,
+}
+
 /// In-memory per-job execution guard ensuring at most one active turn or
 /// state-mutating run executes for a given `job_id` at a time.
 #[derive(Debug)]
@@ -335,9 +351,22 @@ pub struct AgentRuntime {
     seen_trigger_files: Mutex<HashSet<String>>,
     latest_releases: RwLock<HashMap<String, ResolvedRelease>>,
     rag_citation_cache: Mutex<HashMap<String, (String, Vec<HybridCitationHit>)>>,
+    trace_summary_cache: Mutex<HashMap<String, (Option<SystemTime>, u64, TraceSummary)>>,
+    conv_summary_cache: Mutex<HashMap<String, (String, i64, usize, String)>>,
+    rules_cache: RwLock<Option<(Option<SystemTime>, u64, Vec<AgentRule>)>>,
+    dirs_ensured: AtomicBool,
+    startup_warmup_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    startup_warmup_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    stream_delta_tx: tokio::sync::broadcast::Sender<RuntimeStreamDelta>,
 }
 
 use std::collections::HashSet;
+
+impl Drop for AgentRuntime {
+    fn drop(&mut self) {
+        self.cancel_background_warmup();
+    }
+}
 
 impl AgentRuntime {
     pub fn open(data_dir_override: Option<PathBuf>) -> Result<Arc<Self>> {
@@ -449,6 +478,8 @@ impl AgentRuntime {
             cfg.clone(),
         ));
 
+        let (stream_delta_tx, _) = tokio::sync::broadcast::channel(2048);
+
         let rt = Arc::new(Self {
             paths,
             config: RwLock::new(cfg),
@@ -479,10 +510,30 @@ impl AgentRuntime {
             seen_trigger_files: Mutex::new(HashSet::new()),
             latest_releases: RwLock::new(HashMap::new()),
             rag_citation_cache: Mutex::new(HashMap::new()),
+            trace_summary_cache: Mutex::new(HashMap::new()),
+            conv_summary_cache: Mutex::new(HashMap::new()),
+            rules_cache: RwLock::new(None),
+            dirs_ensured: AtomicBool::new(true),
+            startup_warmup_abort: Mutex::new(None),
+            startup_warmup_cancel: Mutex::new(None),
+            stream_delta_tx,
         });
         rt.start_idle_reaper_for(&rt.mcp_arc(), idle_secs);
         rt.spawn_startup_capability_warmup();
         Ok(rt)
+    }
+
+    pub fn subscribe_stream_deltas(&self) -> tokio::sync::broadcast::Receiver<RuntimeStreamDelta> {
+        self.stream_delta_tx.subscribe()
+    }
+
+    fn ensure_dirs_cached(&self) -> Result<()> {
+        if self.dirs_ensured.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.paths.ensure_dirs()?;
+        self.dirs_ensured.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn capability_cache(&self) -> Arc<McpCapabilityCache> {
@@ -1239,6 +1290,19 @@ impl AgentRuntime {
             .collect()
     }
 
+    fn cancel_background_warmup(&self) {
+        if let Ok(mut guard) = self.startup_warmup_abort.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut guard) = self.startup_warmup_cancel.lock()
+            && let Some(flag) = guard.take()
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     fn spawn_background_warmup_for(&self, servers: Vec<String>) {
         if servers.is_empty()
             || cfg!(test)
@@ -1246,10 +1310,22 @@ impl AgentRuntime {
         {
             return;
         }
+        self.cancel_background_warmup();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.startup_warmup_cancel.lock() {
+            *guard = Some(Arc::clone(&cancel));
+        }
         let mcp = self.mcp_arc();
         let timeout = Duration::from_secs(MCP_WARMUP_PER_SERVER_TIMEOUT_SECS);
+        let cancel_task = Arc::clone(&cancel);
         let task = async move {
+            if cancel_task.load(Ordering::Acquire) {
+                return;
+            }
             let results = mcp.warm_servers_capabilities(&servers, timeout).await;
+            if cancel_task.load(Ordering::Acquire) {
+                return;
+            }
             for (srv, res) in results {
                 match res {
                     Ok(tool_count) => {
@@ -1263,7 +1339,10 @@ impl AgentRuntime {
         };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(task);
+            let join_handle = handle.spawn(task);
+            if let Ok(mut guard) = self.startup_warmup_abort.lock() {
+                *guard = Some(join_handle.abort_handle());
+            }
         } else {
             let _ = std::thread::Builder::new()
                 .name("mcp-cap-warmup".to_string())
@@ -1272,7 +1351,16 @@ impl AgentRuntime {
                         .enable_all()
                         .build()
                     {
-                        rt.block_on(task);
+                        rt.block_on(async move {
+                            tokio::select! {
+                                _ = async {
+                                    while !cancel.load(Ordering::Acquire) {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                } => {}
+                                _ = task => {}
+                            }
+                        });
                     }
                 });
         }
@@ -1394,6 +1482,9 @@ impl AgentRuntime {
                 prev_mcp_json != next_mcp_json,
             )
         };
+        if mcp_servers_changed {
+            self.cancel_background_warmup();
+        }
         if llm_changed {
             self.providers
                 .lock()
@@ -1483,19 +1574,70 @@ impl AgentRuntime {
     }
 
     fn load_rules_with_fallback(&self) -> Vec<AgentRule> {
-        match load_agent_rules(&self.paths.root) {
+        let rules_path = self.paths.root.join("agent_rules.json");
+        let meta_key = fs::metadata(&rules_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let Some((mtime, len)) = meta_key
+            && let Ok(guard) = self.rules_cache.read()
+            && let Some((cached_mtime, cached_len, ref cached_rules)) = *guard
+            && cached_mtime == mtime
+            && cached_len == len
+        {
+            return cached_rules.clone();
+        }
+
+        let loaded = match load_agent_rules(&self.paths.root) {
             Ok(rules) => rules,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to load agent_rules.json; falling back to defaults");
                 default_agent_rules()
             }
+        };
+        let post_meta = fs::metadata(&rules_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let Some((mtime, len)) = post_meta
+            && let Ok(mut guard) = self.rules_cache.write()
+        {
+            *guard = Some((mtime, len, loaded.clone()));
         }
+        loaded
+    }
+
+    fn invalidate_rules_cache(&self) {
+        if let Ok(mut guard) = self.rules_cache.write() {
+            *guard = None;
+        }
+    }
+
+    fn create_job_harness(&self, cfg: &AppConfig, provider: Arc<dyn LlmProvider>) -> Harness {
+        Harness::new(
+            self.storage.clone(),
+            (*self.knowledge_store).clone(),
+            self.mcp_arc(),
+            provider,
+            self.paths.clone(),
+            cfg,
+        )
     }
 
     fn harness_for(&self, cfg: &AppConfig, provider: Arc<dyn LlmProvider>) -> Result<Harness> {
         let kb = (*self.knowledge_store).clone();
         let rules = self.load_rules_with_fallback();
         let pool = build_model_pool(cfg, Arc::clone(&provider));
+        let stream_tx = self.stream_delta_tx.clone();
+        let stream_cb: agent_harness::HarnessStreamCallback =
+            Arc::new(move |job_id, message_index, delta| {
+                if stream_tx.receiver_count() > 0 && !delta.is_empty() {
+                    let _ = stream_tx.send(RuntimeStreamDelta {
+                        job_id: job_id.to_string(),
+                        message_index,
+                        role: "assistant".to_string(),
+                        delta: delta.to_string(),
+                    });
+                }
+            });
         Ok(Harness::new(
             self.storage.clone(),
             kb,
@@ -1510,6 +1652,7 @@ impl AgentRuntime {
         .with_tool_registry(Arc::clone(&self.tool_registry))
         .with_subtool_index(Arc::clone(&self.subtool_index))
         .with_embedder(Arc::clone(&self.embedder))
+        .with_stream_callback(stream_cb)
         .with_research_executor(Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>))
     }
 
@@ -1794,13 +1937,6 @@ impl AgentRuntime {
     ) -> Vec<SkillDocument> {
         let max_non_explicit_skills: usize = if flow.is_some() { 2 } else { 1 };
 
-        let all_skills = match self.skill_store().list_skills() {
-            Ok(skills) => skills,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to list skills; proceeding without active skills");
-                return Vec::new();
-            }
-        };
         let latest = user_prompts
             .last()
             .map(String::as_str)
@@ -1808,11 +1944,25 @@ impl AgentRuntime {
         let latest_slashes = Self::extract_explicit_slash_slugs(latest);
 
         // Pure DirectText turns (active_servers == Some(&[]), no flow): never inject
-        // unsolicited skills — only honor explicit `/skill-name` invocations.
-        if flow.is_none() && active_servers.is_some_and(|srvs| srvs.is_empty()) {
-            if latest_slashes.is_empty() {
+        // unsolicited skills — only honor explicit `/skill-name` invocations, skipping
+        // the skills-dir scan completely when no `/skill-name` was typed.
+        if flow.is_none()
+            && active_servers.is_some_and(|srvs| srvs.is_empty())
+            && latest_slashes.is_empty()
+        {
+            return Vec::new();
+        }
+
+        let all_skills = match self.skill_store().list_skills() {
+            Ok(skills) => skills,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list skills; proceeding without active skills");
                 return Vec::new();
             }
+        };
+
+        // Pure DirectText turns with explicit `/skill-name` invocation.
+        if flow.is_none() && active_servers.is_some_and(|srvs| srvs.is_empty()) {
             return all_skills
                 .into_iter()
                 .filter(|s| {
@@ -1930,15 +2080,21 @@ impl AgentRuntime {
     }
 
     pub fn save_agent_rules(&self, rules: &[AgentRule]) -> Result<()> {
-        save_agent_rules(&self.paths.root, rules)
+        save_agent_rules(&self.paths.root, rules)?;
+        self.invalidate_rules_cache();
+        Ok(())
     }
 
     pub fn delete_agent_rule(&self, id: &str) -> Result<Vec<AgentRule>> {
-        delete_agent_rule(&self.paths.root, id)
+        let res = delete_agent_rule(&self.paths.root, id)?;
+        self.invalidate_rules_cache();
+        Ok(res)
     }
 
     pub fn reset_agent_rules(&self) -> Result<Vec<AgentRule>> {
-        reset_agent_rules(&self.paths.root)
+        let res = reset_agent_rules(&self.paths.root)?;
+        self.invalidate_rules_cache();
+        Ok(res)
     }
 
     // ---- Claude-Compatible Skills & Improvement Proposals ----
@@ -2016,8 +2172,9 @@ impl AgentRuntime {
         let llm = if skip_llm {
             None
         } else {
-            self.build_runtime_provider(&cfg, ProviderPurpose::ResumeFinish, llm_override)
-                .ok()
+            // Prefer lightweight `fast_model` / non-web route so post-job self-tuning never
+            // stalls or hijacks a single-tab WebAccount session.
+            build_fast_provider(&cfg)
         };
         self.self_tuning_engine().analyze_job(job_id, llm).await
     }
@@ -2217,7 +2374,7 @@ impl AgentRuntime {
         input_path: &Path,
         llm_override: Option<&str>,
     ) -> Result<String> {
-        self.paths.ensure_dirs()?;
+        self.ensure_dirs_cached()?;
         let cfg = self.config_snapshot();
         let flow = self
             .resolve_compiled_flow("pdf-grid-word")
@@ -2238,17 +2395,11 @@ impl AgentRuntime {
             },
             llm_override,
         )?;
+        let harness = self.create_job_harness(&cfg, Arc::clone(&provider));
         let user_prompt = format!(
             "Execute flow `{}` on input file `{}` and save outputs in workspace `{}`.",
             flow.name, input_str, ws_str
         );
-        let skills = self.match_skills_for_inputs(
-            std::slice::from_ref(&user_prompt),
-            &flow.name,
-            Some(&flow),
-            Some(&flow.servers),
-        );
-        let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
         let job = harness.create_job(CreateJobRequest {
             title: flow.name.clone(),
             source: "desktop".to_string(),
@@ -2280,7 +2431,7 @@ impl AgentRuntime {
             return self.start_flow1_with_llm(inp, llm_override);
         }
 
-        self.paths.ensure_dirs()?;
+        self.ensure_dirs_cached()?;
         let cfg = self.config_snapshot();
         let flow = self
             .resolve_compiled_flow(flow_id)
@@ -2318,13 +2469,7 @@ impl AgentRuntime {
         let purpose = purpose_for_flow(&flow, input_str.as_deref(), &ws_str, &user_prompt);
 
         let provider = self.build_runtime_provider(&cfg, purpose, llm_override)?;
-        let skills = self.match_skills_for_inputs(
-            std::slice::from_ref(&user_prompt),
-            &flow.name,
-            Some(&flow),
-            Some(&flow.servers),
-        );
-        let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
+        let harness = self.create_job_harness(&cfg, Arc::clone(&provider));
         let job = harness.create_job(CreateJobRequest {
             title: flow.name.clone(),
             source: "flow".to_string(),
@@ -2352,7 +2497,7 @@ impl AgentRuntime {
         msg: &MailMessage,
         llm_override: Option<&str>,
     ) -> Result<String> {
-        self.paths.ensure_dirs()?;
+        self.ensure_dirs_cached()?;
         let cfg = self.config_snapshot();
         let flow = self
             .resolve_compiled_flow("mail-triage")
@@ -2371,13 +2516,7 @@ impl AgentRuntime {
         )?;
         let user_prompt = format_mail_prompt(msg);
         let title = format!("[Mail] {}", msg.subject);
-        let skills = self.match_skills_for_inputs(
-            std::slice::from_ref(&user_prompt),
-            &title,
-            Some(&flow),
-            Some(&flow.servers),
-        );
-        let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
+        let harness = self.create_job_harness(&cfg, Arc::clone(&provider));
         let job = harness.create_job(CreateJobRequest {
             title,
             source: "mail".to_string(),
@@ -2472,7 +2611,7 @@ impl AgentRuntime {
         input_path: Option<&Path>,
         llm_override: Option<&str>,
     ) -> Result<(String, JobRunGuard)> {
-        self.paths.ensure_dirs()?;
+        self.ensure_dirs_cached()?;
         let cfg = self.config_snapshot();
 
         let provider = self.build_runtime_provider(
@@ -2498,10 +2637,16 @@ impl AgentRuntime {
                 .map(|p| p.to_string_lossy().to_string());
             let mut messages: Vec<Message> =
                 serde_json::from_str(&job.messages_json).unwrap_or_default();
-            // Strip stale synthetic empty-reply retry nudges left by previous failed runs.
+            // Strip stale synthetic empty-reply retry nudges and prior-turn ephemeral
+            // <request_plan>/<workspace_files> blocks so multi-turn context stays lean.
             messages.retain(|m| {
                 !(m.role == MessageRole::User && Self::is_synthetic_verification_message(&m.content))
             });
+            for m in &mut messages {
+                if m.role == MessageRole::User {
+                    strip_ephemeral_user_turn_blocks(&mut m.content);
+                }
+            }
 
             let (plan, turn_servers) = Self::resolve_chat_turn_plan(
                 text,
@@ -2514,8 +2659,9 @@ impl AgentRuntime {
             let mut servers = turn_servers;
             let workspace_hint = format_workspace_files_hint(Path::new(&job.workspace));
             if Self::is_continuation_followup(text) {
+                let carry_cap = if servers.is_empty() { 2 } else { servers.len().max(2) };
                 for s in prev_servers {
-                    if servers.len() >= 4 {
+                    if servers.len() >= carry_cap {
                         break;
                     }
                     if !servers.contains(&s) {
@@ -2610,13 +2756,7 @@ impl AgentRuntime {
             user_prompt.push_str("\n\n");
             user_prompt.push_str(&plan_block);
         }
-        let skills = self.match_skills_for_inputs(
-            std::slice::from_ref(&user_prompt),
-            &title,
-            None,
-            Some(&servers),
-        );
-        let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
+        let harness = self.create_job_harness(&cfg, Arc::clone(&provider));
 
         let mut job = harness.create_job(CreateJobRequest {
             title,
@@ -2639,32 +2779,131 @@ impl AgentRuntime {
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationSummaryDto>> {
-        let jobs = self.storage.list_chat_jobs()?;
-        let mut out = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            let messages: Vec<Message> =
-                serde_json::from_str(&job.messages_json).unwrap_or_default();
-            let visible: Vec<&Message> = messages
-                .iter()
-                .filter(|m| {
-                    matches!(m.role, MessageRole::User | MessageRole::Assistant)
-                        && !m.content.trim().is_empty()
+        struct MetaRow {
+            id: String,
+            title: String,
+            status: String,
+            workspace: String,
+            input_path: Option<String>,
+            msg_bytes: i64,
+            created_raw: String,
+            updated_raw: String,
+        }
+
+        let rows: Vec<MetaRow> = self.storage.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, status, workspace, input_path, \
+                 OCTET_LENGTH(CAST(messages_json AS BLOB)), created_at, updated_at \
+                 FROM jobs WHERE source = 'chat' ORDER BY updated_at DESC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok(MetaRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    status: row.get(2)?,
+                    workspace: row.get(3)?,
+                    input_path: row.get(4)?,
+                    msg_bytes: row.get(5)?,
+                    created_raw: row.get(6)?,
+                    updated_raw: row.get(7)?,
                 })
-                .collect();
-            let last_message = visible
-                .last()
-                .map(|m| m.content.chars().take(120).collect())
-                .unwrap_or_default();
+            })?;
+            let mut collected = Vec::new();
+            for item in mapped {
+                collected.push(item?);
+            }
+            Ok(collected)
+        })?;
+
+        let mut miss_ids: Vec<String> = Vec::new();
+        let mut cached_hits: HashMap<String, (usize, String)> = HashMap::new();
+        {
+            let cache = self
+                .conv_summary_cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("conv_summary_cache lock poisoned"))?;
+            for r in &rows {
+                if let Some((u_raw, len_bytes, msg_cnt, last_msg)) = cache.get(&r.id)
+                    && *u_raw == r.updated_raw
+                    && *len_bytes == r.msg_bytes
+                {
+                    cached_hits.insert(r.id.clone(), (*msg_cnt, last_msg.clone()));
+                } else {
+                    miss_ids.push(r.id.clone());
+                }
+            }
+        }
+
+        let mut parsed_misses: HashMap<String, (usize, String)> = HashMap::new();
+        if !miss_ids.is_empty() {
+            let miss_json_rows: Vec<(String, String)> = self.storage.with_conn(|conn| {
+                let mut out = Vec::with_capacity(miss_ids.len());
+                let mut stmt =
+                    conn.prepare_cached("SELECT messages_json FROM jobs WHERE id = ?1")?;
+                for id in &miss_ids {
+                    if let Ok(json_str) =
+                        stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
+                    {
+                        out.push((id.clone(), json_str));
+                    }
+                }
+                Ok(out)
+            })?;
+
+            for (id, messages_json) in miss_json_rows {
+                let messages: Vec<Message> =
+                    serde_json::from_str(&messages_json).unwrap_or_default();
+                let visible: Vec<&Message> = messages
+                    .iter()
+                    .filter(|m| {
+                        matches!(m.role, MessageRole::User | MessageRole::Assistant)
+                            && !m.content.trim().is_empty()
+                    })
+                    .collect();
+                let last_message: String = visible
+                    .last()
+                    .map(|m| m.content.chars().take(120).collect())
+                    .unwrap_or_default();
+                parsed_misses.insert(id, (visible.len(), last_message));
+            }
+
+            if let Ok(mut cache) = self.conv_summary_cache.lock() {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                for r in &rows {
+                    if let Some((cnt, last_msg)) = parsed_misses.get(&r.id) {
+                        cache.insert(
+                            r.id.clone(),
+                            (r.updated_raw.clone(), r.msg_bytes, *cnt, last_msg.clone()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let (message_count, last_message) = cached_hits
+                .remove(&r.id)
+                .or_else(|| parsed_misses.remove(&r.id))
+                .unwrap_or((0, String::new()));
+            let created_at = DateTime::parse_from_rfc3339(&r.created_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let updated_at = DateTime::parse_from_rfc3339(&r.updated_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
             out.push(ConversationSummaryDto {
-                id: job.id,
-                title: job.title,
-                status: job.status.as_str().to_string(),
-                workspace: job.workspace,
-                input_path: job.input_path,
-                message_count: visible.len(),
+                id: r.id,
+                title: r.title,
+                status: r.status,
+                workspace: r.workspace,
+                input_path: r.input_path,
+                message_count,
                 last_message,
-                created_at: job.created_at,
-                updated_at: job.updated_at,
+                created_at,
+                updated_at,
             });
         }
         Ok(out)
@@ -2680,12 +2919,26 @@ impl AgentRuntime {
     }
 
     pub fn delete_conversation(&self, job_id: &str) -> Result<()> {
-        let _guard = self.try_acquire_job_guard(job_id)?;
-        self.providers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
-            .remove(job_id);
-        self.storage.delete_job(job_id)?;
+        {
+            let _guard = self.try_acquire_job_guard(job_id)?;
+            self.providers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
+                .remove(job_id);
+            self.storage.delete_job(job_id)?;
+        }
+        if let Ok(mut locks) = self.job_locks.lock() {
+            locks.remove(job_id);
+        }
+        if let Ok(mut cache) = self.trace_summary_cache.lock() {
+            cache.remove(job_id);
+        }
+        if let Ok(mut cache) = self.conv_summary_cache.lock() {
+            cache.remove(job_id);
+        }
+        if let Ok(mut cache) = self.rag_citation_cache.lock() {
+            cache.remove(job_id);
+        }
         Ok(())
     }
 
@@ -3203,15 +3456,41 @@ impl AgentRuntime {
         }]
     }
 
+    fn read_trace_summary_cached(&self, job_id: &str) -> TraceSummary {
+        let path = self.paths.traces_dir.join(format!("{job_id}.jsonl"));
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => return TraceSummary::default(),
+        };
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if let Ok(guard) = self.trace_summary_cache.lock()
+            && let Some((c_mtime, c_len, cached)) = guard.get(job_id)
+            && *c_mtime == mtime
+            && *c_len == len
+        {
+            return cached.clone();
+        }
+        let summary = read_trace_summary(&path);
+        if let Ok(mut guard) = self.trace_summary_cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(job_id.to_string(), (mtime, len, summary.clone()));
+        }
+        summary
+    }
+
     pub fn job_detail(&self, job_id: &str) -> Result<JobDetailDto> {
         let job = self.storage.get_job(job_id)?;
         let steps = self.storage.list_steps(job_id)?;
         let approvals = self.storage.list_approvals(job_id)?;
         let tasks = self.storage.list_tasks(job_id)?;
         let snapshots = self.storage.list_snapshots(job_id)?;
-        let citations = read_citations_from_trace(&self.paths.traces_dir, job_id);
+        let trace_summary = self.read_trace_summary_cached(job_id);
+        let citations = trace_summary.citations;
         let citation_hits = self.retrieve_rag_citations_for_job(&job, &citations);
-        let previews = read_previews_from_trace(&self.paths.traces_dir, job_id);
+        let previews = trace_summary.previews;
         let swarm_agents = self
             .storage
             .get_swarm_run_by_job(job_id)
@@ -3222,7 +3501,7 @@ impl AgentRuntime {
         let artifacts = collect_job_artifacts(&job, &snapshots, &previews, &swarm_agents);
         let total_tokens = job.token_in + job.token_out;
         let agent_tokens = self.job_agent_tokens(job_id, &job);
-        let compaction_count = read_compaction_count_from_trace(&self.paths.traces_dir, job_id);
+        let compaction_count = trace_summary.compaction_count;
         Ok(JobDetailDto {
             job,
             steps,
@@ -3242,7 +3521,7 @@ impl AgentRuntime {
     pub fn list_job_artifacts(&self, job_id: &str) -> Result<Vec<ArtifactDto>> {
         let job = self.storage.get_job(job_id)?;
         let snapshots = self.storage.list_snapshots(job_id)?;
-        let previews = read_previews_from_trace(&self.paths.traces_dir, job_id);
+        let previews = self.read_trace_summary_cached(job_id).previews;
         let swarm_agents = self
             .storage
             .get_swarm_run_by_job(job_id)
@@ -3284,7 +3563,7 @@ impl AgentRuntime {
         instruction: &str,
         llm_override: Option<&str>,
     ) -> Result<(String, JobRunGuard)> {
-        self.paths.ensure_dirs()?;
+        self.ensure_dirs_cached()?;
         let cfg = self.config_snapshot();
         let canon_path = normalize_absolute_path(file_path)?;
         if !canon_path.is_file() {
@@ -3384,13 +3663,7 @@ impl AgentRuntime {
         );
 
         let title = format!("Sửa {file_name}");
-        let skills = self.match_skills_for_inputs(
-            std::slice::from_ref(&prompt_text),
-            &title,
-            None,
-            Some(&servers),
-        );
-        let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
+        let harness = self.create_job_harness(&cfg, Arc::clone(&provider));
         let mut job = harness.create_job(CreateJobRequest {
             title,
             source: "chat".to_string(),
@@ -3457,20 +3730,6 @@ impl AgentRuntime {
         job: &Job,
         trace_citations: &[String],
     ) -> Vec<HybridCitationHit> {
-        let cache_sig = format!(
-            "{}:{}:{}:{}",
-            job.status.as_str(),
-            job.step_count,
-            job.messages_json.len(),
-            trace_citations.len()
-        );
-        if let Ok(guard) = self.rag_citation_cache.lock()
-            && let Some((sig, cached)) = guard.get(&job.id)
-            && *sig == cache_sig
-        {
-            return cached.clone();
-        }
-
         let messages: Vec<Message> =
             serde_json::from_str(&job.messages_json).unwrap_or_default();
         let query = messages
@@ -3486,25 +3745,42 @@ impl AgentRuntime {
                     Some(s.to_string())
                 }
             });
-        let result: Vec<HybridCitationHit> = if let Some(query) = query {
-            match self.retrieve_rag_citations(&query, None, 6) {
-                Ok(hits) if !hits.is_empty() => {
-                    let has_trace_citations = !trace_citations.is_empty();
-                    hits.into_iter()
-                        .filter(|hit| {
-                            hit.fts_rank.is_some()
-                                || (has_trace_citations
-                                    && trace_citations
-                                        .iter()
-                                        .any(|c| c.contains(&hit.file_name) || c.contains(&hit.heading)))
-                        })
-                        .take(5)
-                        .collect()
-                }
-                _ => Vec::new(),
+        let Some(query) = query else {
+            return Vec::new();
+        };
+        let cache_sig = format!("{query}\0{}", trace_citations.join("\x1f"));
+        if let Ok(guard) = self.rag_citation_cache.lock()
+            && let Some((sig, cached)) = guard.get(&job.id)
+            && *sig == cache_sig
+        {
+            return cached.clone();
+        }
+        // Skip synchronous Hybrid RAG search during active streaming when there are no
+        // trace citations yet; final citations are computed once the turn settles.
+        if trace_citations.is_empty()
+            && matches!(
+                job.status,
+                JobStatus::Queued | JobStatus::Planning | JobStatus::Executing | JobStatus::Verifying
+            )
+        {
+            return Vec::new();
+        }
+
+        let result: Vec<HybridCitationHit> = match self.retrieve_rag_citations(&query, None, 6) {
+            Ok(hits) if !hits.is_empty() => {
+                let has_trace_citations = !trace_citations.is_empty();
+                hits.into_iter()
+                    .filter(|hit| {
+                        hit.fts_rank.is_some()
+                            || (has_trace_citations
+                                && trace_citations
+                                    .iter()
+                                    .any(|c| c.contains(&hit.file_name) || c.contains(&hit.heading)))
+                    })
+                    .take(5)
+                    .collect()
             }
-        } else {
-            Vec::new()
+            _ => Vec::new(),
         };
 
         if let Ok(mut guard) = self.rag_citation_cache.lock() {
@@ -4888,32 +5164,92 @@ pub fn read_compaction_count_from_trace(traces_dir: &Path, job_id: &str) -> usiz
     count
 }
 
-fn read_citations_from_trace(traces_dir: &Path, job_id: &str) -> Vec<String> {
-    let path = traces_dir.join(format!("{job_id}.jsonl"));
+fn read_trace_summary(path: &Path) -> TraceSummary {
     let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
+        return TraceSummary::default();
     };
     let reader = BufReader::new(file);
+    let mut summary = TraceSummary::default();
     for line in reader.lines() {
         let Ok(line) = line else {
             continue;
         };
+        let has_compacted = line.contains("context_compacted");
+        let has_created = summary.citations.is_empty() && line.contains("job_created");
+        let has_preview = line.contains("visual_preview_rendered");
+        if !has_compacted && !has_created && !has_preview {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if v.get("event").and_then(|e| e.as_str()) == Some("job_created")
-            && let Some(arr) = v
-                .get("data")
-                .and_then(|d| d.get("knowledge_citations"))
-                .and_then(|c| c.as_array())
-        {
-            return arr
-                .iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect();
+        match v.get("event").and_then(|e| e.as_str()) {
+            Some("context_compacted") => {
+                summary.compaction_count += 1;
+            }
+            Some("job_created") if summary.citations.is_empty() => {
+                if let Some(arr) = v
+                    .get("data")
+                    .and_then(|d| d.get("knowledge_citations"))
+                    .and_then(|c| c.as_array())
+                {
+                    summary.citations = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+            }
+            Some("visual_preview_rendered") => {
+                if let Some(arr) = v
+                    .get("data")
+                    .and_then(|d| d.get("previews"))
+                    .and_then(|p| p.as_array())
+                {
+                    let mut batch = Vec::new();
+                    for item in arr {
+                        let Some(src) = item.get("sourcePath").and_then(|s| s.as_str()) else {
+                            continue;
+                        };
+                        let Some(png_p) = item.get("pngPath").and_then(|s| s.as_str()) else {
+                            continue;
+                        };
+                        if let Some(bytes) = read_bounded_preview_png(Path::new(png_p)) {
+                            let b64 = BASE64.encode(bytes);
+                            batch.push(PreviewImageDto {
+                                file_path: src.to_string(),
+                                png_path: png_p.to_string(),
+                                data_url: format!("data:image/png;base64,{b64}"),
+                            });
+                        }
+                    }
+                    if !batch.is_empty() {
+                        summary.previews = batch;
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    Vec::new()
+    summary
+}
+
+fn strip_xml_tag_block(content: &mut String, open_tag: &str, close_tag: &str) {
+    while let Some(start) = content.find(open_tag) {
+        let Some(rel_end) = content[start..].find(close_tag) else {
+            break;
+        };
+        let end = start + rel_end + close_tag.len();
+        content.replace_range(start..end, "");
+    }
+}
+
+fn strip_ephemeral_user_turn_blocks(content: &mut String) {
+    strip_xml_tag_block(content, "<request_plan>", "</request_plan>");
+    strip_xml_tag_block(content, "<workspace_files>", "</workspace_files>");
+    let trimmed = content.trim();
+    if trimmed.len() != content.len() {
+        *content = trimmed.to_string();
+    }
 }
 
 const MAX_SYSTEM_KNOWLEDGE_CHARS: usize = 2_500;
@@ -5249,49 +5585,9 @@ fn read_bounded_preview_png(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[cfg(test)]
 fn read_previews_from_trace(traces_dir: &Path, job_id: &str) -> Vec<PreviewImageDto> {
-    let path = traces_dir.join(format!("{job_id}.jsonl"));
-    let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-    let mut latest: Vec<PreviewImageDto> = Vec::new();
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if v.get("event").and_then(|e| e.as_str()) == Some("visual_preview_rendered")
-            && let Some(arr) = v
-                .get("data")
-                .and_then(|d| d.get("previews"))
-                .and_then(|p| p.as_array())
-        {
-            let mut batch = Vec::new();
-            for item in arr {
-                let Some(src) = item.get("sourcePath").and_then(|s| s.as_str()) else {
-                    continue;
-                };
-                let Some(png_p) = item.get("pngPath").and_then(|s| s.as_str()) else {
-                    continue;
-                };
-                if let Some(bytes) = read_bounded_preview_png(Path::new(png_p)) {
-                    let b64 = BASE64.encode(bytes);
-                    batch.push(PreviewImageDto {
-                        file_path: src.to_string(),
-                        png_path: png_p.to_string(),
-                        data_url: format!("data:image/png;base64,{b64}"),
-                    });
-                }
-            }
-            if !batch.is_empty() {
-                latest = batch;
-            }
-        }
-    }
-    latest
+    read_trace_summary(&traces_dir.join(format!("{job_id}.jsonl"))).previews
 }
 
 fn is_mcp_server_runnable(srv: &McpServerConfig) -> bool {

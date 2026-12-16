@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use agent_llm::ChatRequest;
 use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
@@ -12,8 +13,8 @@ use crate::normalize::{
     detect_image_media_type, extract_inline_tool_calls, is_local_url, normalize_tool_arguments,
 };
 use crate::providers::{
-    GatewayBackend, apply_extra_headers, build_http_client, resolve_effective_max_output_tokens,
-    resolve_effective_model, send_request_with_retry,
+    GatewayBackend, apply_extra_headers, resolve_effective_max_output_tokens,
+    resolve_effective_model, send_request_with_retry, shared_http_client_for_url,
 };
 use crate::types::{
     GatewayError, GatewayProviderConfig, GatewayRequestOptions, GatewayResult,
@@ -25,19 +26,19 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    timeout: Duration,
     id: String,
     base_url: String,
     model: String,
-    api_key: Option<String>,
     max_output_tokens: Option<u64>,
-    extra_headers: BTreeMap<String, String>,
+    base_headers: HeaderMap,
+    requires_api_key: bool,
     retry: RetryPolicy,
 }
 
 impl AnthropicProvider {
     pub fn from_config(cfg: GatewayProviderConfig, retry: RetryPolicy) -> GatewayResult<Self> {
-        let client = build_http_client(cfg.timeout_secs)?;
         let trimmed_base = cfg.base_url.trim().trim_end_matches('/');
         let base_url = if trimmed_base.is_empty() {
             DEFAULT_ANTHROPIC_BASE_URL.to_string()
@@ -48,15 +49,32 @@ impl AnthropicProvider {
             .api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        let requires_api_key = !is_local_url(&base_url) && api_key.is_none();
 
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        base_headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(ANTHROPIC_VERSION),
+        );
+        if let Some(key) = &api_key {
+            let val = HeaderValue::from_str(key).map_err(|e| {
+                GatewayError::InvalidConfig(format!("invalid anthropic api_key header: {e}"))
+            })?;
+            base_headers.insert(HeaderName::from_static("x-api-key"), val);
+        }
+        apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
+
+        let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             client,
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             id: cfg.id,
             base_url,
             model: cfg.model,
-            api_key,
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
-            extra_headers: cfg.extra_headers,
+            base_headers,
+            requires_api_key,
             retry,
         })
     }
@@ -70,26 +88,12 @@ impl AnthropicProvider {
     }
 
     fn build_headers(&self) -> GatewayResult<HeaderMap> {
-        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+        if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            HeaderName::from_static("anthropic-version"),
-            HeaderValue::from_static(ANTHROPIC_VERSION),
-        );
-        if let Some(key) = &self.api_key {
-            let val = HeaderValue::from_str(key).map_err(|e| {
-                GatewayError::InvalidConfig(format!("invalid anthropic api_key header: {e}"))
-            })?;
-            headers.insert(HeaderName::from_static("x-api-key"), val);
-        }
-        apply_extra_headers(&mut headers, &self.extra_headers)?;
-        Ok(headers)
+        Ok(self.base_headers.clone())
     }
 }
 
@@ -137,11 +141,12 @@ impl GatewayBackend for AnthropicProvider {
         let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let resp = send_request_with_retry(
-            &self.client,
+            self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
+            self.timeout,
             &self.retry,
         )
         .await?;
@@ -173,11 +178,12 @@ impl GatewayBackend for AnthropicProvider {
         let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let mut resp = send_request_with_retry(
-            &self.client,
+            self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
+            self.timeout,
             &self.retry,
         )
         .await?;

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -238,9 +238,23 @@ pub struct UsageLedgerSnapshot {
     pub recent_records: Vec<CallRecord>,
 }
 
-#[derive(Debug, Default)]
+pub const DEFAULT_MAX_RECENT_RECORDS: usize = 512;
+
+#[derive(Debug)]
 struct UsageLedgerInner {
-    records: Vec<CallRecord>,
+    records: VecDeque<CallRecord>,
+    max_records: usize,
+    totals: UsageLedgerSnapshot,
+}
+
+impl Default for UsageLedgerInner {
+    fn default() -> Self {
+        Self {
+            records: VecDeque::new(),
+            max_records: DEFAULT_MAX_RECENT_RECORDS,
+            totals: UsageLedgerSnapshot::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -253,51 +267,65 @@ impl UsageLedger {
         Self::default()
     }
 
+    pub fn with_max_records(max_records: usize) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(UsageLedgerInner {
+                records: VecDeque::with_capacity(max_records.min(DEFAULT_MAX_RECENT_RECORDS)),
+                max_records: max_records.max(1),
+                totals: UsageLedgerSnapshot::default(),
+            })),
+        }
+    }
+
     pub fn record(&self, record: CallRecord) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.records.push(record);
+        let totals = &mut guard.totals;
+        totals.total_calls += 1;
+        if record.success {
+            totals.successful_calls += 1;
+        } else {
+            totals.failed_calls += 1;
+        }
+        if record.fallback_used {
+            totals.fallback_calls += 1;
+        }
+        totals.total_prompt_tokens += record.prompt_tokens;
+        totals.total_completion_tokens += record.completion_tokens;
+        totals.total_cache_read_tokens += record.cache_read_tokens;
+        totals.total_cache_write_tokens += record.cache_write_tokens;
+        totals.total_cost_usd += record.cost_usd;
+
+        let entry = totals
+            .by_provider
+            .entry(record.provider_id.clone())
+            .or_default();
+        entry.calls += 1;
+        if record.success {
+            entry.successful_calls += 1;
+        } else {
+            entry.failed_calls += 1;
+        }
+        entry.prompt_tokens += record.prompt_tokens;
+        entry.completion_tokens += record.completion_tokens;
+        entry.cost_usd += record.cost_usd;
+
+        let max_records = guard.max_records;
+        if guard.records.len() >= max_records {
+            guard.records.pop_front();
+        }
+        guard.records.push_back(record);
     }
 
     pub fn clear(&self) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.records.clear();
+        guard.totals = UsageLedgerSnapshot::default();
     }
 
     pub fn snapshot(&self) -> UsageLedgerSnapshot {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut snap = UsageLedgerSnapshot {
-            recent_records: guard.records.clone(),
-            ..Default::default()
-        };
-
-        for rec in &guard.records {
-            snap.total_calls += 1;
-            if rec.success {
-                snap.successful_calls += 1;
-            } else {
-                snap.failed_calls += 1;
-            }
-            if rec.fallback_used {
-                snap.fallback_calls += 1;
-            }
-            snap.total_prompt_tokens += rec.prompt_tokens;
-            snap.total_completion_tokens += rec.completion_tokens;
-            snap.total_cache_read_tokens += rec.cache_read_tokens;
-            snap.total_cache_write_tokens += rec.cache_write_tokens;
-            snap.total_cost_usd += rec.cost_usd;
-
-            let entry = snap.by_provider.entry(rec.provider_id.clone()).or_default();
-            entry.calls += 1;
-            if rec.success {
-                entry.successful_calls += 1;
-            } else {
-                entry.failed_calls += 1;
-            }
-            entry.prompt_tokens += rec.prompt_tokens;
-            entry.completion_tokens += rec.completion_tokens;
-            entry.cost_usd += rec.cost_usd;
-        }
-
+        let mut snap = guard.totals.clone();
+        snap.recent_records = guard.records.iter().cloned().collect();
         snap
     }
 }
@@ -372,5 +400,36 @@ mod tests {
         assert_eq!(snap.total_cache_read_tokens, 200);
         assert_eq!(snap.by_provider["anthropic-primary"].failed_calls, 1);
         assert_eq!(snap.by_provider["openai-fallback"].successful_calls, 1);
+    }
+
+    #[test]
+    fn usage_ledger_caps_recent_records_while_preserving_running_totals() {
+        let ledger = UsageLedger::with_max_records(2);
+        for i in 0..5u64 {
+            ledger.record(CallRecord {
+                timestamp: Utc::now(),
+                provider_id: "p1".to_string(),
+                provider_kind: ProviderKind::OpenAiCompatible,
+                model: "gpt-4o-mini".to_string(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: 0.01,
+                cost_label: None,
+                latency_ms: i,
+                success: true,
+                fallback_used: false,
+                error: None,
+            });
+        }
+        let snap = ledger.snapshot();
+        assert_eq!(snap.total_calls, 5);
+        assert_eq!(snap.total_prompt_tokens, 50);
+        assert_eq!(snap.total_completion_tokens, 25);
+        assert!((snap.total_cost_usd - 0.05).abs() < 1e-9);
+        assert_eq!(snap.recent_records.len(), 2);
+        assert_eq!(snap.recent_records[0].latency_ms, 3);
+        assert_eq!(snap.recent_records[1].latency_ms, 4);
     }
 }

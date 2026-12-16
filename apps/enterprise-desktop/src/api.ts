@@ -722,6 +722,14 @@ export type AgentStreamEvent =
       timestamp: string;
     }
   | {
+      kind: "thoughtDelta";
+      jobId: string;
+      messageIndex: number;
+      role: string;
+      delta: string;
+      timestamp: string;
+    }
+  | {
       kind: "planCommitted";
       jobId: string;
       plan: ExecutionPlan;

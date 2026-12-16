@@ -81,7 +81,7 @@ Bên trong `<data_dir>` gồm các thành phần chính sau:
 | `tool_overrides.toml` | Quy tắc tinh chỉnh mô tả/thẻ/domain công cụ được áp dụng khi đồng bộ MCP tools. |
 | `overrides_history/` | Thư mục lưu các snapshot theo mốc thời gian (`<epoch_ms_16>_<seq_06>/`) để hoàn tác (`Undo Last Optimization`). |
 | `web_profiles/{chatgpt,claude,gemini}/` | Thư mục `data_directory` WebView cô lập cho từng tài khoản Web (lưu cookie/session cục bộ trên máy). |
-| `web_adapters.toml` | Tệp tùy chọn (nếu tồn tại sẽ hot-reload) để ghi đè CSS selector và URL pattern cho `WebAccountProvider`. |
+| `web_adapters.toml` | Tệp tùy chọn được tải động khi khởi động/lần đầu sử dụng (và cache trong phiên qua `OnceLock`) để ghi đè CSS selector và URL pattern cho `WebAccountProvider` mà không cần biên dịch lại; khởi động lại EAA nếu chỉnh sửa lúc app đang chạy. |
 | `snapshots/` | Lưu bản chụp tệp trước khi sửa bằng hàm băm **BLAKE3** + nén **zstd** phục vụ Rollback. |
 | `apps/`, `workspaces/`, `flows/`, `skills/`, `traces/`, `backups/knowledge/` | Chứa Craft Apps đã cài (`apps/<app>/<version>/`), workspace đầu ra, flow tùy chỉnh, tệp `SKILL.md`, log JSONL và bản sao lưu tri thức `.eaa-kb`. |
 
@@ -226,7 +226,7 @@ Tính năng **`WebAccountProvider`** cho phép bạn tận dụng trực tiếp 
   - Hỗ trợ **XML tool polyfill** (`<eaa_tool>{"name": "...", "arguments": {...}}</eaa_tool>` — `web_tool_polyfill.rs`) và đồng bộ hội thoại tăng dần theo hash BLAKE3 (`is_new_chat = false` cho các lượt tool nối tiếp, `is_new_chat = true` khi rẽ nhánh mới) với mutex tuần tự theo từng tab và timeout mặc định **`120s`**.
 - **Tùy biến selector không cần build lại app (`web_adapters.toml`)**:
   - Bản mặc định được nhúng sẵn từ `apps/enterprise-desktop/src-tauri/assets/web_adapters.toml`.
-  - Nếu ChatGPT/Claude/Gemini thay đổi giao diện DOM hoặc URL endpoint, quản trị viên có thể đặt tệp **`<data_dir>/web_adapters.toml`** để **hot-reload** các trường `input_selectors`, `send_button_selectors`, `new_chat_selectors`, `file_input_selectors`, `captcha_selectors`, `login_dom_selectors`, `login_url_patterns`, `stream_endpoint_patterns`, `stream_format`, `max_inline_chars` mà không cần biên dịch lại ứng dụng. *(Nếu file tùy chỉnh bị lỗi cú pháp TOML, EAA tự động fallback về bản mặc định an toàn.)*
+  - Nếu ChatGPT/Claude/Gemini thay đổi giao diện DOM hoặc URL endpoint, quản trị viên có thể đặt tệp **`<data_dir>/web_adapters.toml`** để tải động khi khởi động/lần đầu sử dụng (cache trong phiên qua `OnceLock<WebAdaptersConfig>`) các trường `input_selectors`, `send_button_selectors`, `new_chat_selectors`, `file_input_selectors`, `captcha_selectors`, `login_dom_selectors`, `login_url_patterns`, `stream_endpoint_patterns`, `stream_format`, `max_inline_chars` mà không cần biên dịch lại ứng dụng. *(Nếu chỉnh sửa tệp trong lúc EAA đang chạy, hãy khởi động lại ứng dụng để áp dụng; nếu file tùy chỉnh bị lỗi cú pháp TOML, EAA tự động fallback về bản mặc định an toàn.)*
 
 ---
 
@@ -533,7 +533,7 @@ eaa swarm run "Phân tích báo cáo và tổng hợp slide" --max-rework 2
 
 | Tình huống | Nguyên nhân & Cách khắc phục |
 |---|---|
-| **Tài khoản Web hiện `Cần xác nhận lại` hoặc bị lỗi CAPTCHA/401/403** | Bấm **`Mở cửa sổ xác nhận`** trên Attention Banner (hoặc **`Xác minh ngay`** trong `Cài đặt → Tài khoản Web`), giải CAPTCHA / đăng nhập lại trong WebView. Nếu giao diện web mới thay đổi selector, có thể cập nhật `<data_dir>/web_adapters.toml` mà không cần cài lại app. |
+| **Tài khoản Web hiện `Cần xác nhận lại` hoặc bị lỗi CAPTCHA/401/403** | Bấm **`Mở cửa sổ xác nhận`** trên Attention Banner (hoặc **`Xác minh ngay`** trong `Cài đặt → Tài khoản Web`), giải CAPTCHA / đăng nhập lại trong WebView. Nếu giao diện web mới thay đổi selector, có thể cập nhật `<data_dir>/web_adapters.toml` mà không cần cài lại app (khởi động lại EAA nếu sửa lúc app đang chạy). |
 | **Muốn đăng nhập lại tài khoản Web khác (đổi tài khoản ChatGPT/Claude/Gemini)** | Lưu ý bấm nút `X` trên cửa sổ WebView chỉ ẩn cửa sổ để giữ phiên ấm. Hãy vào **Cài đặt → Chung & LLM → Tài khoản Web** và bấm **`Đăng xuất`** để xóa sạch `web_profiles/<provider>/`, sau đó bấm **`Đăng nhập`** lại. |
 | **Tài liệu Word/PDF/Excel trong Knowledge Base bị kẹt ở `Pending CLI`** | Ứng dụng Craft CLI tương ứng (`wordcraft-cli`, `pdfcraft-cli`, `gridcraft-cli`, `deckcraft-cli`) chưa được cài. Mở **Cài đặt → Ứng dụng EAA**, bấm **`Cài bản mới nhất`** (hoặc **`Chọn file .exe`**), hệ thống sẽ tự động tiếp tục lập chỉ mục hàng đợi. |
 | **Cảnh báo `⚠️ Chưa có Vision Model`** | Mở **Cài đặt → Chung & LLM**, thêm Slot 2 với role `vision` (vd `gemma4:31b`), tích `Hỗ trợ Vision / đọc ảnh (supportsVision)` hoặc chọn ở mục `Vision Model dự phòng / đồng bộ`, rồi bấm **`Lưu cài đặt`**. |

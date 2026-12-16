@@ -367,6 +367,7 @@ impl StreamEmitter {
 
 struct WatchCursor {
     last_msg_len: usize,
+    last_messages_json_len: usize,
     seen_step_ids: HashSet<String>,
     seen_proposal_ids: HashSet<String>,
     last_checkpoint_id: i64,
@@ -385,20 +386,21 @@ struct WatchCursor {
 impl WatchCursor {
     fn snapshot_existing(rt: &AgentRuntime, job_id: &str, initial_status: Option<&str>) -> Self {
         let storage = rt.storage();
-        let (last_msg_len, last_token_in, last_token_out, last_cost_usd, job_status) =
+        let (last_msg_len, last_messages_json_len, last_token_in, last_token_out, last_cost_usd, job_status) =
             match storage.get_job(job_id) {
                 Ok(job) => {
                     let msgs: Vec<Message> =
                         serde_json::from_str(&job.messages_json).unwrap_or_default();
                     (
                         msgs.len(),
+                        job.messages_json.len(),
                         job.token_in,
                         job.token_out,
                         job.cost_usd,
                         Some(job.status.as_str().to_string()),
                     )
                 }
-                Err(_) => (0, 0, 0, 0.0, None),
+                Err(_) => (0, 0, 0, 0, 0.0, None),
             };
 
         let seen_step_ids = storage
@@ -430,6 +432,7 @@ impl WatchCursor {
 
         Self {
             last_msg_len,
+            last_messages_json_len,
             seen_step_ids,
             seen_proposal_ids,
             last_checkpoint_id,
@@ -826,6 +829,7 @@ fn poll_job_stream_once(
     job_id: &str,
     route_id: Option<&str>,
     cursor: &mut WatchCursor,
+    force_messages_check: bool,
 ) {
     let storage = emitter.runtime.storage();
     let job = match storage.get_job(job_id) {
@@ -833,25 +837,28 @@ fn poll_job_stream_once(
         Err(_) => return,
     };
 
-    let messages: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap_or_default();
-    if messages.len() < cursor.last_msg_len {
-        cursor.last_msg_len = 0;
-    }
-    for (idx, msg) in messages.iter().enumerate().skip(cursor.last_msg_len) {
-        if msg.role == MessageRole::Assistant
-            && !msg.content.trim().is_empty()
-            && !is_synthetic_retry_prompt(&msg.content)
-        {
-            emitter.emit_stream(AgentStreamEvent::Thought {
-                job_id: job_id.to_string(),
-                message_index: idx,
-                role: message_role_str(msg.role).to_string(),
-                content: msg.content.clone(),
-                timestamp: now_iso(),
-            });
+    if force_messages_check || job.messages_json.len() != cursor.last_messages_json_len {
+        cursor.last_messages_json_len = job.messages_json.len();
+        let messages: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap_or_default();
+        if messages.len() < cursor.last_msg_len {
+            cursor.last_msg_len = 0;
         }
+        for (idx, msg) in messages.iter().enumerate().skip(cursor.last_msg_len) {
+            if msg.role == MessageRole::Assistant
+                && !msg.content.trim().is_empty()
+                && !is_synthetic_retry_prompt(&msg.content)
+            {
+                emitter.emit_stream(AgentStreamEvent::Thought {
+                    job_id: job_id.to_string(),
+                    message_index: idx,
+                    role: message_role_str(msg.role).to_string(),
+                    content: msg.content.clone(),
+                    timestamp: now_iso(),
+                });
+            }
+        }
+        cursor.last_msg_len = messages.len();
     }
-    cursor.last_msg_len = messages.len();
 
     if let Ok(steps) = storage.list_steps(job_id) {
         for step in steps {
@@ -1056,6 +1063,8 @@ where
     F: Future<Output = anyhow::Result<Job>>,
 {
     tokio::pin!(fut);
+    let mut delta_rx = emitter.runtime.subscribe_stream_deltas();
+    let mut delta_open = true;
     let mut ticker = tokio::time::interval(Duration::from_millis(WATCH_POLL_INTERVAL_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -1064,13 +1073,30 @@ where
         tokio::select! {
             biased;
             res = &mut fut => break res,
+            ev = delta_rx.recv(), if delta_open => {
+                match ev {
+                    Ok(d) if d.job_id == job_id => {
+                        emitter.emit_stream(AgentStreamEvent::ThoughtDelta {
+                            job_id: d.job_id,
+                            message_index: d.message_index,
+                            role: d.role,
+                            delta: d.delta,
+                            timestamp: now_iso(),
+                        });
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        delta_open = false;
+                    }
+                }
+            }
             _ = ticker.tick() => {
-                poll_job_stream_once(emitter, job_id, route_id, cursor);
+                poll_job_stream_once(emitter, job_id, route_id, cursor, false);
             }
         }
     };
 
-    poll_job_stream_once(emitter, job_id, route_id, cursor);
+    poll_job_stream_once(emitter, job_id, route_id, cursor, true);
     result
 }
 
@@ -1131,31 +1157,44 @@ fn spawn_watched_background_job<F>(
     F: Future<Output = anyhow::Result<Job>> + Send + 'static,
 {
     let task = async move {
-        let _slot = in_flight_slot;
-        let rt = Arc::clone(&emitter.runtime);
         let res =
             run_future_with_watcher(&emitter, &job_id, route_id.as_deref(), &mut cursor, fut).await;
+        // Release the per-conversation slot immediately once execution finishes so follow-up
+        // messages are never blocked behind post-job self-tuning analysis.
+        drop(in_flight_slot);
         match res {
             Ok(job) => {
                 if job.status == JobStatus::Completed {
-                    match rt
-                        .analyze_job_for_improvements(&job_id, route_id.as_deref())
-                        .await
-                    {
-                        Ok(_) => {
-                            emit_new_optimization_proposals(
-                                &emitter,
-                                &job_id,
-                                &mut cursor.seen_proposal_ids,
-                            );
+                    let rt = Arc::clone(&emitter.runtime);
+                    let bg_emitter = emitter.clone();
+                    let bg_job_id = job_id.clone();
+                    let bg_route = route_id.clone();
+                    let mut seen_proposals = std::mem::take(&mut cursor.seen_proposal_ids);
+                    let post_task = async move {
+                        match rt
+                            .analyze_job_for_improvements(&bg_job_id, bg_route.as_deref())
+                            .await
+                        {
+                            Ok(_) => {
+                                emit_new_optimization_proposals(
+                                    &bg_emitter,
+                                    &bg_job_id,
+                                    &mut seen_proposals,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    job_id = %bg_job_id,
+                                    error = %err,
+                                    "post-job self-tuning analysis failed"
+                                );
+                            }
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                job_id = %job_id,
-                                error = %err,
-                                "post-job self-tuning analysis failed"
-                            );
-                        }
+                    };
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(post_task);
+                    } else {
+                        tauri::async_runtime::spawn(post_task);
                     }
                 }
             }
@@ -1262,6 +1301,11 @@ pub async fn send_message_impl(
     let llm_override = resolve_route_for_chat(&cfg, route_id.as_deref(), state_route.as_deref());
     let inp = normalize_optional_path(input_path);
 
+    let pre_slot = match conversation_id.as_deref() {
+        Some(conv_id) => Some(state.try_reserve_job_slot(conv_id)?),
+        None => None,
+    };
+
     let (job_id, guard) = state
         .runtime
         .chat_send_for_run(
@@ -1272,7 +1316,13 @@ pub async fn send_message_impl(
         )
         .map_err(err_str)?;
 
-    let slot = state.try_reserve_job_slot(&job_id)?;
+    let slot = match pre_slot {
+        Some(s) if Some(job_id.as_str()) == conversation_id.as_deref() => s,
+        other => {
+            drop(other);
+            state.try_reserve_job_slot(&job_id)?
+        }
+    };
 
     if let Some(ref rid) = llm_override {
         state.set_active_route_id(Some(rid.clone()));

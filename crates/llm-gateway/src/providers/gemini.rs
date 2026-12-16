@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use agent_llm::ChatRequest;
 use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
@@ -14,8 +16,9 @@ use crate::normalize::{
     normalize_tool_arguments,
 };
 use crate::providers::{
-    GatewayBackend, apply_extra_headers, build_http_client, resolve_effective_max_output_tokens,
-    resolve_effective_model, send_request_with_retry,
+    DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
+    resolve_effective_max_output_tokens, resolve_effective_model, send_request_with_retry,
+    shared_http_client_for_url,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
@@ -27,19 +30,19 @@ const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com
 
 #[derive(Debug, Clone)]
 pub struct GeminiProvider {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    timeout: Duration,
     id: String,
     base_url: String,
     model: String,
-    api_key: Option<String>,
     max_output_tokens: Option<u64>,
-    extra_headers: BTreeMap<String, String>,
+    base_headers: HeaderMap,
+    requires_api_key: bool,
     retry: RetryPolicy,
 }
 
 impl GeminiProvider {
     pub fn from_config(cfg: GatewayProviderConfig, retry: RetryPolicy) -> GatewayResult<Self> {
-        let client = build_http_client(cfg.timeout_secs)?;
         let trimmed_base = cfg.base_url.trim().trim_end_matches('/');
         let base_url = if trimmed_base.is_empty() {
             DEFAULT_GEMINI_BASE_URL.to_string()
@@ -50,15 +53,28 @@ impl GeminiProvider {
             .api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        let requires_api_key = !is_local_url(&base_url) && api_key.is_none();
 
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(key) = &api_key {
+            let val = HeaderValue::from_str(key).map_err(|e| {
+                GatewayError::InvalidConfig(format!("invalid gemini api_key header: {e}"))
+            })?;
+            base_headers.insert(HeaderName::from_static("x-goog-api-key"), val);
+        }
+        apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
+
+        let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             client,
+            timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             id: cfg.id,
             base_url,
             model: cfg.model,
-            api_key,
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
-            extra_headers: cfg.extra_headers,
+            base_headers,
+            requires_api_key,
             retry,
         })
     }
@@ -90,22 +106,12 @@ impl GeminiProvider {
     }
 
     fn build_headers(&self) -> GatewayResult<HeaderMap> {
-        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+        if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(key) = &self.api_key {
-            let val = HeaderValue::from_str(key).map_err(|e| {
-                GatewayError::InvalidConfig(format!("invalid gemini api_key header: {e}"))
-            })?;
-            headers.insert(HeaderName::from_static("x-goog-api-key"), val);
-        }
-        apply_extra_headers(&mut headers, &self.extra_headers)?;
-        Ok(headers)
+        Ok(self.base_headers.clone())
     }
 }
 
@@ -147,11 +153,12 @@ impl GatewayBackend for GeminiProvider {
         let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url(effective_model, false);
         let resp = send_request_with_retry(
-            &self.client,
+            self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
+            self.timeout,
             &self.retry,
         )
         .await?;
@@ -177,11 +184,12 @@ impl GatewayBackend for GeminiProvider {
         let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url(effective_model, true);
         let mut resp = send_request_with_retry(
-            &self.client,
+            self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
+            self.timeout,
             &self.retry,
         )
         .await?;
@@ -216,41 +224,45 @@ impl GatewayBackend for GeminiProvider {
             });
         }
 
-        let headers = self.build_headers()?;
-        let url = self.batch_embed_endpoint_url(model);
-        let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(req.inputs.len());
-        let mut total_usage = UsageStats::default();
-        let mut resolved_dim = req.dimensions.unwrap_or(0);
+        let headers = Arc::new(self.build_headers()?);
+        let url: Arc<str> = Arc::from(self.batch_embed_endpoint_url(model));
+        let provider_id: Arc<str> = Arc::from(self.id.as_str());
+        let model_owned: Arc<str> = Arc::from(model);
+        let client = self.client;
+        let timeout = self.timeout;
+        let retry = self.retry;
+        let dimensions = req.dimensions;
 
-        for chunk in req.inputs.chunks(DEFAULT_EMBEDDING_BATCH_SIZE) {
-            let payload = build_gemini_batch_embed_payload(model, chunk, req.dimensions);
-            let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-            let resp = send_request_with_retry(
-                &self.client,
-                &self.id,
-                &url,
-                &headers,
-                &body_bytes,
-                &self.retry,
-            )
-            .await?;
-            let raw_body = resp.text().await?;
-            let parsed = parse_gemini_batch_embed_response(&raw_body, model, chunk)?;
-            if resolved_dim == 0 {
-                resolved_dim = parsed.dim;
-            }
-            total_usage.prompt_tokens = total_usage
-                .prompt_tokens
-                .saturating_add(parsed.usage.prompt_tokens);
-            all_embeddings.extend(parsed.embeddings);
-        }
-
-        Ok(EmbeddingResponse {
-            embeddings: all_embeddings,
-            dim: resolved_dim,
-            model: model.to_string(),
-            usage: total_usage,
-        })
+        embed_chunks_concurrently(
+            &req.inputs,
+            DEFAULT_EMBEDDING_BATCH_SIZE,
+            DEFAULT_EMBED_CONCURRENCY,
+            model,
+            dimensions.unwrap_or(0),
+            move |chunk| {
+                let headers = Arc::clone(&headers);
+                let url = Arc::clone(&url);
+                let provider_id = Arc::clone(&provider_id);
+                let model_owned = Arc::clone(&model_owned);
+                async move {
+                    let payload = build_gemini_batch_embed_payload(&model_owned, &chunk, dimensions);
+                    let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                    let resp = send_request_with_retry(
+                        client,
+                        &provider_id,
+                        &url,
+                        &headers,
+                        &body_bytes,
+                        timeout,
+                        &retry,
+                    )
+                    .await?;
+                    let raw_body = resp.text().await?;
+                    parse_gemini_batch_embed_response(&raw_body, &model_owned, &chunk)
+                }
+            },
+        )
+        .await
     }
 }
 

@@ -1,9 +1,13 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use agent_harness::{ModelFactory, ModelPool, ModelPoolEntry};
 use agent_llm::{
-    ChatRequest, LlmProvider, OllamaProvider, OpenAiCompatibleProvider, ProviderPingResult,
-    ScriptedProvider, infer_vision_support, probe_ollama_model_capabilities,
+    ChatRequest, LlmProvider, ModelCapabilities, OllamaProvider, OpenAiCompatibleProvider,
+    ProviderPingResult, ScriptedProvider, infer_vision_support, probe_ollama_model_capabilities,
     scripted_business_mcp_responses, scripted_cad_qto_responses, scripted_chat_echo,
     scripted_mail_triage_responses, scripted_media_brief_responses,
     scripted_pdf_grid_word_responses, scripted_resume_finish,
@@ -17,6 +21,77 @@ use llm_gateway::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+const MAX_CACHED_GATEWAYS: usize = 64;
+const MAX_CACHED_MODEL_POOLS: usize = 32;
+const MAX_CACHED_VISION_CAPABILITIES: usize = 128;
+const VISION_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+static GATEWAY_CACHE: OnceLock<RwLock<HashMap<u64, Arc<LlmGateway>>>> = OnceLock::new();
+static MODEL_POOL_CACHE: OnceLock<RwLock<HashMap<u64, (Vec<ModelPoolEntry>, ModelFactory)>>> =
+    OnceLock::new();
+static VISION_CAPABILITY_CACHE: OnceLock<
+    RwLock<HashMap<(String, String), (Instant, ModelCapabilities)>>,
+> = OnceLock::new();
+
+fn gateway_cache() -> &'static RwLock<HashMap<u64, Arc<LlmGateway>>> {
+    GATEWAY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn model_pool_cache() -> &'static RwLock<HashMap<u64, (Vec<ModelPoolEntry>, ModelFactory)>> {
+    MODEL_POOL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn vision_capability_cache()
+-> &'static RwLock<HashMap<(String, String), (Instant, ModelCapabilities)>> {
+    VISION_CAPABILITY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn config_fingerprint(
+    cfg: &AppConfig,
+    provider_override: Option<&str>,
+    web_transport: Option<&Arc<dyn WebSessionTransport>>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if let Ok(bytes) = serde_json::to_vec(&(&cfg.llm, &cfg.gateway, &cfg.harness.vision_model)) {
+        bytes.hash(&mut hasher);
+    }
+    provider_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .hash(&mut hasher);
+    let wt_ptr = web_transport
+        .map(|t| Arc::as_ptr(t) as *const () as usize)
+        .unwrap_or(0);
+    wt_ptr.hash(&mut hasher);
+    secrets::secret_generation().hash(&mut hasher);
+
+    const KNOWN_KEY_ENVS: &[&str] = &[
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "LOCAL_BRIDGE_API_KEY",
+        "BRIDGE_API_KEY",
+        "OLLAMA_API_KEY",
+    ];
+    for var in KNOWN_KEY_ENVS {
+        var.hash(&mut hasher);
+        std::env::var(var).ok().hash(&mut hasher);
+    }
+    for route in &cfg.gateway.routes {
+        if let Some(env_name) = route
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            env_name.hash(&mut hasher);
+            std::env::var(env_name).ok().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
 
 pub enum ProviderPurpose {
     Flow1 {
@@ -287,6 +362,28 @@ pub fn build_gateway_with_override(
 }
 
 pub fn build_gateway_with_web_transport(
+    cfg: &AppConfig,
+    provider_override: Option<&str>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Result<Arc<LlmGateway>> {
+    let key = config_fingerprint(cfg, provider_override, web_transport.as_ref());
+    if let Ok(guard) = gateway_cache().read()
+        && let Some(cached) = guard.get(&key)
+    {
+        return Ok(Arc::clone(cached));
+    }
+
+    let built = build_gateway_uncached(cfg, provider_override, web_transport)?;
+    if let Ok(mut guard) = gateway_cache().write() {
+        if guard.len() >= MAX_CACHED_GATEWAYS {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    Ok(built)
+}
+
+fn build_gateway_uncached(
     cfg: &AppConfig,
     provider_override: Option<&str>,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
@@ -687,6 +784,17 @@ pub fn build_model_pool(
         return Arc::new(ModelPool::single(default_provider));
     }
 
+    let key = config_fingerprint(cfg, None, None);
+    if let Ok(guard) = model_pool_cache().read()
+        && let Some((cached_entries, cached_factory)) = guard.get(&key)
+    {
+        return Arc::new(ModelPool::new(
+            default_provider,
+            cached_entries.clone(),
+            Some(Arc::clone(cached_factory)),
+        ));
+    }
+
     let profiles = cfg
         .llm
         .effective_profiles(cfg.harness.vision_model.as_deref());
@@ -711,6 +819,13 @@ pub fn build_model_pool(
     let cfg_clone = cfg.clone();
     let factory: ModelFactory =
         Arc::new(move |name: &str| build_provider_for_model_name(&cfg_clone, name));
+
+    if let Ok(mut guard) = model_pool_cache().write() {
+        if guard.len() >= MAX_CACHED_MODEL_POOLS {
+            guard.clear();
+        }
+        guard.insert(key, (entries.clone(), Arc::clone(&factory)));
+    }
 
     Arc::new(ModelPool::new(default_provider, entries, Some(factory)))
 }
@@ -814,7 +929,23 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
         };
     }
 
-    let mut probed_profiles: Vec<(LlmModelProfile, bool)> = Vec::with_capacity(profiles.len());
+    let is_global_cloud_or_gateway = is_openai_compatible_mode(&cfg.llm.provider)
+        || is_gateway_provider_mode(&cfg.llm.provider)
+        || gateway_flags_active(cfg);
+
+    #[derive(Clone)]
+    enum ProfileResolution {
+        Static(bool),
+        OllamaProbe {
+            base_url: String,
+            model: String,
+        },
+    }
+
+    let mut pending_probes: HashMap<(String, String), String> = HashMap::new();
+    let mut profile_resolutions: Vec<(LlmModelProfile, ProfileResolution)> =
+        Vec::with_capacity(profiles.len());
+
     for profile in &profiles {
         let p_provider = profile
             .provider
@@ -828,39 +959,147 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(cfg.llm.base_url.as_str());
-        let p_api_key = resolve_provider_api_key(p_provider);
-        let supports = if p_provider.eq_ignore_ascii_case("scripted") {
-            true
+
+        let res = if p_provider.eq_ignore_ascii_case("scripted") {
+            ProfileResolution::Static(true)
         } else if is_openai_compatible_mode(p_provider)
             || is_gateway_provider_mode(p_provider)
             || gateway_flags_active(cfg)
         {
-            infer_vision_support(&profile.model)
+            ProfileResolution::Static(infer_vision_support(&profile.model))
         } else {
-            probe_ollama_model_capabilities(p_base_url, &profile.model, p_api_key.as_deref())
-                .await
-                .supports_vision
+            let key = (p_base_url.to_string(), profile.model.clone());
+            pending_probes
+                .entry(key)
+                .or_insert_with(|| p_provider.to_string());
+            ProfileResolution::OllamaProbe {
+                base_url: p_base_url.to_string(),
+                model: profile.model.clone(),
+            }
         };
-        probed_profiles.push((profile.clone(), supports));
+        profile_resolutions.push((profile.clone(), res));
     }
+
+    let primary_needs_probe = !is_global_cloud_or_gateway
+        && !profiles
+            .iter()
+            .any(|p| p.model.eq_ignore_ascii_case(cfg.llm.model.trim()));
+    if primary_needs_probe {
+        pending_probes
+            .entry((cfg.llm.base_url.clone(), cfg.llm.model.clone()))
+            .or_insert_with(|| cfg.llm.provider.clone());
+    }
+
+    let legacy_needs_probe = legacy_vision_model.as_deref().is_some_and(|vm| {
+        !is_global_cloud_or_gateway
+            && !profiles.iter().any(|p| p.model.eq_ignore_ascii_case(vm))
+    });
+    if legacy_needs_probe && let Some(vm) = legacy_vision_model.as_deref() {
+        pending_probes
+            .entry((cfg.llm.base_url.clone(), vm.to_string()))
+            .or_insert_with(|| cfg.llm.provider.clone());
+    }
+
+    let mut resolved_caps: HashMap<(String, String), bool> =
+        HashMap::with_capacity(pending_probes.len());
+    let mut cache_misses: Vec<(String, String, String)> = Vec::new();
+    let now = Instant::now();
+    if !pending_probes.is_empty()
+        && let Ok(guard) = vision_capability_cache().read()
+    {
+        for ((base_url, model), provider) in pending_probes {
+            let cache_key = (base_url.clone(), model.clone());
+            if let Some((ts, caps)) = guard.get(&cache_key)
+                && now.duration_since(*ts) < VISION_CAPABILITY_CACHE_TTL
+            {
+                resolved_caps.insert(cache_key, caps.supports_vision);
+            } else {
+                cache_misses.push((base_url, model, provider));
+            }
+        }
+    } else {
+        for ((base_url, model), provider) in pending_probes {
+            cache_misses.push((base_url, model, provider));
+        }
+    }
+
+    if !cache_misses.is_empty() {
+        // Resolve unique provider API keys off the async worker thread once for cold misses.
+        let unique_providers: Vec<String> = cache_misses
+            .iter()
+            .map(|(_, _, p)| p.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        let key_map: HashMap<String, Option<String>> = tokio::task::spawn_blocking(move || {
+            unique_providers
+                .into_iter()
+                .map(|p| {
+                    let k = resolve_provider_api_key(&p);
+                    (p, k)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (base_url, model, provider) in cache_misses {
+            let api_key = key_map.get(&provider).cloned().flatten();
+            join_set.spawn(async move {
+                let caps =
+                    probe_ollama_model_capabilities(&base_url, &model, api_key.as_deref()).await;
+                ((base_url, model), caps)
+            });
+        }
+
+        let mut newly_probed = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((cache_key, caps)) = joined {
+                resolved_caps.insert(cache_key.clone(), caps.supports_vision);
+                newly_probed.push((cache_key, caps));
+            }
+        }
+
+        if !newly_probed.is_empty()
+            && let Ok(mut guard) = vision_capability_cache().write()
+        {
+            if guard.len() + newly_probed.len() > MAX_CACHED_VISION_CAPABILITIES {
+                guard.clear();
+            }
+            let ts = Instant::now();
+            for (k, v) in newly_probed {
+                guard.insert(k, (ts, v));
+            }
+        }
+    }
+
+    let probed_profiles: Vec<(LlmModelProfile, bool)> = profile_resolutions
+        .into_iter()
+        .map(|(profile, res)| {
+            let supports = match res {
+                ProfileResolution::Static(v) => v,
+                ProfileResolution::OllamaProbe { base_url, model } => resolved_caps
+                    .get(&(base_url, model.clone()))
+                    .copied()
+                    .unwrap_or_else(|| infer_vision_support(&model)),
+            };
+            (profile, supports)
+        })
+        .collect();
 
     let primary_supports_vision = if let Some((_, supports)) = probed_profiles
         .iter()
         .find(|(p, _)| p.model.eq_ignore_ascii_case(cfg.llm.model.trim()))
     {
         *supports
+    } else if is_global_cloud_or_gateway {
+        infer_vision_support(&cfg.llm.model)
     } else {
-        let is_cloud_or_gateway = is_openai_compatible_mode(&cfg.llm.provider)
-            || is_gateway_provider_mode(&cfg.llm.provider)
-            || gateway_flags_active(cfg);
-        let api_key = resolve_provider_api_key(&cfg.llm.provider);
-        if is_cloud_or_gateway {
-            infer_vision_support(&cfg.llm.model)
-        } else {
-            probe_ollama_model_capabilities(&cfg.llm.base_url, &cfg.llm.model, api_key.as_deref())
-                .await
-                .supports_vision
-        }
+        resolved_caps
+            .get(&(cfg.llm.base_url.clone(), cfg.llm.model.clone()))
+            .copied()
+            .unwrap_or_else(|| infer_vision_support(&cfg.llm.model))
     };
 
     let legacy_vision_supports = match legacy_vision_model.as_deref() {
@@ -870,16 +1109,13 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
                 .find(|(p, _)| p.model.eq_ignore_ascii_case(vm))
             {
                 *supports
-            } else if is_openai_compatible_mode(&cfg.llm.provider)
-                || is_gateway_provider_mode(&cfg.llm.provider)
-                || gateway_flags_active(cfg)
-            {
+            } else if is_global_cloud_or_gateway {
                 infer_vision_support(vm)
             } else {
-                let api_key = resolve_provider_api_key(&cfg.llm.provider);
-                probe_ollama_model_capabilities(&cfg.llm.base_url, vm, api_key.as_deref())
-                    .await
-                    .supports_vision
+                resolved_caps
+                    .get(&(cfg.llm.base_url.clone(), vm.to_string()))
+                    .copied()
+                    .unwrap_or_else(|| infer_vision_support(vm))
             }
         }
         None => false,
@@ -1166,5 +1402,152 @@ mod tests {
             effective_base_url_for_mode("https://openrouter.ai/api/v1", ProviderKind::OpenAiCompatible),
             "https://openrouter.ai/api/v1"
         );
+    }
+
+    #[test]
+    fn gateway_and_model_pool_caches_reuse_identical_configs_and_invalidate_on_change() {
+        let mut cfg = AppConfig::default();
+        cfg.gateway.enabled = true;
+        cfg.gateway.routes.push(GatewayRouteConfig {
+            id: "local-main".to_string(),
+            provider: "ollama".to_string(),
+            base_url: Some("http://127.0.0.1:11434".to_string()),
+            model: "qwen3:8b".to_string(),
+            ..Default::default()
+        });
+
+        let gw1 = build_gateway(&cfg).unwrap();
+        let gw2 = build_gateway(&cfg).unwrap();
+        assert!(Arc::ptr_eq(&gw1, &gw2));
+
+        let mut changed = cfg.clone();
+        changed.gateway.routes[0].model = "qwen3:14b".to_string();
+        let gw3 = build_gateway(&changed).unwrap();
+        assert!(!Arc::ptr_eq(&gw1, &gw3));
+
+        let p1 = build_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "a".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        let p2 = build_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "b".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        let pool1 = build_model_pool(&cfg, p1);
+        let pool2 = build_model_pool(&cfg, p2);
+        assert_eq!(pool1.entries().len(), pool2.entries().len());
+        if let (Some(e1), Some(e2)) = (pool1.entries().first(), pool2.entries().first()) {
+            assert!(Arc::ptr_eq(&e1.provider, &e2.provider));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_vision_status_probes_in_parallel_and_hits_ttl_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let hits_req = Arc::clone(&hits_srv);
+                let in_flight_req = Arc::clone(&in_flight_srv);
+                let max_req = Arc::clone(&max_srv);
+                tokio::spawn(async move {
+                    hits_req.fetch_add(1, Ordering::SeqCst);
+                    let cur = in_flight_req.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_req.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_vision = req.contains("gemma4");
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = if has_vision {
+                        r#"{"capabilities":["completion","vision","tools"]}"#
+                    } else {
+                        r#"{"capabilities":["completion","tools"]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    in_flight_req.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "ollama".to_string();
+        cfg.llm.base_url = format!("http://{addr}");
+        cfg.llm.model = "qwen3-custom".to_string();
+        cfg.harness.vision_model = Some("gemma4-custom".to_string());
+        cfg.llm.models = vec![
+            LlmModelProfile {
+                id: "m1".to_string(),
+                label: "M1".to_string(),
+                model: "qwen3-custom".to_string(),
+                provider: Some("ollama".to_string()),
+                base_url: None,
+                role: "general".to_string(),
+                strengths: String::new(),
+                supports_vision: false,
+            },
+            LlmModelProfile {
+                id: "m2".to_string(),
+                label: "M2".to_string(),
+                model: "llama-custom".to_string(),
+                provider: Some("ollama".to_string()),
+                base_url: None,
+                role: "fast".to_string(),
+                strengths: String::new(),
+                supports_vision: false,
+            },
+            LlmModelProfile {
+                id: "m3".to_string(),
+                label: "M3".to_string(),
+                model: "gemma4-custom".to_string(),
+                provider: Some("ollama".to_string()),
+                base_url: None,
+                role: "vision".to_string(),
+                strengths: String::new(),
+                supports_vision: false,
+            },
+        ];
+
+        let dto1 = check_vision_status(&cfg).await;
+        srv.await.unwrap();
+
+        assert!(dto1.effective_vision_ready);
+        assert!(dto1.vision_model_supports_vision);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent Ollama probes, max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+
+        // Second call should be served completely from TTL cache with zero HTTP hits.
+        let dto2 = check_vision_status(&cfg).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(dto2.effective_vision_ready, dto1.effective_vision_ready);
     }
 }
