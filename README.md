@@ -1,6 +1,6 @@
 # Enterprise AI Agent (EAA)
 
-**Enterprise AI Agent (EAA)** — phiên bản hiện tại **`0.3.0`** (repository cá nhân: [`cuongdm75/enterprise-ai-agent`](https://github.com/cuongdm75/enterprise-ai-agent)) — là nền tảng điều phối AI doanh nghiệp đa nền tảng được xây dựng bằng **Rust + Tauri v2 + React (TypeScript)**.
+**Enterprise AI Agent (EAA)** — phiên bản cơ sở **`0.4.0`** (tự động tăng bản vá qua CI/CD; repository: [`cuongdm75/enterprise-ai-agent`](https://github.com/cuongdm75/enterprise-ai-agent)) — là nền tảng điều phối AI doanh nghiệp đa nền tảng được xây dựng bằng **Rust + Tauri v2 + React (TypeScript)**.
 
 EAA được thiết kế để chạy hoàn toàn trong **user-space** (không yêu cầu quyền Administrator/Root). Người dùng cuối chỉ cần cài đặt **duy nhất một phần mềm là EAA** — toàn bộ hệ sinh thái **Craft Apps** (bao gồm cả máy chủ MCP CLI và giao diện GUI đi kèm trong gói phát hành) cùng các **External Business MCPs** được EAA tự động tải bản mới nhất, kiểm chứng SHA-256, cấu hình và cập nhật trực tiếp ngay bên trong ứng dụng.
 
@@ -14,6 +14,8 @@ EAA được thiết kế để chạy hoàn toàn trong **user-space** (không 
 4. [Toàn bộ tính năng của EAA](#4-toàn-bộ-tính-năng-của-eaa)
 5. [Hướng dẫn cài đặt, build từ mã nguồn & Bảng lệnh CLI `eaa`](#5-hướng-dẫn-cài-đặt-build-từ-mã-nguồn--bảng-lệnh-cli-eaa)
 6. [Đồng bộ Fork với Upstream & Cấu hình `manifest_url` nội bộ](#6-đồng-bộ-fork-với-upstream--cấu-hình-manifest_url-nội-bộ)
+7. [Tự động cập nhật EAA & Quy trình CI/CD Auto-Release](#7-tự-động-cập-nhật-eaa--quy-trình-cicd-auto-release)
+8. [Giấy phép (License)](#8-giấy-phép-license)
 
 ---
 
@@ -31,9 +33,12 @@ EAA được thiết kế để chạy hoàn toàn trong **user-space** (không 
 
 | Thành phần | Vai trò |
 |---|---|
-| `crates/agent-types` | Kiểu dữ liệu dùng chung (`Job`, `JobStatus`, `PermissionTier`, `FlowGraph`, `McpServerConfig`, `AppConfig`, `CraftConfig`, `SkillDocument`, `SwarmRun`). |
+| `crates/agent-types` | Kiểu dữ liệu dùng chung (`Job`, `JobStatus`, `PermissionTier`, `FlowGraph`, `McpServerConfig`, `AppConfig`, `CraftConfig`, `EaaUpdateConfig`, `SkillDocument`, `SwarmRun`). |
 | `crates/agent-llm` | Trait `LlmProvider`, `OllamaProvider` (hỗ trợ **Ollama Cloud** mặc định `gpt-oss:120b` / dự phòng `deepseek-v4.1-flash`, Ollama local, và Vision `images`) cùng `ScriptedProvider` phục vụ kiểm thử offline. |
+| `crates/llm-gateway` | Gateway định tuyến LLM đa nhà cung cấp (API + Web Account providers, streaming `thoughtDelta`, chuẩn hóa & theo dõi quota/token). |
 | `crates/agent-mcp` | `McpTransport` (`StdioMcpClient`, `HttpMcpClient` hỗ trợ Streamable HTTP, SSE, Bearer/API Key và OAuth 2.0 PKCE) và `McpSupervisor` (lazy spawn, timeout theo server, auto-restart, idle shutdown). |
+| `crates/mcp-router` | Bộ định tuyến & tối ưu danh mục MCP tools (`fast_resolver`, `subtool_index`, `optimization_pack`, `diagnostics`). |
+| `crates/research-agent` | Tác nhân tìm kiếm & nghiên cứu web chuyên sâu (`deep_research`, trích xuất nguồn & đọc URL). |
 | `crates/agent-storage` | Lưu trữ bền bỉ SQLite WAL (`jobs`, `job_steps`, `approvals`, `snapshots`, `tasks`, `mail_seen`, `swarms`), `SnapshotStore` dùng hàm băm **BLAKE3 + nén zstd**, và lưu trữ bí mật an toàn trong OS Keychain (`keyring`). |
 | `crates/agent-knowledge` | Hybrid RAG kết hợp SQLite FTS5 BM25 + vector embedding 256 chiều trộn qua Reciprocal Rank Fusion (RRF), lọc theo nhãn và trích dẫn nguồn (`citation`). |
 | `crates/agent-flows` | Trình biên dịch DAG (`validate_graph` kiểm tra chu trình bằng Kahn topological sort, `compile_graph`, `extract_triggers`), `FlowStore` (Export/Import JSON & YAML) và 7 flow mẫu tích hợp sẵn. |
@@ -42,7 +47,7 @@ EAA được thiết kế để chạy hoàn toàn trong **user-space** (không 
 | `crates/agent-runtime` | Tầng dịch vụ dùng chung giữa CLI và Desktop App (`AgentRuntime`, Role Packs, Knowledge Templates, Intent Router, MailCraft polling, quản lý Rules/Skills/Flows/Swarm/Cập nhật Craft Apps). |
 | `crates/mock-craft-mcp` | MCP server giả lập phục vụ kiểm thử & demo (stdio cho Craft Apps và `--http-bind` / `--sse` / `--api-key` cho Jira/ERP demo). |
 | `crates/agent-cli` | Binary dòng lệnh `eaa`. |
-| `apps/enterprise-desktop` | Ứng dụng Desktop **Tauri v2 + React + TypeScript** (`v0.3.0`) với 9 phân hệ giao diện chính và Setup Wizard 4 bước. |
+| `apps/enterprise-desktop` | Ứng dụng Desktop **Tauri v2 + React + TypeScript** (`v0.4.0+`) với các phân hệ giao diện, Setup Wizard 4 bước và cơ chế tự kiểm tra/cập nhật EAA (`self_updater.rs`, `EaaUpdateNotice.tsx`). |
 
 ---
 
@@ -316,3 +321,46 @@ Repository cung cấp sẵn script PowerShell [`scripts/sync-artcraft-forks.ps1`
    auto_update_on_startup = true
    ```
 3. Mỗi mục `[[apps]]` hoặc `[[extra_apps]]` trong manifest nội bộ có thể trỏ `repo` / `upstream_repo` về kho lưu trữ nội bộ hoặc URL tải trực tiếp trong `[apps.targets.windows|macos|linux]` kèm `sha256` để EAA kiểm chứng toàn vẹn trước khi giải nén.
+
+---
+
+## 7. Tự động cập nhật EAA & Quy trình CI/CD Auto-Release
+
+### 7.1. Cơ chế tự động cập nhật EAA Desktop (`self_updater.rs`, `EaaUpdateNotice.tsx`)
+
+Bên cạnh việc cập nhật hệ sinh thái Craft Apps, **EAA Desktop** còn tự động kiểm tra và cập nhật chính ứng dụng EAA từ GitHub Releases (`cuongdm75/enterprise-ai-agent`):
+
+- **Kiểm tra nền & định kỳ:** Sau khi khởi động 4 giây (và lặp lại theo chu kỳ `check_interval_mins`, tối thiểu 15 phút), backend gọi GitHub Releases API (`/repos/{owner}/{repo}/releases/latest`) và so sánh SemVer (`compare_semver`) với phiên bản hiện tại.
+- **Tải sẵn & xác thực SHA-256:** Khi `auto_download = true` (mặc định), EAA tự động chọn đúng bộ cài theo hệ điều hành (`select_platform_asset`: `.exe` NSIS trên Windows, `.AppImage` trên Linux, `.dmg` trên macOS), tải streaming kèm tiến trình (`eaa-update-status`) và kiểm tra mã băm **SHA-256** với tệp `checksums-sha256.txt` của release.
+- **Thông báo changelog nhẹ & cài đặt 1 chạm:**
+  - Banner `EaaUpdateNotice.tsx` hiển thị gọn nhẹ phiên bản mới (`vX.Y.Z -> vX.Y.W`), thanh tiến trình tải và 2–3 điểm nổi bật từ changelog kèm nút mở rộng xem chi tiết hoặc mở trang GitHub Release.
+  - Người dùng có thể nhấn **Tải & Cập nhật**, **Cài đặt & Khởi động lại** (Windows chạy trình cài đặt `/S` và tự mở lại app; Linux hỗ trợ thay thế `AppImage`; macOS mở `.dmg`), **Để sau**, hoặc **Bỏ qua bản này**.
+  - Sau khi nâng cấp thành công, lần mở app tiếp theo sẽ hiển thị toast chúc mừng phiên bản mới và cập nhật số phiên bản ở Sidebar.
+- **Cấu hình trong `config.toml` & tab Cài đặt (`Chung & LLM`):**
+  ```toml
+  [eaa_update]
+  enabled = true
+  auto_download = true
+  check_interval_mins = 60
+  github_repo = "cuongdm75/enterprise-ai-agent"
+  ```
+
+### 7.2. Quy trình GitHub Actions tự build Release khi commit lên `main` (`.github/workflows/desktop-release.yml`)
+
+Mỗi khi push commit mới lên nhánh `main` (hoặc đẩy tag `v*` / chạy thủ công `workflow_dispatch`):
+
+1. **`rust-checks`:** Build frontend và chạy toàn bộ `cargo test --workspace --exclude eval-suite` trên Ubuntu 22.04.
+2. **`prepare-release`:** Nếu commit message không chứa `[skip release]`, tự động đọc `major.minor` từ `apps/enterprise-desktop/src-tauri/tauri.conf.json`, tìm tag `v<major>.<minor>.*` mới nhất để tính phiên bản SemVer tiếp theo (`v<major>.<minor>.<next_patch>`), đồng thời trích xuất changelog ngắn gọn từ lịch sử commit kể từ tag trước.
+3. **`build-desktop`:** Đồng bộ phiên bản phát hành tạm thời trong working tree của runner (`tauri.conf.json`, `package.json`, `Cargo.toml`) và build song song cho 3 nền tảng: **Windows** (`.exe` NSIS), **macOS** (`.dmg`) và **Linux** (`.AppImage`).
+4. **`publish-release`:** Gom tất cả artifact từ 3 nền tảng, sinh tệp `checksums-sha256.txt` và phát hành GitHub Release mới nhất (`make_latest: true`) kèm release notes gọn nhẹ.
+
+---
+
+## 8. Giấy phép (License)
+
+Dự án **Enterprise AI Agent (EAA)** được phát hành theo mô hình **giấy phép kép (Dual License)**, khớp với khai báo `license = "MIT OR Apache-2.0"` trong [`Cargo.toml`](Cargo.toml). Bạn có thể lựa chọn sử dụng mã nguồn theo một trong hai giấy phép sau:
+
+- **MIT License** — xem toàn văn tại [`LICENSE-MIT`](LICENSE-MIT)
+- **Apache License, Version 2.0** — xem toàn văn tại [`LICENSE-APACHE`](LICENSE-APACHE)
+
+> **Lưu ý về các ứng dụng tích hợp:** Các ứng dụng thuộc hệ sinh thái **Craft Apps / ArtCraft Suite** và các thư viện/MCP bên ngoài do EAA tải về tuân theo giấy phép riêng tại từng kho lưu trữ gốc tương ứng.

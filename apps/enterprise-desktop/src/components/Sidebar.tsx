@@ -49,6 +49,8 @@ export interface SidebarProps {
   onOpenCraftAppsSettings: () => void;
   onOpenCommandPalette: () => void;
   modelName: string;
+  appVersion?: string;
+  updateAvailable?: boolean;
 }
 
 export default function Sidebar({
@@ -60,6 +62,8 @@ export default function Sidebar({
   onOpenCraftAppsSettings,
   onOpenCommandPalette,
   modelName,
+  appVersion = "0.4.0",
+  updateAvailable = false,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -107,7 +111,12 @@ export default function Sidebar({
           </div>
           <div className="brand-text">
             <div className="brand-title">Enterprise AI</div>
-            <div className="brand-sub">v0.4.0 • User-Space</div>
+            <div className="brand-sub">
+              <span>v{appVersion} • User-Space</span>
+              {updateAvailable && (
+                <span className="brand-update-dot" title="Có bản cập nhật EAA mới" />
+              )}
+            </div>
           </div>
         </div>
         <button
@@ -240,13 +249,19 @@ export default function Sidebar({
           type="button"
           className={`nav-item${activeTab === "settings" ? " active" : ""}`}
           onClick={() => onSelectTab("settings")}
-          title="Cài đặt"
-          data-tooltip="Cài đặt"
+          title={updateAvailable ? "Cài đặt (Có bản cập nhật EAA mới)" : "Cài đặt"}
+          data-tooltip={updateAvailable ? "Cài đặt • Có bản cập nhật" : "Cài đặt"}
         >
-          <span className="nav-item-icon">
+          <span className="nav-item-icon sidebar-settings-icon-wrap">
             <IconSettings size={18} />
+            {updateAvailable && (
+              <span className="sidebar-update-dot" aria-label="Có bản cập nhật mới" />
+            )}
           </span>
           <span className="nav-item-label">Cài đặt</span>
+          {updateAvailable && (
+            <span className="nav-item-badge sidebar-update-badge">Mới</span>
+          )}
         </button>
 
         <div

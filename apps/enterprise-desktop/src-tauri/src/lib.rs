@@ -2,6 +2,7 @@ pub mod commands;
 pub mod desktop_v2;
 pub mod kb_commands;
 pub mod research_commands;
+pub mod self_updater;
 pub mod state;
 pub mod web_transport;
 
@@ -42,6 +43,10 @@ use research_commands::{
     research_deep_research, research_list_providers, research_save_provider,
     research_web_read_urls, research_web_search,
 };
+use self_updater::{
+    EaaSelfUpdater, eaa_check_for_updates, eaa_dismiss_update_version, eaa_download_update,
+    eaa_get_update_settings, eaa_get_update_status, eaa_install_update, eaa_save_update_settings,
+};
 use state::{APP_INDEX_UPDATED_EVENT, AppIndexUpdatedDto, AppState};
 use tauri::{Emitter, Manager};
 use web_transport::{
@@ -67,12 +72,15 @@ pub fn run() {
         }
     };
     let app_state = Arc::new(AppState::new(Arc::clone(&runtime)));
+    let self_updater = Arc::new(EaaSelfUpdater::new());
+    let self_updater_setup = Arc::clone(&self_updater);
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::clone(&runtime))
         .manage(Arc::clone(&app_state))
+        .manage(Arc::clone(&self_updater))
         .setup(move |app| {
             let web_transport = Arc::new(TauriWebSessionTransport::new(
                 app.handle().clone(),
@@ -164,6 +172,50 @@ pub fn run() {
                             },
                         );
                     }
+                }
+            });
+            let app_handle_self_update = app.handle().clone();
+            let rt_self_update = Arc::clone(&runtime);
+            let self_updater_loop = Arc::clone(&self_updater_setup);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                loop {
+                    let cfg = rt_self_update.config_snapshot();
+                    if cfg.eaa_update.enabled {
+                        match self_updater_loop
+                            .check_for_updates(&app_handle_self_update, &rt_self_update, false)
+                            .await
+                        {
+                            Ok(event) => {
+                                if cfg.eaa_update.auto_download
+                                    && event.phase == "available"
+                                    && event.info.as_ref().is_some_and(|i| {
+                                        i.update_available && i.asset_download_url.is_some()
+                                    })
+                                    && let Err(err) = self_updater_loop
+                                        .download_update(&app_handle_self_update)
+                                        .await
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "background EAA self-update download failed"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "background EAA self-update check failed"
+                                );
+                            }
+                        }
+                    }
+                    let interval_mins = rt_self_update
+                        .config_snapshot()
+                        .eaa_update
+                        .check_interval_mins
+                        .max(15);
+                    tokio::time::sleep(Duration::from_secs(interval_mins * 60)).await;
                 }
             });
             let app_handle_discovery = app.handle().clone();
@@ -322,6 +374,13 @@ pub fn run() {
             get_all_web_providers_status,
             on_web_stream_chunk,
             on_web_bridge_event,
+            eaa_get_update_status,
+            eaa_check_for_updates,
+            eaa_download_update,
+            eaa_install_update,
+            eaa_dismiss_update_version,
+            eaa_get_update_settings,
+            eaa_save_update_settings,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

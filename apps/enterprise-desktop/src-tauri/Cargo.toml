@@ -25,9 +25,11 @@ async-trait.workspace = true
 chrono.workspace = true
 llm-gateway.workspace = true
 mcp-router.workspace = true
+reqwest.workspace = true
 research-agent.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"

@@ -580,6 +580,42 @@ impl Default for CraftConfig {
     }
 }
 
+pub const DEFAULT_EAA_GITHUB_REPO: &str = "cuongdm75/enterprise-ai-agent";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EaaUpdateConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_download: bool,
+    #[serde(default = "default_eaa_check_interval_mins")]
+    pub check_interval_mins: u64,
+    #[serde(default = "default_eaa_github_repo")]
+    pub github_repo: String,
+    #[serde(default)]
+    pub dismissed_version: Option<String>,
+}
+
+fn default_eaa_check_interval_mins() -> u64 {
+    60
+}
+
+fn default_eaa_github_repo() -> String {
+    DEFAULT_EAA_GITHUB_REPO.to_string()
+}
+
+impl Default for EaaUpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_download: true,
+            check_interval_mins: default_eaa_check_interval_mins(),
+            github_repo: default_eaa_github_repo(),
+            dismissed_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GatewayRouteConfig {
@@ -682,6 +718,8 @@ pub struct AppConfig {
     pub mail: MailConfig,
     #[serde(default)]
     pub craft: CraftConfig,
+    #[serde(default)]
+    pub eaa_update: EaaUpdateConfig,
 }
 
 pub const MAX_LLM_MODEL_PROFILES: usize = 3;
@@ -1246,6 +1284,32 @@ mod tests {
         let disabled: CraftConfig =
             serde_json::from_str(r#"{"auto_update_on_startup":false}"#).unwrap();
         assert!(!disabled.auto_update_on_startup);
+    }
+
+    #[test]
+    fn eaa_update_config_defaults_and_serde_fallback() {
+        let def = EaaUpdateConfig::default();
+        assert!(def.enabled);
+        assert!(def.auto_download);
+        assert_eq!(def.check_interval_mins, 60);
+        assert_eq!(def.github_repo, DEFAULT_EAA_GITHUB_REPO);
+        assert_eq!(def.dismissed_version, None);
+
+        let parsed: EaaUpdateConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, def);
+
+        let app: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(app.eaa_update, def);
+
+        let custom: EaaUpdateConfig = serde_json::from_str(
+            r#"{"enabled":false,"check_interval_mins":120,"dismissed_version":"0.4.1"}"#,
+        )
+        .unwrap();
+        assert!(!custom.enabled);
+        assert!(custom.auto_download);
+        assert_eq!(custom.check_interval_mins, 120);
+        assert_eq!(custom.github_repo, DEFAULT_EAA_GITHUB_REPO);
+        assert_eq!(custom.dismissed_version.as_deref(), Some("0.4.1"));
     }
 
     #[test]

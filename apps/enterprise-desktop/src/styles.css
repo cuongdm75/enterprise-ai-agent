@@ -5429,3 +5429,302 @@ input[type="checkbox"] {
   color: var(--muted);
   padding: 4px 8px;
 }
+
+/* ---- EAA Desktop Self-Updater Banner, Sidebar Indicator & Settings Section ---- */
+.brand-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.brand-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+  flex-shrink: 0;
+}
+
+.sidebar-settings-icon-wrap {
+  position: relative;
+}
+
+.sidebar-update-dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  border: 1.5px solid var(--sidebar-bg);
+}
+
+.sidebar-update-badge {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.eaa-update-notice {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid #bfdbfe;
+  background: linear-gradient(135deg, #f8fbff 0%, #eef4ff 100%);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.eaa-update-notice.is-ready {
+  border-color: #86efac;
+  background: linear-gradient(135deg, #f7fef9 0%, #ecfdf5 100%);
+}
+
+.eaa-update-notice.is-error {
+  border-color: #fecaca;
+  background: linear-gradient(135deg, #fffafa 0%, #fef2f2 100%);
+}
+
+.eaa-update-notice-main {
+  flex: 1;
+  min-width: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eaa-update-notice-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.eaa-update-notice-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.eaa-update-notice-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.eaa-update-version-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.eaa-update-release-name {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.eaa-update-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--primary);
+}
+
+.eaa-update-link-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.eaa-update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 460px;
+}
+
+.eaa-update-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.eaa-update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb 0%, #3b82f6 100%);
+  transition: width 0.2s ease;
+}
+
+.eaa-update-progress-fill.indeterminate {
+  width: 38%;
+  animation: eaa-progress-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes eaa-progress-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.eaa-update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.eaa-update-error-text {
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
+.eaa-update-changelog {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.eaa-update-changelog-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.eaa-update-changelog-list li + li {
+  margin-top: 2px;
+}
+
+.eaa-update-release-notes {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  width: 100%;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.78);
+  font-family: inherit;
+  font-size: 12px;
+  white-space: pre-wrap;
+  color: var(--text-secondary);
+}
+
+.eaa-update-changelog-toggle {
+  padding: 1px 6px;
+  font-size: 11.5px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--primary);
+}
+
+.eaa-update-changelog-toggle:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.eaa-update-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.eaa-update-notice-actions button {
+  padding: 5px 11px;
+  font-size: 12.5px;
+}
+
+.eaa-update-skip-btn {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+}
+
+.eaa-update-skip-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: transparent;
+  color: var(--text);
+  box-shadow: none;
+}
+
+.eaa-update-installing-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--primary);
+}
+
+.eaa-update-settings-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.eaa-update-settings-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.eaa-update-settings-btns button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  font-size: 12.5px;
+}
+
+.eaa-update-settings-toggles {
+  display: flex;
+  flex-direction: column;
+}
+
+.eaa-update-settings-status {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.eaa-update-settings-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}

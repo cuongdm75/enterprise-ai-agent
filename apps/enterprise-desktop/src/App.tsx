@@ -5,9 +5,12 @@ import {
   AppsUpdateEvent,
   AppStatusDto,
   ArtifactDto,
+  EaaUpdateEvent,
+  EaaUpdateSettingsDto,
   SetupStateDto,
   VisionStatusDto,
 } from "./api";
+import EaaUpdateNotice from "./components/EaaUpdateNotice";
 import Sidebar, { MainTabKey } from "./components/Sidebar";
 import ControlBoard from "./pages/ControlBoard";
 import CopilotChat from "./pages/CopilotChat";
@@ -17,6 +20,7 @@ import SetupWizard from "./pages/SetupWizard";
 import { confirmAction } from "./utils/dialog";
 
 const ACTIVE_CONV_STORAGE_KEY = "eaa_active_conversation_id";
+const LAST_SEEN_VERSION_STORAGE_KEY = "eaa_last_seen_version";
 
 interface ToastItem {
   id: number;
@@ -60,6 +64,15 @@ export default function App() {
   } | null>(null);
   const [visionStatus, setVisionStatus] = useState<VisionStatusDto | null>(null);
   const [visionBannerDismissed, setVisionBannerDismissed] = useState(false);
+  const [eaaUpdateEvent, setEaaUpdateEvent] = useState<EaaUpdateEvent | null>(null);
+  const [eaaUpdateSettings, setEaaUpdateSettings] = useState<EaaUpdateSettingsDto | null>(null);
+  const [eaaSessionDismissed, setEaaSessionDismissed] = useState(false);
+  const [eaaManualTriggered, setEaaManualTriggered] = useState(false);
+  const [eaaBusyAction, setEaaBusyAction] = useState<
+    "checking" | "downloading" | "installing" | "dismissing" | null
+  >(null);
+  const checkedLastSeenVersionRef = useRef<string | null>(null);
+  const lastSeenAvailableVersionRef = useRef<string | null>(null);
 
   const dismissToast = useCallback((id: number) => {
     const existingTimer = toastTimersRef.current.get(id);
@@ -119,6 +132,24 @@ export default function App() {
     };
   }, []);
 
+  const checkUpgradedVersionToast = useCallback(
+    (currentVersion: string | null | undefined) => {
+      const normalized = currentVersion?.trim();
+      if (!normalized || checkedLastSeenVersionRef.current === normalized) return;
+      checkedLastSeenVersionRef.current = normalized;
+      try {
+        const prev = localStorage.getItem(LAST_SEEN_VERSION_STORAGE_KEY);
+        if (prev && prev !== normalized) {
+          pushToast("ok", `Đã cập nhật EAA lên phiên bản v${normalized}!`, 7000);
+        }
+        localStorage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, normalized);
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [pushToast],
+  );
+
   const refreshApps = useCallback(async () => {
     try {
       const list = await api.listApps();
@@ -164,6 +195,129 @@ export default function App() {
       // ignore storage errors
     }
   }, [chatJobId]);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.allSettled([
+      api.eaaGetUpdateStatus(),
+      api.eaaGetUpdateSettings(),
+    ]).then(([statusRes, settingsRes]) => {
+      if (!active) return;
+      const status = statusRes.status === "fulfilled" ? statusRes.value : null;
+      const settings = settingsRes.status === "fulfilled" ? settingsRes.value : null;
+      if (status) {
+        setEaaUpdateEvent(status);
+        if (status.info?.latestVersion) {
+          lastSeenAvailableVersionRef.current = status.info.latestVersion;
+        }
+      }
+      if (settings) {
+        setEaaUpdateSettings(settings);
+      }
+      checkUpgradedVersionToast(settings?.currentVersion ?? status?.info?.currentVersion);
+    });
+
+    const unlistenPromise = listen<EaaUpdateEvent>("eaa-update-status", (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      setEaaUpdateEvent(payload);
+      if (payload.info?.currentVersion) {
+        checkUpgradedVersionToast(payload.info.currentVersion);
+      }
+      if (payload.phase === "ready_to_install") {
+        setEaaSessionDismissed(false);
+      } else if (
+        payload.phase === "available" &&
+        payload.info?.latestVersion &&
+        payload.info.latestVersion !== lastSeenAvailableVersionRef.current
+      ) {
+        lastSeenAvailableVersionRef.current = payload.info.latestVersion;
+        setEaaSessionDismissed(false);
+      }
+    });
+
+    const onManualTrigger = () => {
+      setEaaManualTriggered(true);
+      setEaaSessionDismissed(false);
+    };
+    const onSettingsChanged = (evt: Event) => {
+      const custom = evt as CustomEvent<EaaUpdateSettingsDto>;
+      if (custom.detail) {
+        setEaaUpdateSettings(custom.detail);
+      }
+    };
+    window.addEventListener("eaa-update-manual-trigger", onManualTrigger);
+    window.addEventListener("eaa-update-settings-changed", onSettingsChanged);
+
+    return () => {
+      active = false;
+      window.removeEventListener("eaa-update-manual-trigger", onManualTrigger);
+      window.removeEventListener("eaa-update-settings-changed", onSettingsChanged);
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, [checkUpgradedVersionToast]);
+
+  const handleEaaDownload = async () => {
+    if (eaaBusyAction) return;
+    setEaaBusyAction("downloading");
+    setEaaManualTriggered(true);
+    setEaaSessionDismissed(false);
+    try {
+      const updated = await api.eaaDownloadUpdate();
+      setEaaUpdateEvent(updated);
+    } catch (e) {
+      pushToast("error", `Không thể tải bản cập nhật EAA: ${String(e)}`, 5500);
+    } finally {
+      setEaaBusyAction(null);
+    }
+  };
+
+  const handleEaaInstall = async () => {
+    if (eaaBusyAction) return;
+    setEaaBusyAction("installing");
+    setEaaManualTriggered(true);
+    try {
+      await api.eaaInstallUpdate();
+    } catch (e) {
+      pushToast("error", `Không thể cài đặt bản cập nhật EAA: ${String(e)}`, 6000);
+    } finally {
+      setEaaBusyAction(null);
+    }
+  };
+
+  const handleEaaRetry = async () => {
+    if (eaaBusyAction) return;
+    if (eaaUpdateEvent?.info?.updateAvailable && eaaUpdateEvent.info.assetDownloadUrl) {
+      await handleEaaDownload();
+      return;
+    }
+    setEaaBusyAction("checking");
+    setEaaManualTriggered(true);
+    setEaaSessionDismissed(false);
+    try {
+      const updated = await api.eaaCheckForUpdates(true);
+      setEaaUpdateEvent(updated);
+    } catch (e) {
+      pushToast("error", `Kiểm tra cập nhật thất bại: ${String(e)}`, 5500);
+    } finally {
+      setEaaBusyAction(null);
+    }
+  };
+
+  const handleEaaSkipVersion = async (version: string) => {
+    if (eaaBusyAction) return;
+    setEaaBusyAction("dismissing");
+    try {
+      const updatedSettings = await api.eaaDismissUpdateVersion(version);
+      setEaaUpdateSettings(updatedSettings);
+      setEaaSessionDismissed(true);
+      pushToast("info", `Đã bỏ qua thông báo phiên bản v${version}.`, 3500);
+    } catch (e) {
+      pushToast("error", String(e), 5000);
+    } finally {
+      setEaaBusyAction(null);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -316,6 +470,17 @@ export default function App() {
     return <SetupWizard onComplete={loadSetup} />;
   }
 
+  const appVersion =
+    eaaUpdateSettings?.currentVersion ||
+    eaaUpdateEvent?.info?.currentVersion ||
+    "0.4.0";
+  const updateAvailable =
+    Boolean(eaaUpdateEvent?.info?.updateAvailable) ||
+    eaaUpdateEvent?.phase === "available" ||
+    eaaUpdateEvent?.phase === "downloading" ||
+    eaaUpdateEvent?.phase === "ready_to_install" ||
+    eaaUpdateEvent?.phase === "installing";
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -330,9 +495,23 @@ export default function App() {
           setPaletteOpen(true);
         }}
         modelName={setupState.model}
+        appVersion={appVersion}
+        updateAvailable={updateAvailable}
       />
 
       <main className="main-area">
+        <EaaUpdateNotice
+          event={eaaUpdateEvent}
+          dismissedVersion={eaaUpdateSettings?.dismissedVersion ?? null}
+          sessionDismissed={eaaSessionDismissed}
+          manualTriggered={eaaManualTriggered}
+          busyAction={eaaBusyAction}
+          onDownload={() => void handleEaaDownload()}
+          onInstall={() => void handleEaaInstall()}
+          onRetry={() => void handleEaaRetry()}
+          onDismissForSession={() => setEaaSessionDismissed(true)}
+          onSkipVersion={(version) => void handleEaaSkipVersion(version)}
+        />
         {visionStatus && !visionStatus.effectiveVisionReady && !visionBannerDismissed && (
           <div
             className="warn-box"

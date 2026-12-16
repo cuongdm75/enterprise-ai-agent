@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
+  EaaUpdateEvent,
+  EaaUpdateSettingsDto,
   HitlLevel,
   LlmModelProfile,
   ProviderMode,
@@ -10,6 +13,12 @@ import {
   VisionStatusDto,
   WebAccountInfo,
 } from "../api";
+import {
+  extractChangelogItems,
+  formatUpdateBytes,
+  openExternalReleaseUrl,
+} from "../components/EaaUpdateNotice";
+import { IconExternalLink, IconRefresh } from "../components/Icons";
 import WebAccountsPanel, {
   DEFAULT_WEB_ACCOUNTS,
   getWebProviderByAlias,
@@ -185,6 +194,19 @@ export default function Settings({
   const [workspacesDir, setWorkspacesDir] = useState("");
   const [manifestUrl, setManifestUrl] = useState("");
   const [autoUpdateOnStartup, setAutoUpdateOnStartup] = useState(true);
+  const [eaaUpdateEnabled, setEaaUpdateEnabled] = useState(true);
+  const [eaaAutoDownload, setEaaAutoDownload] = useState(false);
+  const [eaaCheckIntervalMins, setEaaCheckIntervalMins] = useState(360);
+  const [eaaGithubRepo, setEaaGithubRepo] = useState("");
+  const [eaaCurrentVersion, setEaaCurrentVersion] = useState("0.4.0");
+  const [eaaUpdateLoaded, setEaaUpdateLoaded] = useState(false);
+  const [eaaUpdateDirty, setEaaUpdateDirty] = useState(false);
+  const [eaaUpdateEvent, setEaaUpdateEvent] = useState<EaaUpdateEvent | null>(null);
+  const [eaaActionBusy, setEaaActionBusy] = useState<
+    "checking" | "downloading" | "installing" | null
+  >(null);
+  const [eaaActionError, setEaaActionError] = useState<string | null>(null);
+  const [eaaChangelogExpanded, setEaaChangelogExpanded] = useState(false);
   const [hitlLevel, setHitlLevel] = useState<HitlLevel>("balanced");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -237,6 +259,43 @@ export default function Settings({
           .catch(() => {});
       })
       .catch((e) => setError(String(e)));
+
+    let active = true;
+    void Promise.allSettled([
+      api.eaaGetUpdateSettings(),
+      api.eaaGetUpdateStatus(),
+    ]).then(([settingsRes, statusRes]) => {
+      if (!active) return;
+      if (settingsRes.status === "fulfilled") {
+        const u = settingsRes.value;
+        setEaaUpdateEnabled(u.enabled);
+        setEaaAutoDownload(u.autoDownload);
+        setEaaCheckIntervalMins(u.checkIntervalMins);
+        setEaaGithubRepo(u.githubRepo);
+        setEaaCurrentVersion(u.currentVersion);
+        setEaaUpdateLoaded(true);
+        setEaaUpdateDirty(false);
+      }
+      if (statusRes.status === "fulfilled") {
+        setEaaUpdateEvent(statusRes.value);
+        if (statusRes.value.info?.currentVersion) {
+          setEaaCurrentVersion(statusRes.value.info.currentVersion);
+        }
+      }
+    });
+
+    const unlistenPromise = listen<EaaUpdateEvent>("eaa-update-status", (event) => {
+      if (!active) return;
+      setEaaUpdateEvent(event.payload);
+      if (event.payload.info?.currentVersion) {
+        setEaaCurrentVersion(event.payload.info.currentVersion);
+      }
+    });
+
+    return () => {
+      active = false;
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
   }, [initialProviderTab]);
 
   const applyModelsChange = (nextModels: LlmModelProfile[]) => {
@@ -357,6 +416,25 @@ export default function Settings({
       setAutoUpdateOnStartup(updated.autoUpdateOnStartup);
       setHitlLevel(updated.hitlLevel ?? "balanced");
       setFallbackRoutes(updated.fallbackRoutes ?? fallbackRoutes);
+      if (eaaUpdateLoaded && eaaUpdateDirty) {
+        const savedEaa = await api.eaaSaveUpdateSettings({
+          enabled: eaaUpdateEnabled,
+          autoDownload: eaaAutoDownload,
+          checkIntervalMins: eaaCheckIntervalMins,
+          githubRepo: eaaGithubRepo,
+        });
+        setEaaUpdateEnabled(savedEaa.enabled);
+        setEaaAutoDownload(savedEaa.autoDownload);
+        setEaaCheckIntervalMins(savedEaa.checkIntervalMins);
+        setEaaGithubRepo(savedEaa.githubRepo);
+        setEaaCurrentVersion(savedEaa.currentVersion);
+        setEaaUpdateDirty(false);
+        window.dispatchEvent(
+          new CustomEvent<EaaUpdateSettingsDto>("eaa-update-settings-changed", {
+            detail: savedEaa,
+          }),
+        );
+      }
       setApiKey("");
       setDirty(false);
       setStatusMsg("Đã lưu cấu hình.");
@@ -435,6 +513,56 @@ export default function Settings({
       return copy;
     });
     setDirty(true);
+  };
+
+  const handleCheckEaaUpdatesNow = async () => {
+    if (eaaActionBusy) return;
+    setEaaActionBusy("checking");
+    setEaaActionError(null);
+    window.dispatchEvent(new CustomEvent("eaa-update-manual-trigger"));
+    try {
+      const ev = await api.eaaCheckForUpdates(true);
+      setEaaUpdateEvent(ev);
+      if (ev.phase === "error" && ev.error) {
+        setEaaActionError(ev.error);
+      }
+    } catch (e) {
+      setEaaActionError(String(e));
+    } finally {
+      setEaaActionBusy(null);
+    }
+  };
+
+  const handleDownloadEaaUpdate = async () => {
+    if (eaaActionBusy) return;
+    setEaaActionBusy("downloading");
+    setEaaActionError(null);
+    window.dispatchEvent(new CustomEvent("eaa-update-manual-trigger"));
+    try {
+      const ev = await api.eaaDownloadUpdate();
+      setEaaUpdateEvent(ev);
+      if (ev.phase === "error" && ev.error) {
+        setEaaActionError(ev.error);
+      }
+    } catch (e) {
+      setEaaActionError(String(e));
+    } finally {
+      setEaaActionBusy(null);
+    }
+  };
+
+  const handleInstallEaaUpdate = async () => {
+    if (eaaActionBusy) return;
+    setEaaActionBusy("installing");
+    setEaaActionError(null);
+    window.dispatchEvent(new CustomEvent("eaa-update-manual-trigger"));
+    try {
+      await api.eaaInstallUpdate();
+    } catch (e) {
+      setEaaActionError(String(e));
+    } finally {
+      setEaaActionBusy(null);
+    }
   };
 
   const connectedWebCount = webAccounts.filter((a) => a.status === "connected").length;
@@ -1053,6 +1181,189 @@ export default function Settings({
             />
             Tự động kiểm tra và cập nhật Craft Apps khi khởi động EAA
           </label>
+        </div>
+
+        {/* EAA Desktop Self-Updater Section */}
+        <div
+          className="form-field eaa-update-settings-card"
+          style={{
+            border: "1px solid var(--border)",
+            borderRadius: 10,
+            padding: 12,
+            background: "var(--surface-alt)",
+          }}
+        >
+          <div className="eaa-update-settings-head">
+            <div>
+              <label style={{ marginBottom: 2 }}>Cập nhật ứng dụng EAA</label>
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                Phiên bản hiện tại: <code>v{eaaCurrentVersion}</code>
+              </div>
+            </div>
+            <div className="eaa-update-settings-btns">
+              <button
+                type="button"
+                disabled={eaaActionBusy !== null || eaaUpdateEvent?.phase === "checking"}
+                onClick={() => void handleCheckEaaUpdatesNow()}
+              >
+                {eaaActionBusy === "checking" || eaaUpdateEvent?.phase === "checking" ? (
+                  <>
+                    <IconRefresh size={13} className="spin" /> Đang kiểm tra...
+                  </>
+                ) : (
+                  "Kiểm tra cập nhật ngay"
+                )}
+              </button>
+              {eaaUpdateEvent?.phase === "available" && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={eaaActionBusy !== null}
+                  onClick={() => void handleDownloadEaaUpdate()}
+                >
+                  Tải & Cập nhật
+                </button>
+              )}
+              {eaaUpdateEvent?.phase === "ready_to_install" && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={eaaActionBusy !== null}
+                  onClick={() => void handleInstallEaaUpdate()}
+                >
+                  Cài đặt & Khởi động lại
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="eaa-update-settings-toggles">
+            <label style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
+              <input
+                type="checkbox"
+                checked={eaaUpdateEnabled}
+                onChange={(e) => {
+                  setEaaUpdateEnabled(e.target.checked);
+                  setEaaUpdateDirty(true);
+                  setDirty(true);
+                }}
+              />
+              Tự động kiểm tra cập nhật khi khởi động & định kỳ
+            </label>
+            <label style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center", marginBottom: 0 }}>
+              <input
+                type="checkbox"
+                checked={eaaAutoDownload}
+                disabled={!eaaUpdateEnabled}
+                onChange={(e) => {
+                  setEaaAutoDownload(e.target.checked);
+                  setEaaUpdateDirty(true);
+                  setDirty(true);
+                }}
+              />
+              Tự động tải sẵn bản cập nhật mới
+            </label>
+          </div>
+
+          {(eaaUpdateEvent || eaaActionError) && (() => {
+            const phase = eaaUpdateEvent?.phase ?? "idle";
+            const info = eaaUpdateEvent?.info ?? null;
+            const changelogItems = extractChangelogItems(info);
+            const inlineItems = changelogItems.slice(0, 3);
+            const totalBytes = eaaUpdateEvent?.totalBytes ?? info?.assetSizeBytes ?? null;
+            const downloadedBytes = eaaUpdateEvent?.downloadedBytes ?? 0;
+            const pct =
+              totalBytes && totalBytes > 0
+                ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+                : null;
+            const errMsg = eaaActionError || eaaUpdateEvent?.error;
+
+            if (phase === "idle" && !errMsg) return null;
+
+            return (
+              <div className="eaa-update-settings-status">
+                <div className="eaa-update-settings-status-row">
+                  {phase === "checking" && (
+                    <span className="badge">Đang kiểm tra phiên bản mới từ GitHub...</span>
+                  )}
+                  {phase === "up_to_date" && (
+                    <span className="badge ok">
+                      Đang dùng phiên bản mới nhất (v{info?.currentVersion ?? eaaCurrentVersion})
+                    </span>
+                  )}
+                  {phase === "available" && info && (
+                    <span className="badge primary">
+                      Có bản mới: v{info.currentVersion} → v{info.latestVersion}
+                    </span>
+                  )}
+                  {phase === "downloading" && (
+                    <span className="badge primary">
+                      Đang tải: {formatUpdateBytes(downloadedBytes)}
+                      {totalBytes ? ` / ${formatUpdateBytes(totalBytes)}` : ""}
+                      {pct !== null ? ` (${pct}%)` : ""}
+                    </span>
+                  )}
+                  {phase === "ready_to_install" && info && (
+                    <span className="badge ok">
+                      Đã tải xong v{info.latestVersion} — sẵn sàng cài đặt
+                    </span>
+                  )}
+                  {phase === "installing" && (
+                    <span className="badge primary">Đang cài đặt & khởi động lại...</span>
+                  )}
+                  {(phase === "error" || errMsg) && (
+                    <span className="badge danger">
+                      Lỗi: {errMsg || "Không thể kiểm tra cập nhật"}
+                    </span>
+                  )}
+
+                  {info?.releaseUrl && (
+                    <button
+                      type="button"
+                      className="eaa-update-link-btn"
+                      onClick={() => void openExternalReleaseUrl(info.releaseUrl)}
+                    >
+                      <span>GitHub Release</span>
+                      <IconExternalLink size={12} />
+                    </button>
+                  )}
+                </div>
+
+                {phase === "downloading" && (
+                  <div className="eaa-update-progress-track" style={{ marginTop: 6 }}>
+                    <div
+                      className={`eaa-update-progress-fill${pct === null ? " indeterminate" : ""}`}
+                      style={pct !== null ? { width: `${pct}%` } : undefined}
+                    />
+                  </div>
+                )}
+
+                {inlineItems.length > 0 &&
+                  (phase === "available" ||
+                    phase === "downloading" ||
+                    phase === "ready_to_install") && (
+                    <div className="eaa-update-changelog" style={{ marginTop: 6 }}>
+                      <ul className="eaa-update-changelog-list">
+                        {(eaaChangelogExpanded ? changelogItems : inlineItems).map(
+                          (item, idx) => (
+                            <li key={`${idx}-${item.slice(0, 20)}`}>{item}</li>
+                          ),
+                        )}
+                      </ul>
+                      {changelogItems.length > 3 && (
+                        <button
+                          type="button"
+                          className="eaa-update-changelog-toggle"
+                          onClick={() => setEaaChangelogExpanded((v) => !v)}
+                        >
+                          {eaaChangelogExpanded ? "Thu gọn changelog" : "Xem thêm changelog"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="form-field">

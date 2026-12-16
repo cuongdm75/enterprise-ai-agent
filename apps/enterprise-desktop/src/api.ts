@@ -1338,6 +1338,59 @@ export interface DeepResearchInput {
   allowPdfHandoff?: boolean;
 }
 
+// ---- EAA Desktop Self-Updater ----
+
+export type EaaUpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready_to_install"
+  | "installing"
+  | "error";
+
+export interface EaaUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseName: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  changelogItems: string[];
+  releaseNotes: string;
+  assetName: string | null;
+  assetDownloadUrl: string | null;
+  assetSizeBytes: number | null;
+  sha256Expected: string | null;
+  downloadedPath: string | null;
+  updateAvailable: boolean;
+}
+
+export interface EaaUpdateEvent {
+  phase: EaaUpdatePhase;
+  info: EaaUpdateInfo | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  error: string | null;
+}
+
+export interface EaaUpdateSettingsDto {
+  enabled: boolean;
+  autoDownload: boolean;
+  checkIntervalMins: number;
+  githubRepo: string;
+  dismissedVersion: string | null;
+  currentVersion: string;
+}
+
+export interface SaveEaaUpdateSettingsInput {
+  enabled: boolean;
+  autoDownload: boolean;
+  checkIntervalMins: number;
+  githubRepo: string;
+}
+
 export const api = {
   getSetupState: () => invoke<SetupStateDto>("get_setup_state"),
   listRoles: () => invoke<RolePack[]>("list_roles"),
@@ -1633,4 +1686,17 @@ export const api = {
     invoke<WebAccountInfo>("disconnect_web_provider", { provider }),
   getAllWebProvidersStatus: () =>
     invoke<WebAccountInfo[]>("get_all_web_providers_status"),
+
+  // ---- EAA Desktop Self-Updater Commands ----
+  eaaGetUpdateStatus: () => invoke<EaaUpdateEvent>("eaa_get_update_status"),
+  eaaCheckForUpdates: (force: boolean) =>
+    invoke<EaaUpdateEvent>("eaa_check_for_updates", { force }),
+  eaaDownloadUpdate: () => invoke<EaaUpdateEvent>("eaa_download_update"),
+  eaaInstallUpdate: () => invoke<string>("eaa_install_update"),
+  eaaDismissUpdateVersion: (version: string) =>
+    invoke<EaaUpdateSettingsDto>("eaa_dismiss_update_version", { version }),
+  eaaGetUpdateSettings: () =>
+    invoke<EaaUpdateSettingsDto>("eaa_get_update_settings"),
+  eaaSaveUpdateSettings: (input: SaveEaaUpdateSettingsInput) =>
+    invoke<EaaUpdateSettingsDto>("eaa_save_update_settings", { input }),
 };

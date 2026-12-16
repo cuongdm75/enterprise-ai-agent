@@ -8,6 +8,10 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   rust-checks:
     runs-on: ubuntu-22.04
@@ -46,9 +50,96 @@ jobs:
           OLLAMA_API_KEY: ""
         run: cargo test --workspace --exclude eval-suite
 
+  prepare-release:
+    needs: rust-checks
+    runs-on: ubuntu-22.04
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      changelog_b64: ${{ steps.meta.outputs.changelog_b64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve release version and changelog
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            commit_msg="$(git log -1 --pretty=%B)"
+            if [[ "${commit_msg}" == *"[skip release]"* ]]; then
+              echo "Commit message contains [skip release]; skipping release."
+              echo "should_release=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${GITHUB_REF_NAME#v}"
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude="${tag}" HEAD 2>/dev/null || true)"
+          else
+            base_version="$(jq -r '.version' apps/enterprise-desktop/src-tauri/tauri.conf.json)"
+            major_minor="$(echo "${base_version}" | awk -F. '{print $1 "." $2}')"
+            if [[ ! "${major_minor}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid base version in tauri.conf.json: ${base_version}" >&2
+              exit 1
+            fi
+
+            max_patch=-1
+            while IFS= read -r t; do
+              [[ -z "${t}" ]] && continue
+              patch="${t#v${major_minor}.}"
+              if [[ "${patch}" =~ ^[0-9]+$ ]]; then
+                if (( patch > max_patch )); then
+                  max_patch="${patch}"
+                fi
+              fi
+            done < <(git tag -l "v${major_minor}.*")
+
+            if (( max_patch < 0 )) && git rev-parse -q --verify "refs/tags/v${major_minor}.0" >/dev/null 2>&1; then
+              max_patch=0
+            fi
+
+            if (( max_patch < 0 )); then
+              next_patch=0
+            else
+              next_patch=$((max_patch + 1))
+            fi
+
+            version="${major_minor}.${next_patch}"
+            tag="v${version}"
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)"
+          fi
+
+          if [[ -n "${prev_tag}" ]]; then
+            changelog="$(git log "${prev_tag}..HEAD" -n 15 --pretty=format:"- %s (%h)" --no-merges)"
+          else
+            changelog="$(git log -n 10 --pretty=format:"- %s (%h)" --no-merges)"
+          fi
+
+          if [[ -z "${changelog}" ]]; then
+            changelog="$(git log -n 10 --pretty=format:"- %s (%h)" --no-merges)"
+          fi
+
+          if [[ -z "${changelog}" ]]; then
+            changelog="- Release ${tag}"
+          fi
+
+          changelog_b64="$(printf '%s\n' "${changelog}" | base64 -w 0)"
+
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "changelog_b64=${changelog_b64}" >> "${GITHUB_OUTPUT}"
+          echo "Prepared release ${tag} (version=${version}, prev_tag=${prev_tag:-none})"
+
   build-desktop:
-    permissions:
-      contents: write
+    needs: [rust-checks, prepare-release]
+    if: needs.prepare-release.outputs.should_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +178,36 @@ jobs:
         working-directory: apps/enterprise-desktop
         run: npm ci
 
+      - name: Patch desktop app version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const version = process.env.RELEASE_VERSION;
+            if (!version) throw new Error("RELEASE_VERSION is empty");
+
+            for (const file of [
+              "apps/enterprise-desktop/src-tauri/tauri.conf.json",
+              "apps/enterprise-desktop/package.json"
+            ]) {
+              const data = JSON.parse(fs.readFileSync(file, "utf8"));
+              data.version = version;
+              fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
+            }
+
+            const cargoPath = "apps/enterprise-desktop/src-tauri/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const re = /^(\[package\][\s\S]*?^version\s*=\s*)"[^"]*"/m;
+            if (!re.test(cargo)) {
+              throw new Error("Failed to locate [package] version in Cargo.toml");
+            }
+            const updated = cargo.replace(re, `$1"${version}"`);
+            fs.writeFileSync(cargoPath, updated, "utf8");
+            console.log(`Patched desktop version to ${version}`);
+          '
+
       - name: Build Tauri bundle
         working-directory: apps/enterprise-desktop
         env:
@@ -101,13 +222,60 @@ jobs:
             target/release/bundle/nsis/*.exe
             target/release/bundle/dmg/*.dmg
             target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    needs: [prepare-release, build-desktop]
+    if: needs.prepare-release.outputs.should_release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          (
+            cd release-assets
+            rm -f checksums-sha256.txt
+            shopt -s nullglob
+            files=(*)
+            if (( ${#files[@]} == 0 )); then
+              echo "No release assets found in release-assets/" >&2
+              exit 1
+            fi
+            sha256sum -- "${files[@]}" > /tmp/checksums-sha256.txt
+            mv /tmp/checksums-sha256.txt checksums-sha256.txt
+          )
+          cat release-assets/checksums-sha256.txt
+
+      - name: Prepare release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          CHANGELOG_B64: ${{ needs.prepare-release.outputs.changelog_b64 }}
+        run: |
+          {
+            echo "## What's Changed"
+            echo ""
+            printf '%s' "${CHANGELOG_B64}" | base64 -d
+            echo ""
+            echo "---"
+            echo "Verified installers and SHA-256 checksums (\`checksums-sha256.txt\`) for Windows, macOS, and Linux are attached to \`${TAG}\`."
+          } > "${RUNNER_TEMP}/release-body.md"
+          cat "${RUNNER_TEMP}/release-body.md"
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            target/release/bundle/nsis/*.exe
-            target/release/bundle/dmg/*.dmg
-            target/release/bundle/appimage/*.AppImage
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Enterprise AI Agent ${{ needs.prepare-release.outputs.tag }}
+          body_path: ${{ runner.temp }}/release-body.md
+          make_latest: true
+          files: release-assets/*
