@@ -1,0 +1,1029 @@
+use std::collections::{BTreeMap, HashMap};
+
+use agent_llm::ChatRequest;
+use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
+use async_trait::async_trait;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::embedding::{DEFAULT_EMBEDDING_BATCH_SIZE, estimate_prompt_tokens, l2_normalize};
+use crate::normalize::{
+    DEFAULT_MAX_OUTPUT_TOKENS, MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size,
+    compact_json_schema, detect_image_media_type, extract_inline_tool_calls, is_local_url,
+    normalize_tool_arguments,
+};
+use crate::providers::{
+    GatewayBackend, apply_extra_headers, build_http_client, resolve_effective_max_output_tokens,
+    resolve_effective_model, send_request_with_retry,
+};
+use crate::types::{
+    EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
+    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, RetryPolicy,
+    StreamEvent, StreamEventCallback, UsageStats,
+};
+
+const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+#[derive(Debug, Clone)]
+pub struct GeminiProvider {
+    client: reqwest::Client,
+    id: String,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    max_output_tokens: Option<u64>,
+    extra_headers: BTreeMap<String, String>,
+    retry: RetryPolicy,
+}
+
+impl GeminiProvider {
+    pub fn from_config(cfg: GatewayProviderConfig, retry: RetryPolicy) -> GatewayResult<Self> {
+        let client = build_http_client(cfg.timeout_secs)?;
+        let trimmed_base = cfg.base_url.trim().trim_end_matches('/');
+        let base_url = if trimmed_base.is_empty() {
+            DEFAULT_GEMINI_BASE_URL.to_string()
+        } else {
+            trimmed_base.to_string()
+        };
+        let api_key = cfg
+            .api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+
+        Ok(Self {
+            client,
+            id: cfg.id,
+            base_url,
+            model: cfg.model,
+            api_key,
+            max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
+            extra_headers: cfg.extra_headers,
+            retry,
+        })
+    }
+
+    pub fn endpoint_url(&self, model: &str, stream: bool) -> String {
+        let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+        let action = if stream {
+            "streamGenerateContent?alt=sse"
+        } else {
+            "generateContent"
+        };
+        if self.base_url.ends_with("/v1beta") || self.base_url.ends_with("/v1") {
+            format!("{}/models/{clean_model}:{action}", self.base_url)
+        } else {
+            format!("{}/v1beta/models/{clean_model}:{action}", self.base_url)
+        }
+    }
+
+    pub fn batch_embed_endpoint_url(&self, model: &str) -> String {
+        let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+        if self.base_url.ends_with("/v1beta") || self.base_url.ends_with("/v1") {
+            format!("{}/models/{clean_model}:batchEmbedContents", self.base_url)
+        } else {
+            format!(
+                "{}/v1beta/models/{clean_model}:batchEmbedContents",
+                self.base_url
+            )
+        }
+    }
+
+    fn build_headers(&self) -> GatewayResult<HeaderMap> {
+        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+            return Err(GatewayError::MissingApiKey {
+                provider: self.id.clone(),
+            });
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(key) = &self.api_key {
+            let val = HeaderValue::from_str(key).map_err(|e| {
+                GatewayError::InvalidConfig(format!("invalid gemini api_key header: {e}"))
+            })?;
+            headers.insert(HeaderName::from_static("x-goog-api-key"), val);
+        }
+        apply_extra_headers(&mut headers, &self.extra_headers)?;
+        Ok(headers)
+    }
+}
+
+#[async_trait]
+impl GatewayBackend for GeminiProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Gemini
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn effective_max_output_tokens(&self) -> Option<u64> {
+        Some(
+            self.max_output_tokens
+                .unwrap_or_else(|| agent_llm::effective_max_output_tokens(&self.model) as u64),
+        )
+    }
+
+    async fn chat_normalized(
+        &self,
+        req: ChatRequest,
+        opts: &GatewayRequestOptions,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        let headers = self.build_headers()?;
+        let effective_model = resolve_effective_model(&self.model, opts);
+        let max_tokens = Some(resolve_effective_max_output_tokens(
+            self.max_output_tokens,
+            opts,
+            effective_model,
+        ));
+        let payload =
+            build_gemini_payload(&req.messages, &req.tools, max_tokens, opts.temperature);
+        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let url = self.endpoint_url(effective_model, false);
+        let resp = send_request_with_retry(
+            &self.client,
+            &self.id,
+            &url,
+            &headers,
+            &body_bytes,
+            &self.retry,
+        )
+        .await?;
+        let raw_json = resp.text().await?;
+        parse_gemini_response(&raw_json, effective_model)
+    }
+
+    async fn chat_stream_normalized(
+        &self,
+        req: ChatRequest,
+        opts: &GatewayRequestOptions,
+        on_event: Option<StreamEventCallback>,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        let headers = self.build_headers()?;
+        let effective_model = resolve_effective_model(&self.model, opts);
+        let max_tokens = Some(resolve_effective_max_output_tokens(
+            self.max_output_tokens,
+            opts,
+            effective_model,
+        ));
+        let payload =
+            build_gemini_payload(&req.messages, &req.tools, max_tokens, opts.temperature);
+        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let url = self.endpoint_url(effective_model, true);
+        let mut resp = send_request_with_retry(
+            &self.client,
+            &self.id,
+            &url,
+            &headers,
+            &body_bytes,
+            &self.retry,
+        )
+        .await?;
+
+        let mut parser = SseParser::new();
+        let mut acc = GeminiStreamAccumulator::new(effective_model);
+
+        while let Some(chunk) = resp.chunk().await? {
+            for ev in parser.push_bytes(&chunk) {
+                acc.process_event(&ev.data, on_event.as_ref())?;
+            }
+        }
+        for ev in parser.finish() {
+            acc.process_event(&ev.data, on_event.as_ref())?;
+        }
+
+        Ok(acc.finalize(on_event.as_ref()))
+    }
+
+    async fn embed_batch(&self, req: EmbeddingRequest) -> GatewayResult<EmbeddingResponse> {
+        let model = if req.model.trim().is_empty() {
+            self.model.as_str()
+        } else {
+            req.model.trim()
+        };
+        if req.inputs.is_empty() {
+            return Ok(EmbeddingResponse {
+                embeddings: Vec::new(),
+                dim: req.dimensions.unwrap_or(0),
+                model: model.to_string(),
+                usage: UsageStats::default(),
+            });
+        }
+
+        let headers = self.build_headers()?;
+        let url = self.batch_embed_endpoint_url(model);
+        let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(req.inputs.len());
+        let mut total_usage = UsageStats::default();
+        let mut resolved_dim = req.dimensions.unwrap_or(0);
+
+        for chunk in req.inputs.chunks(DEFAULT_EMBEDDING_BATCH_SIZE) {
+            let payload = build_gemini_batch_embed_payload(model, chunk, req.dimensions);
+            let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+            let resp = send_request_with_retry(
+                &self.client,
+                &self.id,
+                &url,
+                &headers,
+                &body_bytes,
+                &self.retry,
+            )
+            .await?;
+            let raw_body = resp.text().await?;
+            let parsed = parse_gemini_batch_embed_response(&raw_body, model, chunk)?;
+            if resolved_dim == 0 {
+                resolved_dim = parsed.dim;
+            }
+            total_usage.prompt_tokens = total_usage
+                .prompt_tokens
+                .saturating_add(parsed.usage.prompt_tokens);
+            all_embeddings.extend(parsed.embeddings);
+        }
+
+        Ok(EmbeddingResponse {
+            embeddings: all_embeddings,
+            dim: resolved_dim,
+            model: model.to_string(),
+            usage: total_usage,
+        })
+    }
+}
+
+pub fn build_gemini_batch_embed_payload(
+    model: &str,
+    inputs: &[String],
+    dimensions: Option<usize>,
+) -> Value {
+    let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    let model_resource = format!("models/{clean_model}");
+    let requests: Vec<Value> = inputs
+        .iter()
+        .map(|text| {
+            let mut item = json!({
+                "model": model_resource,
+                "content": {
+                    "parts": [{ "text": text }]
+                }
+            });
+            if let Some(dim) = dimensions.filter(|&d| d > 0)
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("outputDimensionality".to_string(), json!(dim));
+            }
+            item
+        })
+        .collect();
+    json!({ "requests": requests })
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiBatchEmbedResponseRaw {
+    #[serde(default)]
+    embeddings: Vec<GeminiEmbeddingValuesRaw>,
+    #[serde(default, rename = "usageMetadata")]
+    usage_metadata: Option<GeminiEmbedUsageRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiEmbeddingValuesRaw {
+    values: Vec<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiEmbedUsageRaw {
+    #[serde(default, rename = "promptTokenCount")]
+    prompt_token_count: u64,
+    #[serde(default, rename = "totalTokenCount")]
+    total_token_count: u64,
+}
+
+pub fn parse_gemini_batch_embed_response(
+    raw: &str,
+    model: &str,
+    inputs: &[String],
+) -> GatewayResult<EmbeddingResponse> {
+    let parsed: GeminiBatchEmbedResponseRaw = serde_json::from_str(raw)?;
+    if parsed.embeddings.len() != inputs.len() {
+        return Err(GatewayError::InvalidConfig(format!(
+            "gemini embedding response count mismatch: expected {}, got {}",
+            inputs.len(),
+            parsed.embeddings.len()
+        )));
+    }
+
+    let mut embeddings = Vec::with_capacity(parsed.embeddings.len());
+    let mut dim = 0usize;
+    for mut item in parsed.embeddings {
+        if dim == 0 {
+            dim = item.values.len();
+        } else if item.values.len() != dim {
+            return Err(GatewayError::InvalidConfig(format!(
+                "inconsistent gemini embedding dimensions: expected {dim}, got {}",
+                item.values.len()
+            )));
+        }
+        l2_normalize(&mut item.values);
+        embeddings.push(item.values);
+    }
+
+    let prompt_tokens = parsed
+        .usage_metadata
+        .as_ref()
+        .map(|u| {
+            if u.prompt_token_count > 0 {
+                u.prompt_token_count
+            } else {
+                u.total_token_count
+            }
+        })
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| estimate_prompt_tokens(inputs));
+
+    Ok(EmbeddingResponse {
+        embeddings,
+        dim,
+        model: model.to_string(),
+        usage: UsageStats {
+            prompt_tokens,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    })
+}
+
+pub fn sanitize_gemini_schema(value: &Value) -> Value {
+    let compacted = compact_json_schema(value);
+    strip_gemini_rejected_keys(&compacted)
+}
+
+fn strip_gemini_rejected_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema"
+                        | "$id"
+                        | "$comment"
+                        | "examples"
+                        | "title"
+                        | "additionalProperties"
+                ) {
+                    continue;
+                }
+                if k == "properties"
+                    && let Value::Object(props) = v
+                {
+                    let mut cleaned_props = serde_json::Map::with_capacity(props.len());
+                    for (prop_name, prop_schema) in props {
+                        cleaned_props
+                            .insert(prop_name.clone(), strip_gemini_rejected_keys(prop_schema));
+                    }
+                    out.insert(k.clone(), Value::Object(cleaned_props));
+                    continue;
+                }
+                out.insert(k.clone(), strip_gemini_rejected_keys(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_gemini_rejected_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+fn push_gemini_role_parts(out: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.get("role").and_then(|r| r.as_str()) == Some(role)
+        && let Some(existing) = last.get_mut("parts").and_then(|p| p.as_array_mut())
+    {
+        existing.append(&mut parts);
+        return;
+    }
+    out.push(json!({
+        "role": role,
+        "parts": parts,
+    }));
+}
+
+pub fn build_gemini_payload(
+    messages: &[Message],
+    tools: &[ToolSpec],
+    max_output_tokens: Option<u64>,
+    temperature: Option<f32>,
+) -> Value {
+    let mut system_parts: Vec<&str> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+
+    for m in messages {
+        match m.role {
+            MessageRole::System => {
+                if !m.content.trim().is_empty() {
+                    system_parts.push(m.content.as_str());
+                }
+            }
+            MessageRole::User => {
+                let mut parts = Vec::with_capacity(m.images.len() + 1);
+                if !m.content.is_empty() || m.images.is_empty() {
+                    parts.push(json!({ "text": m.content }));
+                }
+                for img in &m.images {
+                    let (mime_type, data) = detect_image_media_type(img);
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": mime_type,
+                            "data": data,
+                        }
+                    }));
+                }
+                push_gemini_role_parts(&mut contents, "user", parts);
+            }
+            MessageRole::Assistant => {
+                let mut parts = Vec::with_capacity(m.tool_calls.len() + 1);
+                if !m.content.is_empty() {
+                    parts.push(json!({ "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    if let Some(id) = tc.id.as_ref().filter(|s| !s.trim().is_empty()) {
+                        call_id_to_name.insert(id.clone(), tc.name.clone());
+                    }
+                    let args = normalize_tool_arguments(tc.arguments.clone());
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": args,
+                        }
+                    }));
+                }
+                if parts.is_empty() {
+                    parts.push(json!({ "text": "" }));
+                }
+                push_gemini_role_parts(&mut contents, "model", parts);
+            }
+            MessageRole::Tool => {
+                let fn_name = m
+                    .tool_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        m.tool_call_id
+                            .as_ref()
+                            .and_then(|id| call_id_to_name.get(id).cloned())
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                let part = json!({
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": {
+                            "result": m.content,
+                        }
+                    }
+                });
+                push_gemini_role_parts(&mut contents, "user", vec![part]);
+            }
+        }
+    }
+
+    let max_out = max_output_tokens
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+
+    let mut generation_config = json!({
+        "maxOutputTokens": max_out,
+    });
+    if let Some(temp) = temperature {
+        generation_config["temperature"] = json!(temp);
+    }
+
+    let mut body = json!({
+        "contents": contents,
+        "generationConfig": generation_config,
+    });
+
+    if !system_parts.is_empty() {
+        body["systemInstruction"] = json!({
+            "parts": [{ "text": system_parts.join("\n\n") }]
+        });
+    }
+
+    if !tools.is_empty() {
+        let declarations: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": sanitize_gemini_schema(&t.input_schema),
+                })
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": declarations }]);
+    }
+
+    body
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiRawResponse {
+    #[serde(default)]
+    candidates: Vec<GeminiRawCandidate>,
+    #[serde(default)]
+    usage_metadata: Option<GeminiRawUsageMetadata>,
+    #[serde(default)]
+    model_version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiRawCandidate {
+    #[serde(default)]
+    content: Option<GeminiRawContent>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiRawContent {
+    #[serde(default)]
+    parts: Vec<GeminiRawPart>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiRawPart {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    function_call: Option<GeminiRawFunctionCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiRawFunctionCall {
+    name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GeminiRawUsageMetadata {
+    #[serde(default)]
+    prompt_token_count: u64,
+    #[serde(default)]
+    candidates_token_count: u64,
+    #[serde(default)]
+    cached_content_token_count: u64,
+}
+
+impl From<GeminiRawUsageMetadata> for UsageStats {
+    fn from(u: GeminiRawUsageMetadata) -> Self {
+        Self {
+            prompt_tokens: u.prompt_token_count,
+            completion_tokens: u.candidates_token_count,
+            cache_read_tokens: u.cached_content_token_count,
+            cache_write_tokens: 0,
+        }
+    }
+}
+
+pub fn parse_gemini_response(
+    raw_json: &str,
+    fallback_model: &str,
+) -> GatewayResult<NormalizedChatResponse> {
+    let parsed: GeminiRawResponse = serde_json::from_str(raw_json)?;
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut finish_reason = None;
+
+    if let Some(candidate) = parsed.candidates.into_iter().next() {
+        finish_reason = candidate.finish_reason;
+        if let Some(content) = candidate.content {
+            for part in content.parts {
+                if let Some(t) = part.text {
+                    text_parts.push(t);
+                }
+                if let Some(fc) = part.function_call
+                    && !fc.name.trim().is_empty()
+                {
+                    let idx = tool_calls.len();
+                    tool_calls.push(ToolCall {
+                        id: Some(format!("gemini_tc_{idx}")),
+                        name: fc.name,
+                        arguments: normalize_tool_arguments(fc.args),
+                    });
+                }
+            }
+        }
+    }
+
+    let raw_text = text_parts.concat();
+    let content = if tool_calls.is_empty() {
+        let (cleaned, extracted) = extract_inline_tool_calls(&raw_text);
+        tool_calls = extracted;
+        cleaned
+    } else {
+        raw_text
+    };
+
+    let usage = parsed
+        .usage_metadata
+        .map(UsageStats::from)
+        .unwrap_or_default();
+
+    let model = parsed
+        .model_version
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_model.to_string());
+
+    Ok(NormalizedChatResponse {
+        content,
+        tool_calls,
+        usage,
+        finish_reason,
+        model,
+    })
+}
+
+struct GeminiStreamAccumulator {
+    model: String,
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    usage: UsageStats,
+    finish_reason: Option<String>,
+    saw_usage: bool,
+}
+
+impl GeminiStreamAccumulator {
+    fn new(fallback_model: &str) -> Self {
+        Self {
+            model: fallback_model.to_string(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+            usage: UsageStats::default(),
+            finish_reason: None,
+            saw_usage: false,
+        }
+    }
+
+    fn process_event(
+        &mut self,
+        raw_data: &str,
+        on_event: Option<&StreamEventCallback>,
+    ) -> GatewayResult<()> {
+        let trimmed = raw_data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+
+        let parsed: GeminiRawResponse = serde_json::from_str(trimmed)?;
+        if let Some(mv) = parsed.model_version.filter(|s| !s.trim().is_empty()) {
+            self.model = mv;
+        }
+        if let Some(u) = parsed.usage_metadata {
+            self.usage = UsageStats::from(u);
+            self.saw_usage = true;
+            if let Some(callback) = on_event {
+                callback(StreamEvent::Usage(self.usage));
+            }
+        }
+
+        if let Some(candidate) = parsed.candidates.into_iter().next() {
+            if let Some(fr) = candidate.finish_reason {
+                self.finish_reason = Some(fr);
+            }
+            if let Some(content) = candidate.content {
+                for part in content.parts {
+                    if let Some(t) = part.text
+                        && !t.is_empty()
+                    {
+                        self.content.push_str(&t);
+                        if let Some(callback) = on_event {
+                            callback(StreamEvent::TextDelta(t));
+                        }
+                    }
+                    if let Some(fc) = part.function_call
+                        && !fc.name.trim().is_empty()
+                    {
+                        let idx = self.tool_calls.len();
+                        let id = format!("gemini_tc_{idx}");
+                        let args = normalize_tool_arguments(fc.args);
+                        let args_delta = args.to_string();
+                        if let Some(callback) = on_event {
+                            callback(StreamEvent::ToolCallDelta {
+                                index: idx,
+                                id: Some(id.clone()),
+                                name: Some(fc.name.clone()),
+                                arguments_delta: args_delta,
+                            });
+                        }
+                        self.tool_calls.push(ToolCall {
+                            id: Some(id),
+                            name: fc.name,
+                            arguments: args,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finalize(mut self, on_event: Option<&StreamEventCallback>) -> NormalizedChatResponse {
+        if let Some(callback) = on_event {
+            if !self.saw_usage {
+                callback(StreamEvent::Usage(self.usage));
+            }
+            callback(StreamEvent::Done {
+                finish_reason: self.finish_reason.clone(),
+            });
+        }
+
+        let content = if self.tool_calls.is_empty() {
+            let (cleaned, extracted) = extract_inline_tool_calls(&self.content);
+            self.tool_calls = extracted;
+            cleaned
+        } else {
+            self.content
+        };
+
+        NormalizedChatResponse {
+            content,
+            tool_calls: self.tool_calls,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+            model: self.model,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_gemini_payload_with_system_inline_data_tools_and_function_response() {
+        let messages = vec![
+            Message::system("Be accurate."),
+            Message::user_with_images(
+                "Describe this",
+                vec!["data:image/png;base64,iVBORw0KGgo".to_string()],
+            ),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: Some("tc_1".to_string()),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "notes.md"}),
+                }],
+            ),
+            Message::tool_result("read_file", Some("tc_1".to_string()), "file contents"),
+        ];
+
+        let tools = vec![ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            input_schema: json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://example.com/schema",
+                "$comment": "internal",
+                "title": "ReadFile",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "examples": ["a.txt"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+        }];
+
+        let payload = build_gemini_payload(&messages, &tools, Some(2048), Some(0.3));
+
+        assert_eq!(
+            payload["systemInstruction"]["parts"][0]["text"],
+            "Be accurate."
+        );
+        assert_eq!(payload["generationConfig"]["maxOutputTokens"], 2048);
+        assert!((payload["generationConfig"]["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+
+        let contents = payload["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[0]["parts"][0]["text"], "Describe this");
+        assert_eq!(
+            contents[0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
+        assert_eq!(
+            contents[0]["parts"][1]["inlineData"]["data"],
+            "iVBORw0KGgo"
+        );
+
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(
+            contents[1]["parts"][0]["functionCall"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            contents[1]["parts"][0]["functionCall"]["args"]["path"],
+            "notes.md"
+        );
+
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["response"]["result"],
+            "file contents"
+        );
+
+        let params = &payload["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("$id").is_none());
+        assert!(params.get("$comment").is_none());
+        assert!(params.get("title").is_none());
+        assert!(params.get("additionalProperties").is_none());
+        assert!(params["properties"]["path"].get("examples").is_none());
+        assert!(
+            params["properties"]["path"]
+                .get("additionalProperties")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parses_gemini_response_with_function_call_and_usage() {
+        let raw = r#"{
+            "modelVersion": "gemini-2.5-flash-001",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Checking file now." },
+                        {
+                            "functionCall": {
+                                "name": "read_file",
+                                "args": { "path": "Cargo.toml" }
+                            }
+                        }
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 88,
+                "candidatesTokenCount": 19,
+                "cachedContentTokenCount": 7
+            }
+        }"#;
+
+        let parsed = parse_gemini_response(raw, "gemini-2.5-flash").unwrap();
+        assert_eq!(parsed.model, "gemini-2.5-flash-001");
+        assert_eq!(parsed.content, "Checking file now.");
+        assert_eq!(parsed.finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].id.as_deref(), Some("gemini_tc_0"));
+        assert_eq!(parsed.tool_calls[0].name, "read_file");
+        assert_eq!(parsed.tool_calls[0].arguments["path"], "Cargo.toml");
+        assert_eq!(parsed.usage.prompt_tokens, 88);
+        assert_eq!(parsed.usage.completion_tokens, 19);
+        assert_eq!(parsed.usage.cache_read_tokens, 7);
+    }
+
+    #[test]
+    fn parses_gemini_sse_stream() {
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi \"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":2}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"there\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":5}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_time\",\"args\":{\"tz\":\"UTC\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":14}}\n\n"
+        );
+
+        let events_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_clone = events_log.clone();
+        let cb: StreamEventCallback = std::sync::Arc::new(move |ev| {
+            log_clone.lock().unwrap().push(ev);
+        });
+
+        let mut parser = SseParser::new();
+        let mut acc = GeminiStreamAccumulator::new("gemini-2.5-flash");
+        for chunk in sse.as_bytes().chunks(23) {
+            for ev in parser.push_bytes(chunk) {
+                acc.process_event(&ev.data, Some(&cb)).unwrap();
+            }
+        }
+        for ev in parser.finish() {
+            acc.process_event(&ev.data, Some(&cb)).unwrap();
+        }
+        let result = acc.finalize(Some(&cb));
+
+        assert_eq!(result.content, "Hi there");
+        assert_eq!(result.finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(result.usage.prompt_tokens, 12);
+        assert_eq!(result.usage.completion_tokens, 14);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].id.as_deref(), Some("gemini_tc_0"));
+        assert_eq!(result.tool_calls[0].name, "get_time");
+        assert_eq!(result.tool_calls[0].arguments["tz"], "UTC");
+
+        let recorded = events_log.lock().unwrap();
+        assert!(recorded.iter().any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "Hi ")));
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCallDelta { index: 0, id: Some(id), name: Some(n), .. }
+            if id == "gemini_tc_0" && n == "get_time"
+        )));
+        assert!(recorded.iter().any(|e| matches!(e, StreamEvent::Usage(u) if u.completion_tokens == 14)));
+        assert!(recorded.iter().any(|e| matches!(e, StreamEvent::Done { finish_reason: Some(r) } if r == "STOP")));
+    }
+
+    #[test]
+    fn endpoint_url_avoids_duplicate_version_prefix() {
+        let cfg1 = GatewayProviderConfig::new(
+            "gem",
+            ProviderKind::Gemini,
+            "https://generativelanguage.googleapis.com",
+            "gemini-2.5-flash",
+        );
+        let p1 = GeminiProvider::from_config(cfg1, RetryPolicy::default()).unwrap();
+        assert_eq!(
+            p1.endpoint_url("gemini-2.5-flash", false),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert_eq!(
+            p1.endpoint_url("gemini-2.5-flash", true),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        let cfg2 = GatewayProviderConfig::new(
+            "gem",
+            ProviderKind::Gemini,
+            "http://127.0.0.1:9000/v1beta",
+            "gemini-2.5-pro",
+        );
+        let p2 = GeminiProvider::from_config(cfg2, RetryPolicy::default()).unwrap();
+        assert_eq!(
+            p2.endpoint_url("gemini-2.5-pro", false),
+            "http://127.0.0.1:9000/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+
+        let cfg3 = GatewayProviderConfig::new(
+            "gem",
+            ProviderKind::Gemini,
+            "http://127.0.0.1:9000/v1",
+            "gemini-2.5-pro",
+        );
+        let p3 = GeminiProvider::from_config(cfg3, RetryPolicy::default()).unwrap();
+        assert_eq!(
+            p3.endpoint_url("gemini-2.5-pro", true),
+            "http://127.0.0.1:9000/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            p1.batch_embed_endpoint_url("text-embedding-004"),
+            "https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents"
+        );
+    }
+
+    #[test]
+    fn builds_and_parses_gemini_batch_embed_payload_and_response() {
+        let inputs = vec!["doc one".to_string(), "doc two".to_string()];
+        let payload =
+            build_gemini_batch_embed_payload("text-embedding-004", &inputs, Some(384));
+        assert_eq!(payload["requests"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["requests"][0]["model"], "models/text-embedding-004");
+        assert_eq!(payload["requests"][0]["outputDimensionality"], 384);
+        assert_eq!(payload["requests"][1]["content"]["parts"][0]["text"], "doc two");
+
+        let raw = r#"{
+            "embeddings": [
+                {"values": [3.0, 4.0]},
+                {"values": [0.0, 5.0]}
+            ]
+        }"#;
+        let parsed =
+            parse_gemini_batch_embed_response(raw, "text-embedding-004", &inputs).unwrap();
+        assert_eq!(parsed.dim, 2);
+        assert_eq!(parsed.embeddings.len(), 2);
+        assert!((parsed.embeddings[0][0] - 0.6).abs() < 1e-5);
+        assert!((parsed.embeddings[0][1] - 0.8).abs() < 1e-5);
+        assert!((parsed.embeddings[1][1] - 1.0).abs() < 1e-5);
+        assert!(parsed.usage.prompt_tokens > 0);
+    }
+}

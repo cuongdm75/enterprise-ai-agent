@@ -1,18 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use agent_knowledge::KnowledgeStore;
-use agent_llm::{ChatRequest, LlmProvider};
+use agent_llm::{ChatRequest, ChatResponse, LlmProvider};
 use agent_mcp::McpSupervisor;
 use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{
-    AgentRule, AppConfig, DataPaths, Job, JobStatus, Message, MessageRole, PermissionTier,
-    SkillDocument, SkillFrontmatter, SkillImprovementProposal, SwarmAgentNode, SwarmAgentRole,
-    SwarmAgentStatus, SwarmDetailDto, SwarmMessageKind, SwarmPlan, SwarmPlanTask, SwarmRun,
-    SwarmStatus, ToolSpec,
+    AgentRule, AppConfig, DataPaths, HarnessConfig, Job, JobStatus, Message, MessageRole,
+    PermissionTier, SkillDocument, SkillFrontmatter, SkillImprovementProposal, SwarmAgentNode,
+    SwarmAgentRole, SwarmAgentStatus, SwarmDetailDto, SwarmMessageKind, SwarmPlan, SwarmPlanTask,
+    SwarmRun, SwarmStatus, ToolSpec,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -26,14 +26,14 @@ use crate::context::{self, ContextManager};
 use crate::loop_detector::{LoopAction, LoopDetector};
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::skills::{
-    SkillStore, format_active_skills_prompt, format_skills_catalog, match_skills_for_prompt,
-    parse_skill_markdown, render_skill_markdown,
+    SkillStore, fold_vietnamese_ascii, format_active_skills_prompt, format_skills_catalog,
+    match_skills_for_prompt, match_skills_for_step, parse_skill_markdown, render_skill_markdown,
 };
 use crate::trace::append_trace;
 use crate::verifier::verify_files;
 use crate::{
     HarnessError, ModelPool, Result, ToolOutputCtx, app_guides, builtin, dispatch_tool_call,
-    process_tool_success, toolset,
+    process_tool_success_scoped, toolset,
 };
 
 pub trait SwarmEventSink: Send + Sync {
@@ -105,7 +105,12 @@ struct WorkerExecContext {
     user_prompt: String,
     kb_block: String,
     all_skills: Vec<SkillDocument>,
+    expected_outputs_by_key: HashMap<String, Vec<String>>,
     server_locks: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
+    subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
+    research_executor: Option<Arc<dyn crate::research_tools::ResearchToolExecutor>>,
+    hybrid_executor: Arc<crate::hybrid_dispatch::HybridExecutor>,
 }
 
 impl WorkerExecContext {
@@ -126,6 +131,10 @@ pub struct SwarmOrchestrator {
     app_config: AppConfig,
     user_rules: Vec<AgentRule>,
     event_sink: Arc<dyn SwarmEventSink>,
+    tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
+    subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
+    research_executor: Option<Arc<dyn crate::research_tools::ResearchToolExecutor>>,
+    hybrid_executor: Arc<crate::hybrid_dispatch::HybridExecutor>,
 }
 
 impl SwarmOrchestrator {
@@ -148,6 +157,10 @@ impl SwarmOrchestrator {
             app_config: app_config.clone(),
             user_rules: Vec::new(),
             event_sink: Arc::new(NoopEventSink),
+            tool_registry: None,
+            subtool_index: None,
+            research_executor: None,
+            hybrid_executor: Arc::new(crate::hybrid_dispatch::HybridExecutor::default()),
         }
     }
 
@@ -175,6 +188,35 @@ impl SwarmOrchestrator {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn SwarmEventSink>) -> Self {
         self.event_sink = sink;
+        self
+    }
+
+    pub fn with_tool_registry(
+        mut self,
+        registry: Arc<RwLock<mcp_router::ToolRegistry>>,
+    ) -> Self {
+        self.tool_registry = Some(registry);
+        self
+    }
+
+    pub fn with_subtool_index(
+        mut self,
+        index: Arc<RwLock<mcp_router::SubtoolIndex>>,
+    ) -> Self {
+        self.subtool_index = Some(index);
+        self
+    }
+
+    pub fn with_research_executor(
+        mut self,
+        exec: Option<Arc<dyn crate::research_tools::ResearchToolExecutor>>,
+    ) -> Self {
+        self.research_executor = exec;
+        self
+    }
+
+    pub fn with_file_lock_handoff(mut self, handoff: Arc<agent_mcp::FileLockHandoff>) -> Self {
+        self.hybrid_executor = Arc::new(crate::hybrid_dispatch::HybridExecutor::new(handoff));
         self
     }
 
@@ -414,6 +456,11 @@ impl SwarmOrchestrator {
         if !enabled_servers.iter().any(|s| s == "board") {
             enabled_servers.push("board".to_string());
         }
+        if self.research_executor.is_some()
+            && !enabled_servers.iter().any(|s| s == "research")
+        {
+            enabled_servers.push("research".to_string());
+        }
 
         run.status = SwarmStatus::Planning;
         self.storage.update_swarm_run(&run)?;
@@ -578,6 +625,11 @@ impl SwarmOrchestrator {
         // ---------------------------------------------------------------------
         // Step 3: Parallel Subagent Execution in DAG Waves via tokio::task::JoinSet
         // ---------------------------------------------------------------------
+        let expected_outputs_by_key: HashMap<String, Vec<String>> = plan
+            .tasks
+            .iter()
+            .map(|t| (t.agent_key.clone(), t.expected_outputs.clone()))
+            .collect();
         let mut worker_ctx = WorkerExecContext {
             storage: self.storage.clone(),
             mcp: Arc::clone(&self.mcp),
@@ -595,7 +647,12 @@ impl SwarmOrchestrator {
             user_prompt: run.user_prompt.clone(),
             kb_block: kb_block.clone(),
             all_skills: all_skills.clone(),
+            expected_outputs_by_key,
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            tool_registry: self.tool_registry.clone(),
+            subtool_index: self.subtool_index.clone(),
+            research_executor: self.research_executor.clone(),
+            hybrid_executor: Arc::clone(&self.hybrid_executor),
         };
         if let Some(ref pool) = self.model_pool {
             worker_ctx = worker_ctx.with_model_pool(Arc::clone(pool));
@@ -629,17 +686,7 @@ impl SwarmOrchestrator {
                     .find(|a| a.agent_key == *key && a.role == SwarmAgentRole::Subagent)
                     .cloned()
                 {
-                    let failed_dep = worker.depends_on.iter().find(|dep| {
-                        current_agents.iter().any(|a| {
-                            a.agent_key == **dep
-                                && a.role == SwarmAgentRole::Subagent
-                                && matches!(
-                                    a.status,
-                                    SwarmAgentStatus::Failed | SwarmAgentStatus::Skipped
-                                )
-                        })
-                    });
-                    if let Some(dep_key) = failed_dep {
+                    if let Some(dep_key) = first_failed_dependency(&worker, &current_agents) {
                         worker.status = SwarmAgentStatus::Skipped;
                         worker.error = Some(format!(
                             "Skipped because upstream dependency `{dep_key}` did not complete."
@@ -800,27 +847,79 @@ impl SwarmOrchestrator {
                 self.event_sink
                     .on_update(&run.id, &run.job_id, run.status.as_str());
 
-                let current_agents = self.storage.list_swarm_agents(swarm_id)?;
-                let mut join_set: JoinSet<Result<()>> = JoinSet::new();
-
+                let rework_initial = self.storage.list_swarm_agents(swarm_id)?;
+                let mut feedback_by_key: HashMap<String, String> = HashMap::new();
                 for directive in &outcome.rework_targets {
-                    self.storage.append_swarm_message(
-                        swarm_id,
-                        "evaluator",
-                        &directive.agent_key,
-                        SwarmMessageKind::Rework,
-                        &directive.feedback,
-                        Some(&json!({ "reworkRound": run.rework_round })),
-                    )?;
+                    feedback_by_key
+                        .entry(directive.agent_key.clone())
+                        .or_insert_with(|| directive.feedback.clone());
+                }
+                let rework_workers: Vec<SwarmAgentNode> = rework_initial
+                    .into_iter()
+                    .filter(|a| {
+                        a.role == SwarmAgentRole::Subagent
+                            && feedback_by_key.contains_key(&a.agent_key)
+                    })
+                    .collect();
+                let rework_waves = build_execution_waves(&rework_workers);
+                let mut remaining_rework: HashSet<String> = rework_workers
+                    .iter()
+                    .map(|w| w.agent_key.clone())
+                    .collect();
 
-                    if let Some(mut worker) = current_agents
-                        .iter()
-                        .find(|a| {
-                            a.agent_key == directive.agent_key
-                                && a.role == SwarmAgentRole::Subagent
-                        })
-                        .cloned()
-                    {
+                for wave in rework_waves {
+                    let live = self.storage.get_swarm_run(swarm_id)?;
+                    if live.status == SwarmStatus::Cancelled {
+                        self.mark_remaining_workers_skipped(swarm_id, &remaining_rework)?;
+                        return Ok(self.storage.get_swarm_detail(swarm_id)?);
+                    }
+
+                    let current_agents = self.storage.list_swarm_agents(swarm_id)?;
+                    let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+
+                    for key in &wave {
+                        remaining_rework.remove(key);
+                        let Some(feedback) = feedback_by_key.get(key).cloned() else {
+                            continue;
+                        };
+                        let Some(mut worker) = current_agents
+                            .iter()
+                            .find(|a| a.agent_key == *key && a.role == SwarmAgentRole::Subagent)
+                            .cloned()
+                        else {
+                            continue;
+                        };
+
+                        if let Some(dep_key) = first_failed_dependency(&worker, &current_agents) {
+                            worker.status = SwarmAgentStatus::Skipped;
+                            worker.error = Some(format!(
+                                "Skipped rework because upstream dependency `{dep_key}` did not complete."
+                            ));
+                            worker.finished_at = Some(Utc::now());
+                            self.storage.upsert_swarm_agent(&worker)?;
+                            let _ = self.storage.append_swarm_message(
+                                swarm_id,
+                                "orchestrator",
+                                &worker.agent_key,
+                                SwarmMessageKind::Error,
+                                &format!(
+                                    "Bỏ qua chỉnh sửa `{}` do subagent tuyến trước `{dep_key}` thất bại.",
+                                    worker.agent_key
+                                ),
+                                None,
+                            );
+                            continue;
+                        }
+
+                        self.storage.append_swarm_message(
+                            swarm_id,
+                            "evaluator",
+                            &worker.agent_key,
+                            SwarmMessageKind::Rework,
+                            &feedback,
+                            Some(&json!({ "reworkRound": run.rework_round })),
+                        )?;
+
                         worker.status = SwarmAgentStatus::Reworking;
                         worker.attempt += 1;
                         worker.error = None;
@@ -830,24 +929,23 @@ impl SwarmOrchestrator {
                         let upstream_outputs =
                             collect_upstream_outputs(&current_agents, &worker.depends_on);
                         let ctx = worker_ctx.clone();
-                        let feedback = directive.feedback.clone();
                         join_set.spawn(async move {
                             run_worker_task(ctx, worker, upstream_outputs, Some(feedback)).await
                         });
                     }
-                }
 
-                self.event_sink
-                    .on_update(&run.id, &run.job_id, run.status.as_str());
+                    self.event_sink
+                        .on_update(&run.id, &run.job_id, run.status.as_str());
 
-                while let Some(joined) = join_set.join_next().await {
-                    match joined {
-                        Ok(Ok(_res)) => {}
-                        Ok(Err(err)) => return Err(err),
-                        Err(join_err) => {
-                            return Err(HarnessError::Io(std::io::Error::other(format!(
-                                "Rework worker join failed: {join_err}"
-                            ))));
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok(Ok(_res)) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(join_err) => {
+                                return Err(HarnessError::Io(std::io::Error::other(format!(
+                                    "Rework worker join failed: {join_err}"
+                                ))));
+                            }
                         }
                     }
                 }
@@ -1042,11 +1140,12 @@ impl SwarmOrchestrator {
     ) -> Result<(SwarmPlan, i64, i64)> {
         let planner_llm = self.default_llm();
         if planner_llm.model_name().starts_with("scripted") {
-            let plan = deterministic_swarm_plan(
+            let plan = deterministic_swarm_plan_with_hints(
                 &run.user_prompt,
                 job.input_path.as_deref(),
                 candidate_skills,
                 enabled_servers,
+                &run.selected_skills,
             );
             self.persist_system_tokens(&run.id, "orchestrator", 90, 45)?;
             return Ok((plan, 90, 45));
@@ -1054,13 +1153,18 @@ impl SwarmOrchestrator {
 
         let catalog = format_skills_catalog(all_skills);
         let candidate_names: Vec<String> = candidate_skills.iter().map(|s| s.id.clone()).collect();
-        let servers_list = if enabled_servers.is_empty() {
+        let servers_list = if !has_explicit_mcp_server_list(enabled_servers) {
             "pdf, grid, word, mail, cad, vector, photo, film, deck, board".to_string()
         } else {
             enabled_servers.join(", ")
         };
 
         let ecosystem = app_guides::build_ecosystem_overview(enabled_servers);
+        let breakdown_hints = extract_request_breakdown_hints(
+            &run.user_prompt,
+            job.input_path.as_deref(),
+            enabled_servers,
+        );
         let max_worker_turns = self.app_config.harness.max_worker_tool_turns.max(1);
         let models_catalog = self
             .model_pool
@@ -1079,6 +1183,11 @@ impl SwarmOrchestrator {
         let mut sys = format!(
             "You are the Swarm Orchestrator Planner. Analyze the user's goal, choose relevant Claude skills from the catalog, and decompose the work into a DAG of 1 to 4 specialized subagents (use 1 subagent for focused single-app/simple tasks; 2 to 4 only when distinct stages or apps truly benefit from parallelism).\n\
             Each subagent has a budget of {max_worker_turns} tool turns, so assign focused, achievable objectives and only the MCP servers each subagent actually needs.\n\
+            Never ask a subagent to write arbitrary .json/.txt intermediate files when its assigned Craft app supports a direct interchange format (e.g., for PDF-to-DWG tasks, instruct the PDF subagent to inspect vectors with `doc_extract_vectors` and export vector pages directly to `.dxf` via `doc_export_dxf`, and instruct the CAD subagent to open each exported `.dxf` with `cad__open` and save genuine `.dwg` files with `cad__save`).\n\
+            Least-Privilege & Step-Isolation Rules:\n\
+            - One deliverable or Craft app stage per subagent: NEVER cram multiple unrelated deliverables or Craft apps into a single subagent prompt.\n\
+            - Assign ONLY the exact MCP servers each subagent needs: use `[]` for pure text, creative writing, Q&A, or built-in workspace file reading; assign strictly 1-2 servers for Craft app stages (never dump all available servers onto a subagent).\n\
+            - Assign ONLY 0-2 matching skills (`assignedSkills`) whose purpose and `allowed-tools` directly align with that subagent's specific objective and `servers`.\n\
             Model routing rules for each task's `model`: use \"reasoning\" (e.g. `gpt-oss`) for deep reasoning/planning/CAD logic, \"vision\" (e.g. `gemma4:31b`) for reading images/PDF drawings/visual inspection, and \"fast\" for quick formatting/triage; respect any skill's `model:` preference (omit or match it).\n\
             Return ONLY a valid JSON object matching this exact schema:\n\
             {{\n\
@@ -1100,6 +1209,7 @@ impl SwarmOrchestrator {
             }}\n\
             Available MCP Servers: {servers_list}\n\
             Pre-matched candidate skills: {}\n\n\
+            ## Request Breakdown Hints\n{breakdown_hints}\n\n\
             ## Configured LLM Models (Max 3)\n{models_catalog}\n\
             ## ArtCraft / Craft Ecosystem\n{ecosystem}\n\n\
             ## Skills Catalog\n{catalog}\n",
@@ -1125,18 +1235,23 @@ impl SwarmOrchestrator {
         self.check_run_token_budget(&run.id)?;
         let mut messages = vec![Message::system(sys), Message::user(user_msg)];
         self.compact_system_messages(&run.job_id, "orchestrator", &mut messages);
-        let req = ChatRequest {
-            messages,
-            tools: Vec::new(),
-        };
-        let resp = planner_llm.chat(req.clone()).await?;
+        let (req, resp) = chat_toolless_with_overflow_recovery(
+            planner_llm.as_ref(),
+            &self.app_config.harness,
+            &self.paths.scratch_dir,
+            &self.paths.traces_dir,
+            &run.job_id,
+            "orchestrator",
+            &mut messages,
+        )
+        .await?;
 
         let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "orchestrator", tok_in, tok_out)?;
 
         let parsed = extract_json_object(&resp.content)
             .and_then(|json_str| serde_json::from_str::<SwarmPlan>(json_str).ok())
-            .map(|p| sanitize_plan(p, &run.user_prompt, candidate_skills, enabled_servers));
+            .map(|p| sanitize_plan(p, &run.user_prompt, all_skills, enabled_servers));
 
         let plan = match parsed {
             Some(p) if !p.tasks.is_empty() => p,
@@ -1148,11 +1263,12 @@ impl SwarmOrchestrator {
                     "llm_json_fallback",
                     json!({ "agent": "orchestrator", "phase": "build_plan" }),
                 );
-                deterministic_swarm_plan(
+                deterministic_swarm_plan_with_hints(
                     &run.user_prompt,
                     job.input_path.as_deref(),
                     candidate_skills,
                     enabled_servers,
+                    &run.selected_skills,
                 )
             }
         };
@@ -1331,11 +1447,16 @@ impl SwarmOrchestrator {
         self.check_run_token_budget(&run.id)?;
         let mut messages = vec![Message::system(sys), Message::user(user_msg)];
         self.compact_system_messages(&run.job_id, "evaluator", &mut messages);
-        let req = ChatRequest {
-            messages,
-            tools: Vec::new(),
-        };
-        let resp = eval_llm.chat(req.clone()).await?;
+        let (req, resp) = chat_toolless_with_overflow_recovery(
+            eval_llm.as_ref(),
+            &self.app_config.harness,
+            &self.paths.scratch_dir,
+            &self.paths.traces_dir,
+            &run.job_id,
+            "evaluator",
+            &mut messages,
+        )
+        .await?;
 
         let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "evaluator", tok_in, tok_out)?;
@@ -1539,17 +1660,22 @@ impl SwarmOrchestrator {
             self.check_run_token_budget(&run.id)?;
             let mut llm_messages = vec![Message::system(sys), Message::user(user_msg)];
             self.compact_system_messages(&run.job_id, "skill-improver", &mut llm_messages);
-            let req = ChatRequest {
-                messages: llm_messages,
-                tools: Vec::new(),
-            };
-            let resp = improver_llm.chat(req.clone()).await?;
+            let (req, resp) = chat_toolless_with_overflow_recovery(
+                improver_llm.as_ref(),
+                &self.app_config.harness,
+                &self.paths.scratch_dir,
+                &self.paths.traces_dir,
+                &run.job_id,
+                "skill-improver",
+                &mut llm_messages,
+            )
+            .await?;
             let (in_toks, out_toks) = context::resolve_token_usage(&req, &resp);
             self.persist_system_tokens(&run.id, "skill-improver", in_toks, out_toks)?;
 
             let parsed = extract_json_object(&resp.content)
                 .and_then(|s| serde_json::from_str::<LlmSkillProposalPayload>(s).ok())
-                .filter(|p| parse_skill_markdown(&p.proposed_content, Some(&p.skill_name)).is_ok());
+                .and_then(repair_skill_proposal_payload);
 
             let p = match parsed {
                 Some(p) => p,
@@ -1945,65 +2071,180 @@ async fn execute_worker_body(
         .collect();
 
     let has_board = worker.servers.iter().any(|s| s == "board");
+    let has_research = worker.servers.iter().any(|s| s == "research");
     let mcp_servers: Vec<String> = worker
         .servers
         .iter()
-        .filter(|s| s.as_str() != "board" && ctx.app_config.mcp.servers.contains_key(*s))
+        .filter(|s| {
+            s.as_str() != "board"
+                && s.as_str() != "research"
+                && ctx.app_config.mcp.servers.contains_key(*s)
+        })
         .cloned()
         .collect();
+    let activate_research = ctx.research_executor.is_some()
+        && (has_research
+            || crate::research_tools::should_activate_research_tools(
+                &worker.servers,
+                &mcp_servers,
+                &format!("{} {}", worker.objective, ctx.user_prompt),
+            ));
+    let mut effective_worker_servers = worker.servers.clone();
+    if activate_research && !effective_worker_servers.iter().any(|s| s == "research") {
+        effective_worker_servers.push("research".to_string());
+    }
 
     // Serialize parallel workers that target the same stateful Craft MCP server
     // so in-memory active-document sessions cannot interleave across workers.
     let _server_guards = acquire_server_locks(ctx, &mcp_servers, &business_servers).await;
+    let _pin_guards: Vec<agent_mcp::ServerPinGuard> = mcp_servers
+        .iter()
+        .map(|s| ctx.mcp.pin_guard(s))
+        .collect();
 
-    let (mut all_mcp_tools, unavailable_servers) = if mcp_servers.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        ctx.mcp.list_all_tools_lenient(&mcp_servers).await
-    };
-    let annotations = if mcp_servers.is_empty() {
-        BTreeMap::new()
-    } else {
-        ctx.mcp.server_tool_annotations(&mcp_servers).await
-    };
-    let policy = PolicyEngine::with_business_servers(
-        ctx.app_config.policy.tool_tiers.clone(),
-        BTreeMap::new(),
-        business_servers.clone(),
-    )
-    .with_read_policy(ctx.app_config.policy.allow_external_read, allowed_read_dirs)
-    .with_tool_annotations(annotations);
-    all_mcp_tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+    let dynamic_snapshot: Option<Arc<mcp_router::ToolRegistry>> =
+        if ctx.app_config.harness.dynamic_routing_enabled && !mcp_servers.is_empty() {
+            ctx.tool_registry.as_ref().and_then(|lock| match lock.read() {
+                Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "tool_registry lock poisoned; swarm worker falling back to legacy toolset"
+                    );
+                    None
+                }
+            })
+        } else {
+            None
+        };
+    let dynamic_subtool_snapshot: Option<Arc<mcp_router::SubtoolIndex>> =
+        ctx.subtool_index.as_ref().and_then(|lock| match lock.read() {
+            Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "subtool_index lock poisoned; skipping Tier-2 subtool retrieval in swarm worker"
+                );
+                None
+            }
+        });
 
-    let mut board_specs = if has_board {
-        builtin::board_tool_specs()
-    } else {
-        Vec::new()
-    };
-    board_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
-
-    let mut file_specs = builtin::file_tool_specs(ctx.app_config.harness.max_file_chunk_bytes);
-    file_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
-
-    let total_cap = ctx
-        .app_config
-        .harness
-        .max_active_tools
-        .min(agent_mcp::DEFAULT_MAX_ACTIVE_TOOLS);
-    let mcp_cap = total_cap.saturating_sub(board_specs.len() + file_specs.len());
-    let preferred_tools = preferred_tools_for_worker(worker_skills, &mcp_servers);
-    let selection = toolset::select_toolset(all_mcp_tools, &preferred_tools, mcp_cap);
-    let mut tools: Vec<ToolSpec> = toolset::prune_tool_schemas(selection.tools);
-    for spec in toolset::prune_tool_schemas(board_specs.into_iter().chain(file_specs).collect()) {
-        if tools.len() >= total_cap {
-            break;
-        }
-        tools.push(spec);
-    }
-    if ctx.paths.scratch_dir.join(&ctx.job_id).exists() {
-        ensure_scratch_tool_present(&mut tools);
-    }
     let server_instrs = ctx.mcp.server_instructions(&mcp_servers).await;
+    let mut has_scratch_offload = ctx.paths.scratch_dir.join(&ctx.job_id).exists();
+
+    struct WorkerToolsetSetup {
+        policy: PolicyEngine,
+        tools: Vec<ToolSpec>,
+        unavailable_servers: Vec<(String, String)>,
+        dynamic_router: Option<crate::DynamicRouterState>,
+    }
+
+    let WorkerToolsetSetup {
+        policy,
+        mut tools,
+        unavailable_servers,
+        mut dynamic_router,
+    } = if let Some(reg) = dynamic_snapshot {
+        let (reg_annotations, reg_destructive) = crate::collect_policy_metadata_from_registry(&reg);
+        let policy = PolicyEngine::with_business_servers(
+            ctx.app_config.policy.tool_tiers.clone(),
+            BTreeMap::new(),
+            business_servers.clone(),
+        )
+        .with_hitl_level(ctx.app_config.policy.hitl_level)
+        .with_read_policy(ctx.app_config.policy.allow_external_read, allowed_read_dirs)
+        .with_tool_annotations(reg_annotations)
+        .with_destructive_tools(reg_destructive);
+
+        let embedder = mcp_router::default_embedder();
+        let retriever = mcp_router::HybridRetriever::new(Arc::clone(&reg), embedder);
+        let sticky =
+            mcp_router::StickyToolTracker::new(ctx.app_config.harness.sticky_turn_window.max(1));
+
+        WorkerToolsetSetup {
+            policy,
+            tools: Vec::new(),
+            unavailable_servers: Vec::new(),
+            dynamic_router: Some((reg, retriever, sticky)),
+        }
+    } else {
+        let (mut all_mcp_tools, unavailable_servers) = if mcp_servers.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            ctx.mcp.list_all_tools_lenient(&mcp_servers).await
+        };
+        let annotations = if mcp_servers.is_empty() {
+            BTreeMap::new()
+        } else {
+            ctx.mcp.server_tool_annotations(&mcp_servers).await
+        };
+        let policy = PolicyEngine::with_business_servers(
+            ctx.app_config.policy.tool_tiers.clone(),
+            BTreeMap::new(),
+            business_servers.clone(),
+        )
+        .with_hitl_level(ctx.app_config.policy.hitl_level)
+        .with_read_policy(ctx.app_config.policy.allow_external_read, allowed_read_dirs)
+        .with_tool_annotations(annotations);
+        all_mcp_tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+        let mut board_specs = if has_board {
+            builtin::board_tool_specs()
+        } else {
+            Vec::new()
+        };
+        board_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+        let mut research_specs = if activate_research {
+            builtin::research_tool_specs()
+        } else {
+            Vec::new()
+        };
+        research_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+        let mut file_specs = builtin::file_tool_specs(ctx.app_config.harness.max_file_chunk_bytes);
+        file_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+        let mut doc_specs = builtin::doc_tool_specs_for_servers(&mcp_servers);
+        doc_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+        let total_cap = ctx
+            .app_config
+            .harness
+            .max_active_tools
+            .min(agent_mcp::DEFAULT_MAX_ACTIVE_TOOLS);
+        let mcp_cap = total_cap.saturating_sub(
+            board_specs.len() + research_specs.len() + file_specs.len() + doc_specs.len(),
+        );
+        let preferred_tools = preferred_tools_for_worker(worker_skills, &mcp_servers);
+        let selection = toolset::select_toolset(all_mcp_tools, &preferred_tools, mcp_cap);
+        let mut tools: Vec<ToolSpec> = toolset::prune_tool_schemas(selection.tools);
+        for spec in toolset::prune_tool_schemas(
+            board_specs
+                .into_iter()
+                .chain(research_specs)
+                .chain(file_specs)
+                .chain(doc_specs)
+                .collect(),
+        ) {
+            if tools.len() >= total_cap {
+                break;
+            }
+            tools.push(spec);
+        }
+        if has_scratch_offload {
+            ensure_scratch_tool_present(&mut tools);
+        }
+
+        WorkerToolsetSetup {
+            policy,
+            tools,
+            unavailable_servers,
+            dynamic_router: None,
+        }
+    };
 
     let mut system_prompt = crate::build_artcraft_system_guide_for_servers(
         &ctx.workspace,
@@ -2014,16 +2255,18 @@ async fn execute_worker_body(
             .iter()
             .map(PathBuf::from)
             .collect::<Vec<_>>(),
-        &worker.servers,
+        &effective_worker_servers,
     );
-    crate::refresh_active_tools_block_with_dropped(
-        &mut system_prompt,
-        &tools,
-        &selection.dropped,
-        &unavailable_servers,
-        &server_instrs,
-        &worker.servers,
-    );
+    if dynamic_router.is_none() {
+        crate::refresh_active_tools_block_with_dropped(
+            &mut system_prompt,
+            &tools,
+            &[],
+            &unavailable_servers,
+            &server_instrs,
+            &worker.servers,
+        );
+    }
     crate::refresh_user_rules_block(&mut system_prompt, &ctx.user_rules, &worker.servers);
     crate::refresh_active_skills_block(&mut system_prompt, worker_skills);
 
@@ -2071,7 +2314,21 @@ async fn execute_worker_body(
     let mut unrecovered_save_error: Option<String> = None;
     let mut worker_tainted = false;
     let mut loop_detector = LoopDetector::new(ctx.app_config.harness.loop_repeat_threshold);
+    let mut discovery_guard = crate::guard::DiscoveryLoopGuard::default_turn();
+    let preflight = mcp_router::PreflightValidator::new();
     let max_turns = ctx.app_config.harness.max_worker_tool_turns.max(1);
+    let mut empty_reply_retries: u8 = 0;
+    let mut deliverable_nudge_sent = false;
+    let mut save_early_nudge_sent = false;
+    let expected_outputs_for_turn: Vec<String> = ctx
+        .expected_outputs_by_key
+        .get(&worker.agent_key)
+        .cloned()
+        .unwrap_or_default();
+    let allowed_server_set: BTreeSet<String> = mcp_servers
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
 
     for turn in 0..max_turns {
         if ctx
@@ -2084,15 +2341,162 @@ async fn execute_worker_body(
             )));
         }
 
+        if !save_early_nudge_sent
+            && max_turns >= 6
+            && turn + 4 >= max_turns
+            && !expected_outputs_for_turn.is_empty()
+            && expected_outputs_for_turn
+                .iter()
+                .any(|p| !Path::new(&ctx.workspace).join(p).exists())
+        {
+            save_early_nudge_sent = true;
+            let remaining_turns = max_turns.saturating_sub(turn);
+            messages.push(Message::user(format!(
+                "[System Budget Reminder] Only {remaining_turns} tool turn(s) remain before worker turn limit. Stop gathering or exploring and IMMEDIATELY save your expected output file(s) ({}) to `{}` right now.",
+                expected_outputs_for_turn.join(", "),
+                ctx.workspace
+            )));
+        }
+
+        if let Some((ref reg, ref retriever, ref mut sticky)) = dynamic_router {
+            if turn > 0 {
+                sticky.advance_turn();
+            }
+            let dynamic_cap = crate::clamped_dynamic_tool_limit(&ctx.app_config.harness);
+            let turn_query = build_worker_turn_query(worker, ctx, &messages);
+            let domain_hints = worker_domain_hints(&turn_query, &mcp_servers);
+            let primary_domain_hint = if domain_hints.len() == 1 {
+                Some(domain_hints[0])
+            } else {
+                None
+            };
+
+            let hybrid_sel = crate::hybrid_dispatch::select_turn_tools_hybrid(
+                &ctx.storage,
+                reg,
+                retriever,
+                sticky,
+                &turn_query,
+                &domain_hints,
+                &mcp_servers,
+                dynamic_cap,
+                ctx.app_config.harness.enable_schema_minification,
+                None,
+            )?;
+            let sel = hybrid_sel.selection;
+
+            let mut selected = sel.tools;
+            selected.retain(|t| {
+                if policy.classify(&t.name) == PermissionTier::Disabled {
+                    return false;
+                }
+                if mcp_router::is_meta_tool(&t.name) || crate::is_builtin_tool(&t.name) {
+                    return true;
+                }
+                t.name
+                    .split_once("__")
+                    .map(|(srv, _)| allowed_server_set.contains(&srv.to_ascii_lowercase()))
+                    .unwrap_or(false)
+            });
+
+            let protected_prefix = (sel.meta_tool_count + sel.sticky_count).min(selected.len());
+            inject_worker_dynamic_builtins(
+                &mut selected,
+                &policy,
+                &mcp_servers,
+                has_board,
+                activate_research,
+                has_scratch_offload,
+                ctx.app_config.harness.max_file_chunk_bytes,
+                dynamic_cap,
+                protected_prefix,
+                sel.meta_tool_count,
+            );
+            selected.truncate(dynamic_cap);
+
+            let subtool_hits = if (!domain_hints.is_empty() || !mcp_servers.is_empty())
+                && let Some(ref sub_idx) = dynamic_subtool_snapshot
+            {
+                sub_idx.search(
+                    &turn_query,
+                    &mcp_router::SubtoolSearchOptions {
+                        top_k: 6,
+                        domain: primary_domain_hint,
+                        domains: domain_hints.clone(),
+                        subdomain: None,
+                        servers: mcp_servers.clone(),
+                        strict_domain_filter: !domain_hints.is_empty(),
+                        include_destructive: true,
+                    },
+                )
+            } else {
+                Vec::new()
+            };
+            let subtools_block = mcp_router::format_relevant_subtools_block(&subtool_hits, 1_200);
+
+            tools = if ctx.app_config.harness.enable_schema_minification {
+                mcp_router::minify_tool_specs(&selected)
+            } else {
+                toolset::prune_tool_schemas(selected)
+            };
+
+            if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                crate::refresh_active_tools_block_with_dropped(
+                    &mut sys.content,
+                    &tools,
+                    &[],
+                    &unavailable_servers,
+                    &server_instrs,
+                    &effective_worker_servers,
+                );
+                crate::refresh_relevant_subtools_block(&mut sys.content, &subtools_block);
+            }
+        }
+
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, true)?;
-        let (resp, vision_warning) = crate::chat_with_image_fallback(
-            worker_llm.as_ref(),
-            effective_vision_llm.as_deref(),
-            &mut messages,
-            &tools,
-            Path::new(&ctx.workspace),
-        )
-        .await?;
+        const MAX_WORKER_OVERFLOW_RETRIES: u8 = 2;
+        let mut overflow_attempt: u8 = 0;
+        let (resp, vision_warning, finish_reason) = loop {
+            match crate::chat_with_image_fallback_with_meta(
+                worker_llm.as_ref(),
+                effective_vision_llm.as_deref(),
+                &mut messages,
+                &tools,
+                Path::new(&ctx.workspace),
+            )
+            .await
+            {
+                Ok(ok) => break ok,
+                Err(err)
+                    if agent_llm::is_context_length_error(&err)
+                        && overflow_attempt < MAX_WORKER_OVERFLOW_RETRIES =>
+                {
+                    overflow_attempt += 1;
+                    let report = ContextManager::new(
+                        &ctx.app_config.harness,
+                        &ctx.paths.scratch_dir,
+                        &ctx.job_id,
+                        &worker.agent_key,
+                    )
+                    .emergency_compact(&mut messages, &mut tools, true, overflow_attempt);
+                    ensure_scratch_tool_present(&mut tools);
+                    let _ = append_trace(
+                        &ctx.paths.traces_dir,
+                        &ctx.job_id,
+                        "context_overflow_recovered",
+                        json!({
+                            "agent_key": worker.agent_key,
+                            "attempt": overflow_attempt,
+                            "before_tokens": report.before_tokens,
+                            "after_tokens": report.after_tokens,
+                            "tools_remaining": tools.len(),
+                            "error": err.to_string(),
+                        }),
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
         if let Some(ref warn_msg) = vision_warning {
             let _ = ctx.storage.append_swarm_message(
                 &ctx.swarm_id,
@@ -2125,19 +2529,181 @@ async fn execute_worker_body(
         )?;
         tok_in += d_in;
         tok_out += d_out;
-        final_text = resp.content.clone();
 
+        if resp.tool_calls.is_empty() {
+            let thinking_saturated = agent_llm::is_thinking_saturated_with_reason(
+                &resp,
+                worker_llm.max_output_tokens(),
+                finish_reason.as_deref(),
+            );
+            if resp.content.trim().is_empty()
+                && empty_reply_retries < 2
+                && turn + 1 < max_turns
+            {
+                empty_reply_retries += 1;
+                if thinking_saturated {
+                    messages.push(Message::user(
+                        "Thinking budget exhausted before producing output. Stop reasoning immediately, skip step-by-step CoT, and emit the exact tool call or concise final answer (<150 words) now.",
+                    ));
+                } else {
+                    messages.push(Message::user(
+                        "Your previous response was empty (no text and no tool calls). Continue executing your task now by calling the required tools or saving your output files, then summarize.",
+                    ));
+                }
+                continue;
+            }
+
+            final_text = resp.content.clone();
+            messages.push(Message::assistant(
+                resp.content.clone(),
+                resp.tool_calls.clone(),
+            ));
+
+            let expected_outputs = ctx
+                .expected_outputs_by_key
+                .get(&worker.agent_key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !expected_outputs.is_empty()
+                && artifacts.is_empty()
+                && !deliverable_nudge_sent
+                && turn + 1 < max_turns
+            {
+                let expected_on_disk = expected_outputs.iter().any(|exp| {
+                    let trimmed = exp.trim();
+                    !trimmed.is_empty()
+                        && std::fs::metadata(Path::new(&ctx.workspace).join(trimmed))
+                            .is_ok_and(|m| m.is_file() && m.len() > 0)
+                });
+                if !expected_on_disk {
+                    deliverable_nudge_sent = true;
+                    messages.push(Message::user(format!(
+                        "You have not created any required deliverable files yet. Before concluding, write and save the expected output file(s) inside `{}`: {}.",
+                        ctx.workspace,
+                        expected_outputs.join(", ")
+                    )));
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        final_text = resp.content.clone();
         messages.push(Message::assistant(
             resp.content.clone(),
             resp.tool_calls.clone(),
         ));
 
-        if resp.tool_calls.is_empty() {
-            break;
-        }
-
         for (call_idx, tc) in resp.tool_calls.iter().enumerate() {
-            let eval = if tc.name == "scratch__read_chunk" {
+            if mcp_router::is_meta_tool(&tc.name) {
+                let tool_schema = crate::resolve_tool_schema(
+                    &tc.name,
+                    dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                    &HashMap::new(),
+                    &tools,
+                );
+                if ctx.app_config.harness.enable_preflight_validation
+                    && let Some(ref schema) = tool_schema
+                    && let Ok(mcp_router::ValidationOutcome::Invalid(fb)) =
+                        preflight.validate(&tc.name, schema, &tc.arguments)
+                {
+                    let err_msg = fb.to_error_message();
+                    tool_errors.push(format!("{}: {err_msg}", tc.name));
+                    messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
+                    if let LoopAction::Fail(reason) =
+                        loop_detector.record_with_tier(&tc.name, &tc.arguments, true, false)
+                    {
+                        return Err(HarnessError::Io(std::io::Error::other(reason)));
+                    }
+                    continue;
+                }
+
+                let (meta_res_text, is_err) =
+                    if let Some((_, ref retriever, ref mut sticky)) = dynamic_router {
+                        match mcp_router::meta_tools::execute_meta_tool_with_subtools_for_servers(
+                            &tc.name,
+                            &tc.arguments,
+                            retriever,
+                            dynamic_subtool_snapshot.as_deref(),
+                            Some(mcp_servers.as_slice()),
+                            sticky,
+                        ) {
+                            Ok(out) => {
+                                let text = serde_json::to_string(&out)
+                                    .unwrap_or_else(|_| out.message.clone());
+                                (text, false)
+                            }
+                            Err(err) => (format!("ERROR: {err}"), true),
+                        }
+                    } else {
+                        (
+                            format!(
+                                "ERROR: Meta-tool `{}` requires dynamic tool registry.",
+                                tc.name
+                            ),
+                            true,
+                        )
+                    };
+                let args_preview = context::truncate_for_prompt(&tc.arguments.to_string(), 512);
+                let _ = ctx.storage.append_swarm_message(
+                    &ctx.swarm_id,
+                    &worker.agent_key,
+                    "orchestrator",
+                    SwarmMessageKind::ToolCall,
+                    &format!("Gọi meta-tool `{}`", tc.name),
+                    Some(&json!({ "tool": tc.name, "argsPreview": args_preview })),
+                );
+                if is_err {
+                    tool_errors.push(format!("{}: {meta_res_text}", tc.name));
+                }
+                let mut final_meta_text = meta_res_text;
+                let loop_action =
+                    loop_detector.record_with_tier(&tc.name, &tc.arguments, is_err, true);
+                if let LoopAction::Warn(ref warn_msg) = loop_action {
+                    final_meta_text.push_str(&format!("\n\n[System Warning: {warn_msg}]"));
+                }
+                messages.push(Message::tool_result(
+                    &tc.name,
+                    tc.id.clone(),
+                    final_meta_text,
+                ));
+                if let LoopAction::Fail(reason) = loop_action {
+                    return Err(HarnessError::Io(std::io::Error::other(reason)));
+                }
+                continue;
+            }
+
+            let normal_tool_schema = crate::resolve_tool_schema(
+                &tc.name,
+                dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                &HashMap::new(),
+                &tools,
+            )
+            .or_else(|| {
+                ctx.tool_registry
+                    .as_ref()
+                    .and_then(|l| l.read().ok())
+                    .and_then(|g| g.parse_input_schema(&tc.name).ok())
+            });
+            if ctx.app_config.harness.enable_preflight_validation
+                && policy.classify_with_args(&tc.name, &tc.arguments) != PermissionTier::Disabled
+                && let Some(ref schema) = normal_tool_schema
+                && let Ok(mcp_router::ValidationOutcome::Invalid(fb)) =
+                    preflight.validate(&tc.name, schema, &tc.arguments)
+            {
+                let err_msg = fb.to_error_message();
+                tool_errors.push(format!("{}: {err_msg}", tc.name));
+                messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
+                if let LoopAction::Fail(reason) =
+                    loop_detector.record_with_tier(&tc.name, &tc.arguments, true, false)
+                {
+                    return Err(HarnessError::Io(std::io::Error::other(reason)));
+                }
+                continue;
+            }
+
+            let eval = if tc.name == "scratch__read_chunk" || tc.name == "read_temp_slice" {
                 let tier = policy.classify(&tc.name);
                 if tier == PermissionTier::Disabled {
                     Ok((
@@ -2210,14 +2776,32 @@ async fn execute_worker_body(
                 Ok((PolicyDecision::Allow, norm_args)) => (norm_args, Vec::new()),
             };
 
+            if let Err(guard_err) = discovery_guard.check_and_record(&tc.name, &normalized_args) {
+                let msg = format!("ERROR: {guard_err}");
+                tool_errors.push(format!("{}: {guard_err}", tc.name));
+                messages.push(Message::tool_result(&tc.name, tc.id.clone(), msg));
+                if let LoopAction::Fail(reason) =
+                    loop_detector.record_with_tier(&tc.name, &normalized_args, true, false)
+                {
+                    return Err(HarnessError::Io(std::io::Error::other(reason)));
+                }
+                continue;
+            }
+
+            let swarm_is_read_only =
+                policy.classify_with_args(&tc.name, &normalized_args) == PermissionTier::ReadOnly;
             let call_res = dispatch_tool_call(
                 &ctx.storage,
                 &ctx.mcp,
+                &ctx.hybrid_executor,
+                ctx.research_executor.as_deref(),
                 &ctx.paths.scratch_dir,
+                Some(Path::new(&ctx.workspace)),
                 &ctx.job_id,
                 ctx.app_config.harness.max_file_chunk_bytes,
                 &tc.name,
                 &normalized_args,
+                swarm_is_read_only,
             )
             .await;
 
@@ -2232,7 +2816,8 @@ async fn execute_worker_body(
             );
 
             match call_res {
-                Ok(res) => {
+                Ok(mut res) => {
+                    crate::promote_batch_failure_if_needed(&tc.name, &mut res);
                     if res.is_error {
                         let summary = format!("{}: {}", tc.name, res.text);
                         tool_errors.push(summary.clone());
@@ -2242,6 +2827,9 @@ async fn execute_worker_body(
                     } else {
                         if is_save_or_export_tool(&tc.name) {
                             unrecovered_save_error = None;
+                        }
+                        if let Some((_, _, ref mut sticky)) = dynamic_router {
+                            sticky.record_used(&tc.name);
                         }
                         for p in &snapshot_paths {
                             if p.is_file() {
@@ -2259,7 +2847,7 @@ async fn execute_worker_body(
                             &mut artifacts,
                         );
                     }
-                    let processed = process_tool_success(
+                    let processed = process_tool_success_scoped(
                         &ToolOutputCtx {
                             scratch_dir: &ctx.paths.scratch_dir,
                             job_id: &ctx.job_id,
@@ -2270,9 +2858,15 @@ async fn execute_worker_body(
                         &tc.name,
                         &normalized_args,
                         &res,
+                        ctx.app_config.harness.max_tool_result_tokens,
+                        &worker.objective,
+                        dynamic_subtool_snapshot.as_deref(),
                     )?;
                     if processed.offloaded {
-                        ensure_scratch_tool_present(&mut tools);
+                        has_scratch_offload = true;
+                        if dynamic_router.is_none() {
+                            ensure_scratch_tool_present(&mut tools);
+                        }
                     }
                     if processed.tainted {
                         worker_tainted = true;
@@ -2342,11 +2936,16 @@ async fn execute_worker_body(
             "Tool turn limit reached. Do NOT call any more tools. Based strictly on the tool results above (including any errors or failed saves), summarize what succeeded, exact file paths written, and any failures.",
         ));
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, false)?;
-        let synth_req = ChatRequest {
-            messages: messages.clone(),
-            tools: Vec::new(),
-        };
-        let synth_resp = worker_llm.chat(synth_req.clone()).await?;
+        let (synth_req, synth_resp) = chat_toolless_with_overflow_recovery(
+            worker_llm.as_ref(),
+            &ctx.app_config.harness,
+            &ctx.paths.scratch_dir,
+            &ctx.paths.traces_dir,
+            &ctx.job_id,
+            &worker.agent_key,
+            &mut messages,
+        )
+        .await?;
         let (d_in, d_out) = record_worker_tokens(ctx, &worker.agent_key, &synth_req, &synth_resp)?;
         tok_in += d_in;
         tok_out += d_out;
@@ -2366,6 +2965,12 @@ async fn execute_worker_body(
         }
     }
 
+    let expected_outputs = ctx
+        .expected_outputs_by_key
+        .get(&worker.agent_key)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
     if final_text.trim().is_empty() {
         if !tool_errors.is_empty() {
             return Err(HarnessError::Io(std::io::Error::other(format!(
@@ -2374,19 +2979,211 @@ async fn execute_worker_body(
                 tool_errors.join("; ")
             ))));
         }
+        if !expected_outputs.is_empty() && artifacts.is_empty() {
+            return Err(HarnessError::Io(std::io::Error::other(format!(
+                "Worker `{}` returned an empty response and did not create expected output file(s): {}",
+                worker.agent_key,
+                expected_outputs.join(", ")
+            ))));
+        }
         final_text = format!(
             "Subagent `{}` hoàn thành mục tiêu: {}",
             worker.name, worker.objective
         );
     }
 
+    if !expected_outputs.is_empty()
+        && !has_non_empty_worker_output(&ctx.workspace, &artifacts, expected_outputs)
+    {
+        return Err(HarnessError::Io(std::io::Error::other(format!(
+            "Worker `{}` completed without producing any non-empty expected output artifact on disk ({})",
+            worker.agent_key,
+            expected_outputs.join(", ")
+        ))));
+    }
+
     Ok((final_text, artifacts, tok_in, tok_out))
+}
+
+fn build_worker_turn_query(
+    worker: &SwarmAgentNode,
+    ctx: &WorkerExecContext,
+    messages: &[Message],
+) -> String {
+    let mut parts = Vec::new();
+    let obj = worker.objective.trim();
+    if !obj.is_empty() {
+        parts.push(context::truncate_for_prompt(obj, 400));
+    }
+    let req = ctx.user_prompt.trim();
+    if !req.is_empty() && req != obj {
+        parts.push(context::truncate_for_prompt(req, 240));
+    }
+    if let Some(last_asst) = messages.iter().rev().find(|m| m.role == MessageRole::Assistant) {
+        let mut bit = context::truncate_for_prompt(last_asst.content.trim(), 160);
+        if !last_asst.tool_calls.is_empty() {
+            let names: Vec<&str> = last_asst.tool_calls.iter().map(|c| c.name.as_str()).collect();
+            if !bit.is_empty() {
+                bit.push(' ');
+            }
+            bit.push_str(&names.join(" "));
+        }
+        if !bit.is_empty() {
+            parts.push(bit);
+        }
+    }
+    if let Some(last_tool) = messages.iter().rev().find(|m| m.role == MessageRole::Tool) {
+        let tname = last_tool.tool_name.as_deref().unwrap_or("");
+        let snippet = context::truncate_for_prompt(last_tool.content.trim(), 160);
+        let combined = format!("{tname} {snippet}").trim().to_string();
+        if !combined.is_empty() {
+            parts.push(combined);
+        }
+    }
+    parts.join(" | ")
+}
+
+fn worker_domain_hints(query: &str, mcp_servers: &[String]) -> Vec<mcp_router::AppDomain> {
+    let allowed_domains: Vec<mcp_router::AppDomain> = mcp_servers
+        .iter()
+        .filter_map(|s| mcp_router::AppDomain::from_server_id(s))
+        .collect();
+    if allowed_domains.is_empty() {
+        return Vec::new();
+    }
+    let inferred: Vec<mcp_router::AppDomain> = mcp_router::AppDomain::infer_from_query(query)
+        .into_iter()
+        .filter(|d| allowed_domains.contains(d))
+        .collect();
+    if inferred.is_empty() {
+        allowed_domains
+    } else {
+        inferred
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inject_worker_dynamic_builtins(
+    selected: &mut Vec<ToolSpec>,
+    policy: &PolicyEngine,
+    mcp_servers: &[String],
+    has_board: bool,
+    activate_research: bool,
+    has_scratch_offload: bool,
+    max_file_chunk_bytes: usize,
+    dynamic_cap: usize,
+    protected_prefix: usize,
+    meta_tool_count: usize,
+) {
+    let mcp_count = selected
+        .iter()
+        .filter(|t| !mcp_router::is_meta_tool(&t.name) && !crate::is_builtin_tool(&t.name))
+        .count();
+    let min_mcp_keep = if mcp_servers.is_empty() {
+        0
+    } else {
+        let sticky_mcp = protected_prefix.saturating_sub(meta_tool_count);
+        sticky_mcp.max(3).min(mcp_count)
+    };
+    let effective_protected = (meta_tool_count + min_mcp_keep)
+        .max(protected_prefix)
+        .min(selected.len());
+
+    let mut try_add = |spec: ToolSpec, force_prefix: Option<usize>| {
+        if policy.classify(&spec.name) == PermissionTier::Disabled {
+            return;
+        }
+        let prefix = force_prefix.unwrap_or(effective_protected);
+        crate::ensure_tool_within_cap(selected, spec, dynamic_cap, prefix);
+    };
+
+    if has_scratch_offload {
+        try_add(builtin::read_temp_slice_tool_spec(), Some(meta_tool_count));
+    }
+
+    let file_specs = builtin::file_tool_specs(max_file_chunk_bytes);
+    let find_file = |name: &str| file_specs.iter().find(|s| s.name == name).cloned();
+    if let Some(write_spec) = find_file("file__write_text") {
+        try_add(write_spec, None);
+    }
+    if let Some(read_spec) = find_file("file__read_chunk") {
+        try_add(read_spec, None);
+    }
+    if let Some(list_spec) = find_file("file__list_dir") {
+        try_add(list_spec, None);
+    }
+    if let Some(inspect_spec) = find_file("file__inspect") {
+        try_add(inspect_spec, None);
+    }
+
+    if has_board {
+        for spec in builtin::board_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+    if activate_research {
+        for spec in builtin::research_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+    for spec in builtin::doc_tool_specs_for_servers(mcp_servers) {
+        try_add(spec, None);
+    }
+    if has_scratch_offload {
+        for spec in builtin::scratch_tool_specs() {
+            try_add(spec, None);
+        }
+    }
 }
 
 fn ensure_scratch_tool_present(tools: &mut Vec<ToolSpec>) {
     if !tools.iter().any(|t| t.name == "scratch__read_chunk") {
         let mut specs = toolset::prune_tool_schemas(builtin::scratch_tool_specs());
         tools.append(&mut specs);
+    }
+}
+
+async fn chat_toolless_with_overflow_recovery(
+    llm: &dyn LlmProvider,
+    harness_cfg: &HarnessConfig,
+    scratch_dir: &Path,
+    traces_dir: &Path,
+    job_id: &str,
+    scope_label: &str,
+    messages: &mut Vec<Message>,
+) -> Result<(ChatRequest, ChatResponse)> {
+    const MAX_OVERFLOW_RETRIES: u8 = 2;
+    let mut attempt: u8 = 0;
+    loop {
+        let req = ChatRequest {
+            messages: messages.clone(),
+            tools: Vec::new(),
+        };
+        match llm.chat(req.clone()).await {
+            Ok(resp) => return Ok((req, resp)),
+            Err(err)
+                if agent_llm::is_context_length_error(&err) && attempt < MAX_OVERFLOW_RETRIES =>
+            {
+                attempt += 1;
+                let mut no_tools = Vec::new();
+                let report = ContextManager::new(harness_cfg, scratch_dir, job_id, scope_label)
+                    .emergency_compact(messages, &mut no_tools, false, attempt);
+                let _ = append_trace(
+                    traces_dir,
+                    job_id,
+                    "context_overflow_recovered",
+                    json!({
+                        "agent_key": scope_label,
+                        "attempt": attempt,
+                        "before_tokens": report.before_tokens,
+                        "after_tokens": report.after_tokens,
+                        "tools_remaining": 0,
+                        "error": err.to_string(),
+                    }),
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 }
 
@@ -2618,139 +3415,1011 @@ async fn execute_scripted_worker(
     Ok((summary, artifacts, 120, 60))
 }
 
+#[derive(Debug, Clone)]
+struct RequestStageClause {
+    objective: String,
+    servers: Vec<String>,
+    depends_on_prev: bool,
+}
+
+fn contains_whole_phrase_folded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    for (start, _) in haystack.match_indices(needle) {
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_mail_thu_word(lower: &str) -> bool {
+    for (start, _) in lower.match_indices("thư") {
+        let end = start + "thư".len();
+        let left_ok = lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let after = lower[end..].trim_start();
+        if after.starts_with("mục") || after.starts_with("viện") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn infer_server_from_path(path: &str) -> Option<String> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    let srv = match ext.as_str() {
+        "pdf" => "pdf",
+        "xlsx" | "xls" | "xlsm" | "csv" | "tsv" | "ods" => "grid",
+        "docx" | "doc" | "rtf" | "odt" => "word",
+        "pptx" | "ppt" => "deck",
+        "dwg" | "dxf" => "cad",
+        "step" | "stp" | "stl" | "iges" | "igs" => "solid",
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" => "photo",
+        "svg" => "vector",
+        "mp4" | "mov" | "srt" | "vtt" => "film",
+        "eml" | "msg" => "mail",
+        _ => return None,
+    };
+    Some(srv.to_string())
+}
+
+fn has_explicit_mcp_server_list(enabled_servers: &[String]) -> bool {
+    enabled_servers
+        .iter()
+        .any(|s| !s.eq_ignore_ascii_case("board"))
+}
+
+fn is_server_enabled(server: &str, enabled_servers: &[String]) -> bool {
+    !has_explicit_mcp_server_list(enabled_servers)
+        || server.eq_ignore_ascii_case("board")
+        || enabled_servers
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(server))
+}
+
+fn extract_servers_from_text(text: &str, enabled_servers: &[String]) -> Vec<String> {
+    const SERVER_RULES: &[(&str, &[&str])] = &[
+        (
+            "pdf",
+            &[
+                "pdf",
+                "pdfcraft",
+                "acrobat",
+                "ocr",
+                "gop pdf",
+                "tach pdf",
+                "boi den",
+                "redact",
+                "redaction",
+                "chu ky so",
+                "hoa don",
+                "invoice",
+                "scan",
+            ],
+        ),
+        (
+            "grid",
+            &[
+                "grid",
+                "gridcraft",
+                "excel",
+                "xlsx",
+                "xlsm",
+                "xls",
+                "ods",
+                "csv",
+                "tsv",
+                "sheet",
+                "workbook",
+                "spreadsheet",
+                "bang tinh",
+                "bang gia",
+                "bang luong",
+                "bang ke",
+                "bang tong hop",
+                "bang so lieu",
+                "boq",
+                "trang tinh",
+                "du toan",
+                "ngan sach",
+                "budget",
+                "bao gia",
+                "cong thuc",
+                "thong ke",
+            ],
+        ),
+        (
+            "word",
+            &[
+                "word",
+                "wordcraft",
+                "docx",
+                "odt",
+                "rtf",
+                "bao cao",
+                "to trinh",
+                "bien ban",
+                "hop dong",
+                "cong van",
+                "thuyet minh",
+                "van ban",
+                "tai lieu",
+                "report",
+                "document",
+                "contract",
+                "proposal",
+                "memo",
+            ],
+        ),
+        (
+            "deck",
+            &[
+                "deck",
+                "deckcraft",
+                "slide",
+                "slides",
+                "pptx",
+                "ppt",
+                "powerpoint",
+                "trinh chieu",
+                "thuyet trinh",
+                "presentation",
+                "pitch deck",
+            ],
+        ),
+        (
+            "cad",
+            &[
+                "cad",
+                "cadcraft",
+                "autocad",
+                "dwg",
+                "dxf",
+                "ban ve",
+                "mat bang",
+                "mat cat",
+                "boc tach",
+                "qto",
+                "blueprint",
+                "floor plan",
+            ],
+        ),
+        (
+            "solid",
+            &[
+                "solid",
+                "solidcraft",
+                "3d",
+                "step",
+                "stp",
+                "stl",
+                "iges",
+                "mo hinh 3d",
+                "lap rap",
+                "assembly",
+                "co khi",
+            ],
+        ),
+        (
+            "photo",
+            &[
+                "photo",
+                "photocraft",
+                "photoshop",
+                "hinh anh",
+                "chinh anh",
+                "sua anh",
+                "cat anh",
+                "tach nen",
+                "chinh mau",
+                "image",
+                "png",
+                "jpg",
+                "jpeg",
+                "webp",
+                "resize",
+                "crop",
+                "watermark",
+            ],
+        ),
+        (
+            "vector",
+            &[
+                "vector",
+                "vectorcraft",
+                "illustrator",
+                "svg",
+                "logo",
+                "banner",
+                "icon",
+                "bieu tuong",
+                "infographic",
+                "poster",
+                "bang mau",
+                "brand color",
+            ],
+        ),
+        (
+            "fig",
+            &[
+                "fig",
+                "figcraft",
+                "figma",
+                "mockup",
+                "wireframe",
+                "prototype",
+                "ui",
+                "ux",
+                "giao dien",
+                "design system",
+                "landing page",
+            ],
+        ),
+        (
+            "film",
+            &[
+                "film",
+                "filmcraft",
+                "video",
+                "phim",
+                "clip",
+                "mp4",
+                "mov",
+                "srt",
+                "vtt",
+                "phu de",
+                "subtitle",
+                "subtitles",
+                "storyboard",
+                "phan canh",
+                "teaser",
+                "trailer",
+            ],
+        ),
+        (
+            "mail",
+            &[
+                "mail",
+                "mailcraft",
+                "email",
+                "e-mail",
+                "gmail",
+                "outlook",
+                "inbox",
+                "hop thu",
+                "gui thu",
+                "soan thu",
+                "tra loi thu",
+                "thu moi",
+                "gui mail",
+                "reply email",
+            ],
+        ),
+        (
+            "note",
+            &[
+                "note",
+                "notes",
+                "notecraft",
+                "ghi chu",
+                "so tay",
+                "checklist",
+                "meeting notes",
+                "bien ban hop",
+                "action items",
+                "agenda",
+            ],
+        ),
+        (
+            "research",
+            &[
+                "web search",
+                "search online",
+                "search the web",
+                "deep research",
+                "tim kiem tren mang",
+                "tim kiem web",
+                "tra cuu mang",
+                "tim thong tin moi nhat",
+                "gia vang hom nay",
+                "ty gia hom nay",
+                "thoi tiet",
+                "tin tuc moi nhat",
+                "latest news",
+                "current price",
+            ],
+        ),
+        (
+            "board",
+            &[
+                "board",
+                "kanban",
+                "control board",
+                "bang cong viec",
+                "tao task",
+                "giao viec",
+            ],
+        ),
+    ];
+
+    let folded = fold_vietnamese_ascii(text);
+    let lower = text.to_lowercase();
+    let has_non_word_explicit = [
+        "excel",
+        "xlsx",
+        "xlsm",
+        "xls",
+        "csv",
+        "tsv",
+        "ods",
+        "grid",
+        "gridcraft",
+        "pdf",
+        "pdfcraft",
+        "pptx",
+        "ppt",
+        "powerpoint",
+        "deck",
+        "deckcraft",
+        "cad",
+        "cadcraft",
+        "dwg",
+        "dxf",
+        "solid",
+        "solidcraft",
+        "step",
+        "stl",
+    ]
+    .iter()
+    .any(|kw| contains_whole_phrase_folded(&folded, kw));
+    let has_explicit_word = [
+        "word",
+        "wordcraft",
+        "docx",
+        "odt",
+        "rtf",
+        "file word",
+        "tep word",
+        "tai lieu word",
+        "van ban word",
+    ]
+    .iter()
+    .any(|kw| contains_whole_phrase_folded(&folded, kw))
+        || contains_whole_phrase_folded(&lower, "doc");
+
+    let mut matched: Vec<String> = Vec::new();
+    for (srv, keywords) in SERVER_RULES {
+        if !is_server_enabled(srv, enabled_servers) {
+            continue;
+        }
+        if *srv == "word" && has_non_word_explicit && !has_explicit_word {
+            continue;
+        }
+        let hit = keywords
+            .iter()
+            .any(|kw| contains_whole_phrase_folded(&folded, kw))
+            || (*srv == "word" && contains_whole_phrase_folded(&lower, "doc"))
+            || (*srv == "mail" && contains_mail_thu_word(&lower))
+            || (*srv == "photo" && contains_whole_phrase_folded(&lower, "ảnh"));
+        if hit && !matched.iter().any(|s| s == srv) {
+            matched.push((*srv).to_string());
+        }
+    }
+
+    for srv in enabled_servers {
+        let srv_folded = fold_vietnamese_ascii(srv.trim());
+        if srv_folded.len() >= 2
+            && !SERVER_RULES.iter().any(|(known, _)| *known == srv_folded)
+            && contains_whole_phrase_folded(&folded, &srv_folded)
+            && !matched.iter().any(|m| m.eq_ignore_ascii_case(srv))
+        {
+            matched.push(srv.clone());
+        }
+    }
+
+    matched
+}
+
+fn strip_leading_step_marker(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        return (rest.trim(), false);
+    }
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 {
+        let after_digits = &trimmed[digits_len..];
+        if let Some(rest) = after_digits
+            .strip_prefix('.')
+            .or_else(|| after_digits.strip_prefix(')'))
+            .or_else(|| after_digits.strip_prefix(':'))
+            && rest.starts_with(char::is_whitespace)
+        {
+            let step_num: usize = trimmed[..digits_len].parse().unwrap_or(1);
+            return (rest.trim(), step_num > 1);
+        }
+    }
+    (trimmed, false)
+}
+
+fn word_spans(text: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            spans.push((s, idx, fold_vietnamese_ascii(&text[s..idx])));
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, text.len(), fold_vietnamese_ascii(&text[s..])));
+    }
+    spans
+}
+
+fn split_by_strong_connectors(segment: &str, initial_dep: bool) -> Vec<(String, bool)> {
+    const SEQ_3: &[&[&str]] = &[
+        &["va", "xuat", "sang"],
+        &["va", "trinh", "bay"],
+        &["va", "chuyen", "sang"],
+        &["and", "export", "to"],
+        &["and", "convert", "to"],
+    ];
+    const SEQ_2: &[&[&str]] = &[&["sau", "do"], &["tiep", "theo"], &["and", "then"]];
+    const PAR_2: &[&[&str]] = &[&["dong", "thoi"], &["cung", "voi"], &["kem", "theo"]];
+    const SEQ_1: &[&str] = &["roi", "then"];
+    const PAR_1: &[&str] = &["cung"];
+
+    let mut out = Vec::new();
+    let mut rest = segment.trim();
+    let mut next_dep = initial_dep;
+
+    loop {
+        if rest.is_empty() {
+            break;
+        }
+        let spans = word_spans(rest);
+        let mut found: Option<(usize, usize, bool)> = None;
+
+        for i in 0..spans.len() {
+            if i == 0 || i + 1 >= spans.len() {
+                continue;
+            }
+            if i + 3 < spans.len() {
+                let w3 = [
+                    spans[i].2.as_str(),
+                    spans[i + 1].2.as_str(),
+                    spans[i + 2].2.as_str(),
+                ];
+                if SEQ_3.iter().any(|p| *p == w3) {
+                    // Keep the action verb (`xuat`/`trinh`/`chuyen`/`export`/`convert`) in the right clause.
+                    found = Some((spans[i].0, spans[i].1, true));
+                    break;
+                }
+            }
+            if i + 2 < spans.len() {
+                let w2 = [spans[i].2.as_str(), spans[i + 1].2.as_str()];
+                if SEQ_2.iter().any(|p| *p == w2) {
+                    found = Some((spans[i].0, spans[i + 1].1, true));
+                    break;
+                }
+                if PAR_2.iter().any(|p| *p == w2) {
+                    found = Some((spans[i].0, spans[i + 1].1, false));
+                    break;
+                }
+            }
+            let w1 = spans[i].2.as_str();
+            if SEQ_1.contains(&w1) {
+                found = Some((spans[i].0, spans[i].1, true));
+                break;
+            }
+            if PAR_1.contains(&w1) {
+                found = Some((spans[i].0, spans[i].1, false));
+                break;
+            }
+        }
+
+        if let Some((cut_start, cut_end, dep_after)) = found {
+            let left = rest[..cut_start].trim().trim_end_matches([',', ';']);
+            let right = rest[cut_end..].trim().trim_start_matches([',', ';']);
+            if !left.is_empty() && !right.is_empty() {
+                out.push((left.to_string(), next_dep));
+                rest = right;
+                next_dep = dep_after;
+                continue;
+            }
+        }
+
+        out.push((rest.to_string(), next_dep));
+        break;
+    }
+
+    out
+}
+
+fn is_standalone_creative_clause(text: &str) -> bool {
+    let folded = fold_vietnamese_ascii(text);
+    [
+        "bai tho",
+        "poem",
+        "bai viet",
+        "kich ban",
+        "cau chuyen",
+        "story",
+        "noi dung",
+        "loi chuc",
+    ]
+    .iter()
+    .any(|kw| contains_whole_phrase_folded(&folded, kw))
+}
+
+fn split_by_weak_or_conversion(
+    segment: &str,
+    initial_dep: bool,
+    enabled_servers: &[String],
+) -> Vec<(String, bool)> {
+    const VERB_AFTER_CONJ: &[&str] = &[
+        "tao", "lap", "soan", "viet", "gui", "xuat", "chuyen", "ve", "lam", "create", "write",
+        "generate", "send", "build", "draft", "export", "convert",
+    ];
+
+    let mut out = Vec::new();
+    let mut rest = segment.trim();
+    let mut next_dep = initial_dep;
+
+    loop {
+        if rest.is_empty() {
+            break;
+        }
+        let spans = word_spans(rest);
+        let mut found: Option<(usize, usize, bool)> = None;
+
+        for i in 0..spans.len() {
+            if i == 0 || i + 1 >= spans.len() {
+                continue;
+            }
+            let w = spans[i].2.as_str();
+            let is_conj = matches!(w, "va" | "and");
+            let is_conv = matches!(w, "sang" | "to");
+            if !is_conj && !is_conv {
+                continue;
+            }
+            let left = rest[..spans[i].0].trim();
+            let right = rest[spans[i].1..].trim();
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            let left_srvs = extract_servers_from_text(left, enabled_servers);
+            let right_srvs = extract_servers_from_text(right, enabled_servers);
+
+            if is_conv {
+                if !left_srvs.is_empty() && !right_srvs.is_empty() && left_srvs != right_srvs {
+                    found = Some((spans[i].0, spans[i].1, true));
+                    break;
+                }
+                continue;
+            }
+
+            let right_starts_verb = VERB_AFTER_CONJ.contains(&spans[i + 1].2.as_str());
+            let distinct_non_empty =
+                !left_srvs.is_empty() && !right_srvs.is_empty() && left_srvs != right_srvs;
+            let creative_plus_app = is_standalone_creative_clause(left) && !right_srvs.is_empty();
+            if distinct_non_empty || (creative_plus_app && right_starts_verb) || creative_plus_app {
+                let dep = initial_dep || right_starts_verb;
+                found = Some((spans[i].0, spans[i].1, dep));
+                break;
+            }
+        }
+
+        // Also check comma-delimited deliverables if no conjunction split occurred
+        if found.is_none() {
+            for (comma_idx, _) in rest.match_indices(',') {
+                let left = rest[..comma_idx].trim();
+                let right = rest[comma_idx + 1..].trim();
+                if left.is_empty() || right.is_empty() {
+                    continue;
+                }
+                let left_srvs = extract_servers_from_text(left, enabled_servers);
+                let right_srvs = extract_servers_from_text(right, enabled_servers);
+                if !left_srvs.is_empty() && !right_srvs.is_empty() && left_srvs != right_srvs {
+                    found = Some((comma_idx, comma_idx + 1, initial_dep));
+                    break;
+                }
+            }
+        }
+
+        if let Some((cut_start, cut_end, dep_after)) = found {
+            let left = rest[..cut_start].trim().trim_end_matches([',', ';']);
+            let right = rest[cut_end..].trim().trim_start_matches([',', ';']);
+            if !left.is_empty() && !right.is_empty() {
+                out.push((left.to_string(), next_dep));
+                rest = right;
+                next_dep = dep_after;
+                continue;
+            }
+        }
+
+        out.push((rest.to_string(), next_dep));
+        break;
+    }
+
+    out
+}
+
+fn normalized_lines(prompt: &str) -> Vec<&str> {
+    prompt.lines().collect()
+}
+
+fn split_preserving_arrows(input: &str) -> Vec<(String, bool)> {
+    let mut parts = Vec::new();
+    let mut rest = input.trim();
+    let mut after_arrow = false;
+    loop {
+        let next_arrow = ["->", "→", "=>"]
+            .iter()
+            .filter_map(|sep| rest.find(sep).map(|idx| (idx, sep.len())))
+            .min_by_key(|(idx, _)| *idx);
+        match next_arrow {
+            Some((idx, sep_len)) => {
+                let left = rest[..idx].trim();
+                if !left.is_empty() {
+                    parts.push((left.to_string(), after_arrow));
+                }
+                rest = rest[idx + sep_len..].trim();
+                after_arrow = true;
+            }
+            None => {
+                if !rest.is_empty() {
+                    parts.push((rest.to_string(), after_arrow));
+                }
+                break;
+            }
+        }
+    }
+    parts
+}
+
+fn decompose_request_clauses(
+    prompt: &str,
+    input_path: Option<&str>,
+    enabled_servers: &[String],
+) -> Vec<RequestStageClause> {
+    let mut raw_segments: Vec<(String, bool)> = Vec::new();
+    for line in normalized_lines(prompt) {
+        for sub in line.split(';') {
+            let (cleaned, marker_dep) = strip_leading_step_marker(sub);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let dep = !raw_segments.is_empty() && marker_dep;
+            let arrow_parts = split_preserving_arrows(cleaned);
+            for (idx, (part, arrow_dep)) in arrow_parts.into_iter().enumerate() {
+                if !part.is_empty() {
+                    raw_segments.push((part, if idx == 0 { dep } else { arrow_dep }));
+                }
+            }
+        }
+    }
+
+    if raw_segments.is_empty() {
+        raw_segments.push((prompt.trim().to_string(), false));
+    }
+
+    let mut clauses: Vec<(String, bool)> = Vec::new();
+    for (seg, dep) in raw_segments {
+        for (strong_seg, s_dep) in split_by_strong_connectors(&seg, dep) {
+            for (final_seg, f_dep) in
+                split_by_weak_or_conversion(&strong_seg, s_dep, enabled_servers)
+            {
+                clauses.push((final_seg, f_dep));
+            }
+        }
+    }
+
+    let mut stages: Vec<RequestStageClause> = clauses
+        .into_iter()
+        .filter(|(txt, _)| !txt.trim().is_empty())
+        .map(|(txt, dep)| {
+            let servers = extract_servers_from_text(&txt, enabled_servers);
+            RequestStageClause {
+                objective: txt,
+                servers,
+                depends_on_prev: dep,
+            }
+        })
+        .collect();
+
+    if stages.is_empty() {
+        stages.push(RequestStageClause {
+            objective: prompt.trim().to_string(),
+            servers: extract_servers_from_text(prompt, enabled_servers),
+            depends_on_prev: false,
+        });
+    }
+
+    if let Some(inp) = input_path
+        && let Some(inp_srv) = infer_server_from_path(inp)
+        && is_server_enabled(&inp_srv, enabled_servers)
+    {
+        if stages[0].servers.is_empty() {
+            stages[0].servers.push(inp_srv);
+        } else if !stages[0].servers.iter().any(|s| s == &inp_srv) {
+            if stages.len() == 1 && stages[0].servers.len() == 1 {
+                stages.insert(
+                    0,
+                    RequestStageClause {
+                        objective: format!("Đọc và trích xuất dữ liệu đầu vào ({inp})"),
+                        servers: vec![inp_srv],
+                        depends_on_prev: false,
+                    },
+                );
+                stages[1].depends_on_prev = true;
+            } else if stages[0].servers.len() < 2 {
+                stages[0].servers.insert(0, inp_srv);
+            }
+        }
+    }
+
+    // Ensure no single stage carries > 2 Craft servers in deterministic decomposition.
+    let mut bounded: Vec<RequestStageClause> = Vec::with_capacity(stages.len());
+    for stage in stages {
+        if stage.servers.len() <= 2 {
+            bounded.push(stage);
+        } else {
+            for (idx, srv) in stage.servers.into_iter().enumerate() {
+                bounded.push(RequestStageClause {
+                    objective: if idx == 0 {
+                        stage.objective.clone()
+                    } else {
+                        format!("Tiếp nối xử lý trên `{srv}` cho: {}", stage.objective)
+                    },
+                    servers: vec![srv],
+                    depends_on_prev: if idx == 0 {
+                        stage.depends_on_prev
+                    } else {
+                        true
+                    },
+                });
+            }
+        }
+    }
+
+    bounded
+}
+
+fn extract_request_breakdown_hints(
+    prompt: &str,
+    input_path: Option<&str>,
+    enabled_servers: &[String],
+) -> String {
+    let stages = decompose_request_clauses(prompt, input_path, enabled_servers);
+    let any_servers = stages.iter().any(|s| !s.servers.is_empty());
+
+    let mut out = String::new();
+    if stages.len() == 1 && !any_servers {
+        out.push_str(
+            "Mode: pure-text (0 MCP servers needed; use 1 subagent with `servers: []`)\n",
+        );
+    } else if stages.len() == 1 {
+        out.push_str(
+            "Mode: single-deliverable (use 1 focused subagent with only its matched server(s))\n",
+        );
+    } else {
+        out.push_str(&format!(
+            "Mode: multi-stage ({} candidate stages detected; assign 1 dedicated subagent per stage with ONLY that stage's servers)\n",
+            stages.len()
+        ));
+    }
+
+    for (idx, st) in stages.iter().enumerate() {
+        let srv_str = if st.servers.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", st.servers.join(", "))
+        };
+        let dep_note = if idx > 0 && st.depends_on_prev {
+            format!(" (depends on stage {})", idx)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- Stage {}{dep_note}: \"{}\" -> recommended servers: {srv_str}\n",
+            idx + 1,
+            st.objective.trim()
+        ));
+    }
+    out
+}
+
+fn role_label_for_servers(servers: &[String], stage_idx: usize) -> (&'static str, &'static str) {
+    match servers.first().map(|s| s.as_str()) {
+        None => ("writer", "Content Writer"),
+        Some("pdf") => ("pdf-analyst", "PDF Analyst"),
+        Some("grid") => ("grid-analyst", "Grid Spreadsheet Specialist"),
+        Some("word") => ("word-writer", "Word Document Writer"),
+        Some("deck") => ("deck-designer", "Presentation Designer"),
+        Some("cad") => ("cad-engineer", "CAD Engineer"),
+        Some("solid") => ("solid-engineer", "3D CAD Engineer"),
+        Some("photo") => ("photo-editor", "Photo Editor"),
+        Some("vector") => ("vector-designer", "Vector Designer"),
+        Some("fig") => ("fig-designer", "UI/UX Designer"),
+        Some("film") => ("film-producer", "Video & Subtitle Producer"),
+        Some("mail") => ("mail-coordinator", "Email Coordinator"),
+        Some("note") => ("note-taker", "Note Taker"),
+        Some("research") => ("research-analyst", "Web Research Analyst"),
+        Some("board") => ("board-coordinator", "Board Coordinator"),
+        Some(_) if stage_idx == 0 => ("specialist", "Task Specialist"),
+        Some(_) => ("worker", "Stage Specialist"),
+    }
+}
+
 fn deterministic_swarm_plan(
     prompt: &str,
     input_path: Option<&str>,
     candidate_skills: &[SkillDocument],
     enabled_servers: &[String],
 ) -> SwarmPlan {
-    let selected_skills: Vec<String> = candidate_skills.iter().map(|s| s.id.clone()).collect();
-    let mut inferred_servers: Vec<String> = Vec::new();
-    for sk in candidate_skills {
-        for tool in &sk.frontmatter.allowed_tools {
-            if let Some((srv, _)) = tool.split_once("__") {
-                let s = srv.trim().to_ascii_lowercase();
-                if !s.is_empty()
-                    && (enabled_servers.is_empty() || enabled_servers.iter().any(|e| e == &s))
-                    && !inferred_servers.contains(&s)
-                {
-                    inferred_servers.push(s);
+    deterministic_swarm_plan_with_hints(prompt, input_path, candidate_skills, enabled_servers, &[])
+}
+
+fn deterministic_swarm_plan_with_hints(
+    prompt: &str,
+    input_path: Option<&str>,
+    candidate_skills: &[SkillDocument],
+    enabled_servers: &[String],
+    skill_hints: &[String],
+) -> SwarmPlan {
+    let stages = decompose_request_clauses(prompt, input_path, enabled_servers);
+    let mut used_keys: HashSet<String> = HashSet::new();
+    let mut tasks: Vec<SwarmPlanTask> = Vec::with_capacity(stages.len());
+    let mut union_skills: Vec<String> = Vec::new();
+    let mut prev_key: Option<String> = None;
+
+    for (idx, stage) in stages.iter().enumerate() {
+        let (base_key, base_name) = role_label_for_servers(&stage.servers, idx);
+        let mut agent_key = base_key.to_string();
+        if !used_keys.insert(agent_key.clone()) {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base_key}-{suffix}");
+                if used_keys.insert(candidate.clone()) {
+                    agent_key = candidate;
+                    break;
                 }
+                suffix += 1;
             }
         }
-    }
 
-    let lower = prompt.to_ascii_lowercase();
-    for kw in [
-        "pdf", "grid", "word", "mail", "cad", "vector", "photo", "film", "deck", "board", "note",
-    ] {
-        if lower.contains(kw)
-            && (enabled_servers.is_empty() || enabled_servers.iter().any(|e| e == kw))
-            && !inferred_servers.iter().any(|s| s == kw)
-        {
-            inferred_servers.push(kw.to_string());
+        let matched_step_skills = match_skills_for_step(
+            &stage.objective,
+            candidate_skills,
+            &stage.servers,
+            skill_hints,
+            2,
+        );
+        let assigned_skills: Vec<String> =
+            matched_step_skills.into_iter().map(|s| s.id).collect();
+        for sk in &assigned_skills {
+            if !union_skills.contains(sk) {
+                union_skills.push(sk.clone());
+            }
         }
-    }
 
-    let analyst_servers: Vec<String> = inferred_servers
-        .iter()
-        .filter(|s| matches!(s.as_str(), "pdf" | "cad" | "solid" | "mail" | "note" | "grid"))
-        .cloned()
-        .collect();
-    let drafter_servers: Vec<String> = inferred_servers
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.as_str(),
-                "grid" | "word" | "deck" | "vector" | "photo" | "film" | "fig" | "board"
-            )
-        })
-        .cloned()
-        .collect();
+        let depends_on = if stage.depends_on_prev {
+            prev_key.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
 
-    let mut tasks = vec![
-        SwarmPlanTask {
-            agent_key: "analyst".to_string(),
-            name: "Data & Context Analyst".to_string(),
-            objective: format!(
-                "Phân tích yêu cầu, dữ liệu đầu vào ({}) và trích xuất số liệu/bối cảnh cốt lõi.",
-                input_path.unwrap_or("workspace")
-            ),
-            assigned_skills: selected_skills.clone(),
-            servers: if analyst_servers.is_empty() {
-                inferred_servers.clone()
-            } else {
-                analyst_servers
-            },
-            depends_on: Vec::new(),
-            expected_outputs: vec!["swarm_analyst.md".to_string()],
-            model: None,
-        },
-        SwarmPlanTask {
-            agent_key: "drafter".to_string(),
-            name: "Deliverable Drafter".to_string(),
-            objective: "Xây dựng cấu trúc tài liệu/bảng biểu chính theo chuẩn doanh nghiệp và skill đã chọn."
-                .to_string(),
-            assigned_skills: selected_skills.clone(),
-            servers: if drafter_servers.is_empty() {
-                inferred_servers.clone()
-            } else {
-                drafter_servers
-            },
-            depends_on: Vec::new(),
-            expected_outputs: vec!["swarm_drafter.md".to_string()],
-            model: None,
-        },
-    ];
+        let objective = if idx == 0
+            && let Some(inp) = input_path
+            && !stage.objective.contains(inp)
+        {
+            format!("{} (Đầu vào: {})", stage.objective.trim(), inp)
+        } else {
+            stage.objective.trim().to_string()
+        };
 
-    let is_multi_step = selected_skills.len() >= 2
-        || prompt.chars().count() > 45
-        || ["và", "and", "->", "tổng hợp", "tong hop", "báo cáo", "bao cao", "report"]
-            .iter()
-            .any(|k| lower.contains(k));
-
-    if is_multi_step {
+        let expected_output = format!("swarm_{agent_key}.md");
         tasks.push(SwarmPlanTask {
-            agent_key: "synthesizer".to_string(),
-            name: "Report Synthesizer".to_string(),
-            objective: "Tổng hợp đầu ra từ analyst và drafter thành báo cáo/gói bàn giao thống nhất."
-                .to_string(),
-            assigned_skills: selected_skills.clone(),
-            servers: inferred_servers,
-            depends_on: vec!["analyst".to_string(), "drafter".to_string()],
-            expected_outputs: vec!["swarm_synthesizer.md".to_string()],
+            agent_key: agent_key.clone(),
+            name: base_name.to_string(),
+            objective,
+            assigned_skills,
+            servers: stage.servers.clone(),
+            depends_on,
+            expected_outputs: vec![expected_output],
             model: None,
         });
+        prev_key = Some(agent_key);
     }
 
     SwarmPlan {
         goal: prompt.trim().chars().take(160).collect(),
         analysis: format!(
-            "Phân rã thành {} subagent theo mô hình DAG wave (song song Wave 1 + tổng hợp). Skills áp dụng: {}.",
+            "Phân rã theo giai đoạn thành {} subagent tách biệt (least-privilege). Skills áp dụng: {}.",
             tasks.len(),
-            if selected_skills.is_empty() {
-                "mặc định".to_string()
+            if union_skills.is_empty() {
+                "không có".to_string()
             } else {
-                selected_skills.join(", ")
+                union_skills.join(", ")
             }
         ),
-        selected_skills,
+        selected_skills: union_skills,
         tasks,
     }
+}
+
+fn skill_target_servers(skill: &SkillDocument) -> Vec<String> {
+    let mut servers = Vec::new();
+    for tool in &skill.frontmatter.allowed_tools {
+        if let Some((srv, _)) = tool.trim().split_once("__") {
+            let s = srv.trim().to_ascii_lowercase();
+            if !s.is_empty() && !servers.contains(&s) {
+                servers.push(s);
+            }
+        }
+    }
+    servers
+}
+
+fn skill_compatible_with_servers(skill: &SkillDocument, servers: &[String]) -> bool {
+    if servers.is_empty() {
+        return true;
+    }
+    let targets = skill_target_servers(skill);
+    if targets.is_empty() {
+        return true;
+    }
+    targets
+        .iter()
+        .any(|t| servers.iter().any(|s| s.eq_ignore_ascii_case(t)))
 }
 
 fn sanitize_plan(
     mut plan: SwarmPlan,
     prompt: &str,
-    candidate_skills: &[SkillDocument],
+    available_skills: &[SkillDocument],
     enabled_servers: &[String],
 ) -> SwarmPlan {
     if plan.goal.trim().is_empty() {
         plan.goal = prompt.trim().chars().take(160).collect();
     }
+    let enabled_skills: Vec<&SkillDocument> = available_skills
+        .iter()
+        .filter(|s| s.frontmatter.enabled)
+        .collect();
+
     let mut seen_keys = HashSet::new();
     let mut key_map: BTreeMap<String, String> = BTreeMap::new();
     let mut cleaned = Vec::new();
+
     for (idx, mut task) in plan.tasks.into_iter().enumerate() {
         let raw_key = task.agent_key.clone();
         let slug = SkillStore::slugify(&raw_key);
@@ -2774,17 +4443,107 @@ fn sanitize_plan(
         if task.objective.trim().is_empty() {
             task.objective = plan.goal.clone();
         }
-        task.assigned_skills = task
-            .assigned_skills
-            .into_iter()
-            .map(|s| {
-                let sl = SkillStore::slugify(&s);
-                if sl.is_empty() { s } else { sl }
-            })
-            .collect();
-        task.servers.retain(|s| {
-            s == "board" || enabled_servers.is_empty() || enabled_servers.iter().any(|e| e == s)
-        });
+
+        // Deduplicate & validate servers against enabled_servers
+        let explicit_mcp_filter = has_explicit_mcp_server_list(enabled_servers);
+        let mut dedup_servers: Vec<String> = Vec::new();
+        for raw_srv in task.servers {
+            let trimmed = raw_srv.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canonical = if trimmed.eq_ignore_ascii_case("board") {
+                Some("board".to_string())
+            } else if !explicit_mcp_filter {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                enabled_servers
+                    .iter()
+                    .find(|e| e.eq_ignore_ascii_case(trimmed))
+                    .cloned()
+            };
+            if let Some(srv) = canonical
+                && !dedup_servers.iter().any(|s| s.eq_ignore_ascii_case(&srv))
+            {
+                dedup_servers.push(srv);
+            }
+        }
+
+        // Prune redundant servers when > 3 BEFORE filtering skills so bloated servers
+        // cannot smuggle mismatched skills into `resolved_docs`.
+        if dedup_servers.len() > 3 {
+            let context_text = format!(
+                "{} {}",
+                task.objective,
+                task.expected_outputs.join(" ")
+            );
+            let mentioned = extract_servers_from_text(&context_text, enabled_servers);
+            let folded_ctx = fold_vietnamese_ascii(&context_text);
+
+            let mut pruned: Vec<String> = dedup_servers
+                .iter()
+                .filter(|srv| {
+                    let srv_folded = fold_vietnamese_ascii(srv);
+                    mentioned.iter().any(|m| m.eq_ignore_ascii_case(srv))
+                        || contains_whole_phrase_folded(&folded_ctx, &srv_folded)
+                })
+                .cloned()
+                .collect();
+
+            if pruned.is_empty() {
+                let skill_servers: BTreeSet<String> = task
+                    .assigned_skills
+                    .iter()
+                    .filter_map(|raw_skill| {
+                        let trimmed = raw_skill.trim();
+                        let sl = SkillStore::slugify(trimmed);
+                        enabled_skills.iter().copied().find(|sk| {
+                            sk.id == trimmed
+                                || (!sl.is_empty()
+                                    && (sk.id == sl
+                                        || SkillStore::slugify(&sk.frontmatter.name) == sl))
+                        })
+                    })
+                    .take(2)
+                    .flat_map(skill_target_servers)
+                    .collect();
+                pruned = dedup_servers
+                    .iter()
+                    .filter(|srv| skill_servers.contains(&srv.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+            }
+
+            if pruned.is_empty() && !dedup_servers.is_empty() {
+                pruned.push(dedup_servers[0].clone());
+            }
+            dedup_servers = pruned;
+        }
+
+        // Resolve assigned_skills against enabled available_skills, drop unknowns & server mismatches, cap at 2
+        let mut resolved_docs: Vec<&SkillDocument> = Vec::new();
+        for raw_skill in task.assigned_skills {
+            let trimmed = raw_skill.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sl = SkillStore::slugify(trimmed);
+            let found = enabled_skills.iter().copied().find(|sk| {
+                sk.id == trimmed
+                    || (!sl.is_empty()
+                        && (sk.id == sl || SkillStore::slugify(&sk.frontmatter.name) == sl))
+            });
+            if let Some(doc) = found
+                && !resolved_docs.iter().any(|d| d.id == doc.id)
+                && skill_compatible_with_servers(doc, &dedup_servers)
+            {
+                resolved_docs.push(doc);
+            }
+        }
+        resolved_docs.truncate(2);
+
+        task.servers = dedup_servers;
+        task.assigned_skills = resolved_docs.into_iter().map(|d| d.id.clone()).collect();
         task.model = task
             .model
             .take()
@@ -2794,10 +4553,11 @@ fn sanitize_plan(
     }
 
     if cleaned.is_empty() {
-        return deterministic_swarm_plan(prompt, None, candidate_skills, enabled_servers);
+        return deterministic_swarm_plan(prompt, None, available_skills, enabled_servers);
     }
 
     let valid_keys: HashSet<String> = cleaned.iter().map(|t| t.agent_key.clone()).collect();
+    let mut union_skills: Vec<String> = Vec::new();
     for task in &mut cleaned {
         let mut mapped_deps = Vec::new();
         for dep in &task.depends_on {
@@ -2813,7 +4573,13 @@ fn sanitize_plan(
             }
         }
         task.depends_on = mapped_deps;
+        for sk in &task.assigned_skills {
+            if !union_skills.contains(sk) {
+                union_skills.push(sk.clone());
+            }
+        }
     }
+    plan.selected_skills = union_skills;
     plan.tasks = cleaned;
     plan
 }
@@ -2868,6 +4634,22 @@ fn build_execution_waves(workers: &[SwarmAgentNode]) -> Vec<Vec<String>> {
     waves
 }
 
+fn first_failed_dependency(
+    worker: &SwarmAgentNode,
+    current_agents: &[SwarmAgentNode],
+) -> Option<String> {
+    worker.depends_on.iter().find_map(|dep| {
+        current_agents
+            .iter()
+            .any(|a| {
+                a.agent_key == *dep
+                    && a.role == SwarmAgentRole::Subagent
+                    && matches!(a.status, SwarmAgentStatus::Failed | SwarmAgentStatus::Skipped)
+            })
+            .then(|| dep.clone())
+    })
+}
+
 fn collect_upstream_outputs(
     agents: &[SwarmAgentNode],
     depends_on: &[String],
@@ -2907,6 +4689,132 @@ fn summarize_worker_outputs(workers: &[SwarmAgentNode]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn has_non_empty_worker_output(
+    workspace: &str,
+    artifacts: &[String],
+    expected_outputs: &[String],
+) -> bool {
+    let ws = Path::new(workspace);
+    artifacts.iter().any(|art| {
+        let p = Path::new(art);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws.join(p)
+        };
+        std::fs::metadata(&resolved).is_ok_and(|m| m.is_file() && m.len() > 0)
+    }) || expected_outputs.iter().any(|exp| {
+        let trimmed = exp.trim();
+        !trimmed.is_empty()
+            && std::fs::metadata(ws.join(trimmed)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
+/// Repairs or synthesizes missing/malformed YAML frontmatter on an LLM-generated
+/// [`LlmSkillProposalPayload`] before validating via [`parse_skill_markdown`].
+fn repair_skill_proposal_payload(
+    mut payload: LlmSkillProposalPayload,
+) -> Option<LlmSkillProposalPayload> {
+    let raw = payload.proposed_content.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if payload.skill_name.trim().is_empty() {
+        let slug = SkillStore::slugify(&payload.title);
+        payload.skill_name = if slug.is_empty() {
+            "swarm-skill".to_string()
+        } else {
+            slug
+        };
+    }
+
+    let slug = SkillStore::slugify(&payload.skill_name);
+    let fallback_slug = if slug.is_empty() {
+        "swarm-skill".to_string()
+    } else {
+        slug
+    };
+
+    let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    if let Ok((mut fm, body)) = parse_skill_markdown(&normalized, Some(&fallback_slug)) {
+        if !normalized.trim_start().starts_with("---") {
+            if fm.description.trim().is_empty() {
+                fm.description = if !payload.rationale.trim().is_empty() {
+                    payload.rationale.trim().to_string()
+                } else {
+                    payload.title.trim().to_string()
+                };
+            }
+            if let Ok(rendered) = render_skill_markdown(&fm, &body) {
+                payload.proposed_content = rendered;
+            }
+        }
+        return Some(payload);
+    }
+
+    // Attempt repair when frontmatter starts with `---` but is unclosed or malformed.
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.first().is_some_and(|l| l.trim() == "---") {
+        // Look for first markdown heading (`# `) or blank line separating YAML from body.
+        let split_at = lines[1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with('#') || l.trim().is_empty())
+            .map(|idx| idx + 1);
+        if let Some(pos) = split_at {
+            let mut candidate = String::from("---\n");
+            candidate.push_str(&lines[1..pos].join("\n"));
+            candidate.push_str("\n---\n");
+            candidate.push_str(&lines[pos..].join("\n"));
+            if parse_skill_markdown(&candidate, Some(&fallback_slug)).is_ok() {
+                payload.proposed_content = candidate;
+                return Some(payload);
+            }
+        }
+    }
+
+    // Last-resort synthesis: strip broken `---` header lines if present and wrap body with valid frontmatter.
+    let body_text = if lines.first().is_some_and(|l| l.trim() == "---") {
+        let body_start = lines[1..]
+            .iter()
+            .position(|l| l.trim_start().starts_with('#'))
+            .map(|idx| idx + 1)
+            .unwrap_or(1);
+        lines[body_start..].join("\n").trim().to_string()
+    } else {
+        normalized
+    };
+    if body_text.is_empty() {
+        return None;
+    }
+    let desc = if !payload.rationale.trim().is_empty() {
+        payload.rationale.trim().to_string()
+    } else if !payload.title.trim().is_empty() {
+        payload.title.trim().to_string()
+    } else {
+        format!("Skill guidance for {fallback_slug}")
+    };
+    let fm = SkillFrontmatter {
+        name: fallback_slug,
+        description: desc,
+        allowed_tools: Vec::new(),
+        tags: vec!["swarm".to_string()],
+        model: None,
+        argument_hint: None,
+        user_invocable: true,
+        disable_model_invocation: false,
+        version: "1.0.0".to_string(),
+        enabled: true,
+        extra: BTreeMap::new(),
+    };
+    let rendered = render_skill_markdown(&fm, &body_text).ok()?;
+    if parse_skill_markdown(&rendered, Some(&payload.skill_name)).is_ok() {
+        payload.proposed_content = rendered;
+        Some(payload)
+    } else {
+        None
+    }
 }
 
 fn deterministic_skill_proposal(
@@ -3496,6 +5404,20 @@ mod tests {
 
     #[test]
     fn sanitize_plan_slugifies_depends_on_and_assigned_skills() {
+        let (fm, body) = parse_skill_markdown(
+            "---\nname: quote-budget-report\ndescription: Budget\nallowed-tools: [pdf__*, grid__*]\n---\nBody",
+            None,
+        )
+        .unwrap();
+        let avail = vec![SkillDocument {
+            id: "quote-budget-report".into(),
+            frontmatter: fm,
+            body,
+            raw_markdown: String::new(),
+            file_path: String::new(),
+            source: "workspace".into(),
+            updated_at: Utc::now(),
+        }];
         let raw_plan = SwarmPlan {
             goal: "Test".into(),
             analysis: "Test".into(),
@@ -3523,13 +5445,207 @@ mod tests {
                 },
             ],
         };
-        let sanitized = sanitize_plan(raw_plan, "Prompt", &[], &["pdf".into(), "word".into()]);
+        let sanitized = sanitize_plan(raw_plan, "Prompt", &avail, &["pdf".into(), "word".into()]);
         assert_eq!(sanitized.tasks[0].agent_key, "data-analyst");
         assert_eq!(sanitized.tasks[0].assigned_skills, vec!["quote-budget-report"]);
         assert_eq!(sanitized.tasks[0].model.as_deref(), Some("vision"));
         assert_eq!(sanitized.tasks[1].agent_key, "report-writer");
         assert_eq!(sanitized.tasks[1].depends_on, vec!["data-analyst"]);
         assert_eq!(sanitized.tasks[1].model, None);
+        assert_eq!(sanitized.selected_skills, vec!["quote-budget-report"]);
+    }
+
+    #[test]
+    fn sanitize_plan_strips_unknown_and_mismatched_skills_caps_to_two_and_prunes_redundant_servers() {
+        let make_skill = |id: &str, tools: &[&str]| -> SkillDocument {
+            let tools_yaml = if tools.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("[{}]", tools.join(", "))
+            };
+            let (fm, body) = parse_skill_markdown(
+                &format!("---\nname: {id}\ndescription: Skill {id}\nallowed-tools: {tools_yaml}\n---\nBody"),
+                None,
+            )
+            .unwrap();
+            SkillDocument {
+                id: id.into(),
+                frontmatter: fm,
+                body,
+                raw_markdown: String::new(),
+                file_path: String::new(),
+                source: "workspace".into(),
+                updated_at: Utc::now(),
+            }
+        };
+
+        let available = vec![
+            make_skill("word-a", &["word__*"]),
+            make_skill("word-b", &["word__*"]),
+            make_skill("word-c", &["word__*"]),
+            make_skill("deck-only", &["deck__*", "photo__*"]),
+            make_skill("grid-only", &["grid__*"]),
+        ];
+        let enabled = vec![
+            "pdf".into(),
+            "grid".into(),
+            "word".into(),
+            "deck".into(),
+            "film".into(),
+            "cad".into(),
+            "board".into(),
+        ];
+
+        let bloated_plan = SwarmPlan {
+            goal: "Least privilege check".into(),
+            analysis: "Check".into(),
+            selected_skills: vec!["unknown-top".into(), "deck-only".into()],
+            tasks: vec![
+                SwarmPlanTask {
+                    agent_key: "writer".into(),
+                    name: "Writer".into(),
+                    objective: "Soạn báo cáo Word".into(),
+                    assigned_skills: vec![
+                        "nonexistent-skill".into(),
+                        "deck-only".into(),
+                        "word-a".into(),
+                        "word-b".into(),
+                        "word-c".into(),
+                    ],
+                    servers: vec!["word".into(), "word".into()],
+                    depends_on: vec![],
+                    expected_outputs: vec!["report.docx".into()],
+                    model: None,
+                },
+                SwarmPlanTask {
+                    agent_key: "budgeter".into(),
+                    name: "Budgeter".into(),
+                    objective: "Tạo bảng tính Excel doanh thu".into(),
+                    assigned_skills: vec!["grid-only".into()],
+                    servers: vec![
+                        "grid".into(),
+                        "grid".into(),
+                        "word".into(),
+                        "deck".into(),
+                        "film".into(),
+                        "cad".into(),
+                    ],
+                    depends_on: vec![],
+                    expected_outputs: vec!["revenue.xlsx".into()],
+                    model: None,
+                },
+                SwarmPlanTask {
+                    agent_key: "generic".into(),
+                    name: "Generic".into(),
+                    objective: "Xử lý bước chung".into(),
+                    assigned_skills: vec![],
+                    servers: vec!["pdf".into(), "film".into(), "cad".into(), "deck".into()],
+                    depends_on: vec![],
+                    expected_outputs: vec![],
+                    model: None,
+                },
+            ],
+        };
+
+        let sanitized = sanitize_plan(bloated_plan, "Prompt", &available, &enabled);
+
+        assert_eq!(sanitized.tasks[0].servers, vec!["word"]);
+        assert_eq!(sanitized.tasks[0].assigned_skills, vec!["word-a", "word-b"]);
+
+        assert_eq!(sanitized.tasks[1].servers, vec!["grid"]);
+        assert_eq!(sanitized.tasks[1].assigned_skills, vec!["grid-only"]);
+
+        // Keeps >= 1 server when > 3 unmentioned servers were originally provided
+        assert_eq!(sanitized.tasks[2].servers, vec!["pdf"]);
+
+        // Syncs plan.selected_skills to deduplicated union of surviving task.assigned_skills
+        assert_eq!(
+            sanitized.selected_skills,
+            vec!["word-a", "word-b", "grid-only"]
+        );
+    }
+
+    #[test]
+    fn deterministic_swarm_plan_separates_pure_text_single_app_and_multi_deliverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(dir.path().to_path_buf());
+        store.ensure_seeded_defaults().unwrap();
+        let all_skills = store.list_skills().unwrap();
+        let enabled = vec![
+            "pdf".into(),
+            "grid".into(),
+            "word".into(),
+            "deck".into(),
+            "mail".into(),
+            "cad".into(),
+            "board".into(),
+        ];
+
+        // 1. Pure text -> 1 writer subagent, servers: [], no Excel/Word/PPTX skills
+        let pure_plan = deterministic_swarm_plan(
+            "Soạn một bài thơ chúc mừng năm mới",
+            None,
+            &all_skills,
+            &enabled,
+        );
+        assert_eq!(pure_plan.tasks.len(), 1);
+        assert_eq!(pure_plan.tasks[0].agent_key, "writer");
+        assert!(pure_plan.tasks[0].servers.is_empty());
+        assert!(pure_plan.tasks[0].assigned_skills.is_empty());
+
+        // 2. Single-app -> 1 focused subagent with 1 server and aligned skill (<= 2)
+        let single_plan = deterministic_swarm_plan(
+            "Lập báo giá dự toán Excel cho hợp đồng thiết bị",
+            None,
+            &all_skills,
+            &enabled,
+        );
+        assert_eq!(single_plan.tasks.len(), 1);
+        assert_eq!(single_plan.tasks[0].servers, vec!["grid"]);
+        assert!(
+            single_plan.tasks[0]
+                .assigned_skills
+                .contains(&"quote-budget-report".to_string())
+        );
+        assert!(single_plan.tasks[0].assigned_skills.len() <= 2);
+
+        // 3. Multi-deliverable -> 1 subagent per stage/app with ONLY its own 1-2 servers
+        let multi_plan = deterministic_swarm_plan(
+            "Phân tích file PDF rồi lập bảng tính Excel và soạn báo cáo Word",
+            None,
+            &all_skills,
+            &enabled,
+        );
+        assert_eq!(multi_plan.tasks.len(), 3);
+        assert_eq!(multi_plan.tasks[0].servers, vec!["pdf"]);
+        assert!(multi_plan.tasks[0].depends_on.is_empty());
+
+        assert_eq!(multi_plan.tasks[1].servers, vec!["grid"]);
+        assert_eq!(multi_plan.tasks[1].depends_on, vec![multi_plan.tasks[0].agent_key.clone()]);
+
+        assert_eq!(multi_plan.tasks[2].servers, vec!["word"]);
+        assert_eq!(multi_plan.tasks[2].depends_on, vec![multi_plan.tasks[1].agent_key.clone()]);
+        assert!(multi_plan.tasks.iter().all(|t| t.servers.len() <= 2));
+        assert!(multi_plan.tasks.iter().all(|t| t.assigned_skills.len() <= 2));
+    }
+
+    #[test]
+    fn extract_request_breakdown_hints_identifies_stages_and_pure_text() {
+        let enabled = vec!["pdf".into(), "grid".into(), "word".into(), "deck".into()];
+
+        let pure = extract_request_breakdown_hints("Soạn một bài thơ chúc mừng năm mới", None, &enabled);
+        assert!(pure.contains("pure-text"));
+        assert!(pure.contains("servers: []"));
+
+        let multi = extract_request_breakdown_hints(
+            "Đọc PDF -> lập bảng tính Excel -> tạo slide PowerPoint",
+            None,
+            &enabled,
+        );
+        assert!(multi.contains("multi-stage (3"));
+        assert!(multi.contains("recommended servers: [pdf]"));
+        assert!(multi.contains("recommended servers: [grid]"));
+        assert!(multi.contains("recommended servers: [deck]"));
     }
 
     #[test]
@@ -4070,7 +6186,12 @@ mod tests {
             user_prompt: "test".into(),
             kb_block: String::new(),
             all_skills: vec![],
+            expected_outputs_by_key: HashMap::new(),
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            tool_registry: None,
+            subtool_index: None,
+            research_executor: None,
+            hybrid_executor: Arc::new(crate::hybrid_dispatch::HybridExecutor::default()),
         };
         let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         let img = agent_mcp::McpImageContent {
@@ -4098,5 +6219,570 @@ mod tests {
         assert_eq!(passed_imgs.len(), 1);
         assert_eq!(vision.calls.load(Ordering::SeqCst), vision_calls_before);
         let _ = ToolCall { id: None, name: String::new(), arguments: json!({}) };
+    }
+
+    #[test]
+    fn repair_skill_proposal_payload_synthesizes_and_repairs_missing_yaml_frontmatter() {
+        // 1. Missing frontmatter entirely -> synthesizes valid YAML frontmatter
+        let no_fm = LlmSkillProposalPayload {
+            skill_name: "photo-poster".into(),
+            is_new_skill: true,
+            title: "Photo poster layout".into(),
+            rationale: "Standardize layer sizing before export.".into(),
+            diff_summary: "Added poster workflow".into(),
+            proposed_content: "# Photo Poster Workflow\n\n1. Create doc\n2. Export layers".into(),
+        };
+        let repaired = repair_skill_proposal_payload(no_fm).expect("should synthesize frontmatter");
+        assert!(repaired.proposed_content.starts_with("---\n"));
+        let (fm, body) =
+            parse_skill_markdown(&repaired.proposed_content, Some(&repaired.skill_name)).unwrap();
+        assert_eq!(fm.name, "photo-poster");
+        assert!(body.contains("Photo Poster Workflow"));
+
+        // 2. Unclosed `---` frontmatter -> repairs closing delimiter before `#` heading
+        let unclosed = LlmSkillProposalPayload {
+            skill_name: "word-memo".into(),
+            is_new_skill: false,
+            title: "Word memo fix".into(),
+            rationale: "Avoid selection replacement.".into(),
+            diff_summary: "Clarified caret.docEnd".into(),
+            proposed_content: "---\nname: word-memo\ndescription: Memo formatting\n# Word Memo\nUse caret.docEnd first.".into(),
+        };
+        let repaired2 =
+            repair_skill_proposal_payload(unclosed).expect("should repair unclosed frontmatter");
+        let (fm2, body2) =
+            parse_skill_markdown(&repaired2.proposed_content, Some(&repaired2.skill_name)).unwrap();
+        assert_eq!(fm2.name, "word-memo");
+        assert!(body2.contains("Use caret.docEnd first."));
+    }
+
+    #[test]
+    fn has_non_empty_worker_output_rejects_missing_or_zero_byte_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().to_string_lossy().to_string();
+        let expected = vec!["report.docx".to_string()];
+
+        assert!(!has_non_empty_worker_output(&ws, &[], &expected));
+
+        let empty_file = tmp.path().join("report.docx");
+        std::fs::write(&empty_file, b"").unwrap();
+        assert!(!has_non_empty_worker_output(&ws, &[], &expected));
+
+        std::fs::write(&empty_file, b"PK\x03\x04valid").unwrap();
+        assert!(has_non_empty_worker_output(&ws, &[], &expected));
+    }
+
+    #[tokio::test]
+    async fn swarm_dynamic_routing_scopes_worker_tools_subtools_meta_and_fallback() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, TokenUsage};
+        use agent_types::ToolCall;
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct CapturingWorkerLlm {
+            turns: Mutex<VecDeque<ChatResponse>>,
+            reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for CapturingWorkerLlm {
+            fn model_name(&self) -> &str {
+                "swarm-worker-test"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+                    if sys.contains("Swarm Orchestrator Planner") {
+                        return Ok(ChatResponse {
+                            content: json!({
+                                "goal": "Edit photo blur",
+                                "analysis": "Single photo worker",
+                                "selectedSkills": [],
+                                "tasks": [{
+                                    "agentKey": "photo-worker",
+                                    "name": "Photo Worker",
+                                    "objective": "Làm mờ nền ảnh chân dung bằng gaussian blur",
+                                    "assignedSkills": [],
+                                    "servers": ["photo", "board"],
+                                    "dependsOn": [],
+                                    "expectedOutputs": [],
+                                    "model": null
+                                }]
+                            })
+                            .to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+                    if sys.contains("Swarm Quality Evaluator") {
+                        return Ok(ChatResponse {
+                            content: json!({
+                                "approved": true,
+                                "score": 95,
+                                "summary": "OK",
+                                "findings": [],
+                                "reworkTargets": []
+                            })
+                            .to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+                    if sys.contains("Swarm Skill-Improver Agent") {
+                        return Ok(ChatResponse {
+                            content: "fallback".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+
+                    self.reqs.lock().unwrap().push(req);
+                    self.turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws_swarm_dyn");
+        fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.dynamic_tool_limit = 11;
+        cfg.harness.loop_repeat_threshold = 6;
+        let mock_bin = crate::tests::test_mock_craft_bin();
+        cfg.mcp.servers.insert(
+            "photo".to_string(),
+            agent_types::McpServerConfig::stdio(
+                mock_bin.to_string_lossy().to_string(),
+                vec!["--app".into(), "photo".into(), "--real-schema".into()],
+            ),
+        );
+        cfg.mcp.servers.insert(
+            "word".to_string(),
+            agent_types::McpServerConfig::stdio(
+                mock_bin.to_string_lossy().to_string(),
+                vec!["--app".into(), "word".into(), "--real-schema".into()],
+            ),
+        );
+
+        let mcp = Arc::new(McpSupervisor::new(
+            cfg.mcp.servers.clone(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+        let embedder = mcp_router::default_embedder();
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap(),
+        ));
+        let subtools = Arc::new(RwLock::new(
+            mcp_router::bundled_craft_subtools().unwrap(),
+        ));
+
+        let llm = Arc::new(CapturingWorkerLlm {
+            turns: Mutex::new(VecDeque::from(vec![
+                // Turn 1: call search_available_tools + 4x photo__command_list (4th blocked by DiscoveryLoopGuard)
+                ChatResponse {
+                    content: "Discovering photo tools".into(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: Some("m1".into()),
+                            name: "search_available_tools".into(),
+                            arguments: json!({
+                                "query": "làm mờ gaussian blur",
+                                "domain": "photo",
+                                "limit": 3
+                            }),
+                        },
+                        ToolCall {
+                            id: Some("d1".into()),
+                            name: "photo__command_list".into(),
+                            arguments: json!({ "filter": "blur" }),
+                        },
+                        ToolCall {
+                            id: Some("d2".into()),
+                            name: "photo__command_list".into(),
+                            arguments: json!({ "filter": "layer" }),
+                        },
+                        ToolCall {
+                            id: Some("d3".into()),
+                            name: "photo__command_list".into(),
+                            arguments: json!({ "filter": "color" }),
+                        },
+                        ToolCall {
+                            id: Some("d4".into()),
+                            name: "photo__command_list".into(),
+                            arguments: json!({ "filter": "export" }),
+                        },
+                    ],
+                    usage: TokenUsage::default(),
+                },
+                // Turn 2: finish
+                ChatResponse {
+                    content: "Completed photo blur discovery".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            reqs: Mutex::new(Vec::new()),
+        });
+
+        let orch = SwarmOrchestrator::new(
+            storage.clone(),
+            knowledge,
+            Arc::clone(&mcp),
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(Arc::clone(&registry))
+        .with_subtool_index(Arc::clone(&subtools));
+
+        let req = CreateSwarmRequest {
+            prompt: "Làm mờ nền ảnh chân dung".into(),
+            input_path: None,
+            workspace: ws.to_string_lossy().to_string(),
+            max_rework_rounds: 0,
+            skill_hints: vec![],
+            auto_apply_skill_improvements: false,
+        };
+        let run = orch.create_run(req.clone()).unwrap();
+        let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, SwarmStatus::Completed);
+
+        {
+            let reqs = llm.reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            // Turn 1: dynamic_tool_limit=11, pinned meta-tools, file/board builtins, no word tools
+            assert!(reqs[0].tools.len() <= 11);
+            assert_eq!(reqs[0].tools[0].name, "search_available_tools");
+            assert_eq!(reqs[0].tools[1].name, "activate_app_domain");
+            assert!(reqs[0].tools.iter().any(|t| t.name == "file__write_text"));
+            assert!(reqs[0].tools.iter().any(|t| t.name == "board__create_task"));
+            assert!(!reqs[0].tools.iter().any(|t| t.name.starts_with("word__")));
+
+            // Turn 1 system prompt contains <relevant_subtools> <= 1200 chars scoped to [photo]
+            let sys1 = reqs[0]
+                .messages
+                .iter()
+                .find(|m| m.role == MessageRole::System)
+                .unwrap()
+                .content
+                .as_str();
+            let st_start = sys1.find("<relevant_subtools>").unwrap();
+            let st_end = sys1[st_start..]
+                .find("</relevant_subtools>")
+                .map(|r| st_start + r + "</relevant_subtools>".len())
+                .unwrap();
+            let st_block = &sys1[st_start..st_end];
+            assert!(st_block.chars().count() <= 1200);
+            assert!(st_block.contains("[photo]"));
+            assert!(!st_block.contains("[word]"));
+
+            // Turn 2 received MetaToolOutput with subtool_matches + unlocked photo__command_run/batch,
+            // and the 4th photo__command_list was blocked by DiscoveryLoopGuard.
+            let tool_msgs: Vec<&Message> = reqs[1]
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::Tool)
+                .collect();
+            let meta_out: mcp_router::meta_tools::MetaToolOutput =
+                serde_json::from_str(&tool_msgs[0].content).unwrap();
+            assert!(!meta_out.subtool_matches.is_empty());
+            assert!(
+                meta_out
+                    .unlocked_tools
+                    .iter()
+                    .any(|t| t == "photo__command_run")
+            );
+            assert!(
+                reqs[1]
+                    .tools
+                    .iter()
+                    .any(|t| t.name == "photo__command_run"),
+                "expected StickyToolTracker to keep photo__command_run active in Turn 2"
+            );
+            assert!(
+                tool_msgs
+                    .iter()
+                    .any(|m| m.content.contains("ERROR: Discovery tool `photo__command_list` blocked")),
+                "expected 4th photo__command_list blocked by DiscoveryLoopGuard"
+            );
+            let first_cmd_list_msg = tool_msgs
+                .iter()
+                .find(|m| m.tool_name.as_deref() == Some("photo__command_list"))
+                .unwrap();
+            assert!(
+                first_cmd_list_msg.content.len() <= crate::context::SCOPED_LIST_COMMANDS_MAX_BYTES,
+                "expected scoped compaction <= 2400 bytes, got {}",
+                first_cmd_list_msg.content.len()
+            );
+        }
+
+        // Fallback check: empty ToolRegistry falls back to legacy path (no meta-tools injected)
+        let empty_reg = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::build_from_tools(Vec::new(), embedder.as_ref()).unwrap(),
+        ));
+        let knowledge_fb = KnowledgeStore::new(storage.clone()).unwrap();
+        let llm_fallback = Arc::new(CapturingWorkerLlm {
+            turns: Mutex::new(VecDeque::from(vec![ChatResponse {
+                content: "Done legacy".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            }])),
+            reqs: Mutex::new(Vec::new()),
+        });
+        let orch_fb = SwarmOrchestrator::new(
+            storage,
+            knowledge_fb,
+            mcp,
+            Arc::clone(&llm_fallback) as Arc<dyn LlmProvider>,
+            paths,
+            &cfg,
+        )
+        .with_tool_registry(empty_reg)
+        .with_subtool_index(subtools);
+        let run_fb = orch_fb.create_run(req).unwrap();
+        let detail_fb = orch_fb.execute_run(&run_fb.id, &[], false).await.unwrap();
+        assert_eq!(detail_fb.run.status, SwarmStatus::Completed);
+        let fb_reqs = llm_fallback.reqs.lock().unwrap();
+        assert_eq!(fb_reqs.len(), 1);
+        assert!(
+            !fb_reqs[0]
+                .tools
+                .iter()
+                .any(|t| mcp_router::is_meta_tool(&t.name)),
+            "empty ToolRegistry must fall back strictly to legacy toolset without meta-tools"
+        );
+    }
+
+    #[tokio::test]
+    async fn swarm_orchestrator_wires_research_executor_and_dispatches_web_search() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage};
+        use agent_types::ToolCall;
+        use async_trait::async_trait;
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct MockResearchExecutor {
+            queries: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl crate::research_tools::ResearchToolExecutor for MockResearchExecutor {
+            async fn web_search(
+                &self,
+                queries: Vec<String>,
+                _max_results: u8,
+            ) -> std::result::Result<String, String> {
+                self.queries.lock().unwrap().push(queries);
+                Ok(serde_json::json!({
+                    "results": [{"title": "Live Result", "url": "https://example.com/news"}]
+                })
+                .to_string())
+            }
+
+            async fn web_read_urls(
+                &self,
+                _urls: Vec<String>,
+                _save_to_workspace: bool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".to_string())
+            }
+
+            async fn deep_research(
+                &self,
+                _topic: String,
+                _depth: String,
+                _export_format: Option<String>,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".to_string())
+            }
+        }
+
+        struct ResearchSwarmLlm {
+            worker_turns: Mutex<VecDeque<ChatResponse>>,
+            worker_reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for ResearchSwarmLlm {
+            fn model_name(&self) -> &str {
+                "mock-research-llm"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+                    if sys.contains("Swarm Orchestrator Planner") {
+                        return Ok(ChatResponse {
+                            content: json!({
+                                "goal": "Research Rust 2026 news",
+                                "analysis": "Single web research worker",
+                                "selectedSkills": [],
+                                "tasks": [{
+                                    "agentKey": "research-analyst",
+                                    "name": "Web Research Analyst",
+                                    "role": "specialist",
+                                    "objective": "Tìm kiếm web tin tức mới nhất về Rust 2026",
+                                    "assignedSkills": [],
+                                    "servers": ["research"],
+                                    "dependsOn": [],
+                                    "expectedOutputs": [],
+                                    "model": null
+                                }]
+                            })
+                            .to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+                    if sys.contains("Swarm Quality Evaluator") {
+                        return Ok(ChatResponse {
+                            content: json!({
+                                "approved": true,
+                                "score": 95,
+                                "summary": "OK",
+                                "findings": [],
+                                "reworkTargets": []
+                            })
+                            .to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+                    if sys.contains("Swarm Skill-Improver Agent") {
+                        return Ok(ChatResponse {
+                            content: "fallback".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+                    if sys.contains("Synthesizer") || sys.contains("tổng hợp kết quả") {
+                        return Ok(ChatResponse {
+                            content: "Báo cáo tổng hợp: https://example.com/news".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        });
+                    }
+
+                    self.worker_reqs.lock().unwrap().push(req);
+                    self.worker_turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws_research_swarm");
+        fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let cfg = AppConfig::default();
+        let mcp = Arc::new(McpSupervisor::new(
+            Default::default(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+        let research_exec = Arc::new(MockResearchExecutor {
+            queries: Mutex::new(Vec::new()),
+        });
+
+        let llm = Arc::new(ResearchSwarmLlm {
+            worker_turns: Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    content: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("r1".to_string()),
+                        name: "research__web_search".to_string(),
+                        arguments: serde_json::json!({ "queries": ["Rust 2026 release"], "max_results": 3 }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Đã tra cứu tại https://example.com/news.".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            worker_reqs: Mutex::new(Vec::new()),
+        });
+
+        let orch = SwarmOrchestrator::new(
+            storage,
+            knowledge,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths,
+            &cfg,
+        )
+        .with_research_executor(Some(
+            Arc::clone(&research_exec) as Arc<dyn crate::research_tools::ResearchToolExecutor>
+        ));
+
+        let run = orch
+            .create_run(CreateSwarmRequest {
+                prompt: "Tìm kiếm web tin tức mới nhất về Rust 2026".to_string(),
+                input_path: None,
+                workspace: ws.to_string_lossy().to_string(),
+                max_rework_rounds: 0,
+                skill_hints: Vec::new(),
+                auto_apply_skill_improvements: false,
+            })
+            .unwrap();
+        let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, SwarmStatus::Completed);
+        assert!(
+            detail.agents.iter().any(|a| {
+                a.agent_key == "research-analyst"
+                    && a.servers.iter().any(|s| s == "research")
+                    && a.output_summary
+                        .as_deref()
+                        .is_some_and(|s| s.contains("https://example.com/news"))
+            }),
+            "expected research-analyst worker with research server and grounded output summary: {:?}",
+            detail.agents
+        );
+        let reqs = llm.worker_reqs.lock().unwrap();
+        assert!(!reqs.is_empty(), "expected worker LLM request");
+        assert!(
+            reqs[0].tools.iter().any(|t| t.name == "research__web_search"),
+            "expected worker tools to include research__web_search"
+        );
+        let calls = research_exec.queries.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], vec!["Rust 2026 release".to_string()]);
     }
 }

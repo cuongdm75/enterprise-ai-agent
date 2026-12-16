@@ -1,0 +1,1158 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use agent_harness::ResearchToolExecutor;
+use agent_knowledge::{
+    ActiveCliLookup, DEFAULT_WORKSPACE_ID, EPHEMERAL_RESEARCH_WORKSPACE_ID, KnowledgeStore,
+    StorageCliLookup, WebDocumentInput,
+};
+use agent_mcp::auth::SecretResolver;
+use agent_storage::{
+    CommandIndexEntry, InstalledApp, InstalledAppStatus, ResearchProviderRecord, Storage, secrets,
+};
+use agent_types::{AppConfig, DataPaths};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chrono::Utc;
+use mcp_router::{ActionGroup, ExecutionMode};
+use research_agent::{
+    DeepResearchOrchestrator, DeepResearchReport, DeepResearchRequest, DomainFilter, FetchPolicy,
+    FetchedPayloadKind, PdfExtractor, ReportExporter, ResearchDepth, ResearchError,
+    ResearchProgressCallback, ResearchSourceCard, SafeWebFetcher, SearchProviderConfig,
+    SearchProviderKind, SearchQuery, SearchResponse, SearchRouter, SearchRouterBuilder,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::cli_executor::{CliExecutionRequest, CliExecutor, CliPayloadStrategy, CliPoolKind};
+use crate::hierarchical_router::{HierarchicalRouter, RoutingDecision, RoutingTier, TaskComplexity};
+use crate::introspection::BatchTransport;
+use crate::llm::build_gateway;
+
+pub const RESEARCH_APP_NAME: &str = "research";
+pub const RESEARCH_DOMAIN_SCOPE: &str = "research.web";
+
+/// Secret key names in OS Keychain for search providers (never stored in SQLite).
+pub fn secret_key_for_provider(provider_id: &str) -> Option<&'static str> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "tavily" => Some("research_tavily_api_key"),
+        "exa" => Some("research_exa_api_key"),
+        "brave" => Some("research_brave_api_key"),
+        "searxng" => Some("research_searxng_api_key"),
+        _ => None,
+    }
+}
+
+/// Public DTO describing a configured web search provider (never exposes plaintext API keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchProviderDto {
+    pub provider_id: String,
+    pub enabled: bool,
+    pub endpoint_url: Option<String>,
+    pub priority: i64,
+    pub default_ttl_hours: i64,
+    pub has_api_key: bool,
+    pub updated_at: String,
+}
+
+/// Input payload to update a web search provider's configuration and/or Keychain API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveResearchProviderInput {
+    pub provider_id: String,
+    pub enabled: bool,
+    pub endpoint_url: Option<String>,
+    pub priority: Option<i64>,
+    pub default_ttl_hours: Option<i64>,
+    /// `None` preserves existing Keychain secret; `Some("")` deletes it; `Some(non_empty)` updates it.
+    pub api_key: Option<String>,
+}
+
+/// Summary of a fetched & indexed URL returned by `web_read_urls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebReadUrlDocumentDto {
+    pub doc_id: String,
+    pub url: String,
+    pub final_url: String,
+    pub canonical_url: String,
+    pub title: String,
+    pub domain: String,
+    pub content_type: String,
+    pub markdown: String,
+    pub chunks_indexed: usize,
+    pub saved_to_workspace: bool,
+    pub fetched_at: String,
+}
+
+/// Per-URL error item returned by `web_read_urls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebReadUrlErrorDto {
+    pub url: String,
+    pub error: String,
+}
+
+/// Aggregated result returned by `AgentRuntime::web_read_urls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebReadUrlsResultDto {
+    pub documents: Vec<WebReadUrlDocumentDto>,
+    pub sources: Vec<ResearchSourceCard>,
+    pub errors: Vec<WebReadUrlErrorDto>,
+}
+
+/// Registers the built-in `"research"` (`research.web`) app and its 3 compact
+/// command schemas into `eaa_system.db` (`installed_apps` + `command_index`).
+pub fn ensure_research_app_registered(storage: &Storage) -> Result<()> {
+    let mut app = InstalledApp::new(RESEARCH_APP_NAME, RESEARCH_DOMAIN_SCOPE, "builtin-research-v1");
+    app.batch_transport = "none".to_string();
+    app.status = InstalledAppStatus::Active;
+    storage
+        .upsert_installed_app(&app)
+        .context("failed to register research app in installed_apps")?;
+
+    let now = Utc::now();
+    let commands = vec![
+        CommandIndexEntry {
+            id: "research::web_search".to_string(),
+            app_name: RESEARCH_APP_NAME.to_string(),
+            domain_scope: RESEARCH_DOMAIN_SCOPE.to_string(),
+            action_group: "inspect".to_string(),
+            command_name: "web_search".to_string(),
+            execution_mode: "cli_direct".to_string(),
+            summary: "Search the web across configured providers with URL deduplication".to_string(),
+            schema_json: Some(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "queries": { "type": "array", "items": { "type": "string" } },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 20 }
+                    },
+                    "required": ["queries"]
+                })
+                .to_string(),
+            ),
+            batch_schema_json: None,
+            updated_at: now,
+        },
+        CommandIndexEntry {
+            id: "research::web_read_urls".to_string(),
+            app_name: RESEARCH_APP_NAME.to_string(),
+            domain_scope: RESEARCH_DOMAIN_SCOPE.to_string(),
+            action_group: "inspect".to_string(),
+            command_name: "web_read_urls".to_string(),
+            execution_mode: "cli_direct".to_string(),
+            summary: "Fetch and extract clean Markdown from URLs with SSRF guard".to_string(),
+            schema_json: Some(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "urls": { "type": "array", "items": { "type": "string" } },
+                        "save_to_workspace": { "type": "boolean" }
+                    },
+                    "required": ["urls"]
+                })
+                .to_string(),
+            ),
+            batch_schema_json: None,
+            updated_at: now,
+        },
+        CommandIndexEntry {
+            id: "research::deep_research".to_string(),
+            app_name: RESEARCH_APP_NAME.to_string(),
+            domain_scope: RESEARCH_DOMAIN_SCOPE.to_string(),
+            action_group: "convert_export".to_string(),
+            command_name: "deep_research".to_string(),
+            execution_mode: "hybrid".to_string(),
+            summary: "Decompose topic, search & read sources, cross-verify via Hybrid RAG, synthesize cited report".to_string(),
+            schema_json: Some(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "topic": { "type": "string" },
+                        "depth": { "type": "string", "enum": ["quick", "deep"] },
+                        "export_format": { "type": "string", "enum": ["docx", "xlsx", "pptx"] }
+                    },
+                    "required": ["topic"]
+                })
+                .to_string(),
+            ),
+            batch_schema_json: None,
+            updated_at: now,
+        },
+    ];
+
+    storage
+        .replace_app_commands(RESEARCH_APP_NAME, &commands)
+        .context("failed to register research commands in command_index")?;
+
+    Ok(())
+}
+
+/// Lists configured search providers without ever returning plaintext API keys.
+pub fn list_research_providers(
+    storage: &Storage,
+    secret_resolver: &dyn SecretResolver,
+) -> Result<Vec<ResearchProviderDto>> {
+    let rows = storage
+        .list_research_providers()
+        .context("failed to list research_providers")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| provider_row_to_dto(row, secret_resolver))
+        .collect())
+}
+
+/// Updates a search provider record in `eaa_system.db` and optionally updates its
+/// Keychain secret.
+pub fn save_research_provider(
+    storage: &Storage,
+    secret_resolver: &dyn SecretResolver,
+    fallback_setter: impl Fn(&str, Option<&str>),
+    input: SaveResearchProviderInput,
+) -> Result<ResearchProviderDto> {
+    let provider_id = input.provider_id.trim().to_ascii_lowercase();
+    if provider_id.is_empty() {
+        anyhow::bail!("provider_id must not be empty");
+    }
+    if !matches!(
+        provider_id.as_str(),
+        "tavily" | "exa" | "brave" | "searxng" | "duckduckgo" | "duckduckgo_lite"
+    ) {
+        anyhow::bail!("unsupported research provider `{provider_id}`");
+    }
+
+    let existing = storage.get_research_provider(&provider_id)?;
+    let priority = input
+        .priority
+        .or_else(|| existing.as_ref().map(|r| r.priority))
+        .unwrap_or(100);
+    let default_ttl_hours = input
+        .default_ttl_hours
+        .or_else(|| existing.as_ref().map(|r| r.default_ttl_hours))
+        .unwrap_or(24)
+        .max(1);
+    let endpoint_url = input
+        .endpoint_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(raw_key) = input.api_key {
+        let trimmed = raw_key.trim();
+        if let Some(secret_name) = secret_key_for_provider(&provider_id) {
+            if trimmed.is_empty() {
+                let _ = secrets::delete_secret(secret_name);
+                fallback_setter(secret_name, None);
+            } else {
+                if let Err(err) = secrets::set_secret(secret_name, trimmed) {
+                    warn!(
+                        provider = %provider_id,
+                        error = %err,
+                        "OS keyring store failed; keeping in-memory secret fallback"
+                    );
+                }
+                fallback_setter(secret_name, Some(trimmed));
+            }
+        } else if !trimmed.is_empty() {
+            anyhow::bail!("provider `{provider_id}` does not accept an API key");
+        }
+    }
+
+    let record = ResearchProviderRecord {
+        provider_id: provider_id.clone(),
+        enabled: input.enabled,
+        endpoint_url,
+        priority,
+        default_ttl_hours,
+        updated_at: Utc::now(),
+    };
+    storage
+        .upsert_research_provider(&record)
+        .context("failed to upsert research_provider")?;
+
+    Ok(provider_row_to_dto(record, secret_resolver))
+}
+
+fn provider_row_to_dto(
+    row: ResearchProviderRecord,
+    secret_resolver: &dyn SecretResolver,
+) -> ResearchProviderDto {
+    let has_api_key = secret_key_for_provider(&row.provider_id)
+        .and_then(|key_name| secret_resolver.resolve(key_name))
+        .is_some_and(|v| !v.trim().is_empty());
+
+    ResearchProviderDto {
+        provider_id: row.provider_id,
+        enabled: row.enabled,
+        endpoint_url: row.endpoint_url,
+        priority: row.priority,
+        default_ttl_hours: row.default_ttl_hours,
+        has_api_key,
+        updated_at: row.updated_at.to_rfc3339(),
+    }
+}
+
+/// Builds a [`SearchRouter`] ordered by SQLite `research_providers` priority and
+/// hydrated with Keychain API keys.
+pub fn build_search_router(
+    storage: &Storage,
+    secret_resolver: &dyn SecretResolver,
+) -> Result<SearchRouter> {
+    let mut rows = storage
+        .list_research_providers()
+        .context("failed to load research_providers")?;
+    rows.sort_by_key(|r| r.priority);
+
+    let ddg_explicitly_disabled = rows.iter().any(|r| {
+        matches!(
+            r.provider_id.trim().to_ascii_lowercase().as_str(),
+            "duckduckgo" | "duckduckgo_lite"
+        ) && !r.enabled
+    });
+
+    let mut builder = SearchRouterBuilder::new()
+        .domain_filter(DomainFilter::with_default_junk_domains());
+
+    let mut ordered_ids: Vec<String> = Vec::new();
+    for row in rows {
+        if !row.enabled {
+            continue;
+        }
+        let kind = match row.provider_id.trim().to_ascii_lowercase().as_str() {
+            "tavily" => SearchProviderKind::Tavily,
+            "exa" => SearchProviderKind::Exa,
+            "brave" => SearchProviderKind::Brave,
+            "searxng" => SearchProviderKind::Searxng,
+            "duckduckgo" | "duckduckgo_lite" => SearchProviderKind::DuckDuckGoLite,
+            other => {
+                warn!(provider = %other, "ignoring unknown research provider id");
+                continue;
+            }
+        };
+
+        let api_key = secret_key_for_provider(&row.provider_id)
+            .and_then(|k| secret_resolver.resolve(k))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let endpoint_clean = row
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if matches!(
+            kind,
+            SearchProviderKind::Tavily | SearchProviderKind::Exa | SearchProviderKind::Brave
+        ) && api_key.is_none()
+        {
+            continue;
+        }
+        if kind == SearchProviderKind::Searxng && endpoint_clean.is_none() {
+            continue;
+        }
+
+        let mut cfg = SearchProviderConfig::new(&row.provider_id, kind);
+        if let Some(ref key) = api_key {
+            cfg = cfg.with_api_key(key.clone());
+        }
+        if let Some(endpoint) = endpoint_clean {
+            cfg = cfg.with_endpoint(endpoint);
+        }
+
+        ordered_ids.push(row.provider_id.clone());
+        builder = builder.add_provider(cfg);
+    }
+
+    if let Some(primary) = ordered_ids.first() {
+        builder = builder.primary_route(primary.clone());
+        if ordered_ids.len() > 1 {
+            builder = builder.fallback_routes(ordered_ids[1..].to_vec());
+        }
+    }
+
+    // Always retain DuckDuckGo Lite as a zero-config fallback when no other usable
+    // provider is configured, or whenever DuckDuckGo has not been explicitly disabled.
+    builder = builder.with_ddg_fallback(!ddg_explicitly_disabled || ordered_ids.is_empty());
+
+    builder
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to build SearchRouter: {e}"))
+}
+
+/// RAII cleanup guard for temporary scratch files created during PDF/export handoffs.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Extracts Markdown/text from downloaded PDF attachments using `pdfcraft-cli` via `CliExecutor`.
+pub struct RuntimePdfExtractor {
+    storage: Storage,
+    cli_executor: Arc<CliExecutor>,
+    scratch_dir: PathBuf,
+}
+
+impl RuntimePdfExtractor {
+    pub fn new(storage: Storage, cli_executor: Arc<CliExecutor>, scratch_dir: PathBuf) -> Self {
+        Self {
+            storage,
+            cli_executor,
+            scratch_dir,
+        }
+    }
+}
+
+#[async_trait]
+impl PdfExtractor for RuntimePdfExtractor {
+    async fn extract_pdf_markdown(
+        &self,
+        pdf_bytes: &[u8],
+        _filename: &str,
+    ) -> research_agent::Result<String> {
+        let lookup = StorageCliLookup::new(self.storage.clone());
+        let pdf_bin = lookup
+            .lookup_active_cli("pdf")
+            .map_err(|e| ResearchError::ProviderFailed {
+                provider: "pdfcraft-cli".to_string(),
+                message: e.to_string(),
+            })?
+            .ok_or_else(|| ResearchError::ProviderFailed {
+                provider: "pdfcraft-cli".to_string(),
+                message: "pdfcraft-cli is not installed or active".to_string(),
+            })?;
+
+        let dir = self.scratch_dir.join("research_pdf");
+        fs::create_dir_all(&dir)?;
+        let temp_pdf = dir.join(format!("{}.pdf", Uuid::new_v4()));
+        fs::write(&temp_pdf, pdf_bytes)?;
+        let _guard = TempFileGuard(temp_pdf.clone());
+
+        let mut req = CliExecutionRequest::new("pdf", pdf_bin);
+        req.base_args = vec![
+            "text".to_string(),
+            temp_pdf.to_string_lossy().into_owned(),
+        ];
+        req.pool = CliPoolKind::Io;
+        req.strategy = CliPayloadStrategy::DirectArgs;
+
+        let res = self
+            .cli_executor
+            .execute(&req, None)
+            .await
+            .map_err(|e| ResearchError::ProviderFailed {
+                provider: "pdfcraft-cli".to_string(),
+                message: e.to_string(),
+            })?;
+
+        if !res.success {
+            return Err(ResearchError::ProviderFailed {
+                provider: "pdfcraft-cli".to_string(),
+                message: if res.stderr.trim().is_empty() {
+                    format!("exit code {:?}", res.exit_code)
+                } else {
+                    res.stderr.trim().to_string()
+                },
+            });
+        }
+
+        let extracted = res.stdout.replace('\x0c', "\n\n---\n\n").trim().to_string();
+        Ok(extracted)
+    }
+}
+
+/// Exports synthesized deep-research Markdown into `.docx` (`wordcraft-cli`),
+/// `.xlsx` (`gridcraft-cli`), or `.pptx` (`deckcraft-cli`) via `CliExecutor`.
+pub struct RuntimeReportExporter {
+    storage: Storage,
+    cli_executor: Arc<CliExecutor>,
+    exports_dir: PathBuf,
+}
+
+impl RuntimeReportExporter {
+    pub fn new(storage: Storage, cli_executor: Arc<CliExecutor>, exports_dir: PathBuf) -> Self {
+        Self {
+            storage,
+            cli_executor,
+            exports_dir,
+        }
+    }
+}
+
+#[async_trait]
+impl ReportExporter for RuntimeReportExporter {
+    async fn export_report(
+        &self,
+        format: &str,
+        topic: &str,
+        markdown: &str,
+    ) -> research_agent::Result<String> {
+        let fmt_lower = format.trim().to_ascii_lowercase();
+        let app_name = match fmt_lower.as_str() {
+            "docx" => "word",
+            "xlsx" => "grid",
+            "pptx" => "deck",
+            other => {
+                return Err(ResearchError::InvalidConfig(format!(
+                    "unsupported export format `{other}`"
+                )));
+            }
+        };
+
+        let lookup = StorageCliLookup::new(self.storage.clone());
+        let cli_bin = lookup
+            .lookup_active_cli(app_name)
+            .map_err(|e| ResearchError::ProviderFailed {
+                provider: format!("{app_name}craft-cli"),
+                message: e.to_string(),
+            })?
+            .ok_or_else(|| ResearchError::ProviderFailed {
+                provider: format!("{app_name}craft-cli"),
+                message: format!("{app_name}craft-cli is not installed or active"),
+            })?;
+
+        fs::create_dir_all(&self.exports_dir)?;
+        let slug = sanitize_slug(topic);
+        let id = Uuid::new_v4().simple().to_string();
+        let short_id: String = id.chars().take(8).collect();
+        let src_md = self.exports_dir.join(format!("{slug}_{short_id}.md"));
+        let out_file = self
+            .exports_dir
+            .join(format!("{slug}_{short_id}.{fmt_lower}"));
+        fs::write(&src_md, markdown)?;
+        let _src_guard = TempFileGuard(src_md.clone());
+
+        let mut req = CliExecutionRequest::new(app_name, cli_bin);
+        req.base_args = vec![
+            "convert".to_string(),
+            src_md.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            out_file.to_string_lossy().into_owned(),
+        ];
+        req.mutated_files = vec![out_file.clone()];
+        req.pool = CliPoolKind::Io;
+        req.strategy = CliPayloadStrategy::DirectArgs;
+
+        let res = self
+            .cli_executor
+            .execute(&req, None)
+            .await
+            .map_err(|e| ResearchError::ProviderFailed {
+                provider: format!("{app_name}craft-cli"),
+                message: e.to_string(),
+            })?;
+
+        if !res.success {
+            return Err(ResearchError::ProviderFailed {
+                provider: format!("{app_name}craft-cli"),
+                message: if res.stderr.trim().is_empty() {
+                    format!("exit code {:?}", res.exit_code)
+                } else {
+                    res.stderr.trim().to_string()
+                },
+            });
+        }
+
+        Ok(out_file.to_string_lossy().into_owned())
+    }
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(32);
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= 32 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "research-report".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Core research service shared by `AgentRuntime` and `agent-harness`'s `ResearchToolExecutor`.
+#[derive(Clone)]
+pub struct ResearchService {
+    paths: DataPaths,
+    storage: Storage,
+    knowledge_store: Arc<KnowledgeStore>,
+    secret_resolver: Arc<dyn SecretResolver>,
+    cli_executor: Arc<CliExecutor>,
+    hierarchical_router: Arc<HierarchicalRouter>,
+    config: Arc<RwLock<AppConfig>>,
+}
+
+impl ResearchService {
+    pub fn new(
+        paths: DataPaths,
+        storage: Storage,
+        knowledge_store: Arc<KnowledgeStore>,
+        secret_resolver: Arc<dyn SecretResolver>,
+        cli_executor: Arc<CliExecutor>,
+        hierarchical_router: Arc<HierarchicalRouter>,
+        initial_config: AppConfig,
+    ) -> Self {
+        Self {
+            paths,
+            storage,
+            knowledge_store,
+            secret_resolver,
+            cli_executor,
+            hierarchical_router,
+            config: Arc::new(RwLock::new(initial_config)),
+        }
+    }
+
+    pub fn sync_config(&self, cfg: AppConfig) {
+        if let Ok(mut guard) = self.config.write() {
+            *guard = cfg;
+        }
+    }
+
+    fn config_snapshot(&self) -> AppConfig {
+        if self.paths.config_path.is_file()
+            && let Ok(fresh) = crate::config::load_config(&self.paths)
+        {
+            if let Ok(mut guard) = self.config.write() {
+                *guard = fresh.clone();
+            }
+            return fresh;
+        }
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn web_search(
+        &self,
+        queries: Vec<String>,
+        max_results: u8,
+    ) -> Result<SearchResponse> {
+        let started = Instant::now();
+        let router = build_search_router(&self.storage, self.secret_resolver.as_ref())?;
+        let search_queries: Vec<SearchQuery> = queries
+            .into_iter()
+            .map(|q| SearchQuery::new(q).with_max_results(max_results.clamp(1, 20)))
+            .collect();
+
+        let res = router
+            .search_many(&search_queries, max_results.clamp(1, 20) as usize)
+            .await;
+        let latency_ms = started.elapsed().as_millis() as i64;
+        self.record_research_telemetry(
+            RoutingTier::Tier2IntentComplexity,
+            TaskComplexity::Inspect,
+            ExecutionMode::CliDirect,
+            latency_ms,
+            res.as_ref().map(|r| r.telemetry.fallback_used).unwrap_or(false),
+            res.is_ok(),
+            res.as_ref().err().map(|e| e.to_string()),
+        );
+
+        res.map_err(|e| anyhow::anyhow!("web_search failed: {e}"))
+    }
+
+    pub async fn web_read_urls(
+        &self,
+        urls: Vec<String>,
+        save_to_workspace: bool,
+        workspace_id: Option<&str>,
+    ) -> Result<WebReadUrlsResultDto> {
+        let started = Instant::now();
+        let fetcher = SafeWebFetcher::new(FetchPolicy::default())
+            .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?;
+        let outcomes = fetcher.fetch_many(&urls).await;
+
+        let target_ws = if save_to_workspace {
+            workspace_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_WORKSPACE_ID)
+                .to_string()
+        } else {
+            EPHEMERAL_RESEARCH_WORKSPACE_ID.to_string()
+        };
+        let ttl_hours = if save_to_workspace { None } else { Some(24) };
+
+        let mut documents = Vec::new();
+        let mut sources = Vec::new();
+        let mut errors = Vec::new();
+
+        for outcome in outcomes {
+            match outcome.result {
+                Ok(doc) => {
+                    let markdown = if doc.payload_kind == FetchedPayloadKind::PdfAttachment {
+                        if let Some(ref bytes) = doc.pdf_bytes {
+                            let extractor = RuntimePdfExtractor::new(
+                                self.storage.clone(),
+                                Arc::clone(&self.cli_executor),
+                                self.paths.scratch_dir.clone(),
+                            );
+                            extractor
+                                .extract_pdf_markdown(bytes, &doc.final_url)
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            doc.markdown.clone()
+                        }
+                    } else {
+                        doc.markdown.clone()
+                    };
+
+                    let title = doc
+                        .metadata
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| doc.metadata.domain.clone());
+                    let input = WebDocumentInput {
+                        workspace_id: target_ws.clone(),
+                        url: doc.final_url.clone(),
+                        canonical_url: doc.canonical_url.clone(),
+                        title: title.clone(),
+                        domain: doc.metadata.domain.clone(),
+                        markdown: markdown.clone(),
+                        fetched_at: doc.fetched_at.clone(),
+                        ttl_hours,
+                        tag: Some("web_read_urls".to_string()),
+                    };
+
+                    let (doc_id, chunks_indexed) = match self
+                        .knowledge_store
+                        .ingest_web_document(&input, None)
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            errors.push(WebReadUrlErrorDto {
+                                url: outcome.url,
+                                error: format!("KB ingest failed: {err}"),
+                            });
+                            continue;
+                        }
+                    };
+
+                    let snippet: String = markdown.chars().take(240).collect();
+                    let idx = sources.len() + 1;
+                    sources.push(ResearchSourceCard {
+                        doc_id: doc_id.clone(),
+                        citation_index: idx,
+                        title: title.clone(),
+                        domain: doc.metadata.domain.clone(),
+                        url: doc.final_url.clone(),
+                        favicon_url: doc.metadata.favicon_url.clone(),
+                        snippet,
+                        saved_to_workspace: save_to_workspace,
+                        expires_at: ttl_hours
+                            .map(|h| (Utc::now() + chrono::Duration::hours(h as i64)).to_rfc3339()),
+                    });
+
+                    documents.push(WebReadUrlDocumentDto {
+                        doc_id,
+                        url: doc.url,
+                        final_url: doc.final_url,
+                        canonical_url: doc.canonical_url,
+                        title,
+                        domain: doc.metadata.domain,
+                        content_type: doc.content_type,
+                        markdown,
+                        chunks_indexed,
+                        saved_to_workspace: save_to_workspace,
+                        fetched_at: doc.fetched_at,
+                    });
+                }
+                Err(err) => {
+                    errors.push(WebReadUrlErrorDto {
+                        url: outcome.url,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        let latency_ms = started.elapsed().as_millis() as i64;
+        self.record_research_telemetry(
+            RoutingTier::Tier2IntentComplexity,
+            TaskComplexity::Inspect,
+            ExecutionMode::CliDirect,
+            latency_ms,
+            false,
+            !documents.is_empty() || errors.is_empty(),
+            if documents.is_empty() && !errors.is_empty() {
+                Some(errors[0].error.clone())
+            } else {
+                None
+            },
+        );
+
+        Ok(WebReadUrlsResultDto {
+            documents,
+            sources,
+            errors,
+        })
+    }
+
+    pub async fn deep_research(
+        &self,
+        request: DeepResearchRequest,
+        on_progress: Option<ResearchProgressCallback>,
+    ) -> Result<DeepResearchReport> {
+        let started = Instant::now();
+        let router = Arc::new(build_search_router(
+            &self.storage,
+            self.secret_resolver.as_ref(),
+        )?);
+        let fetch_policy = FetchPolicy {
+            allow_pdf_handoff: request.allow_pdf_handoff,
+            ..FetchPolicy::default()
+        };
+        let fetcher = Arc::new(
+            SafeWebFetcher::new(fetch_policy)
+                .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?,
+        );
+
+        let pdf_extractor = Arc::new(RuntimePdfExtractor::new(
+            self.storage.clone(),
+            Arc::clone(&self.cli_executor),
+            self.paths.scratch_dir.clone(),
+        ));
+        let exporter = Arc::new(RuntimeReportExporter::new(
+            self.storage.clone(),
+            Arc::clone(&self.cli_executor),
+            self.paths.root.join("research_exports"),
+        ));
+
+        let mut orchestrator =
+            DeepResearchOrchestrator::new(router, fetcher, (*self.knowledge_store).clone())
+                .with_pdf_extractor(pdf_extractor)
+                .with_report_exporter(exporter);
+
+        let cfg = self.config_snapshot();
+        if let Ok(gateway) = build_gateway(&cfg) {
+            orchestrator = orchestrator.with_gateway(gateway);
+        }
+
+        let res = orchestrator.run(request, on_progress).await;
+        let latency_ms = started.elapsed().as_millis() as i64;
+        self.record_research_telemetry(
+            RoutingTier::Tier2IntentComplexity,
+            TaskComplexity::MultiStepPipeline,
+            ExecutionMode::Hybrid,
+            latency_ms,
+            res.as_ref()
+                .map(|r| r.search_telemetry.fallback_used)
+                .unwrap_or(false),
+            res.is_ok(),
+            res.as_ref().err().map(|e| e.to_string()),
+        );
+
+        res.map_err(|e| anyhow::anyhow!("deep_research failed: {e}"))
+    }
+
+    pub fn save_research_source(
+        &self,
+        doc_id: &str,
+        target_workspace_id: Option<&str>,
+    ) -> Result<bool> {
+        let ws = target_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_WORKSPACE_ID);
+        self.knowledge_store
+            .promote_web_document(doc_id, ws)
+            .context("failed to promote web research document to workspace")
+    }
+
+    pub fn purge_expired_research_sources(&self) -> Result<usize> {
+        self.knowledge_store
+            .purge_expired_web_documents()
+            .context("failed to purge expired web research documents")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_research_telemetry(
+        &self,
+        tier: RoutingTier,
+        complexity: TaskComplexity,
+        mode: ExecutionMode,
+        latency_ms: i64,
+        used_fallback: bool,
+        success: bool,
+        error_summary: Option<String>,
+    ) {
+        let decision = RoutingDecision {
+            tier,
+            domain_scope: RESEARCH_DOMAIN_SCOPE.to_string(),
+            app_name: Some(RESEARCH_APP_NAME.to_string()),
+            cli_path: None,
+            batch_transport: BatchTransport::None,
+            action_group: ActionGroup::Inspect,
+            complexity,
+            execution_mode: mode,
+            suggested_command: None,
+            used_fallback,
+            est_tokens_saved: 0,
+            rationale: "research.web execution".to_string(),
+        };
+        if let Err(err) = self
+            .hierarchical_router
+            .record_telemetry(&decision, latency_ms, success, error_summary)
+        {
+            warn!(error = %err, "failed to record research.web routing telemetry");
+        }
+    }
+}
+
+#[async_trait]
+impl ResearchToolExecutor for ResearchService {
+    async fn web_search(&self, queries: Vec<String>, max_results: u8) -> Result<String, String> {
+        let res = self
+            .web_search(queries, max_results)
+            .await
+            .map_err(|e| format!("ERROR: {e}"))?;
+        serde_json::to_string(&res).map_err(|e| format!("ERROR: {e}"))
+    }
+
+    async fn web_read_urls(
+        &self,
+        urls: Vec<String>,
+        save_to_workspace: bool,
+    ) -> Result<String, String> {
+        let res = self
+            .web_read_urls(urls, save_to_workspace, None)
+            .await
+            .map_err(|e| format!("ERROR: {e}"))?;
+        serde_json::to_string(&res).map_err(|e| format!("ERROR: {e}"))
+    }
+
+    async fn deep_research(
+        &self,
+        topic: String,
+        depth: String,
+        export_format: Option<String>,
+    ) -> Result<String, String> {
+        let depth_enum = if depth.eq_ignore_ascii_case("deep") {
+            ResearchDepth::Deep
+        } else {
+            ResearchDepth::Quick
+        };
+        let req = DeepResearchRequest {
+            topic,
+            depth: depth_enum,
+            export_format,
+            ..DeepResearchRequest::default()
+        };
+        let report = self
+            .deep_research(req, None)
+            .await
+            .map_err(|e| format!("ERROR: {e}"))?;
+        serde_json::to_string(&report).map_err(|e| format!("ERROR: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_discovery::{AppDiscoveryConfig, AppDiscoveryWatcher};
+    use agent_knowledge::{
+        HybridSearchEngine, HybridSearchOptions, KnowledgeStore, embed_text_dim,
+    };
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    struct MapSecretResolver(RwLock<HashMap<String, String>>);
+
+    impl SecretResolver for MapSecretResolver {
+        fn resolve(&self, secret_key: &str) -> Option<String> {
+            self.0
+                .read()
+                .ok()
+                .and_then(|m| m.get(secret_key).cloned())
+        }
+    }
+
+    #[test]
+    fn registers_research_app_and_compact_commands_and_hides_api_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_root(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).expect("storage");
+
+        ensure_research_app_registered(&storage).expect("register research");
+        let app = storage
+            .get_installed_app(RESEARCH_APP_NAME)
+            .expect("get app")
+            .expect("research app present");
+        assert_eq!(app.domain, RESEARCH_DOMAIN_SCOPE);
+        assert_eq!(app.status, InstalledAppStatus::Active);
+
+        let cmds = storage
+            .list_app_commands(Some(RESEARCH_APP_NAME))
+            .expect("list commands");
+        assert_eq!(cmds.len(), 3);
+        let cmd_names: Vec<&str> = cmds.iter().map(|c| c.command_name.as_str()).collect();
+        assert!(cmd_names.contains(&"web_search"));
+        assert!(cmd_names.contains(&"web_read_urls"));
+        assert!(cmd_names.contains(&"deep_research"));
+
+        let resolver = MapSecretResolver(RwLock::new(HashMap::new()));
+        let dto = save_research_provider(
+            &storage,
+            &resolver,
+            |k, v| {
+                if let Ok(mut guard) = resolver.0.write() {
+                    match v {
+                        Some(val) => {
+                            guard.insert(k.to_string(), val.to_string());
+                        }
+                        None => {
+                            guard.remove(k);
+                        }
+                    }
+                }
+            },
+            SaveResearchProviderInput {
+                provider_id: "tavily".to_string(),
+                enabled: true,
+                endpoint_url: Some("https://api.tavily.com".to_string()),
+                priority: Some(5),
+                default_ttl_hours: Some(48),
+                api_key: Some("tvly-secret-123".to_string()),
+            },
+        )
+        .expect("save provider");
+        assert!(dto.enabled);
+        assert!(dto.has_api_key);
+        let serialized = serde_json::to_string(&dto).expect("serialize dto");
+        assert!(!serialized.contains("tvly-secret-123"));
+
+        let router = build_search_router(&storage, &resolver).expect("build router");
+        assert!(router.route_order().len() >= 2);
+
+        // Keyless provider accepts empty api_key string (UI form saves) but rejects non-empty keys.
+        let ddg_ok = save_research_provider(
+            &storage,
+            &resolver,
+            |_, _| {},
+            SaveResearchProviderInput {
+                provider_id: "duckduckgo".to_string(),
+                enabled: false,
+                endpoint_url: None,
+                priority: Some(100),
+                default_ttl_hours: Some(24),
+                api_key: Some("   ".to_string()),
+            },
+        )
+        .expect("empty api_key on duckduckgo should succeed");
+        assert!(!ddg_ok.enabled);
+        assert!(!ddg_ok.has_api_key);
+
+        let router_no_ddg = build_search_router(&storage, &resolver).expect("build router");
+        assert_eq!(router_no_ddg.route_order(), vec!["tavily"]);
+
+        let ddg_err = save_research_provider(
+            &storage,
+            &resolver,
+            |_, _| {},
+            SaveResearchProviderInput {
+                provider_id: "duckduckgo".to_string(),
+                enabled: true,
+                endpoint_url: None,
+                priority: Some(100),
+                default_ttl_hours: Some(24),
+                api_key: Some("not-allowed".to_string()),
+            },
+        );
+        assert!(ddg_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn research_service_save_and_purge_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_root(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).expect("storage");
+        let knowledge = Arc::new(
+            KnowledgeStore::open(&paths.knowledge_db_path).expect("knowledge"),
+        );
+        let resolver = Arc::new(MapSecretResolver(RwLock::new(HashMap::new())));
+        let handoff = Arc::new(agent_mcp::FileLockHandoff::new());
+        let cli_executor = Arc::new(CliExecutor::new(paths.scratch_dir.clone(), handoff));
+        let discovery = Arc::new(AppDiscoveryWatcher::with_config(
+            paths.clone(),
+            storage.clone(),
+            AppDiscoveryConfig {
+                include_system_dirs: false,
+                probe_version_flag: false,
+                debounce: Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        let hierarchical_router = Arc::new(HierarchicalRouter::new(storage.clone(), discovery));
+
+        let svc = ResearchService::new(
+            paths,
+            storage,
+            Arc::clone(&knowledge),
+            resolver,
+            cli_executor,
+            hierarchical_router,
+            AppConfig::default(),
+        );
+
+        let (doc_id, _) = knowledge
+            .ingest_web_document(
+                &WebDocumentInput {
+                    workspace_id: EPHEMERAL_RESEARCH_WORKSPACE_ID.to_string(),
+                    url: "https://example.com/guide".to_string(),
+                    canonical_url: "https://example.com/guide".to_string(),
+                    title: "Guide".to_string(),
+                    domain: "example.com".to_string(),
+                    markdown: "# Guide\nRust web research architecture.".to_string(),
+                    fetched_at: Utc::now().to_rfc3339(),
+                    ttl_hours: Some(24),
+                    tag: None,
+                },
+                None,
+            )
+            .expect("ingest web doc");
+
+        assert!(svc.save_research_source(&doc_id, None).expect("promote ok"));
+        assert_eq!(svc.purge_expired_research_sources().expect("purge ok"), 0);
+
+        let engine = HybridSearchEngine::new((*knowledge).clone());
+        let query_vec = embed_text_dim("Rust web research", knowledge.embedder_dim());
+        let hits = engine
+            .search_with_vector(
+                "Rust web research",
+                &query_vec,
+                &HybridSearchOptions {
+                    workspace_id: Some(DEFAULT_WORKSPACE_ID.to_string()),
+                    top_k: 5,
+                    ..Default::default()
+                },
+            )
+            .expect("search");
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].source_url.as_deref(), Some("https://example.com/guide"));
+    }
+}

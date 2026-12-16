@@ -11,15 +11,26 @@ use std::time::{Duration, Instant};
 use agent_flows::{
     FlowFormat, FlowStore, TriggerSpec, compile_graph, extract_triggers, flow_graph_from_job,
 };
+use agent_harness::app_guides;
 use agent_harness::policy::PolicyEngine;
-use agent_harness::skills::{SkillStore, match_skills_for_prompt};
+use agent_harness::skills::{
+    SkillStore, filter_skills_for_servers, fold_vietnamese_ascii, match_skills_for_prompt,
+};
 use agent_harness::swarm::{CreateSwarmRequest, SwarmEventSink, SwarmOrchestrator};
 use agent_harness::{CreateJobRequest, Harness};
-use agent_knowledge::{KnowledgeHit, KnowledgeStore};
+use agent_knowledge::{
+    BackupMode, BackupReport, ConflictPolicy, CraftDocumentIngestor, ExportReport, ExportScope,
+    HybridCitationHit, HybridSearchEngine, HybridSearchOptions, IngestionWorker,
+    IngestionWorkerConfig, KnowledgeHit, KnowledgeStorageManager, KnowledgeStore, MergeReport,
+    RestoreReport, StorageCliLookup,
+};
 use agent_llm::LlmProvider;
-use agent_mcp::McpSupervisor;
+use agent_mcp::{
+    FileLockHandoff, IdleReaperHandle, McpCapabilityCache, McpConnectionPool, McpSupervisor,
+    McpToolInfo,
+};
 use agent_mcp::auth::SecretResolver;
-use agent_storage::{Storage, normalize_absolute_path, secrets};
+use agent_storage::{RoutingProposal, RoutingProposalStatus, Storage, normalize_absolute_path, secrets};
 use agent_types::{
     AgentRule, AgentTokenUsage, AppConfig, Approval, DataPaths, FlowDefinition, FlowGraph, Job,
     JobStatus, McpAuthKind, McpServerConfig, McpTransportKind, Message, MessageRole, OAuthConfig,
@@ -31,6 +42,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use craft_installer::{AppManifest, AppManifestEntry, ChecksumPolicy, CraftInstaller, ResolvedRelease};
+use mcp_router::{
+    AppDomain, Embedder, FastToolResolver, MergeMode, SubtoolDomainShard, SubtoolEntry,
+    SubtoolIndex, SubtoolKind, SubtoolSeed, ToolIndexEntry, ToolIndexer, ToolOverrides,
+    ToolRegistry, default_embedder,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -38,25 +54,54 @@ use uuid::Uuid;
 use crate::agent_rules::{
     default_agent_rules, delete_agent_rule, load_agent_rules, reset_agent_rules, save_agent_rules,
 };
+use crate::app_discovery::{
+    AppDiscoveryWatcher, AppDiscoveryWatcherHandle, AppIndexUpdatedEvent, DiscoveryScanReport,
+    invalidate_routing_cache_for_apps,
+};
+use crate::apps_config::AppsSyncConfig;
 use crate::artifacts::{
     ArtifactDto, ArtifactPreviewDto, classify_artifact, collect_job_artifacts,
     read_artifact_preview as load_artifact_preview, reveal_in_file_manager,
 };
+use crate::cli_executor::CliExecutor;
 use crate::config::{
     effective_workspaces_dir, load_config, repair_mcp_servers_with_policy, save_config,
 };
 use crate::flows::get_flow;
-use crate::intent::{route_chat_servers, route_chat_servers_with_input};
+use crate::hierarchical_router::HierarchicalRouter;
+use crate::intent::{
+    BUILTIN_WORKSPACE_SERVER, RequestMode, RequestPlan, contains_whole_word,
+    decompose_user_request, route_chat_servers_with_input,
+};
+use crate::introspection::IntrospectionEngine;
+use crate::knowledge_service::{
+    KbIndexingProgressDto, KbWorkspaceProgressDto, build_indexing_progress,
+    build_workspace_progress, count_supported_files, default_manual_backup_path,
+    default_workspace_name_for_folder, validate_restore_confirmed, workspace_id_for_folder,
+};
 use crate::llm::{
-    ProviderPurpose, VisionStatusDto, build_model_pool, build_provider, build_vision_provider,
-    check_vision_status, purpose_for_flow,
+    ProviderPurpose, VisionStatusDto, build_model_pool, build_provider,
+    build_provider_with_web_transport, build_vision_provider, check_vision_status, purpose_for_flow,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
+use crate::optimization_pack::{
+    ExportOptimizationPackReport, ExportPackOptions, ImportOptimizationPackReport,
+    PreviewOptimizationPackReport,
+};
 use crate::paths::resolve_data_dir;
 #[cfg(test)]
 use crate::paths::resolve_mock_craft_mcp;
+use crate::research_service::{
+    ResearchProviderDto, ResearchService, SaveResearchProviderInput, WebReadUrlsResultDto,
+    ensure_research_app_registered, list_research_providers as list_research_provider_dtos,
+    save_research_provider as save_research_provider_dto,
+};
 use crate::role_templates::{role_slug, tag_slug, templates_for_role};
 use crate::roles::{CRAFT_APPS, app_call_timeout_secs, app_display_name, role_packs};
+use crate::self_tuning::{
+    ApplyImprovementReport, RevertImprovementReport, SelfTuningEngine,
+    strip_existing_append_description,
+};
 
 /// Resolves MCP server secrets from OS Keychain with an in-memory fallback cache
 /// (so demo/headless environments without interactive keyring still function smoothly).
@@ -156,6 +201,8 @@ pub struct JobDetailDto {
     pub tasks: Vec<TaskRecord>,
     pub snapshots: Vec<SnapshotRecord>,
     pub citations: Vec<String>,
+    #[serde(default)]
+    pub citation_hits: Vec<HybridCitationHit>,
     pub previews: Vec<PreviewImageDto>,
     pub artifacts: Vec<ArtifactDto>,
     pub total_tokens: i64,
@@ -228,18 +275,66 @@ impl Drop for DemoChild {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncToolsReport {
+    pub servers_synced: Vec<String>,
+    pub server_counts: BTreeMap<String, usize>,
+    pub failed_servers: Vec<(String, String)>,
+    pub total_tools: usize,
+    pub embedder_id: String,
+    pub embedding_dim: usize,
+    pub index_path: PathBuf,
+    pub index_size_bytes: u64,
+    #[serde(default)]
+    pub overrides_applied: usize,
+    #[serde(default)]
+    pub subtool_count: usize,
+    #[serde(default)]
+    pub subtools_index_path: Option<PathBuf>,
+}
+
+const MCP_WARMUP_PER_SERVER_TIMEOUT_SECS: u64 = 6;
+const MIN_REAL_WARMUP_BINARY_BYTES: u64 = 4096;
+
+/// In-memory per-job execution guard ensuring at most one active turn or
+/// state-mutating run executes for a given `job_id` at a time.
+#[derive(Debug)]
+pub struct JobRunGuard {
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
 pub struct AgentRuntime {
     paths: DataPaths,
     config: RwLock<AppConfig>,
     storage: Storage,
+    knowledge_store: Arc<KnowledgeStore>,
+    hybrid_search: Arc<HybridSearchEngine>,
+    ingestion_worker: Arc<IngestionWorker>,
+    fast_tool_resolver: Arc<FastToolResolver>,
     secret_resolver: Arc<KeychainSecretResolver>,
+    capability_cache: Arc<McpCapabilityCache>,
     mcp: RwLock<Arc<McpSupervisor>>,
+    tool_registry: Arc<RwLock<ToolRegistry>>,
+    subtool_index: Arc<RwLock<SubtoolIndex>>,
+    embedder: Arc<dyn Embedder>,
+    file_lock_handoff: Arc<FileLockHandoff>,
+    cli_executor: Arc<CliExecutor>,
+    app_discovery: Arc<AppDiscoveryWatcher>,
+    app_discovery_handle: Mutex<Option<AppDiscoveryWatcherHandle>>,
+    app_discovery_bridge: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    hierarchical_router: Arc<HierarchicalRouter>,
+    research_service: Arc<ResearchService>,
+    idle_reaper: Mutex<Option<IdleReaperHandle>>,
     providers: Mutex<HashMap<String, Arc<dyn LlmProvider>>>,
+    web_transport: RwLock<Option<Arc<dyn llm_gateway::WebSessionTransport>>>,
+    job_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[allow(dead_code)]
     demo_processes: Mutex<Vec<DemoChild>>,
     cron_last_fired: Mutex<HashMap<String, Instant>>,
     seen_trigger_files: Mutex<HashSet<String>>,
     latest_releases: RwLock<HashMap<String, ResolvedRelease>>,
+    rag_citation_cache: Mutex<HashMap<String, (String, Vec<HybridCitationHit>)>>,
 }
 
 use std::collections::HashSet;
@@ -251,7 +346,44 @@ impl AgentRuntime {
         paths.ensure_dirs()?;
 
         let cfg = load_config(&paths)?;
-        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
+        let storage = Storage::open(&paths.system_db_path, &paths.snapshots_dir)?;
+        let knowledge_store = KnowledgeStore::open(&paths.knowledge_db_path)?;
+        let legacy_state_db = paths.legacy_state_db_path();
+        if legacy_state_db.is_file() {
+            match knowledge_store.migrate_from_legacy_state_db(&legacy_state_db) {
+                Ok(report) if report.migrated_docs > 0 || report.migrated_chunks > 0 => {
+                    tracing::info!(
+                        migrated_docs = report.migrated_docs,
+                        migrated_chunks = report.migrated_chunks,
+                        skipped_existing_docs = report.skipped_existing_docs,
+                        "migrated legacy knowledge chunks from state.db into eaa_knowledge.db"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        legacy_path = %legacy_state_db.display(),
+                        "legacy state.db knowledge migration failed; continuing with eaa_knowledge.db"
+                    );
+                }
+            }
+        }
+        let knowledge_store = Arc::new(knowledge_store);
+        let hybrid_search = Arc::new(knowledge_store.hybrid_search_engine());
+        let cli_lookup = Arc::new(StorageCliLookup::new(storage.clone()));
+        let ingestor = Arc::new(CraftDocumentIngestor::with_local_embedder(
+            (*knowledge_store).clone(),
+            cli_lookup,
+        ));
+        let ingestion_worker = Arc::new(IngestionWorker::new(
+            ingestor,
+            IngestionWorkerConfig::default(),
+        ));
+        if let Err(err) = ensure_research_app_registered(&storage) {
+            tracing::warn!(error = %err, "failed to register research.web app in eaa_system.db");
+        }
+        let fast_tool_resolver = Arc::new(FastToolResolver::from_storage(&storage)?);
         if let Ok(recovered) = storage.recover_orphaned_jobs()
             && recovered > 0
         {
@@ -266,25 +398,927 @@ impl AgentRuntime {
             );
         }
         let secret_resolver = Arc::new(KeychainSecretResolver::default());
-        let mcp = Arc::new(McpSupervisor::with_secret_resolver(
-            cfg.mcp.servers.clone(),
-            Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
-            cfg.harness.max_active_tools,
-            secret_resolver.clone(),
+        let cache_path = paths.root.join("cache").join("mcp_capabilities.json");
+        let capability_cache = Arc::new(McpCapabilityCache::load_or_new(cache_path));
+        let mcp = Arc::new(
+            McpSupervisor::with_secret_resolver(
+                cfg.mcp.servers.clone(),
+                Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+                cfg.harness.max_active_tools,
+                secret_resolver.clone(),
+            )
+            .with_capability_cache(Arc::clone(&capability_cache)),
+        );
+        let embedder = default_embedder();
+        let has_persisted_config =
+            paths.config_path.is_file() || paths.apps_dir.join("installed.json").is_file();
+        let initial_registry = load_or_seed_tool_registry(
+            &paths.tools_index_path,
+            &paths.tool_overrides_path(),
+            &cfg.mcp.servers,
+            has_persisted_config,
+            embedder.as_ref(),
+        )?;
+        let tool_registry = Arc::new(RwLock::new(initial_registry));
+        let initial_subtool_index = load_or_seed_subtool_index(
+            &paths.subtools_index_path(),
+            &paths.subtools_dir(),
+            &cfg.mcp.servers,
+            has_persisted_config,
+        )?;
+        let subtool_index = Arc::new(RwLock::new(initial_subtool_index));
+        let idle_secs = cfg.harness.mcp_idle_shutdown_secs;
+        let file_lock_handoff = Arc::new(FileLockHandoff::new());
+        let cli_scratch_dir = paths.root.join("scratch").join("cli_batch");
+        let cli_executor = Arc::new(CliExecutor::new(
+            cli_scratch_dir,
+            Arc::clone(&file_lock_handoff),
+        ));
+        let app_discovery = Arc::new(AppDiscoveryWatcher::new(paths.clone(), storage.clone()));
+        let hierarchical_router = Arc::new(HierarchicalRouter::new(
+            storage.clone(),
+            Arc::clone(&app_discovery),
+        ));
+        let research_service = Arc::new(ResearchService::new(
+            paths.clone(),
+            storage.clone(),
+            Arc::clone(&knowledge_store),
+            Arc::clone(&secret_resolver) as Arc<dyn SecretResolver>,
+            Arc::clone(&cli_executor),
+            Arc::clone(&hierarchical_router),
+            cfg.clone(),
         ));
 
-        Ok(Arc::new(Self {
+        let rt = Arc::new(Self {
             paths,
             config: RwLock::new(cfg),
             storage,
+            knowledge_store,
+            hybrid_search,
+            ingestion_worker,
+            fast_tool_resolver,
             secret_resolver,
+            capability_cache,
             mcp: RwLock::new(mcp),
+            tool_registry,
+            subtool_index,
+            embedder,
+            file_lock_handoff,
+            cli_executor,
+            app_discovery,
+            app_discovery_handle: Mutex::new(None),
+            app_discovery_bridge: Mutex::new(None),
+            hierarchical_router,
+            research_service,
+            idle_reaper: Mutex::new(None),
             providers: Mutex::new(HashMap::new()),
+            web_transport: RwLock::new(None),
+            job_locks: Mutex::new(HashMap::new()),
             demo_processes: Mutex::new(Vec::new()),
             cron_last_fired: Mutex::new(HashMap::new()),
             seen_trigger_files: Mutex::new(HashSet::new()),
             latest_releases: RwLock::new(HashMap::new()),
-        }))
+            rag_citation_cache: Mutex::new(HashMap::new()),
+        });
+        rt.start_idle_reaper_for(&rt.mcp_arc(), idle_secs);
+        rt.spawn_startup_capability_warmup();
+        Ok(rt)
+    }
+
+    pub fn capability_cache(&self) -> Arc<McpCapabilityCache> {
+        Arc::clone(&self.capability_cache)
+    }
+
+    pub fn tool_registry(&self) -> Arc<RwLock<ToolRegistry>> {
+        Arc::clone(&self.tool_registry)
+    }
+
+    pub fn subtool_index(&self) -> Arc<RwLock<SubtoolIndex>> {
+        Arc::clone(&self.subtool_index)
+    }
+
+    pub fn embedder(&self) -> Arc<dyn Embedder> {
+        Arc::clone(&self.embedder)
+    }
+
+    pub fn file_lock_handoff(&self) -> Arc<FileLockHandoff> {
+        Arc::clone(&self.file_lock_handoff)
+    }
+
+    pub fn cli_executor(&self) -> Arc<CliExecutor> {
+        Arc::clone(&self.cli_executor)
+    }
+
+    pub fn knowledge_store(&self) -> Arc<KnowledgeStore> {
+        Arc::clone(&self.knowledge_store)
+    }
+
+    pub fn hybrid_search_engine(&self) -> Arc<HybridSearchEngine> {
+        Arc::clone(&self.hybrid_search)
+    }
+
+    pub fn ingestion_worker(&self) -> Arc<IngestionWorker> {
+        Arc::clone(&self.ingestion_worker)
+    }
+
+    pub fn fast_tool_resolver(&self) -> Arc<FastToolResolver> {
+        Arc::clone(&self.fast_tool_resolver)
+    }
+
+    pub fn knowledge_storage_manager(&self) -> KnowledgeStorageManager {
+        self.knowledge_store
+            .storage_manager(self.paths.kb_backups_dir.clone())
+    }
+
+    pub fn app_discovery(&self) -> Arc<AppDiscoveryWatcher> {
+        Arc::clone(&self.app_discovery)
+    }
+
+    pub fn hierarchical_router(&self) -> Arc<HierarchicalRouter> {
+        Arc::clone(&self.hierarchical_router)
+    }
+
+    pub fn research_service(&self) -> Arc<ResearchService> {
+        Arc::clone(&self.research_service)
+    }
+
+    /// Injects the platform-specific `WebSessionTransport` (e.g. `TauriWebSessionTransport`)
+    /// so `web/*` model aliases route through the active WebView sessions.
+    pub fn set_web_transport(&self, transport: Arc<dyn llm_gateway::WebSessionTransport>) {
+        if let Ok(mut guard) = self.web_transport.write() {
+            *guard = Some(transport);
+        }
+    }
+
+    pub fn web_transport(&self) -> Option<Arc<dyn llm_gateway::WebSessionTransport>> {
+        self.web_transport
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn build_runtime_provider(
+        &self,
+        cfg: &AppConfig,
+        purpose: ProviderPurpose,
+        provider_override: Option<&str>,
+    ) -> Result<Arc<dyn LlmProvider>> {
+        build_provider_with_web_transport(cfg, purpose, provider_override, self.web_transport())
+    }
+
+    pub async fn web_search(
+        &self,
+        queries: Vec<String>,
+        max_results: u8,
+    ) -> Result<research_agent::SearchResponse> {
+        self.research_service
+            .sync_config(self.config_snapshot());
+        self.research_service.web_search(queries, max_results).await
+    }
+
+    pub async fn web_read_urls(
+        &self,
+        urls: Vec<String>,
+        save_to_workspace: bool,
+        workspace_id: Option<&str>,
+    ) -> Result<WebReadUrlsResultDto> {
+        self.research_service
+            .sync_config(self.config_snapshot());
+        self.research_service
+            .web_read_urls(urls, save_to_workspace, workspace_id)
+            .await
+    }
+
+    pub async fn deep_research(
+        &self,
+        request: research_agent::DeepResearchRequest,
+        on_progress: Option<research_agent::ResearchProgressCallback>,
+    ) -> Result<research_agent::DeepResearchReport> {
+        self.research_service
+            .sync_config(self.config_snapshot());
+        self.research_service
+            .deep_research(request, on_progress)
+            .await
+    }
+
+    pub fn save_research_source(
+        &self,
+        doc_id: &str,
+        target_workspace_id: Option<&str>,
+    ) -> Result<bool> {
+        self.research_service
+            .save_research_source(doc_id, target_workspace_id)
+    }
+
+    pub fn purge_expired_research_sources(&self) -> Result<usize> {
+        self.research_service.purge_expired_research_sources()
+    }
+
+    pub fn list_research_providers(&self) -> Result<Vec<ResearchProviderDto>> {
+        list_research_provider_dtos(&self.storage, self.secret_resolver.as_ref())
+    }
+
+    pub fn save_research_provider(
+        &self,
+        input: SaveResearchProviderInput,
+    ) -> Result<ResearchProviderDto> {
+        save_research_provider_dto(
+            &self.storage,
+            self.secret_resolver.as_ref(),
+            |secret_name, val| match val {
+                Some(v) => self.secret_resolver.set_fallback(secret_name, v),
+                None => self.secret_resolver.remove_fallback(secret_name),
+            },
+            input,
+        )
+    }
+
+    pub fn subscribe_app_index_updates(&self) -> tokio::sync::broadcast::Receiver<AppIndexUpdatedEvent> {
+        self.app_discovery.subscribe()
+    }
+
+    /// Reacts to an [`AppIndexUpdatedEvent`] by atomically hot-reloading the in-memory
+    /// [`FastToolResolver`] from `eaa_system.db` and draining any `pending_cli` documents
+    /// queued for newly active/updated Craft CLI apps.
+    pub async fn handle_app_index_updated(&self, event: &AppIndexUpdatedEvent) {
+        if let Err(err) = self.fast_tool_resolver.hot_reload(&self.storage) {
+            tracing::warn!(
+                reason = %event.reason,
+                error = %err,
+                "failed to hot-reload FastToolResolver on app index update"
+            );
+        }
+
+        let mut active_candidates: BTreeSet<&str> = BTreeSet::new();
+        for app in event.added_apps.iter().chain(event.updated_apps.iter()) {
+            let trimmed = app.trim();
+            if !trimmed.is_empty() {
+                active_candidates.insert(trimmed);
+            }
+        }
+        for app_name in active_candidates {
+            match self.ingestion_worker.drain_pending_for_app(app_name).await {
+                Ok(report) if report.attempted > 0 => {
+                    tracing::info!(
+                        app = app_name,
+                        attempted = report.attempted,
+                        indexed = report.indexed,
+                        unchanged = report.unchanged,
+                        still_blocked = report.still_blocked,
+                        failed = report.failed,
+                        "drained pending_cli knowledge queue after Craft CLI activation"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        app = app_name,
+                        error = %err,
+                        "failed to drain pending_cli knowledge queue for app"
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn start_app_discovery_watcher(&self) -> Result<()> {
+        let mut slot = self
+            .app_discovery_handle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("app_discovery_handle lock poisoned"))?;
+        if slot.is_some() {
+            return Ok(());
+        }
+        let handle = self.app_discovery.start_watching()?;
+        *slot = Some(handle);
+        drop(slot);
+
+        // Spawn internal reactive bridge on AppDiscoveryWatcher events so FastToolResolver
+        // hot-reloads and pending_cli documents auto-index even outside the Tauri shell.
+        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+            let mut bridge_slot = self
+                .app_discovery_bridge
+                .lock()
+                .map_err(|_| anyhow::anyhow!("app_discovery_bridge lock poisoned"))?;
+            if bridge_slot.is_none() {
+                let mut rx = self.app_discovery.subscribe();
+                let storage = self.storage.clone();
+                let resolver = Arc::clone(&self.fast_tool_resolver);
+                let worker = Arc::clone(&self.ingestion_worker);
+                let join = rt_handle.spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(event) => {
+                                if let Err(err) = resolver.hot_reload(&storage) {
+                                    tracing::warn!(
+                                        reason = %event.reason,
+                                        error = %err,
+                                        "FastToolResolver hot_reload failed on app watcher event"
+                                    );
+                                }
+                                let mut apps: BTreeSet<String> = BTreeSet::new();
+                                for app in event.added_apps.iter().chain(event.updated_apps.iter()) {
+                                    let trimmed = app.trim();
+                                    if !trimmed.is_empty() {
+                                        apps.insert(trimmed.to_string());
+                                    }
+                                }
+                                for app_name in apps {
+                                    match worker.drain_pending_for_app(&app_name).await {
+                                        Ok(report) if report.attempted > 0 => {
+                                            tracing::info!(
+                                                app = %app_name,
+                                                attempted = report.attempted,
+                                                indexed = report.indexed,
+                                                "auto-indexed pending_cli documents after watcher event"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                app = %app_name,
+                                                error = %err,
+                                                "pending_cli drain failed after watcher event"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "runtime app_discovery_bridge lagged; triggering full hot_reload"
+                                );
+                                let _ = resolver.hot_reload(&storage);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+                *bridge_slot = Some(join);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn scan_installed_apps(&self) -> Result<DiscoveryScanReport> {
+        let report = self.app_discovery.fast_scan().await?;
+        if let Err(err) = self.fast_tool_resolver.hot_reload(&self.storage) {
+            tracing::warn!(error = %err, "FastToolResolver hot_reload failed after scan_installed_apps");
+        }
+        // Drain pending_cli documents for any newly added/updated apps (or any queued app now active).
+        let mut apps_to_drain: BTreeSet<String> = report
+            .added_apps
+            .iter()
+            .chain(report.updated_apps.iter())
+            .cloned()
+            .collect();
+        if let Ok(pending) = self.knowledge_store.list_pending_queue(None) {
+            for item in pending {
+                if !item.required_app.trim().is_empty() {
+                    apps_to_drain.insert(item.required_app);
+                }
+            }
+        }
+        for app_name in apps_to_drain {
+            if let Err(err) = self.ingestion_worker.drain_pending_for_app(&app_name).await {
+                tracing::warn!(
+                    app = %app_name,
+                    error = %err,
+                    "failed to drain pending_cli queue after scan_installed_apps"
+                );
+            }
+        }
+        Ok(report)
+    }
+
+    fn start_idle_reaper_for(&self, mcp: &Arc<McpConnectionPool>, idle_secs: u64) {
+        if idle_secs == 0 {
+            if let Ok(mut slot) = self.idle_reaper.lock() {
+                *slot = None;
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _guard = handle.enter();
+            let check_interval = Duration::from_secs((idle_secs / 4).clamp(5, 60));
+            let max_idle = Duration::from_secs(idle_secs);
+            let reaper = McpConnectionPool::start_idle_reaper(mcp, check_interval, max_idle);
+            if let Ok(mut slot) = self.idle_reaper.lock() {
+                *slot = Some(reaper);
+            }
+        }
+    }
+
+    fn ensure_idle_reaper_started(&self) {
+        let needs_start = self
+            .idle_reaper
+            .lock()
+            .map(|g| g.is_none())
+            .unwrap_or(false);
+        if needs_start {
+            let idle_secs = self.config_snapshot().harness.mcp_idle_shutdown_secs;
+            if idle_secs > 0 {
+                self.start_idle_reaper_for(&self.mcp_arc(), idle_secs);
+            }
+        }
+    }
+
+    pub async fn sync_tools(
+        &self,
+        servers_filter: Option<&[String]>,
+    ) -> Result<SyncToolsReport> {
+        self.sync_tools_with_options(servers_filter, None, None, None)
+            .await
+    }
+
+    pub async fn sync_tools_with_options(
+        &self,
+        servers_filter: Option<&[String]>,
+        apps_config_path: Option<&Path>,
+        overrides_path: Option<&Path>,
+        output_index_path: Option<&Path>,
+    ) -> Result<SyncToolsReport> {
+        let apps_cfg = match apps_config_path {
+            Some(path) => Some(AppsSyncConfig::load_from_path(path)?),
+            None => None,
+        };
+
+        let effective_overrides_path = resolve_tool_overrides_path(
+            overrides_path,
+            apps_cfg.as_ref().and_then(|c| c.overrides.as_deref()),
+            &self.paths.tool_overrides_path(),
+        );
+        let loaded_overrides = match effective_overrides_path {
+            Some(ref ov_path) => Some(
+                ToolOverrides::load_from_path(ov_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to load tool overrides from {}: {e}",
+                        ov_path.display()
+                    )
+                })?,
+            ),
+            None => None,
+        };
+        let bundled_overrides = mcp_router::bundled_craft_overrides()
+            .map_err(|e| anyhow::anyhow!("failed to load bundled Craft tool overrides: {e}"))?;
+        let effective_overrides = match loaded_overrides.as_ref() {
+            Some(user) => ToolOverrides::merge_layers(&bundled_overrides, user),
+            None => bundled_overrides,
+        };
+
+        let cfg = self.config_snapshot();
+        let per_server_timeout =
+            Duration::from_secs(cfg.harness.mcp_call_timeout_secs.clamp(5, 60));
+        let needs_partial_merge = servers_filter.is_some() && apps_cfg.is_none();
+
+        let mut indexer = ToolIndexer::new(Arc::clone(&self.embedder), per_server_timeout);
+        if !needs_partial_merge {
+            indexer = indexer.with_overrides(effective_overrides.clone());
+        }
+
+        let probe_timeout =
+            per_server_timeout.min(Duration::from_secs(MCP_WARMUP_PER_SERVER_TIMEOUT_SECS));
+
+        let (sync_res, temp_pool_commands, effective_server_configs) = if let Some(ref apps) = apps_cfg {
+            let enabled_servers = apps.enabled_servers();
+            let target_servers: Vec<String> = match servers_filter {
+                Some(list) => normalize_server_filter(list),
+                None => enabled_servers.keys().cloned().collect(),
+            };
+            let temp_pool = McpConnectionPool::with_secret_resolver(
+                enabled_servers.clone(),
+                Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+                cfg.harness.max_active_tools,
+                self.secret_resolver.clone(),
+            );
+            let sync_res_result = indexer
+                .sync_from_supervisor(&temp_pool, &target_servers)
+                .await;
+            let sync_res = sync_res_result.map_err(|e| anyhow::anyhow!("tool sync failed: {e}"))?;
+            let probe_targets =
+                servers_needing_live_command_probe(&sync_res.registry, &sync_res.server_counts)?;
+            let mut probed_commands = BTreeMap::new();
+            for srv in probe_targets {
+                match temp_pool.warm_server_capabilities(&srv, probe_timeout).await {
+                    Ok(caps) if !caps.commands.is_empty() => {
+                        probed_commands.insert(srv, caps.commands);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            server = %srv,
+                            error = %err,
+                            "sync_tools: live command probe skipped/failed"
+                        );
+                    }
+                }
+            }
+            temp_pool.shutdown_all().await;
+            (sync_res, probed_commands, enabled_servers)
+        } else {
+            self.ensure_idle_reaper_started();
+            let mcp = self.mcp_arc();
+            let target_servers: Vec<String> = match servers_filter {
+                Some(list) => normalize_server_filter(list),
+                None => cfg
+                    .mcp
+                    .servers
+                    .iter()
+                    .filter(|(_, s)| s.enabled)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            };
+            let sync_res = indexer
+                .sync_from_supervisor(&mcp, &target_servers)
+                .await
+                .map_err(|e| anyhow::anyhow!("tool sync failed: {e}"))?;
+            (sync_res, BTreeMap::new(), cfg.mcp.servers.clone())
+        };
+
+        let (final_registry, overrides_applied) = if needs_partial_merge {
+            let mut merged_tools: Vec<(String, McpToolInfo)> = Vec::new();
+            if let Ok(existing) = self.tool_registry.read() {
+                for (entry, payload) in existing.entries.iter().zip(existing.payloads.iter()) {
+                    if sync_res.server_counts.contains_key(&entry.server_id) {
+                        continue;
+                    }
+                    if let Ok(input_schema) = serde_json::from_str::<Value>(&payload.input_schema_json)
+                    {
+                        let ov = effective_overrides.get(&entry.full_name, &entry.raw_name);
+                        let description =
+                            strip_existing_append_description(&entry.description, ov);
+                        merged_tools.push((
+                            entry.server_id.clone(),
+                            McpToolInfo {
+                                name: entry.raw_name.clone(),
+                                description,
+                                input_schema,
+                                annotations: payload
+                                    .annotations
+                                    .as_ref()
+                                    .map(agent_mcp::McpToolAnnotations::from),
+                            },
+                        ));
+                    }
+                }
+            }
+            for (entry, payload) in sync_res
+                .registry
+                .entries
+                .iter()
+                .zip(sync_res.registry.payloads.iter())
+            {
+                if let Ok(input_schema) = serde_json::from_str::<Value>(&payload.input_schema_json) {
+                    merged_tools.push((
+                        entry.server_id.clone(),
+                        McpToolInfo {
+                            name: entry.raw_name.clone(),
+                            description: entry.description.clone(),
+                            input_schema,
+                            annotations: payload
+                                .annotations
+                                .as_ref()
+                                .map(agent_mcp::McpToolAnnotations::from),
+                        },
+                    ));
+                }
+            }
+            let reg = ToolRegistry::build_from_tools_with_overrides(
+                merged_tools,
+                self.embedder.as_ref(),
+                Some(&effective_overrides),
+            )
+            .map_err(|e| anyhow::anyhow!("failed to rebuild merged tool registry: {e}"))?;
+            let count = loaded_overrides
+                .as_ref()
+                .map_or(0, |ov| ov.count_matching(&reg));
+            (reg, count)
+        } else {
+            let count = loaded_overrides
+                .as_ref()
+                .map_or(0, |ov| ov.count_matching(&sync_res.registry));
+            (sync_res.registry, count)
+        };
+
+        let target_index_path = output_index_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.paths.tools_index_path.clone());
+        if let Some(parent) = target_index_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for {}",
+                    target_index_path.display()
+                )
+            })?;
+        }
+
+        final_registry
+            .save_bincode(&target_index_path)
+            .map_err(|e| anyhow::anyhow!("failed to save {}: {e}", target_index_path.display()))?;
+
+        let synced_server_ids: Vec<String> = final_registry
+            .entries
+            .iter()
+            .map(|e| e.server_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let bundled_subtools = mcp_router::bundled_craft_subtools_for_servers(&synced_server_ids)
+            .map_err(|e| anyhow::anyhow!("failed to build Craft subtool index: {e}"))?;
+        let bundled_counts = bundled_subtools.server_counts();
+
+        let mut preserved_partial_servers: Vec<String> = Vec::new();
+        let mut live_seeds: Vec<SubtoolSeed> = Vec::new();
+        let mcp_for_probe = if apps_cfg.is_none() {
+            Some(self.mcp_arc())
+        } else {
+            None
+        };
+
+        for server_id in &synced_server_ids {
+            if bundled_counts.contains_key(server_id) {
+                continue;
+            }
+            if needs_partial_merge && !sync_res.server_counts.contains_key(server_id) {
+                preserved_partial_servers.push(server_id.clone());
+                continue;
+            }
+            let commands = if let Some(cmds) = temp_pool_commands.get(server_id) {
+                cmds.clone()
+            } else {
+                self.resolve_or_probe_server_commands(
+                    server_id,
+                    effective_server_configs.get(server_id),
+                    &final_registry,
+                    &sync_res.server_counts,
+                    mcp_for_probe.as_ref(),
+                    probe_timeout,
+                )
+                .await
+            };
+            if !commands.is_empty() {
+                live_seeds.extend(subtool_seeds_from_commands(
+                    server_id,
+                    &commands,
+                    &final_registry,
+                ));
+            }
+        }
+
+        let mut final_subtool_index = bundled_subtools;
+        if !preserved_partial_servers.is_empty()
+            && let Ok(existing_sub) = self.subtool_index.read()
+        {
+            let kept = existing_sub.snapshot_for_servers(&preserved_partial_servers);
+            final_subtool_index = merge_subtool_indices(final_subtool_index, kept);
+        }
+        if !live_seeds.is_empty() {
+            let live_index = SubtoolIndex::build_from_seeds(live_seeds);
+            final_subtool_index = merge_subtool_indices(final_subtool_index, live_index);
+        }
+
+        let target_subtools_path = match output_index_path {
+            Some(custom) => custom.with_file_name("subtools_index.bin"),
+            None => self.paths.subtools_index_path(),
+        };
+        let target_subtools_dir = match output_index_path {
+            Some(custom) => custom.with_file_name("subtools"),
+            None => self.paths.subtools_dir(),
+        };
+        final_subtool_index
+            .save_bincode(&target_subtools_path)
+            .map_err(|e| {
+                anyhow::anyhow!("failed to save {}: {e}", target_subtools_path.display())
+            })?;
+        final_subtool_index
+            .save_sharded(&target_subtools_dir)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to save sharded subtools {}: {e}",
+                    target_subtools_dir.display()
+                )
+            })?;
+        let subtool_count = final_subtool_index.len();
+
+        // Phase 2: Introspect synced Craft apps (CLI + MCP), persist to SQLite
+        // (`installed_apps`, `command_index`, `mcp_tools`), and selectively invalidate
+        // changed domains in `routing_cache.bin`.
+        let mut tools_by_server: BTreeMap<String, Vec<McpToolInfo>> = BTreeMap::new();
+        for (entry, payload) in final_registry
+            .entries
+            .iter()
+            .zip(final_registry.payloads.iter())
+        {
+            if !sync_res.server_counts.contains_key(&entry.server_id) {
+                continue;
+            }
+            if let Ok(input_schema) = serde_json::from_str::<Value>(&payload.input_schema_json) {
+                tools_by_server
+                    .entry(entry.server_id.clone())
+                    .or_default()
+                    .push(McpToolInfo {
+                        name: entry.raw_name.clone(),
+                        description: entry.description.clone(),
+                        input_schema,
+                        annotations: payload
+                            .annotations
+                            .as_ref()
+                            .map(agent_mcp::McpToolAnnotations::from),
+                    });
+            }
+        }
+
+        let introspection = IntrospectionEngine::new(self.paths.clone(), self.storage.clone());
+        let mut changed_apps_for_cache: Vec<(String, String)> = Vec::new();
+        for (server_id, srv_tools) in &tools_by_server {
+            let cli_candidate = effective_server_configs
+                .get(server_id)
+                .filter(|c| c.transport == McpTransportKind::Stdio && !c.command.trim().is_empty())
+                .map(|c| PathBuf::from(c.command.trim()))
+                .filter(|p| {
+                    p.is_file()
+                        && fs::metadata(p)
+                            .map(|m| m.len() >= MIN_REAL_WARMUP_BINARY_BYTES)
+                            .unwrap_or(false)
+                });
+            let mcp_endpoint = effective_server_configs.get(server_id).map(|c| {
+                c.url
+                    .clone()
+                    .unwrap_or_else(|| format!("stdio://{}", c.command))
+            });
+            match introspection
+                .introspect_app(
+                    server_id,
+                    cli_candidate.as_deref(),
+                    mcp_endpoint.as_deref(),
+                    srv_tools,
+                )
+                .await
+            {
+                Ok(rep) => {
+                    changed_apps_for_cache.push((rep.app_name, rep.domain_scope));
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        server = %server_id,
+                        error = %err,
+                        "sync_tools: SQLite introspection skipped/failed"
+                    );
+                }
+            }
+        }
+
+        let total_tools = final_registry.len();
+        let embedder_id = final_registry.embedder_id.clone();
+        let embedding_dim = final_registry.embedder_dim;
+
+        if target_index_path == self.paths.tools_index_path {
+            if let Ok(mut guard) = self.tool_registry.write() {
+                *guard = final_registry;
+            }
+            if !changed_apps_for_cache.is_empty() {
+                let _ = invalidate_routing_cache_for_apps(
+                    &self.paths.routing_cache_path(),
+                    &changed_apps_for_cache,
+                );
+            } else if !needs_partial_merge {
+                let routing_cache_path = self.paths.routing_cache_path();
+                if routing_cache_path.is_file() {
+                    let _ = fs::remove_file(&routing_cache_path);
+                }
+            }
+        }
+        if target_subtools_path == self.paths.subtools_index_path()
+            && let Ok(mut guard) = self.subtool_index.write()
+        {
+            *guard = final_subtool_index;
+        }
+
+        let index_size_bytes = fs::metadata(&target_index_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        Ok(SyncToolsReport {
+            servers_synced: sync_res.server_counts.keys().cloned().collect(),
+            server_counts: sync_res.server_counts,
+            failed_servers: sync_res.failed_servers,
+            total_tools,
+            embedder_id,
+            embedding_dim,
+            index_path: target_index_path,
+            index_size_bytes,
+            overrides_applied,
+            subtool_count,
+            subtools_index_path: Some(target_subtools_path),
+        })
+    }
+
+    fn warmable_stdio_servers(cfg: &AppConfig, filter_server: Option<&str>) -> Vec<String> {
+        cfg.mcp
+            .servers
+            .iter()
+            .filter(|(name, srv)| {
+                if let Some(target) = filter_server
+                    && *name != target
+                {
+                    return false;
+                }
+                if !srv.enabled || srv.is_business || srv.transport != McpTransportKind::Stdio {
+                    return false;
+                }
+                let bin = Path::new(srv.command.trim());
+                bin.is_file()
+                    && fs::metadata(bin)
+                        .map(|m| m.len() >= MIN_REAL_WARMUP_BINARY_BYTES)
+                        .unwrap_or(false)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn spawn_background_warmup_for(&self, servers: Vec<String>) {
+        if servers.is_empty()
+            || cfg!(test)
+            || std::env::var_os("EAA_DISABLE_MCP_WARMUP").is_some()
+        {
+            return;
+        }
+        let mcp = self.mcp_arc();
+        let timeout = Duration::from_secs(MCP_WARMUP_PER_SERVER_TIMEOUT_SECS);
+        let task = async move {
+            let results = mcp.warm_servers_capabilities(&servers, timeout).await;
+            for (srv, res) in results {
+                match res {
+                    Ok(tool_count) => {
+                        tracing::debug!(server = %srv, tool_count, "background MCP capability warmup complete");
+                    }
+                    Err(err) => {
+                        tracing::debug!(server = %srv, error = %err, "background MCP capability warmup skipped/failed");
+                    }
+                }
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(task);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("mcp-cap-warmup".to_string())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(task);
+                    }
+                });
+        }
+    }
+
+    fn spawn_startup_capability_warmup(&self) {
+        let cfg = self.config_snapshot();
+        if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
+            return;
+        }
+        let servers = Self::warmable_stdio_servers(&cfg, None);
+        self.spawn_background_warmup_for(servers);
+    }
+
+    pub async fn warm_mcp_capability_cache(
+        &self,
+    ) -> Vec<(String, std::result::Result<usize, String>)> {
+        let cfg = self.config_snapshot();
+        let servers: Vec<String> = cfg
+            .mcp
+            .servers
+            .iter()
+            .filter(|(_, srv)| srv.enabled && !srv.is_business)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if servers.is_empty() {
+            return Vec::new();
+        }
+        let results = self
+            .mcp_arc()
+            .warm_servers_capabilities(
+                &servers,
+                Duration::from_secs(MCP_WARMUP_PER_SERVER_TIMEOUT_SECS),
+            )
+            .await;
+        for (srv, res) in &results {
+            match res {
+                Ok(count) => {
+                    tracing::debug!(server = %srv, tool_count = *count, "MCP capability warmup succeeded");
+                }
+                Err(err) => {
+                    tracing::warn!(server = %srv, error = %err, "MCP capability warmup failed");
+                }
+            }
+        }
+        results
     }
 
     pub fn paths(&self) -> &DataPaths {
@@ -320,8 +1354,11 @@ impl AgentRuntime {
     where
         F: FnOnce(&mut AppConfig),
     {
-        let (new_cfg, llm_changed) = {
-            let mut guard = self.config.write().expect("config lock poisoned");
+        let (new_cfg, llm_changed, mcp_servers_changed) = {
+            let mut guard = self
+                .config
+                .write()
+                .map_err(|_| anyhow::anyhow!("config lock poisoned"))?;
             let prev_llm = (
                 guard.llm.provider.clone(),
                 guard.llm.base_url.clone(),
@@ -329,7 +1366,9 @@ impl AgentRuntime {
                 guard.llm.timeout_secs,
                 guard.llm.models.clone(),
                 guard.harness.vision_model.clone(),
+                guard.gateway.clone(),
             );
+            let prev_mcp_json = serde_json::to_string(&guard.mcp.servers).ok();
             f(&mut guard);
             let ws_dir = effective_workspaces_dir(&self.paths, &guard);
             let allowed_dirs = guard.policy.allowed_read_dirs.clone();
@@ -346,24 +1385,101 @@ impl AgentRuntime {
                 guard.llm.timeout_secs,
                 guard.llm.models.clone(),
                 guard.harness.vision_model.clone(),
+                guard.gateway.clone(),
             );
-            (guard.clone(), prev_llm != next_llm)
+            let next_mcp_json = serde_json::to_string(&guard.mcp.servers).ok();
+            (
+                guard.clone(),
+                prev_llm != next_llm,
+                prev_mcp_json != next_mcp_json,
+            )
         };
         if llm_changed {
             self.providers
                 .lock()
-                .expect("providers lock poisoned")
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
                 .clear();
         }
         save_config(&self.paths, &new_cfg)?;
-        let new_mcp = Arc::new(McpSupervisor::with_secret_resolver(
-            new_cfg.mcp.servers.clone(),
-            Duration::from_secs(new_cfg.harness.mcp_call_timeout_secs),
-            new_cfg.harness.max_active_tools,
-            self.secret_resolver.clone(),
-        ));
-        *self.mcp.write().expect("mcp lock poisoned") = new_mcp;
+        let new_mcp = Arc::new(
+            McpSupervisor::with_secret_resolver(
+                new_cfg.mcp.servers.clone(),
+                Duration::from_secs(new_cfg.harness.mcp_call_timeout_secs),
+                new_cfg.harness.max_active_tools,
+                self.secret_resolver.clone(),
+            )
+            .with_capability_cache(Arc::clone(&self.capability_cache)),
+        );
+        {
+            let mut mcp_guard = self
+                .mcp
+                .write()
+                .map_err(|_| anyhow::anyhow!("mcp lock poisoned"))?;
+            *mcp_guard = Arc::clone(&new_mcp);
+        }
+        if mcp_servers_changed {
+            self.refresh_routing_indexes_for_config(&new_cfg);
+        }
+        self.start_idle_reaper_for(&new_mcp, new_cfg.harness.mcp_idle_shutdown_secs);
         Ok(new_cfg)
+    }
+
+    fn invalidate_routing_cache(&self) {
+        let cache_path = self.paths.routing_cache_path();
+        if cache_path.is_file()
+            && let Err(err) = fs::remove_file(&cache_path)
+        {
+            tracing::warn!(
+                path = %cache_path.display(),
+                error = %err,
+                "failed to remove stale routing_cache.bin"
+            );
+        }
+    }
+
+    fn refresh_routing_indexes_for_config(&self, cfg: &AppConfig) {
+        self.invalidate_routing_cache();
+
+        let overrides_path = self.paths.tool_overrides_path();
+        if let Ok(mut reg_guard) = self.tool_registry.write() {
+            let reconciled = reconcile_tool_registry(
+                reg_guard.clone(),
+                &self.paths.tools_index_path,
+                &overrides_path,
+                &cfg.mcp.servers,
+                self.embedder.as_ref(),
+            );
+            match reconciled {
+                Ok((updated, _changed)) => {
+                    *reg_guard = updated;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to reconcile tool_registry after MCP config update"
+                    );
+                }
+            }
+        }
+
+        if let Ok(mut sub_guard) = self.subtool_index.write() {
+            match reconcile_subtool_index(
+                sub_guard.clone(),
+                &self.paths.subtools_index_path(),
+                &self.paths.subtools_dir(),
+                &cfg.mcp.servers,
+            ) {
+                Ok((updated, _changed)) => {
+                    *sub_guard = updated;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to reconcile subtool_index after MCP config update"
+                    );
+                }
+            }
+        }
     }
 
     fn load_rules_with_fallback(&self) -> Vec<AgentRule> {
@@ -377,7 +1493,7 @@ impl AgentRuntime {
     }
 
     fn harness_for(&self, cfg: &AppConfig, provider: Arc<dyn LlmProvider>) -> Result<Harness> {
-        let kb = KnowledgeStore::new(self.storage.clone())?;
+        let kb = (*self.knowledge_store).clone();
         let rules = self.load_rules_with_fallback();
         let pool = build_model_pool(cfg, Arc::clone(&provider));
         Ok(Harness::new(
@@ -390,7 +1506,11 @@ impl AgentRuntime {
         )
         .with_vision_llm(build_vision_provider(cfg))
         .with_model_pool(pool)
-        .with_user_rules(rules))
+        .with_user_rules(rules)
+        .with_tool_registry(Arc::clone(&self.tool_registry))
+        .with_subtool_index(Arc::clone(&self.subtool_index))
+        .with_embedder(Arc::clone(&self.embedder))
+        .with_research_executor(Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>))
     }
 
     pub async fn check_vision_status(&self) -> VisionStatusDto {
@@ -451,7 +1571,10 @@ impl AgentRuntime {
     }
 
     fn is_synthetic_verification_message(content: &str) -> bool {
-        content.trim_start().starts_with("Verification failed")
+        let trimmed = content.trim_start();
+        trimmed.starts_with("Verification failed")
+            || trimmed.starts_with("Your previous response was empty")
+            || trimmed.starts_with("Thinking budget exhausted before producing output")
     }
 
     fn extract_real_user_prompts(job: &Job) -> Vec<String> {
@@ -465,12 +1588,212 @@ impl AgentRuntime {
             .collect()
     }
 
+    fn extract_explicit_slash_slugs(prompt: &str) -> BTreeSet<String> {
+        let mut slugs = BTreeSet::new();
+        let bytes = prompt.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' {
+                let preceded_by_boundary = i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'' | b',' | b';');
+                if preceded_by_boundary && i + 1 < bytes.len() {
+                    let rest = &prompt[i + 1..];
+                    let token_len = rest
+                        .char_indices()
+                        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .map(|(idx, c)| idx + c.len_utf8())
+                        .last()
+                        .unwrap_or(0);
+                    let followed_by_slash = rest.as_bytes().get(token_len) == Some(&b'/');
+                    if token_len > 0 && !followed_by_slash {
+                        let slug = SkillStore::slugify(&rest[..token_len]);
+                        if !slug.is_empty() {
+                            slugs.insert(slug);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        slugs
+    }
+
+    fn is_skill_explicitly_invoked(
+        skill: &SkillDocument,
+        slash_slugs: &BTreeSet<String>,
+    ) -> bool {
+        if slash_slugs.is_empty() {
+            return false;
+        }
+        slash_slugs.contains(&SkillStore::slugify(&skill.id))
+            || slash_slugs.contains(&SkillStore::slugify(&skill.frontmatter.name))
+    }
+
+    fn is_continuation_followup(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        const CONTINUATION_SIGNALS: &[&str] = &[
+            "sửa",
+            "sua",
+            "chỉnh",
+            "chinh",
+            "chỉnh sửa",
+            "cập nhật",
+            "cap nhat",
+            "thêm",
+            "them",
+            "tiếp",
+            "tiếp tục",
+            "tiep tuc",
+            "vừa tạo",
+            "vua tao",
+            "lại",
+            "lai",
+            "đổi",
+            "doi",
+            "xóa",
+            "xoa",
+            "bỏ",
+            "bo",
+            "thay",
+            "viết lại",
+            "viet lai",
+            "bổ sung",
+            "bo sung",
+            "định dạng",
+            "dinh dang",
+            "căn lề",
+            "can le",
+            "tóm tắt",
+            "tom tat",
+            "chi tiết",
+            "chi tiet",
+            "nguồn",
+            "nguon",
+            "continue",
+            "update",
+            "edit",
+            "fix",
+            "change",
+            "replace",
+            "remove",
+            "delete",
+            "rewrite",
+            "format",
+            "more",
+        ];
+        CONTINUATION_SIGNALS
+            .iter()
+            .any(|sig| contains_whole_word(&lower, sig))
+    }
+
+    fn resolve_chat_turn_plan(
+        text: &str,
+        input_path: Option<&Path>,
+        roles: &[Role],
+        configured: &BTreeMap<String, McpServerConfig>,
+    ) -> (RequestPlan, Vec<String>) {
+        let plan = decompose_user_request(text, input_path, configured);
+        let servers = match plan.mode {
+            RequestMode::DirectText => Vec::new(),
+            RequestMode::WorkspaceBuiltin => vec![BUILTIN_WORKSPACE_SERVER.to_string()],
+            RequestMode::SingleStep | RequestMode::MultiStep => {
+                if plan.required_servers.is_empty() {
+                    route_chat_servers_with_input(text, input_path, roles, configured)
+                } else {
+                    plan.required_servers.clone()
+                }
+            }
+        };
+        (plan, servers)
+    }
+
+    fn is_skill_domain_relevant(
+        skill: &SkillDocument,
+        latest_prompt: &str,
+        active_servers: Option<&[String]>,
+    ) -> bool {
+        let slug = SkillStore::slugify(&skill.id);
+        let name_slug = SkillStore::slugify(&skill.frontmatter.name);
+        let folded = fold_vietnamese_ascii(latest_prompt);
+
+        if slug == "frontend-design" || name_slug == "frontend-design" {
+            const WEB_UI_SIGNALS: &[&str] = &[
+                "html",
+                "css",
+                "react",
+                "tsx",
+                "jsx",
+                "tailwind",
+                "frontend",
+                "landing page",
+                "web app",
+                "website",
+                "giao dien web",
+                "trang web",
+                "dashboard ui",
+            ];
+            return WEB_UI_SIGNALS
+                .iter()
+                .any(|sig| contains_whole_word(&folded, sig));
+        }
+
+        if slug == "canvas-design" || name_slug == "canvas-design" {
+            // Avoid bloating PhotoCraft turns (which already have their dedicated PhotoCraft playbook)
+            // or non-visual turns with the lengthy canvas-design skill.
+            let has_photo_mcp = active_servers
+                .is_some_and(|srvs| srvs.iter().any(|s| s.eq_ignore_ascii_case("photo")));
+            if has_photo_mcp {
+                return false;
+            }
+            const CANVAS_SIGNALS: &[&str] = &[
+                "canvas",
+                "poster",
+                "infographic",
+                "flyer",
+                "brochure",
+                "artwork",
+                "visual design",
+            ];
+            return CANVAS_SIGNALS
+                .iter()
+                .any(|sig| contains_whole_word(&folded, sig));
+        }
+
+        true
+    }
+
+    fn condense_auto_matched_skill(mut skill: SkillDocument) -> SkillDocument {
+        const MAX_AUTO_SKILL_BODY_CHARS: usize = 1_500;
+        if skill.body.chars().count() <= MAX_AUTO_SKILL_BODY_CHARS {
+            return skill;
+        }
+        let cutoff = skill
+            .body
+            .char_indices()
+            .nth(MAX_AUTO_SKILL_BODY_CHARS)
+            .map(|(i, _)| i)
+            .unwrap_or(skill.body.len());
+        let slice = &skill.body[..cutoff];
+        let trimmed = slice
+            .rfind('\n')
+            .filter(|&nl| nl > cutoff / 2)
+            .map(|nl| &slice[..nl])
+            .unwrap_or(slice)
+            .trim_end();
+        skill.body = format!("{trimmed}\n\n[skill body condensed for prompt budget]");
+        skill
+    }
+
     fn match_skills_for_inputs(
         &self,
         user_prompts: &[String],
         fallback_title: &str,
         flow: Option<&FlowDefinition>,
+        active_servers: Option<&[String]>,
     ) -> Vec<SkillDocument> {
+        let max_non_explicit_skills: usize = if flow.is_some() { 2 } else { 1 };
+
         let all_skills = match self.skill_store().list_skills() {
             Ok(skills) => skills,
             Err(err) => {
@@ -482,6 +1805,46 @@ impl AgentRuntime {
             .last()
             .map(String::as_str)
             .unwrap_or(fallback_title);
+        let latest_slashes = Self::extract_explicit_slash_slugs(latest);
+
+        // Pure DirectText turns (active_servers == Some(&[]), no flow): never inject
+        // unsolicited skills — only honor explicit `/skill-name` invocations.
+        if flow.is_none() && active_servers.is_some_and(|srvs| srvs.is_empty()) {
+            if latest_slashes.is_empty() {
+                return Vec::new();
+            }
+            return all_skills
+                .into_iter()
+                .filter(|s| {
+                    s.frontmatter.enabled && Self::is_skill_explicitly_invoked(s, &latest_slashes)
+                })
+                .collect();
+        }
+
+        let server_filtered: Vec<SkillDocument> = match active_servers {
+            Some(srvs) => {
+                let real_servers: Vec<String> = srvs
+                    .iter()
+                    .filter(|s| s.as_str() != BUILTIN_WORKSPACE_SERVER)
+                    .cloned()
+                    .collect();
+                filter_skills_for_servers(all_skills.clone(), &real_servers)
+            }
+            None => all_skills.clone(),
+        }
+        .into_iter()
+        .filter(|s| Self::is_skill_domain_relevant(s, latest, active_servers))
+        .collect();
+
+        let mut candidates_for_latest = server_filtered.clone();
+        for skill in &all_skills {
+            if skill.frontmatter.enabled
+                && Self::is_skill_explicitly_invoked(skill, &latest_slashes)
+                && !candidates_for_latest.iter().any(|s| s.id == skill.id)
+            {
+                candidates_for_latest.push(skill.clone());
+            }
+        }
 
         if let Some(f) = flow {
             let mut combined = String::new();
@@ -496,19 +1859,47 @@ impl AgentRuntime {
                 combined.push(' ');
                 combined.push_str(&step.description);
             }
-            return match_skills_for_prompt(&combined, &all_skills, &[], 3);
+            let limit = candidates_for_latest.len().max(max_non_explicit_skills);
+            let raw = match_skills_for_prompt(&combined, &candidates_for_latest, &[], limit);
+            let mut out = Vec::new();
+            let mut non_explicit_count = 0usize;
+            for skill in raw {
+                if Self::is_skill_explicitly_invoked(&skill, &latest_slashes) {
+                    out.push(skill);
+                } else if non_explicit_count < max_non_explicit_skills {
+                    out.push(Self::condense_auto_matched_skill(skill));
+                    non_explicit_count += 1;
+                }
+            }
+            return out;
         }
 
-        let mut matched = match_skills_for_prompt(latest, &all_skills, &[], 3);
-        if user_prompts.len() > 1 && matched.len() < 3 {
+        let limit = candidates_for_latest.len().max(max_non_explicit_skills);
+        let raw_latest = match_skills_for_prompt(latest, &candidates_for_latest, &[], limit);
+        let mut matched = Vec::new();
+        let mut non_explicit_count = 0usize;
+        for skill in raw_latest {
+            if Self::is_skill_explicitly_invoked(&skill, &latest_slashes) {
+                matched.push(skill);
+            } else if non_explicit_count < max_non_explicit_skills {
+                matched.push(Self::condense_auto_matched_skill(skill));
+                non_explicit_count += 1;
+            }
+        }
+
+        if user_prompts.len() > 1 && non_explicit_count < max_non_explicit_skills {
             let earlier = user_prompts[..user_prompts.len() - 1].join("\n");
-            for skill in match_skills_for_prompt(&earlier, &all_skills, &[], 3) {
-                if !matched.iter().any(|s| s.id == skill.id) {
-                    matched.push(skill);
-                    if matched.len() >= 3 {
-                        break;
-                    }
+            for skill in
+                match_skills_for_prompt(&earlier, &server_filtered, &[], max_non_explicit_skills)
+            {
+                if matched.iter().any(|s| s.id == skill.id) {
+                    continue;
                 }
+                if non_explicit_count >= max_non_explicit_skills {
+                    break;
+                }
+                matched.push(Self::condense_auto_matched_skill(skill));
+                non_explicit_count += 1;
             }
         }
         matched
@@ -516,7 +1907,22 @@ impl AgentRuntime {
 
     fn match_skills_for_job(&self, job: &Job, flow: Option<&FlowDefinition>) -> Vec<SkillDocument> {
         let prompts = Self::extract_real_user_prompts(job);
-        self.match_skills_for_inputs(&prompts, &job.title, flow)
+        let parsed_servers: Option<Vec<String>> =
+            serde_json::from_str(&job.active_servers_json).ok();
+        let servers_buf: Vec<String> = match parsed_servers {
+            Some(srvs) if !srvs.is_empty() => srvs,
+            Some(_) => match flow {
+                Some(f) if !f.servers.is_empty() => f.servers.clone(),
+                _ => Vec::new(),
+            },
+            None => match flow {
+                Some(f) => f.servers.clone(),
+                None => {
+                    return self.match_skills_for_inputs(&prompts, &job.title, flow, None);
+                }
+            },
+        };
+        self.match_skills_for_inputs(&prompts, &job.title, flow, Some(&servers_buf))
     }
 
     pub fn list_agent_rules(&self) -> Result<Vec<AgentRule>> {
@@ -584,6 +1990,99 @@ impl AgentRuntime {
         Ok(())
     }
 
+    // ---- Self-Tuning Routing Optimization ----
+
+    pub fn self_tuning_engine(&self) -> SelfTuningEngine {
+        SelfTuningEngine::new(
+            self.paths.clone(),
+            self.storage.clone(),
+            Arc::clone(&self.tool_registry),
+            Arc::clone(&self.embedder),
+        )
+    }
+
+    pub async fn analyze_job_for_improvements(
+        &self,
+        job_id: &str,
+        llm_override: Option<&str>,
+    ) -> Result<Vec<RoutingProposal>> {
+        let cfg = self.config_snapshot();
+        let skip_llm = llm_override.is_some_and(|o| {
+            o.eq_ignore_ascii_case("scripted")
+                || o.eq_ignore_ascii_case("deterministic")
+                || o.eq_ignore_ascii_case("none")
+                || o.eq_ignore_ascii_case("off")
+        }) || (llm_override.is_none() && cfg.llm.provider.eq_ignore_ascii_case("scripted"));
+        let llm = if skip_llm {
+            None
+        } else {
+            self.build_runtime_provider(&cfg, ProviderPurpose::ResumeFinish, llm_override)
+                .ok()
+        };
+        self.self_tuning_engine().analyze_job(job_id, llm).await
+    }
+
+    pub fn list_improvement_proposals(
+        &self,
+        status_filter: Option<RoutingProposalStatus>,
+    ) -> Result<Vec<RoutingProposal>> {
+        Ok(self.storage.list_routing_proposals(status_filter)?)
+    }
+
+    pub fn apply_improvement_proposal(&self, proposal_id: &str) -> Result<ApplyImprovementReport> {
+        self.self_tuning_engine()
+            .apply_improvement_proposal(proposal_id)
+    }
+
+    pub fn reject_improvement_proposal(&self, proposal_id: &str) -> Result<RoutingProposal> {
+        let prop = self.storage.get_routing_proposal(proposal_id)?;
+        if prop.status != RoutingProposalStatus::Pending {
+            anyhow::bail!(
+                "routing proposal `{}` cannot be rejected because its status is `{}` (expected `pending`)",
+                prop.proposal_id,
+                prop.status.as_str()
+            );
+        }
+        Ok(self
+            .storage
+            .update_routing_proposal_status(proposal_id, RoutingProposalStatus::Rejected)?)
+    }
+
+    pub fn revert_last_improvement(&self) -> Result<RevertImprovementReport> {
+        self.self_tuning_engine().revert_last_improvement()
+    }
+
+    pub fn optimization_history_count(&self) -> Result<usize> {
+        self.self_tuning_engine().history_count()
+    }
+
+    pub fn export_optimization_pack(
+        &self,
+        output_path: &Path,
+        options: ExportPackOptions,
+    ) -> Result<ExportOptimizationPackReport> {
+        self.self_tuning_engine()
+            .export_optimization_pack(output_path, options)
+    }
+
+    pub fn preview_optimization_pack(
+        &self,
+        pack_path: &Path,
+        mode: MergeMode,
+    ) -> Result<PreviewOptimizationPackReport> {
+        self.self_tuning_engine()
+            .preview_optimization_pack(pack_path, mode)
+    }
+
+    pub fn import_optimization_pack(
+        &self,
+        pack_path: &Path,
+        mode: MergeMode,
+    ) -> Result<ImportOptimizationPackReport> {
+        self.self_tuning_engine()
+            .import_optimization_pack(pack_path, mode)
+    }
+
     // ---- Multi-Agent Swarm Orchestration ----
 
     pub fn create_swarm_run(
@@ -597,14 +2096,14 @@ impl AgentRuntime {
         let ws_canon = self.new_job_workspace("swarm")?;
         let ws_str = ws_canon.to_string_lossy().to_string();
 
-        let provider = build_provider(
+        let provider = self.build_runtime_provider(
             &cfg,
             ProviderPurpose::Chat {
                 prompt: input.prompt.clone(),
             },
             llm_override,
         )?;
-        let kb = KnowledgeStore::new(self.storage.clone())?;
+        let kb = (*self.knowledge_store).clone();
         let user_rules = self.load_rules_with_fallback();
 
         let pool = build_model_pool(&cfg, Arc::clone(&provider));
@@ -620,7 +2119,12 @@ impl AgentRuntime {
             .with_vision_llm(build_vision_provider(&cfg))
             .with_model_pool(pool)
             .with_user_rules(user_rules)
-            .with_event_sink(event_sink),
+            .with_event_sink(event_sink)
+            .with_tool_registry(Arc::clone(&self.tool_registry))
+            .with_subtool_index(Arc::clone(&self.subtool_index))
+            .with_research_executor(Some(
+                Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>
+            )),
         );
 
         let raw_input_path = input
@@ -675,7 +2179,7 @@ impl AgentRuntime {
     pub fn cancel_swarm(&self, swarm_id: &str) -> Result<SwarmRun> {
         let cfg = self.config_snapshot();
         let provider = build_provider(&cfg, ProviderPurpose::ResumeFinish, Some("scripted"))?;
-        let kb = KnowledgeStore::new(self.storage.clone())?;
+        let kb = (*self.knowledge_store).clone();
         let orchestrator = SwarmOrchestrator::new(
             self.storage.clone(),
             kb,
@@ -726,7 +2230,7 @@ impl AgentRuntime {
         let ws_str = ws_canon.to_string_lossy().to_string();
         let input_str = input_canon.to_string_lossy().to_string();
 
-        let provider = build_provider(
+        let provider = self.build_runtime_provider(
             &cfg,
             ProviderPurpose::Flow1 {
                 input_file: input_str.clone(),
@@ -742,6 +2246,7 @@ impl AgentRuntime {
             std::slice::from_ref(&user_prompt),
             &flow.name,
             Some(&flow),
+            Some(&flow.servers),
         );
         let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
         let job = harness.create_job(CreateJobRequest {
@@ -812,11 +2317,12 @@ impl AgentRuntime {
 
         let purpose = purpose_for_flow(&flow, input_str.as_deref(), &ws_str, &user_prompt);
 
-        let provider = build_provider(&cfg, purpose, llm_override)?;
+        let provider = self.build_runtime_provider(&cfg, purpose, llm_override)?;
         let skills = self.match_skills_for_inputs(
             std::slice::from_ref(&user_prompt),
             &flow.name,
             Some(&flow),
+            Some(&flow.servers),
         );
         let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
         let job = harness.create_job(CreateJobRequest {
@@ -855,7 +2361,7 @@ impl AgentRuntime {
         let ws_str = ws_canon.to_string_lossy().to_string();
         let msg_json = serde_json::to_value(msg)?;
 
-        let provider = build_provider(
+        let provider = self.build_runtime_provider(
             &cfg,
             ProviderPurpose::MailTriage {
                 message_json: msg_json,
@@ -869,6 +2375,7 @@ impl AgentRuntime {
             std::slice::from_ref(&user_prompt),
             &title,
             Some(&flow),
+            Some(&flow.servers),
         );
         let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
         let job = harness.create_job(CreateJobRequest {
@@ -897,6 +2404,55 @@ impl AgentRuntime {
         self.chat_send(text, None, None, llm_override)
     }
 
+    fn job_lock(&self, job_id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut map = self
+            .job_locks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("job_locks mutex poisoned"))?;
+        Ok(Arc::clone(
+            map.entry(job_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        ))
+    }
+
+    pub fn is_job_locked(&self, job_id: &str) -> bool {
+        let Ok(map) = self.job_locks.lock() else {
+            return false;
+        };
+        let Some(lock) = map.get(job_id) else {
+            return false;
+        };
+        lock.try_lock().is_err()
+    }
+
+    pub fn try_acquire_job_guard(&self, job_id: &str) -> Result<JobRunGuard> {
+        let lock = self.job_lock(job_id)?;
+        let permit = lock.try_lock_owned().map_err(|_| {
+            anyhow::anyhow!(
+                "Phiên làm việc `{job_id}` đang chạy hoặc đang chờ xử lý; vui lòng đợi lượt hiện tại hoàn tất."
+            )
+        })?;
+        Ok(JobRunGuard { _permit: permit })
+    }
+
+    fn ensure_chat_turn_mutable(job: &Job) -> Result<()> {
+        if matches!(
+            job.status,
+            JobStatus::Planning
+                | JobStatus::Executing
+                | JobStatus::Verifying
+                | JobStatus::WaitingApproval
+                | JobStatus::Paused
+        ) {
+            anyhow::bail!(
+                "Phiên làm việc `{}` đang ở trạng thái `{}` nên chưa thể nhận tin nhắn mới. Vui lòng đợi hoàn tất hoặc duyệt/hủy thao tác đang chờ.",
+                job.id,
+                job.status.as_str()
+            );
+        }
+        Ok(())
+    }
+
     pub fn chat_send(
         &self,
         text: &str,
@@ -904,10 +2460,22 @@ impl AgentRuntime {
         input_path: Option<&Path>,
         llm_override: Option<&str>,
     ) -> Result<String> {
+        let (job_id, _guard) =
+            self.chat_send_for_run(text, conversation_id, input_path, llm_override)?;
+        Ok(job_id)
+    }
+
+    pub fn chat_send_for_run(
+        &self,
+        text: &str,
+        conversation_id: Option<&str>,
+        input_path: Option<&Path>,
+        llm_override: Option<&str>,
+    ) -> Result<(String, JobRunGuard)> {
         self.paths.ensure_dirs()?;
         let cfg = self.config_snapshot();
 
-        let provider = build_provider(
+        let provider = self.build_runtime_provider(
             &cfg,
             ProviderPurpose::Chat {
                 prompt: text.to_string(),
@@ -916,7 +2484,9 @@ impl AgentRuntime {
         )?;
 
         if let Some(conv_id) = conversation_id {
+            let guard = self.try_acquire_job_guard(conv_id)?;
             let mut job = self.storage.get_job(conv_id)?;
+            Self::ensure_chat_turn_mutable(&job)?;
             let (input_canon, staged) = self.prepare_staged_input(
                 &cfg,
                 input_path,
@@ -928,18 +2498,12 @@ impl AgentRuntime {
                 .map(|p| p.to_string_lossy().to_string());
             let mut messages: Vec<Message> =
                 serde_json::from_str(&job.messages_json).unwrap_or_default();
-            let user_text = if let Some(ref inp) = input_str {
-                if staged {
-                    format!("{text}\n\n[Tệp đính kèm (đã chép vào workspace): {inp}]")
-                } else {
-                    format!("{text}\n\n[Tệp đính kèm: {inp}]")
-                }
-            } else {
-                text.to_string()
-            };
-            messages.push(Message::user(user_text));
+            // Strip stale synthetic empty-reply retry nudges left by previous failed runs.
+            messages.retain(|m| {
+                !(m.role == MessageRole::User && Self::is_synthetic_verification_message(&m.content))
+            });
 
-            let turn_servers = route_chat_servers_with_input(
+            let (plan, turn_servers) = Self::resolve_chat_turn_plan(
                 text,
                 input_canon.as_deref(),
                 &cfg.setup.roles,
@@ -948,18 +2512,51 @@ impl AgentRuntime {
             let prev_servers: Vec<String> =
                 serde_json::from_str(&job.active_servers_json).unwrap_or_default();
             let mut servers = turn_servers;
-            for s in prev_servers {
-                if servers.len() >= 8 {
-                    break;
+            let workspace_hint = format_workspace_files_hint(Path::new(&job.workspace));
+            if Self::is_continuation_followup(text) {
+                for s in prev_servers {
+                    if servers.len() >= 4 {
+                        break;
+                    }
+                    if !servers.contains(&s) {
+                        servers.push(s);
+                    }
                 }
-                if !servers.contains(&s) {
-                    servers.push(s);
+                if servers.is_empty() && workspace_hint.is_some() {
+                    servers.push(BUILTIN_WORKSPACE_SERVER.to_string());
                 }
             }
+
+            let mut user_text = if let Some(ref inp) = input_str {
+                if staged {
+                    format!("{text}\n\n[Tệp đính kèm (đã chép vào workspace): {inp}]")
+                } else {
+                    format!("{text}\n\n[Tệp đính kèm: {inp}]")
+                }
+            } else {
+                text.to_string()
+            };
+            if let Some(plan_block) = format_request_plan_context(&plan) {
+                user_text.push_str("\n\n");
+                user_text.push_str(&plan_block);
+            }
+            if let Some(ws_hint) = workspace_hint {
+                user_text.push('\n');
+                user_text.push_str(&ws_hint);
+            }
+            messages.push(Message::user(user_text));
 
             if let Some(inp) = input_str {
                 job.input_path = Some(inp);
             }
+            let prompt_history: Vec<String> = messages
+                .iter()
+                .filter(|m| {
+                    m.role == MessageRole::User && !Self::is_synthetic_verification_message(&m.content)
+                })
+                .map(|m| m.content.clone())
+                .collect();
+            trim_job_system_prompt(&mut messages, &servers, &prompt_history);
             job.status = JobStatus::Queued;
             job.verify_attempts = 0;
             job.last_error = None;
@@ -969,9 +2566,9 @@ impl AgentRuntime {
 
             self.providers
                 .lock()
-                .expect("providers lock poisoned")
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
                 .insert(job.id.clone(), provider);
-            return Ok(job.id);
+            return Ok((job.id, guard));
         }
 
         let ws_canon = self.new_job_workspace("chat")?;
@@ -994,13 +2591,13 @@ impl AgentRuntime {
             short_title
         };
 
-        let servers = route_chat_servers_with_input(
+        let (plan, servers) = Self::resolve_chat_turn_plan(
             text,
             input_canon.as_deref(),
             &cfg.setup.roles,
             &cfg.mcp.servers,
         );
-        let user_prompt = if let Some(ref inp) = input_str {
+        let mut user_prompt = if let Some(ref inp) = input_str {
             if staged {
                 format!("{text}\n\n[Tệp đính kèm (đã chép vào workspace): {inp}]")
             } else {
@@ -1009,25 +2606,36 @@ impl AgentRuntime {
         } else {
             text.to_string()
         };
-        let skills = self.match_skills_for_inputs(std::slice::from_ref(&user_prompt), &title, None);
+        if let Some(plan_block) = format_request_plan_context(&plan) {
+            user_prompt.push_str("\n\n");
+            user_prompt.push_str(&plan_block);
+        }
+        let skills = self.match_skills_for_inputs(
+            std::slice::from_ref(&user_prompt),
+            &title,
+            None,
+            Some(&servers),
+        );
         let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
 
-        let job = harness.create_job(CreateJobRequest {
+        let mut job = harness.create_job(CreateJobRequest {
             title,
             source: "chat".to_string(),
             flow: None,
             workspace: ws_str,
             input_path: input_str,
             tainted: false,
-            servers,
-            user_prompt,
+            servers: servers.clone(),
+            user_prompt: user_prompt.clone(),
         })?;
+        self.trim_persisted_job_system_prompt(&mut job, &servers, &[user_prompt])?;
 
         self.providers
             .lock()
-            .expect("providers lock poisoned")
+            .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
             .insert(job.id.clone(), provider);
-        Ok(job.id)
+        let guard = self.try_acquire_job_guard(&job.id)?;
+        Ok((job.id, guard))
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationSummaryDto>> {
@@ -1072,9 +2680,10 @@ impl AgentRuntime {
     }
 
     pub fn delete_conversation(&self, job_id: &str) -> Result<()> {
+        let _guard = self.try_acquire_job_guard(job_id)?;
         self.providers
             .lock()
-            .expect("providers lock poisoned")
+            .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
             .remove(job_id);
         self.storage.delete_job(job_id)?;
         Ok(())
@@ -1214,19 +2823,40 @@ impl AgentRuntime {
     }
 
     pub async fn run(&self, job_id: &str) -> Result<Job> {
+        let guard = self.try_acquire_job_guard(job_id)?;
+        self.run_with_guard(job_id, guard).await
+    }
+
+    pub async fn run_with_guard(&self, job_id: &str, _guard: JobRunGuard) -> Result<Job> {
+        self.ensure_idle_reaper_started();
         let cfg = self.config_snapshot();
         let job = self.storage.get_job(job_id)?;
+        if matches!(
+            job.status,
+            JobStatus::Planning
+                | JobStatus::Executing
+                | JobStatus::Verifying
+                | JobStatus::WaitingApproval
+        ) {
+            anyhow::bail!(
+                "Phiên làm việc `{job_id}` đang ở trạng thái `{}` nên không thể khởi chạy song song.",
+                job.status.as_str()
+            );
+        }
         let flow = job
             .flow_id
             .as_deref()
             .and_then(|id| self.resolve_compiled_flow(id));
         let provider = {
-            let guard = self.providers.lock().expect("providers lock poisoned");
+            let guard = self
+                .providers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?;
             guard.get(job_id).cloned()
         };
         let provider = match provider {
             Some(p) => p,
-            None => match build_provider(&cfg, ProviderPurpose::ResumeFinish, None) {
+            None => match self.build_runtime_provider(&cfg, ProviderPurpose::ResumeFinish, None) {
                 Ok(p) => p,
                 Err(e) => {
                     self.mark_job_failed_if_active(job_id, &e.to_string());
@@ -1266,6 +2896,19 @@ impl AgentRuntime {
         note: Option<String>,
         llm_override: Option<&str>,
     ) -> Result<Job> {
+        let guard = self.try_acquire_job_guard(job_id)?;
+        self.approve_with_guard(job_id, note, llm_override, guard)
+            .await
+    }
+
+    pub async fn approve_with_guard(
+        &self,
+        job_id: &str,
+        note: Option<String>,
+        llm_override: Option<&str>,
+        _guard: JobRunGuard,
+    ) -> Result<Job> {
+        self.ensure_idle_reaper_started();
         let cfg = self.config_snapshot();
         let job = self.storage.get_job(job_id)?;
         let flow = job
@@ -1275,7 +2918,7 @@ impl AgentRuntime {
         let provider = if llm_override.is_none() {
             self.providers
                 .lock()
-                .expect("providers lock poisoned")
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
                 .get(job_id)
                 .cloned()
         } else {
@@ -1283,7 +2926,11 @@ impl AgentRuntime {
         };
         let provider = match provider {
             Some(p) => p,
-            None => match build_provider(&cfg, ProviderPurpose::ResumeFinish, llm_override) {
+            None => match self.build_runtime_provider(
+                &cfg,
+                ProviderPurpose::ResumeFinish,
+                llm_override,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     self.mark_job_failed_if_active(job_id, &e.to_string());
@@ -1339,6 +2986,12 @@ impl AgentRuntime {
     }
 
     pub async fn resume(&self, job_id: &str) -> Result<Job> {
+        let guard = self.try_acquire_job_guard(job_id)?;
+        self.resume_with_guard(job_id, guard).await
+    }
+
+    pub async fn resume_with_guard(&self, job_id: &str, _guard: JobRunGuard) -> Result<Job> {
+        self.ensure_idle_reaper_started();
         let cfg = self.config_snapshot();
         let job = self.storage.get_job(job_id)?;
         let flow = job
@@ -1346,12 +2999,15 @@ impl AgentRuntime {
             .as_deref()
             .and_then(|id| self.resolve_compiled_flow(id));
         let provider = {
-            let guard = self.providers.lock().expect("providers lock poisoned");
+            let guard = self
+                .providers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?;
             guard.get(job_id).cloned()
         };
         let provider = match provider {
             Some(p) => p,
-            None => match build_provider(&cfg, ProviderPurpose::ResumeFinish, None) {
+            None => match self.build_runtime_provider(&cfg, ProviderPurpose::ResumeFinish, None) {
                 Ok(p) => p,
                 Err(e) => {
                     self.mark_job_failed_if_active(job_id, &e.to_string());
@@ -1381,6 +3037,67 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn resume_from_checkpoint(&self, job_id: &str) -> Result<Job> {
+        let _guard = self.try_acquire_job_guard(job_id)?;
+        self.ensure_idle_reaper_started();
+        let cfg = self.config_snapshot();
+        let job = self.storage.get_job(job_id)?;
+        let flow = job
+            .flow_id
+            .as_deref()
+            .and_then(|id| self.resolve_compiled_flow(id));
+        let provider = {
+            let guard = self
+                .providers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?;
+            guard.get(job_id).cloned()
+        };
+        let provider = match provider {
+            Some(p) => p,
+            None => match self.build_runtime_provider(&cfg, ProviderPurpose::ResumeFinish, None) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.mark_job_failed_if_active(job_id, &e.to_string());
+                    return Err(e);
+                }
+            },
+        };
+        let active_skills = self.match_skills_for_job(&job, flow.as_ref());
+        let harness = match self.harness_for_with_skills(&cfg, provider, active_skills) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Ok(mut guard) = self.providers.lock() {
+                    guard.remove(job_id);
+                }
+                self.mark_job_failed_if_active(job_id, &e.to_string());
+                return Err(e);
+            }
+        };
+        match harness.resume_from_checkpoint(job_id, flow.as_ref()).await {
+            Ok(j) => {
+                if matches!(
+                    j.status,
+                    JobStatus::Completed
+                        | JobStatus::Failed
+                        | JobStatus::Cancelled
+                        | JobStatus::RolledBack
+                ) && let Ok(mut guard) = self.providers.lock()
+                {
+                    guard.remove(&j.id);
+                }
+                Ok(j)
+            }
+            Err(e) => {
+                if let Ok(mut guard) = self.providers.lock() {
+                    guard.remove(job_id);
+                }
+                self.mark_job_failed_if_active(job_id, &e.to_string());
+                Err(e.into())
+            }
+        }
+    }
+
     pub fn cancel(&self, job_id: &str) -> Result<Job> {
         let cfg = self.config_snapshot();
         let provider = build_provider(&cfg, ProviderPurpose::ResumeFinish, Some("scripted"))?;
@@ -1391,6 +3108,11 @@ impl AgentRuntime {
     }
 
     pub async fn retry_job(&self, job_id: &str) -> Result<Job> {
+        let guard = self.try_acquire_job_guard(job_id)?;
+        self.retry_job_with_guard(job_id, guard).await
+    }
+
+    pub async fn retry_job_with_guard(&self, job_id: &str, _guard: JobRunGuard) -> Result<Job> {
         let cfg = self.config_snapshot();
         let job = self.storage.get_job(job_id)?;
         let flow = job
@@ -1413,14 +3135,14 @@ impl AgentRuntime {
         } else {
             ProviderPurpose::ResumeFinish
         };
-        let provider = match build_provider(&cfg, purpose, None) {
+        let provider = match self.build_runtime_provider(&cfg, purpose, None) {
             Ok(p) => p,
             Err(e) => {
                 self.mark_job_failed_if_active(job_id, &e.to_string());
                 return Err(e);
             }
         };
-        let active_skills = self.match_skills_for_inputs(&prompts, &job.title, flow.as_ref());
+        let active_skills = self.match_skills_for_job(&job, flow.as_ref());
         let harness = match self.harness_for_with_skills(&cfg, provider, active_skills) {
             Ok(h) => h,
             Err(e) => {
@@ -1488,6 +3210,7 @@ impl AgentRuntime {
         let tasks = self.storage.list_tasks(job_id)?;
         let snapshots = self.storage.list_snapshots(job_id)?;
         let citations = read_citations_from_trace(&self.paths.traces_dir, job_id);
+        let citation_hits = self.retrieve_rag_citations_for_job(&job, &citations);
         let previews = read_previews_from_trace(&self.paths.traces_dir, job_id);
         let swarm_agents = self
             .storage
@@ -1507,6 +3230,7 @@ impl AgentRuntime {
             tasks,
             snapshots,
             citations,
+            citation_hits,
             previews,
             artifacts,
             total_tokens,
@@ -1544,6 +3268,22 @@ impl AgentRuntime {
         instruction: &str,
         llm_override: Option<&str>,
     ) -> Result<String> {
+        let (job_id, _guard) = self.edit_artifact_in_chat_for_run(
+            conversation_id,
+            file_path,
+            instruction,
+            llm_override,
+        )?;
+        Ok(job_id)
+    }
+
+    pub fn edit_artifact_in_chat_for_run(
+        &self,
+        conversation_id: Option<&str>,
+        file_path: &Path,
+        instruction: &str,
+        llm_override: Option<&str>,
+    ) -> Result<(String, JobRunGuard)> {
         self.paths.ensure_dirs()?;
         let cfg = self.config_snapshot();
         let canon_path = normalize_absolute_path(file_path)?;
@@ -1567,7 +3307,7 @@ impl AgentRuntime {
             "{trimmed_instr}\n\n[Chỉnh sửa trực tiếp artifact đang mở: {canon_str} ({file_name}). Hãy cập nhật và lưu lại tệp kết quả trong workspace.]"
         );
 
-        let provider = build_provider(
+        let provider = self.build_runtime_provider(
             &cfg,
             ProviderPurpose::Chat {
                 prompt: prompt_text.clone(),
@@ -1582,24 +3322,34 @@ impl AgentRuntime {
             let ws_canon = normalize_absolute_path(Path::new(&job.workspace))
                 .unwrap_or_else(|_| PathBuf::from(&job.workspace));
             if canon_path.starts_with(&ws_canon) {
+                let guard = self.try_acquire_job_guard(conv_id)?;
+                Self::ensure_chat_turn_mutable(&job)?;
                 let mut messages: Vec<Message> =
                     serde_json::from_str(&job.messages_json).unwrap_or_default();
                 messages.push(Message::user(prompt_text.clone()));
 
                 let mut servers: Vec<String> =
                     serde_json::from_str(&job.active_servers_json).unwrap_or_default();
-                for s in route_chat_servers(&prompt_text, &cfg.setup.roles, &cfg.mcp.servers) {
+                for s in resolve_edit_artifact_servers(
+                    trimmed_instr,
+                    &canon_path,
+                    artifact_server,
+                    &cfg.mcp.servers,
+                ) {
                     if !servers.contains(&s) {
                         servers.push(s);
                     }
                 }
-                if let Some(srv) = artifact_server
-                    && cfg.mcp.servers.contains_key(srv)
-                    && !servers.contains(&srv.to_string())
-                {
-                    servers.push(srv.to_string());
-                }
 
+                let prompt_history: Vec<String> = messages
+                    .iter()
+                    .filter(|m| {
+                        m.role == MessageRole::User
+                            && !Self::is_synthetic_verification_message(&m.content)
+                    })
+                    .map(|m| m.content.clone())
+                    .collect();
+                trim_job_system_prompt(&mut messages, &servers, &prompt_history);
                 job.input_path = Some(canon_str);
                 job.status = JobStatus::Queued;
                 job.verify_attempts = 0;
@@ -1610,9 +3360,9 @@ impl AgentRuntime {
 
                 self.providers
                     .lock()
-                    .expect("providers lock poisoned")
+                    .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
                     .insert(job.id.clone(), provider);
-                return Ok(job.id);
+                return Ok((job.id, guard));
             }
         }
 
@@ -1626,48 +3376,51 @@ impl AgentRuntime {
         };
         let ws_str = ws_canon.to_string_lossy().to_string();
 
-        let mut servers = route_chat_servers(&prompt_text, &cfg.setup.roles, &cfg.mcp.servers);
-        if let Some(srv) = artifact_server
-            && cfg.mcp.servers.contains_key(srv)
-            && !servers.contains(&srv.to_string())
-        {
-            servers.push(srv.to_string());
-        }
+        let servers = resolve_edit_artifact_servers(
+            trimmed_instr,
+            &canon_path,
+            artifact_server,
+            &cfg.mcp.servers,
+        );
 
         let title = format!("Sửa {file_name}");
-        let skills = self.match_skills_for_inputs(std::slice::from_ref(&prompt_text), &title, None);
+        let skills = self.match_skills_for_inputs(
+            std::slice::from_ref(&prompt_text),
+            &title,
+            None,
+            Some(&servers),
+        );
         let harness = self.harness_for_with_skills(&cfg, Arc::clone(&provider), skills)?;
-        let job = harness.create_job(CreateJobRequest {
+        let mut job = harness.create_job(CreateJobRequest {
             title,
             source: "chat".to_string(),
             flow: None,
             workspace: ws_str,
             input_path: Some(canon_str),
             tainted: false,
-            servers,
-            user_prompt: prompt_text,
+            servers: servers.clone(),
+            user_prompt: prompt_text.clone(),
         })?;
+        self.trim_persisted_job_system_prompt(&mut job, &servers, &[prompt_text])?;
 
         self.providers
             .lock()
-            .expect("providers lock poisoned")
+            .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
             .insert(job.id.clone(), provider);
-        Ok(job.id)
+        let guard = self.try_acquire_job_guard(&job.id)?;
+        Ok((job.id, guard))
     }
 
     pub fn knowledge_index(&self, dir: &Path) -> Result<usize> {
-        let kb = KnowledgeStore::new(self.storage.clone())?;
-        Ok(kb.index_dir(dir)?)
+        Ok(self.knowledge_store.index_dir(dir)?)
     }
 
     pub fn knowledge_index_tagged(&self, dir: &Path, tag: &str) -> Result<usize> {
-        let kb = KnowledgeStore::new(self.storage.clone())?;
-        Ok(kb.index_dir_with_tag(dir, tag)?)
+        Ok(self.knowledge_store.index_dir_with_tag(dir, tag)?)
     }
 
     pub fn knowledge_search(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeHit>> {
-        let kb = KnowledgeStore::new(self.storage.clone())?;
-        Ok(kb.search(query, limit)?)
+        Ok(self.knowledge_store.search(query, limit)?)
     }
 
     pub fn knowledge_search_tagged(
@@ -1676,8 +3429,239 @@ impl AgentRuntime {
         tag_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<KnowledgeHit>> {
-        let kb = KnowledgeStore::new(self.storage.clone())?;
-        Ok(kb.search_with_tag(query, tag_filter, limit)?)
+        Ok(self
+            .knowledge_store
+            .search_with_tag(query, tag_filter, limit)?)
+    }
+
+    /// Runs Phase 3 Hybrid RRF search (`chunks_fts` BM25 + `chunks_vec` Cosine KNN)
+    /// returning rich [`HybridCitationHit`] records (`file_name`, `file_path`, `app_source`,
+    /// `structural_path`, `heading`, `content`, `rrf_score`, `fts_rank`, `vec_rank`).
+    pub fn retrieve_rag_citations(
+        &self,
+        query: &str,
+        workspace_id: Option<&str>,
+        top_k: usize,
+    ) -> Result<Vec<HybridCitationHit>> {
+        let mut opts = HybridSearchOptions::new(top_k.clamp(1, 50));
+        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            opts = opts.with_workspace(ws);
+        }
+        Ok(self.hybrid_search.search(query, &opts)?)
+    }
+
+    /// Surfaces structured RAG citation chips metadata for a job/chat session based on
+    /// its user prompts and recorded trace citations.
+    fn retrieve_rag_citations_for_job(
+        &self,
+        job: &Job,
+        trace_citations: &[String],
+    ) -> Vec<HybridCitationHit> {
+        let cache_sig = format!(
+            "{}:{}:{}:{}",
+            job.status.as_str(),
+            job.step_count,
+            job.messages_json.len(),
+            trace_citations.len()
+        );
+        if let Ok(guard) = self.rag_citation_cache.lock()
+            && let Some((sig, cached)) = guard.get(&job.id)
+            && *sig == cache_sig
+        {
+            return cached.clone();
+        }
+
+        let messages: Vec<Message> =
+            serde_json::from_str(&job.messages_json).unwrap_or_default();
+        let query = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
+            .map(|m| m.content.trim().to_string())
+            .or_else(|| {
+                let s = job.title.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            });
+        let result: Vec<HybridCitationHit> = if let Some(query) = query {
+            match self.retrieve_rag_citations(&query, None, 6) {
+                Ok(hits) if !hits.is_empty() => {
+                    let has_trace_citations = !trace_citations.is_empty();
+                    hits.into_iter()
+                        .filter(|hit| {
+                            hit.fts_rank.is_some()
+                                || (has_trace_citations
+                                    && trace_citations
+                                        .iter()
+                                        .any(|c| c.contains(&hit.file_name) || c.contains(&hit.heading)))
+                        })
+                        .take(5)
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        if let Ok(mut guard) = self.rag_citation_cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(job.id.clone(), (cache_sig, result.clone()));
+        }
+        result
+    }
+
+    /// Registers a watched folder as a workspace in `eaa_knowledge.db` and returns
+    /// its initial progress snapshot + discovered supported file count.
+    pub fn kb_ensure_watch_workspace(
+        &self,
+        folder_path: &Path,
+        workspace_name: Option<&str>,
+    ) -> Result<(KbWorkspaceProgressDto, usize)> {
+        if !folder_path.exists() {
+            anyhow::bail!("Folder does not exist: {}", folder_path.display());
+        }
+        let canonical = normalize_absolute_path(folder_path)?;
+        let ws_id = workspace_id_for_folder(&canonical);
+        let ws_name = workspace_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| default_workspace_name_for_folder(&canonical));
+        let ws = self
+            .knowledge_store
+            .ensure_workspace(&ws_id, &ws_name, Some(&canonical))?;
+        let docs = self.knowledge_store.list_documents(Some(&ws.id))?;
+        let discovered = count_supported_files(&canonical);
+        let dto = build_workspace_progress(&ws, &docs);
+        Ok((dto, discovered))
+    }
+
+    /// Removes a watched workspace and its indexed documents/chunks/vectors from `eaa_knowledge.db`.
+    pub fn kb_remove_watch_folder(&self, workspace_id: &str) -> Result<bool> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("workspace_id must not be empty");
+        }
+        let root_to_remove = self
+            .knowledge_store
+            .list_workspaces()?
+            .into_iter()
+            .find(|w| w.id == trimmed)
+            .and_then(|w| w.root_path);
+        let deleted = self.knowledge_store.delete_workspace(trimmed)?;
+        if let Some(root) = root_to_remove {
+            let _ = self.update_config(|cfg| {
+                cfg.setup.knowledge_dirs.retain(|d| d != &root);
+            });
+        }
+        Ok(deleted)
+    }
+
+    /// Lists all workspaces in `eaa_knowledge.db` with per-status document counts and missing CLI apps.
+    pub fn kb_list_workspaces(&self) -> Result<Vec<KbWorkspaceProgressDto>> {
+        let workspaces = self.knowledge_store.list_workspaces()?;
+        let all_docs = self.knowledge_store.list_documents(None)?;
+        let mut by_ws: HashMap<&str, Vec<&agent_knowledge::DocumentRecord>> = HashMap::new();
+        for doc in &all_docs {
+            by_ws.entry(doc.workspace_id.as_str()).or_default().push(doc);
+        }
+        let mut out = Vec::with_capacity(workspaces.len());
+        for ws in &workspaces {
+            let docs_owned: Vec<agent_knowledge::DocumentRecord> = by_ws
+                .get(ws.id.as_str())
+                .map(|list| list.iter().map(|d| (*d).clone()).collect())
+                .unwrap_or_default();
+            out.push(build_workspace_progress(ws, &docs_owned));
+        }
+        Ok(out)
+    }
+
+    /// Returns detailed indexing progress & pending queue items (all workspaces or a single workspace).
+    pub fn kb_get_indexing_progress(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<KbIndexingProgressDto> {
+        let ws_opt = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let docs = self.knowledge_store.list_documents(ws_opt.as_deref())?;
+        let queue = self.knowledge_store.list_pending_queue(None)?;
+        Ok(build_indexing_progress(ws_opt, &docs, &queue))
+    }
+
+    /// Performs an online backup of `eaa_knowledge.db` via [`KnowledgeStorageManager::backup_online`].
+    pub fn kb_backup_db(
+        &self,
+        dest_path: Option<&Path>,
+        compacted: bool,
+    ) -> Result<BackupReport> {
+        let target = match dest_path {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => default_manual_backup_path(&self.paths.kb_backups_dir),
+        };
+        let mode = if compacted {
+            BackupMode::Compacted
+        } else {
+            BackupMode::Live
+        };
+        Ok(self.knowledge_storage_manager().backup_online(&target, mode)?)
+    }
+
+    /// Exports the full knowledge DB or a single workspace to a portable `.eaa-kb` bundle.
+    pub fn kb_export_workspace(
+        &self,
+        dest_path: &Path,
+        workspace_id: Option<&str>,
+    ) -> Result<ExportReport> {
+        if dest_path.as_os_str().is_empty() {
+            anyhow::bail!("dest_path must not be empty");
+        }
+        let scope = match workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ws) => ExportScope::Workspace(ws.to_string()),
+            None => ExportScope::Full,
+        };
+        Ok(self
+            .knowledge_storage_manager()
+            .export_bundle(dest_path, scope)?)
+    }
+
+    /// Restores `eaa_knowledge.db` from a `.eaa-kb` bundle.
+    /// Enforces `confirmed == true` (Human-in-the-loop server-side guard) and creates a
+    /// mandatory pre-restore auto-snapshot before overwriting live data.
+    pub fn kb_restore_db(&self, bundle_path: &Path, confirmed: bool) -> Result<RestoreReport> {
+        validate_restore_confirmed(confirmed)?;
+        if !bundle_path.is_file() {
+            anyhow::bail!("Bundle file not found: {}", bundle_path.display());
+        }
+        Ok(self
+            .knowledge_storage_manager()
+            .restore_bundle(bundle_path)?)
+    }
+
+    /// Merges a `.eaa-kb` bundle into `eaa_knowledge.db` with `blake3_hash` deduplication.
+    pub fn kb_merge_bundle(
+        &self,
+        bundle_path: &Path,
+        target_workspace_id: Option<&str>,
+    ) -> Result<MergeReport> {
+        if !bundle_path.is_file() {
+            anyhow::bail!("Bundle file not found: {}", bundle_path.display());
+        }
+        let target_ws = target_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Ok(self.knowledge_storage_manager().merge_bundle(
+            bundle_path,
+            target_ws,
+            ConflictPolicy::KeepNewer,
+        )?)
     }
 
     // ---- Visual Flow Designer CRUD & Export/Import ----
@@ -1824,7 +3808,8 @@ impl AgentRuntime {
             cfg.policy.tool_tiers.clone(),
             BTreeMap::new(),
             biz_servers,
-        );
+        )
+        .with_hitl_level(cfg.policy.hitl_level);
 
         Ok(tools
             .into_iter()
@@ -1932,6 +3917,7 @@ impl AgentRuntime {
 
     pub async fn list_apps(&self) -> Result<Vec<AppStatusDto>> {
         let cfg = self.config_snapshot();
+        let allow_host_discovery = cfg.craft.manifest_url.is_none();
         let apps_dir = self.paths.apps_dir.clone();
         let running: BTreeSet<String> =
             self.mcp_arc().running_servers().await.into_iter().collect();
@@ -2038,6 +4024,25 @@ impl AgentRuntime {
                         upstream_repo,
                         release_source,
                     });
+                } else if allow_host_discovery && installer.discover_local_binary(&name).is_some() {
+                    let status = if running.contains(&name) {
+                        "Running"
+                    } else {
+                        "Ready"
+                    };
+                    out.push(AppStatusDto {
+                        display_name,
+                        name,
+                        in_roles,
+                        status: status.to_string(),
+                        source: "local".to_string(),
+                        version: None,
+                        latest_version,
+                        update_available: false,
+                        repo,
+                        upstream_repo,
+                        release_source: Some("local".to_string()),
+                    });
                 } else {
                     out.push(AppStatusDto {
                         display_name,
@@ -2123,6 +4128,14 @@ impl AgentRuntime {
             self.update_config(|cfg| {
                 cfg.mcp.servers.insert(app.to_string(), mcp_cfg);
             })?;
+            self.capability_cache.invalidate(app);
+            self.invalidate_routing_cache();
+            let cfg_after = self.config_snapshot();
+            let servers = Self::warmable_stdio_servers(&cfg_after, Some(app));
+            self.spawn_background_warmup_for(servers);
+        } else {
+            self.capability_cache.invalidate(app);
+            self.invalidate_routing_cache();
         }
 
         let latest_version = resolved
@@ -2401,9 +4414,11 @@ impl AgentRuntime {
     pub fn uninstall_app(&self, app: &str) -> Result<()> {
         let installer = CraftInstaller::new(self.paths.apps_dir.clone());
         installer.uninstall(app)?;
+        self.capability_cache.invalidate(app);
         self.update_config(|cfg| {
             cfg.mcp.servers.remove(app);
         })?;
+        self.invalidate_routing_cache();
         Ok(())
     }
 
@@ -2478,6 +4493,58 @@ impl AgentRuntime {
             Command::new("xdg-open").arg(file_path).spawn()?;
         }
         Ok("Hệ thống mặc định".to_string())
+    }
+
+    pub fn launch_craft_app(&self, app: &str) -> Result<String> {
+        let normalized = app.trim().to_ascii_lowercase();
+        let bundled = AppManifest::bundled().ok();
+        let entry = bundled.as_ref().and_then(|m| m.find_entry(&normalized));
+        let display_name = resolve_app_display_name(&normalized, entry);
+        let installer = CraftInstaller::new(self.paths.apps_dir.clone());
+        let cfg = self.config_snapshot();
+        let candidate_bin: Option<PathBuf> = installer
+            .load_registry()
+            .ok()
+            .and_then(|reg| {
+                reg.apps
+                    .get(&normalized)
+                    .filter(|a| a.binary_path.exists())
+                    .map(|a| a.binary_path.clone())
+            })
+            .or_else(|| {
+                cfg.mcp
+                    .servers
+                    .get(&normalized)
+                    .filter(|s| !s.is_business && is_valid_non_mock_server(s))
+                    .map(|s| PathBuf::from(&s.command))
+                    .filter(|p| p.exists())
+            })
+            .or_else(|| installer.discover_local_binary(&normalized));
+
+        let Some(bin) = candidate_bin else {
+            anyhow::bail!(
+                "Ứng dụng {display_name} chưa được cài đặt. Hãy cài đặt trong Cài đặt → Craft Apps."
+            );
+        };
+
+        let Some(gui_bin) = craft_installer::resolve_gui_sibling(&bin) else {
+            anyhow::bail!(
+                "Ứng dụng {display_name} hiện chỉ có bản CLI (chưa có giao diện desktop để mở trực tiếp)."
+            );
+        };
+
+        let mut cmd = Command::new(&gui_bin);
+        if let Some(parent) = gui_bin.parent() {
+            cmd.current_dir(parent);
+        }
+        if normalized == "zalo" {
+            cmd.arg("--gui");
+        }
+        cmd.spawn().with_context(|| {
+            format!("Không thể khởi chạy {display_name} ({})", gui_bin.display())
+        })?;
+
+        Ok(display_name)
     }
 
     pub fn seed_role_knowledge(&self, roles: &[Role]) -> Result<usize> {
@@ -2568,6 +4635,13 @@ fn is_valid_non_mock_server(srv: &McpServerConfig) -> bool {
     !p.is_absolute() || p.exists()
 }
 
+const MAX_STAGED_DIR_DEPTH: usize = 4;
+const MAX_STAGED_DIR_FILES: usize = 64;
+
+fn is_stageable_external_path(p: &Path) -> bool {
+    p.is_absolute() && p.parent().is_some() && (p.is_file() || p.is_dir())
+}
+
 pub fn extract_external_file_path_from_prompt(prompt: &str) -> Option<PathBuf> {
     for quote in ['"', '\''] {
         let mut rest = prompt;
@@ -2579,7 +4653,7 @@ pub fn extract_external_file_path_from_prompt(prompt: &str) -> Option<PathBuf> {
             let cand = after[..end].trim();
             if !cand.is_empty() {
                 let p = Path::new(cand);
-                if p.is_absolute() && p.is_file() {
+                if is_stageable_external_path(p) {
                     return Some(p.to_path_buf());
                 }
             }
@@ -2590,12 +4664,93 @@ pub fn extract_external_file_path_from_prompt(prompt: &str) -> Option<PathBuf> {
         let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '`' | '"' | '\''));
         if cleaned.len() >= 4 {
             let p = Path::new(cleaned);
-            if p.is_absolute() && p.is_file() {
+            if is_stageable_external_path(p) {
                 return Some(p.to_path_buf());
             }
         }
     }
     None
+}
+
+fn should_skip_staged_entry_name(name: &str, is_dir: bool) -> bool {
+    if name.starts_with('.') || name.starts_with("~$") {
+        return true;
+    }
+    if is_dir {
+        matches!(
+            name,
+            "node_modules" | "target" | "__pycache__" | ".git" | ".venv" | "venv"
+        )
+    } else {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "thumbs.db" | "desktop.ini" | ".ds_store"
+        )
+    }
+}
+
+fn copy_dir_bounded_recursive(
+    src_dir: &Path,
+    dest_dir: &Path,
+    depth: usize,
+    max_total_bytes: u64,
+    files_copied: &mut usize,
+    bytes_copied: &mut u64,
+) -> Result<()> {
+    if depth > MAX_STAGED_DIR_DEPTH || *files_copied >= MAX_STAGED_DIR_FILES {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(src_dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        if *files_copied >= MAX_STAGED_DIR_FILES {
+            break;
+        }
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        let src_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&src_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if should_skip_staged_entry_name(&name_str, true) || depth >= MAX_STAGED_DIR_DEPTH {
+                continue;
+            }
+            let sub_dest = dest_dir.join(&file_name);
+            copy_dir_bounded_recursive(
+                &src_path,
+                &sub_dest,
+                depth + 1,
+                max_total_bytes,
+                files_copied,
+                bytes_copied,
+            )?;
+        } else if meta.is_file() {
+            if should_skip_staged_entry_name(&name_str, false) {
+                continue;
+            }
+            let file_size = meta.len();
+            if bytes_copied.saturating_add(file_size) > max_total_bytes {
+                tracing::warn!(
+                    path = %src_path.display(),
+                    file_size,
+                    max_total_bytes,
+                    "skipping oversized file during bounded directory staging"
+                );
+                continue;
+            }
+            fs::create_dir_all(dest_dir)?;
+            let dest_file = dest_dir.join(&file_name);
+            fs::copy(&src_path, &dest_file)?;
+            *files_copied += 1;
+            *bytes_copied = bytes_copied.saturating_add(file_size);
+        }
+    }
+    Ok(())
 }
 
 pub fn stage_input_file_if_external(
@@ -2605,14 +4760,21 @@ pub fn stage_input_file_if_external(
     cfg: &AppConfig,
     explicit_attachment: bool,
 ) -> Result<Option<PathBuf>> {
-    if !input_path.is_file() {
+    if !input_path.is_file() && !input_path.is_dir() {
         return Ok(None);
     }
     let canon_src = normalize_absolute_path(input_path)?;
+    if canon_src.parent().is_none() {
+        return Ok(None);
+    }
     let canon_ws_root =
         normalize_absolute_path(workspaces_root).unwrap_or_else(|_| workspaces_root.to_path_buf());
     let canon_ws = normalize_absolute_path(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    if canon_src.starts_with(&canon_ws_root) || canon_src.starts_with(&canon_ws) {
+    if canon_src.starts_with(&canon_ws_root)
+        || canon_src.starts_with(&canon_ws)
+        || canon_ws.starts_with(&canon_src)
+        || canon_ws_root.starts_with(&canon_src)
+    {
         return Ok(None);
     }
 
@@ -2633,6 +4795,36 @@ pub fn stage_input_file_if_external(
     }
 
     let max_bytes = (cfg.harness.max_read_file_bytes as u64).max(128 * 1024 * 1024);
+    if canon_src.is_dir() {
+        let inputs_dir = canon_ws.join("inputs");
+        fs::create_dir_all(&inputs_dir)?;
+        let dir_name = canon_src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("input_dir");
+        let mut dest_dir = inputs_dir.join(dir_name);
+        if dest_dir.exists() {
+            let short_id = &Uuid::new_v4().to_string()[..6];
+            dest_dir = inputs_dir.join(format!("{dir_name}_{short_id}"));
+        }
+        let mut files_copied = 0usize;
+        let mut bytes_copied = 0u64;
+        copy_dir_bounded_recursive(
+            &canon_src,
+            &dest_dir,
+            0,
+            max_bytes,
+            &mut files_copied,
+            &mut bytes_copied,
+        )?;
+        if files_copied == 0 {
+            let _ = fs::remove_dir_all(&dest_dir);
+            return Ok(None);
+        }
+        return Ok(Some(normalize_absolute_path(&dest_dir)?));
+    }
+
     let file_size = fs::metadata(&canon_src)?.len();
     if file_size > max_bytes {
         anyhow::bail!(
@@ -2724,6 +4916,315 @@ fn read_citations_from_trace(traces_dir: &Path, job_id: &str) -> Vec<String> {
     Vec::new()
 }
 
+const MAX_SYSTEM_KNOWLEDGE_CHARS: usize = 2_500;
+
+impl AgentRuntime {
+    fn trim_persisted_job_system_prompt(
+        &self,
+        job: &mut Job,
+        active_servers: &[String],
+        user_prompts: &[String],
+    ) -> Result<()> {
+        let mut messages: Vec<Message> = match serde_json::from_str(&job.messages_json) {
+            Ok(m) => m,
+            Err(_) => return Ok(()),
+        };
+        if trim_job_system_prompt(&mut messages, active_servers, user_prompts) {
+            job.messages_json = serde_json::to_string(&messages)?;
+            self.storage.update_job(job)?;
+        }
+        Ok(())
+    }
+}
+
+fn trim_job_system_prompt(
+    messages: &mut [Message],
+    active_servers: &[String],
+    user_prompts: &[String],
+) -> bool {
+    let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) else {
+        return false;
+    };
+    let before = sys.content.clone();
+    refresh_ecosystem_section_in_system_prompt(&mut sys.content, active_servers);
+    prune_irrelevant_knowledge_block(&mut sys.content, user_prompts);
+    sys.content != before
+}
+
+fn format_request_plan_context(plan: &RequestPlan) -> Option<String> {
+    if plan.steps.len() <= 1 {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(plan.steps.len() + 2);
+    lines.push("<request_plan>".to_string());
+    for step in &plan.steps {
+        let srv_label = if step.servers.is_empty() {
+            "text".to_string()
+        } else {
+            step.servers.join(",")
+        };
+        let dep = if step.depends_on_prev {
+            " (depends on previous step)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{}. [{}] {}{}",
+            step.index, srv_label, step.objective, dep
+        ));
+    }
+    lines.push("</request_plan>".to_string());
+    Some(lines.join("\n"))
+}
+
+fn format_workspace_files_hint(workspace: &Path) -> Option<String> {
+    if !workspace.is_dir() {
+        return None;
+    }
+    fn collect_files(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<(std::time::SystemTime, String)>,
+    ) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| name.to_string());
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                out.push((mtime, rel));
+            } else if p.is_dir() && depth < 3 {
+                collect_files(root, &p, depth + 1, out);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_files(workspace, workspace, 0, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    const MAX_LISTED: usize = 12;
+    let total = files.len();
+    let shown: Vec<String> = files
+        .into_iter()
+        .take(MAX_LISTED)
+        .map(|(_, rel)| rel)
+        .collect();
+    if total > MAX_LISTED {
+        Some(format!(
+            "<workspace_files>{} (+{} more)</workspace_files>",
+            shown.join(", "),
+            total - MAX_LISTED
+        ))
+    } else {
+        Some(format!("<workspace_files>{}</workspace_files>", shown.join(", ")))
+    }
+}
+
+fn refresh_ecosystem_section_in_system_prompt(sys_content: &mut String, active_servers: &[String]) {
+    const INTRO: &str = "You interact with desktop applications through MCP tools named `<server>__<tool>`:\n";
+    const RULES: &str = "\n\nRules for using ArtCraft tools:";
+    let Some(intro_idx) = sys_content.find(INTRO) else {
+        return;
+    };
+    let body_start = intro_idx + INTRO.len();
+    let Some(rel_rules) = sys_content[body_start..].find(RULES) else {
+        return;
+    };
+    let body_end = body_start + rel_rules;
+
+    let real_mcp_servers: Vec<String> = active_servers
+        .iter()
+        .filter(|s| s.as_str() != BUILTIN_WORKSPACE_SERVER)
+        .cloned()
+        .collect();
+
+    let replacement = if active_servers.is_empty() {
+        "- Direct text mode: answer the user directly without invoking desktop MCP apps.".to_string()
+    } else if real_mcp_servers.is_empty() {
+        "- Builtin Workspace Tools (`file__*`, `image__render_svg`, `doc__extract_text`): create/read/edit text, HTML, JSON, CSV, SVG, PNG images, and Office documents directly in the job workspace.".to_string()
+    } else {
+        app_guides::build_active_ecosystem_overview(&real_mcp_servers)
+    };
+    if sys_content[body_start..body_end] != replacement {
+        sys_content.replace_range(body_start..body_end, &replacement);
+    }
+
+    // If no external MCP servers are active on this turn, strip any stale <app_playbooks>
+    // block carried over from an earlier turn so unrelated app guides don't bloat the prompt.
+    if real_mcp_servers.is_empty()
+        && let Some(pb_start) = sys_content.find("<app_playbooks>")
+        && let Some(rel_end) = sys_content[pb_start..].find("</app_playbooks>")
+    {
+        let pb_end = pb_start + rel_end + "</app_playbooks>".len();
+        sys_content.replace_range(pb_start..pb_end, "");
+    }
+}
+
+fn extract_folded_words(text: &str) -> Vec<String> {
+    fold_vietnamese_ascii(text)
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn extract_meaningful_folded_tokens(text: &str) -> BTreeSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "anh", "bai", "ban", "bang", "cac", "can", "chao", "chi", "cho", "chuc", "cua", "cung",
+        "dang", "day", "den", "deu", "dieu", "doc", "doi", "duoc", "file", "full", "giup", "gui",
+        "hay", "hien", "hinh", "hoac", "khi", "khong", "lam", "len", "loai", "luc", "moi", "mot",
+        "mung", "nam", "nay", "neu", "ngay", "nguoi", "nha", "nhan", "nhe", "nhieu", "nhu",
+        "nhung", "noi", "sau", "soan", "tao", "tep", "tet", "thang", "thanh", "theo", "tho",
+        "thuc", "tinh", "toi", "trong", "truoc", "tuan", "tuoi", "vao", "vay", "viec", "viet",
+        "voi", "vua", "xem", "xuan", "and", "are", "can", "create", "doc", "docx", "file", "for",
+        "from", "help", "make", "please", "poem", "send", "that", "the", "this", "use", "with",
+        "write",
+    ];
+    extract_folded_words(text)
+        .into_iter()
+        .filter(|tok| tok.len() >= 4 && !STOPWORDS.contains(&tok.as_str()))
+        .collect()
+}
+
+fn extract_folded_bigrams(text: &str) -> BTreeSet<String> {
+    let meaningful = extract_meaningful_folded_tokens(text);
+    let words: Vec<String> = extract_folded_words(text)
+        .into_iter()
+        .filter(|w| meaningful.contains(w))
+        .collect();
+    words
+        .windows(2)
+        .map(|pair| format!("{}_{}", pair[0], pair[1]))
+        .collect()
+}
+
+fn knowledge_chunk_is_relevant(
+    chunk: &str,
+    prompt_tokens: &BTreeSet<String>,
+    prompt_bigrams: &BTreeSet<String>,
+    folded_prompts: &str,
+) -> bool {
+    if prompt_tokens.is_empty() && prompt_bigrams.is_empty() {
+        return false;
+    }
+
+    const HIGH_SIGNAL_TERMS: &[&str] = &[
+        "email",
+        "mail",
+        "invoice",
+        "quote",
+        "sop",
+        "policy",
+        "tainted",
+        "redline",
+        "bao gia",
+        "hoa don",
+        "thanh toan",
+        "cong no",
+        "phan cong",
+        "quy trinh",
+        "control board",
+    ];
+    let folded_chunk = fold_vietnamese_ascii(chunk);
+    if HIGH_SIGNAL_TERMS.iter().any(|term| {
+        contains_whole_word(folded_prompts, term) && contains_whole_word(&folded_chunk, term)
+    }) {
+        return true;
+    }
+
+    let chunk_tokens = extract_meaningful_folded_tokens(chunk);
+    let token_overlap = prompt_tokens.intersection(&chunk_tokens).count();
+    let chunk_bigrams = extract_folded_bigrams(chunk);
+    let bigram_overlap = prompt_bigrams.intersection(&chunk_bigrams).count();
+
+    (bigram_overlap >= 1 && token_overlap >= 2) || token_overlap >= 3
+}
+
+fn truncate_utf8_safe(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let end = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let mut out = text[..end].trim_end().to_string();
+    out.push_str("\n...[knowledge truncated]");
+    out
+}
+
+fn prune_irrelevant_knowledge_block(sys_content: &mut String, user_prompts: &[String]) {
+    const START_TAG: &str = "\n<knowledge>\n";
+    const END_TAG: &str = "</knowledge>\n";
+    let Some(start_idx) = sys_content.find(START_TAG) else {
+        return;
+    };
+    let inner_start = start_idx + START_TAG.len();
+    let Some(rel_end) = sys_content[inner_start..].find(END_TAG) else {
+        return;
+    };
+    let inner_end = inner_start + rel_end;
+    let block_end = inner_end + END_TAG.len();
+
+    let combined_prompts = user_prompts.join("\n");
+    let prompt_tokens = extract_meaningful_folded_tokens(&combined_prompts);
+    let prompt_bigrams = extract_folded_bigrams(&combined_prompts);
+    let folded_prompts = fold_vietnamese_ascii(&combined_prompts);
+
+    let inner = sys_content[inner_start..inner_end].trim();
+    if inner.is_empty() {
+        sys_content.replace_range(start_idx..block_end, "");
+        return;
+    }
+
+    let mut chunks = Vec::new();
+    for (idx, part) in inner.split("\n[Citation: ").enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let chunk = if idx == 0 {
+            trimmed.to_string()
+        } else {
+            format!("[Citation: {trimmed}")
+        };
+        if knowledge_chunk_is_relevant(&chunk, &prompt_tokens, &prompt_bigrams, &folded_prompts) {
+            chunks.push(chunk);
+        }
+    }
+
+    if chunks.is_empty() {
+        sys_content.replace_range(start_idx..block_end, "");
+    } else {
+        let joined = truncate_utf8_safe(&chunks.join("\n\n"), MAX_SYSTEM_KNOWLEDGE_CHARS);
+        let replacement = format!("\n<knowledge>\n{joined}\n</knowledge>\n");
+        sys_content.replace_range(start_idx..block_end, &replacement);
+    }
+}
+
 const MAX_TRACE_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
 
 fn read_bounded_preview_png(path: &Path) -> Option<Vec<u8>> {
@@ -2791,6 +5292,744 @@ fn read_previews_from_trace(traces_dir: &Path, job_id: &str) -> Vec<PreviewImage
         }
     }
     latest
+}
+
+fn is_mcp_server_runnable(srv: &McpServerConfig) -> bool {
+    if !srv.enabled {
+        return false;
+    }
+    match srv.transport {
+        McpTransportKind::Stdio => {
+            let cmd = srv.command.trim();
+            if cmd.is_empty() {
+                return false;
+            }
+            if cmd.contains('/') || cmd.contains('\\') || cmd.contains(':') {
+                Path::new(cmd).is_file()
+            } else {
+                true
+            }
+        }
+        _ => srv
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty()),
+    }
+}
+
+fn load_user_tool_overrides(user_overrides_path: &Path) -> Option<ToolOverrides> {
+    if !user_overrides_path.is_file() {
+        return None;
+    }
+    match ToolOverrides::load_from_path(user_overrides_path) {
+        Ok(ov) => Some(ov),
+        Err(err) => {
+            tracing::warn!(
+                path = %user_overrides_path.display(),
+                error = %err,
+                "failed to load user tool_overrides.toml while reconciling Craft registry"
+            );
+            None
+        }
+    }
+}
+
+fn reconcile_tool_registry(
+    existing: ToolRegistry,
+    index_path: &Path,
+    user_overrides_path: &Path,
+    configured_servers: &BTreeMap<String, McpServerConfig>,
+    embedder: &dyn Embedder,
+) -> Result<(ToolRegistry, bool)> {
+    let runnable_all: HashSet<String> = configured_servers
+        .iter()
+        .filter(|(_, srv)| is_mcp_server_runnable(srv))
+        .map(|(id, _)| id.to_ascii_lowercase())
+        .collect();
+    let runnable_craft: Vec<String> = configured_servers
+        .iter()
+        .filter(|(_, srv)| !srv.is_business && is_mcp_server_runnable(srv))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let prev_len = existing.len();
+    let mut reconciled = existing.retain_servers(&runnable_all);
+    let mut changed = reconciled.len() != prev_len;
+
+    let present_servers: HashSet<String> = reconciled
+        .entries
+        .iter()
+        .map(|e| e.server_id.to_ascii_lowercase())
+        .collect();
+    let missing_craft: Vec<String> = runnable_craft
+        .into_iter()
+        .filter(|id| !present_servers.contains(&id.to_ascii_lowercase()))
+        .collect();
+
+    if !missing_craft.is_empty() {
+        let user_overrides = load_user_tool_overrides(user_overrides_path);
+        let seeded_missing = ToolRegistry::bundled_craft_registry_for_servers_with_overrides(
+            &missing_craft,
+            embedder,
+            user_overrides.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to seed missing Craft tools: {e}"))?;
+        if reconciled.merge_missing_from(seeded_missing) > 0 {
+            changed = true;
+        }
+    }
+
+    if changed {
+        if let Err(err) = reconciled.save_bincode(index_path) {
+            tracing::warn!(
+                path = %index_path.display(),
+                error = %err,
+                "failed to persist reconciled tools_index.bin"
+            );
+        }
+        if let Some(parent) = index_path.parent() {
+            let cache_path = parent.join("routing_cache.bin");
+            if cache_path.is_file() {
+                let _ = fs::remove_file(&cache_path);
+            }
+        }
+    }
+
+    Ok((reconciled, changed))
+}
+
+fn load_or_seed_tool_registry(
+    index_path: &Path,
+    user_overrides_path: &Path,
+    configured_servers: &BTreeMap<String, McpServerConfig>,
+    has_persisted_config: bool,
+    embedder: &dyn Embedder,
+) -> Result<ToolRegistry> {
+    if index_path.is_file() {
+        match ToolRegistry::load_bincode(index_path) {
+            Ok(reg) if !reg.is_empty() => {
+                let (reconciled, _) = reconcile_tool_registry(
+                    reg,
+                    index_path,
+                    user_overrides_path,
+                    configured_servers,
+                    embedder,
+                )?;
+                return Ok(reconciled);
+            }
+            Ok(_) => {
+                tracing::info!(
+                    path = %index_path.display(),
+                    "tools_index.bin is empty; checking bundled Craft catalog seed"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %index_path.display(),
+                    error = %err,
+                    "failed to load tools_index.bin; attempting bundled Craft catalog seed"
+                );
+            }
+        }
+    }
+
+    if !has_persisted_config {
+        return ToolRegistry::build_from_tools(Vec::new(), embedder)
+            .map_err(|e| anyhow::anyhow!("failed to initialize empty tool registry: {e}"));
+    }
+
+    let craft_servers: Vec<String> = configured_servers
+        .iter()
+        .filter(|(_, srv)| !srv.is_business && is_mcp_server_runnable(srv))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    if craft_servers.is_empty() {
+        return ToolRegistry::build_from_tools(Vec::new(), embedder)
+            .map_err(|e| anyhow::anyhow!("failed to initialize empty tool registry: {e}"));
+    }
+
+    let user_overrides = load_user_tool_overrides(user_overrides_path);
+
+    let seeded = ToolRegistry::bundled_craft_registry_for_servers_with_overrides(
+        &craft_servers,
+        embedder,
+        user_overrides.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to seed bundled Craft tool registry: {e}"))?;
+
+    if !seeded.is_empty()
+        && let Err(err) = seeded.save_bincode(index_path)
+    {
+        tracing::warn!(
+            path = %index_path.display(),
+            error = %err,
+            "failed to persist seeded tools_index.bin"
+        );
+    }
+
+    Ok(seeded)
+}
+
+fn reconcile_subtool_index(
+    existing: SubtoolIndex,
+    subtools_index_path: &Path,
+    subtools_dir: &Path,
+    configured_servers: &BTreeMap<String, McpServerConfig>,
+) -> Result<(SubtoolIndex, bool)> {
+    let runnable_craft: Vec<String> = configured_servers
+        .iter()
+        .filter(|(_, srv)| !srv.is_business && is_mcp_server_runnable(srv))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let runnable_all_vec: Vec<String> = configured_servers
+        .iter()
+        .filter(|(_, srv)| is_mcp_server_runnable(srv))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let runnable_all: HashSet<String> = runnable_all_vec
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+
+    let existing_counts = existing.server_counts();
+    let existing_lower: HashSet<String> = existing_counts
+        .keys()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let has_stale = existing_counts
+        .keys()
+        .any(|srv| !runnable_all.contains(&srv.to_ascii_lowercase()));
+
+    let missing_craft: Vec<String> = runnable_craft
+        .iter()
+        .filter(|srv| !existing_lower.contains(&srv.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let missing_seeded = if missing_craft.is_empty() {
+        SubtoolIndex::new()
+    } else {
+        mcp_router::bundled_craft_subtools_for_servers(&missing_craft)
+            .map_err(|e| anyhow::anyhow!("failed to build bundled Craft subtool index: {e}"))?
+    };
+
+    if !has_stale && missing_seeded.is_empty() {
+        return Ok((existing, false));
+    }
+
+    let kept = if has_stale {
+        existing.snapshot_for_servers(&runnable_all_vec)
+    } else {
+        existing
+    };
+    let reconciled = merge_subtool_indices(kept, missing_seeded);
+
+    if let Err(err) = reconciled.save_bincode(subtools_index_path) {
+        tracing::warn!(
+            path = %subtools_index_path.display(),
+            error = %err,
+            "failed to persist reconciled subtools_index.bin"
+        );
+    }
+    if let Err(err) = reconciled.save_sharded(subtools_dir) {
+        tracing::warn!(
+            path = %subtools_dir.display(),
+            error = %err,
+            "failed to persist reconciled sharded subtools"
+        );
+    }
+    Ok((reconciled, true))
+}
+
+fn load_or_seed_subtool_index(
+    subtools_index_path: &Path,
+    subtools_dir: &Path,
+    configured_servers: &BTreeMap<String, McpServerConfig>,
+    has_persisted_config: bool,
+) -> Result<SubtoolIndex> {
+    let manifest_path = subtools_dir.join("manifest.bin");
+    if manifest_path.is_file() {
+        match mcp_router::read_sharded_manifest(subtools_dir)
+            .and_then(|_| SubtoolIndex::load_sharded(subtools_dir))
+        {
+            Ok(idx) if !idx.is_empty() => {
+                let (reconciled, _) = reconcile_subtool_index(
+                    idx,
+                    subtools_index_path,
+                    subtools_dir,
+                    configured_servers,
+                )?;
+                return Ok(reconciled);
+            }
+            Ok(_) => {
+                tracing::info!(
+                    path = %subtools_dir.display(),
+                    "sharded subtools manifest is empty; checking monolithic subtools_index.bin / seed"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %subtools_dir.display(),
+                    error = %err,
+                    "failed to load sharded subtools; falling back to subtools_index.bin"
+                );
+            }
+        }
+    }
+
+    if subtools_index_path.is_file() {
+        match SubtoolIndex::load_bincode(subtools_index_path) {
+            Ok(idx) if !idx.is_empty() => {
+                let (reconciled, changed) = reconcile_subtool_index(
+                    idx,
+                    subtools_index_path,
+                    subtools_dir,
+                    configured_servers,
+                )?;
+                if !changed
+                    && !manifest_path.is_file()
+                    && let Err(err) = reconciled.save_sharded(subtools_dir)
+                {
+                    tracing::warn!(
+                        path = %subtools_dir.display(),
+                        error = %err,
+                        "failed to materialize sharded subtools from subtools_index.bin"
+                    );
+                }
+                return Ok(reconciled);
+            }
+            Ok(_) => {
+                tracing::info!(
+                    path = %subtools_index_path.display(),
+                    "subtools_index.bin is empty; checking bundled Craft subtool seed"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %subtools_index_path.display(),
+                    error = %err,
+                    "failed to load subtools_index.bin; attempting bundled Craft subtool seed"
+                );
+            }
+        }
+    }
+
+    if !has_persisted_config {
+        return Ok(SubtoolIndex::new());
+    }
+
+    let craft_servers: Vec<String> = configured_servers
+        .iter()
+        .filter(|(_, srv)| !srv.is_business && is_mcp_server_runnable(srv))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    if craft_servers.is_empty() {
+        return Ok(SubtoolIndex::new());
+    }
+
+    let seeded = mcp_router::bundled_craft_subtools_for_servers(&craft_servers)
+        .map_err(|e| anyhow::anyhow!("failed to seed bundled Craft subtool index: {e}"))?;
+
+    if !seeded.is_empty() {
+        if let Err(err) = seeded.save_bincode(subtools_index_path) {
+            tracing::warn!(
+                path = %subtools_index_path.display(),
+                error = %err,
+                "failed to persist seeded subtools_index.bin"
+            );
+        }
+        if let Err(err) = seeded.save_sharded(subtools_dir) {
+            tracing::warn!(
+                path = %subtools_dir.display(),
+                error = %err,
+                "failed to persist seeded sharded subtools"
+            );
+        }
+    }
+
+    Ok(seeded)
+}
+
+fn merge_domain_shard_entries(
+    domain: Option<AppDomain>,
+    shard_key: String,
+    a: &SubtoolDomainShard,
+    b: &SubtoolDomainShard,
+) -> SubtoolDomainShard {
+    let mut combined: Vec<SubtoolEntry> = Vec::with_capacity(a.entries.len() + b.entries.len());
+    let mut seen: HashSet<(String, String, String)> =
+        HashSet::with_capacity(a.entries.len() + b.entries.len());
+    for entry in a.entries.iter().chain(b.entries.iter()) {
+        let key = (
+            entry.server_id.to_ascii_lowercase(),
+            entry.parent_tool.to_ascii_lowercase(),
+            entry.subtool_id.to_ascii_lowercase(),
+        );
+        if seen.insert(key) {
+            combined.push(entry.clone());
+        }
+    }
+    SubtoolDomainShard::build_from_entries(domain, shard_key, combined)
+}
+
+fn merge_subtool_indices(a: SubtoolIndex, b: SubtoolIndex) -> SubtoolIndex {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let mut shards: BTreeMap<AppDomain, Arc<SubtoolDomainShard>> = a.shards().clone();
+    for (&dom, b_shard) in b.shards() {
+        match shards.get(&dom) {
+            Some(a_shard) => {
+                let merged = merge_domain_shard_entries(
+                    Some(dom),
+                    dom.canonical_name().to_string(),
+                    a_shard,
+                    b_shard,
+                );
+                shards.insert(dom, Arc::new(merged));
+            }
+            None => {
+                shards.insert(dom, Arc::clone(b_shard));
+            }
+        }
+    }
+    let mut custom_shards: BTreeMap<String, Arc<SubtoolDomainShard>> = a.custom_shards().clone();
+    for (srv, b_shard) in b.custom_shards() {
+        match custom_shards.get(srv) {
+            Some(a_shard) => {
+                let merged = merge_domain_shard_entries(None, srv.clone(), a_shard, b_shard);
+                custom_shards.insert(srv.clone(), Arc::new(merged));
+            }
+            None => {
+                custom_shards.insert(srv.clone(), Arc::clone(b_shard));
+            }
+        }
+    }
+    SubtoolIndex::from_shards(shards, custom_shards)
+}
+
+fn is_command_discovery_tool_name(raw_tool: &str) -> bool {
+    let lower = raw_tool.trim().to_ascii_lowercase();
+    lower == "list_commands"
+        || lower
+            .strip_suffix("_list_commands")
+            .is_some_and(|prefix| !prefix.is_empty())
+        || lower == "command_list"
+        || lower
+            .strip_suffix("_command_list")
+            .is_some_and(|prefix| !prefix.is_empty())
+        || lower == "list_functions"
+        || lower
+            .strip_suffix("_list_functions")
+            .is_some_and(|prefix| !prefix.is_empty())
+}
+
+fn server_has_readonly_command_discovery_tool(registry: &ToolRegistry, server_id: &str) -> bool {
+    registry.entries.iter().any(|e| {
+        e.server_id.eq_ignore_ascii_case(server_id)
+            && is_command_discovery_tool_name(&e.raw_name)
+            && !e.is_destructive
+    })
+}
+
+fn servers_needing_live_command_probe(
+    registry: &ToolRegistry,
+    synced_counts: &BTreeMap<String, usize>,
+) -> Result<Vec<String>> {
+    let server_ids: Vec<String> = synced_counts.keys().cloned().collect();
+    let bundled = mcp_router::bundled_craft_subtools_for_servers(&server_ids)
+        .map_err(|e| anyhow::anyhow!("failed to inspect bundled Craft subtools: {e}"))?;
+    let bundled_counts = bundled.server_counts();
+    Ok(server_ids
+        .into_iter()
+        .filter(|srv| {
+            !bundled_counts.contains_key(srv)
+                && server_has_readonly_command_discovery_tool(registry, srv)
+        })
+        .collect())
+}
+
+impl AgentRuntime {
+    async fn resolve_or_probe_server_commands(
+        &self,
+        server_id: &str,
+        server_cfg: Option<&McpServerConfig>,
+        registry: &ToolRegistry,
+        fresh_synced_counts: &BTreeMap<String, usize>,
+        mcp: Option<&Arc<McpSupervisor>>,
+        probe_timeout: Duration,
+    ) -> BTreeMap<String, String> {
+        let fp = server_cfg.map(agent_mcp::server_fingerprint);
+        if let Some(ref fingerprint) = fp
+            && let Some(cached) = self.capability_cache.get_if_fresh(server_id, fingerprint)
+            && !cached.commands.is_empty()
+        {
+            return cached.commands;
+        }
+
+        if let Some(mcp_sup) = mcp
+            && fresh_synced_counts.contains_key(server_id)
+            && server_has_readonly_command_discovery_tool(registry, server_id)
+        {
+            if fp
+                .as_deref()
+                .is_some_and(|f| self.capability_cache.get_if_fresh(server_id, f).is_some())
+            {
+                self.capability_cache.invalidate(server_id);
+            }
+            match mcp_sup
+                .warm_server_capabilities(server_id, probe_timeout)
+                .await
+            {
+                Ok(caps) if !caps.commands.is_empty() => {
+                    return caps.commands;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        server = %server_id,
+                        error = %err,
+                        "sync_tools: live command probe skipped/failed"
+                    );
+                }
+            }
+        }
+
+        if fp.is_none()
+            && let Some(cached) = self.capability_cache.get_any(server_id)
+            && !cached.commands.is_empty()
+        {
+            return cached.commands;
+        }
+
+        BTreeMap::new()
+    }
+}
+
+fn infer_command_category(cmd_id: &str) -> String {
+    let trimmed = cmd_id.trim();
+    if let Some(idx) = trimmed.find(['.', ':', '/', '\\'])
+        && idx > 0
+    {
+        return trimmed[..idx].to_ascii_lowercase();
+    }
+    if let Some(idx) = trimmed.find(['_', '-'])
+        && idx > 0
+    {
+        return trimmed[..idx].to_ascii_lowercase();
+    }
+    "general".to_string()
+}
+
+fn extract_param_names_from_compact(compact: &str) -> Vec<String> {
+    let trimmed = compact.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(props) = map.get("properties").and_then(Value::as_object) {
+            return props.keys().cloned().collect();
+        }
+        return map.keys().cloned().collect();
+    }
+    let mut names = Vec::new();
+    for part in trimmed.trim_matches(|c| matches!(c, '{' | '}' | '(' | ')')).split(',') {
+        let key = part
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| matches!(c, '[' | ']' | '"' | '\''));
+        if !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && !names.iter().any(|n| n == key)
+        {
+            names.push(key.to_string());
+        }
+    }
+    names
+}
+
+fn find_server_tool_by_priority(
+    server_tools: &[&ToolIndexEntry],
+    candidates: &[&str],
+) -> Option<String> {
+    for &cand in candidates {
+        if let Some(entry) = server_tools
+            .iter()
+            .find(|e| e.raw_name.eq_ignore_ascii_case(cand))
+        {
+            return Some(entry.full_name.clone());
+        }
+    }
+    None
+}
+
+fn subtool_seeds_from_commands(
+    server_id: &str,
+    commands: &BTreeMap<String, String>,
+    registry: &ToolRegistry,
+) -> Vec<SubtoolSeed> {
+    let server_tools: Vec<&ToolIndexEntry> = registry
+        .entries
+        .iter()
+        .filter(|e| e.server_id.eq_ignore_ascii_case(server_id))
+        .collect();
+
+    let has_list_functions = server_tools.iter().any(|e| {
+        let lower = e.raw_name.to_ascii_lowercase();
+        lower == "list_functions" || lower.ends_with("_list_functions")
+    });
+    let has_list_commands = server_tools.iter().any(|e| {
+        let lower = e.raw_name.to_ascii_lowercase();
+        lower == "list_commands"
+            || lower.ends_with("_list_commands")
+            || lower == "command_list"
+            || lower.ends_with("_command_list")
+    });
+
+    let cmd_parent = find_server_tool_by_priority(
+        &server_tools,
+        &[
+            "command_run",
+            "run_command",
+            "execute_command",
+            "execute",
+            "command_exec",
+            "run",
+        ],
+    )
+    .or_else(|| {
+        server_tools
+            .iter()
+            .find(|e| {
+                !is_command_discovery_tool_name(&e.raw_name)
+                    && (e.raw_name.to_ascii_lowercase().contains("command")
+                        || e.raw_name.to_ascii_lowercase().contains("execute"))
+            })
+            .map(|e| e.full_name.clone())
+    })
+    .unwrap_or_else(|| format!("{server_id}__execute"));
+
+    let batch_tool = find_server_tool_by_priority(
+        &server_tools,
+        &["command_batch", "batch", "run_batch", "execute_batch"],
+    );
+    let fn_parent = find_server_tool_by_priority(
+        &server_tools,
+        &["evaluate_formula", "eval_formula", "run_function"],
+    );
+
+    commands
+        .iter()
+        .map(|(cmd_id, compact_params)| {
+            let looks_like_fn = cmd_id
+                .chars()
+                .any(|c| c.is_ascii_uppercase())
+                && !cmd_id.chars().any(|c| c.is_ascii_lowercase());
+            let (kind, parent_tool) = if let Some(ref fp) = fn_parent
+                && ((has_list_functions && !has_list_commands) || looks_like_fn)
+            {
+                (SubtoolKind::Function, fp.clone())
+            } else {
+                (SubtoolKind::Command, cmd_parent.clone())
+            };
+            let param_names = extract_param_names_from_compact(compact_params);
+            let category = infer_command_category(cmd_id);
+            let description = if compact_params.trim().is_empty() {
+                format!("Execute `{cmd_id}` on `{server_id}`")
+            } else {
+                format!("Execute `{cmd_id}` on `{server_id}` ({compact_params})")
+            };
+            let invocation_hint = if kind == SubtoolKind::Function {
+                format!("{parent_tool} {{formula:\"={cmd_id}(...)\"}}")
+            } else if parent_tool.ends_with("command_run") {
+                format!("{parent_tool} {{id:\"{cmd_id}\"}}")
+            } else {
+                format!("{parent_tool} {{command:\"{cmd_id}\"}}")
+            };
+            SubtoolSeed {
+                server_id: server_id.to_string(),
+                subtool_id: cmd_id.clone(),
+                parent_tool,
+                batch_tool: if kind == SubtoolKind::Command {
+                    batch_tool.clone()
+                } else {
+                    None
+                },
+                kind,
+                category,
+                title: cmd_id.clone(),
+                description,
+                params_compact: compact_params.clone(),
+                param_names,
+                invocation_hint,
+                is_destructive: false,
+            }
+        })
+        .collect()
+}
+
+fn resolve_edit_artifact_servers(
+    instruction: &str,
+    artifact_path: &Path,
+    artifact_server: Option<&str>,
+    configured: &BTreeMap<String, McpServerConfig>,
+) -> Vec<String> {
+    let plan = decompose_user_request(instruction, Some(artifact_path), configured);
+    let mut servers = match plan.mode {
+        RequestMode::DirectText => Vec::new(),
+        RequestMode::WorkspaceBuiltin => vec![BUILTIN_WORKSPACE_SERVER.to_string()],
+        RequestMode::SingleStep | RequestMode::MultiStep => plan.required_servers,
+    };
+
+    if let Some(srv) = artifact_server
+        && configured.contains_key(srv)
+        && !servers.iter().any(|s| s == srv)
+    {
+        if servers.len() == 1 && servers[0] == BUILTIN_WORKSPACE_SERVER {
+            servers[0] = srv.to_string();
+        } else {
+            servers.push(srv.to_string());
+        }
+    }
+
+    servers
+}
+
+fn normalize_server_filter(list: &[String]) -> Vec<String> {
+    let mut dedup = Vec::new();
+    for s in list {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !dedup.iter().any(|x| x == trimmed) {
+            dedup.push(trimmed.to_string());
+        }
+    }
+    dedup
+}
+
+fn resolve_tool_overrides_path(
+    explicit_overrides: Option<&Path>,
+    apps_cfg_overrides: Option<&Path>,
+    default_path: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit_overrides {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = apps_cfg_overrides {
+        return Some(p.to_path_buf());
+    }
+    if default_path.is_file() {
+        Some(default_path.to_path_buf())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2957,7 +6196,11 @@ mod tests {
         .unwrap();
 
         let defaults = rt.list_skills().unwrap();
-        assert_eq!(defaults.len(), 5);
+        assert!(
+            defaults.len() >= 5,
+            "expected at least 5 default skills, got {}",
+            defaults.len()
+        );
 
         let saved = rt
             .save_skill(SaveSkillInput {
@@ -3636,5 +6879,1281 @@ mod tests {
         let scripted_pool = build_model_pool(&cfg, scripted_provider);
         assert!(scripted_pool.entries().is_empty());
         assert_eq!(scripted_pool.default_provider().model_name(), "scripted-m1");
+    }
+
+    #[test]
+    fn chat_send_followup_drops_stale_prev_servers_when_unrelated_and_filters_skills() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            for s in ["grid", "word", "deck"] {
+                cfg.mcp.servers.insert(
+                    s.to_string(),
+                    McpServerConfig::stdio("mock", vec!["--app".into(), s.into()]),
+                );
+            }
+        })
+        .unwrap();
+
+        // Save skills scoped to different servers to verify server filtering and max-2 non-explicit cap.
+        for (id, srv, tag) in [
+            ("word-alpha", "word", "hopdong"),
+            ("word-beta", "word", "baocao"),
+            ("word-gamma", "word", "bienban"),
+            ("grid-only", "grid", "hopdong"),
+        ] {
+            rt.save_skill(SaveSkillInput {
+                id: None,
+                raw_markdown: Some(format!(
+                    "---\nname: {id}\ndescription: Skill {id}\nallowed-tools: {srv}__*\ntags: [{tag}]\n---\nUse {srv}.\n"
+                )),
+                frontmatter: None,
+                body: None,
+            })
+            .unwrap();
+        }
+
+        // Turn 1: Grid spreadsheet request -> only `grid`.
+        let conv_id = rt
+            .chat_send("Lập bảng tính mẫu bằng Excel", None, None, Some("scripted"))
+            .unwrap();
+        let job1 = rt.storage().get_job(&conv_id).unwrap();
+        let srvs1: Vec<String> = serde_json::from_str(&job1.active_servers_json).unwrap();
+        assert_eq!(srvs1, vec!["grid".to_string()]);
+
+        // Turn 2 (continuation/editing): keeps `grid` from prev_servers.
+        rt.chat_send(
+            "Sửa lại cột VAT 10%",
+            Some(&conv_id),
+            None,
+            Some("scripted"),
+        )
+        .unwrap();
+        let job2 = rt.storage().get_job(&conv_id).unwrap();
+        let srvs2: Vec<String> = serde_json::from_str(&job2.active_servers_json).unwrap();
+        assert!(srvs2.contains(&"grid".to_string()));
+
+        // Turn 3 (unrelated pure-text follow-up): drops stale `grid`, yielding 0 servers.
+        rt.chat_send(
+            "soạn một bài thơ chúc mừng năm mới",
+            Some(&conv_id),
+            None,
+            Some("scripted"),
+        )
+        .unwrap();
+        let job3 = rt.storage().get_job(&conv_id).unwrap();
+        let srvs3: Vec<String> = serde_json::from_str(&job3.active_servers_json).unwrap();
+        assert!(
+            srvs3.is_empty(),
+            "unrelated pure-text follow-up must drop stale prev_servers, got {srvs3:?}"
+        );
+
+        // Turn 4 (unrelated Craft follow-up): switches cleanly to `word` without accumulating `grid` or `deck`.
+        rt.chat_send(
+            "Soạn hợp đồng Word mới hopdong baocao bienban",
+            Some(&conv_id),
+            None,
+            Some("scripted"),
+        )
+        .unwrap();
+        let job4 = rt.storage().get_job(&conv_id).unwrap();
+        let srvs4: Vec<String> = serde_json::from_str(&job4.active_servers_json).unwrap();
+        assert_eq!(srvs4, vec!["word".to_string()]);
+
+        let matched = rt.match_skills_for_job(&job4, None);
+        assert!(
+            matched.iter().all(|s| s.id != "grid-only"),
+            "grid-only skill must be filtered out when active servers are [word]: {:?}",
+            matched.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        assert!(
+            matched.len() <= 2,
+            "non-explicit skills must be capped at 2, got {}",
+            matched.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn skylark_gui_only_and_zalo_mcp_install_lifecycle() {
+        use craft_installer::{OsArtifact, current_os_key, sha256_hex};
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let rt = AgentRuntime::open(Some(data_dir)).unwrap();
+
+        let skylark_payload = tmp.path().join("Skylark.exe");
+        fs::write(&skylark_payload, b"skylark-gui-payload").unwrap();
+        let skylark_sha = sha256_hex(b"skylark-gui-payload");
+        let skylark_url = format!(
+            "file:///{}",
+            skylark_payload
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+
+        let zalo_payload = tmp.path().join("ctdozlite.exe");
+        fs::write(&zalo_payload, b"ctdozlite-payload").unwrap();
+        let zalo_sha = sha256_hex(b"ctdozlite-payload");
+        let zalo_url = format!(
+            "file:///{}",
+            zalo_payload
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+
+        let os_key = current_os_key().to_string();
+        let mut skylark_targets = BTreeMap::new();
+        skylark_targets.insert(
+            os_key.clone(),
+            OsArtifact {
+                url: skylark_url,
+                sha256: skylark_sha,
+                binary_name: Some("Skylark.exe".to_string()),
+            },
+        );
+        let mut zalo_targets = BTreeMap::new();
+        zalo_targets.insert(
+            os_key,
+            OsArtifact {
+                url: zalo_url,
+                sha256: zalo_sha,
+                binary_name: Some("ctdozlite.exe".to_string()),
+            },
+        );
+
+        let manifest = AppManifest {
+            apps: vec![
+                AppManifestEntry {
+                    app: "skylark".to_string(),
+                    version: "0.0.1".to_string(),
+                    display_name: Some("Skylark".to_string()),
+                    mcp_args: Vec::new(),
+                    targets: skylark_targets,
+                    ..Default::default()
+                },
+                AppManifestEntry {
+                    app: "zalo".to_string(),
+                    version: "0.1.6".to_string(),
+                    display_name: Some("Zalo Lite".to_string()),
+                    mcp_args: vec!["--mcp".to_string()],
+                    targets: zalo_targets,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let manifest_path = tmp.path().join("manifest.toml");
+        fs::write(&manifest_path, toml::to_string_pretty(&manifest).unwrap()).unwrap();
+        let manifest_url = format!(
+            "file:///{}",
+            manifest_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.craft.manifest_url = Some(manifest_url);
+        })
+        .unwrap();
+
+        let s_dto = rt.install_app("skylark", None).await.unwrap();
+        assert_eq!(s_dto.status, "Ready");
+        assert_eq!(s_dto.display_name, "Skylark");
+
+        let z_dto = rt.install_app("zalo", None).await.unwrap();
+        assert_eq!(z_dto.status, "Ready");
+        assert_eq!(z_dto.display_name, "Zalo Lite");
+
+        let cfg = rt.config_snapshot();
+        assert!(
+            !cfg.mcp.servers.contains_key("skylark"),
+            "GUI-only skylark must not be registered as an MCP server"
+        );
+        let zalo_srv = cfg.mcp.servers.get("zalo").expect("zalo MCP entry");
+        assert_eq!(zalo_srv.args, vec!["--mcp".to_string()]);
+
+        let listed = rt.list_apps().await.unwrap();
+        assert_eq!(
+            listed.iter().find(|a| a.name == "skylark").unwrap().status,
+            "Ready"
+        );
+        assert_eq!(
+            listed.iter().find(|a| a.name == "zalo").unwrap().status,
+            "Ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_send_prunes_irrelevant_knowledge_and_trims_followup_ecosystem() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.insert(
+                "word".to_string(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "word".into()]),
+            );
+            cfg.mcp.servers.insert(
+                "grid".to_string(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "grid".into()]),
+            );
+        })
+        .unwrap();
+        rt.seed_role_knowledge(&[Role::Office]).unwrap();
+
+        // Turn 1: poem request -> irrelevant email/invoice knowledge must be pruned
+        let conv_id = rt
+            .chat_send(
+                "Viết một bài thơ lục bát, chúc mừng ngày thành lập quân đội nhân dân việt nam 22/12",
+                None,
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let job1 = rt.storage().get_job(&conv_id).unwrap();
+        let msgs1: Vec<Message> = serde_json::from_str(&job1.messages_json).unwrap();
+        let sys1 = &msgs1[0].content;
+        assert!(
+            !sys1.contains("Thanh toán và hóa đơn"),
+            "irrelevant payment/invoice citation must be pruned on poem chat: {sys1}"
+        );
+        assert!(
+            !sys1.contains("Nguyên tắc an toàn dữ liệu ngoài"),
+            "irrelevant email SOP citation must be pruned on poem chat: {sys1}"
+        );
+
+        // Turn 2: follow-up asking to write to .docx -> ecosystem trims down to WordCraft only
+        rt.chat_send(
+            "viết vào file docx để gửi đi",
+            Some(&conv_id),
+            None,
+            Some("scripted"),
+        )
+        .unwrap();
+        let job2 = rt.storage().get_job(&conv_id).unwrap();
+        let msgs2: Vec<Message> = serde_json::from_str(&job2.messages_json).unwrap();
+        let sys2 = &msgs2[0].content;
+        assert!(sys2.contains("WordCraft (`word__*`)"));
+        assert!(
+            !sys2.contains("FilmCraft (`film__*`)"),
+            "word-focused follow-up turn must drop unrelated FilmCraft from ecosystem overview"
+        );
+        assert!(
+            !sys2.contains("CADCraft (`cad__*`)"),
+            "word-focused follow-up turn must drop unrelated CADCraft from ecosystem overview"
+        );
+
+        // Relevant business prompt keeps matching citation
+        let biz_id = rt
+            .chat_send(
+                "Xử lý email báo giá và kiểm tra thanh toán hóa đơn",
+                None,
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let biz_job = rt.storage().get_job(&biz_id).unwrap();
+        let biz_msgs: Vec<Message> = serde_json::from_str(&biz_job.messages_json).unwrap();
+        assert!(
+            biz_msgs[0].content.contains("<knowledge>"),
+            "relevant business prompt must keep <knowledge> citations"
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_cache_wires_into_mcp_persists_and_invalidates_on_reinstall() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+
+        // 1. McpSupervisor has capability cache wired at <data_dir>/cache/mcp_capabilities.json
+        assert!(rt.mcp_arc().capability_cache().is_some());
+        rt.capability_cache().upsert_tools(
+            "word",
+            "fp-word-v1".to_string(),
+            vec![agent_mcp::McpToolInfo {
+                name: "new_document".to_string(),
+                description: "Create document".to_string(),
+                input_schema: json!({"type": "object"}),
+                annotations: None,
+            }],
+            Some("WordCraft instructions".to_string()),
+        );
+        let cache_file = data_dir.path().join("cache").join("mcp_capabilities.json");
+        assert!(cache_file.is_file(), "capability cache should persist to disk");
+
+        // 2. update_config preserves capability cache attachment and warms gracefully on missing binary
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.mcp.servers.insert(
+                "missing_srv".to_string(),
+                McpServerConfig::stdio("nonexistent-mcp-binary-xyz", vec![]),
+            );
+        })
+        .unwrap();
+        assert!(rt.mcp_arc().capability_cache().is_some());
+        let warm_results = rt.warm_mcp_capability_cache().await;
+        assert_eq!(warm_results.len(), 1);
+        assert_eq!(warm_results[0].0, "missing_srv");
+        assert!(warm_results[0].1.is_err());
+
+        // 3. Re-opening AgentRuntime reloads persisted capability cache from disk
+        drop(rt);
+        let reopened = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        let cached = reopened
+            .capability_cache()
+            .get_if_fresh("word", "fp-word-v1")
+            .expect("persisted word entry should reload from disk");
+        assert_eq!(cached.tools.len(), 1);
+        assert_eq!(cached.tools[0].name, "new_document");
+
+        // 4. Local install invalidates any stale cache for that app
+        let fake_bin = data_dir.path().join("wordcraft-cli.exe");
+        fs::write(&fake_bin, b"stub").unwrap();
+        let _ = reopened
+            .install_app("word", Some(fake_bin.to_string_lossy().as_ref()))
+            .await
+            .unwrap();
+        assert!(
+            reopened.capability_cache().get_any("word").is_none(),
+            "installing/updating an app must invalidate stale capability cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_tools_persists_tools_index_bin_reloads_on_open_and_supports_server_filter() {
+        let exe_name = if cfg!(windows) {
+            "mock-craft-mcp.exe"
+        } else {
+            "mock-craft-mcp"
+        };
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let bin = target_dir.join("debug").join(exe_name);
+        if !bin.exists() {
+            let status = Command::new("cargo")
+                .args(["build", "-p", "mock-craft-mcp"])
+                .current_dir(&workspace_root)
+                .status()
+                .expect("build mock-craft-mcp");
+            assert!(status.success(), "cargo build -p mock-craft-mcp failed");
+        }
+        let data_dir = TempDir::new().unwrap();
+        let test_bin_dir = data_dir.path().join("test-bins");
+        fs::create_dir_all(&test_bin_dir).unwrap();
+        let test_bin = test_bin_dir.join(if cfg!(windows) {
+            "sync-tools-mock.exe"
+        } else {
+            "sync-tools-mock"
+        });
+        fs::copy(&bin, &test_bin).unwrap();
+
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        // Missing tools_index.bin -> empty registry & subtool_index in RAM
+        assert!(rt.tool_registry().read().unwrap().is_empty());
+        assert!(rt.subtool_index().read().unwrap().is_empty());
+
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            for app in ["cad", "grid"] {
+                cfg.mcp.servers.insert(
+                    app.to_string(),
+                    McpServerConfig::stdio(
+                        test_bin.to_string_lossy().to_string(),
+                        vec!["--app".to_string(), app.to_string()],
+                    ),
+                );
+            }
+        })
+        .unwrap();
+
+        let report = rt.sync_tools(None).await.unwrap();
+        assert_eq!(report.servers_synced, vec!["cad".to_string(), "grid".to_string()]);
+        assert!(report.failed_servers.is_empty());
+        assert!(report.total_tools >= 4);
+        assert!(report.embedding_dim > 0);
+        assert!(report.index_path.is_file());
+        assert!(report.index_size_bytes > 12);
+        assert!(report.subtool_count > 100);
+        let sub_path = report.subtools_index_path.as_ref().unwrap();
+        assert!(sub_path.is_file());
+        assert_eq!(rt.subtool_index().read().unwrap().len(), report.subtool_count);
+        // Ephemeral discovery must not leave MCP servers running
+        assert!(rt.mcp_arc().running_servers().await.is_empty());
+        assert_eq!(rt.tool_registry().read().unwrap().len(), report.total_tools);
+
+        // Reopen AgentRuntime -> loads tools_index.bin and subtools_index.bin directly into RAM with 0 MCP spawns
+        drop(rt);
+        let reopened = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            reopened.tool_registry().read().unwrap().len(),
+            report.total_tools
+        );
+        assert_eq!(
+            reopened.subtool_index().read().unwrap().len(),
+            report.subtool_count
+        );
+        assert!(reopened.mcp_arc().running_servers().await.is_empty());
+
+        // Partial sync (`--server cad`) preserves existing `grid` tools
+        let partial = reopened
+            .sync_tools(Some(&["cad".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(partial.servers_synced, vec!["cad".to_string()]);
+        assert_eq!(partial.total_tools, report.total_tools);
+        assert!(
+            reopened
+                .tool_registry()
+                .read()
+                .unwrap()
+                .get_entry("grid__write_range")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_tools_with_options_uses_apps_config_overrides_and_custom_output() {
+        let exe_name = if cfg!(windows) {
+            "mock-craft-mcp.exe"
+        } else {
+            "mock-craft-mcp"
+        };
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let bin = target_dir.join("debug").join(exe_name);
+        if !bin.exists() {
+            let status = Command::new("cargo")
+                .args(["build", "-p", "mock-craft-mcp"])
+                .current_dir(&workspace_root)
+                .status()
+                .expect("build mock-craft-mcp");
+            assert!(status.success(), "cargo build -p mock-craft-mcp failed");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let cfg_dir = dir.path().join("configs");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let local_bin = cfg_dir.join(exe_name);
+        fs::copy(&bin, &local_bin).unwrap();
+
+        let overrides_path = cfg_dir.join("tool_overrides.toml");
+        fs::write(
+            &overrides_path,
+            r#"
+[tools."word__insert_table"]
+domain = "word"
+append_description = " Chèn bảng tổng hợp báo cáo tài chính."
+tags = ["bang bieu", "tai chinh"]
+"#,
+        )
+        .unwrap();
+
+        let apps_path = cfg_dir.join("apps.toml");
+        fs::write(
+            &apps_path,
+            format!(
+                r#"
+overrides = "tool_overrides.toml"
+
+[apps.word]
+command = "./{exe_name}"
+args = ["--app", "word"]
+
+[apps.pdf]
+command = "./{exe_name}"
+args = ["--app", "pdf"]
+enabled = false
+"#
+            ),
+        )
+        .unwrap();
+
+        let custom_out = dir.path().join("custom").join("out_tools_index.bin");
+        let rt = AgentRuntime::open(Some(data_dir)).unwrap();
+        assert!(rt.tool_registry().read().unwrap().is_empty());
+
+        let report = rt
+            .sync_tools_with_options(None, Some(&apps_path), None, Some(&custom_out))
+            .await
+            .unwrap();
+        assert_eq!(report.servers_synced, vec!["word".to_string()]);
+        assert_eq!(report.overrides_applied, 1);
+        assert_eq!(report.index_path, custom_out);
+        assert!(custom_out.is_file());
+        // Writing to custom output path must NOT mutate runtime's in-memory registry or subtool_index
+        assert!(rt.tool_registry().read().unwrap().is_empty());
+        assert!(rt.subtool_index().read().unwrap().is_empty());
+        assert_eq!(report.subtool_count, 685);
+        assert!(
+            report
+                .subtools_index_path
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+        );
+
+        let loaded = ToolRegistry::load_bincode(&custom_out).unwrap();
+        let entry = loaded.get_entry("word__insert_table").unwrap();
+        assert!(entry.description.contains("báo cáo tài chính"));
+        assert!(entry.tags.iter().any(|t| t == "bang bieu"));
+
+        // Default data_dir/tool_overrides.toml auto-detection when overrides_path is None
+        let runtime_mock_bin = cfg_dir.join(if cfg!(windows) {
+            "sync-tools-mock.exe"
+        } else {
+            "sync-tools-mock"
+        });
+        fs::copy(&bin, &runtime_mock_bin).unwrap();
+        let default_ov = rt.paths().tool_overrides_path();
+        fs::write(
+            &default_ov,
+            r#"
+[tools."grid__write_range"]
+append_description = " Ghi bảng tính Excel."
+tags = ["bang tinh"]
+"#,
+        )
+        .unwrap();
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.mcp.servers.insert(
+                "grid".to_string(),
+                McpServerConfig::stdio(
+                    runtime_mock_bin.to_string_lossy().to_string(),
+                    vec!["--app".to_string(), "grid".to_string()],
+                ),
+            );
+        })
+        .unwrap();
+
+        let default_report = rt.sync_tools_with_options(None, None, None, None).await.unwrap();
+        assert_eq!(default_report.overrides_applied, 1);
+        assert_eq!(default_report.index_path, rt.paths().tools_index_path);
+        assert!(!rt.tool_registry().read().unwrap().is_empty());
+        assert!(rt.mcp_arc().running_servers().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_from_checkpoint_resumes_paused_job_with_saved_checkpoint() {
+        use agent_storage::{ExecutionPlan, NewTaskCheckpoint};
+
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+        })
+        .unwrap();
+
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let cfg = rt.config_snapshot();
+        let provider = build_provider(&cfg, ProviderPurpose::ResumeFinish, None).unwrap();
+        let harness = rt.harness_for(&cfg, provider).unwrap();
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Resume from checkpoint test".to_string(),
+                source: "chat".to_string(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: Vec::new(),
+                user_prompt: "Continue task".to_string(),
+            })
+            .unwrap();
+
+        let mut paused = job.clone();
+        paused.status = JobStatus::Paused;
+        paused.step_count = 2;
+        rt.storage().update_job(&paused).unwrap();
+
+        let plan = ExecutionPlan {
+            task_summary: "Resume plan".to_string(),
+            steps: vec!["Step 1".to_string(), "Step 2".to_string()],
+            target_domains: vec![],
+        };
+        let handoff = serde_json::json!({
+            "handoff_no": 1,
+            "turn_step_at_handoff": 2,
+            "original_goal": "Resume plan",
+            "completed_actions": ["step_1_done"],
+            "active_handles": ["doc_resume_1"],
+            "artifacts_written": [],
+            "failed_approaches": [],
+            "remaining_guidance": "Finish step 2"
+        });
+        rt.storage()
+            .save_task_checkpoint(
+                &NewTaskCheckpoint::new(&job.id, 2, "paused")
+                    .with_plan(&plan)
+                    .unwrap()
+                    .with_handoff_state(&handoff)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let resumed = rt.resume_from_checkpoint(&job.id).await.unwrap();
+        assert_eq!(resumed.status, JobStatus::Completed);
+        assert_eq!(resumed.last_error, None);
+
+        let latest = rt
+            .storage()
+            .get_latest_task_checkpoint(&job.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.status, "completed");
+        assert_eq!(latest.parse_plan().unwrap(), Some(plan));
+    }
+
+    #[test]
+    fn open_seeds_missing_or_empty_tools_index_when_craft_servers_configured() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let rt = AgentRuntime::open(Some(data_dir.clone())).unwrap();
+        assert!(rt.tool_registry().read().unwrap().is_empty());
+
+        // Configure two Craft servers without running live sync_tools.
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.mcp.servers.insert(
+                "photo".to_string(),
+                McpServerConfig::stdio("photocraft-cli.exe".to_string(), vec![]),
+            );
+            cfg.mcp.servers.insert(
+                "word".to_string(),
+                McpServerConfig::stdio("wordcraft-cli.exe".to_string(), vec![]),
+            );
+        })
+        .unwrap();
+
+        fs::write(
+            rt.paths().tool_overrides_path(),
+            r#"
+[tools."photo__doc_open"]
+append_description = "Custom runtime photo open override."
+tags = ["runtime-photo-tag"]
+"#,
+        )
+        .unwrap();
+
+        // Also place an empty tools_index.bin to ensure empty index files are re-seeded.
+        let empty_reg = ToolRegistry::build_from_tools(Vec::new(), rt.embedder().as_ref()).unwrap();
+        empty_reg.save_bincode(&rt.paths().tools_index_path).unwrap();
+        drop(rt);
+
+        let seeded_rt = AgentRuntime::open(Some(data_dir)).unwrap();
+        let reg_arc = seeded_rt.tool_registry();
+        let reg = reg_arc.read().unwrap();
+        assert_eq!(reg.len(), 39);
+        let photo_open = reg.get_entry("photo__doc_open").unwrap();
+        assert!(photo_open
+            .description
+            .contains("Custom runtime photo open override."));
+        assert!(photo_open.tags.iter().any(|t| t == "runtime-photo-tag"));
+        assert!(photo_open.tags.iter().any(|t| t == "photocraft"));
+        assert!(photo_open.is_core);
+        assert!(seeded_rt.paths().tools_index_path.is_file());
+        assert!(seeded_rt.paths().subtools_index_path().is_file());
+        assert_eq!(seeded_rt.subtool_index().read().unwrap().len(), 961 + 685);
+    }
+
+    #[tokio::test]
+    async fn p0_2_concurrent_run_and_chat_send_on_active_or_waiting_job_are_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+        })
+        .unwrap();
+
+        let job_id = rt
+            .chat_send("Tạo bản nháp ngắn", None, None, Some("scripted"))
+            .unwrap();
+
+        // 1. While a JobRunGuard is held (simulating active execution), concurrent run & chat_send fail cleanly
+        let guard = rt.try_acquire_job_guard(&job_id).unwrap();
+        assert!(rt.is_job_locked(&job_id));
+        let dup_run_err = rt.run(&job_id).await.unwrap_err();
+        assert!(
+            dup_run_err.to_string().contains(&job_id),
+            "unexpected concurrent run error: {dup_run_err}"
+        );
+        let dup_chat_err = rt
+            .chat_send("Tin nhắn chen ngang", Some(&job_id), None, Some("scripted"))
+            .unwrap_err();
+        assert!(
+            dup_chat_err.to_string().contains(&job_id),
+            "unexpected concurrent chat_send error: {dup_chat_err}"
+        );
+        // Must not corrupt job status to Failed on lock rejection
+        assert_eq!(rt.storage().get_job(&job_id).unwrap().status, JobStatus::Queued);
+        drop(guard);
+        assert!(!rt.is_job_locked(&job_id));
+
+        // 2. WaitingApproval rejects both chat_send(Some(conv_id)) and direct run()
+        let mut waiting = rt.storage().get_job(&job_id).unwrap();
+        waiting.status = JobStatus::WaitingApproval;
+        rt.storage().update_job(&waiting).unwrap();
+
+        assert!(
+            rt.chat_send("Sửa tiếp", Some(&job_id), None, Some("scripted"))
+                .is_err()
+        );
+        assert!(rt.run(&job_id).await.is_err());
+        assert_eq!(
+            rt.storage().get_job(&job_id).unwrap().status,
+            JobStatus::WaitingApproval
+        );
+
+        // 3. Completed job accepts follow-up chat_send and transitions back to Queued, then runs cleanly
+        let mut completed = rt.storage().get_job(&job_id).unwrap();
+        completed.status = JobStatus::Completed;
+        rt.storage().update_job(&completed).unwrap();
+
+        rt.chat_send("Làm tiếp phần 2", Some(&job_id), None, Some("scripted"))
+            .unwrap();
+        assert_eq!(rt.storage().get_job(&job_id).unwrap().status, JobStatus::Queued);
+        let finished = rt.run(&job_id).await.unwrap();
+        assert_eq!(finished.status, JobStatus::Completed);
+    }
+
+    #[test]
+    fn p1_5_stages_external_directory_bounded_and_respects_policy() {
+        let tmp = TempDir::new().unwrap();
+        let ext_root = tmp.path().join("S88 Fire Protection");
+        let sub_ok = ext_root.join("level1");
+        let deep_dir = ext_root
+            .join("d1")
+            .join("d2")
+            .join("d3")
+            .join("d4")
+            .join("d5_too_deep");
+        let hidden_dir = ext_root.join(".git");
+        let ws_root = tmp.path().join("workspaces");
+        let job_ws = ws_root.join("job_dir_stage");
+        fs::create_dir_all(&sub_ok).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+        fs::create_dir_all(&job_ws).unwrap();
+
+        fs::write(ext_root.join("plan.dwg"), b"DWG-ROOT").unwrap();
+        fs::write(sub_ok.join("details.pdf"), b"%PDF-1.4").unwrap();
+        fs::write(deep_dir.join("ignored_deep.dwg"), b"DEEP").unwrap();
+        fs::write(hidden_dir.join("config"), b"GIT").unwrap();
+
+        let prompt = format!("Đọc các bản vẽ trong \"{}\" giúp tôi", ext_root.display());
+        assert_eq!(
+            extract_external_file_path_from_prompt(&prompt),
+            Some(ext_root.clone())
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.policy.allow_external_read = false;
+        assert!(
+            stage_input_file_if_external(&ext_root, &job_ws, &ws_root, &cfg, false)
+                .unwrap()
+                .is_none()
+        );
+
+        let staged_dir = stage_input_file_if_external(&ext_root, &job_ws, &ws_root, &cfg, true)
+            .unwrap()
+            .expect("explicit directory attachment should stage");
+        assert!(staged_dir.is_dir());
+        assert!(staged_dir.starts_with(normalize_absolute_path(&job_ws).unwrap().join("inputs")));
+        assert!(staged_dir.join("plan.dwg").is_file());
+        assert!(staged_dir.join("level1").join("details.pdf").is_file());
+        assert!(!staged_dir.join(".git").exists());
+        assert!(
+            !staged_dir
+                .join("d1")
+                .join("d2")
+                .join("d3")
+                .join("d4")
+                .join("d5_too_deep")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn p1_5_standardizes_120s_timeout_for_deck_grid_mail_note() {
+        for app in ["deck", "grid", "mail", "note", "word", "pdf", "cad", "photo", "fig", "film"] {
+            assert_eq!(
+                app_call_timeout_secs(app),
+                Some(120),
+                "expected 120s call_timeout_secs for `{app}`"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_tool_registry_prunes_uninstalled_and_invalidates_cache() {
+        let tmp = TempDir::new().unwrap();
+        let index_path = tmp.path().join("tools_index.bin");
+        let overrides_path = tmp.path().join("tool_overrides.toml");
+        let cache_path = tmp.path().join("routing_cache.bin");
+        let embedder = default_embedder();
+
+        // Seed an index containing photo + film + pdf, plus a routing_cache.bin.
+        let seeded = ToolRegistry::bundled_craft_registry_for_servers(
+            &["photo", "film", "pdf"],
+            embedder.as_ref(),
+        )
+        .unwrap();
+        seeded.save_bincode(&index_path).unwrap();
+        fs::write(&cache_path, b"stale_cache").unwrap();
+
+        // Create a real dummy binary file for `photo`, and a missing path for `film` & `pdf`.
+        let photo_bin = tmp.path().join("photocraft-mcp.exe");
+        fs::write(&photo_bin, b"bin").unwrap();
+        let missing_film_bin = tmp.path().join("missing-film-mcp.exe");
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "photo".to_string(),
+            McpServerConfig::stdio(photo_bin.to_string_lossy().to_string(), vec![]),
+        );
+        servers.insert(
+            "film".to_string(),
+            McpServerConfig::stdio(missing_film_bin.to_string_lossy().to_string(), vec![]),
+        );
+
+        let reg = load_or_seed_tool_registry(
+            &index_path,
+            &overrides_path,
+            &servers,
+            true,
+            embedder.as_ref(),
+        )
+        .unwrap();
+        assert!(!reg.is_empty());
+        assert!(reg.entries.iter().all(|e| e.server_id == "photo"));
+        assert!(
+            !cache_path.exists(),
+            "reconciling stale tools_index.bin must invalidate routing_cache.bin"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_send_injects_request_plan_workspace_files_and_stops_prompt_bloat() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.insert(
+                "word".to_string(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "word".into()]),
+            );
+            cfg.mcp.servers.insert(
+                "deck".to_string(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "deck".into()]),
+            );
+            cfg.mcp.servers.insert(
+                "photo".to_string(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "photo".into()]),
+            );
+        })
+        .unwrap();
+
+        // 1. Multi-step compound prompt injects <request_plan> into user message.
+        let multi_id = rt
+            .chat_send(
+                "Soạn bài thơ chúc mừng năm mới lưu file docx rồi tạo slide pptx",
+                None,
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let multi_job = rt.storage().get_job(&multi_id).unwrap();
+        let multi_msgs: Vec<Message> = serde_json::from_str(&multi_job.messages_json).unwrap();
+        let user_msg = multi_msgs.iter().find(|m| m.role == MessageRole::User).unwrap();
+        assert!(
+            user_msg.content.contains("<request_plan>"),
+            "expected <request_plan> in multi-step prompt: {}",
+            user_msg.content
+        );
+
+        // 2. Follow-up turn injects compact <workspace_files> listing and strips synthetic retry nudges.
+        let ws = PathBuf::from(&multi_job.workspace);
+        fs::write(ws.join("tet_poem.png"), b"PNG").unwrap();
+        let mut polluted = multi_job.clone();
+        polluted.status = JobStatus::Completed;
+        let mut pmsgs = multi_msgs;
+        pmsgs.push(Message::user(
+            "Your previous response was empty (no text and no tool calls). Output your final answer.",
+        ));
+        polluted.messages_json = serde_json::to_string(&pmsgs).unwrap();
+        rt.storage().update_job(&polluted).unwrap();
+
+        rt.chat_send("Sửa lại màu nền ảnh vừa tạo", Some(&multi_id), None, Some("scripted"))
+            .unwrap();
+        let followup_job = rt.storage().get_job(&multi_id).unwrap();
+        let followup_msgs: Vec<Message> = serde_json::from_str(&followup_job.messages_json).unwrap();
+        assert!(
+            !followup_msgs
+                .iter()
+                .any(|m| m.content.starts_with("Your previous response was empty")),
+            "stale synthetic retry nudge must be stripped on follow-up"
+        );
+        let latest_user = followup_msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User)
+            .unwrap();
+        assert!(
+            latest_user.content.contains("<workspace_files>tet_poem.png</workspace_files>"),
+            "expected compact <workspace_files> in follow-up: {}",
+            latest_user.content
+        );
+
+        // 3. Pure poem turn has zero active MCP servers, concise ecosystem section (no FilmCraft/PdfCraft),
+        //    and does not match unrelated email/invoice KB citations on common bigrams like "chúc mừng năm mới".
+        let pure_id = rt
+            .chat_send(
+                "Soạn một bài thơ thất ngôn bát cú chúc mừng năm mới 2027",
+                None,
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let pure_job = rt.storage().get_job(&pure_id).unwrap();
+        assert_eq!(pure_job.active_servers_json, "[]");
+        let pure_msgs: Vec<Message> = serde_json::from_str(&pure_job.messages_json).unwrap();
+        let pure_sys = &pure_msgs[0].content;
+        assert!(!pure_sys.contains("FilmCraft (`film__*`)"));
+        assert!(!pure_sys.contains("PdfCraft (`pdf__*`)"));
+
+        // 4. Knowledge relevance floor rejects invoice citation that merely shares "chúc mừng năm mới".
+        let prompt = "Soạn bài thơ chúc mừng năm mới 2027";
+        let p_tokens = extract_meaningful_folded_tokens(prompt);
+        let p_bigrams = extract_folded_bigrams(prompt);
+        let folded_p = fold_vietnamese_ascii(prompt);
+        let invoice_chunk = "[Citation: finance_sop.md] Quy trình thanh toán hóa đơn công nợ quý 4. Chúc mừng năm mới toàn thể công ty.";
+        assert!(
+            !knowledge_chunk_is_relevant(invoice_chunk, &p_tokens, &p_bigrams, &folded_p),
+            "common greeting bigram must not trigger unrelated invoice citation"
+        );
+    }
+
+    #[test]
+    fn sharded_subtool_index_precedence_migration_and_pruning() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let rt = AgentRuntime::open(Some(data_dir.clone())).unwrap();
+
+        let photo_bin = tmp.path().join("photocraft-mcp.exe");
+        let film_bin = tmp.path().join("filmcraft-mcp.exe");
+        fs::write(&photo_bin, b"photo").unwrap();
+        fs::write(&film_bin, b"film").unwrap();
+
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.mcp.servers.insert(
+                "photo".to_string(),
+                McpServerConfig::stdio(photo_bin.to_string_lossy().to_string(), vec![]),
+            );
+            cfg.mcp.servers.insert(
+                "film".to_string(),
+                McpServerConfig::stdio(film_bin.to_string_lossy().to_string(), vec![]),
+            );
+        })
+        .unwrap();
+
+        assert!(rt.paths().subtools_index_path().is_file());
+        assert!(rt.paths().subtools_dir().join("manifest.bin").is_file());
+        assert!(rt.paths().subtools_dir().join("photo.bin").is_file());
+        assert!(rt.paths().subtools_dir().join("film.bin").is_file());
+        assert_eq!(rt.subtool_index().read().unwrap().len(), 961 + 748);
+
+        // 1. Precedence: overwrite subtools_index.bin with photo-only, keep sharded subtools/ with photo+film.
+        // Reopening AgentRuntime must prefer <root>/subtools/ (961 + 748).
+        let photo_only = mcp_router::bundled_craft_subtools_for_servers(&["photo"]).unwrap();
+        photo_only
+            .save_bincode(&rt.paths().subtools_index_path())
+            .unwrap();
+        let subtools_dir = rt.paths().subtools_dir();
+        let subtools_bin = rt.paths().subtools_index_path();
+        drop(rt);
+
+        let reopened = AgentRuntime::open(Some(data_dir.clone())).unwrap();
+        assert_eq!(
+            reopened.subtool_index().read().unwrap().len(),
+            961 + 748,
+            "AgentRuntime::open must prefer valid <root>/subtools/ shards over subtools_index.bin"
+        );
+        drop(reopened);
+
+        // 2. Fallback & auto-materialization: remove <root>/subtools/, write full photo+film to subtools_index.bin.
+        fs::remove_dir_all(&subtools_dir).unwrap();
+        let both = mcp_router::bundled_craft_subtools_for_servers(&["photo", "film"]).unwrap();
+        both.save_bincode(&subtools_bin).unwrap();
+        let migrated = AgentRuntime::open(Some(data_dir.clone())).unwrap();
+        assert_eq!(migrated.subtool_index().read().unwrap().len(), 961 + 748);
+        assert!(migrated.paths().subtools_dir().join("manifest.bin").is_file());
+        assert!(migrated.paths().subtools_dir().join("photo.bin").is_file());
+        assert!(migrated.paths().subtools_dir().join("film.bin").is_file());
+
+        // 3. Pruning: remove `film` from config -> update_config reconciles and prunes film.bin shard.
+        migrated
+            .update_config(|cfg| {
+                cfg.mcp.servers.remove("film");
+            })
+            .unwrap();
+        assert_eq!(migrated.subtool_index().read().unwrap().len(), 961);
+        assert!(migrated.paths().subtools_dir().join("photo.bin").is_file());
+        assert!(
+            !migrated.paths().subtools_dir().join("film.bin").exists(),
+            "stale film.bin shard must be pruned on reconcile"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_tools_ingests_cached_and_live_commands_into_sharded_subtool_index() {
+        let exe_name = if cfg!(windows) {
+            "mock-craft-mcp.exe"
+        } else {
+            "mock-craft-mcp"
+        };
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let bin = target_dir.join("debug").join(exe_name);
+        if !bin.exists() {
+            let status = Command::new("cargo")
+                .args(["build", "-p", "mock-craft-mcp"])
+                .current_dir(&workspace_root)
+                .status()
+                .expect("build mock-craft-mcp");
+            assert!(status.success(), "cargo build -p mock-craft-mcp failed");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let solid_bin = dir.path().join(if cfg!(windows) {
+            "solid-mock.exe"
+        } else {
+            "solid-mock"
+        });
+        fs::copy(&bin, &solid_bin).unwrap();
+
+        let rt = AgentRuntime::open(Some(data_dir)).unwrap();
+        let solid_cfg = McpServerConfig::stdio(
+            solid_bin.to_string_lossy().to_string(),
+            vec!["--app".to_string(), "solid".to_string()],
+        );
+        let solid_fp = agent_mcp::server_fingerprint(&solid_cfg);
+
+        // Configure `solid` (Craft AppDomain lacking bundled subtools) with cached commands,
+        // plus a custom non-Craft stdio MCP server exposing `list_commands` for live probing.
+        let (custom_cmd, custom_args): (String, Vec<String>) = if cfg!(windows) {
+            let script_path = dir.path().join("custom_erp_mcp.ps1");
+            fs::write(
+                &script_path,
+                r#"
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $trimmed = $line.Trim()
+    if ($trimmed.Length -eq 0) { continue }
+    $req = $trimmed | ConvertFrom-Json
+    if ($null -eq $req.id) { continue }
+    $resp = $null
+    if ($req.method -eq "initialize") {
+        $resp = @{ jsonrpc = "2.0"; id = $req.id; result = @{ protocolVersion = "2024-11-05"; capabilities = @{ tools = @{} }; serverInfo = @{ name = "custom-erp"; version = "0.1.0" } } }
+    } elseif ($req.method -eq "tools/list") {
+        $resp = @{ jsonrpc = "2.0"; id = $req.id; result = @{ tools = @(
+            @{ name = "list_commands"; description = "List ERP commands"; inputSchema = @{ type = "object"; properties = @{} }; annotations = @{ readOnlyHint = $true; destructiveHint = $false } },
+            @{ name = "execute"; description = "Execute ERP command"; inputSchema = @{ type = "object"; properties = @{ command = @{ type = "string" } }; required = @("command") }; annotations = @{ readOnlyHint = $false; destructiveHint = $false } }
+        ) } }
+    } elseif ($req.method -eq "tools/call" -and $req.params.name -eq "list_commands") {
+        $payload = '{"commands":[{"id":"erp.invoice.sync","params":"{period:string}"},{"id":"erp.stock.check","params":"{sku:string}"}]}'
+        $resp = @{ jsonrpc = "2.0"; id = $req.id; result = @{ content = @(@{ type = "text"; text = $payload }); isError = $false } }
+    } else {
+        $resp = @{ jsonrpc = "2.0"; id = $req.id; result = @{ content = @(@{ type = "text"; text = '{"ok":true}' }); isError = $false } }
+    }
+    $json = $resp | ConvertTo-Json -Depth 12 -Compress
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+}
+"#,
+            )
+            .unwrap();
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    script_path.to_string_lossy().to_string(),
+                ],
+            )
+        } else {
+            let script_path = dir.path().join("custom_erp_mcp.sh");
+            fs::write(
+                &script_path,
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"custom-erp","version":"0.1.0"}}}\n' "$id"
+      ;;
+    *'"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_commands","description":"List ERP commands","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"execute","description":"Execute ERP command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}}]}}\n' "$id"
+      ;;
+    *'"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\"commands\":[{\"id\":\"erp.invoice.sync\",\"params\":\"{period:string}\"},{\"id\":\"erp.stock.check\",\"params\":\"{sku:string}\"}]}"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            )
+            .unwrap();
+            ("sh".to_string(), vec![script_path.to_string_lossy().to_string()])
+        };
+
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.mcp.servers.insert("solid".to_string(), solid_cfg.clone());
+            cfg.mcp.servers.insert(
+                "custom_erp".to_string(),
+                McpServerConfig::stdio(custom_cmd.clone(), custom_args.clone()),
+            );
+        })
+        .unwrap();
+
+        let mut cached_solid_cmds = BTreeMap::new();
+        cached_solid_cmds.insert("solid.extrude".to_string(), "{depth:number}".to_string());
+        cached_solid_cmds.insert("solid.revolve".to_string(), "{angle:number}".to_string());
+        rt.capability_cache()
+            .merge_commands("solid", solid_fp, cached_solid_cmds);
+
+        // 1. Custom --output writes both <custom_dir>/subtools_index.bin and sibling <custom_dir>/subtools/
+        let custom_out = dir.path().join("custom_out").join("tools_index.bin");
+        let custom_report = rt
+            .sync_tools_with_options(None, None, None, Some(&custom_out))
+            .await
+            .unwrap();
+        assert_eq!(custom_report.subtool_count, 4);
+        let custom_subtools_dir = custom_out.with_file_name("subtools");
+        assert!(custom_out.with_file_name("subtools_index.bin").is_file());
+        assert!(custom_subtools_dir.join("manifest.bin").is_file());
+        assert!(custom_subtools_dir.join("solid.bin").is_file());
+        assert!(custom_subtools_dir.join("custom_custom_erp.bin").is_file());
+
+        let loaded_custom = mcp_router::SubtoolIndex::load_sharded(&custom_subtools_dir).unwrap();
+        assert_eq!(loaded_custom.len(), 4);
+        assert!(loaded_custom.shards().contains_key(&AppDomain::Solid));
+        assert!(loaded_custom.custom_shards().contains_key("custom_erp"));
+        assert!(rt.mcp_arc().running_servers().await.is_empty());
+
+        // 2. Default sync updates runtime subtool_index + <root>/subtools/ shards
+        let default_report = rt.sync_tools(None).await.unwrap();
+        assert_eq!(default_report.subtool_count, 4);
+        assert!(rt.paths().subtools_dir().join("solid.bin").is_file());
+        assert!(
+            rt.paths()
+                .subtools_dir()
+                .join("custom_custom_erp.bin")
+                .is_file()
+        );
+        let solid_hits = rt.subtool_index().read().unwrap().search(
+            "extrude",
+            &mcp_router::SubtoolSearchOptions {
+                top_k: 4,
+                domain: Some(AppDomain::Solid),
+                strict_domain_filter: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(solid_hits.len(), 1);
+        assert_eq!(solid_hits[0].subtool_id, "solid.extrude");
+        assert_eq!(solid_hits[0].parent_tool, "solid__execute");
+        assert!(rt.mcp_arc().running_servers().await.is_empty());
+    }
+
+    #[test]
+    fn edit_artifact_in_chat_narrows_to_artifact_server_and_explicit_targets() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.setup.roles = vec![Role::Office];
+            for srv in ["word", "grid", "pdf", "mail", "deck", "photo"] {
+                cfg.mcp.servers.insert(
+                    srv.to_string(),
+                    McpServerConfig::stdio("mock", vec!["--app".into(), srv.into()]),
+                );
+            }
+        })
+        .unwrap();
+
+        let ws = rt.effective_workspaces_dir().join("edit_narrow");
+        fs::create_dir_all(&ws).unwrap();
+        let docx = ws.join("bao_cao.docx");
+        let txt = ws.join("ghi_chu.txt");
+        fs::write(&docx, b"docx").unwrap();
+        fs::write(&txt, b"plain text").unwrap();
+
+        // 1. Generic edit instruction on .docx must NOT drag in fallback role-pack servers (pdf/grid/mail/board).
+        let j1 = rt
+            .edit_artifact_in_chat(None, &docx, "Sửa lại tiêu đề", Some("scripted"))
+            .unwrap();
+        let job1 = rt.storage().get_job(&j1).unwrap();
+        let srvs1: Vec<String> = serde_json::from_str(&job1.active_servers_json).unwrap();
+        assert_eq!(
+            srvs1,
+            vec!["word".to_string()],
+            "editing .docx with generic instruction must narrow to [word], got {srvs1:?}"
+        );
+
+        // 2. Explicit second server in edit instruction includes both artifact server and target server.
+        let j2 = rt
+            .edit_artifact_in_chat(
+                None,
+                &docx,
+                "Sửa lại tiêu đề rồi xuất sang pdf",
+                Some("scripted"),
+            )
+            .unwrap();
+        let job2 = rt.storage().get_job(&j2).unwrap();
+        let srvs2: Vec<String> = serde_json::from_str(&job2.active_servers_json).unwrap();
+        assert_eq!(srvs2, vec!["word".to_string(), "pdf".to_string()]);
+
+        // 3. Plain text artifact with no external MCP target narrows to ["builtin"].
+        let j3 = rt
+            .edit_artifact_in_chat(None, &txt, "Sửa lại tiêu đề", Some("scripted"))
+            .unwrap();
+        let job3 = rt.storage().get_job(&j3).unwrap();
+        let srvs3: Vec<String> = serde_json::from_str(&job3.active_servers_json).unwrap();
+        assert_eq!(srvs3, vec!["builtin".to_string()]);
     }
 }

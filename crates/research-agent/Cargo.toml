@@ -1,0 +1,31 @@
+[package]
+name = "research-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-knowledge.workspace = true
+agent-llm.workspace = true
+agent-types.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+llm-gateway.workspace = true
+reqwest = { workspace = true, features = ["gzip", "brotli", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+dom_smoothie = "0.20"
+futures = "0.3"
+governor = "0.10"
+htmd = "0.8"
+scraper = "0.29"
+
+[dev-dependencies]
+tokio.workspace = true

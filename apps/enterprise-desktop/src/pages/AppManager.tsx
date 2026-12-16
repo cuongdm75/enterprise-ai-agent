@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, AppsUpdateEvent, AppStatusDto, SetupStateDto } from "../api";
+import { CraftAppIcon } from "../components/Icons";
+import { getAppToneClass } from "../components/Sidebar";
 import { ARTCRAFT_APPS } from "../utils/artifacts";
 
 function sourceLabel(app: AppStatusDto): string {
@@ -9,17 +11,22 @@ function sourceLabel(app: AppStatusDto): string {
     case "fork":
       return "Fork cá nhân";
     case "upstream":
+      if (app.repo?.toLowerCase().startsWith("ctdoteam1110/")) {
+        return "Upstream chính thức";
+      }
       return "ArtCraft Official";
     case "manifest":
       return "Manifest";
     case "local":
-      return "Binary cục bộ";
+      return app.source === "local" ? "Đã cài trên máy" : "Binary cục bộ";
     default:
       break;
   }
   switch (app.source) {
     case "installed":
       return "Binary cục bộ";
+    case "local":
+      return "Đã cài trên máy";
     case "configured":
       return "Cấu hình MCP";
     case "manifest":
@@ -45,7 +52,15 @@ function formatVersionDisplay(app: AppStatusDto): string {
   return app.version ? `v${app.version.replace(/^v/, "")}` : "-";
 }
 
-export default function AppManager() {
+export interface AppManagerProps {
+  embedded?: boolean;
+  onAppsChanged?: () => void;
+}
+
+export default function AppManager({
+  embedded = false,
+  onAppsChanged,
+}: AppManagerProps = {}) {
   const [apps, setApps] = useState<AppStatusDto[]>([]);
   const [settings, setSettings] = useState<SetupStateDto | null>(null);
   const [manifestUrl, setManifestUrl] = useState("");
@@ -92,6 +107,7 @@ export default function AppManager() {
     try {
       const dto = await api.installApp(appName);
       await load();
+      onAppsChanged?.();
       setStatusMsg(`Đã cài đặt và kích hoạt ${dto.displayName} (${dto.version ?? "local"}).`);
     } catch (e) {
       setError(String(e));
@@ -107,6 +123,7 @@ export default function AppManager() {
     try {
       const dto = await api.updateApp(appName);
       await load();
+      onAppsChanged?.();
       setStatusMsg(
         `Đã cập nhật ${dto.displayName} lên ${dto.version ? `v${dto.version.replace(/^v/, "")}` : "bản mới nhất"}.`,
       );
@@ -158,6 +175,7 @@ export default function AppManager() {
       const summary = await api.updateAllApps();
       await load();
       if (summary.updated.length > 0) {
+        onAppsChanged?.();
         const list = summary.updated
           .map((u) => `${u.displayName} -> v${u.toVersion}`)
           .join(", ");
@@ -186,7 +204,22 @@ export default function AppManager() {
     try {
       await api.uninstallApp(appName);
       await load();
+      onAppsChanged?.();
       setStatusMsg(`Đã gỡ cài đặt ${appName}.`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleLaunchApp = async (app: AppStatusDto) => {
+    setBusy(app.name);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const launchedName = await api.launchCraftApp(app.name);
+      setStatusMsg(`Đã mở ${launchedName || app.displayName}.`);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -206,6 +239,7 @@ export default function AppManager() {
     try {
       const dto = await api.installApp(appName, selected);
       await load();
+      onAppsChanged?.();
       setStatusMsg(`Đã gắn thực thi cục bộ cho ${dto.displayName}.`);
     } catch (e) {
       setError(String(e));
@@ -226,6 +260,7 @@ export default function AppManager() {
     try {
       const dto = await api.installApp(appName, selected);
       await load();
+      onAppsChanged?.();
       setStatusMsg(`Đã cài ${dto.displayName} từ manifest.`);
     } catch (e) {
       setError(String(e));
@@ -257,6 +292,7 @@ export default function AppManager() {
     setBulkBusy(false);
     await load();
     if (okCount > 0) {
+      onAppsChanged?.();
       setStatusMsg(`Đã cài đặt ${okCount}/${missing.length} ứng dụng theo vai trò.`);
     }
     if (failed.length > 0) {
@@ -308,9 +344,13 @@ export default function AppManager() {
   };
 
   return (
-    <div>
+    <div className={embedded ? "embedded-page" : undefined}>
       <div className="page-header">
-        <h1>Craft / ArtCraft App Manager (User-Space)</h1>
+        {embedded ? (
+          <h2 style={{ margin: 0, fontSize: 17 }}>Quản lý Ứng dụng EAA (Craft & Ecosystem)</h2>
+        ) : (
+          <h1>Quản lý Ứng dụng EAA (User-Space)</h1>
+        )}
         <div className="toolbar">
           <button
             disabled={checkingUpdates || bulkBusy || busy !== null}
@@ -350,7 +390,7 @@ export default function AppManager() {
       <div className="token-summary-bar" style={{ marginBottom: 12 }}>
         <div className="token-summary-group">
           <div className="token-summary-metric">
-            <span>Hệ sinh thái ArtCraft:</span>
+            <span>Hệ sinh thái EAA:</span>
             <strong>
               {readiness.ready}/{readiness.total} sẵn sàng
             </strong>
@@ -421,14 +461,33 @@ export default function AppManager() {
               return (
                 <tr key={a.name}>
                   <td>
-                    <div>
-                      <strong>{a.displayName}</strong> <code>({a.name})</code>
-                    </div>
-                    {meta && (
-                      <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                        CLI: <code>{meta.cliBinary}</code> • {meta.extensions.slice(0, 4).join(", ")}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span
+                        className={`app-icon-pill ${getAppToneClass(a.name)}`}
+                        style={{ width: 26, height: 26 }}
+                      >
+                        <CraftAppIcon appId={a.name} size={14} />
+                      </span>
+                      <div>
+                        <div>
+                          <strong>{a.displayName}</strong> <code>({a.name})</code>
+                        </div>
+                        {meta && (
+                          <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                            {meta.subtitle ? (
+                              <>
+                                App: <code>{meta.cliBinary}</code> • {meta.subtitle}
+                              </>
+                            ) : (
+                              <>
+                                CLI: <code>{meta.cliBinary}</code> •{" "}
+                                {meta.extensions.slice(0, 4).join(", ")}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    )}
+                    </div>
                   </td>
                   <td>{a.inRoles ? <span className="badge primary">Trong vai trò</span> : "-"}</td>
                   <td>
@@ -504,6 +563,14 @@ export default function AppManager() {
                         </button>
                       )}
                       {isInstalled && (
+                        <button
+                          disabled={busy === a.name || bulkBusy || checkingUpdates}
+                          onClick={() => void handleLaunchApp(a)}
+                        >
+                          Mở
+                        </button>
+                      )}
+                      {isInstalled && a.source !== "local" && (
                         <button
                           className="danger"
                           disabled={busy === a.name || bulkBusy || checkingUpdates}

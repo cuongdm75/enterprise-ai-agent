@@ -1,0 +1,755 @@
+//! Phase 4: High-Performance Pure-Rust `CliExecutor` with Preflight JSON Schema Validation,
+//! Dual Concurrency Pools (`io_pool` / `cpu_pool`), Windows-Safe `FileLockHandoff`,
+//! Temp-File & Stdin Batch Transports, Actionable `stderr` Diagnostics, and `PostExecDiffSummary`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agent_mcp::{FileHandoffGuard, FileLockHandoff, McpSupervisor};
+use anyhow::{Context, Result, anyhow};
+use mcp_router::{PreflightValidator, ValidationOutcome};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+/// Default concurrency permits for lightweight I/O-bound CLI invocations.
+pub const DEFAULT_IO_POOL_PERMITS: usize = 8;
+
+/// Default concurrency permits for CPU-heavy CLI invocations (render, CAD, video, photo).
+pub const DEFAULT_CPU_POOL_PERMITS: usize = 2;
+
+/// Default per-command execution timeout.
+pub const DEFAULT_CLI_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Concurrency pool selection for [`CliExecutionRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliPoolKind {
+    Io,
+    Cpu,
+}
+
+/// Transport strategy used by [`CliExecutor`] to deliver commands/payloads to a Craft CLI binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CliPayloadStrategy {
+    /// Pass arguments directly on the command line (e.g. `convert`, `info`, `merge`, `split`).
+    DirectArgs,
+    /// Pipe payload directly to stdin (`word`: `run --script -`, `film`: `run -`).
+    StdinPipe {
+        payload: String,
+    },
+    /// Write payload to a scratch temp file (`extension`: `json`, `jsonl`, `txt`, `scr`)
+    /// with RAII auto-cleanup, passing `[flag, <temp_path>]` (or bare `<temp_path>` if `flag` is `None`).
+    TempFileBatch {
+        extension: String,
+        flag: Option<String>,
+        payload: String,
+    },
+    /// Pass multiple commands via repeatable `--cmd` flags (`mail`).
+    MultiCmd {
+        flag: String,
+        commands: Vec<String>,
+    },
+}
+
+/// Request specification for [`CliExecutor::execute`].
+#[derive(Debug, Clone)]
+pub struct CliExecutionRequest {
+    pub app_name: String,
+    pub binary_path: PathBuf,
+    pub base_args: Vec<String>,
+    pub trailing_args: Vec<String>,
+    pub strategy: CliPayloadStrategy,
+    pub pool: CliPoolKind,
+    pub working_dir: Option<PathBuf>,
+    pub env_overrides: BTreeMap<String, String>,
+    pub timeout: Duration,
+    /// Files that will be created or mutated by this CLI invocation.
+    /// Used for Windows-safe [`FileLockHandoff`] and [`PostExecDiffSummary`].
+    pub mutated_files: Vec<PathBuf>,
+    /// Optional preflight JSON Schema validation `(tool_name, schema, payload_value)`.
+    pub preflight_validation: Option<(String, Value, Value)>,
+}
+
+impl CliExecutionRequest {
+    /// Creates a [`CliExecutionRequest`] with sensible defaults for the given app and binary.
+    pub fn new(app_name: impl Into<String>, binary_path: PathBuf) -> Self {
+        let app = app_name.into();
+        let pool = default_pool_for_app(&app);
+        Self {
+            app_name: app,
+            binary_path,
+            base_args: Vec::new(),
+            trailing_args: Vec::new(),
+            strategy: CliPayloadStrategy::DirectArgs,
+            pool,
+            working_dir: None,
+            env_overrides: BTreeMap::new(),
+            timeout: DEFAULT_CLI_EXEC_TIMEOUT,
+            mutated_files: Vec::new(),
+            preflight_validation: None,
+        }
+    }
+}
+
+/// Structured actionable diagnostic parsed from CLI `stderr` and exit code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionableCliError {
+    pub exit_code: Option<i32>,
+    pub category: String,
+    pub summary: String,
+    pub retry_hint: String,
+    pub strict_report: Option<Value>,
+}
+
+/// Pre/post file state diff computed automatically after CLI execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDeltaEntry {
+    pub path: PathBuf,
+    pub existed_before: bool,
+    pub exists_after: bool,
+    pub pre_blake3: Option<String>,
+    pub post_blake3: Option<String>,
+    pub pre_size_bytes: u64,
+    pub post_size_bytes: u64,
+    pub size_delta_bytes: i64,
+    pub content_changed: bool,
+}
+
+/// Compact post-execution diff summary returned to the LLM to avoid extra `read` turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostExecDiffSummary {
+    pub files: Vec<FileDeltaEntry>,
+    pub summary_text: String,
+}
+
+/// Result returned by [`CliExecutor::execute`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliExecutionResult {
+    pub app_name: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub handoff_triggered: bool,
+    pub diff_summary: PostExecDiffSummary,
+    pub actionable_error: Option<ActionableCliError>,
+}
+
+/// RAII guard that deletes a temporary batch script file when dropped.
+struct TempScriptGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreFileSnapshot {
+    path: PathBuf,
+    existed: bool,
+    blake3: Option<String>,
+    size_bytes: u64,
+}
+
+/// Pure-Rust CLI execution engine with preflight validation, concurrency pools,
+/// file-lock handoff, and post-execution diffing.
+pub struct CliExecutor {
+    scratch_dir: PathBuf,
+    io_pool: Arc<Semaphore>,
+    cpu_pool: Arc<Semaphore>,
+    validator: Arc<PreflightValidator>,
+    handoff: Arc<FileLockHandoff>,
+}
+
+impl CliExecutor {
+    /// Creates a new [`CliExecutor`] using default pool sizes (`io=8`, `cpu=2`).
+    pub fn new(scratch_dir: PathBuf, handoff: Arc<FileLockHandoff>) -> Self {
+        Self::with_pools(
+            scratch_dir,
+            handoff,
+            DEFAULT_IO_POOL_PERMITS,
+            DEFAULT_CPU_POOL_PERMITS,
+        )
+    }
+
+    /// Creates a new [`CliExecutor`] with custom concurrency pool limits.
+    pub fn with_pools(
+        scratch_dir: PathBuf,
+        handoff: Arc<FileLockHandoff>,
+        io_permits: usize,
+        cpu_permits: usize,
+    ) -> Self {
+        Self {
+            scratch_dir,
+            io_pool: Arc::new(Semaphore::new(io_permits.max(1))),
+            cpu_pool: Arc::new(Semaphore::new(cpu_permits.max(1))),
+            validator: Arc::new(PreflightValidator::new()),
+            handoff,
+        }
+    }
+
+    /// Returns a reference to the shared [`PreflightValidator`].
+    pub fn validator(&self) -> &Arc<PreflightValidator> {
+        &self.validator
+    }
+
+    /// Returns a reference to the shared [`FileLockHandoff`].
+    pub fn handoff(&self) -> &Arc<FileLockHandoff> {
+        &self.handoff
+    }
+
+    /// Executes a [`CliExecutionRequest`] with preflight schema validation, semaphore pooling,
+    /// optional Windows-safe MCP -> CLI file-lock handoff, and post-execution BLAKE3 diffing.
+    pub async fn execute(
+        &self,
+        req: &CliExecutionRequest,
+        mcp_supervisor: Option<&McpSupervisor>,
+    ) -> Result<CliExecutionResult> {
+        // 1. Preflight JSON Schema validation before spawning any process.
+        if let Some((tool_name, schema, payload_val)) = &req.preflight_validation {
+            match self
+                .validator
+                .validate(tool_name, schema, payload_val)
+                .map_err(|e| anyhow!("preflight schema compilation failed: {e}"))?
+            {
+                ValidationOutcome::Valid => {}
+                ValidationOutcome::Invalid(feedback) => {
+                    return Ok(CliExecutionResult {
+                        app_name: req.app_name.clone(),
+                        success: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: feedback.to_error_message(),
+                        duration_ms: 0,
+                        handoff_triggered: false,
+                        diff_summary: PostExecDiffSummary {
+                            files: Vec::new(),
+                            summary_text: "No files modified (preflight validation failed)."
+                                .to_string(),
+                        },
+                        actionable_error: Some(ActionableCliError {
+                            exit_code: None,
+                            category: "preflight_schema_validation".to_string(),
+                            summary: feedback.to_error_message(),
+                            retry_hint: feedback.retry_hint,
+                            strict_report: None,
+                        }),
+                    });
+                }
+            }
+        }
+
+        // 2. Acquire concurrency pool permit (`io_pool` vs `cpu_pool`).
+        let pool_sem = match req.pool {
+            CliPoolKind::Io => Arc::clone(&self.io_pool),
+            CliPoolKind::Cpu => Arc::clone(&self.cpu_pool),
+        };
+        let _pool_permit = pool_sem
+            .acquire_owned()
+            .await
+            .context("CLI execution semaphore closed")?;
+
+        // 3. Acquire Windows-safe FileLockHandoff guards for all mutated files.
+        let mut handoff_guards: Vec<FileHandoffGuard> = Vec::new();
+        let mut handoff_triggered = false;
+        if let Some(supervisor) = mcp_supervisor {
+            // Sort paths deterministically to prevent deadlock across concurrent multi-file jobs.
+            let mut sorted_paths = req.mutated_files.clone();
+            sorted_paths.sort();
+            sorted_paths.dedup();
+            for path in &sorted_paths {
+                let guard = self
+                    .handoff
+                    .acquire_for_cli(path, &req.app_name, supervisor)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to acquire CLI file handoff for {}",
+                            path.display()
+                        )
+                    })?;
+                if guard.handoff_triggered() {
+                    handoff_triggered = true;
+                }
+                handoff_guards.push(guard);
+            }
+        }
+
+        // 4. Snapshot pre-execution BLAKE3 & byte size for each mutated file.
+        let pre_snapshots: Vec<PreFileSnapshot> = req
+            .mutated_files
+            .iter()
+            .map(|p| snapshot_file_state(p))
+            .collect();
+
+        // 5. Build command arguments and prepare StdinPipe or TempFileBatch.
+        let mut args = req.base_args.clone();
+        let mut stdin_bytes: Option<Vec<u8>> = None;
+        let mut _temp_guard: Option<TempScriptGuard> = None;
+
+        match &req.strategy {
+            CliPayloadStrategy::DirectArgs => {}
+            CliPayloadStrategy::StdinPipe { payload } => {
+                stdin_bytes = Some(payload.as_bytes().to_vec());
+            }
+            CliPayloadStrategy::TempFileBatch {
+                extension,
+                flag,
+                payload,
+            } => {
+                fs::create_dir_all(&self.scratch_dir).with_context(|| {
+                    format!(
+                        "failed to create CLI scratch dir {}",
+                        self.scratch_dir.display()
+                    )
+                })?;
+                let ext_clean = extension.trim().trim_start_matches('.');
+                let ext = if ext_clean.is_empty() { "txt" } else { ext_clean };
+                let temp_path = self.scratch_dir.join(format!(
+                    "batch_{}_{}.{}",
+                    req.app_name,
+                    Uuid::new_v4().simple(),
+                    ext
+                ));
+                fs::write(&temp_path, payload.as_bytes()).with_context(|| {
+                    format!("failed to write temp batch script {}", temp_path.display())
+                })?;
+                if let Some(f) = flag
+                    && !f.trim().is_empty()
+                {
+                    args.push(f.clone());
+                }
+                args.push(temp_path.to_string_lossy().to_string());
+                _temp_guard = Some(TempScriptGuard { path: temp_path });
+            }
+            CliPayloadStrategy::MultiCmd { flag, commands } => {
+                let flag_name = if flag.trim().is_empty() {
+                    "--cmd"
+                } else {
+                    flag.as_str()
+                };
+                for c in commands {
+                    args.push(flag_name.to_string());
+                    args.push(c.clone());
+                }
+            }
+        }
+        args.extend(req.trailing_args.iter().cloned());
+
+        // 6. Spawn process with timeout and optional stdin pipe.
+        let start = Instant::now();
+        let mut cmd = tokio::process::Command::new(&req.binary_path);
+        cmd.args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if stdin_bytes.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        if let Some(cwd) = &req.working_dir {
+            cmd.current_dir(cwd);
+        }
+        for (k, v) in &req.env_overrides {
+            cmd.env(k, v);
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn CLI binary {} for app `{}`",
+                req.binary_path.display(),
+                req.app_name
+            )
+        })?;
+
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin
+                .write_all(&bytes)
+                .await
+                .context("failed to write payload to CLI stdin")?;
+            stdin.shutdown().await.ok();
+        }
+
+        let output_res = tokio::time::timeout(req.timeout, child.wait_with_output()).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        // Release handoff guards only after process finishes (and before returning).
+        drop(handoff_guards);
+        drop(_temp_guard);
+
+        let (success, exit_code, stdout, stderr, timed_out) = match output_res {
+            Ok(Ok(out)) => (
+                out.status.success(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+                false,
+            ),
+            Ok(Err(err)) => {
+                return Err(err).context("failed waiting for CLI child process");
+            }
+            Err(_) => (
+                false,
+                None,
+                String::new(),
+                format!(
+                    "CLI execution timed out after {}s for app `{}`",
+                    req.timeout.as_secs(),
+                    req.app_name
+                ),
+                true,
+            ),
+        };
+
+        // 7. Compute PostExecDiffSummary (BLAKE3 delta, size delta, structural summary).
+        let diff_summary = build_post_exec_diff_summary(&pre_snapshots);
+
+        // 8. Parse actionable stderr diagnostics if command failed.
+        let actionable_error = if !success {
+            Some(parse_actionable_stderr(
+                &req.app_name,
+                exit_code,
+                &stderr,
+                timed_out,
+            ))
+        } else {
+            None
+        };
+
+        Ok(CliExecutionResult {
+            app_name: req.app_name.clone(),
+            success,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            handoff_triggered,
+            diff_summary,
+            actionable_error,
+        })
+    }
+}
+
+/// Returns the default [`CliPoolKind`] for a Craft app.
+pub fn default_pool_for_app(app_name: &str) -> CliPoolKind {
+    match app_name.trim().to_ascii_lowercase().as_str() {
+        "cad" | "solid" | "photo" | "vector" | "fig" | "film" => CliPoolKind::Cpu,
+        _ => CliPoolKind::Io,
+    }
+}
+
+/// Parses CLI `stderr` and exit codes into structured, LLM-actionable error feedback
+/// (including `wordcraft-cli` `--strict` exit code 3 JSON diagnostics).
+pub fn parse_actionable_stderr(
+    app_name: &str,
+    exit_code: Option<i32>,
+    stderr: &str,
+    timed_out: bool,
+) -> ActionableCliError {
+    if timed_out {
+        return ActionableCliError {
+            exit_code,
+            category: "timeout".to_string(),
+            summary: stderr.trim().to_string(),
+            retry_hint: "Split the batch into smaller chunks or increase timeout.".to_string(),
+            strict_report: None,
+        };
+    }
+
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // WordCraft `--strict` exit code 3 emits a JSON report on stderr for missing glyphs/broken images.
+    if app_name.eq_ignore_ascii_case("word") && exit_code == Some(3) {
+        let strict_report = serde_json::from_str::<Value>(trimmed).ok();
+        return ActionableCliError {
+            exit_code,
+            category: "word_strict_render_failure".to_string(),
+            summary: format!(
+                "WordCraft --strict validation failed (exit 3): {}",
+                truncate_str(trimmed, 300)
+            ),
+            retry_hint: "Fix missing fonts/glyphs or broken embedded images reported in strict_report, or retry without `--strict` if fallback rendering is acceptable.".to_string(),
+            strict_report,
+        };
+    }
+
+    if lower.contains("os error 2")
+        || lower.contains("cannot find the file")
+        || lower.contains("no such file or directory")
+    {
+        return ActionableCliError {
+            exit_code,
+            category: "file_not_found".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: "Verify the input file path exists and use TempFileBatch instead of `-` for CLIs that do not accept stdin.".to_string(),
+            strict_report: None,
+        };
+    }
+
+    if lower.contains("sharing violation")
+        || lower.contains("used by another process")
+        || lower.contains("os error 32")
+        || lower.contains("permission denied")
+    {
+        return ActionableCliError {
+            exit_code,
+            category: "file_lock_or_permission".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: "Close or drain any MCP server / GUI holding the target file lock before retrying.".to_string(),
+            strict_report: None,
+        };
+    }
+
+    if lower.contains("json") && (lower.contains("parse") || lower.contains("expected") || lower.contains("invalid")) {
+        return ActionableCliError {
+            exit_code,
+            category: "malformed_batch_payload".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: "Validate the JSON/JSONL batch payload syntax and required command fields before retrying.".to_string(),
+            strict_report: None,
+        };
+    }
+
+    ActionableCliError {
+        exit_code,
+        category: "cli_execution_error".to_string(),
+        summary: if trimmed.is_empty() {
+            format!("CLI `{app_name}` exited with code {:?}", exit_code)
+        } else {
+            truncate_str(trimmed, 300)
+        },
+        retry_hint: "Inspect the CLI error message and adjust command flags or fall back to MCP stateful mode.".to_string(),
+        strict_report: None,
+    }
+}
+
+fn snapshot_file_state(path: &Path) -> PreFileSnapshot {
+    if !path.is_file() {
+        return PreFileSnapshot {
+            path: path.to_path_buf(),
+            existed: false,
+            blake3: None,
+            size_bytes: 0,
+        };
+    }
+    match fs::read(path) {
+        Ok(bytes) => {
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            PreFileSnapshot {
+                path: path.to_path_buf(),
+                existed: true,
+                blake3: Some(hash),
+                size_bytes: bytes.len() as u64,
+            }
+        }
+        Err(_) => PreFileSnapshot {
+            path: path.to_path_buf(),
+            existed: true,
+            blake3: None,
+            size_bytes: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        },
+    }
+}
+
+fn build_post_exec_diff_summary(pre_snapshots: &[PreFileSnapshot]) -> PostExecDiffSummary {
+    let mut files = Vec::with_capacity(pre_snapshots.len());
+    let mut lines = Vec::new();
+
+    for pre in pre_snapshots {
+        let post = snapshot_file_state(&pre.path);
+        let size_delta = post.size_bytes as i64 - pre.size_bytes as i64;
+        let content_changed = pre.existed != post.exists_after_flag()
+            || pre.blake3 != post.blake3
+            || size_delta != 0;
+
+        let action_word = if !pre.existed && post.existed {
+            "created"
+        } else if pre.existed && !post.existed {
+            "deleted"
+        } else if content_changed {
+            "modified"
+        } else {
+            "unchanged"
+        };
+
+        let short_hash = post
+            .blake3
+            .as_deref()
+            .map(|h| &h[..h.len().min(12)])
+            .unwrap_or("-");
+        lines.push(format!(
+            "{}: {} ({} -> {} B, delta {:+} B, blake3:{})",
+            pre.path.display(),
+            action_word,
+            pre.size_bytes,
+            post.size_bytes,
+            size_delta,
+            short_hash
+        ));
+
+        files.push(FileDeltaEntry {
+            path: pre.path.clone(),
+            existed_before: pre.existed,
+            exists_after: post.existed,
+            pre_blake3: pre.blake3.clone(),
+            post_blake3: post.blake3,
+            pre_size_bytes: pre.size_bytes,
+            post_size_bytes: post.size_bytes,
+            size_delta_bytes: size_delta,
+            content_changed,
+        });
+    }
+
+    let summary_text = if lines.is_empty() {
+        "No tracked output files.".to_string()
+    } else {
+        lines.join("\n")
+    };
+
+    PostExecDiffSummary {
+        files,
+        summary_text,
+    }
+}
+
+impl PreFileSnapshot {
+    fn exists_after_flag(&self) -> bool {
+        self.existed
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let prefix: String = s.chars().take(max_chars).collect();
+        format!("{prefix}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_word_strict_exit_code_3_and_file_not_found() {
+        let strict_json = r#"{"missing_glyphs":["U+2603"],"broken_images":1}"#;
+        let err = parse_actionable_stderr("word", Some(3), strict_json, false);
+        assert_eq!(err.category, "word_strict_render_failure");
+        assert!(err.strict_report.is_some());
+
+        let missing = parse_actionable_stderr(
+            "grid",
+            Some(1),
+            "gridcraft-cli: -: The system cannot find the file specified. (os error 2)",
+            false,
+        );
+        assert_eq!(missing.category, "file_not_found");
+    }
+
+    #[tokio::test]
+    async fn preflight_validation_blocks_invalid_batch_payload_before_spawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec = CliExecutor::new(
+            dir.path().join("scratch"),
+            Arc::new(FileLockHandoff::new()),
+        );
+        let mut req = CliExecutionRequest::new("pdf", PathBuf::from("nonexistent-pdfcraft-cli"));
+        req.preflight_validation = Some((
+            "pdf__merge".to_string(),
+            json!({
+                "type": "object",
+                "required": ["inputs", "output"],
+                "properties": {
+                    "inputs": { "type": "array" },
+                    "output": { "type": "string" }
+                }
+            }),
+            json!({ "output": "merged.pdf" }),
+        ));
+
+        let res = exec.execute(&req, None).await.expect("execute");
+        assert!(!res.success);
+        assert_eq!(
+            res.actionable_error.as_ref().map(|e| e.category.as_str()),
+            Some("preflight_schema_validation")
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_temp_file_batch_with_auto_cleanup_and_post_exec_diff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scratch = dir.path().join("scratch");
+        let out_file = dir.path().join("result.txt");
+        let exec = CliExecutor::new(scratch.clone(), Arc::new(FileLockHandoff::new()));
+
+        #[cfg(windows)]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("grid", PathBuf::from("cmd"));
+            // Copy temp batch script file into `out_file` via cmd /C copy /Y <temp_file> <out_file>
+            r.base_args = vec!["/C".into(), "copy".into(), "/Y".into()];
+            r.trailing_args = vec![out_file.to_string_lossy().to_string()];
+            r.strategy = CliPayloadStrategy::TempFileBatch {
+                extension: "jsonl".into(),
+                flag: None,
+                payload: "{\"command\":\"sheet.set\",\"params\":{\"cell\":\"A1\",\"value\":42}}\n"
+                    .into(),
+            };
+            r
+        };
+        #[cfg(not(windows))]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("grid", PathBuf::from("cp"));
+            r.trailing_args = vec![out_file.to_string_lossy().to_string()];
+            r.strategy = CliPayloadStrategy::TempFileBatch {
+                extension: "jsonl".into(),
+                flag: None,
+                payload: "{\"command\":\"sheet.set\",\"params\":{\"cell\":\"A1\",\"value\":42}}\n"
+                    .into(),
+            };
+            r
+        };
+
+        req.mutated_files = vec![out_file.clone()];
+
+        let res = exec.execute(&req, None).await.expect("execute");
+        assert!(res.success, "stderr: {}", res.stderr);
+        assert_eq!(res.diff_summary.files.len(), 1);
+        assert!(!res.diff_summary.files[0].existed_before);
+        assert!(res.diff_summary.files[0].exists_after);
+        assert!(res.diff_summary.files[0].content_changed);
+        assert!(res.diff_summary.files[0].post_blake3.is_some());
+
+        // Scratch temp file should have been auto-cleaned up.
+        let remaining: Vec<_> = fs::read_dir(&scratch)
+            .expect("read scratch")
+            .flatten()
+            .collect();
+        assert!(remaining.is_empty());
+    }
+}

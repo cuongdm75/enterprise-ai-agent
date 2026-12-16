@@ -778,6 +778,28 @@ fn tokenize_ascii(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+const GENERIC_DESCRIPTION_TOKENS: &[&str] = &[
+    "file", "document", "text", "create", "edit", "write", "format", "output", "report", "data",
+    "table", "chart", "page", "design", "image",
+];
+
+const GENERIC_NAME_TOKENS: &[&str] = &[
+    "design", "report", "doc", "guide", "tool", "skill", "app", "file", "creator",
+];
+
+fn tool_server_prefixes(allowed_tools: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for tool in allowed_tools {
+        if let Some((prefix, _)) = tool.trim().split_once("__") {
+            let p = fold_vietnamese_ascii(prefix.trim());
+            if p.len() >= 2 {
+                out.insert(p);
+            }
+        }
+    }
+    out
+}
+
 fn tool_server_tokens(allowed_tools: &[String]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for tool in allowed_tools {
@@ -814,8 +836,12 @@ fn expand_bilingual_artcraft_tokens(folded_prompt: &str, tokens: &mut BTreeSet<S
         ),
         (&["pdfcraft", "hoa don"], &["pdf"]),
         (
-            &["ap phich", "do hoa", "poster", "photocraft", "vectorcraft"],
-            &["canvas", "design", "poster", "png"],
+            &["ap phich", "do hoa", "poster"],
+            &["canvas", "poster"],
+        ),
+        (
+            &["photocraft", "vectorcraft", "file anh", "tao anh", "hinh anh", "cau doi", "thiep"],
+            &["visual", "image", "png", "svg", "card"],
         ),
         (
             &["giao dien", "figcraft", "mockup"],
@@ -898,16 +924,24 @@ pub fn match_skills_for_prompt(
         }
 
         let mut score: i64 = 0;
+        let mut has_non_desc_match = false;
 
         if !name_slug.is_empty() && contains_whole_phrase(&folded_prompt, &name_slug.replace('-', " "))
         {
             score += 30;
+            has_non_desc_match = true;
         }
 
         let name_tokens = tokenize_ascii(&skill.frontmatter.name);
+        let is_multi_token_name = name_tokens.len() > 1;
         for tok in &name_tokens {
             if prompt_tokens.contains(tok) {
-                score += 15;
+                if is_multi_token_name && GENERIC_NAME_TOKENS.contains(&tok.as_str()) {
+                    score += 4;
+                } else {
+                    score += 15;
+                    has_non_desc_match = true;
+                }
             }
         }
 
@@ -915,28 +949,38 @@ pub fn match_skills_for_prompt(
             let folded_tag = fold_vietnamese_ascii(tag);
             if folded_tag.len() >= 3 && contains_whole_phrase(&folded_prompt, &folded_tag) {
                 score += 25;
+                has_non_desc_match = true;
             } else {
                 for tok in tokenize_ascii(tag) {
                     if prompt_tokens.contains(&tok) {
                         score += 15;
+                        has_non_desc_match = true;
                     }
                 }
             }
         }
 
+        let server_prefixes = tool_server_prefixes(&skill.frontmatter.allowed_tools);
+        for tok in tool_server_tokens(&skill.frontmatter.allowed_tools) {
+            if prompt_tokens.contains(&tok) {
+                score += 5;
+                if server_prefixes.contains(&tok) {
+                    has_non_desc_match = true;
+                }
+            }
+        }
+
         for tok in tokenize_ascii(&skill.frontmatter.description) {
+            if !has_non_desc_match && GENERIC_DESCRIPTION_TOKENS.contains(&tok.as_str()) {
+                continue;
+            }
             if prompt_tokens.contains(&tok) {
                 score += 6;
             }
         }
 
-        for tok in tool_server_tokens(&skill.frontmatter.allowed_tools) {
-            if prompt_tokens.contains(&tok) {
-                score += 5;
-            }
-        }
-
-        if score >= 12 {
+        let min_score = if has_non_desc_match { 12 } else { 18 };
+        if score >= min_score {
             scored.push((false, score, skill));
         }
     }
@@ -952,6 +996,63 @@ pub fn match_skills_for_prompt(
         .take(max_skills)
         .map(|(_, _, doc)| doc.clone())
         .collect()
+}
+
+/// Filter skills to those compatible with the active MCP `servers`.
+///
+/// Keeps skills whose `allowed_tools` is empty OR has at least one `<server>__*`
+/// prefix present in `servers`. When `servers` is empty, keeps only skills with
+/// empty `allowed_tools`.
+pub fn filter_skills_for_servers(
+    skills: Vec<SkillDocument>,
+    servers: &[String],
+) -> Vec<SkillDocument> {
+    let normalized_servers: BTreeSet<String> = servers
+        .iter()
+        .map(|s| fold_vietnamese_ascii(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    skills
+        .into_iter()
+        .filter(|skill| {
+            if skill.frontmatter.allowed_tools.is_empty() {
+                return true;
+            }
+            if normalized_servers.is_empty() {
+                return skill.frontmatter.allowed_tools.iter().any(|tool| {
+                    tool.trim()
+                        .split_once("__")
+                        .map(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("image"))
+                        .unwrap_or(false)
+                });
+            }
+            skill.frontmatter.allowed_tools.iter().any(|tool| {
+                tool.trim()
+                    .split_once("__")
+                    .map(|(prefix, _)| {
+                        let p = fold_vietnamese_ascii(prefix.trim());
+                        p == "image" || normalized_servers.contains(&p)
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .collect()
+}
+
+/// Filter candidate skills by step `servers` and match against `objective` and `hints`.
+pub fn match_skills_for_step(
+    objective: &str,
+    skills: &[SkillDocument],
+    servers: &[String],
+    hints: &[String],
+    max_skills: usize,
+) -> Vec<SkillDocument> {
+    if max_skills == 0 || skills.is_empty() {
+        return Vec::new();
+    }
+    let candidates = filter_skills_for_servers(skills.to_vec(), servers);
+    match_skills_for_prompt(objective, &candidates, hints, max_skills)
 }
 
 /// Compact catalog summary of skills for Orchestrator planning (Progressive Disclosure).
@@ -994,8 +1095,12 @@ pub fn format_skills_catalog(skills: &[SkillDocument]) -> String {
     out
 }
 
-/// Full Markdown instruction block for active skills passed to execution agents.
+/// Full Markdown instruction block for active skills passed to execution agents,
+/// bounded per-skill and in total to prevent system prompt context overflow.
 pub fn format_active_skills_prompt(skills: &[SkillDocument]) -> String {
+    const MAX_SINGLE_SKILL_BODY_CHARS: usize = 4_000;
+    const MAX_TOTAL_ACTIVE_SKILLS_CHARS: usize = 8_000;
+
     let enabled: Vec<&SkillDocument> = skills.iter().filter(|s| s.frontmatter.enabled).collect();
     if enabled.is_empty() {
         return String::new();
@@ -1014,16 +1119,82 @@ pub fn format_active_skills_prompt(skills: &[SkillDocument]) -> String {
         if let Some(hint) = fm.argument_hint.as_deref().filter(|h| !h.trim().is_empty()) {
             header.push_str(&format!("\nArgument Hint: {hint}"));
         }
-        if !s.body.trim().is_empty() {
-            header.push_str(&format!("\n\n{}", s.body.trim()));
+        let body_trimmed = s.body.trim();
+        if !body_trimmed.is_empty() {
+            let body_chars = body_trimmed.chars().count();
+            if body_chars > MAX_SINGLE_SKILL_BODY_CHARS {
+                let capped = crate::context::truncate_for_prompt(
+                    body_trimmed,
+                    MAX_SINGLE_SKILL_BODY_CHARS,
+                );
+                header.push_str(&format!(
+                    "\n\n{capped}\n[Skill body truncated at {MAX_SINGLE_SKILL_BODY_CHARS} chars to preserve context window]"
+                ));
+            } else {
+                header.push_str(&format!("\n\n{body_trimmed}"));
+            }
         }
         sections.push(header);
     }
-    sections.join("\n\n---\n\n")
+
+    let joined = sections.join("\n\n---\n\n");
+    if joined.chars().count() > MAX_TOTAL_ACTIVE_SKILLS_CHARS {
+        let capped = crate::context::truncate_for_prompt(&joined, MAX_TOTAL_ACTIVE_SKILLS_CHARS);
+        format!(
+            "{capped}\n[Active skills block capped at {MAX_TOTAL_ACTIVE_SKILLS_CHARS} chars to preserve context window]"
+        )
+    } else {
+        joined
+    }
 }
 
-fn default_enterprise_skills() -> [(&'static str, &'static str); 5] {
+fn default_enterprise_skills() -> [(&'static str, &'static str); 10] {
     [
+        ("docx", include_str!("../../../skills/document-skills/docx/SKILL.md")),
+        ("pdf", include_str!("../../../skills/document-skills/pdf/SKILL.md")),
+        ("pptx", include_str!("../../../skills/document-skills/pptx/SKILL.md")),
+        ("xlsx", include_str!("../../../skills/document-skills/xlsx/SKILL.md")),
+        (
+            "visual-card-and-chart",
+            r#"---
+name: visual-card-and-chart
+description: Tạo ảnh minh họa, thiệp thơ, câu đối Tết, áp phích, biểu đồ và sơ đồ thành tệp PNG/SVG sắc nét bằng image__render_svg hoặc PhotoCraft/VectorCraft.
+allowed-tools:
+  - image__*
+  - file__write_text
+  - photo__*
+  - vector__*
+argument-hint: "<nội dung thơ, thông điệp, dữ liệu biểu đồ hoặc yêu cầu tạo ảnh>"
+tags:
+  - anh
+  - file anh
+  - tao anh
+  - hinh anh
+  - cau doi
+  - thiep
+  - bieu do
+  - so do
+  - infographic
+  - visual
+  - png
+  - svg
+  - photocraft
+version: 1.0.0
+---
+
+# Quy trình Tạo Ảnh Minh Họa, Thiệp Thơ, Câu Đối & Biểu Đồ (PNG/SVG)
+
+1. **Ưu tiên công cụ chắc chắn ra tệp PNG thật trong workspace**:
+   - Với thiệp thơ, câu đối Tết, poster chữ Việt, biểu đồ, sơ đồ, infographic: dùng trực tiếp **`image__render_svg`** (`output_path: "<workspace>/ten_tep.png"`, `width: 1920`, `height: 1080`, kèm `save_svg_path` nếu cần bản vector chỉnh sửa). Công cụ chạy thuần Rust với font hệ thống (`Times New Roman`, `Georgia`, `Segoe UI`, `Arial`) nên hiển thị đầy đủ dấu tiếng Việt sắc nét mà không cần ứng dụng ngoài.
+   - Nếu người dùng chỉ định dùng PhotoCraft (`photo__*`) và công cụ sẵn sàng, có thể dựng bằng `photo__doc_new` → `photo__command_run` → `photo__doc_export` **hoặc** render bố cục chữ/hoa văn bằng `image__render_svg` rồi dùng `photo__doc_place` + `photo__doc_export`. Nếu lệnh PhotoCraft lỗi hoặc không khả dụng, chuyển ngay sang `image__render_svg` để đảm bảo luôn tạo được tệp PNG thật.
+2. **Quy tắc thiết kế SVG sạch, không lỗi XML**:
+   - Luôn khai báo `xmlns="http://www.w3.org/2000/svg"` và `viewBox="0 0 1920 1080" width="1920" height="1080"` (Full HD) hoặc tỷ lệ theo yêu cầu.
+   - Escape mọi ký tự `&` thành `&amp;`, không dùng thuộc tính trùng lặp hay thẻ chưa đóng.
+   - Chừa lề an toàn `>= 60px` mỗi cạnh, cỡ chữ dễ đọc (`36–72px` cho tiêu đề/thơ trên Full HD), độ tương phản chữ/nền cao (ví dụ nền đỏ son `#7A0C12` + chữ vàng kim `#FCE39D`/`#FFF7E0` cho câu đối Tết), tuyệt đối không để chữ tràn khỏi `viewBox`.
+3. **Bàn giao**:
+   - Chỉ kết thúc sau khi tệp `.png` đã được lưu thành công trong `<workspace>`, báo rõ đường dẫn tệp và trình bày lại nội dung bài thơ/chú thích trong câu trả lời.
+"#,
+        ),
         (
             "quote-budget-report",
             r#"---
@@ -1260,16 +1431,21 @@ mod tests {
         let store = SkillStore::new(dir.path().to_path_buf());
 
         let defaults = store.list_skills().unwrap();
-        assert_eq!(defaults.len(), 5);
+        assert_eq!(defaults.len(), 10);
         let ids: Vec<&str> = defaults.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
                 "cad-quantity-takeoff",
+                "docx",
                 "executive-word-report",
                 "mail-triage-coordination",
                 "media-campaign-production",
+                "pdf",
+                "pptx",
                 "quote-budget-report",
+                "visual-card-and-chart",
+                "xlsx",
             ]
         );
         assert!(defaults.iter().all(|s| s.source == "directory"));
@@ -1283,7 +1459,7 @@ mod tests {
         .unwrap();
 
         let all = store.list_skills().unwrap();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 11);
         let flat = all.iter().find(|s| s.id == "custom-flat-note").unwrap();
         assert_eq!(flat.source, "flat");
         assert_eq!(flat.frontmatter.allowed_tools, vec!["note__*"]);
@@ -1325,9 +1501,9 @@ mod tests {
         store.delete_skill("bao-cao-tuan").unwrap();
         assert!(store.get_skill("bao-cao-tuan").is_err());
 
-        // Reset defaults restores all 5 defaults
+        // Reset defaults restores all 10 defaults
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 5);
+        assert_eq!(reset.len(), 10);
 
         // Import from path (directory SKILL.md without explicit name uses parent dir slug)
         let import_src_dir = dir.path().join("_import_tmp").join("custom-imported-flow");
@@ -1424,5 +1600,204 @@ mod tests {
             "expected no false matches on substring traps, got {:?}",
             negative.iter().map(|s| &s.id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn format_active_skills_prompt_bounds_oversized_skills() {
+        let make_skill = |id: &str, body: String| -> SkillDocument {
+            let (fm, parsed_body) = parse_skill_markdown(
+                &format!("---\nname: {id}\ndescription: Desc for {id}\n---\n{body}"),
+                None,
+            )
+            .unwrap();
+            SkillDocument {
+                id: id.to_string(),
+                frontmatter: fm,
+                body: parsed_body,
+                raw_markdown: String::new(),
+                file_path: String::new(),
+                source: "workspace".to_string(),
+                updated_at: Utc::now(),
+            }
+        };
+
+        let big_body = "Detailed rule line.\n".repeat(1200); // > 24 KB
+        let skills = vec![
+            make_skill("big-one", big_body.clone()),
+            make_skill("big-two", big_body.clone()),
+            make_skill("big-three", big_body),
+        ];
+        let out = format_active_skills_prompt(&skills);
+        assert!(out.chars().count() <= 8_256, "len was {}", out.chars().count());
+        assert!(out.contains("## Skill: big-one"));
+        assert!(out.contains("truncated") || out.contains("capped"));
+
+        let small = vec![make_skill("small-one", "Keep concise.".to_string())];
+        let small_out = format_active_skills_prompt(&small);
+        assert!(small_out.contains("Keep concise."));
+        assert!(!small_out.contains("truncated"));
+        assert!(!small_out.contains("capped"));
+    }
+
+    fn make_custom_skill(
+        id: &str,
+        description: &str,
+        allowed_tools: &[&str],
+        tags: &[&str],
+    ) -> SkillDocument {
+        SkillDocument {
+            id: id.to_string(),
+            frontmatter: SkillFrontmatter {
+                name: id.to_string(),
+                description: description.to_string(),
+                allowed_tools: allowed_tools.iter().map(|s| (*s).to_string()).collect(),
+                tags: tags.iter().map(|s| (*s).to_string()).collect(),
+                model: None,
+                argument_hint: None,
+                user_invocable: true,
+                disable_model_invocation: false,
+                version: "1.0.0".to_string(),
+                enabled: true,
+                extra: BTreeMap::new(),
+            },
+            body: format!("Instructions for {id}"),
+            raw_markdown: String::new(),
+            file_path: String::new(),
+            source: "workspace".to_string(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn match_skills_for_prompt_rejects_poem_and_docx_false_positives_on_xlsx_pptx() {
+        let docx = make_custom_skill(
+            "docx",
+            "Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files). If the user asks for a report, memo, or document as a Word or .docx file, use this skill.",
+            &[],
+            &[],
+        );
+        let xlsx = make_custom_skill(
+            "xlsx",
+            "Use this skill any time a spreadsheet file is the primary input or output (e.g., formatting, charting, cleaning messy data, tabular data). Do NOT trigger when the primary deliverable is a Word document or HTML report.",
+            &[],
+            &[],
+        );
+        let pptx = make_custom_skill(
+            "pptx",
+            "Use this skill any time a .pptx or .potx file is involved: creating slide decks, extracting text, editing layouts, speaker notes, or report summaries.",
+            &[],
+            &[],
+        );
+        let receipt_scanner = make_custom_skill(
+            "receipt-scanner",
+            "Extract invoice line items, tax rates, and currency totals from scanned bills.",
+            &[],
+            &[],
+        );
+        let skills = vec![docx, xlsx, pptx, receipt_scanner];
+
+        // Pure poem prompt should match nothing.
+        let poem_only = match_skills_for_prompt(
+            "Hãy viết một bài thơ chúc mừng năm mới thật hay",
+            &skills,
+            &[],
+            5,
+        );
+        assert!(poem_only.is_empty(), "expected no matches, got {:?}", poem_only.iter().map(|s| &s.id).collect::<Vec<_>>());
+
+        // Poem + Word (.docx) prompt with generic words ("report", "table", "document", "format", "file")
+        // must match `docx` ONLY and never false-match `xlsx` or `pptx`.
+        let poem_docx = match_skills_for_prompt(
+            "Write a short poem and format it as a report table in a Word document (.docx) file",
+            &skills,
+            &[],
+            5,
+        );
+        let matched_ids: Vec<&str> = poem_docx.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(matched_ids, vec!["docx"]);
+
+        // Description-only skill must not trigger on generic tokens alone or only 2 non-generic tokens (< 18),
+        // but must match when >= 3 non-generic domain tokens match (>= 18).
+        let generic_only = match_skills_for_prompt(
+            "Create and edit a document file report table page",
+            &skills,
+            &[],
+            5,
+        );
+        assert!(generic_only.is_empty());
+
+        let below_threshold = match_skills_for_prompt(
+            "Create a document and extract invoice",
+            &skills,
+            &[],
+            5,
+        );
+        assert!(below_threshold.is_empty());
+
+        let specific_desc = match_skills_for_prompt(
+            "Extract invoice line items and currency totals",
+            &skills,
+            &[],
+            5,
+        );
+        assert_eq!(
+            specific_desc.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["receipt-scanner"]
+        );
+    }
+
+    #[test]
+    fn filter_skills_for_servers_drops_mismatched_and_keeps_unscoped() {
+        let word_skill = make_custom_skill("word-report", "Word reporting", &["word__*"], &["word"]);
+        let grid_skill = make_custom_skill("grid-budget", "Grid budgeting", &["grid__*"], &["excel"]);
+        let pptx_skill = make_custom_skill("pptx-deck", "Deck slides", &["deck__*"], &["slides"]);
+        let unscoped_skill = make_custom_skill("general-style", "Writing style guide", &[], &[]);
+
+        let all = vec![word_skill, grid_skill, pptx_skill, unscoped_skill];
+
+        let word_only = filter_skills_for_servers(all.clone(), &["word".to_string()]);
+        let word_ids: Vec<&str> = word_only.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(word_ids, vec!["word-report", "general-style"]);
+
+        let no_servers = filter_skills_for_servers(all, &[]);
+        let no_server_ids: Vec<&str> = no_servers.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(no_server_ids, vec!["general-style"]);
+    }
+
+    #[test]
+    fn match_skills_for_step_caps_and_aligns_strictly_to_step_servers() {
+        let word_a = make_custom_skill("word-memo", "Draft Word memo", &["word__*"], &["word", "memo"]);
+        let word_b = make_custom_skill("word-letter", "Draft Word letter", &["word__*"], &["word", "letter"]);
+        let word_c = make_custom_skill("word-brief", "Draft Word brief", &["word__*"], &["word", "brief"]);
+        let grid = make_custom_skill("grid-budget", "Excel budget table", &["grid__*"], &["excel", "budget"]);
+        let pptx = make_custom_skill("pptx-deck", "PowerPoint slide deck", &["deck__*"], &["slide", "deck"]);
+
+        let skills = vec![word_a, word_b, word_c, grid, pptx];
+
+        // Even if objective mentions budget/slides and hints ask for grid/pptx,
+        // `match_skills_for_step` must align strictly to `["word"]` and cap at `max_skills = 2`.
+        let matched = match_skills_for_step(
+            "Draft a word memo, letter, and brief plus excel budget and slide deck",
+            &skills,
+            &["word".to_string()],
+            &["grid-budget".to_string(), "pptx-deck".to_string()],
+            2,
+        );
+        assert_eq!(matched.len(), 2);
+        assert!(
+            matched
+                .iter()
+                .all(|s| s.frontmatter.allowed_tools.iter().any(|t| t.starts_with("word__")))
+        );
+
+        // When step servers are empty (pure-text step), server-bound skills are excluded.
+        let pure_text = match_skills_for_step(
+            "Draft a word memo and excel budget",
+            &skills,
+            &[],
+            &["word-memo".to_string()],
+            3,
+        );
+        assert!(pure_text.is_empty());
     }
 }

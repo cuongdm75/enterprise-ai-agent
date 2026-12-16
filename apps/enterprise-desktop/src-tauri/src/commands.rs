@@ -7,17 +7,20 @@ use agent_llm::ProviderPingResult;
 use agent_runtime::{
     AgentRuntime, AppStatusDto, AppUpdateSummaryDto, ArtifactDto, ArtifactPreviewDto,
     BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto, RolePack,
-    SaveBusinessMcpInput, SwarmEventSink, VisionStatusDto, ping_llm, resolve_ollama_api_key,
+    SaveBusinessMcpInput, SwarmEventSink, VisionStatusDto, ping_llm, resolve_provider_api_key,
     role_packs,
 };
 use agent_storage::secrets;
 use agent_types::{
-    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, Job, LlmConfig,
+    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, HitlLevel, Job, LlmConfig,
     LlmModelProfile, PermissionTier, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal,
     StartSwarmInput, SwarmDetailDto, SwarmRun,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+
+use crate::desktop_v2::{SharedAppState, spawn_watched_job_with_guard, spawn_watched_retry_job};
+use crate::state::{AppState, SETTINGS_UPDATED_EVENT};
 
 pub type AppRuntime = Arc<AgentRuntime>;
 
@@ -39,6 +42,9 @@ pub struct SetupStateDto {
     pub manifest_url: Option<String>,
     pub workspaces_dir: String,
     pub auto_update_on_startup: bool,
+    pub hitl_level: HitlLevel,
+    #[serde(default)]
+    pub fallback_routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +74,10 @@ pub struct SaveSettingsInput {
     pub manifest_url: Option<String>,
     pub workspaces_dir: Option<String>,
     pub auto_update_on_startup: Option<bool>,
+    #[serde(default)]
+    pub hitl_level: Option<HitlLevel>,
+    #[serde(default)]
+    pub fallback_routes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,7 +111,7 @@ struct JobUpdatedEvent {
     error: Option<String>,
 }
 
-fn emit_job_updated(app: &AppHandle, job_id: &str, status: &str, error: Option<String>) {
+pub(crate) fn emit_job_updated(app: &AppHandle, job_id: &str, status: &str, error: Option<String>) {
     let _ = app.emit(
         "job-updated",
         JobUpdatedEvent {
@@ -138,17 +148,33 @@ impl SwarmEventSink for TauriSwarmEventSink {
     }
 }
 
-fn err_str(e: impl std::fmt::Display) -> String {
+pub(crate) fn secret_key_for_provider(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openai" | "openai_compatible" | "openai-compatible" | "openrouter" | "vllm"
+        | "lmstudio" => "openai_api_key",
+        "anthropic" | "claude" => "anthropic_api_key",
+        "gemini" | "google" | "google_gemini" => "gemini_api_key",
+        "local_bridge" | "local-bridge" | "bridge" => "local_bridge_api_key",
+        _ => "ollama_api_key",
+    }
+}
+
+pub(crate) fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
 fn config_to_state_dto(rt: &AgentRuntime, cfg: &AppConfig) -> SetupStateDto {
-    let provider_mode = if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
+    let provider_lower = cfg.llm.provider.trim().to_ascii_lowercase();
+    let provider_mode = if provider_lower == "scripted" {
         "scripted".to_string()
-    } else if cfg.llm.base_url.contains("localhost") || cfg.llm.base_url.contains("127.0.0.1") {
-        "ollama_local".to_string()
+    } else if provider_lower.is_empty() || provider_lower == "ollama" {
+        if cfg.llm.base_url.contains("localhost") || cfg.llm.base_url.contains("127.0.0.1") {
+            "ollama_local".to_string()
+        } else {
+            "ollama_cloud".to_string()
+        }
     } else {
-        "ollama_cloud".to_string()
+        cfg.llm.provider.trim().to_string()
     };
 
     SetupStateDto {
@@ -163,21 +189,31 @@ fn config_to_state_dto(rt: &AgentRuntime, cfg: &AppConfig) -> SetupStateDto {
             .effective_profiles(cfg.harness.vision_model.as_deref()),
         vision_model: cfg.harness.vision_model.clone(),
         poll_secs: cfg.mail.poll_secs,
-        has_api_key: resolve_ollama_api_key().is_some(),
+        has_api_key: resolve_provider_api_key(&cfg.llm.provider).is_some(),
         allow_external_read: cfg.policy.allow_external_read,
         allowed_read_dirs: cfg.policy.allowed_read_dirs.clone(),
         manifest_url: cfg.craft.manifest_url.clone(),
         workspaces_dir: rt.effective_workspaces_dir().to_string_lossy().to_string(),
         auto_update_on_startup: cfg.craft.auto_update_on_startup,
+        hitl_level: cfg.policy.hitl_level,
+        fallback_routes: cfg.gateway.fallback_routes.clone(),
     }
 }
 
 fn apply_provider_mode(cfg: &mut AppConfig, mode: &str, base_url: String, model: String) {
-    if mode == "scripted" {
-        cfg.llm.provider = "scripted".to_string();
-    } else {
-        cfg.llm.provider = "ollama".to_string();
-    }
+    let trimmed_mode = mode.trim();
+    let lower = trimmed_mode.to_ascii_lowercase();
+    cfg.llm.provider = match lower.as_str() {
+        "scripted" => "scripted".to_string(),
+        "ollama" | "ollama_cloud" | "ollama_local" | "" => "ollama".to_string(),
+        "openai" | "openai_compatible" | "openai-compatible" | "openrouter" | "vllm"
+        | "lmstudio" => lower,
+        "anthropic" | "claude" => "anthropic".to_string(),
+        "gemini" | "google" | "google_gemini" => "gemini".to_string(),
+        "local_bridge" | "local-bridge" | "bridge" => "local_bridge".to_string(),
+        "gateway" => "gateway".to_string(),
+        other => other.to_string(),
+    };
     if !base_url.trim().is_empty() {
         cfg.llm.base_url = base_url.trim().to_string();
     }
@@ -186,9 +222,60 @@ fn apply_provider_mode(cfg: &mut AppConfig, mode: &str, base_url: String, model:
     }
 }
 
-pub fn spawn_job_run(app: AppHandle, rt: Arc<AgentRuntime>, job_id: String) {
+fn sync_gateway_routes_from_llm(
+    cfg: &mut AppConfig,
+    preferred_route_id: Option<&str>,
+) -> Option<String> {
+    if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
+        cfg.gateway.enabled = false;
+        cfg.gateway.primary_route = None;
+        return None;
+    }
+
+    if cfg.gateway.enabled {
+        let target_idx = preferred_route_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|rid| {
+                cfg.gateway
+                    .routes
+                    .iter()
+                    .position(|r| r.id.eq_ignore_ascii_case(rid))
+            })
+            .or_else(|| {
+                cfg.gateway.primary_route.as_deref().and_then(|pid| {
+                    cfg.gateway
+                        .routes
+                        .iter()
+                        .position(|r| r.id.eq_ignore_ascii_case(pid))
+                })
+            })
+            .or_else(|| cfg.gateway.routes.iter().position(|r| r.enabled))
+            .or_else(|| (!cfg.gateway.routes.is_empty()).then_some(0));
+
+        if let Some(idx) = target_idx {
+            let route = &mut cfg.gateway.routes[idx];
+            route.provider = cfg.llm.provider.clone();
+            route.model = cfg.llm.model.clone();
+            route.base_url = Some(cfg.llm.base_url.clone());
+            route.enabled = true;
+            let route_id = route.id.clone();
+            cfg.gateway.primary_route = Some(route_id.clone());
+            return Some(route_id);
+        }
+    }
+
+    cfg.gateway.primary_route.clone()
+}
+
+pub fn spawn_job_run_with_guard(
+    app: AppHandle,
+    rt: Arc<AgentRuntime>,
+    job_id: String,
+    guard: agent_runtime::JobRunGuard,
+) {
     tauri::async_runtime::spawn(async move {
-        let (status, error) = match rt.run(&job_id).await {
+        let (status, error) = match rt.run_with_guard(&job_id, guard).await {
             Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "background job run failed");
@@ -197,6 +284,17 @@ pub fn spawn_job_run(app: AppHandle, rt: Arc<AgentRuntime>, job_id: String) {
         };
         emit_job_updated(&app, &job_id, &status, error);
     });
+}
+
+pub fn spawn_job_run(app: AppHandle, rt: Arc<AgentRuntime>, job_id: String) {
+    let guard = match rt.try_acquire_job_guard(&job_id) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(job_id = %job_id, error = %e, "skipping duplicate spawn_job_run");
+            return;
+        }
+    };
+    spawn_job_run_with_guard(app, rt, job_id, guard);
 }
 
 #[tauri::command]
@@ -212,7 +310,9 @@ pub fn list_roles() -> Vec<RolePack> {
 
 #[tauri::command]
 pub async fn complete_setup(
+    app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     input: CompleteSetupInput,
 ) -> Result<Vec<AppStatusDto>, String> {
     if let Some(key) = input
@@ -221,7 +321,7 @@ pub async fn complete_setup(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        secrets::set_secret("ollama_api_key", key).map_err(err_str)?;
+        secrets::set_secret(secret_key_for_provider(&input.provider), key).map_err(err_str)?;
     }
 
     let mut knowledge_dirs = Vec::new();
@@ -237,15 +337,24 @@ pub async fn complete_setup(
     }
 
     let roles_to_seed = input.roles.clone();
-    rt.update_config(|cfg| {
-        cfg.setup.completed = true;
-        cfg.setup.roles = input.roles;
-        if !knowledge_dirs.is_empty() {
-            cfg.setup.knowledge_dirs = knowledge_dirs;
-        }
-        apply_provider_mode(cfg, &input.provider, input.base_url, input.model);
-    })
-    .map_err(err_str)?;
+    let preferred_route = state.active_route_id();
+    let mut synced_route_id: Option<String> = None;
+    let updated = rt
+        .update_config(|cfg| {
+            cfg.setup.completed = true;
+            cfg.setup.roles = input.roles;
+            if !knowledge_dirs.is_empty() {
+                cfg.setup.knowledge_dirs = knowledge_dirs;
+            }
+            apply_provider_mode(cfg, &input.provider, input.base_url, input.model);
+            synced_route_id = sync_gateway_routes_from_llm(cfg, preferred_route.as_deref());
+        })
+        .map_err(err_str)?;
+    state.set_active_route_id(synced_route_id);
+    let _ = app.emit(
+        SETTINGS_UPDATED_EVENT,
+        &config_to_state_dto(rt.inner(), &updated),
+    );
 
     if !roles_to_seed.is_empty() {
         rt.seed_role_knowledge(&roles_to_seed).map_err(err_str)?;
@@ -337,8 +446,14 @@ pub fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
 }
 
 #[tauri::command]
-pub fn get_job_detail(rt: State<'_, AppRuntime>, job_id: String) -> Result<JobDetailDto, String> {
-    rt.job_detail(&job_id).map_err(err_str)
+pub async fn get_job_detail(
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<JobDetailDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.job_detail(&job_id).map_err(err_str))
+        .await
+        .map_err(|e| format!("get_job_detail join error: {e}"))?
 }
 
 #[tauri::command]
@@ -376,10 +491,10 @@ pub fn chat_send(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let job_id = rt
-        .chat_send(&text, conversation_id.as_deref(), inp.as_deref(), None)
+    let (job_id, guard) = rt
+        .chat_send_for_run(&text, conversation_id.as_deref(), inp.as_deref(), None)
         .map_err(err_str)?;
-    spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
+    spawn_job_run_with_guard(app, Arc::clone(rt.inner()), job_id.clone(), guard);
     Ok(job_id)
 }
 
@@ -397,9 +512,20 @@ pub fn rename_conversation(
     rt.rename_conversation(&job_id, &title).map_err(err_str)
 }
 
+pub fn delete_conversation_impl(rt: &AgentRuntime, job_id: &str) -> Result<(), String> {
+    rt.delete_conversation(job_id).map_err(err_str)?;
+    let _ = rt.storage().with_conn(|conn| {
+        let _ = conn.execute("DELETE FROM chat_logs WHERE session_id = ?1", [job_id]);
+        let _ = conn.execute("DELETE FROM task_checkpoints WHERE task_id = ?1", [job_id]);
+        let _ = conn.execute("DELETE FROM routing_proposals WHERE job_id = ?1", [job_id]);
+        Ok(())
+    });
+    Ok(())
+}
+
 #[tauri::command]
 pub fn delete_conversation(rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
-    rt.delete_conversation(&job_id).map_err(err_str)
+    delete_conversation_impl(rt.inner(), &job_id)
 }
 
 #[tauri::command]
@@ -409,8 +535,9 @@ pub async fn approve_job(
     job_id: String,
     note: Option<String>,
 ) -> Result<Job, String> {
+    let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
     emit_job_updated(&app, &job_id, "executing", None);
-    match rt.approve(&job_id, note).await {
+    match rt.approve_with_guard(&job_id, note, None, guard).await {
         Ok(job) => {
             emit_job_updated(&app, &job.id, job.status.as_str(), None);
             Ok(job)
@@ -516,10 +643,11 @@ pub fn pause_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> R
 
 #[tauri::command]
 pub fn resume_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
+    let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
     let rt_arc = Arc::clone(rt.inner());
     emit_job_updated(&app, &job_id, "executing", None);
     tauri::async_runtime::spawn(async move {
-        let (status, error) = match rt_arc.resume(&job_id).await {
+        let (status, error) = match rt_arc.resume_with_guard(&job_id, guard).await {
             Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
                 tracing::error!(job_id = %job_id, error = %e, "resume job failed");
@@ -543,20 +671,12 @@ pub fn cancel_job(
 }
 
 #[tauri::command]
-pub fn retry_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
-    let rt_arc = Arc::clone(rt.inner());
-    emit_job_updated(&app, &job_id, "queued", None);
-    tauri::async_runtime::spawn(async move {
-        let (status, error) = match rt_arc.retry_job(&job_id).await {
-            Ok(j) => (j.status.as_str().to_string(), None),
-            Err(e) => {
-                tracing::error!(job_id = %job_id, error = %e, "retry job failed");
-                ("failed".to_string(), Some(e.to_string()))
-            }
-        };
-        emit_job_updated(&app, &job_id, &status, error);
-    });
-    Ok(())
+pub fn retry_job(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    job_id: String,
+) -> Result<(), String> {
+    spawn_watched_retry_job(state.inner().as_ref(), Some(&app), job_id)
 }
 
 // ---- Visual Flow Designer (M3) ----
@@ -697,27 +817,32 @@ pub fn set_tool_policy(
     rt.set_tool_policy(&tool_name, tier).map_err(err_str)
 }
 
-#[tauri::command]
-pub fn get_settings(rt: State<'_, AppRuntime>) -> Result<SetupStateDto, String> {
+pub fn get_settings_impl(rt: &AgentRuntime) -> Result<SetupStateDto, String> {
     let cfg = rt.config_snapshot();
-    Ok(config_to_state_dto(rt.inner(), &cfg))
+    Ok(config_to_state_dto(rt, &cfg))
 }
 
 #[tauri::command]
-pub async fn save_settings(
-    rt: State<'_, AppRuntime>,
+pub fn get_settings(rt: State<'_, AppRuntime>) -> Result<SetupStateDto, String> {
+    get_settings_impl(rt.inner())
+}
+
+async fn save_settings_inner(
+    rt: &AgentRuntime,
+    preferred_route_id: Option<&str>,
     input: SaveSettingsInput,
-) -> Result<SetupStateDto, String> {
+) -> Result<(SetupStateDto, Option<String>), String> {
     if let Some(key) = input
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        secrets::set_secret("ollama_api_key", key).map_err(err_str)?;
+        secrets::set_secret(secret_key_for_provider(&input.provider), key).map_err(err_str)?;
     }
 
     let roles_to_apply = input.roles.clone();
+    let mut synced_route_id: Option<String> = None;
     let updated = rt
         .update_config(|cfg| {
             apply_provider_mode(cfg, &input.provider, input.base_url, input.model);
@@ -754,6 +879,23 @@ pub async fn save_settings(
             if let Some(auto_update) = input.auto_update_on_startup {
                 cfg.craft.auto_update_on_startup = auto_update;
             }
+            if let Some(level) = input.hitl_level {
+                cfg.policy.hitl_level = level;
+            }
+            if let Some(fallbacks) = input.fallback_routes {
+                let mut deduped = Vec::new();
+                for f in fallbacks {
+                    let trimmed = f.trim().to_string();
+                    if !trimmed.is_empty()
+                        && !deduped
+                            .iter()
+                            .any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed))
+                    {
+                        deduped.push(trimmed);
+                    }
+                }
+                cfg.gateway.fallback_routes = deduped;
+            }
             let explicit_vision = input
                 .vision_model
                 .as_deref()
@@ -779,6 +921,8 @@ pub async fn save_settings(
                     Some(trimmed)
                 };
             }
+
+            synced_route_id = sync_gateway_routes_from_llm(cfg, preferred_route_id);
         })
         .map_err(err_str)?;
 
@@ -789,7 +933,39 @@ pub async fn save_settings(
         rt.seed_role_knowledge(roles).map_err(err_str)?;
     }
 
-    Ok(config_to_state_dto(rt.inner(), &updated))
+    Ok((config_to_state_dto(rt, &updated), synced_route_id))
+}
+
+pub async fn save_settings_impl(
+    rt: &AgentRuntime,
+    input: SaveSettingsInput,
+) -> Result<SetupStateDto, String> {
+    let (dto, _) = save_settings_inner(rt, None, input).await?;
+    Ok(dto)
+}
+
+pub async fn save_settings_with_state_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    input: SaveSettingsInput,
+) -> Result<SetupStateDto, String> {
+    let preferred_route = state.active_route_id();
+    let (dto, synced_route_id) =
+        save_settings_inner(&state.runtime, preferred_route.as_deref(), input).await?;
+    state.set_active_route_id(synced_route_id);
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit(SETTINGS_UPDATED_EVENT, &dto);
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn save_settings(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    input: SaveSettingsInput,
+) -> Result<SetupStateDto, String> {
+    save_settings_with_state_impl(state.inner().as_ref(), Some(&app), input).await
 }
 
 #[tauri::command]
@@ -799,6 +975,11 @@ pub fn open_file_in_craft(
 ) -> Result<String, String> {
     rt.open_file_in_craft(PathBuf::from(&file_path).as_path())
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub fn launch_craft_app(rt: State<'_, AppRuntime>, app: String) -> Result<String, String> {
+    rt.launch_craft_app(&app).map_err(err_str)
 }
 
 #[tauri::command]
@@ -998,19 +1179,87 @@ pub fn reveal_artifact_in_folder(
 #[tauri::command]
 pub fn edit_artifact_with_eaa(
     app: AppHandle,
-    rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     conversation_id: Option<String>,
     file_path: String,
     instruction: String,
 ) -> Result<String, String> {
-    let job_id = rt
-        .edit_artifact_in_chat(
+    let (job_id, guard) = state
+        .runtime
+        .edit_artifact_in_chat_for_run(
             conversation_id.as_deref(),
             PathBuf::from(&file_path).as_path(),
             &instruction,
             None,
         )
         .map_err(err_str)?;
-    spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
+    let initial_status = state
+        .runtime
+        .storage()
+        .get_job(&job_id)
+        .map(|j| j.status.as_str().to_string())
+        .unwrap_or_else(|_| "queued".to_string());
+    spawn_watched_job_with_guard(
+        state.inner().as_ref(),
+        Some(&app),
+        job_id.clone(),
+        &initial_status,
+        guard,
+    )?;
     Ok(job_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn settings_hitl_level_roundtrip_and_serde() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).expect("open AgentRuntime");
+
+        let initial = get_settings_impl(&rt).expect("get_settings_impl initial");
+        assert_eq!(initial.hitl_level, HitlLevel::Balanced);
+
+        let input: SaveSettingsInput = serde_json::from_value(serde_json::json!({
+            "provider": "scripted",
+            "baseUrl": "https://ollama.com",
+            "model": "gpt-oss:120b",
+            "pollSecs": 60,
+            "hitlLevel": "system_only"
+        }))
+        .expect("deserialize SaveSettingsInput with hitlLevel");
+        assert_eq!(input.hitl_level, Some(HitlLevel::SystemOnly));
+
+        let saved = save_settings_impl(&rt, input)
+            .await
+            .expect("save_settings_impl system_only");
+        assert_eq!(saved.hitl_level, HitlLevel::SystemOnly);
+
+        let reloaded = get_settings_impl(&rt).expect("get_settings_impl reloaded");
+        assert_eq!(reloaded.hitl_level, HitlLevel::SystemOnly);
+
+        let strict_input = SaveSettingsInput {
+            provider: "scripted".to_string(),
+            base_url: "https://ollama.com".to_string(),
+            model: "gpt-oss:120b".to_string(),
+            models: None,
+            vision_model: None,
+            poll_secs: 60,
+            api_key: None,
+            roles: None,
+            allow_external_read: None,
+            allowed_read_dirs: None,
+            manifest_url: None,
+            workspaces_dir: None,
+            auto_update_on_startup: None,
+            hitl_level: Some(HitlLevel::Strict),
+            fallback_routes: None,
+        };
+        let saved_strict = save_settings_impl(&rt, strict_input)
+            .await
+            .expect("save_settings_impl strict");
+        assert_eq!(saved_strict.hitl_level, HitlLevel::Strict);
+    }
 }

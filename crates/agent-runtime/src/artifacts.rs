@@ -155,12 +155,28 @@ fn find_sibling_preview_png(file_path: &Path) -> Option<PathBuf> {
 }
 
 fn encode_png_data_url(png_path: &Path) -> Option<String> {
-    let meta = fs::metadata(png_path).ok()?;
-    if meta.len() as usize > MAX_IMAGE_PREVIEW_BYTES {
+    encode_image_data_url(png_path, "png")
+}
+
+fn image_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn encode_image_data_url(img_path: &Path, extension: &str) -> Option<String> {
+    let mime = image_mime_for_extension(extension)?;
+    let meta = fs::metadata(img_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_IMAGE_PREVIEW_BYTES {
         return None;
     }
-    let bytes = fs::read(png_path).ok()?;
-    Some(format!("data:image/png;base64,{}", BASE64.encode(bytes)))
+    let bytes = fs::read(img_path).ok()?;
+    Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
 }
 
 fn stable_artifact_id(file_path: &str) -> String {
@@ -199,6 +215,7 @@ fn build_artifact_dto(
     let preview_image_url = preview_map
         .get(&key)
         .cloned()
+        .or_else(|| encode_image_data_url(&norm, &extension))
         .or_else(|| find_sibling_preview_png(&norm).and_then(|p| encode_png_data_url(&p)));
 
     let id = stable_artifact_id(&file_path);
@@ -1528,5 +1545,72 @@ mod tests {
         let arts = collect_job_artifacts(&job, &[], &[], &[]);
         assert_eq!(arts.len(), 1);
         assert_eq!(arts[0].name, "deep.md");
+    }
+
+    #[test]
+    fn image_and_svg_artifacts_populate_preview_image_url_directly() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_imgs");
+        fs::create_dir_all(&ws).unwrap();
+
+        let png_path = ws.join("poem_card.png");
+        let jpg_path = ws.join("banner.jpg");
+        let svg_path = ws.join("chart.svg");
+        let oversized_png = ws.join("huge.png");
+
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\nfake_png_bytes").unwrap();
+        fs::write(&jpg_path, b"\xff\xd8\xff\xe0fake_jpg_bytes").unwrap();
+        fs::write(&svg_path, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        let big = fs::File::create(&oversized_png).unwrap();
+        big.set_len((MAX_IMAGE_PREVIEW_BYTES + 1024) as u64).unwrap();
+
+        let job = Job {
+            id: "j-img".to_string(),
+            title: "Image Artifacts".to_string(),
+            source: "chat".to_string(),
+            flow_id: None,
+            workspace: ws.to_string_lossy().to_string(),
+            input_path: None,
+            status: JobStatus::Completed,
+            tainted: false,
+            messages_json: "[]".to_string(),
+            active_servers_json: "[]".to_string(),
+            step_count: 1,
+            verify_attempts: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let arts = collect_job_artifacts(&job, &[], &[], &[]);
+        let png_art = arts.iter().find(|a| a.name == "poem_card.png").unwrap();
+        assert!(
+            png_art
+                .preview_image_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+
+        let jpg_art = arts.iter().find(|a| a.name == "banner.jpg").unwrap();
+        assert!(
+            jpg_art
+                .preview_image_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/jpeg;base64,"))
+        );
+
+        let svg_art = arts.iter().find(|a| a.name == "chart.svg").unwrap();
+        assert!(
+            svg_art
+                .preview_image_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
+        );
+
+        let big_art = arts.iter().find(|a| a.name == "huge.png").unwrap();
+        assert!(big_art.preview_image_url.is_none());
     }
 }

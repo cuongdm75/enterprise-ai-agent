@@ -117,8 +117,31 @@ pub fn essential_rank(server: &str, raw_tool: &str) -> usize {
             "craft_describe_tool",
             "craft_call_tool",
         ],
-        "mail" => &["read_inbox", "get_message", "save_draft", "send"],
-        "note" => &["write_note", "read_note", "list_notes"],
+        "mail" => &[
+            "list_messages",
+            "read_message",
+            "open_mailbox",
+            "inspect_mailbox",
+            "list_folders",
+            "save_attachment",
+            "list_commands",
+            "execute",
+            "batch",
+            "save_mailbox",
+            "send_message",
+        ],
+        "note" => &[
+            "tree",
+            "search",
+            "read_page",
+            "write_page",
+            "new_notebook",
+            "new_node",
+            "list_commands",
+            "execute",
+            "check",
+            "open",
+        ],
         "solid" => &[
             "read_model",
             "list_parts",
@@ -128,12 +151,17 @@ pub fn essential_rank(server: &str, raw_tool: &str) -> usize {
             "section_view",
         ],
         "photo" => &[
-            "get_image_info",
-            "check_brand_colors",
-            "resize_image",
-            "crop_image",
-            "export_asset",
-            "batch_export",
+            "doc_new",
+            "doc_open",
+            "doc_inspect",
+            "doc_place",
+            "doc_save",
+            "doc_export",
+            "doc_export_layers",
+            "render_preview",
+            "command_list",
+            "command_run",
+            "command_batch",
         ],
         "vector" => &[
             "read_svg",
@@ -144,15 +172,29 @@ pub fn essential_rank(server: &str, raw_tool: &str) -> usize {
             "export_png_spec",
         ],
         "film" => &[
-            "probe_media",
-            "list_clips",
-            "check_subtitles",
-            "generate_storyboard",
-            "add_subtitles",
-            "export_video",
+            "project_inspect",
+            "sequence_inspect",
+            "doc_inspect",
+            "media_import",
+            "render_preview",
+            "render_frame",
+            "command_list",
+            "command_run",
+            "command_batch",
+        ],
+        "file" => &["list_dir", "inspect", "read_chunk", "write_text"],
+        "image" => &["render_svg"],
+        "doc" => &[
+            "extract_text",
+            "ooxml_validate",
+            "ooxml_read_part",
+            "xlsx_audit",
+            "pptx_inventory",
+            "pdf_check_bboxes",
         ],
         "board" => &["create_task"],
         "scratch" => &["read_chunk"],
+        "research" => &["web_search", "web_read_urls", "deep_research"],
         _ => &[],
     };
 
@@ -291,14 +333,26 @@ pub fn select_toolset(all: Vec<ToolSpec>, preferred: &[String], cap: usize) -> T
     }
 }
 
-/// Prunes verbose metadata (`$schema`, `title`, `examples`, `default`, `additionalProperties`)
-/// and caps long descriptions inside `ToolSpec` schemas to reduce per-turn input tokens
+/// Scales the active tool cap smartly when few MCP servers are active so single-server jobs
+/// do not burn per-step input tokens on dozens of unused tools.
+pub fn effective_active_tool_cap(configured_max: usize, mcp_server_count: usize) -> usize {
+    match mcp_server_count {
+        0 => configured_max.min(16),
+        1 => configured_max.min(28),
+        2 => configured_max.min(52),
+        _ => configured_max,
+    }
+}
+
+/// Prunes verbose metadata (`$schema`, `title`, `examples`, `default`, `additionalProperties`,
+/// `$id`, `$comment`) and caps descriptions (`<= 110` top-level, `<= 70` property-level,
+/// stripping empty descriptions) inside `ToolSpec` schemas to reduce per-turn input tokens
 /// while preserving `type`, `properties`, `required`, `enum`, and `items`.
 pub fn prune_tool_schemas(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
     tools
         .into_iter()
         .map(|mut t| {
-            t.description = truncate_desc(&t.description, 160);
+            t.description = truncate_desc(&t.description, 110);
             prune_schema_value(&mut t.input_schema);
             t
         })
@@ -306,11 +360,11 @@ pub fn prune_tool_schemas(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
 }
 
 fn truncate_desc(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
     } else {
-        let head: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
+        let head: String = normalized.chars().take(max_chars.saturating_sub(3)).collect();
         format!("{head}...")
     }
 }
@@ -318,11 +372,24 @@ fn truncate_desc(s: &str, max_chars: usize) -> String {
 fn prune_schema_value(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::Object(map) => {
-            for noisy in ["$schema", "title", "examples", "default", "additionalProperties"] {
+            for noisy in [
+                "$schema",
+                "$id",
+                "$comment",
+                "title",
+                "examples",
+                "default",
+                "additionalProperties",
+            ] {
                 map.remove(noisy);
             }
             if let Some(serde_json::Value::String(desc)) = map.get_mut("description") {
-                *desc = truncate_desc(desc, 100);
+                let compact = truncate_desc(desc, 70);
+                if compact.is_empty() {
+                    map.remove("description");
+                } else {
+                    *desc = compact;
+                }
             }
             for child in map.values_mut() {
                 prune_schema_value(child);
@@ -477,8 +544,41 @@ mod tests {
         let pruned = prune_tool_schemas(verbose);
         let after_len = pruned[0].input_schema.to_string().len() + pruned[0].description.len();
         assert!(after_len < before_len);
+        assert!(pruned[0].description.chars().count() <= 110);
+        assert!(
+            pruned[0].input_schema["properties"]["text"]["description"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 70
+        );
         assert!(pruned[0].input_schema.get("$schema").is_none());
         assert_eq!(pruned[0].input_schema["required"], json!(["text"]));
         assert_eq!(pruned[0].input_schema["properties"]["text"]["type"], "string");
+
+        // Empty property descriptions are stripped and single-server cap scales tightly
+        let with_empty_desc = prune_tool_schemas(vec![ToolSpec {
+            name: "word__save".into(),
+            description: "  Save  document\n  now ".into(),
+            input_schema: json!({
+                "type": "object",
+                "$id": "urn:x",
+                "properties": {
+                    "path": { "type": "string", "description": "   " }
+                }
+            }),
+        }]);
+        assert_eq!(with_empty_desc[0].description, "Save document now");
+        assert!(with_empty_desc[0].input_schema.get("$id").is_none());
+        assert!(
+            with_empty_desc[0].input_schema["properties"]["path"]
+                .get("description")
+                .is_none()
+        );
+        assert_eq!(effective_active_tool_cap(96, 0), 16);
+        assert_eq!(effective_active_tool_cap(96, 1), 28);
+        assert_eq!(effective_active_tool_cap(96, 2), 52);
+        assert_eq!(effective_active_tool_cap(40, 6), 40);
     }
 }

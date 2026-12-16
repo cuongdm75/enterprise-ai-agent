@@ -1,0 +1,741 @@
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use agent_llm::ChatRequest;
+use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
+use async_trait::async_trait;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use crate::providers::GatewayBackend;
+use crate::types::{
+    GatewayError, GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind,
+    StreamEvent, StreamEventCallback, UsageStats,
+};
+use crate::web_tool_polyfill::{
+    StreamXmlToolParser, XmlParserEvent, build_tool_polyfill_system_prompt,
+    format_tool_result_message,
+};
+use crate::web_transport::{
+    WebProviderKind, WebSessionTransport, WebStreamEvent, estimate_tokens_local,
+};
+
+pub const DEFAULT_WEB_PROVIDER_TIMEOUT_SECS: u64 = 120;
+
+#[derive(Debug, Clone)]
+struct ConversationSyncState {
+    last_input_hash: String,
+    last_input_len: usize,
+    last_assistant_hash: String,
+    last_tools_hash: String,
+}
+
+/// Computes a deterministic BLAKE3 hex hash over a slice of conversation messages.
+pub fn compute_conversation_hash(messages: &[Message]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(messages.len() as u64).to_le_bytes());
+    for msg in messages {
+        hash_message(&mut hasher, msg);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn hash_message(hasher: &mut blake3::Hasher, msg: &Message) {
+    let role_tag = match msg.role {
+        MessageRole::System => b"system" as &[u8],
+        MessageRole::User => b"user",
+        MessageRole::Assistant => b"assistant",
+        MessageRole::Tool => b"tool",
+    };
+    hasher.update(role_tag);
+    hasher.update(b"\x1f");
+    hasher.update(msg.content.as_bytes());
+    hasher.update(b"\x1f");
+    if let Some(ref name) = msg.tool_name {
+        hasher.update(name.as_bytes());
+    }
+    hasher.update(b"\x1f");
+    if let Some(ref id) = msg.tool_call_id {
+        hasher.update(id.as_bytes());
+    }
+    hasher.update(b"\x1f");
+    hasher.update(&(msg.tool_calls.len() as u64).to_le_bytes());
+    for tc in &msg.tool_calls {
+        hasher.update(tc.name.as_bytes());
+        hasher.update(b"\x1e");
+        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_default();
+        hasher.update(args_str.as_bytes());
+        hasher.update(b"\x1e");
+    }
+    hasher.update(b"\x1d");
+}
+
+fn hash_assistant_reply(content: &str, tool_calls: &[ToolCall]) -> String {
+    let msg = Message::assistant(content.to_string(), tool_calls.to_vec());
+    let mut hasher = blake3::Hasher::new();
+    hash_message(&mut hasher, &msg);
+    hasher.finalize().to_hex().to_string()
+}
+
+fn hash_tools(tools: &[ToolSpec]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(tools.len() as u64).to_le_bytes());
+    for t in tools {
+        hasher.update(t.name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(t.description.as_bytes());
+        hasher.update(b"\x1f");
+        let schema_str = serde_json::to_string(&t.input_schema).unwrap_or_default();
+        hasher.update(schema_str.as_bytes());
+        hasher.update(b"\x1d");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Composes a full context prompt for a fresh web chat (`is_new_chat = true`).
+pub fn compose_full_context_prompt(messages: &[Message], tools: &[ToolSpec]) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(polyfill) = build_tool_polyfill_system_prompt(tools) {
+        sections.push(polyfill);
+    }
+
+    for msg in messages {
+        let rendered = render_single_message(msg);
+        if !rendered.trim().is_empty() {
+            sections.push(rendered);
+        }
+    }
+
+    sections.join("\n\n")
+}
+
+/// Composes a delta prompt for an existing web chat (`is_new_chat = false`), sending only the
+/// newest appended messages (e.g. `role: "tool"` results or the next user turn).
+pub fn compose_incremental_prompt(
+    new_messages: &[Message],
+    tools: &[ToolSpec],
+    tools_changed: bool,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if tools_changed && let Some(polyfill) = build_tool_polyfill_system_prompt(tools) {
+        sections.push(polyfill);
+    }
+
+    for msg in new_messages {
+        let rendered = match msg.role {
+            MessageRole::Tool => format_tool_result_message(
+                msg.tool_name.as_deref(),
+                msg.tool_call_id.as_deref(),
+                &msg.content,
+            ),
+            MessageRole::User => msg.content.clone(),
+            MessageRole::System => format!("[System Update]\n{}", msg.content),
+            MessageRole::Assistant => render_single_message(msg),
+        };
+        if !rendered.trim().is_empty() {
+            sections.push(rendered);
+        }
+    }
+
+    sections.join("\n\n")
+}
+
+fn render_single_message(msg: &Message) -> String {
+    match msg.role {
+        MessageRole::System => format!("[System]\n{}", msg.content),
+        MessageRole::User => format!("[User]\n{}", msg.content),
+        MessageRole::Assistant => {
+            let mut out = String::new();
+            if !msg.content.trim().is_empty() {
+                out.push_str(&format!("[Assistant]\n{}", msg.content));
+            }
+            for tc in &msg.tool_calls {
+                let payload = serde_json::json!({
+                    "name": tc.name,
+                    "arguments": tc.arguments,
+                });
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "[Assistant Tool Call]\n<eaa_tool>\n{}\n</eaa_tool>",
+                    payload
+                ));
+            }
+            out
+        }
+        MessageRole::Tool => format_tool_result_message(
+            msg.tool_name.as_deref(),
+            msg.tool_call_id.as_deref(),
+            &msg.content,
+        ),
+    }
+}
+
+/// Gateway backend that drives a logged-in consumer web AI account (ChatGPT, Claude, Gemini)
+/// through a `WebSessionTransport` with:
+/// - Per-provider `tokio::sync::Mutex` serialization (default 120s timeout)
+/// - Stateful `conversation_hash` sync (`is_new_chat = false` on direct prefix extension)
+/// - XML `<eaa_tool>` polyfill prompt injection & streaming parser
+/// - Local token estimation & `$0.0` (`Web Subscription`) cost accounting
+pub struct WebAccountProvider {
+    id: String,
+    web_kind: WebProviderKind,
+    model: String,
+    transport: Arc<dyn WebSessionTransport>,
+    timeout_secs: u64,
+    request_lock: AsyncMutex<()>,
+    sync_state: StdMutex<Option<ConversationSyncState>>,
+}
+
+impl WebAccountProvider {
+    pub fn new(web_kind: WebProviderKind, transport: Arc<dyn WebSessionTransport>) -> Self {
+        Self {
+            id: web_kind.route_id().to_string(),
+            web_kind,
+            model: web_kind.model_alias().to_string(),
+            transport,
+            timeout_secs: DEFAULT_WEB_PROVIDER_TIMEOUT_SECS,
+            request_lock: AsyncMutex::new(()),
+            sync_state: StdMutex::new(None),
+        }
+    }
+
+    pub fn with_id_and_model(
+        mut self,
+        id: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        self.id = id.into();
+        self.model = model.into();
+        self
+    }
+
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs.max(1);
+        self
+    }
+
+    pub fn web_kind(&self) -> WebProviderKind {
+        self.web_kind
+    }
+
+    pub fn reset_conversation_state(&self) {
+        if let Ok(mut guard) = self.sync_state.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Decides whether `req` directly extends the previous conversation in this WebView tab
+    /// (`is_new_chat = false`) or requires a fresh chat (`is_new_chat = true`), returning
+    /// `(is_new_chat, prompt_text)`.
+    pub fn prepare_prompt(&self, req: &ChatRequest) -> (bool, String) {
+        let tools_hash = hash_tools(&req.tools);
+        let state_opt = self
+            .sync_state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+
+        if let Some(state) = state_opt
+            && req.messages.len() > state.last_input_len
+        {
+            let prefix_hash = compute_conversation_hash(&req.messages[..state.last_input_len]);
+            if prefix_hash == state.last_input_hash {
+                // Check if the message right after the previous input is the assistant reply
+                // we returned (normal orchestrator loop: [..., Assistant(ours), Tool/User...]).
+                let next_msg = &req.messages[state.last_input_len];
+                if next_msg.role == MessageRole::Assistant {
+                    let next_hash =
+                        hash_assistant_reply(&next_msg.content, &next_msg.tool_calls);
+                    if next_hash == state.last_assistant_hash
+                        && req.messages.len() > state.last_input_len + 1
+                    {
+                        let new_msgs = &req.messages[state.last_input_len + 1..];
+                        let tools_changed =
+                            !req.tools.is_empty() && tools_hash != state.last_tools_hash;
+                        let prompt =
+                            compose_incremental_prompt(new_msgs, &req.tools, tools_changed);
+                        return (false, prompt);
+                    }
+                } else {
+                    // Caller appended a new message directly without echoing our assistant turn.
+                    let new_msgs = &req.messages[state.last_input_len..];
+                    let tools_changed =
+                        !req.tools.is_empty() && tools_hash != state.last_tools_hash;
+                    let prompt =
+                        compose_incremental_prompt(new_msgs, &req.tools, tools_changed);
+                    return (false, prompt);
+                }
+            }
+        }
+
+        let prompt = compose_full_context_prompt(&req.messages, &req.tools);
+        (true, prompt)
+    }
+
+    async fn execute_chat(
+        &self,
+        req: ChatRequest,
+        _opts: &GatewayRequestOptions,
+        on_event: Option<StreamEventCallback>,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        let timeout_dur = Duration::from_secs(self.timeout_secs);
+
+        // Serialize requests per WebView tab with timeout.
+        let _guard = tokio::time::timeout(timeout_dur, self.request_lock.lock())
+            .await
+            .map_err(|_| GatewayError::Timeout {
+                provider: self.id.clone(),
+                timeout_secs: self.timeout_secs,
+            })?;
+
+        let (is_new_chat, prompt) = self.prepare_prompt(&req);
+        let request_id = format!("web_{}", Uuid::new_v4().simple());
+        let prompt_tokens = estimate_tokens_local(&prompt);
+
+        let mut rx = tokio::time::timeout(
+            timeout_dur,
+            self.transport
+                .send_prompt(self.web_kind, &request_id, &prompt, is_new_chat),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            provider: self.id.clone(),
+            timeout_secs: self.timeout_secs,
+        })??;
+
+        let mut parser = StreamXmlToolParser::new();
+        let mut full_content = String::new();
+        let mut raw_output = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        let stream_result: GatewayResult<()> = async {
+            loop {
+                let next_event = tokio::time::timeout(timeout_dur, rx.recv())
+                    .await
+                    .map_err(|_| GatewayError::Timeout {
+                        provider: self.id.clone(),
+                        timeout_secs: self.timeout_secs,
+                    })?;
+
+                let Some(event) = next_event else {
+                    // Channel closed cleanly -> flush parser.
+                    for parsed in parser.finish() {
+                        dispatch_parser_event(
+                            parsed,
+                            &mut full_content,
+                            &mut tool_calls,
+                            on_event.as_ref(),
+                        );
+                    }
+                    break;
+                };
+
+                match event {
+                    WebStreamEvent::Delta(chunk) => {
+                        raw_output.push_str(&chunk);
+                        for parsed in parser.push_chunk(&chunk) {
+                            dispatch_parser_event(
+                                parsed,
+                                &mut full_content,
+                                &mut tool_calls,
+                                on_event.as_ref(),
+                            );
+                        }
+                    }
+                    WebStreamEvent::Done => {
+                        for parsed in parser.finish() {
+                            dispatch_parser_event(
+                                parsed,
+                                &mut full_content,
+                                &mut tool_calls,
+                                on_event.as_ref(),
+                            );
+                        }
+                        break;
+                    }
+                    WebStreamEvent::RateLimited { retry_after_secs } => {
+                        return Err(GatewayError::RateLimited {
+                            provider: self.id.clone(),
+                            retry_after_secs,
+                            message: format!(
+                                "{} web session rate limited",
+                                self.web_kind.display_label()
+                            ),
+                        });
+                    }
+                    WebStreamEvent::AuthRequired => {
+                        return Err(GatewayError::AuthenticationRequired {
+                            provider: self.id.clone(),
+                            message: format!(
+                                "{} web session requires re-authentication or CAPTCHA verification",
+                                self.web_kind.display_label()
+                            ),
+                        });
+                    }
+                    WebStreamEvent::Error(msg) => {
+                        return Err(GatewayError::Api {
+                            provider: self.id.clone(),
+                            status: 502,
+                            body: msg,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = stream_result {
+            if is_new_chat {
+                self.reset_conversation_state();
+            }
+            return Err(err);
+        }
+
+        let completion_tokens = estimate_tokens_local(&raw_output);
+        let usage = UsageStats {
+            prompt_tokens,
+            completion_tokens,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        let finish_reason = if !tool_calls.is_empty() {
+            Some("tool_calls".to_string())
+        } else {
+            Some("stop".to_string())
+        };
+
+        if let Some(ref cb) = on_event {
+            cb(StreamEvent::Usage(usage));
+            cb(StreamEvent::Done {
+                finish_reason: finish_reason.clone(),
+            });
+        }
+
+        // Persist stateful conversation sync snapshot for incremental follow-up turns.
+        let new_state = ConversationSyncState {
+            last_input_hash: compute_conversation_hash(&req.messages),
+            last_input_len: req.messages.len(),
+            last_assistant_hash: hash_assistant_reply(&full_content, &tool_calls),
+            last_tools_hash: hash_tools(&req.tools),
+        };
+        if let Ok(mut guard) = self.sync_state.lock() {
+            *guard = Some(new_state);
+        }
+
+        Ok(NormalizedChatResponse {
+            content: full_content,
+            tool_calls,
+            usage,
+            finish_reason,
+            model: self.model.clone(),
+        })
+    }
+}
+
+fn dispatch_parser_event(
+    event: XmlParserEvent,
+    full_content: &mut String,
+    tool_calls: &mut Vec<ToolCall>,
+    on_event: Option<&StreamEventCallback>,
+) {
+    match event {
+        XmlParserEvent::TextDelta(delta) => {
+            full_content.push_str(&delta);
+            if let Some(cb) = on_event {
+                cb(StreamEvent::TextDelta(delta));
+            }
+        }
+        XmlParserEvent::ToolCall(tc) => {
+            let index = tool_calls.len();
+            if let Some(cb) = on_event {
+                cb(StreamEvent::ToolCallDelta {
+                    index,
+                    id: tc.id.clone(),
+                    name: Some(tc.name.clone()),
+                    arguments_delta: tc.arguments.to_string(),
+                });
+            }
+            tool_calls.push(tc);
+        }
+    }
+}
+
+#[async_trait]
+impl GatewayBackend for WebAccountProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::WebAccount
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn chat_normalized(
+        &self,
+        req: ChatRequest,
+        opts: &GatewayRequestOptions,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        self.execute_chat(req, opts, None).await
+    }
+
+    async fn chat_stream_normalized(
+        &self,
+        req: ChatRequest,
+        opts: &GatewayRequestOptions,
+        on_event: Option<StreamEventCallback>,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        self.execute_chat(req, opts, on_event).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_transport::{WebAccountInfo, WebProviderStatus};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct RecordingMockTransport {
+        calls: StdMutex<Vec<(WebProviderKind, String, bool)>>,
+        scripted: StdMutex<Vec<Vec<WebStreamEvent>>>,
+        delay_ms: u64,
+        in_flight: AtomicUsize,
+        max_concurrent: AtomicUsize,
+    }
+
+    impl RecordingMockTransport {
+        fn new(scripted: Vec<Vec<WebStreamEvent>>) -> Self {
+            Self {
+                calls: StdMutex::new(Vec::new()),
+                scripted: StdMutex::new(scripted),
+                delay_ms: 0,
+                in_flight: AtomicUsize::new(0),
+                max_concurrent: AtomicUsize::new(0),
+            }
+        }
+
+        fn with_delay_ms(mut self, delay_ms: u64) -> Self {
+            self.delay_ms = delay_ms;
+            self
+        }
+
+        fn recorded_calls(&self) -> Vec<(WebProviderKind, String, bool)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl WebSessionTransport for RecordingMockTransport {
+        async fn send_prompt(
+            &self,
+            provider: WebProviderKind,
+            _request_id: &str,
+            prompt: &str,
+            is_new_chat: bool,
+        ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+
+            self.calls
+                .lock()
+                .unwrap()
+                .push((provider, prompt.to_string(), is_new_chat));
+
+            let events = {
+                let mut guard = self.scripted.lock().unwrap();
+                if guard.is_empty() {
+                    vec![WebStreamEvent::Delta("ok".into()), WebStreamEvent::Done]
+                } else {
+                    guard.remove(0)
+                }
+            };
+
+            let delay_ms = self.delay_ms;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                for ev in events {
+                    if tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(rx)
+        }
+
+        async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+            WebAccountInfo {
+                provider,
+                status: WebProviderStatus::Connected,
+                display_name: Some("test@corp.com".into()),
+                last_verified_at: Some(1_700_000_000),
+            }
+        }
+    }
+
+    #[test]
+    fn conversation_hash_detects_edits_and_prefix_extensions() {
+        let m1 = vec![Message::system("sys"), Message::user("hello")];
+        let m2 = vec![Message::system("sys"), Message::user("hello")];
+        let m3 = vec![Message::system("sys"), Message::user("hello edited")];
+        assert_eq!(
+            compute_conversation_hash(&m1),
+            compute_conversation_hash(&m2)
+        );
+        assert_ne!(
+            compute_conversation_hash(&m1),
+            compute_conversation_hash(&m3)
+        );
+    }
+
+    #[tokio::test]
+    async fn stateful_sync_uses_incremental_turn_for_tool_result_and_new_chat_on_branch() {
+        let transport = Arc::new(RecordingMockTransport::new(vec![
+            vec![
+                WebStreamEvent::Delta("Checking... <eaa_tool>".into()),
+                WebStreamEvent::Delta(
+                    r#"{"name":"read_file","arguments":{"path":"a.txt"}}"#.into(),
+                ),
+                WebStreamEvent::Delta("</eaa_tool>".into()),
+                WebStreamEvent::Done,
+            ],
+            vec![
+                WebStreamEvent::Delta("The file says hello.".into()),
+                WebStreamEvent::Done,
+            ],
+            vec![
+                WebStreamEvent::Delta("Fresh branched answer.".into()),
+                WebStreamEvent::Done,
+            ],
+        ]));
+
+        let provider = WebAccountProvider::new(WebProviderKind::ChatGptWeb, transport.clone());
+        let tools = vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+
+        // Turn 1: fresh chat -> is_new_chat = true
+        let msgs_turn1 = vec![Message::system("You are EAA"), Message::user("Read a.txt")];
+        let resp1 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs_turn1.clone(),
+                    tools: tools.clone(),
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.tool_calls.len(), 1);
+        assert_eq!(resp1.tool_calls[0].name, "read_file");
+        assert_eq!(resp1.finish_reason.as_deref(), Some("tool_calls"));
+        assert!(resp1.usage.prompt_tokens > 0);
+        assert!(resp1.usage.completion_tokens > 0);
+
+        // Turn 2: direct extension with assistant + tool result -> is_new_chat = false
+        let mut msgs_turn2 = msgs_turn1.clone();
+        msgs_turn2.push(Message::assistant(resp1.content.clone(), resp1.tool_calls.clone()));
+        msgs_turn2.push(Message::tool_result(
+            "read_file",
+            resp1.tool_calls[0].id.clone(),
+            "hello",
+        ));
+        let resp2 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs_turn2,
+                    tools: tools.clone(),
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.content, "The file says hello.");
+        assert!(resp2.tool_calls.is_empty());
+
+        // Turn 3: edited/branched history -> is_new_chat = true
+        let msgs_branched = vec![
+            Message::system("You are EAA"),
+            Message::user("Different question"),
+        ];
+        let resp3 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs_branched,
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.content, "Fresh branched answer.");
+
+        let calls = transport.recorded_calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].2, "Turn 1 must be is_new_chat=true");
+        assert!(calls[0].1.contains("<eaa_tool>"));
+        assert!(!calls[1].2, "Turn 2 tool result must be is_new_chat=false");
+        assert!(calls[1].1.contains("<eaa_tool_result"));
+        assert!(!calls[1].1.contains("[System]"), "Incremental turn must not resend full system prompt");
+        assert!(calls[2].2, "Turn 3 branched history must be is_new_chat=true");
+    }
+
+    #[tokio::test]
+    async fn per_provider_mutex_serializes_concurrent_requests() {
+        let transport = Arc::new(
+            RecordingMockTransport::new(vec![
+                vec![WebStreamEvent::Delta("first".into()), WebStreamEvent::Done],
+                vec![WebStreamEvent::Delta("second".into()), WebStreamEvent::Done],
+            ])
+            .with_delay_ms(40),
+        );
+        let provider = Arc::new(WebAccountProvider::new(
+            WebProviderKind::ClaudeWeb,
+            transport.clone(),
+        ));
+
+        let p1 = provider.clone();
+        let p2 = provider.clone();
+        let opts1 = GatewayRequestOptions::default();
+        let opts2 = GatewayRequestOptions::default();
+        let (r1, r2) = tokio::join!(
+            p1.chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("q1")],
+                    tools: vec![],
+                },
+                &opts1,
+            ),
+            p2.chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("q2")],
+                    tools: vec![],
+                },
+                &opts2,
+            ),
+        );
+        assert!(r1.is_ok());
+        assert!(r2.is_ok());
+        assert_eq!(
+            transport.max_concurrent.load(Ordering::SeqCst),
+            1,
+            "per-provider mutex must allow at most 1 in-flight request per WebView tab"
+        );
+    }
+}

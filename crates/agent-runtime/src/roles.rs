@@ -2,7 +2,8 @@ use agent_types::Role;
 use serde::{Deserialize, Serialize};
 
 pub const CRAFT_APPS: &[&str] = &[
-    "pdf", "grid", "word", "mail", "deck", "note", "cad", "solid", "photo", "vector", "fig", "film",
+    "pdf", "grid", "word", "mail", "deck", "note", "cad", "solid", "photo", "vector", "fig",
+    "film", "skylark", "zalo",
 ];
 
 pub const HEAVY_APPS: &[&str] = &["cad", "solid", "photo", "vector", "fig", "film"];
@@ -12,8 +13,10 @@ pub fn is_heavy_app(app: &str) -> bool {
 }
 
 pub fn app_call_timeout_secs(app: &str) -> Option<u64> {
-    if is_heavy_app(app) || matches!(app, "pdf" | "word") {
+    if is_heavy_app(app) || matches!(app, "pdf" | "word" | "deck" | "grid" | "mail" | "note") {
         Some(120)
+    } else if app == "zalo" {
+        Some(60)
     } else {
         None
     }
@@ -131,6 +134,8 @@ pub fn app_display_name(app: &str) -> &'static str {
         "vector" => "VectorCraft",
         "fig" => "FigCraft",
         "film" => "FilmCraft",
+        "skylark" => "Skylark",
+        "zalo" => "Zalo Lite",
         _ => "Craft App",
     }
 }

@@ -345,8 +345,10 @@ mod tests {
         // grid must stay ["mcp"]
         assert_eq!(servers["grid"].args, vec!["mcp".to_string()]);
 
-        // pdf and word get 120s timeout
+        // pdf, word, deck, and grid get 120s timeout
         assert_eq!(servers["pdf"].call_timeout_secs, Some(120));
         assert_eq!(servers["word"].call_timeout_secs, Some(120));
+        assert_eq!(servers["deck"].call_timeout_secs, Some(120));
+        assert_eq!(servers["grid"].call_timeout_secs, Some(120));
     }
 }

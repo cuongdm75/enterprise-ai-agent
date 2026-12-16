@@ -5,7 +5,7 @@ import { confirmAction } from "../utils/dialog";
 
 const SCOPES = [
   { value: "general", label: "Chung (Mọi tác vụ)" },
-  ...ARTCRAFT_APPS.map((a) => ({
+  ...ARTCRAFT_APPS.filter((a) => a.mcpCapable !== false).map((a) => ({
     value: a.id,
     label: `${a.displayName} (${a.id})`,
   })),

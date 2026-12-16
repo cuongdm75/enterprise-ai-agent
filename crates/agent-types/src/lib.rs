@@ -68,6 +68,65 @@ impl JobStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitlLevel {
+    SystemOnly,
+    #[default]
+    Balanced,
+    Strict,
+}
+
+impl HitlLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SystemOnly => "system_only",
+            Self::Balanced => "balanced",
+            Self::Strict => "strict",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system_only" => Some(Self::SystemOnly),
+            "balanced" => Some(Self::Balanced),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    SystemCommand,
+    IntermediateCheckpoint,
+    #[default]
+    ExternalAction,
+    DestructiveTool,
+}
+
+impl ApprovalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SystemCommand => "system_command",
+            Self::IntermediateCheckpoint => "intermediate_checkpoint",
+            Self::ExternalAction => "external_action",
+            Self::DestructiveTool => "destructive_tool",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system_command" => Some(Self::SystemCommand),
+            "intermediate_checkpoint" => Some(Self::IntermediateCheckpoint),
+            "external_action" => Some(Self::ExternalAction),
+            "destructive_tool" => Some(Self::DestructiveTool),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum PermissionTier {
@@ -521,10 +580,96 @@ impl Default for CraftConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayRouteConfig {
+    pub id: String,
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub model: String,
+    pub api_key_env: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for GatewayRouteConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider: String::new(),
+            base_url: None,
+            model: String::new(),
+            api_key_env: None,
+            timeout_secs: None,
+            max_output_tokens: None,
+            extra_headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+}
+
+fn default_gateway_max_retries() -> u32 {
+    2
+}
+
+fn default_gateway_base_delay_ms() -> u64 {
+    300
+}
+
+fn default_gateway_max_delay_ms() -> u64 {
+    5000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayRetryConfig {
+    #[serde(default = "default_gateway_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_gateway_base_delay_ms")]
+    pub base_delay_ms: u64,
+    #[serde(default = "default_gateway_max_delay_ms")]
+    pub max_delay_ms: u64,
+}
+
+impl Default for GatewayRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: default_gateway_max_retries(),
+            base_delay_ms: default_gateway_base_delay_ms(),
+            max_delay_ms: default_gateway_max_delay_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayPricingOverride {
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    pub cache_read_per_million_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayConfig {
+    pub enabled: bool,
+    pub primary_route: Option<String>,
+    pub fallback_routes: Vec<String>,
+    pub fallback_on_context_length: bool,
+    pub retry: GatewayRetryConfig,
+    pub routes: Vec<GatewayRouteConfig>,
+    pub pricing: BTreeMap<String, GatewayPricingOverride>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub gateway: GatewayConfig,
     #[serde(default)]
     pub harness: HarnessConfig,
     #[serde(default)]
@@ -571,6 +716,10 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub models: Vec<LlmModelProfile>,
+    /// Optional lightweight model (small API / local Ollama) used for background tasks
+    /// such as title summarization and keyword extraction so slow WebAccount tabs are not consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model: Option<String>,
 }
 
 fn default_provider() -> String {
@@ -594,6 +743,7 @@ impl Default for LlmConfig {
             model: default_ollama_model(),
             timeout_secs: default_llm_timeout(),
             models: Vec::new(),
+            fast_model: None,
         }
     }
 }
@@ -705,20 +855,20 @@ impl LlmConfig {
             });
         }
 
-        if let Some(vm) = legacy_vision_model.map(str::trim).filter(|s| !s.is_empty()) {
-            if !vm.eq_ignore_ascii_case(primary_model) {
-                synthesized.push(LlmModelProfile {
-                    id: "vision".to_string(),
-                    label: "Vision Model (Đọc ảnh & Bản vẽ)".to_string(),
-                    model: vm.to_string(),
-                    provider: None,
-                    base_url: None,
-                    role: "vision".to_string(),
-                    strengths: "Đọc hình ảnh, bản vẽ PDF/CAD, OCR trực quan, kiểm chứng giao diện"
-                        .to_string(),
-                    supports_vision: true,
-                });
-            }
+        if let Some(vm) = legacy_vision_model.map(str::trim).filter(|s| !s.is_empty())
+            && !vm.eq_ignore_ascii_case(primary_model)
+        {
+            synthesized.push(LlmModelProfile {
+                id: "vision".to_string(),
+                label: "Vision Model (Đọc ảnh & Bản vẽ)".to_string(),
+                model: vm.to_string(),
+                provider: None,
+                base_url: None,
+                role: "vision".to_string(),
+                strengths: "Đọc hình ảnh, bản vẽ PDF/CAD, OCR trực quan, kiểm chứng giao diện"
+                    .to_string(),
+                supports_vision: true,
+            });
         }
 
         synthesized
@@ -761,6 +911,20 @@ pub struct HarnessConfig {
     pub max_tokens_per_job: Option<u64>,
     #[serde(default = "default_max_tokens_per_agent")]
     pub max_tokens_per_agent: Option<u64>,
+    #[serde(default = "default_true")]
+    pub dynamic_routing_enabled: bool,
+    #[serde(default = "default_dynamic_tool_limit")]
+    pub dynamic_tool_limit: usize,
+    #[serde(default = "default_sticky_turn_window")]
+    pub sticky_turn_window: usize,
+    #[serde(default = "default_true")]
+    pub enable_preflight_validation: bool,
+    #[serde(default = "default_max_tool_result_tokens")]
+    pub max_tool_result_tokens: usize,
+    #[serde(default = "default_true")]
+    pub enable_schema_minification: bool,
+    #[serde(default = "default_true")]
+    pub enable_semantic_routing_cache: bool,
 }
 
 fn default_max_steps() -> usize {
@@ -808,6 +972,15 @@ fn default_max_tokens_per_job() -> Option<u64> {
 fn default_max_tokens_per_agent() -> Option<u64> {
     None
 }
+fn default_dynamic_tool_limit() -> usize {
+    12
+}
+fn default_sticky_turn_window() -> usize {
+    5
+}
+fn default_max_tool_result_tokens() -> usize {
+    1_500
+}
 
 impl Default for HarnessConfig {
     fn default() -> Self {
@@ -829,6 +1002,13 @@ impl Default for HarnessConfig {
             max_read_file_bytes: default_max_read_file_bytes(),
             max_tokens_per_job: default_max_tokens_per_job(),
             max_tokens_per_agent: default_max_tokens_per_agent(),
+            dynamic_routing_enabled: true,
+            dynamic_tool_limit: default_dynamic_tool_limit(),
+            sticky_turn_window: default_sticky_turn_window(),
+            enable_preflight_validation: true,
+            max_tool_result_tokens: default_max_tool_result_tokens(),
+            enable_schema_minification: true,
+            enable_semantic_routing_cache: true,
         }
     }
 }
@@ -847,6 +1027,8 @@ pub struct AgentTokenUsage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
+    pub hitl_level: HitlLevel,
+    #[serde(default)]
     pub tool_tiers: BTreeMap<String, PermissionTier>,
     #[serde(default)]
     pub allow_external_read: bool,
@@ -864,6 +1046,9 @@ pub struct McpSectionConfig {
 pub struct DataPaths {
     pub root: PathBuf,
     pub db_path: PathBuf,
+    pub system_db_path: PathBuf,
+    pub knowledge_db_path: PathBuf,
+    pub kb_backups_dir: PathBuf,
     pub snapshots_dir: PathBuf,
     pub traces_dir: PathBuf,
     pub scratch_dir: PathBuf,
@@ -872,12 +1057,19 @@ pub struct DataPaths {
     pub flows_dir: PathBuf,
     pub skills_dir: PathBuf,
     pub config_path: PathBuf,
+    pub tools_index_path: PathBuf,
 }
 
 impl DataPaths {
     pub fn from_root(root: PathBuf) -> Self {
+        let system_db_path = root.join("eaa_system.db");
+        let knowledge_db_path = root.join("eaa_knowledge.db");
+        let kb_backups_dir = root.join("backups").join("knowledge");
         Self {
-            db_path: root.join("state.db"),
+            db_path: system_db_path.clone(),
+            system_db_path,
+            knowledge_db_path,
+            kb_backups_dir,
             snapshots_dir: root.join("snapshots"),
             traces_dir: root.join("traces"),
             scratch_dir: root.join("scratch"),
@@ -886,12 +1078,38 @@ impl DataPaths {
             flows_dir: root.join("flows"),
             skills_dir: root.join("skills"),
             config_path: root.join("config.toml"),
+            tools_index_path: root.join("tools_index.bin"),
             root,
         }
     }
 
+    pub fn legacy_state_db_path(&self) -> PathBuf {
+        self.root.join("state.db")
+    }
+
+    pub fn routing_cache_path(&self) -> PathBuf {
+        self.root.join("routing_cache.bin")
+    }
+
+    pub fn subtools_index_path(&self) -> PathBuf {
+        self.root.join("subtools_index.bin")
+    }
+
+    pub fn subtools_dir(&self) -> PathBuf {
+        self.root.join("subtools")
+    }
+
+    pub fn tool_overrides_path(&self) -> PathBuf {
+        self.root.join("tool_overrides.toml")
+    }
+
+    pub fn overrides_history_dir(&self) -> PathBuf {
+        self.root.join("overrides_history")
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
+        std::fs::create_dir_all(&self.kb_backups_dir)?;
         std::fs::create_dir_all(&self.snapshots_dir)?;
         std::fs::create_dir_all(&self.traces_dir)?;
         std::fs::create_dir_all(&self.scratch_dir)?;
@@ -923,6 +1141,13 @@ mod tests {
         assert_eq!(def.max_read_file_bytes, 33_554_432);
         assert_eq!(def.max_tokens_per_job, None);
         assert_eq!(def.max_tokens_per_agent, None);
+        assert!(def.dynamic_routing_enabled);
+        assert_eq!(def.dynamic_tool_limit, 12);
+        assert_eq!(def.sticky_turn_window, 5);
+        assert!(def.enable_preflight_validation);
+        assert_eq!(def.max_tool_result_tokens, 1_500);
+        assert!(def.enable_schema_minification);
+        assert!(def.enable_semantic_routing_cache);
 
         let parsed: HarnessConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.max_steps, 40);
@@ -936,6 +1161,76 @@ mod tests {
         assert_eq!(parsed.max_read_file_bytes, 33_554_432);
         assert_eq!(parsed.max_tokens_per_job, None);
         assert_eq!(parsed.max_tokens_per_agent, None);
+        assert!(parsed.dynamic_routing_enabled);
+        assert_eq!(parsed.dynamic_tool_limit, 12);
+        assert_eq!(parsed.sticky_turn_window, 5);
+        assert!(parsed.enable_preflight_validation);
+        assert_eq!(parsed.max_tool_result_tokens, 1_500);
+        assert!(parsed.enable_schema_minification);
+        assert!(parsed.enable_semantic_routing_cache);
+
+        let paths = DataPaths::from_root(PathBuf::from("/tmp/agent-root"));
+        assert_eq!(
+            paths.tools_index_path,
+            PathBuf::from("/tmp/agent-root").join("tools_index.bin")
+        );
+        assert_eq!(
+            paths.routing_cache_path(),
+            PathBuf::from("/tmp/agent-root").join("routing_cache.bin")
+        );
+        assert_eq!(
+            paths.subtools_index_path(),
+            PathBuf::from("/tmp/agent-root").join("subtools_index.bin")
+        );
+        assert_eq!(
+            paths.tool_overrides_path(),
+            PathBuf::from("/tmp/agent-root").join("tool_overrides.toml")
+        );
+        assert_eq!(
+            paths.overrides_history_dir(),
+            PathBuf::from("/tmp/agent-root").join("overrides_history")
+        );
+        assert_eq!(
+            paths.system_db_path,
+            PathBuf::from("/tmp/agent-root").join("eaa_system.db")
+        );
+        assert_eq!(paths.db_path, paths.system_db_path);
+        assert_eq!(
+            paths.knowledge_db_path,
+            PathBuf::from("/tmp/agent-root").join("eaa_knowledge.db")
+        );
+        assert_eq!(
+            paths.kb_backups_dir,
+            PathBuf::from("/tmp/agent-root")
+                .join("backups")
+                .join("knowledge")
+        );
+        assert_eq!(
+            paths.legacy_state_db_path(),
+            PathBuf::from("/tmp/agent-root").join("state.db")
+        );
+    }
+
+    #[test]
+    fn data_paths_overrides_history_dir() {
+        let paths = DataPaths::from_root(PathBuf::from("/tmp/eaa-data"));
+        assert_eq!(
+            paths.overrides_history_dir(),
+            PathBuf::from("/tmp/eaa-data").join("overrides_history")
+        );
+    }
+
+    #[test]
+    fn data_paths_subtools_dir_matches_root_sibling() {
+        let paths = DataPaths::from_root(PathBuf::from("/tmp/eaa-data"));
+        assert_eq!(
+            paths.subtools_dir(),
+            PathBuf::from("/tmp/eaa-data").join("subtools")
+        );
+        assert_eq!(
+            paths.subtools_dir().parent(),
+            paths.subtools_index_path().parent()
+        );
     }
 
     #[test]
@@ -1062,5 +1357,103 @@ mod tests {
         assert_eq!(profiles[2].id, "model-3");
         assert_eq!(profiles[2].role, "vision");
         assert!(profiles[2].supports_vision);
+    }
+
+    #[test]
+    fn gateway_config_defaults_and_serde_fallback() {
+        let def = GatewayConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.primary_route, None);
+        assert!(def.fallback_routes.is_empty());
+        assert!(!def.fallback_on_context_length);
+        assert_eq!(def.retry.max_retries, 2);
+        assert_eq!(def.retry.base_delay_ms, 300);
+        assert_eq!(def.retry.max_delay_ms, 5000);
+        assert!(def.routes.is_empty());
+        assert!(def.pricing.is_empty());
+
+        let app: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(app.gateway, def);
+
+        let route: GatewayRouteConfig = serde_json::from_str("{}").unwrap();
+        assert!(route.enabled);
+        assert_eq!(route, GatewayRouteConfig::default());
+
+        let retry: GatewayRetryConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(retry, GatewayRetryConfig::default());
+
+        let full: AppConfig = serde_json::from_str(
+            r#"{
+                "gateway": {
+                    "enabled": true,
+                    "primary_route": "anthropic-main",
+                    "fallback_routes": ["openai-backup"],
+                    "fallback_on_context_length": true,
+                    "routes": [
+                        { "id": "anthropic-main", "provider": "anthropic", "model": "claude-sonnet-4-20250514" }
+                    ],
+                    "pricing": {
+                        "custom-model": { "input_per_million_usd": 1.5, "output_per_million_usd": 4.5 }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(full.gateway.enabled);
+        assert_eq!(full.gateway.primary_route.as_deref(), Some("anthropic-main"));
+        assert_eq!(full.gateway.fallback_routes, vec!["openai-backup"]);
+        assert!(full.gateway.fallback_on_context_length);
+        assert_eq!(full.gateway.routes.len(), 1);
+        assert!(full.gateway.routes[0].enabled);
+        assert_eq!(full.gateway.retry, GatewayRetryConfig::default());
+        assert!((full.gateway.pricing["custom-model"].input_per_million_usd - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn policy_config_hitl_level_and_approval_kind_defaults_and_serde() {
+        let def = PolicyConfig::default();
+        assert_eq!(def.hitl_level, HitlLevel::Balanced);
+
+        // JSON serde fallback when hitl_level is omitted
+        let parsed: PolicyConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.hitl_level, HitlLevel::Balanced);
+
+        let app: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(app.policy.hitl_level, HitlLevel::Balanced);
+
+        // Explicit HitlLevel variants + as_str / parse
+        for (raw, expected) in [
+            ("system_only", HitlLevel::SystemOnly),
+            ("balanced", HitlLevel::Balanced),
+            ("strict", HitlLevel::Strict),
+        ] {
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(HitlLevel::parse(raw), Some(expected));
+            let json_str = format!(r#"{{"hitl_level":"{raw}"}}"#);
+            let cfg: PolicyConfig = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(cfg.hitl_level, expected);
+            let roundtrip: HitlLevel =
+                serde_json::from_str(&serde_json::to_string(&expected).unwrap()).unwrap();
+            assert_eq!(roundtrip, expected);
+        }
+        assert_eq!(HitlLevel::parse("  STRICT "), Some(HitlLevel::Strict));
+        assert_eq!(HitlLevel::parse("unknown"), None);
+
+        // ApprovalKind default & serde roundtrip
+        assert_eq!(ApprovalKind::default(), ApprovalKind::ExternalAction);
+        for (raw, expected) in [
+            ("system_command", ApprovalKind::SystemCommand),
+            ("intermediate_checkpoint", ApprovalKind::IntermediateCheckpoint),
+            ("external_action", ApprovalKind::ExternalAction),
+            ("destructive_tool", ApprovalKind::DestructiveTool),
+        ] {
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(ApprovalKind::parse(raw), Some(expected));
+            let quoted = format!(r#""{raw}""#);
+            let decoded: ApprovalKind = serde_json::from_str(&quoted).unwrap();
+            assert_eq!(decoded, expected);
+            let reencoded = serde_json::to_string(&decoded).unwrap();
+            assert_eq!(reencoded, quoted);
+        }
     }
 }

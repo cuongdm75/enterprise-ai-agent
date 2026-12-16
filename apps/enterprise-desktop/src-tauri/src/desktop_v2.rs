@@ -1,0 +1,3042 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_mcp::ServerHealth;
+use agent_runtime::{
+    AgentRuntime, DEFAULT_SUGGESTION_CONFIDENCE_THRESHOLD, EmbedderCompatibility,
+    ExportPackOptions, FrictionSignalKind, JobDetailDto, MergeMode, RoutingProposal,
+    RoutingProposalStatus, SyncToolsReport, ToolDiffKind, ToolOverrideDiffItem, app_display_name,
+    build_gateway, resolve_provider_api_key,
+};
+use agent_storage::{ChatLogEntry, ExecutionPlan, normalize_absolute_path, secrets};
+use agent_types::{
+    AppConfig, Approval, ApprovalKind, GatewayRouteConfig, HitlLevel, Job, JobStatus,
+    McpTransportKind, Message, MessageRole, PermissionTier, SnapshotRecord,
+};
+use chrono::{DateTime, Utc};
+use llm_gateway::{CallRecord, ProviderKind, UsageLedger, WebProviderKind, WebProviderStatus};
+use mcp_router::{
+    AppDomain, AppStatusDiagnostic, DomainRoutingTelemetryRow, HybridRetriever,
+    HybridRoutingReport, RoutingDiagnosticReport, ToolRegistry, diagnose_routing,
+    domain_scope_for_server, fold_vietnamese_ascii, format_diagnostic_table, split_namespaced,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::broadcast;
+
+use crate::commands::{emit_job_updated, err_str};
+use crate::state::{
+    AGENT_STREAM_EVENT, APP_INDEX_UPDATED_EVENT, AgentStreamEvent, AppIndexUpdatedDto, AppState,
+    InFlightJobGuard, RESEARCH_PROGRESS_EVENT, ResearchProgressDto, ResearchSourceCardDto,
+    TOOLS_INDEX_UPDATED_EVENT, TOOLS_SYNCED_EVENT, ToolsIndexUpdatedEvent,
+};
+
+pub type SharedAppState = Arc<AppState>;
+
+const WATCH_POLL_INTERVAL_MS: u64 = 150;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageResponse {
+    pub job_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalDto {
+    pub approval: Approval,
+    #[serde(default)]
+    pub approval_kind: ApprovalKind,
+    pub is_destructive: bool,
+    pub snapshots: Vec<SnapshotRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHistoryDto {
+    pub session_id: String,
+    pub job: Job,
+    pub detail: JobDetailDto,
+    pub chat_logs: Vec<ChatLogEntry>,
+    pub latest_checkpoint: Option<agent_storage::TaskCheckpoint>,
+    pub pending_approval: Option<PendingApprovalDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackSnapshotResponse {
+    pub job_id: String,
+    pub status: String,
+    pub restored_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedToolItemDto {
+    pub full_name: String,
+    pub server_id: String,
+    pub domain: Option<String>,
+    pub description: String,
+    pub is_core: bool,
+    pub is_destructive: bool,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedToolsInventoryDto {
+    pub index_path: String,
+    pub index_size_bytes: u64,
+    pub routing_cache_path: String,
+    pub routing_cache_exists: bool,
+    pub embedder_id: String,
+    pub total_tools: usize,
+    pub domains: BTreeMap<String, usize>,
+    pub tools: Vec<SyncedToolItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingDiagnosticDto {
+    pub report: RoutingDiagnosticReport,
+    pub formatted_table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_report: Option<HybridRoutingReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProcessStatusDto {
+    pub server_id: String,
+    pub display_name: String,
+    pub transport: String,
+    pub enabled: bool,
+    pub alive: bool,
+    pub idle_secs: u64,
+    pub restart_count: u32,
+    pub tools_cached: usize,
+    pub synced_tool_count: usize,
+    pub ping_ok: Option<bool>,
+    pub pid: Option<u32>,
+    pub memory_kb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayRouteInfoDto {
+    pub id: String,
+    pub provider: String,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub is_primary: bool,
+    pub is_fallback: bool,
+    pub has_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmGatewayStatusDto {
+    pub active_provider: String,
+    pub active_model: String,
+    pub active_route_id: Option<String>,
+    pub gateway_enabled: bool,
+    pub routes: Vec<GatewayRouteInfoDto>,
+    pub fallback_routes: Vec<String>,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cost_usd: f64,
+    pub ledger_calls: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheckpointDto {
+    pub id: i64,
+    pub task_id: String,
+    pub task_title: String,
+    pub job_status: String,
+    pub step_index: i64,
+    pub plan: Option<ExecutionPlan>,
+    pub active_session_tools: Vec<String>,
+    pub temp_files: Vec<String>,
+    pub has_handoff: bool,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub resumable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImprovementProposalDto {
+    pub proposal_id: String,
+    pub job_id: Option<String>,
+    pub signal_kind: FrictionSignalKind,
+    pub user_intent_sample: String,
+    pub target_tool_full_name: String,
+    pub human_readable_summary: String,
+    pub proposed_tags: Vec<String>,
+    pub proposed_append_description: String,
+    pub confidence: f64,
+    pub status: RoutingProposalStatus,
+    pub created_at: String,
+}
+
+impl From<RoutingProposal> for ImprovementProposalDto {
+    fn from(prop: RoutingProposal) -> Self {
+        Self {
+            proposal_id: prop.proposal_id,
+            job_id: prop.job_id,
+            signal_kind: prop.signal_kind,
+            user_intent_sample: prop.user_intent_sample,
+            target_tool_full_name: prop.target_tool_full_name,
+            human_readable_summary: prop.human_readable_summary,
+            proposed_tags: prop.proposed_tags,
+            proposed_append_description: prop.proposed_append_description,
+            confidence: prop.confidence,
+            status: prop.status,
+            created_at: prop.created_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImprovementProposalsListDto {
+    pub proposals: Vec<ImprovementProposalDto>,
+    pub history_count: usize,
+    pub can_undo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyImprovementReportDto {
+    pub proposal: ImprovementProposalDto,
+    pub snapshot_id: String,
+    pub added_tags: Vec<String>,
+    pub updated_description: bool,
+    pub total_tools_reindexed: usize,
+    pub routing_cache_warmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevertImprovementReportDto {
+    pub reverted_snapshot_id: String,
+    pub reverted_proposal_id: Option<String>,
+    pub restored_overrides: bool,
+    pub restored_routing_cache: bool,
+    pub total_tools_reloaded: usize,
+    pub remaining_history_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOptimizationPackDto {
+    pub output_path: String,
+    pub file_size_bytes: u64,
+    pub pack_name: String,
+    pub pack_description: String,
+    pub author: String,
+    pub created_at: String,
+    pub format_version: u32,
+    pub embedder_fingerprint: String,
+    pub tool_override_count: usize,
+    pub routing_hint_count: usize,
+    pub human_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackToolDiffItemDto {
+    pub display_name: String,
+    pub change_kind: ToolDiffKind,
+    pub added_tags: Vec<String>,
+    pub removed_tags: Vec<String>,
+    pub description_changed: bool,
+    pub flags_changed: bool,
+    pub human_summary: String,
+}
+
+impl From<ToolOverrideDiffItem> for PackToolDiffItemDto {
+    fn from(item: ToolOverrideDiffItem) -> Self {
+        Self {
+            display_name: item.display_name,
+            change_kind: item.change_kind,
+            added_tags: item.added_tags,
+            removed_tags: item.removed_tags,
+            description_changed: item.description_changed,
+            flags_changed: item.flags_changed,
+            human_summary: item.human_summary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOptimizationPackDto {
+    pub pack_path: String,
+    pub pack_name: String,
+    pub pack_description: String,
+    pub author: String,
+    pub created_at: String,
+    pub format_version: u32,
+    pub sha256_verified: bool,
+    pub pack_embedder_fingerprint: String,
+    pub local_embedder_fingerprint: String,
+    pub embedder_compatibility: EmbedderCompatibility,
+    pub compatibility_warning: Option<String>,
+    pub merge_mode: MergeMode,
+    pub added_tools: usize,
+    pub updated_tools: usize,
+    pub removed_tools: usize,
+    pub unchanged_tools: usize,
+    pub total_added_tags: usize,
+    pub total_removed_tags: usize,
+    pub items: Vec<PackToolDiffItemDto>,
+    pub routing_hints_count: usize,
+    pub routing_hints_preview: Vec<String>,
+    pub covered_domains: Vec<String>,
+    pub human_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOptimizationPackDto {
+    pub pack_path: String,
+    pub pack_name: String,
+    pub merge_mode: MergeMode,
+    pub snapshot_id: String,
+    pub sha256_verified: bool,
+    pub embedder_compatibility: EmbedderCompatibility,
+    pub compatibility_warning: Option<String>,
+    pub added_tools: usize,
+    pub updated_tools: usize,
+    pub removed_tools: usize,
+    pub total_added_tags: usize,
+    pub total_overrides_after: usize,
+    pub total_tools_reindexed: usize,
+    pub routing_hints_applied: usize,
+    pub routing_cache_warmed: bool,
+    pub history_count: usize,
+    pub human_summary: String,
+}
+
+#[derive(Clone)]
+struct StreamEmitter {
+    runtime: Arc<AgentRuntime>,
+    stream_tx: broadcast::Sender<AgentStreamEvent>,
+    usage_ledger: UsageLedger,
+    app: Option<AppHandle>,
+}
+
+impl StreamEmitter {
+    fn from_state(state: &AppState, app: Option<&AppHandle>) -> Self {
+        Self {
+            runtime: Arc::clone(&state.runtime),
+            stream_tx: state.stream_tx.clone(),
+            usage_ledger: state.usage_ledger.clone(),
+            app: app.cloned(),
+        }
+    }
+
+    fn emit_stream(&self, event: AgentStreamEvent) {
+        let _ = self.stream_tx.send(event.clone());
+        if let Some(ref app) = self.app {
+            let _ = app.emit(AGENT_STREAM_EVENT, &event);
+        }
+    }
+
+    fn emit_job_status(&self, job_id: &str, status: &str, error: Option<String>) {
+        if let Some(ref app) = self.app {
+            emit_job_updated(app, job_id, status, error);
+        }
+    }
+
+    fn emit_research_progress(&self, dto: &ResearchProgressDto) {
+        if let Some(ref app) = self.app {
+            let _ = app.emit(RESEARCH_PROGRESS_EVENT, dto);
+        }
+    }
+}
+
+struct WatchCursor {
+    last_msg_len: usize,
+    seen_step_ids: HashSet<String>,
+    seen_proposal_ids: HashSet<String>,
+    last_checkpoint_id: i64,
+    last_emitted_plan: Option<ExecutionPlan>,
+    last_token_in: i64,
+    last_token_out: i64,
+    last_cost_usd: f64,
+    last_approval_id: Option<String>,
+    last_status: Option<String>,
+    seen_research_sources: Vec<ResearchSourceCardDto>,
+    research_queries_done: usize,
+    research_chunks_indexed: usize,
+    research_completed_emitted: bool,
+}
+
+impl WatchCursor {
+    fn snapshot_existing(rt: &AgentRuntime, job_id: &str, initial_status: Option<&str>) -> Self {
+        let storage = rt.storage();
+        let (last_msg_len, last_token_in, last_token_out, last_cost_usd, job_status) =
+            match storage.get_job(job_id) {
+                Ok(job) => {
+                    let msgs: Vec<Message> =
+                        serde_json::from_str(&job.messages_json).unwrap_or_default();
+                    (
+                        msgs.len(),
+                        job.token_in,
+                        job.token_out,
+                        job.cost_usd,
+                        Some(job.status.as_str().to_string()),
+                    )
+                }
+                Err(_) => (0, 0, 0, 0.0, None),
+            };
+
+        let seen_step_ids = storage
+            .list_steps(job_id)
+            .map(|steps| steps.into_iter().map(|s| s.id).collect())
+            .unwrap_or_default();
+
+        let seen_proposal_ids = storage
+            .list_routing_proposals_for_job(job_id)
+            .map(|props| {
+                props
+                    .into_iter()
+                    .filter(|p| p.status == RoutingProposalStatus::Pending)
+                    .map(|p| p.proposal_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let last_checkpoint_id = storage
+            .list_task_checkpoints(job_id)
+            .map(|cps| cps.iter().map(|c| c.id).max().unwrap_or(0))
+            .unwrap_or(0);
+
+        let last_approval_id = storage
+            .get_pending_approval(job_id)
+            .ok()
+            .flatten()
+            .map(|a| a.id);
+
+        Self {
+            last_msg_len,
+            seen_step_ids,
+            seen_proposal_ids,
+            last_checkpoint_id,
+            last_emitted_plan: None,
+            last_token_in,
+            last_token_out,
+            last_cost_usd,
+            last_approval_id,
+            last_status: initial_status.map(str::to_string).or(job_status),
+            seen_research_sources: Vec::new(),
+            research_queries_done: 0,
+            research_chunks_indexed: 0,
+            research_completed_emitted: false,
+        }
+    }
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn message_role_str(role: MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::Tool => "tool",
+    }
+}
+
+fn normalize_optional_path(raw: Option<String>) -> Option<PathBuf> {
+    let trimmed = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)?;
+    if trimmed.exists() {
+        Some(normalize_absolute_path(&trimmed).unwrap_or(trimmed))
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn is_approval_destructive(
+    rt: &AgentRuntime,
+    approval_kind: ApprovalKind,
+    tool_name: &str,
+) -> bool {
+    match approval_kind {
+        ApprovalKind::IntermediateCheckpoint => return false,
+        ApprovalKind::SystemCommand => return true,
+        ApprovalKind::ExternalAction | ApprovalKind::DestructiveTool => {}
+    }
+
+    let cfg = rt.config_snapshot();
+    if matches!(
+        cfg.policy.hitl_level,
+        HitlLevel::Balanced | HitlLevel::SystemOnly
+    ) && approval_kind != ApprovalKind::ExternalAction
+        && split_namespaced(tool_name)
+            .is_some_and(|(server, _)| agent_harness::policy::is_craft_app_server(server))
+    {
+        return false;
+    }
+
+    is_tool_destructive(rt, tool_name)
+}
+
+fn is_tool_destructive(rt: &AgentRuntime, tool_name: &str) -> bool {
+    if let Ok(reg) = rt.tool_registry().read()
+        && let Some(entry) = reg.get_entry(tool_name)
+        && entry.is_destructive
+    {
+        return true;
+    }
+
+    let cfg = rt.config_snapshot();
+    if matches!(
+        cfg.policy.tool_tiers.get(tool_name),
+        Some(PermissionTier::ExternalSideEffect)
+    ) {
+        return true;
+    }
+
+    let raw = split_namespaced(tool_name)
+        .map(|(_, r)| r)
+        .unwrap_or(tool_name)
+        .to_ascii_lowercase();
+    raw.starts_with("delete_")
+        || raw.starts_with("remove_")
+        || raw.starts_with("purge_")
+        || raw.starts_with("drop_")
+        || raw.contains("delete")
+        || raw.contains("redact")
+        || raw.contains("overwrite")
+        || matches!(
+            tool_name,
+            "mail__send" | "mail__send_email" | "mail__send_mail" | "pdf__doc_print"
+        )
+}
+
+fn resolve_telemetry_provider_info(
+    cfg: &AppConfig,
+    route_id: Option<&str>,
+) -> (String, ProviderKind, String) {
+    if let Some(rid) = route_id
+        && let Some(route) = cfg
+            .gateway
+            .routes
+            .iter()
+            .find(|r| r.id.eq_ignore_ascii_case(rid))
+    {
+        let kind = ProviderKind::parse(&route.provider).unwrap_or(ProviderKind::OpenAiCompatible);
+        let model = if route.model.trim().is_empty() {
+            cfg.llm.model.clone()
+        } else {
+            route.model.clone()
+        };
+        return (route.provider.clone(), kind, model);
+    }
+
+    let kind = ProviderKind::parse(&cfg.llm.provider).unwrap_or(ProviderKind::LocalBridge);
+    (cfg.llm.provider.clone(), kind, cfg.llm.model.clone())
+}
+
+fn emit_new_optimization_proposals(
+    emitter: &StreamEmitter,
+    job_id: &str,
+    seen_proposal_ids: &mut HashSet<String>,
+) {
+    let Ok(proposals) = emitter
+        .runtime
+        .storage()
+        .list_routing_proposals_for_job(job_id)
+    else {
+        return;
+    };
+    for prop in proposals {
+        if prop.status != RoutingProposalStatus::Pending
+            || prop.confidence < DEFAULT_SUGGESTION_CONFIDENCE_THRESHOLD
+        {
+            continue;
+        }
+        if !seen_proposal_ids.insert(prop.proposal_id.clone()) {
+            continue;
+        }
+        emitter.emit_stream(AgentStreamEvent::OptimizationSuggested {
+            job_id: job_id.to_string(),
+            proposal_id: prop.proposal_id,
+            target_tool_full_name: prop.target_tool_full_name,
+            human_readable_summary: prop.human_readable_summary,
+            proposed_tags: prop.proposed_tags,
+            confidence: prop.confidence,
+            timestamp: prop.created_at.to_rfc3339(),
+        });
+    }
+}
+
+fn is_synthetic_retry_prompt(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("Your previous response was empty")
+        || trimmed.starts_with("[System Recovery]")
+}
+
+fn extract_json_object_str(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&trimmed[start..=end])
+        .ok()
+        .filter(|v| v.is_object())
+}
+
+fn domain_from_url_str(url: &str) -> String {
+    let without_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let host = without_scheme.split('/').next().unwrap_or("");
+    host.split(':').next().unwrap_or("").trim().to_string()
+}
+
+fn parse_research_step_payload(
+    tool_name: &str,
+    result_ref: Option<&str>,
+) -> Option<(Vec<ResearchSourceCardDto>, usize, usize, &'static str)> {
+    let lower_tool = tool_name.to_ascii_lowercase();
+    let is_deep = lower_tool.contains("deep_research");
+    let is_read = lower_tool.contains("web_read_urls");
+    let is_search = lower_tool.contains("web_search");
+    if !is_deep && !is_read && !is_search {
+        return None;
+    }
+
+    let raw = result_ref?;
+    let val = extract_json_object_str(raw)?;
+    let mut cards = Vec::new();
+
+    if let Some(arr) = val.get("sources").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let url = obj
+                .get("url")
+                .or_else(|| obj.get("source_url"))
+                .or_else(|| obj.get("sourceUrl"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let doc_id = obj
+                .get("docId")
+                .or_else(|| obj.get("doc_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() && doc_id.is_empty() {
+                continue;
+            }
+            let domain = obj
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| domain_from_url_str(&url));
+            let title = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if !domain.is_empty() {
+                        domain.clone()
+                    } else {
+                        url.clone()
+                    }
+                });
+            let citation_index = obj
+                .get("citationIndex")
+                .or_else(|| obj.get("citation_index"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(idx + 1);
+            cards.push(ResearchSourceCardDto {
+                doc_id: if doc_id.is_empty() { url.clone() } else { doc_id },
+                citation_index,
+                title,
+                domain,
+                url,
+                favicon_url: obj
+                    .get("faviconUrl")
+                    .or_else(|| obj.get("favicon_url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                snippet: obj
+                    .get("snippet")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                saved_to_workspace: obj
+                    .get("savedToWorkspace")
+                    .or_else(|| obj.get("saved_to_workspace"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                expires_at: obj
+                    .get("expiresAt")
+                    .or_else(|| obj.get("expires_at"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            });
+        }
+    } else if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let url = obj
+                .get("url")
+                .or_else(|| obj.get("canonicalUrl"))
+                .or_else(|| obj.get("canonical_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let domain = obj
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| domain_from_url_str(&url));
+            let title = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| url.clone());
+            cards.push(ResearchSourceCardDto {
+                doc_id: url.clone(),
+                citation_index: idx + 1,
+                title,
+                domain,
+                url,
+                favicon_url: None,
+                snippet: obj
+                    .get("snippet")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                saved_to_workspace: false,
+                expires_at: None,
+            });
+        }
+    }
+
+    let queries_count = val
+        .get("queries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .or_else(|| {
+            val.get("telemetry")
+                .and_then(|t| t.get("queryCount").or_else(|| t.get("query_count")))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+        })
+        .unwrap_or(if is_search { 1 } else { 0 });
+
+    let chunks_indexed = val
+        .get("chunksIndexed")
+        .or_else(|| val.get("chunks_indexed"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0);
+
+    let stage = if is_deep {
+        "synthesizing"
+    } else if is_read {
+        "indexing"
+    } else {
+        "searching"
+    };
+
+    Some((cards, queries_count, chunks_indexed, stage))
+}
+
+fn merge_research_cards(
+    existing: &mut Vec<ResearchSourceCardDto>,
+    incoming: Vec<ResearchSourceCardDto>,
+) {
+    for card in incoming {
+        let key = if !card.doc_id.is_empty() {
+            card.doc_id.clone()
+        } else {
+            card.url.clone()
+        };
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(pos) = existing
+            .iter()
+            .position(|c| (!c.doc_id.is_empty() && c.doc_id == key) || (!c.url.is_empty() && c.url == card.url))
+        {
+            let prev_saved = existing[pos].saved_to_workspace;
+            existing[pos] = card;
+            if prev_saved {
+                existing[pos].saved_to_workspace = true;
+            }
+        } else {
+            existing.push(card);
+        }
+    }
+}
+
+fn poll_job_stream_once(
+    emitter: &StreamEmitter,
+    job_id: &str,
+    route_id: Option<&str>,
+    cursor: &mut WatchCursor,
+) {
+    let storage = emitter.runtime.storage();
+    let job = match storage.get_job(job_id) {
+        Ok(j) => j,
+        Err(_) => return,
+    };
+
+    let messages: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap_or_default();
+    if messages.len() < cursor.last_msg_len {
+        cursor.last_msg_len = 0;
+    }
+    for (idx, msg) in messages.iter().enumerate().skip(cursor.last_msg_len) {
+        if msg.role == MessageRole::Assistant
+            && !msg.content.trim().is_empty()
+            && !is_synthetic_retry_prompt(&msg.content)
+        {
+            emitter.emit_stream(AgentStreamEvent::Thought {
+                job_id: job_id.to_string(),
+                message_index: idx,
+                role: message_role_str(msg.role).to_string(),
+                content: msg.content.clone(),
+                timestamp: now_iso(),
+            });
+        }
+    }
+    cursor.last_msg_len = messages.len();
+
+    if let Ok(steps) = storage.list_steps(job_id) {
+        for step in steps {
+            if !cursor.seen_step_ids.insert(step.id.clone()) {
+                continue;
+            }
+            if let Some(tool_name) = step.tool_name {
+                if let Some((cards, q_cnt, chunks_cnt, stage)) =
+                    parse_research_step_payload(&tool_name, step.result_ref.as_deref())
+                {
+                    cursor.research_queries_done = cursor.research_queries_done.saturating_add(q_cnt);
+                    cursor.research_chunks_indexed =
+                        cursor.research_chunks_indexed.saturating_add(chunks_cnt);
+                    merge_research_cards(&mut cursor.seen_research_sources, cards);
+                    cursor.research_completed_emitted = false;
+                    emitter.emit_research_progress(&ResearchProgressDto {
+                        job_id: job_id.to_string(),
+                        stage: stage.to_string(),
+                        message: format!(
+                            "{tool_name}: {} nguồn web",
+                            cursor.seen_research_sources.len()
+                        ),
+                        queries_done: cursor.research_queries_done,
+                        queries_total: cursor.research_queries_done.max(1),
+                        urls_fetched: cursor.seen_research_sources.len(),
+                        urls_total: cursor.seen_research_sources.len(),
+                        chunks_indexed: cursor.research_chunks_indexed,
+                        contradictions: 0,
+                        sources: cursor.seen_research_sources.clone(),
+                    });
+                }
+                emitter.emit_stream(AgentStreamEvent::ToolCall {
+                    job_id: job_id.to_string(),
+                    step_no: step.step_no,
+                    tool_name,
+                    phase: step.phase,
+                    status: step.status,
+                    latency_ms: step.latency_ms,
+                    result_summary: step.result_ref,
+                    timestamp: step.created_at.to_rfc3339(),
+                });
+            }
+        }
+    }
+
+    if let Ok(checkpoints) = storage.list_task_checkpoints(job_id) {
+        for cp in checkpoints {
+            if cp.id <= cursor.last_checkpoint_id {
+                continue;
+            }
+            cursor.last_checkpoint_id = cp.id;
+
+            if let Ok(Some(plan)) = cp.parse_plan()
+                && cursor.last_emitted_plan.as_ref() != Some(&plan)
+            {
+                emitter.emit_stream(AgentStreamEvent::PlanCommitted {
+                    job_id: job_id.to_string(),
+                    plan: plan.clone(),
+                    step_index: cp.step_index,
+                    timestamp: cp.updated_at.to_rfc3339(),
+                });
+                cursor.last_emitted_plan = Some(plan);
+            }
+
+            emitter.emit_stream(AgentStreamEvent::CheckpointProgress {
+                job_id: job_id.to_string(),
+                checkpoint_id: cp.id,
+                step_index: cp.step_index,
+                status: cp.status.clone(),
+                active_tools: cp.parse_active_session_tools().unwrap_or_default(),
+                temp_files: cp.parse_temp_files().unwrap_or_default(),
+                has_handoff: cp.handoff_state_json.is_some(),
+                timestamp: cp.updated_at.to_rfc3339(),
+            });
+        }
+    }
+
+    if job.token_in != cursor.last_token_in
+        || job.token_out != cursor.last_token_out
+        || (job.cost_usd - cursor.last_cost_usd).abs() > 1e-12
+    {
+        let delta_in = (job.token_in - cursor.last_token_in).max(0) as u64;
+        let delta_out = (job.token_out - cursor.last_token_out).max(0) as u64;
+        let delta_cost = (job.cost_usd - cursor.last_cost_usd).max(0.0);
+        cursor.last_token_in = job.token_in;
+        cursor.last_token_out = job.token_out;
+        cursor.last_cost_usd = job.cost_usd;
+
+        let cfg = emitter.runtime.config_snapshot();
+        let (provider, provider_kind, model) = resolve_telemetry_provider_info(&cfg, route_id);
+
+        if delta_in > 0 || delta_out > 0 {
+            emitter.usage_ledger.record(CallRecord {
+                timestamp: Utc::now(),
+                provider_id: provider.clone(),
+                provider_kind,
+                model: model.clone(),
+                prompt_tokens: delta_in,
+                completion_tokens: delta_out,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: delta_cost,
+                cost_label: if provider_kind == ProviderKind::WebAccount {
+                    Some(llm_gateway::WEB_SUBSCRIPTION_COST_LABEL.to_string())
+                } else {
+                    None
+                },
+                latency_ms: 0,
+                success: true,
+                fallback_used: false,
+                error: None,
+            });
+        }
+
+        emitter.emit_stream(AgentStreamEvent::TokenUsage {
+            job_id: job_id.to_string(),
+            token_in: job.token_in,
+            token_out: job.token_out,
+            total_tokens: job.token_in + job.token_out,
+            cost_usd: job.cost_usd,
+            provider,
+            model,
+            route_id: route_id.map(str::to_string),
+            timestamp: now_iso(),
+        });
+    }
+
+    if let Ok(Some(approval)) = storage.get_pending_approval(job_id)
+        && cursor.last_approval_id.as_deref() != Some(approval.id.as_str())
+    {
+        cursor.last_approval_id = Some(approval.id.clone());
+        let parsed_args = serde_json::from_str::<serde_json::Value>(&approval.args_json)
+            .unwrap_or(serde_json::Value::Null);
+        let approval_kind = agent_harness::policy::classify_approval_kind(
+            &approval.tool_name,
+            &parsed_args,
+            &approval.summary,
+        );
+        let is_destructive =
+            is_approval_destructive(&emitter.runtime, approval_kind, &approval.tool_name);
+        let snapshots = storage.list_snapshots(job_id).unwrap_or_default();
+        emitter.emit_stream(AgentStreamEvent::RequireApproval {
+            job_id: job_id.to_string(),
+            approval_id: approval.id,
+            step_id: approval.step_id,
+            tool_name: approval.tool_name,
+            args_json: approval.args_json,
+            summary: approval.summary,
+            approval_kind,
+            is_destructive,
+            snapshots,
+            timestamp: approval.created_at.to_rfc3339(),
+        });
+    }
+
+    emit_new_optimization_proposals(emitter, job_id, &mut cursor.seen_proposal_ids);
+
+    let status_str = job.status.as_str().to_string();
+    if matches!(
+        status_str.as_str(),
+        "completed" | "failed" | "cancelled" | "rolled_back"
+    ) && !cursor.seen_research_sources.is_empty()
+        && !cursor.research_completed_emitted
+    {
+        cursor.research_completed_emitted = true;
+        emitter.emit_research_progress(&ResearchProgressDto {
+            job_id: job_id.to_string(),
+            stage: "completed".to_string(),
+            message: format!(
+                "Nghiên cứu hoàn tất ({} nguồn)",
+                cursor.seen_research_sources.len()
+            ),
+            queries_done: cursor.research_queries_done,
+            queries_total: cursor.research_queries_done.max(1),
+            urls_fetched: cursor.seen_research_sources.len(),
+            urls_total: cursor.seen_research_sources.len(),
+            chunks_indexed: cursor.research_chunks_indexed,
+            contradictions: 0,
+            sources: cursor.seen_research_sources.clone(),
+        });
+    }
+    if cursor.last_status.as_deref() != Some(status_str.as_str()) {
+        emitter.emit_stream(AgentStreamEvent::StatusChanged {
+            job_id: job_id.to_string(),
+            status: status_str.clone(),
+            error: job.last_error.clone(),
+            timestamp: now_iso(),
+        });
+        emitter.emit_job_status(job_id, &status_str, job.last_error.clone());
+        cursor.last_status = Some(status_str);
+    }
+}
+
+async fn run_future_with_watcher<F>(
+    emitter: &StreamEmitter,
+    job_id: &str,
+    route_id: Option<&str>,
+    cursor: &mut WatchCursor,
+    fut: F,
+) -> anyhow::Result<Job>
+where
+    F: Future<Output = anyhow::Result<Job>>,
+{
+    tokio::pin!(fut);
+    let mut ticker = tokio::time::interval(Duration::from_millis(WATCH_POLL_INTERVAL_MS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    let result = loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => break res,
+            _ = ticker.tick() => {
+                poll_job_stream_once(emitter, job_id, route_id, cursor);
+            }
+        }
+    };
+
+    poll_job_stream_once(emitter, job_id, route_id, cursor);
+    result
+}
+
+fn ensure_registry_loaded(rt: &AgentRuntime) -> Result<ToolRegistry, String> {
+    let registry_lock = rt.tool_registry();
+    {
+        let guard = registry_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            return Ok(guard.clone());
+        }
+    }
+
+    let index_path = &rt.paths().tools_index_path;
+    if index_path.exists() {
+        let loaded = ToolRegistry::load_bincode(index_path).map_err(err_str)?;
+        if !loaded.is_empty() {
+            let mut write_guard = registry_lock
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *write_guard = loaded.clone();
+            return Ok(loaded);
+        }
+    }
+
+    let guard = registry_lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(guard.clone())
+}
+
+fn resolve_route_for_chat(cfg: &AppConfig, explicit: Option<&str>, state_route: Option<&str>) -> Option<String> {
+    if let Some(r) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(r.to_string());
+    }
+    if cfg.llm.provider.eq_ignore_ascii_case("scripted")
+        && !cfg.gateway.enabled
+        && cfg.gateway.routes.is_empty()
+    {
+        return None;
+    }
+    state_route
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn spawn_watched_background_job<F>(
+    emitter: StreamEmitter,
+    job_id: String,
+    route_id: Option<String>,
+    mut cursor: WatchCursor,
+    in_flight_slot: InFlightJobGuard,
+    op_label: &'static str,
+    fut: F,
+) where
+    F: Future<Output = anyhow::Result<Job>> + Send + 'static,
+{
+    let task = async move {
+        let _slot = in_flight_slot;
+        let rt = Arc::clone(&emitter.runtime);
+        let res =
+            run_future_with_watcher(&emitter, &job_id, route_id.as_deref(), &mut cursor, fut).await;
+        match res {
+            Ok(job) => {
+                if job.status == JobStatus::Completed {
+                    match rt
+                        .analyze_job_for_improvements(&job_id, route_id.as_deref())
+                        .await
+                    {
+                        Ok(_) => {
+                            emit_new_optimization_proposals(
+                                &emitter,
+                                &job_id,
+                                &mut cursor.seen_proposal_ids,
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                job_id = %job_id,
+                                error = %err,
+                                "post-job self-tuning analysis failed"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                tracing::error!(job_id = %job_id, op = op_label, error = %msg, "background desktop_v2 job failed");
+                emitter.emit_stream(AgentStreamEvent::StatusChanged {
+                    job_id: job_id.clone(),
+                    status: "failed".to_string(),
+                    error: Some(msg.clone()),
+                    timestamp: now_iso(),
+                });
+                emitter.emit_job_status(&job_id, "failed", Some(msg));
+            }
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(task);
+    } else {
+        tauri::async_runtime::spawn(task);
+    }
+}
+
+pub(crate) fn spawn_watched_job_with_guard(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    job_id: String,
+    initial_status: &str,
+    guard: agent_runtime::JobRunGuard,
+) -> Result<(), String> {
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let emitter = StreamEmitter::from_state(state, app);
+    let cursor = WatchCursor::snapshot_existing(&state.runtime, &job_id, Some(initial_status));
+    let bg_route = state.active_route_id();
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: initial_status.to_string(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, initial_status, None);
+
+    let rt = Arc::clone(&state.runtime);
+    let bg_job_id = job_id.clone();
+    spawn_watched_background_job(
+        emitter,
+        job_id,
+        bg_route,
+        cursor,
+        slot,
+        "run_with_guard",
+        async move { rt.run_with_guard(&bg_job_id, guard).await },
+    );
+    Ok(())
+}
+
+pub(crate) fn spawn_watched_retry_job(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    job_id: String,
+) -> Result<(), String> {
+    let _ = state.runtime.storage().get_job(&job_id).map_err(err_str)?;
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let guard = state
+        .runtime
+        .try_acquire_job_guard(&job_id)
+        .map_err(err_str)?;
+    let emitter = StreamEmitter::from_state(state, app);
+    let cursor = WatchCursor::snapshot_existing(&state.runtime, &job_id, Some("queued"));
+    let bg_route = state.active_route_id();
+
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: "queued".to_string(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, "queued", None);
+
+    let rt = Arc::clone(&state.runtime);
+    let bg_job_id = job_id.clone();
+    spawn_watched_background_job(
+        emitter,
+        job_id,
+        bg_route,
+        cursor,
+        slot,
+        "retry_job",
+        async move { rt.retry_job_with_guard(&bg_job_id, guard).await },
+    );
+    Ok(())
+}
+
+pub async fn send_message_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    text: String,
+    conversation_id: Option<String>,
+    input_path: Option<String>,
+    route_id: Option<String>,
+) -> Result<SendMessageResponse, String> {
+    let cfg = state.runtime.config_snapshot();
+    let state_route = state.active_route_id();
+    let llm_override = resolve_route_for_chat(&cfg, route_id.as_deref(), state_route.as_deref());
+    let inp = normalize_optional_path(input_path);
+
+    let (job_id, guard) = state
+        .runtime
+        .chat_send_for_run(
+            &text,
+            conversation_id.as_deref(),
+            inp.as_deref(),
+            llm_override.as_deref(),
+        )
+        .map_err(err_str)?;
+
+    let slot = state.try_reserve_job_slot(&job_id)?;
+
+    if let Some(ref rid) = llm_override {
+        state.set_active_route_id(Some(rid.clone()));
+    }
+
+    let job = state.runtime.storage().get_job(&job_id).map_err(err_str)?;
+    let initial_status = job.status.as_str().to_string();
+
+    let emitter = StreamEmitter::from_state(state, app);
+    let cursor = WatchCursor::snapshot_existing(&state.runtime, &job_id, Some(&initial_status));
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: initial_status.clone(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, &initial_status, None);
+
+    let rt = Arc::clone(&state.runtime);
+    let bg_job_id = job_id.clone();
+    let bg_route = llm_override.or(state_route);
+    spawn_watched_background_job(
+        emitter,
+        job_id.clone(),
+        bg_route,
+        cursor,
+        slot,
+        "send_message",
+        async move { rt.run_with_guard(&bg_job_id, guard).await },
+    );
+
+    Ok(SendMessageResponse {
+        job_id,
+        status: initial_status,
+    })
+}
+
+pub fn get_session_history_impl(
+    state: &AppState,
+    session_id: String,
+) -> Result<SessionHistoryDto, String> {
+    let rt = &state.runtime;
+    let detail = rt.job_detail(&session_id).map_err(err_str)?;
+    let job = detail.job.clone();
+    let chat_logs = rt
+        .storage()
+        .list_chat_logs(&session_id)
+        .map_err(err_str)?;
+    let latest_checkpoint = rt
+        .storage()
+        .get_latest_task_checkpoint(&session_id)
+        .map_err(err_str)?;
+    let pending_approval = rt
+        .storage()
+        .get_pending_approval(&session_id)
+        .map_err(err_str)?
+        .map(|approval| {
+            let parsed_args = serde_json::from_str::<serde_json::Value>(&approval.args_json)
+                .unwrap_or(serde_json::Value::Null);
+            let approval_kind = agent_harness::policy::classify_approval_kind(
+                &approval.tool_name,
+                &parsed_args,
+                &approval.summary,
+            );
+            let is_destructive = is_approval_destructive(rt, approval_kind, &approval.tool_name);
+            PendingApprovalDto {
+                approval,
+                approval_kind,
+                is_destructive,
+                snapshots: detail.snapshots.clone(),
+            }
+        });
+
+    Ok(SessionHistoryDto {
+        session_id,
+        job,
+        detail,
+        chat_logs,
+        latest_checkpoint,
+        pending_approval,
+    })
+}
+
+pub async fn approve_destructive_action_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    job_id: String,
+    note: Option<String>,
+) -> Result<Job, String> {
+    let mut job = state.runtime.storage().get_job(&job_id).map_err(err_str)?;
+    if state
+        .runtime
+        .storage()
+        .get_pending_approval(&job_id)
+        .map_err(err_str)?
+        .is_none()
+    {
+        return Err(format!(
+            "Không có yêu cầu phê duyệt đang chờ cho phiên `{job_id}`."
+        ));
+    }
+
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let guard = state
+        .runtime
+        .try_acquire_job_guard(&job_id)
+        .map_err(err_str)?;
+
+    let emitter = StreamEmitter::from_state(state, app);
+    let cursor = WatchCursor::snapshot_existing(&state.runtime, &job_id, Some("executing"));
+    let route_id = state.active_route_id();
+
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: "executing".to_string(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, "executing", None);
+
+    let rt = Arc::clone(&state.runtime);
+    let bg_job_id = job_id.clone();
+    let bg_route = route_id.clone();
+    spawn_watched_background_job(
+        emitter,
+        job_id,
+        route_id,
+        cursor,
+        slot,
+        "approve_destructive_action",
+        async move {
+            rt.approve_with_guard(&bg_job_id, note, bg_route.as_deref(), guard)
+                .await
+        },
+    );
+
+    job.status = JobStatus::Executing;
+    Ok(job)
+}
+
+pub fn rollback_snapshot_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    job_id: String,
+    reject_pending: Option<bool>,
+    note: Option<String>,
+) -> Result<RollbackSnapshotResponse, String> {
+    let rt = &state.runtime;
+    let job = rt.storage().get_job(&job_id).map_err(err_str)?;
+    let restored_files = if reject_pending.unwrap_or(false)
+        && job.status == JobStatus::WaitingApproval
+    {
+        let expected_paths: Vec<String> = rt
+            .storage()
+            .list_snapshots(&job_id)
+            .map_err(err_str)?
+            .into_iter()
+            .map(|s| s.file_path)
+            .collect();
+        let _ = rt.reject(&job_id, note).map_err(err_str)?;
+        expected_paths
+    } else {
+        rt.rollback(&job_id).map_err(err_str)?
+    };
+
+    let emitter = StreamEmitter::from_state(state, app);
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: "rolled_back".to_string(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, "rolled_back", None);
+
+    Ok(RollbackSnapshotResponse {
+        job_id,
+        status: "rolled_back".to_string(),
+        restored_files,
+    })
+}
+
+pub fn list_synced_tools_impl(
+    state: &AppState,
+    domain_filter: Option<String>,
+    query: Option<String>,
+) -> Result<SyncedToolsInventoryDto, String> {
+    let rt = &state.runtime;
+    let registry = ensure_registry_loaded(rt)?;
+
+    let index_path = rt.paths().tools_index_path.to_string_lossy().to_string();
+    let index_size_bytes = fs::metadata(&rt.paths().tools_index_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let routing_cache_pb = rt.paths().routing_cache_path();
+    let routing_cache_path = routing_cache_pb.to_string_lossy().to_string();
+    let routing_cache_exists = routing_cache_pb.exists();
+
+    let mut domains = BTreeMap::new();
+    for entry in &registry.entries {
+        let domain_key = entry
+            .domain
+            .map(|d| d.canonical_name().to_string())
+            .unwrap_or_else(|| entry.server_id.clone());
+        *domains.entry(domain_key).or_insert(0) += 1;
+    }
+
+    let domain_trim = domain_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parsed_domain = domain_trim.and_then(AppDomain::parse_alias);
+
+    let folded_query = query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|q| fold_vietnamese_ascii(q).to_ascii_lowercase());
+
+    let mut tools = Vec::new();
+    for entry in &registry.entries {
+        if let Some(df) = domain_trim {
+            let domain_matches = parsed_domain.is_some_and(|pd| entry.domain == Some(pd))
+                || entry
+                    .domain
+                    .is_some_and(|d| d.canonical_name().eq_ignore_ascii_case(df))
+                || entry.server_id.eq_ignore_ascii_case(df);
+            if !domain_matches {
+                continue;
+            }
+        }
+
+        if let Some(ref q) = folded_query {
+            let hay_full = fold_vietnamese_ascii(&entry.full_name).to_ascii_lowercase();
+            let hay_raw = fold_vietnamese_ascii(&entry.raw_name).to_ascii_lowercase();
+            let hay_desc = fold_vietnamese_ascii(&entry.description).to_ascii_lowercase();
+            let hay_server = fold_vietnamese_ascii(&entry.server_id).to_ascii_lowercase();
+            let tag_match = entry.tags.iter().any(|t| {
+                fold_vietnamese_ascii(t)
+                    .to_ascii_lowercase()
+                    .contains(q.as_str())
+            });
+            if !hay_full.contains(q.as_str())
+                && !hay_raw.contains(q.as_str())
+                && !hay_desc.contains(q.as_str())
+                && !hay_server.contains(q.as_str())
+                && !tag_match
+            {
+                continue;
+            }
+        }
+
+        tools.push(SyncedToolItemDto {
+            full_name: entry.full_name.clone(),
+            server_id: entry.server_id.clone(),
+            domain: entry.domain.map(|d| d.canonical_name().to_string()),
+            description: entry.description.clone(),
+            is_core: entry.is_core,
+            is_destructive: entry.is_destructive,
+            tags: entry.tags.clone(),
+        });
+    }
+
+    Ok(SyncedToolsInventoryDto {
+        index_path,
+        index_size_bytes,
+        routing_cache_path,
+        routing_cache_exists,
+        embedder_id: registry.embedder_id.clone(),
+        total_tools: registry.len(),
+        domains,
+        tools,
+    })
+}
+
+fn build_hybrid_routing_report(
+    storage: &agent_storage::Storage,
+) -> Result<HybridRoutingReport, String> {
+    let installed_apps = storage.list_installed_apps(None).map_err(err_str)?;
+    let app_commands = storage.list_app_commands(None).map_err(err_str)?;
+    let app_mcp_tools = storage.list_app_mcp_tools(None).map_err(err_str)?;
+    let telemetry_aggs = storage
+        .aggregate_routing_telemetry(None, None)
+        .map_err(err_str)?;
+
+    let mut cli_counts: HashMap<String, usize> = HashMap::new();
+    for cmd in app_commands {
+        *cli_counts.entry(cmd.app_name).or_insert(0) += 1;
+    }
+
+    let mut mcp_counts: HashMap<String, usize> = HashMap::new();
+    for tool in app_mcp_tools {
+        *mcp_counts.entry(tool.app_name).or_insert(0) += 1;
+    }
+
+    let apps: Vec<AppStatusDiagnostic> = installed_apps
+        .into_iter()
+        .map(|app| {
+            let cli_commands = cli_counts.get(&app.app_name).copied().unwrap_or(0);
+            let mcp_tools = mcp_counts.get(&app.app_name).copied().unwrap_or(0);
+            AppStatusDiagnostic {
+                app_name: app.app_name,
+                domain_scope: app.domain,
+                status: app.status.as_str().to_string(),
+                batch_transport: app.batch_transport,
+                cli_commands,
+                mcp_tools,
+            }
+        })
+        .collect();
+
+    #[derive(Default)]
+    struct DomainAccum {
+        cli_calls: u64,
+        mcp_calls: u64,
+        fallback_calls: u64,
+        total_calls: u64,
+        weighted_latency_ms: f64,
+        est_tokens_saved: u64,
+    }
+
+    let mut by_domain: BTreeMap<String, DomainAccum> = BTreeMap::new();
+    for agg in telemetry_aggs {
+        let calls = u64::try_from(agg.total_calls.max(0)).unwrap_or(0);
+        let fallback = u64::try_from(agg.fallback_calls.max(0)).unwrap_or(0);
+        let tokens_saved = u64::try_from(agg.total_est_tokens_saved.max(0)).unwrap_or(0);
+        let entry = by_domain.entry(agg.domain_scope).or_default();
+        let mode = agg.execution_mode.trim().to_ascii_lowercase();
+        if mode.starts_with("cli") || mode == "hybrid" {
+            entry.cli_calls = entry.cli_calls.saturating_add(calls);
+        } else {
+            entry.mcp_calls = entry.mcp_calls.saturating_add(calls);
+        }
+        entry.fallback_calls = entry.fallback_calls.saturating_add(fallback);
+        entry.total_calls = entry.total_calls.saturating_add(calls);
+        entry.weighted_latency_ms += agg.avg_latency_ms * (calls as f64);
+        entry.est_tokens_saved = entry.est_tokens_saved.saturating_add(tokens_saved);
+    }
+
+    let domains: Vec<DomainRoutingTelemetryRow> = by_domain
+        .into_iter()
+        .map(|(domain_scope, acc)| {
+            let exec_total = acc.cli_calls.saturating_add(acc.mcp_calls);
+            let cli_ratio = if exec_total == 0 {
+                0.0
+            } else {
+                acc.cli_calls as f64 / exec_total as f64
+            };
+            let avg_latency_ms = if acc.total_calls == 0 {
+                0.0
+            } else {
+                acc.weighted_latency_ms / (acc.total_calls as f64)
+            };
+            DomainRoutingTelemetryRow {
+                domain_scope,
+                cli_calls: acc.cli_calls,
+                mcp_calls: acc.mcp_calls,
+                fallback_calls: acc.fallback_calls,
+                cli_ratio,
+                avg_latency_ms,
+                est_tokens_saved: acc.est_tokens_saved,
+            }
+        })
+        .collect();
+
+    Ok(HybridRoutingReport::from_rows(apps, domains))
+}
+
+pub fn diagnose_tool_routing_impl(
+    state: &AppState,
+    prompt: String,
+    top_k: Option<usize>,
+    domain: Option<String>,
+) -> Result<RoutingDiagnosticDto, String> {
+    let rt = &state.runtime;
+    let registry = ensure_registry_loaded(rt)?;
+    let parsed_domain = match domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            AppDomain::parse_alias(raw)
+                .ok_or_else(|| format!("Unknown MCP domain or server alias: {raw}"))?,
+        ),
+        None => None,
+    };
+    let k = top_k.unwrap_or(10).clamp(1, 50);
+    let retriever = HybridRetriever::new(Arc::new(registry), rt.embedder());
+    let hybrid_report = build_hybrid_routing_report(rt.storage())?;
+    let report = diagnose_routing(&retriever, &prompt, parsed_domain, k)
+        .map_err(err_str)?
+        .with_hybrid_report(hybrid_report.clone());
+    let formatted_table = format_diagnostic_table(&report);
+
+    Ok(RoutingDiagnosticDto {
+        report,
+        formatted_table,
+        hybrid_report: Some(hybrid_report),
+    })
+}
+
+fn transport_label(kind: McpTransportKind) -> &'static str {
+    match kind {
+        McpTransportKind::Stdio => "stdio",
+        McpTransportKind::StreamableHttp => "streamable_http",
+        McpTransportKind::Sse => "sse",
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                current.push('"');
+                let _ = chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if ch == ',' && !in_quotes {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+#[cfg(target_os = "windows")]
+fn parse_windows_tasklist_memory_kb(stdout: &str, pid: u32) -> Option<u64> {
+    let pid_str = pid.to_string();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = split_csv_row(trimmed);
+        if fields.get(1).map(String::as_str) != Some(pid_str.as_str()) {
+            continue;
+        }
+        let mem_raw = fields.get(4)?.trim();
+        let digits: String = mem_raw.chars().filter(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let val = digits.parse::<u64>().ok()?;
+        let upper = mem_raw.to_ascii_uppercase();
+        if upper.ends_with(" M") || upper.ends_with(" MB") {
+            return Some(val.saturating_mul(1024));
+        }
+        return Some(val);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_status_vmrss_kb(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn query_process_memory_kb(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_windows_tasklist_memory_kb(&stdout, pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        parse_linux_proc_status_vmrss_kb(&status)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub async fn inspect_mcp_processes_impl(state: &AppState) -> Result<Vec<McpProcessStatusDto>, String> {
+    let rt = &state.runtime;
+    let cfg = rt.config_snapshot();
+    let mcp = rt.mcp_arc();
+    let health_list = mcp.health_check_all().await;
+    let pids = mcp.server_pids().await;
+
+    let health_map: HashMap<String, ServerHealth> = health_list
+        .into_iter()
+        .map(|h| (h.server_id.clone(), h))
+        .collect();
+
+    let registry = ensure_registry_loaded(rt)?;
+    let mut synced_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &registry.entries {
+        *synced_counts.entry(entry.server_id.clone()).or_insert(0) += 1;
+    }
+
+    let unique_pids: Vec<u32> = pids.values().copied().collect();
+    let memory_by_pid: HashMap<u32, u64> = if unique_pids.is_empty() {
+        HashMap::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut map = HashMap::with_capacity(unique_pids.len());
+            for pid in unique_pids {
+                if let Some(kb) = query_process_memory_kb(pid) {
+                    map.insert(pid, kb);
+                }
+            }
+            map
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    let mut out = Vec::with_capacity(cfg.mcp.servers.len());
+    for (server_id, srv) in &cfg.mcp.servers {
+        let display_name = srv
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| app_display_name(server_id).to_string());
+        let health = health_map.get(server_id);
+        let pid = pids.get(server_id).copied();
+        let memory_kb = pid.and_then(|p| memory_by_pid.get(&p).copied());
+
+        out.push(McpProcessStatusDto {
+            server_id: server_id.clone(),
+            display_name,
+            transport: transport_label(srv.transport).to_string(),
+            enabled: srv.enabled,
+            alive: health.is_some_and(|h| h.alive),
+            idle_secs: health.map_or(0, |h| h.idle_secs),
+            restart_count: health.map_or(0, |h| h.restart_count),
+            tools_cached: health.map_or(0, |h| h.tools_cached),
+            synced_tool_count: synced_counts.get(server_id).copied().unwrap_or(0),
+            ping_ok: health.and_then(|h| h.ping_ok),
+            pid,
+            memory_kb,
+        });
+    }
+
+    Ok(out)
+}
+
+pub async fn sync_mcp_tools_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    servers: Option<Vec<String>>,
+    apps_config_path: Option<String>,
+    overrides_path: Option<String>,
+) -> Result<SyncToolsReport, String> {
+    let apps_pb = normalize_optional_path(apps_config_path);
+    let overrides_pb = normalize_optional_path(overrides_path);
+    let report = state
+        .runtime
+        .sync_tools_with_options(
+            servers.as_deref(),
+            apps_pb.as_deref(),
+            overrides_pb.as_deref(),
+            None,
+        )
+        .await
+        .map_err(err_str)?;
+
+    let scan_report = match state
+        .runtime
+        .app_discovery()
+        .fast_scan_with_reason("sync_mcp_tools")
+        .await
+    {
+        Ok(scan) => Some(scan),
+        Err(err) => {
+            tracing::warn!(error = %err, "app discovery scan during sync_mcp_tools failed");
+            None
+        }
+    };
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit(TOOLS_SYNCED_EVENT, &report);
+
+        let mut added_apps = Vec::new();
+        let mut updated_apps: Vec<String> = Vec::new();
+        let mut removed_apps = Vec::new();
+        let mut activated_overrides = 0usize;
+        let mut invalidated_cache_entries = 0usize;
+
+        if let Some(ref scan) = scan_report {
+            added_apps = scan.added_apps.clone();
+            updated_apps = scan.updated_apps.clone();
+            removed_apps = scan.removed_apps.clone();
+            activated_overrides = scan.activated_overrides;
+            invalidated_cache_entries = scan.invalidated_cache_entries;
+        }
+        for srv in &report.servers_synced {
+            if !added_apps.contains(srv) && !updated_apps.contains(srv) {
+                updated_apps.push(srv.clone());
+            }
+        }
+
+        if !added_apps.is_empty()
+            || !updated_apps.is_empty()
+            || !removed_apps.is_empty()
+            || activated_overrides > 0
+        {
+            let mut affected_domains: Vec<String> = added_apps
+                .iter()
+                .chain(updated_apps.iter())
+                .chain(removed_apps.iter())
+                .filter_map(|app_name| domain_scope_for_server(app_name).map(str::to_string))
+                .collect();
+            affected_domains.sort();
+            affected_domains.dedup();
+
+            let payload = AppIndexUpdatedDto {
+                reason: "sync_mcp_tools".to_string(),
+                added_apps,
+                updated_apps,
+                removed_apps,
+                activated_overrides,
+                invalidated_cache_entries,
+                affected_domains,
+                timestamp: now_iso(),
+            };
+            let _ = app_handle.emit(APP_INDEX_UPDATED_EVENT, &payload);
+        }
+    }
+
+    Ok(report)
+}
+
+fn route_has_api_key(route: &GatewayRouteConfig) -> bool {
+    if let Some(env_name) = route
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if std::env::var(env_name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return true;
+        }
+        let secret_key = env_name.to_ascii_lowercase();
+        if secrets::get_secret(&secret_key).is_some_and(|v| !v.trim().is_empty()) {
+            return true;
+        }
+    }
+    resolve_provider_api_key(&route.provider).is_some()
+}
+
+pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusDto, String> {
+    let rt = &state.runtime;
+    let cfg = rt.config_snapshot();
+    let state_active_route = state.active_route_id();
+    let fallback_routes = cfg.gateway.fallback_routes.clone();
+
+    let mut routes: Vec<GatewayRouteInfoDto> = match build_gateway(&cfg) {
+        Ok(gw) => gw
+            .describe_routes()
+            .into_iter()
+            .map(|summary| {
+                let cfg_route = cfg
+                    .gateway
+                    .routes
+                    .iter()
+                    .find(|r| r.id.eq_ignore_ascii_case(&summary.id));
+                let provider = cfg_route
+                    .map(|r| r.provider.clone())
+                    .unwrap_or_else(|| summary.kind.as_str().to_string());
+                let base_url = cfg_route
+                    .and_then(|r| r.base_url.clone())
+                    .or_else(|| Some(cfg.llm.base_url.clone()));
+                let has_api_key = cfg_route
+                    .map(route_has_api_key)
+                    .unwrap_or_else(|| resolve_provider_api_key(&provider).is_some());
+                let is_fallback = fallback_routes
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&summary.id));
+                let is_primary = state_active_route
+                    .as_deref()
+                    .map(|active| summary.id.eq_ignore_ascii_case(active))
+                    .unwrap_or(summary.is_primary);
+                GatewayRouteInfoDto {
+                    id: summary.id,
+                    provider,
+                    model: summary.model,
+                    base_url,
+                    is_primary,
+                    is_fallback,
+                    has_api_key,
+                }
+            })
+            .collect(),
+        Err(_) => {
+            if !cfg.gateway.routes.is_empty() {
+                let primary_id = state_active_route
+                    .as_deref()
+                    .or(cfg.gateway.primary_route.as_deref())
+                    .map(str::to_string);
+                let mut seen_primary = false;
+                cfg.gateway
+                    .routes
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, route)| {
+                        let id = if route.id.trim().is_empty() {
+                            format!("route-{}", idx + 1)
+                        } else {
+                            route.id.trim().to_string()
+                        };
+                        let is_primary = if let Some(ref pid) = primary_id {
+                            id.eq_ignore_ascii_case(pid)
+                        } else if route.enabled && !seen_primary {
+                            seen_primary = true;
+                            true
+                        } else {
+                            false
+                        };
+                        let is_fallback = fallback_routes
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&id));
+                        let model = if route.model.trim().is_empty() {
+                            cfg.llm.model.clone()
+                        } else {
+                            route.model.clone()
+                        };
+                        GatewayRouteInfoDto {
+                            id,
+                            provider: route.provider.clone(),
+                            model,
+                            base_url: route.base_url.clone(),
+                            is_primary,
+                            is_fallback,
+                            has_api_key: route_has_api_key(route),
+                        }
+                    })
+                    .collect()
+            } else {
+                let id = state_active_route
+                    .clone()
+                    .unwrap_or_else(|| cfg.llm.provider.clone());
+                let has_api_key = cfg.llm.provider.eq_ignore_ascii_case("scripted")
+                    || resolve_provider_api_key(&cfg.llm.provider).is_some();
+                vec![GatewayRouteInfoDto {
+                    id,
+                    provider: cfg.llm.provider.clone(),
+                    model: cfg.llm.model.clone(),
+                    base_url: Some(cfg.llm.base_url.clone()),
+                    is_primary: true,
+                    is_fallback: false,
+                    has_api_key,
+                }]
+            }
+        }
+    };
+
+    // Ensure all 3 WebAccountProvider aliases are visible in gateway routes when connected
+    // or explicitly configured, while preserving existing API / Ollama routes.
+    let active_model_lower = cfg.llm.model.trim().to_ascii_lowercase();
+    for web_kind in WebProviderKind::ALL {
+        let alias = web_kind.model_alias();
+        let is_connected = rt
+            .storage()
+            .get_web_provider_account(web_kind.as_str())
+            .ok()
+            .flatten()
+            .and_then(|rec| WebProviderStatus::parse(&rec.status))
+            .is_some_and(|st| st == WebProviderStatus::Connected);
+        let is_primary = state_active_route
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(alias) || a.eq_ignore_ascii_case(web_kind.as_str()))
+            || active_model_lower == alias;
+        let is_fallback = fallback_routes
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(alias) || f.eq_ignore_ascii_case(web_kind.as_str()));
+
+        if let Some(existing) = routes
+            .iter_mut()
+            .find(|r| r.id.eq_ignore_ascii_case(alias) || r.model.eq_ignore_ascii_case(alias))
+        {
+            existing.provider = web_kind.as_str().to_string();
+            existing.has_api_key = is_connected;
+            existing.is_primary = existing.is_primary || is_primary;
+            existing.is_fallback = existing.is_fallback || is_fallback;
+        } else if is_connected || is_primary || is_fallback {
+            routes.push(GatewayRouteInfoDto {
+                id: alias.to_string(),
+                provider: web_kind.as_str().to_string(),
+                model: alias.to_string(),
+                base_url: None,
+                is_primary,
+                is_fallback,
+                has_api_key: is_connected,
+            });
+        }
+    }
+
+    if !routes.is_empty() && !routes.iter().any(|r| r.is_primary) {
+        routes[0].is_primary = true;
+    }
+
+    let primary_route = routes.iter().find(|r| r.is_primary);
+    let active_route_id = state_active_route
+        .or_else(|| primary_route.map(|r| r.id.clone()))
+        .or_else(|| cfg.gateway.primary_route.clone());
+    let active_provider = primary_route
+        .map(|r| r.provider.clone())
+        .unwrap_or_else(|| cfg.llm.provider.clone());
+    let active_model = primary_route
+        .map(|r| r.model.clone())
+        .unwrap_or_else(|| cfg.llm.model.clone());
+
+    let jobs = rt.list_jobs().map_err(err_str)?;
+    let jobs_in: i64 = jobs.iter().map(|j| j.token_in).sum();
+    let jobs_out: i64 = jobs.iter().map(|j| j.token_out).sum();
+    let jobs_cost: f64 = jobs.iter().map(|j| j.cost_usd).sum();
+    let ledger = state.usage_ledger.snapshot();
+
+    Ok(LlmGatewayStatusDto {
+        active_provider,
+        active_model,
+        active_route_id,
+        gateway_enabled: cfg.gateway.enabled || !cfg.gateway.routes.is_empty(),
+        routes,
+        fallback_routes,
+        total_input_tokens: jobs_in.max(ledger.total_prompt_tokens as i64),
+        total_output_tokens: jobs_out.max(ledger.total_completion_tokens as i64),
+        total_cost_usd: jobs_cost.max(ledger.total_cost_usd),
+        ledger_calls: ledger.total_calls,
+    })
+}
+
+fn default_base_url_for_provider_kind(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenAiCompatible => "https://api.openai.com",
+        ProviderKind::Anthropic => "https://api.anthropic.com",
+        ProviderKind::Gemini => "https://generativelanguage.googleapis.com",
+        ProviderKind::LocalBridge => "http://127.0.0.1:11434",
+        ProviderKind::Ollama => "https://ollama.com",
+        ProviderKind::WebAccount => "",
+    }
+}
+
+fn reconcile_base_url_for_provider(current: &str, kind: ProviderKind) -> String {
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return default_base_url_for_provider_kind(kind).to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_ollama_url = lower.contains("ollama.com")
+        || lower.contains("localhost:11434")
+        || lower.contains("127.0.0.1:11434");
+    let is_openai_url = lower.contains("api.openai.com");
+    let is_anthropic_url = lower.contains("api.anthropic.com");
+    let is_gemini_url = lower.contains("generativelanguage.googleapis.com");
+
+    let mismatched = match kind {
+        ProviderKind::OpenAiCompatible => is_ollama_url || is_anthropic_url || is_gemini_url,
+        ProviderKind::Anthropic => is_ollama_url || is_openai_url || is_gemini_url,
+        ProviderKind::Gemini => is_ollama_url || is_openai_url || is_anthropic_url,
+        ProviderKind::LocalBridge => {
+            is_openai_url || is_anthropic_url || is_gemini_url || lower.contains("ollama.com")
+        }
+        ProviderKind::Ollama => is_openai_url || is_anthropic_url || is_gemini_url,
+        ProviderKind::WebAccount => false,
+    };
+
+    if mismatched {
+        default_base_url_for_provider_kind(kind).to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn switch_llm_route_impl(
+    state: &AppState,
+    route_id_or_provider: String,
+    model: Option<String>,
+) -> Result<LlmGatewayStatusDto, String> {
+    let target = route_id_or_provider.trim();
+    if target.is_empty() {
+        return Err("Route ID or provider cannot be empty".to_string());
+    }
+    let model_override = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let cfg = state.runtime.config_snapshot();
+    let matched_route = cfg
+        .gateway
+        .routes
+        .iter()
+        .find(|r| r.id.eq_ignore_ascii_case(target))
+        .cloned();
+
+    let next_active_route: Option<String>;
+
+    if let Some(route) = matched_route {
+        let route_id = route.id.clone();
+        let next_model = model_override.unwrap_or_else(|| route.model.clone());
+        state
+            .runtime
+            .update_config(|c| {
+                c.gateway.enabled = true;
+                c.gateway.primary_route = Some(route_id.clone());
+                c.llm.provider = route.provider.clone();
+                if !next_model.trim().is_empty() {
+                    c.llm.model = next_model.clone();
+                }
+                if let Some(ref url) = route.base_url {
+                    c.llm.base_url = url.clone();
+                }
+                if let Some(gr) = c.gateway.routes.iter_mut().find(|r| r.id == route_id) {
+                    gr.enabled = true;
+                    if !next_model.trim().is_empty() {
+                        gr.model = next_model.clone();
+                    }
+                }
+            })
+            .map_err(err_str)?;
+        next_active_route = Some(route_id);
+    } else if let Some(web_kind) = WebProviderKind::parse(target) {
+        let alias = web_kind.model_alias().to_string();
+        let web_provider_str = web_kind.as_str().to_string();
+        let next_model = model_override.unwrap_or_else(|| alias.clone());
+        state
+            .runtime
+            .update_config(|c| {
+                c.gateway.enabled = true;
+                c.gateway.primary_route = Some(alias.clone());
+                c.llm.provider = ProviderKind::WebAccount.as_str().to_string();
+                c.llm.model = next_model.clone();
+                if let Some(existing) = c.gateway.routes.iter_mut().find(|r| {
+                    r.id.eq_ignore_ascii_case(&alias)
+                        || r.model.eq_ignore_ascii_case(&alias)
+                        || r.provider.eq_ignore_ascii_case(&web_provider_str)
+                }) {
+                    existing.id = alias.clone();
+                    existing.provider = web_provider_str.clone();
+                    existing.model = next_model.clone();
+                    existing.enabled = true;
+                } else {
+                    c.gateway.routes.push(GatewayRouteConfig {
+                        id: alias.clone(),
+                        provider: web_provider_str.clone(),
+                        base_url: None,
+                        model: next_model.clone(),
+                        timeout_secs: Some(120),
+                        enabled: true,
+                        ..Default::default()
+                    });
+                }
+            })
+            .map_err(err_str)?;
+        next_active_route = Some(alias);
+    } else if target.eq_ignore_ascii_case("scripted") {
+        state
+            .runtime
+            .update_config(|c| {
+                c.llm.provider = "scripted".to_string();
+                c.gateway.primary_route = None;
+                c.gateway.enabled = false;
+                if let Some(ref m) = model_override {
+                    c.llm.model = m.clone();
+                }
+            })
+            .map_err(err_str)?;
+        next_active_route = Some("scripted".to_string());
+    } else if let Some(kind) = ProviderKind::parse(target) {
+        let matching_by_kind = cfg
+            .gateway
+            .routes
+            .iter()
+            .find(|r| ProviderKind::parse(&r.provider) == Some(kind))
+            .cloned();
+
+        if let Some(route) = matching_by_kind {
+            let route_id = route.id.clone();
+            let next_model = model_override.unwrap_or_else(|| route.model.clone());
+            state
+                .runtime
+                .update_config(|c| {
+                    c.gateway.enabled = true;
+                    c.gateway.primary_route = Some(route_id.clone());
+                    c.llm.provider = route.provider.clone();
+                    if !next_model.trim().is_empty() {
+                        c.llm.model = next_model.clone();
+                    }
+                    if let Some(ref url) = route.base_url {
+                        c.llm.base_url = url.clone();
+                    }
+                    if let Some(gr) = c.gateway.routes.iter_mut().find(|r| r.id == route_id) {
+                        gr.enabled = true;
+                        if !next_model.trim().is_empty() {
+                            gr.model = next_model.clone();
+                        }
+                    }
+                })
+                .map_err(err_str)?;
+            next_active_route = Some(route_id);
+        } else {
+            let canonical_provider = kind.as_str().to_string();
+            state
+                .runtime
+                .update_config(|c| {
+                    let next_base_url = reconcile_base_url_for_provider(&c.llm.base_url, kind);
+                    c.llm.provider = canonical_provider.clone();
+                    c.llm.base_url = next_base_url.clone();
+                    if let Some(ref m) = model_override {
+                        c.llm.model = m.clone();
+                    }
+                    c.gateway.primary_route = Some(canonical_provider.clone());
+                    if c.gateway.enabled || !c.gateway.routes.is_empty() {
+                        if let Some(existing) = c
+                            .gateway
+                            .routes
+                            .iter_mut()
+                            .find(|r| r.id.eq_ignore_ascii_case(&canonical_provider))
+                        {
+                            existing.provider = canonical_provider.clone();
+                            existing.base_url = Some(next_base_url);
+                            existing.model = c.llm.model.clone();
+                            existing.enabled = true;
+                        } else {
+                            c.gateway.routes.push(GatewayRouteConfig {
+                                id: canonical_provider.clone(),
+                                provider: canonical_provider.clone(),
+                                base_url: Some(next_base_url),
+                                model: c.llm.model.clone(),
+                                timeout_secs: Some(c.llm.timeout_secs),
+                                enabled: true,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                })
+                .map_err(err_str)?;
+            next_active_route = Some(canonical_provider);
+        }
+    } else {
+        return Err(format!("Unknown LLM route or provider: {target}"));
+    }
+
+    state.set_active_route_id(next_active_route);
+    get_llm_gateway_status_impl(state)
+}
+
+pub fn list_task_checkpoints_impl(
+    state: &AppState,
+    task_id: Option<String>,
+) -> Result<Vec<TaskCheckpointDto>, String> {
+    let storage = state.runtime.storage();
+    let checkpoints = match task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => storage.list_task_checkpoints(tid).map_err(err_str)?,
+        None => storage.list_latest_task_checkpoints().map_err(err_str)?,
+    };
+
+    let mut out = Vec::with_capacity(checkpoints.len());
+    for cp in checkpoints {
+        let Ok(job) = storage.get_job(&cp.task_id) else {
+            // Skip orphaned checkpoints whose backing job has been deleted.
+            continue;
+        };
+        let task_title = job.title;
+        let job_status = job.status.as_str().to_string();
+        let resumable = !matches!(
+            job_status.as_str(),
+            "completed" | "cancelled" | "rolled_back"
+        );
+        out.push(TaskCheckpointDto {
+            id: cp.id,
+            task_id: cp.task_id.clone(),
+            task_title,
+            job_status,
+            step_index: cp.step_index,
+            plan: cp.parse_plan().unwrap_or(None),
+            active_session_tools: cp.parse_active_session_tools().unwrap_or_default(),
+            temp_files: cp.parse_temp_files().unwrap_or_default(),
+            has_handoff: cp.handoff_state_json.is_some(),
+            status: cp.status,
+            created_at: cp.created_at,
+            updated_at: cp.updated_at,
+            resumable,
+        });
+    }
+
+    Ok(out)
+}
+
+pub async fn resume_task_checkpoint_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    job_id: String,
+) -> Result<Job, String> {
+    let mut job = state.runtime.storage().get_job(&job_id).map_err(err_str)?;
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let probe_guard = state
+        .runtime
+        .try_acquire_job_guard(&job_id)
+        .map_err(err_str)?;
+
+    let emitter = StreamEmitter::from_state(state, app);
+    let cursor = WatchCursor::snapshot_existing(&state.runtime, &job_id, Some("executing"));
+    let route_id = state.active_route_id();
+
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: "executing".to_string(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, "executing", None);
+
+    let rt = Arc::clone(&state.runtime);
+    let bg_job_id = job_id.clone();
+    spawn_watched_background_job(
+        emitter,
+        job_id,
+        route_id,
+        cursor,
+        slot,
+        "resume_task_checkpoint",
+        async move {
+            // Drop the synchronous probe guard immediately before `resume_from_checkpoint`,
+            // which acquires the runtime `JobRunGuard` internally; `InFlightJobGuard` keeps
+            // desktop_v2 callers serialized across the full execution window.
+            drop(probe_guard);
+            rt.resume_from_checkpoint(&bg_job_id).await
+        },
+    );
+
+    job.status = JobStatus::Executing;
+    Ok(job)
+}
+
+pub fn list_improvement_proposals_impl(
+    state: &AppState,
+    status: Option<String>,
+) -> Result<ImprovementProposalsListDto, String> {
+    let parsed_status = match status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            RoutingProposalStatus::parse(raw)
+                .ok_or_else(|| format!("Unknown routing proposal status: {raw}"))?,
+        ),
+        None => None,
+    };
+
+    let proposals = state
+        .runtime
+        .list_improvement_proposals(parsed_status)
+        .map_err(err_str)?
+        .into_iter()
+        .map(ImprovementProposalDto::from)
+        .collect();
+    let history_count = state
+        .runtime
+        .optimization_history_count()
+        .map_err(err_str)?;
+
+    Ok(ImprovementProposalsListDto {
+        proposals,
+        history_count,
+        can_undo: history_count > 0,
+    })
+}
+
+pub fn approve_improvement_proposal_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    proposal_id: String,
+) -> Result<ApplyImprovementReportDto, String> {
+    let pid = proposal_id.trim();
+    if pid.is_empty() {
+        return Err("Proposal ID cannot be empty".to_string());
+    }
+
+    let report = state
+        .runtime
+        .apply_improvement_proposal(pid)
+        .map_err(err_str)?;
+    let updated = state
+        .runtime
+        .storage()
+        .get_routing_proposal(&report.proposal_id)
+        .map_err(err_str)?;
+    let snapshot_id = report
+        .snapshot_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| report.snapshot_dir.to_string_lossy().to_string());
+
+    let dto = ApplyImprovementReportDto {
+        proposal: ImprovementProposalDto::from(updated),
+        snapshot_id,
+        added_tags: report.added_tags,
+        updated_description: report.description_updated,
+        total_tools_reindexed: report.registry_tools_count,
+        routing_cache_warmed: report.routing_cache_warmed,
+    };
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit(
+            TOOLS_INDEX_UPDATED_EVENT,
+            &ToolsIndexUpdatedEvent {
+                reason: "improvement_approved".to_string(),
+                total_tools: dto.total_tools_reindexed,
+            },
+        );
+    }
+
+    Ok(dto)
+}
+
+pub fn reject_improvement_proposal_impl(
+    state: &AppState,
+    proposal_id: String,
+) -> Result<ImprovementProposalDto, String> {
+    let pid = proposal_id.trim();
+    if pid.is_empty() {
+        return Err("Proposal ID cannot be empty".to_string());
+    }
+
+    let rejected = state
+        .runtime
+        .reject_improvement_proposal(pid)
+        .map_err(err_str)?;
+    Ok(ImprovementProposalDto::from(rejected))
+}
+
+pub fn revert_last_improvement_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+) -> Result<RevertImprovementReportDto, String> {
+    let report = state
+        .runtime
+        .revert_last_improvement()
+        .map_err(err_str)?;
+    let remaining_history_count = state
+        .runtime
+        .optimization_history_count()
+        .map_err(err_str)?;
+    let reverted_snapshot_id = report
+        .snapshot_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| report.snapshot_dir.to_string_lossy().to_string());
+
+    let dto = RevertImprovementReportDto {
+        reverted_snapshot_id,
+        reverted_proposal_id: report.proposal_id,
+        restored_overrides: report.restored_overrides,
+        restored_routing_cache: report.restored_routing_cache,
+        total_tools_reloaded: report.registry_tools_count,
+        remaining_history_count,
+    };
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit(
+            TOOLS_INDEX_UPDATED_EVENT,
+            &ToolsIndexUpdatedEvent {
+                reason: "improvement_reverted".to_string(),
+                total_tools: dto.total_tools_reloaded,
+            },
+        );
+    }
+
+    Ok(dto)
+}
+
+fn normalize_export_output_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Output path cannot be empty".to_string());
+    }
+    let pb = PathBuf::from(trimmed);
+    if let (Some(parent), Some(file_name)) = (pb.parent(), pb.file_name())
+        && !parent.as_os_str().is_empty()
+        && parent.exists()
+    {
+        let norm_parent =
+            normalize_absolute_path(parent).unwrap_or_else(|_| parent.to_path_buf());
+        return Ok(norm_parent.join(file_name));
+    }
+    Ok(pb)
+}
+
+fn normalize_pack_input_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Optimization pack path cannot be empty".to_string());
+    }
+    let pb = PathBuf::from(trimmed);
+    Ok(normalize_absolute_path(&pb).unwrap_or(pb))
+}
+
+fn parse_merge_mode_opt(merge_mode: Option<String>) -> Result<MergeMode, String> {
+    match merge_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(MergeMode::Merge),
+        Some(raw) => MergeMode::parse(raw)
+            .ok_or_else(|| format!("Unknown optimization pack merge mode: {raw}")),
+    }
+}
+
+pub fn export_optimization_pack_impl(
+    state: &AppState,
+    output_path: String,
+    name: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+    include_routing_hints: Option<bool>,
+) -> Result<ExportOptimizationPackDto, String> {
+    let target_path = normalize_export_output_path(&output_path)?;
+    let options = ExportPackOptions {
+        name: name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Team Routing Pack")
+            .to_string(),
+        description: description
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
+        author: author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Enterprise AI Agent")
+            .to_string(),
+        include_routing_hints: include_routing_hints.unwrap_or(true),
+    };
+
+    let report = state
+        .runtime
+        .export_optimization_pack(&target_path, options)
+        .map_err(err_str)?;
+
+    Ok(ExportOptimizationPackDto {
+        output_path: report.output_path.to_string_lossy().to_string(),
+        file_size_bytes: report.file_size_bytes,
+        pack_name: report.manifest.name,
+        pack_description: report.manifest.description,
+        author: report.manifest.author,
+        created_at: report.manifest.created_at,
+        format_version: report.manifest.format_version,
+        embedder_fingerprint: report.manifest.embedder_fingerprint,
+        tool_override_count: report.manifest.tool_override_count,
+        routing_hint_count: report.manifest.routing_hint_count,
+        human_summary: report.human_summary,
+    })
+}
+
+pub fn preview_optimization_pack_impl(
+    state: &AppState,
+    pack_path: String,
+    merge_mode: Option<String>,
+) -> Result<PreviewOptimizationPackDto, String> {
+    let path = normalize_pack_input_path(&pack_path)?;
+    let mode = parse_merge_mode_opt(merge_mode)?;
+    let report = state
+        .runtime
+        .preview_optimization_pack(&path, mode)
+        .map_err(err_str)?;
+
+    Ok(PreviewOptimizationPackDto {
+        pack_path: report.pack_path.to_string_lossy().to_string(),
+        pack_name: report.manifest.name,
+        pack_description: report.manifest.description,
+        author: report.manifest.author,
+        created_at: report.manifest.created_at,
+        format_version: report.manifest.format_version,
+        sha256_verified: report.sha256_verified,
+        pack_embedder_fingerprint: report.manifest.embedder_fingerprint,
+        local_embedder_fingerprint: report.local_embedder_fingerprint,
+        embedder_compatibility: report.embedder_compatibility,
+        compatibility_warning: report.compatibility_warning,
+        merge_mode: report.diff.merge_mode,
+        added_tools: report.diff.added_tools,
+        updated_tools: report.diff.updated_tools,
+        removed_tools: report.diff.removed_tools,
+        unchanged_tools: report.diff.unchanged_tools,
+        total_added_tags: report.diff.total_added_tags,
+        total_removed_tags: report.diff.total_removed_tags,
+        items: report
+            .diff
+            .items
+            .into_iter()
+            .map(PackToolDiffItemDto::from)
+            .collect(),
+        routing_hints_count: report.routing_hints_count,
+        routing_hints_preview: report.routing_hints_preview,
+        covered_domains: report.covered_domains,
+        human_summary: report.human_summary,
+    })
+}
+
+pub fn import_optimization_pack_impl(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    pack_path: String,
+    merge_mode: Option<String>,
+) -> Result<ImportOptimizationPackDto, String> {
+    let path = normalize_pack_input_path(&pack_path)?;
+    let mode = parse_merge_mode_opt(merge_mode)?;
+    let report = state
+        .runtime
+        .import_optimization_pack(&path, mode)
+        .map_err(err_str)?;
+
+    let snapshot_id = report
+        .snapshot_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| report.snapshot_dir.to_string_lossy().to_string());
+
+    let dto = ImportOptimizationPackDto {
+        pack_path: report.pack_path.to_string_lossy().to_string(),
+        pack_name: report.manifest.name,
+        merge_mode: report.merge_mode,
+        snapshot_id,
+        sha256_verified: report.sha256_verified,
+        embedder_compatibility: report.embedder_compatibility,
+        compatibility_warning: report.compatibility_warning,
+        added_tools: report.diff.added_tools,
+        updated_tools: report.diff.updated_tools,
+        removed_tools: report.diff.removed_tools,
+        total_added_tags: report.diff.total_added_tags,
+        total_overrides_after: report.total_overrides_after,
+        total_tools_reindexed: report.registry_tools_count,
+        routing_hints_applied: report.routing_hints_applied,
+        routing_cache_warmed: report.routing_cache_warmed,
+        history_count: report.history_count,
+        human_summary: report.human_summary,
+    };
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit(
+            TOOLS_INDEX_UPDATED_EVENT,
+            &ToolsIndexUpdatedEvent {
+                reason: "optimization_pack_imported".to_string(),
+                total_tools: dto.total_tools_reindexed,
+            },
+        );
+    }
+
+    Ok(dto)
+}
+
+// ---- Tauri Command Wrappers ----
+
+#[tauri::command]
+pub async fn send_message(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    text: String,
+    conversation_id: Option<String>,
+    input_path: Option<String>,
+    route_id: Option<String>,
+) -> Result<SendMessageResponse, String> {
+    send_message_impl(
+        state.inner().as_ref(),
+        Some(&app),
+        text,
+        conversation_id,
+        input_path,
+        route_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_session_history(
+    state: State<'_, SharedAppState>,
+    session_id: String,
+) -> Result<SessionHistoryDto, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || get_session_history_impl(state_arc.as_ref(), session_id))
+        .await
+        .map_err(|e| format!("get_session_history join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn approve_destructive_action(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    job_id: String,
+    note: Option<String>,
+) -> Result<Job, String> {
+    approve_destructive_action_impl(state.inner().as_ref(), Some(&app), job_id, note).await
+}
+
+#[tauri::command]
+pub fn rollback_snapshot(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    job_id: String,
+    reject_pending: Option<bool>,
+    note: Option<String>,
+) -> Result<RollbackSnapshotResponse, String> {
+    rollback_snapshot_impl(
+        state.inner().as_ref(),
+        Some(&app),
+        job_id,
+        reject_pending,
+        note,
+    )
+}
+
+#[tauri::command]
+pub fn list_synced_tools(
+    state: State<'_, SharedAppState>,
+    domain_filter: Option<String>,
+    query: Option<String>,
+) -> Result<SyncedToolsInventoryDto, String> {
+    list_synced_tools_impl(state.inner().as_ref(), domain_filter, query)
+}
+
+#[tauri::command]
+pub fn diagnose_tool_routing(
+    state: State<'_, SharedAppState>,
+    prompt: String,
+    top_k: Option<usize>,
+    domain: Option<String>,
+) -> Result<RoutingDiagnosticDto, String> {
+    diagnose_tool_routing_impl(state.inner().as_ref(), prompt, top_k, domain)
+}
+
+#[tauri::command]
+pub async fn inspect_mcp_processes(
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<McpProcessStatusDto>, String> {
+    inspect_mcp_processes_impl(state.inner().as_ref()).await
+}
+
+#[tauri::command]
+pub async fn sync_mcp_tools(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    servers: Option<Vec<String>>,
+    apps_config_path: Option<String>,
+    overrides_path: Option<String>,
+) -> Result<SyncToolsReport, String> {
+    sync_mcp_tools_impl(
+        state.inner().as_ref(),
+        Some(&app),
+        servers,
+        apps_config_path,
+        overrides_path,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn get_llm_gateway_status(
+    state: State<'_, SharedAppState>,
+) -> Result<LlmGatewayStatusDto, String> {
+    get_llm_gateway_status_impl(state.inner().as_ref())
+}
+
+#[tauri::command]
+pub fn switch_llm_route(
+    state: State<'_, SharedAppState>,
+    route_id_or_provider: String,
+    model: Option<String>,
+) -> Result<LlmGatewayStatusDto, String> {
+    switch_llm_route_impl(state.inner().as_ref(), route_id_or_provider, model)
+}
+
+#[tauri::command]
+pub fn list_task_checkpoints(
+    state: State<'_, SharedAppState>,
+    task_id: Option<String>,
+) -> Result<Vec<TaskCheckpointDto>, String> {
+    list_task_checkpoints_impl(state.inner().as_ref(), task_id)
+}
+
+#[tauri::command]
+pub async fn resume_task_checkpoint(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    job_id: String,
+) -> Result<Job, String> {
+    resume_task_checkpoint_impl(state.inner().as_ref(), Some(&app), job_id).await
+}
+
+#[tauri::command]
+pub fn list_improvement_proposals(
+    state: State<'_, SharedAppState>,
+    status: Option<String>,
+) -> Result<ImprovementProposalsListDto, String> {
+    list_improvement_proposals_impl(state.inner().as_ref(), status)
+}
+
+#[tauri::command]
+pub fn approve_improvement_proposal(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    proposal_id: String,
+) -> Result<ApplyImprovementReportDto, String> {
+    approve_improvement_proposal_impl(state.inner().as_ref(), Some(&app), proposal_id)
+}
+
+#[tauri::command]
+pub fn reject_improvement_proposal(
+    state: State<'_, SharedAppState>,
+    proposal_id: String,
+) -> Result<ImprovementProposalDto, String> {
+    reject_improvement_proposal_impl(state.inner().as_ref(), proposal_id)
+}
+
+#[tauri::command]
+pub fn revert_last_improvement(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<RevertImprovementReportDto, String> {
+    revert_last_improvement_impl(state.inner().as_ref(), Some(&app))
+}
+
+#[tauri::command]
+pub fn export_optimization_pack(
+    state: State<'_, SharedAppState>,
+    output_path: String,
+    name: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+    include_routing_hints: Option<bool>,
+) -> Result<ExportOptimizationPackDto, String> {
+    export_optimization_pack_impl(
+        state.inner().as_ref(),
+        output_path,
+        name,
+        description,
+        author,
+        include_routing_hints,
+    )
+}
+
+#[tauri::command]
+pub fn preview_optimization_pack(
+    state: State<'_, SharedAppState>,
+    pack_path: String,
+    merge_mode: Option<String>,
+) -> Result<PreviewOptimizationPackDto, String> {
+    preview_optimization_pack_impl(state.inner().as_ref(), pack_path, merge_mode)
+}
+
+#[tauri::command]
+pub fn import_optimization_pack(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    pack_path: String,
+    merge_mode: Option<String>,
+) -> Result<ImportOptimizationPackDto, String> {
+    import_optimization_pack_impl(state.inner().as_ref(), Some(&app), pack_path, merge_mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_types::JobStatus;
+    use tempfile::TempDir;
+
+    #[test]
+    fn spawn_watched_retry_job_from_non_tokio_thread_does_not_panic() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).expect("open AgentRuntime");
+        let state = Arc::new(AppState::new(Arc::clone(&rt)));
+        let job_id = rt
+            .chat_send("Hello retry test", None, None, None)
+            .expect("create job");
+        let mut job = rt.storage().get_job(&job_id).expect("get job");
+        job.status = JobStatus::Failed;
+        job.last_error = Some("simulated failure".to_string());
+        rt.storage().update_job(&job).expect("mark failed");
+
+        // Synchronous Tauri commands execute outside any Tokio runtime context.
+        // Calling spawn_watched_retry_job on a plain OS thread must NOT panic.
+        let state_clone = Arc::clone(&state);
+        let job_id_clone = job_id.clone();
+        let res = std::thread::spawn(move || {
+            spawn_watched_retry_job(state_clone.as_ref(), None, job_id_clone)
+        })
+        .join()
+        .expect("retry thread must not panic with 'no reactor running'");
+
+        assert!(res.is_ok(), "expected Ok(()), got {res:?}");
+
+        // Wait briefly for the spawned retry task on Tauri's async runtime to finish.
+        for _ in 0..40 {
+            if let Ok(updated) = rt.storage().get_job(&job_id)
+                && matches!(updated.status, JobStatus::Completed | JobStatus::Failed)
+                && updated.last_error.as_deref() != Some("simulated failure")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn diagnose_tool_routing_includes_hybrid_report_and_is_backward_compatible() {
+        use agent_storage::{InstalledApp, InstalledAppStatus, NewRoutingTelemetry};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).expect("open AgentRuntime");
+        let state = AppState::new(Arc::clone(&rt));
+
+        let mut app = InstalledApp::new("word", "office.document", "v1-hash");
+        app.batch_transport = "stdin".to_string();
+        app.status = InstalledAppStatus::Active;
+        rt.storage().upsert_installed_app(&app).expect("upsert app");
+        rt.storage()
+            .insert_routing_telemetry(&NewRoutingTelemetry {
+                ts: None,
+                domain_scope: "office.document".to_string(),
+                app_name: Some("word".to_string()),
+                routing_tier: "tier1_deterministic".to_string(),
+                execution_mode: "cli_direct".to_string(),
+                used_fallback: false,
+                latency_ms: 25,
+                est_tokens_saved: 800,
+                success: true,
+                error_summary: None,
+            })
+            .expect("insert telemetry");
+
+        let dto = diagnose_tool_routing_impl(&state, "convert docx to pdf".to_string(), Some(5), None)
+            .expect("diagnose_tool_routing_impl");
+        assert!(dto.formatted_table.contains("Hybrid Routing Diagnostics"));
+        let hybrid = dto.hybrid_report.as_ref().expect("hybrid_report populated");
+        assert_eq!(hybrid.total_cli_calls, 1);
+        assert_eq!(hybrid.total_est_tokens_saved, 800);
+        assert_eq!(dto.report.hybrid_report.as_ref(), Some(hybrid));
+
+        // Verify JSON serialization carries camelCase `hybridReport`.
+        let val = serde_json::to_value(&dto).expect("serialize dto");
+        assert!(val["hybridReport"].is_object());
+        assert_eq!(val["hybridReport"]["total_cli_calls"], 1);
+    }
+}

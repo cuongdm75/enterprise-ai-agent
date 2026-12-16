@@ -1,26 +1,53 @@
-mod commands;
+pub mod commands;
+pub mod desktop_v2;
+pub mod kb_commands;
+pub mod research_commands;
+pub mod state;
+pub mod web_transport;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_runtime::AgentRuntime;
+use agent_runtime::{AgentRuntime, KB_INDEXING_UPDATED_EVENT, KbIndexingUpdatedEvent};
 use commands::{
     AppsUpdateEvent, apply_skill_proposal, approve_job, assign_task, cancel_job, cancel_swarm,
-    chat_send, check_app_updates, check_mail, check_vision_status, complete_setup, convert_job_to_flow,
-    delete_business_mcp, delete_conversation, delete_flow, delete_skill, dismiss_skill_proposal,
-    edit_artifact_with_eaa, export_flow, get_flow, get_job_detail, get_settings, get_setup_state,
-    get_skill, get_swarm_by_job, get_swarm_detail, import_flow, import_skill_file, install_app,
-    knowledge_index, knowledge_index_tagged, knowledge_search, knowledge_search_tagged,
-    list_agent_rules, list_apps, list_business_mcps, list_conversations, list_flows,
-    list_job_artifacts, list_jobs, list_roles, list_skill_proposals, list_skills, list_swarm_runs,
-    llm_ping, open_file_in_craft, pause_job, read_artifact_preview, reject_job,
-    rename_conversation, reset_agent_rules, reset_default_skills, resume_job, retry_job,
-    reveal_artifact_in_folder, rollback_job, save_agent_rules, save_business_mcp, save_flow,
-    save_settings, save_skill, set_tool_policy, spawn_job_run, start_flow, start_flow1,
-    start_swarm, test_business_mcp, uninstall_app, update_all_apps, update_app,
-    write_flow_export_file,
+    chat_send, check_app_updates, check_mail, check_vision_status, complete_setup,
+    convert_job_to_flow, delete_business_mcp, delete_conversation, delete_flow, delete_skill,
+    dismiss_skill_proposal, edit_artifact_with_eaa, export_flow, get_flow, get_job_detail,
+    get_settings, get_setup_state, get_skill, get_swarm_by_job, get_swarm_detail, import_flow,
+    import_skill_file, install_app, knowledge_index, knowledge_index_tagged, knowledge_search,
+    knowledge_search_tagged, launch_craft_app, list_agent_rules, list_apps, list_business_mcps,
+    list_conversations, list_flows, list_job_artifacts, list_jobs, list_roles,
+    list_skill_proposals, list_skills, list_swarm_runs, llm_ping, open_file_in_craft, pause_job,
+    read_artifact_preview, reject_job, rename_conversation, reset_agent_rules,
+    reset_default_skills, resume_job, retry_job, reveal_artifact_in_folder, rollback_job,
+    save_agent_rules, save_business_mcp, save_flow, save_settings, save_skill, set_tool_policy,
+    spawn_job_run, start_flow, start_flow1, start_swarm, test_business_mcp, uninstall_app,
+    update_all_apps, update_app, write_flow_export_file,
 };
-use tauri::Emitter;
+use desktop_v2::{
+    approve_destructive_action, approve_improvement_proposal, diagnose_tool_routing,
+    export_optimization_pack, get_llm_gateway_status, get_session_history,
+    import_optimization_pack, inspect_mcp_processes, list_improvement_proposals, list_synced_tools,
+    list_task_checkpoints, preview_optimization_pack, reject_improvement_proposal,
+    resume_task_checkpoint, revert_last_improvement, rollback_snapshot, send_message,
+    switch_llm_route, sync_mcp_tools,
+};
+use kb_commands::{
+    kb_add_watch_folder, kb_backup_db, kb_export_workspace, kb_get_indexing_progress,
+    kb_hybrid_search, kb_list_workspaces, kb_merge_bundle, kb_purge_expired_research,
+    kb_remove_watch_folder, kb_restore_db, kb_save_research_source,
+};
+use research_commands::{
+    research_deep_research, research_list_providers, research_save_provider,
+    research_web_read_urls, research_web_search,
+};
+use state::{APP_INDEX_UPDATED_EVENT, AppIndexUpdatedDto, AppState};
+use tauri::{Emitter, Manager};
+use web_transport::{
+    TauriWebSessionTransport, complete_web_login_manually, disconnect_web_provider,
+    get_all_web_providers_status, on_web_bridge_event, on_web_stream_chunk, open_web_login_window,
+};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -31,13 +58,31 @@ pub fn run() {
         )
         .try_init();
 
-    let runtime = AgentRuntime::open(None).expect("failed to initialize AgentRuntime");
+    let runtime = match AgentRuntime::open(None) {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize AgentRuntime");
+            eprintln!("failed to initialize AgentRuntime: {err}");
+            return;
+        }
+    };
+    let app_state = Arc::new(AppState::new(Arc::clone(&runtime)));
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::clone(&runtime))
+        .manage(Arc::clone(&app_state))
         .setup(move |app| {
+            let web_transport = Arc::new(TauriWebSessionTransport::new(
+                app.handle().clone(),
+                Arc::clone(&runtime),
+            ));
+            let web_transport_dyn: Arc<dyn llm_gateway::WebSessionTransport> =
+                Arc::clone(&web_transport) as Arc<dyn llm_gateway::WebSessionTransport>;
+            runtime.set_web_transport(web_transport_dyn);
+            app.manage(Arc::clone(&web_transport));
+
             let app_handle = app.handle().clone();
             let rt_poll = Arc::clone(&runtime);
             tauri::async_runtime::spawn(async move {
@@ -121,6 +166,48 @@ pub fn run() {
                     }
                 }
             });
+            let app_handle_discovery = app.handle().clone();
+            let rt_discovery = Arc::clone(&runtime);
+            let mut app_index_rx = rt_discovery.subscribe_app_index_updates();
+            tauri::async_runtime::spawn(async move {
+                let app_handle_fwd = app_handle_discovery.clone();
+                let forwarder = tauri::async_runtime::spawn(async move {
+                    loop {
+                        match app_index_rx.recv().await {
+                            Ok(event) => {
+                                let has_active_changes = !event.added_apps.is_empty()
+                                    || !event.updated_apps.is_empty();
+                                let payload = AppIndexUpdatedDto::from(event);
+                                let _ = app_handle_fwd.emit(APP_INDEX_UPDATED_EVENT, &payload);
+                                if has_active_changes {
+                                    let _ = app_handle_fwd.emit(
+                                        KB_INDEXING_UPDATED_EVENT,
+                                        KbIndexingUpdatedEvent {
+                                            workspace_id: None,
+                                            reason: "craft_cli_activated".to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "app-index-updated broadcast receiver lagged"
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+
+                if let Err(err) = rt_discovery.scan_installed_apps().await {
+                    tracing::warn!(error = %err, "startup installed app scan failed");
+                }
+                if let Err(err) = rt_discovery.start_app_discovery_watcher() {
+                    tracing::warn!(error = %err, "failed to start app discovery watcher");
+                }
+                let _ = forwarder.await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -172,6 +259,7 @@ pub fn run() {
             get_settings,
             save_settings,
             open_file_in_craft,
+            launch_craft_app,
             list_agent_rules,
             save_agent_rules,
             reset_agent_rules,
@@ -193,7 +281,51 @@ pub fn run() {
             read_artifact_preview,
             reveal_artifact_in_folder,
             edit_artifact_with_eaa,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running Enterprise AI Agent desktop application");
+            send_message,
+            get_session_history,
+            approve_destructive_action,
+            rollback_snapshot,
+            list_synced_tools,
+            diagnose_tool_routing,
+            inspect_mcp_processes,
+            sync_mcp_tools,
+            get_llm_gateway_status,
+            switch_llm_route,
+            list_task_checkpoints,
+            resume_task_checkpoint,
+            list_improvement_proposals,
+            approve_improvement_proposal,
+            reject_improvement_proposal,
+            revert_last_improvement,
+            export_optimization_pack,
+            preview_optimization_pack,
+            import_optimization_pack,
+            kb_add_watch_folder,
+            kb_remove_watch_folder,
+            kb_list_workspaces,
+            kb_get_indexing_progress,
+            kb_hybrid_search,
+            kb_backup_db,
+            kb_export_workspace,
+            kb_restore_db,
+            kb_merge_bundle,
+            kb_save_research_source,
+            kb_purge_expired_research,
+            research_web_search,
+            research_web_read_urls,
+            research_deep_research,
+            research_list_providers,
+            research_save_provider,
+            open_web_login_window,
+            complete_web_login_manually,
+            disconnect_web_provider,
+            get_all_web_providers_status,
+            on_web_stream_chunk,
+            on_web_bridge_event,
+        ]);
+
+    if let Err(err) = builder.run(tauri::generate_context!()) {
+        tracing::error!(error = %err, "error while running Enterprise AI Agent desktop application");
+        eprintln!("error while running Enterprise AI Agent desktop application: {err}");
+    }
 }

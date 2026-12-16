@@ -1,15 +1,39 @@
+pub mod chat_logs;
+pub mod installed_apps;
+pub mod research_providers;
+pub mod routing_proposals;
 pub mod secrets;
 pub mod swarm_store;
+pub mod task_checkpoints;
+pub mod tool_embeddings;
+pub mod web_provider_accounts;
+
+pub use chat_logs::{ChatLogEntry, ChatSession, NewChatLogEntry, NewChatSession};
+pub use installed_apps::{
+    CommandIndexEntry, DisabledAppToolsCount, InstalledApp, InstalledAppStatus, McpToolEntry,
+    NewRoutingTelemetry, RoutingTelemetryAggregate, RoutingTelemetryEntry,
+};
+pub use research_providers::ResearchProviderRecord;
+pub use routing_proposals::{
+    FrictionSignalKind, NewRoutingProposal, RoutingProposal, RoutingProposalStatus,
+};
+pub use task_checkpoints::{ExecutionPlan, NewTaskCheckpoint, TaskCheckpoint};
+pub use tool_embeddings::{
+    ToolEmbedding, ToolEmbeddingSourceKind, f32_slice_to_le_bytes, le_bytes_to_f32_vec,
+};
+pub use web_provider_accounts::WebProviderAccountRecord;
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_types::{Approval, ApprovalDecision, Job, JobStatus, SnapshotRecord, Step, TaskRecord};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, backup::Backup, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -33,6 +57,10 @@ pub enum StorageError {
     SwarmNotFound(String),
     #[error("skill proposal not found: {0}")]
     ProposalNotFound(String),
+    #[error("installed app not found: {0}")]
+    InstalledAppNotFound(String),
+    #[error("sqlite mutex poisoned")]
+    LockPoisoned,
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -40,9 +68,60 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const SNAPSHOT_STREAM_BUF_BYTES: usize = 64 * 1024;
 
+/// Summary returned by [`Storage::migrate_legacy_state_db`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMigrationReport {
+    pub migrated: bool,
+    pub backup_path: Option<PathBuf>,
+    pub dropped_knowledge_tables: Vec<String>,
+}
+
+const SYSTEM_DB_FILENAME: &str = "eaa_system.db";
+const LEGACY_STATE_DB_FILENAME: &str = "state.db";
+const LEGACY_BACKUP_FILENAME: &str = "state.db.pre_split.bak";
+const LEGACY_KNOWLEDGE_TABLES: [&str; 4] = [
+    "knowledge_embeddings",
+    "knowledge_fts",
+    "knowledge_chunks",
+    "knowledge_files",
+];
+
+fn apply_system_pragmas(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "cache_size", -16000)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "wal_autocheckpoint", 256)?;
+    Ok(())
+}
+
+struct WalCheckpointGuard(Arc<Mutex<Connection>>);
+
+impl Drop for WalCheckpointGuard {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.0.lock() {
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+    }
+}
+
+fn backup_sqlite_file(src_path: &Path, dst_path: &Path) -> Result<()> {
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let src_conn = Connection::open(src_path)?;
+    let mut dst_conn = Connection::open(dst_path)?;
+    let backup = Backup::new(&src_conn, &mut dst_conn)?;
+    backup.run_to_completion(128, Duration::from_millis(5), None)?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
+    _wal_guard: Arc<WalCheckpointGuard>,
     snapshots_dir: PathBuf,
 }
 
@@ -50,36 +129,166 @@ impl Storage {
     pub fn open(db_path: &Path, snapshots_dir: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
+            if db_path.file_name() == Some(OsStr::new(SYSTEM_DB_FILENAME)) && !db_path.exists() {
+                let legacy_path = parent.join(LEGACY_STATE_DB_FILENAME);
+                if legacy_path.is_file() {
+                    Self::migrate_legacy_state_db(&legacy_path, db_path)?;
+                }
+            }
         }
         fs::create_dir_all(snapshots_dir)?;
 
         let conn = Connection::open(db_path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
+        apply_system_pragmas(&conn)?;
 
+        let conn_arc = Arc::new(Mutex::new(conn));
         let storage = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            _wal_guard: Arc::new(WalCheckpointGuard(Arc::clone(&conn_arc))),
+            conn: conn_arc,
             snapshots_dir: snapshots_dir.to_path_buf(),
         };
         storage.migrate()?;
         Ok(storage)
     }
 
+    /// One-time migration from legacy monolithic `state.db` to `eaa_system.db`.
+    ///
+    /// 1. Creates `state.db.pre_split.bak` via `rusqlite::backup::Backup` if not already present.
+    /// 2. Copies `state.db` to a staging file via `rusqlite::backup::Backup`.
+    /// 3. Drops legacy `knowledge_*` tables from the staged system DB and runs `eaa_system.db` DDL migrations.
+    /// 4. Atomically renames the staged DB to `system_db_path`.
+    ///
+    /// Leaves `legacy_db_path` intact so `KnowledgeStore` can migrate `knowledge_*` tables into `eaa_knowledge.db`.
+    pub fn migrate_legacy_state_db(
+        legacy_db_path: &Path,
+        system_db_path: &Path,
+    ) -> Result<LegacyMigrationReport> {
+        if system_db_path.exists() || !legacy_db_path.is_file() {
+            return Ok(LegacyMigrationReport {
+                migrated: false,
+                backup_path: None,
+                dropped_knowledge_tables: Vec::new(),
+            });
+        }
+
+        if let Some(parent) = system_db_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let backup_path = legacy_db_path.with_file_name(LEGACY_BACKUP_FILENAME);
+        if !backup_path.exists() {
+            backup_sqlite_file(legacy_db_path, &backup_path)?;
+        }
+
+        let tmp_name = format!(
+            ".{}.migrating.{}.tmp",
+            system_db_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(SYSTEM_DB_FILENAME),
+            Uuid::new_v4()
+        );
+        let tmp_path = system_db_path.with_file_name(tmp_name);
+        let cleanup_tmp = |path: &Path| {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(format!("{}-wal", path.display()));
+            let _ = fs::remove_file(format!("{}-shm", path.display()));
+        };
+
+        if let Err(err) = backup_sqlite_file(legacy_db_path, &tmp_path) {
+            cleanup_tmp(&tmp_path);
+            return Err(err);
+        }
+
+        let mut dropped_knowledge_tables = Vec::new();
+        let stage_result: Result<()> = (|| {
+            let conn = Connection::open(&tmp_path)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+            conn.pragma_update(None, "cache_size", -16000)?;
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
+            // Temporarily disable FK checks while dropping legacy knowledge_* tables.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+
+            for tbl in LEGACY_KNOWLEDGE_TABLES {
+                let exists: Option<String> = conn
+                    .query_row(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        params![tbl],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_some() {
+                    conn.execute(&format!("DROP TABLE IF EXISTS {tbl}"), [])?;
+                    dropped_knowledge_tables.push(tbl.to_string());
+                }
+            }
+
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            Self::migrate_conn(&conn)?;
+            let _: (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            Ok(())
+        })();
+
+        if let Err(err) = stage_result {
+            cleanup_tmp(&tmp_path);
+            return Err(err);
+        }
+
+        // Remove any lingering sidecars before atomic rename on Windows.
+        let _ = fs::remove_file(format!("{}-wal", tmp_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", tmp_path.display()));
+
+        if let Err(err) = fs::rename(&tmp_path, system_db_path) {
+            cleanup_tmp(&tmp_path);
+            return Err(err.into());
+        }
+
+        Ok(LegacyMigrationReport {
+            migrated: true,
+            backup_path: Some(backup_path),
+            dropped_knowledge_tables,
+        })
+    }
+
     pub fn snapshots_dir(&self) -> &Path {
         &self.snapshots_dir
+    }
+
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| StorageError::LockPoisoned)
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Connection) -> Result<T>,
     {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         f(&conn)
     }
 
+    /// Runs a WAL checkpoint (`PASSIVE` or `TRUNCATE`) on the system database.
+    pub fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let sql = if truncate {
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        } else {
+            "PRAGMA wal_checkpoint(PASSIVE)"
+        };
+        let _: (i64, i64, i64) = conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(())
+    }
+
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
+        Self::migrate_conn(&conn)
+    }
+
+    fn migrate_conn(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS jobs (
@@ -234,6 +443,156 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_skill_proposals_swarm ON skill_proposals(swarm_id);
             CREATE INDEX IF NOT EXISTS idx_skill_proposals_status ON skill_proposals(status);
+
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id TEXT PRIMARY KEY,
+                job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+                workspace_id TEXT,
+                title TEXT NOT NULL,
+                model_route TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_sessions_workspace ON chat_sessions(workspace_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS chat_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                turn_no INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tool_name TEXT,
+                tool_args_json TEXT,
+                tool_result_summary TEXT,
+                is_error INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_logs_session ON chat_logs(session_id, turn_no, id);
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                workspace_id TEXT,
+                doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                step_index INTEGER NOT NULL,
+                plan_json TEXT,
+                active_session_tools_json TEXT NOT NULL DEFAULT '[]',
+                temp_files_json TEXT NOT NULL DEFAULT '[]',
+                handoff_state_json TEXT,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_task ON checkpoints(task_id, step_index DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS routing_proposals (
+                proposal_id TEXT PRIMARY KEY,
+                job_id TEXT,
+                signal_kind TEXT NOT NULL DEFAULT 'retrieval_miss',
+                user_intent_sample TEXT NOT NULL,
+                target_tool_full_name TEXT NOT NULL,
+                human_readable_summary TEXT NOT NULL,
+                proposed_tags_json TEXT NOT NULL DEFAULT '[]',
+                proposed_append_description TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_routing_proposals_status ON routing_proposals(status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_routing_proposals_job ON routing_proposals(job_id);
+
+            CREATE TABLE IF NOT EXISTS installed_apps (
+                app_name TEXT PRIMARY KEY,
+                domain TEXT NOT NULL,
+                cli_path TEXT,
+                mcp_endpoint TEXT,
+                version_hash TEXT NOT NULL,
+                batch_transport TEXT NOT NULL DEFAULT 'none',
+                last_indexed_at TEXT,
+                status TEXT NOT NULL CHECK (status IN ('active', 'missing', 'dormant')),
+                metadata_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_installed_apps_status ON installed_apps(status);
+            CREATE INDEX IF NOT EXISTS idx_installed_apps_domain ON installed_apps(domain);
+
+            CREATE TABLE IF NOT EXISTS command_index (
+                id TEXT PRIMARY KEY,
+                app_name TEXT NOT NULL REFERENCES installed_apps(app_name) ON DELETE CASCADE,
+                domain_scope TEXT NOT NULL,
+                action_group TEXT NOT NULL,
+                command_name TEXT NOT NULL,
+                execution_mode TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                schema_json TEXT,
+                batch_schema_json TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_command_index_app ON command_index(app_name);
+            CREATE INDEX IF NOT EXISTS idx_command_index_domain_action ON command_index(domain_scope, action_group);
+
+            CREATE TABLE IF NOT EXISTS mcp_tools (
+                full_name TEXT PRIMARY KEY,
+                app_name TEXT NOT NULL REFERENCES installed_apps(app_name) ON DELETE CASCADE,
+                tool_name TEXT NOT NULL,
+                domain_scope TEXT NOT NULL,
+                action_group TEXT NOT NULL,
+                execution_mode TEXT NOT NULL,
+                read_only INTEGER NOT NULL DEFAULT 0,
+                schema_json TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_tools_app ON mcp_tools(app_name);
+            CREATE INDEX IF NOT EXISTS idx_mcp_tools_domain_action ON mcp_tools(domain_scope, action_group);
+
+            CREATE TABLE IF NOT EXISTS tool_embeddings (
+                tool_key TEXT PRIMARY KEY,
+                source_kind TEXT NOT NULL CHECK (source_kind IN ('mcp_tool', 'cli_command')),
+                app_name TEXT NOT NULL REFERENCES installed_apps(app_name) ON DELETE CASCADE,
+                domain_scope TEXT NOT NULL,
+                embedder_id TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                vec BLOB NOT NULL,
+                text_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_embeddings_app ON tool_embeddings(app_name);
+            CREATE INDEX IF NOT EXISTS idx_tool_embeddings_scope ON tool_embeddings(domain_scope, embedder_id);
+
+            CREATE TABLE IF NOT EXISTS routing_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                domain_scope TEXT NOT NULL,
+                app_name TEXT,
+                routing_tier TEXT NOT NULL,
+                execution_mode TEXT NOT NULL,
+                used_fallback INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL,
+                est_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                success INTEGER NOT NULL DEFAULT 1,
+                error_summary TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_routing_telemetry_domain_mode ON routing_telemetry(domain_scope, execution_mode);
+            CREATE INDEX IF NOT EXISTS idx_routing_telemetry_ts ON routing_telemetry(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS research_providers (
+                provider_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                endpoint_url TEXT,
+                priority INTEGER NOT NULL DEFAULT 100,
+                default_ttl_hours INTEGER NOT NULL DEFAULT 24,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_research_providers_priority ON research_providers(priority ASC, provider_id ASC);
+
+            CREATE TABLE IF NOT EXISTS web_provider_accounts (
+                provider TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'disconnected',
+                display_name TEXT,
+                last_verified_at INTEGER,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )?;
 
@@ -267,11 +626,86 @@ impl Storage {
             conn.execute("ALTER TABLE swarm_agents ADD COLUMN model TEXT", [])?;
         }
 
+        // Backfill `chat_sessions` for any legacy `chat_logs` rows imported from `state.db`.
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO chat_sessions (id, title, status, created_at, updated_at)
+            SELECT session_id, session_id, 'active', MIN(created_at), MAX(created_at)
+            FROM chat_logs
+            GROUP BY session_id
+            "#,
+            [],
+        )?;
+
+        // Migrate legacy `task_checkpoints` table -> `checkpoints` and install compatibility view.
+        let legacy_tc_type: Option<String> = conn
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = 'task_checkpoints'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if legacy_tc_type.as_deref() == Some("table") {
+            conn.execute_batch(
+                r#"
+                INSERT INTO checkpoints (
+                    id, task_id, workspace_id, doc_ids_json, step_index, plan_json,
+                    active_session_tools_json, temp_files_json, handoff_state_json,
+                    status, created_at, updated_at
+                )
+                SELECT
+                    id, task_id, NULL, '[]', step_index, plan_json,
+                    COALESCE(active_session_tools_json, '[]'),
+                    COALESCE(temp_files_json, '[]'),
+                    handoff_state_json, status, created_at, updated_at
+                FROM task_checkpoints
+                WHERE id NOT IN (SELECT id FROM checkpoints);
+                DROP TABLE task_checkpoints;
+                "#,
+            )?;
+        }
+
+        conn.execute_batch(
+            r#"
+            CREATE VIEW IF NOT EXISTS task_checkpoints AS
+            SELECT
+                id, task_id, step_index, plan_json,
+                active_session_tools_json, temp_files_json, handoff_state_json,
+                status, created_at, updated_at
+            FROM checkpoints;
+
+            CREATE TRIGGER IF NOT EXISTS trg_task_checkpoints_insert
+            INSTEAD OF INSERT ON task_checkpoints
+            BEGIN
+                INSERT INTO checkpoints (
+                    task_id, workspace_id, doc_ids_json, step_index, plan_json,
+                    active_session_tools_json, temp_files_json, handoff_state_json,
+                    status, created_at, updated_at
+                ) VALUES (
+                    NEW.task_id, NULL, '[]', NEW.step_index, NEW.plan_json,
+                    COALESCE(NEW.active_session_tools_json, '[]'),
+                    COALESCE(NEW.temp_files_json, '[]'),
+                    NEW.handoff_state_json,
+                    NEW.status, NEW.created_at, NEW.updated_at
+                );
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_task_checkpoints_delete
+            INSTEAD OF DELETE ON task_checkpoints
+            BEGIN
+                DELETE FROM checkpoints WHERE id = OLD.id;
+            END;
+            "#,
+        )?;
+
+        research_providers::seed_default_research_providers(conn)?;
+        web_provider_accounts::seed_default_web_provider_accounts(conn)?;
+
         Ok(())
     }
 
     pub fn create_job(&self, job: &Job) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             r#"
             INSERT INTO jobs (
@@ -305,7 +739,7 @@ impl Storage {
     }
 
     pub fn update_job(&self, job: &Job) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             r#"
             UPDATE jobs SET
@@ -348,7 +782,7 @@ impl Storage {
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Job> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.query_row(
             r#"
             SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
@@ -364,7 +798,7 @@ impl Storage {
     }
 
     pub fn list_jobs(&self) -> Result<Vec<Job>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
@@ -382,7 +816,7 @@ impl Storage {
     }
 
     pub fn list_chat_jobs(&self) -> Result<Vec<Job>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
@@ -400,7 +834,7 @@ impl Storage {
     }
 
     pub fn rename_job(&self, job_id: &str, title: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE jobs SET title = ?2, updated_at = ?3 WHERE id = ?1",
             params![job_id, title, Utc::now().to_rfc3339()],
@@ -412,7 +846,7 @@ impl Storage {
     }
 
     pub fn add_job_tokens(&self, job_id: &str, delta_in: i64, delta_out: i64) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE jobs SET token_in = token_in + ?2, token_out = token_out + ?3, updated_at = ?4 WHERE id = ?1",
             params![job_id, delta_in, delta_out, Utc::now().to_rfc3339()],
@@ -423,8 +857,20 @@ impl Storage {
         Ok(())
     }
 
+    pub fn add_job_cost(&self, job_id: &str, delta_cost_usd: f64) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE jobs SET cost_usd = cost_usd + ?2, updated_at = ?3 WHERE id = ?1",
+            params![job_id, delta_cost_usd, Utc::now().to_rfc3339()],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::JobNotFound(job_id.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn delete_job(&self, job_id: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
         if affected == 0 {
             return Err(StorageError::JobNotFound(job_id.to_string()));
@@ -433,7 +879,7 @@ impl Storage {
     }
 
     pub fn recover_orphaned_jobs(&self) -> Result<usize> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             r#"
             UPDATE jobs
@@ -448,7 +894,7 @@ impl Storage {
     }
 
     pub fn insert_step(&self, step: &Step) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             r#"
             INSERT INTO job_steps (
@@ -472,7 +918,7 @@ impl Storage {
     }
 
     pub fn list_steps(&self, job_id: &str) -> Result<Vec<Step>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, job_id, step_no, phase, tool_name, args_json, result_ref, status, latency_ms, created_at
@@ -502,7 +948,7 @@ impl Storage {
     }
 
     pub fn create_approval(&self, approval: &Approval) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             r#"
             INSERT INTO approvals (
@@ -526,7 +972,7 @@ impl Storage {
     }
 
     pub fn get_pending_approval(&self, job_id: &str) -> Result<Option<Approval>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.query_row(
             r#"
             SELECT id, job_id, step_id, tool_name, args_json, summary, decision, reviewer_note, created_at, decided_at
@@ -541,7 +987,7 @@ impl Storage {
     }
 
     pub fn list_approvals(&self, job_id: &str) -> Result<Vec<Approval>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, job_id, step_id, tool_name, args_json, summary, decision, reviewer_note, created_at, decided_at
@@ -562,7 +1008,7 @@ impl Storage {
         decision: ApprovalDecision,
         note: Option<String>,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             r#"
             UPDATE approvals SET decision = ?2, reviewer_note = ?3, decided_at = ?4 WHERE id = ?1
@@ -581,7 +1027,7 @@ impl Storage {
     }
 
     pub fn insert_task(&self, task: &TaskRecord) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             r#"
             INSERT INTO tasks (id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at)
@@ -604,7 +1050,7 @@ impl Storage {
     }
 
     pub fn list_tasks(&self, job_id: &str) -> Result<Vec<TaskRecord>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
@@ -620,7 +1066,7 @@ impl Storage {
     }
 
     pub fn list_all_tasks(&self) -> Result<Vec<TaskRecord>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
@@ -636,7 +1082,7 @@ impl Storage {
     }
 
     pub fn update_task_assignee(&self, task_id: &str, assignee: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE tasks SET assignee = ?2 WHERE id = ?1",
             params![task_id, assignee],
@@ -653,7 +1099,7 @@ impl Storage {
         from_status: &str,
         to_status: &str,
     ) -> Result<usize> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE tasks SET status = ?3 WHERE job_id = ?1 AND status = ?2",
             params![job_id, from_status, to_status],
@@ -662,7 +1108,7 @@ impl Storage {
     }
 
     pub fn is_mail_seen(&self, message_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let found: Option<String> = conn
             .query_row(
                 "SELECT message_id FROM mail_seen WHERE message_id = ?1",
@@ -674,7 +1120,7 @@ impl Storage {
     }
 
     pub fn mark_mail_seen(&self, message_id: &str, job_id: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT OR IGNORE INTO mail_seen (message_id, job_id, seen_at) VALUES (?1, ?2, ?3)",
             params![message_id, job_id, Utc::now().to_rfc3339()],
@@ -733,7 +1179,7 @@ impl Storage {
             created_at: Utc::now(),
         };
 
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             r#"
             INSERT INTO snapshots (id, job_id, file_path, existed, blake3_hash, compressed_size, created_at)
@@ -753,7 +1199,7 @@ impl Storage {
     }
 
     pub fn list_snapshots(&self, job_id: &str) -> Result<Vec<SnapshotRecord>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, job_id, file_path, existed, blake3_hash, compressed_size, created_at
@@ -836,7 +1282,7 @@ impl Storage {
             return Err(err);
         }
 
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE id = ?1",
             params![
@@ -889,7 +1335,7 @@ impl Storage {
             restored.push(snap.file_path);
         }
 
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE id = ?1",
             params![
@@ -1552,6 +1998,28 @@ mod tests {
     }
 
     #[test]
+    fn add_job_cost_increments_atomically_and_errors_when_missing() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("cost.db"), &tmp.path().join("snaps")).unwrap();
+
+        let mut job = sample_job("job-cost", tmp.path());
+        job.cost_usd = 0.25;
+        storage.create_job(&job).unwrap();
+
+        storage.add_job_cost("job-cost", 0.15).unwrap();
+        storage.add_job_cost("job-cost", 0.10).unwrap();
+
+        let loaded = storage.get_job("job-cost").unwrap();
+        assert!((loaded.cost_usd - 0.50).abs() < 1e-9);
+
+        assert!(matches!(
+            storage.add_job_cost("missing-job", 0.05),
+            Err(StorageError::JobNotFound(_))
+        ));
+    }
+
+    #[test]
     fn streaming_snapshot_and_restore_handles_multichunk_and_oversized_files() {
         let tmp = TempDir::new().unwrap();
         let snaps_dir = tmp.path().join("snaps");
@@ -1631,5 +2099,195 @@ mod tests {
             storage.get_job("job-mixed").unwrap().status,
             JobStatus::RolledBack
         );
+    }
+
+    #[test]
+    fn system_db_applies_required_pragmas() {
+        let tmp = TempDir::new().unwrap();
+        let storage = Storage::open(
+            &tmp.path().join("eaa_system.db"),
+            &tmp.path().join("snaps"),
+        )
+        .unwrap();
+
+        storage
+            .with_conn(|conn| {
+                let journal_mode: String =
+                    conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+                let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+                let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+                let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+                let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+
+                assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+                assert_eq!(synchronous, 1); // NORMAL
+                assert_eq!(cache_size, -16000);
+                assert_eq!(foreign_keys, 1); // ON
+                assert_eq!(busy_timeout, 5000);
+                assert_eq!(temp_store, 2); // MEMORY
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_state_db_to_eaa_system_db_with_backup_and_drops_knowledge_tables() {
+        let tmp = TempDir::new().unwrap();
+        let legacy_path = tmp.path().join("state.db");
+        let system_path = tmp.path().join("eaa_system.db");
+        let snaps_dir = tmp.path().join("snaps");
+        fs::create_dir_all(&snaps_dir).unwrap();
+
+        // Seed a realistic legacy monolithic state.db containing operational + knowledge_* tables.
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    flow_id TEXT,
+                    workspace TEXT NOT NULL,
+                    input_path TEXT,
+                    status TEXT NOT NULL,
+                    tainted INTEGER NOT NULL DEFAULT 0,
+                    messages_json TEXT NOT NULL,
+                    active_servers_json TEXT NOT NULL,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    verify_attempts INTEGER NOT NULL DEFAULT 0,
+                    token_in INTEGER NOT NULL DEFAULT 0,
+                    token_out INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO jobs VALUES (
+                    'legacy-job-1', 'Legacy Job', 'desktop', NULL, '/ws', NULL, 'completed', 0,
+                    '[]', '[]', 2, 0, 10, 5, 0.01, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'
+                );
+
+                CREATE TABLE chat_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    turn_no INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tool_name TEXT,
+                    tool_args_json TEXT,
+                    tool_result_summary TEXT,
+                    is_error INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO chat_logs (session_id, turn_no, role, content, created_at)
+                VALUES ('legacy-sess-1', 1, 'user', 'Hello legacy', '2026-01-01T00:00:00Z');
+
+                CREATE TABLE task_checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    plan_json TEXT,
+                    active_session_tools_json TEXT NOT NULL,
+                    temp_files_json TEXT NOT NULL,
+                    handoff_state_json TEXT,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO task_checkpoints (
+                    task_id, step_index, active_session_tools_json, temp_files_json, status, created_at, updated_at
+                ) VALUES (
+                    'legacy-job-1', 3, '["word__read"]', '[]', 'paused', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'
+                );
+
+                CREATE TABLE knowledge_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT NOT NULL,
+                    heading TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tag TEXT NOT NULL
+                );
+                INSERT INTO knowledge_chunks (file_path, heading, content, tag)
+                VALUES ('sop.md', 'Intro', 'Legacy SOP chunk', 'SOP');
+
+                CREATE VIRTUAL TABLE knowledge_fts USING fts5(
+                    chunk_id UNINDEXED, file_path UNINDEXED, heading, content, folded_heading, folded_content
+                );
+                CREATE TABLE knowledge_embeddings (
+                    chunk_id INTEGER PRIMARY KEY,
+                    dim INTEGER NOT NULL,
+                    vec BLOB NOT NULL
+                );
+                CREATE TABLE knowledge_files (
+                    file_path TEXT PRIMARY KEY,
+                    tag TEXT NOT NULL,
+                    mtime_secs INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL
+                );
+                INSERT INTO knowledge_files VALUES ('sop.md', 'SOP', 1700000000, 128);
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening eaa_system.db automatically triggers one-time migration from sibling state.db.
+        let storage = Storage::open(&system_path, &snaps_dir).unwrap();
+
+        // 1. Pre-split backup exists and still has legacy knowledge tables intact.
+        let bak_path = tmp.path().join("state.db.pre_split.bak");
+        assert!(bak_path.is_file(), "state.db.pre_split.bak must be created");
+        assert!(
+            legacy_path.is_file(),
+            "state.db must remain intact for KnowledgeStore migration"
+        );
+        {
+            let bak_conn = Connection::open(&bak_path).unwrap();
+            let count: i64 = bak_conn
+                .query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // 2. Operational rows migrated cleanly into eaa_system.db.
+        let job = storage.get_job("legacy-job-1").unwrap();
+        assert_eq!(job.title, "Legacy Job");
+
+        let sess = storage.get_chat_session("legacy-sess-1").unwrap().unwrap();
+        assert_eq!(sess.status, "active");
+        assert_eq!(storage.list_chat_logs("legacy-sess-1").unwrap().len(), 1);
+
+        let cp = storage
+            .get_latest_task_checkpoint("legacy-job-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cp.step_index, 3);
+        assert_eq!(cp.status, "paused");
+
+        // 3. All 4 legacy knowledge_* tables are dropped from eaa_system.db.
+        storage
+            .with_conn(|conn| {
+                for tbl in LEGACY_KNOWLEDGE_TABLES {
+                    let exists: Option<String> = conn
+                        .query_row(
+                            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                            params![tbl],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    assert!(
+                        exists.is_none(),
+                        "legacy knowledge table {tbl} should be dropped from eaa_system.db"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // 4. Subsequent migration call is a no-op (idempotent).
+        let report = Storage::migrate_legacy_state_db(&legacy_path, &system_path).unwrap();
+        assert!(!report.migrated);
     }
 }

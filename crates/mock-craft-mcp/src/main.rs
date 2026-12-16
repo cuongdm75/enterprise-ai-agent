@@ -71,6 +71,11 @@ struct Args {
         help = "Expose real ArtCraft CLI lifecycle/meta tool schemas in tools/list alongside flat mock tools"
     )]
     real_schema: bool,
+    #[arg(
+        long,
+        help = "Validate tool calls against inputSchema without touching files on disk"
+    )]
+    dry_run: bool,
 }
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -126,6 +131,7 @@ fn main() {
     let args = Args::parse();
     let real_schema =
         args.real_schema || std::env::var("MOCK_REAL_SCHEMA").ok().as_deref() == Some("1");
+    let dry_run = args.dry_run || std::env::var("MOCK_DRY_RUN").ok().as_deref() == Some("1");
     let state = Arc::new(Mutex::new(MockState::default()));
 
     if let Some(bind_addr) = args.http_bind.clone() {
@@ -139,6 +145,7 @@ fn main() {
             args.api_key,
             args.sse,
             real_schema,
+            dry_run,
             state,
         ));
         return;
@@ -172,7 +179,7 @@ fn main() {
             }
         };
 
-        let Some(resp) = dispatch_rpc_blocking(args.app, req, real_schema, &state) else {
+        let Some(resp) = dispatch_rpc_blocking(args.app, req, real_schema, dry_run, &state) else {
             continue;
         };
 
@@ -186,6 +193,7 @@ fn dispatch_rpc_with_guard(
     app: AppKind,
     req: JsonRpcRequest,
     real_schema: bool,
+    dry_run: bool,
     allow_crash: bool,
     guard: &mut MockState,
 ) -> Option<Value> {
@@ -203,6 +211,11 @@ fn dispatch_rpc_with_guard(
                 }
             }
         }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -211,7 +224,7 @@ fn dispatch_rpc_with_guard(
             }
         }),
         "tools/call" => {
-            if allow_crash {
+            if allow_crash && !dry_run {
                 maybe_crash_once(app);
             }
             let name = req
@@ -225,7 +238,13 @@ fn dispatch_rpc_with_guard(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match handle_tool_call(app, name, &arguments, guard) {
+            let call_res = if dry_run {
+                handle_dry_run_tool_call(app, real_schema, name, &arguments)
+            } else {
+                handle_tool_call(app, name, &arguments, guard)
+            };
+
+            match call_res {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_default();
                     json!({
@@ -261,20 +280,22 @@ fn dispatch_rpc_blocking(
     app: AppKind,
     req: JsonRpcRequest,
     real_schema: bool,
+    dry_run: bool,
     state: &Arc<Mutex<MockState>>,
 ) -> Option<Value> {
     let mut guard = state.blocking_lock();
-    dispatch_rpc_with_guard(app, req, real_schema, true, &mut guard)
+    dispatch_rpc_with_guard(app, req, real_schema, dry_run, true, &mut guard)
 }
 
 async fn dispatch_rpc_async(
     app: AppKind,
     req: JsonRpcRequest,
     real_schema: bool,
+    dry_run: bool,
     state: &Arc<Mutex<MockState>>,
 ) -> Option<Value> {
     let mut guard = state.lock().await;
-    dispatch_rpc_with_guard(app, req, real_schema, false, &mut guard)
+    dispatch_rpc_with_guard(app, req, real_schema, dry_run, false, &mut guard)
 }
 
 async fn run_http_server(
@@ -283,6 +304,7 @@ async fn run_http_server(
     api_key: Option<String>,
     force_sse: bool,
     real_schema: bool,
+    dry_run: bool,
     state: Arc<Mutex<MockState>>,
 ) {
     let listener = TcpListener::bind(bind_addr)
@@ -300,7 +322,8 @@ async fn run_http_server(
         let state = Arc::clone(&state);
         let api_key = api_key.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, app, api_key, force_sse, real_schema, state).await;
+            let _ = handle_http_conn(stream, app, api_key, force_sse, real_schema, dry_run, state)
+                .await;
         });
     }
 }
@@ -311,6 +334,7 @@ async fn handle_http_conn(
     api_key: Option<Arc<String>>,
     force_sse: bool,
     real_schema: bool,
+    dry_run: bool,
     state: Arc<Mutex<MockState>>,
 ) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -412,7 +436,7 @@ async fn handle_http_conn(
         }
     };
 
-    let Some(rpc_resp) = dispatch_rpc_async(app, req, real_schema, &state).await else {
+    let Some(rpc_resp) = dispatch_rpc_async(app, req, real_schema, dry_run, &state).await else {
         let resp = "HTTP/1.1 202 Accepted\r\nMcp-Session-Id: mock-session-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         writer.write_all(resp.as_bytes()).await?;
         return Ok(());
@@ -477,10 +501,39 @@ fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Path to input document inside workspace" }
+                            "path": { "type": "string", "description": "Path to input document inside workspace" },
+                            "format": {
+                                "type": "string",
+                                "enum": ["json", "csv", "markdown"],
+                                "description": "Output table format"
+                            }
                         },
                         "required": ["path"]
-                    }
+                    },
+                    "annotations": { "readOnlyHint": true, "destructiveHint": false }
+                },
+                {
+                    "name": "redact_region",
+                    "description": "Permanently redact a rectangular region on a PDF page and write the redacted output.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Path to input PDF inside workspace" },
+                            "output": { "type": "string", "description": "Path to redacted output PDF" },
+                            "page": { "type": "integer", "description": "1-based page number to redact" },
+                            "x": { "type": "number", "description": "Left coordinate in points" },
+                            "y": { "type": "number", "description": "Top coordinate in points" },
+                            "width": { "type": "number", "description": "Region width in points" },
+                            "height": { "type": "number", "description": "Region height in points" },
+                            "reason": {
+                                "type": "string",
+                                "enum": ["pii", "financial", "confidential", "legal"],
+                                "description": "Compliance classification for redaction"
+                            }
+                        },
+                        "required": ["path", "output", "page", "x", "y", "width", "height"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": true }
                 }
             ]),
             AppKind::Grid => json!([
@@ -490,7 +543,12 @@ fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "output": { "type": "string" },
+                            "output": { "type": "string", "description": "Output CSV file path" },
+                            "currency": {
+                                "type": "string",
+                                "enum": ["VND", "USD", "EUR"],
+                                "description": "Optional currency code"
+                            },
                             "rows": {
                                 "type": "array",
                                 "items": {
@@ -505,7 +563,8 @@ fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
                             }
                         },
                         "required": ["output", "rows"]
-                    }
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false }
                 },
                 {
                     "name": "read_sheet",
@@ -513,10 +572,49 @@ fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string" }
+                            "path": { "type": "string", "description": "Path to CSV spreadsheet" },
+                            "format": {
+                                "type": "string",
+                                "enum": ["raw", "rows"],
+                                "description": "Output representation mode"
+                            }
                         },
                         "required": ["path"]
-                    }
+                    },
+                    "annotations": { "readOnlyHint": true, "destructiveHint": false }
+                },
+                {
+                    "name": "write_range",
+                    "description": "Write a 2D values array to an A1 cell range in a GridCraft workbook.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "doc": { "type": "string", "description": "Workbook handle ID" },
+                            "sheet": { "type": "string", "description": "Target worksheet name" },
+                            "range": { "type": "string", "description": "A1 notation range (e.g. A1:C4)" },
+                            "values": { "type": "array", "description": "2D array of row values" },
+                            "value_input_option": {
+                                "type": "string",
+                                "enum": ["raw", "user_entered"],
+                                "description": "How input strings and formulas are parsed"
+                            }
+                        },
+                        "required": ["range", "values"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false }
+                },
+                {
+                    "name": "delete_sheet",
+                    "description": "Permanently delete a worksheet from a GridCraft workbook.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "doc": { "type": "string", "description": "Workbook handle ID" },
+                            "sheet": { "type": "string", "description": "Name of worksheet to delete" }
+                        },
+                        "required": ["sheet"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": true }
                 }
             ]),
             AppKind::Word => json!([
@@ -526,13 +624,72 @@ fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "output": { "type": "string" },
-                            "title": { "type": "string" },
-                            "summary": { "type": "string" },
-                            "table_path": { "type": "string" }
+                            "output": { "type": "string", "description": "Output report file path" },
+                            "title": { "type": "string", "description": "Report title" },
+                            "summary": { "type": "string", "description": "Executive summary body" },
+                            "table_path": { "type": "string", "description": "Path to CSV table to embed" },
+                            "format": {
+                                "type": "string",
+                                "enum": ["markdown", "html"],
+                                "description": "Output document format"
+                            }
                         },
                         "required": ["output", "title", "summary", "table_path"]
-                    }
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false }
+                },
+                {
+                    "name": "insert_table",
+                    "description": "Insert a formatted Markdown table into a Word document output.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "output": { "type": "string", "description": "Output document path" },
+                            "headers": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Column header labels"
+                            },
+                            "rows": {
+                                "type": "array",
+                                "items": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                },
+                                "description": "Table body rows"
+                            },
+                            "alignment": {
+                                "type": "string",
+                                "enum": ["left", "center", "right"],
+                                "description": "Column text alignment"
+                            }
+                        },
+                        "required": ["output", "headers", "rows"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false }
+                },
+                {
+                    "name": "export_pdf",
+                    "description": "Export a Word document to PDF format with configurable page setup.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Input Word document path" },
+                            "output": { "type": "string", "description": "Output PDF path" },
+                            "page_size": {
+                                "type": "string",
+                                "enum": ["A4", "Letter", "A3"],
+                                "description": "Target PDF page size"
+                            },
+                            "orientation": {
+                                "type": "string",
+                                "enum": ["portrait", "landscape"],
+                                "description": "Page orientation"
+                            }
+                        },
+                        "required": ["path", "output"]
+                    },
+                    "annotations": { "readOnlyHint": false, "destructiveHint": false }
                 }
             ]),
             AppKind::Mail => json!([
@@ -647,9 +804,157 @@ fn tools_for_app(app: AppKind, real_schema: bool) -> Value {
         && let Some(arr) = list.as_array_mut()
         && let Some(extra) = extended::real_artcraft_schema_tools(app)
     {
-        arr.extend(extra);
+        for tool in extra {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !arr
+                .iter()
+                .any(|existing| existing.get("name").and_then(|v| v.as_str()) == Some(name))
+            {
+                arr.push(tool);
+            }
+        }
     }
     list
+}
+
+fn handle_dry_run_tool_call(
+    app: AppKind,
+    real_schema: bool,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let tools = tools_for_app(app, real_schema);
+    let Some(tool) = tools
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name)))
+    else {
+        return Err(format!("unknown tool `{name}` for app `{}`", app.as_str()));
+    };
+
+    let schema = tool.get("inputSchema").unwrap_or(&Value::Null);
+    validate_json_schema(schema, args, "", name)?;
+
+    Ok(json!({
+        "dry_run": true,
+        "app": app.as_str(),
+        "tool": name,
+        "validated": true,
+        "arguments": args
+    }))
+}
+
+fn json_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn matches_json_type(expected: &str, val: &Value) -> bool {
+    match expected {
+        "string" => val.is_string(),
+        "integer" => val.is_i64() || val.is_u64(),
+        "number" => val.is_number(),
+        "boolean" => val.is_boolean(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "null" => val.is_null(),
+        _ => true,
+    }
+}
+
+fn validate_json_schema(
+    schema: &Value,
+    val: &Value,
+    path: &str,
+    tool_name: &str,
+) -> Result<(), String> {
+    if schema.is_null() {
+        return Ok(());
+    }
+    let display_path = if path.is_empty() { "arguments" } else { path };
+
+    if let Some(expected_type) = schema.get("type") {
+        let type_ok = match expected_type {
+            Value::String(s) => matches_json_type(s, val),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|t| t.as_str())
+                .any(|t| matches_json_type(t, val)),
+            _ => true,
+        };
+        if !type_ok {
+            return Err(format!(
+                "invalid type for `{display_path}` in tool `{tool_name}`: expected {expected_type}, got {}",
+                json_type_name(val)
+            ));
+        }
+    }
+
+    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array())
+        && !allowed.contains(val)
+    {
+        let opts: Vec<String> = allowed.iter().map(|v| v.to_string()).collect();
+        return Err(format!(
+            "invalid enum value for `{display_path}` in tool `{tool_name}`: {val} is not one of [{}]",
+            opts.join(", ")
+        ));
+    }
+
+    if let Some(obj) = val.as_object() {
+        if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
+            for req in required.iter().filter_map(|v| v.as_str()) {
+                let missing = match obj.get(req) {
+                    None => true,
+                    Some(Value::Null) => true,
+                    Some(_) => false,
+                };
+                if missing {
+                    let field_path = if path.is_empty() {
+                        req.to_string()
+                    } else {
+                        format!("{path}.{req}")
+                    };
+                    return Err(format!(
+                        "missing required parameter `{field_path}` for tool `{tool_name}`"
+                    ));
+                }
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(prop_schema) = props.get(k) {
+                    let next_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    validate_json_schema(prop_schema, v, &next_path, tool_name)?;
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = val.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for (idx, item) in arr.iter().enumerate() {
+            let next_path = format!("{display_path}[{idx}]");
+            validate_json_schema(item_schema, item, &next_path, tool_name)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn handle_tool_call(
@@ -690,6 +995,36 @@ fn handle_tool_call(
                 }
             }
             Ok(json!({ "source": path, "rows": rows }))
+        }
+        (AppKind::Pdf, "redact_region") => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `path` argument".to_string())?;
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `output` argument".to_string())?;
+            let page = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1);
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("confidential");
+
+            let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+            if let Some(parent) = Path::new(output).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create parent dir: {e}"))?;
+            }
+            fs::write(output, &bytes).map_err(|e| format!("failed to write `{output}`: {e}"))?;
+            Ok(json!({
+                "output": output,
+                "page": page,
+                "redacted": true,
+                "reason": reason
+            }))
         }
         (AppKind::Grid, "write_sheet") => {
             let output = args
@@ -736,6 +1071,19 @@ fn handle_tool_call(
                 fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
             Ok(json!({ "path": path, "content": content }))
         }
+        (AppKind::Grid, "delete_sheet") => {
+            let sheet = args
+                .get("sheet")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `sheet` argument".to_string())?;
+            let doc_id = args.get("doc").and_then(|v| v.as_str()).unwrap_or("grid-1");
+            if let Some(doc) = state.docs.get_mut(doc_id)
+                && let Some(sheets) = doc.get_mut("sheets").and_then(|v| v.as_array_mut())
+            {
+                sheets.retain(|s| s.as_str() != Some(sheet));
+            }
+            Ok(json!({ "deleted": true, "doc": doc_id, "sheet": sheet }))
+        }
         (AppKind::Word, "write_report") => {
             let output = args
                 .get("output")
@@ -781,6 +1129,91 @@ fn handle_tool_call(
 
             fs::write(output, &md).map_err(|e| format!("failed to write `{output}`: {e}"))?;
             Ok(json!({ "output": output, "bytes": md.len() }))
+        }
+        (AppKind::Word, "insert_table") => {
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `output` argument".to_string())?;
+            let headers = args
+                .get("headers")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing `headers` array".to_string())?;
+            let rows = args
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing `rows` array".to_string())?;
+            let align = match args.get("alignment").and_then(|v| v.as_str()) {
+                Some("center") => ":---:",
+                Some("right") => "---:",
+                _ => "---",
+            };
+
+            if let Some(parent) = Path::new(output).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create parent dir: {e}"))?;
+            }
+
+            let hdr_strs: Vec<String> = headers
+                .iter()
+                .map(|h| h.as_str().unwrap_or("").to_string())
+                .collect();
+            let mut md = format!("| {} |\n", hdr_strs.join(" | "));
+            let seps: Vec<&str> = vec![align; hdr_strs.len().max(1)];
+            md.push_str(&format!("| {} |\n", seps.join(" | ")));
+            for row in rows {
+                if let Some(cells) = row.as_array() {
+                    let strs: Vec<String> = cells
+                        .iter()
+                        .map(|c| c.as_str().unwrap_or("").to_string())
+                        .collect();
+                    md.push_str(&format!("| {} |\n", strs.join(" | ")));
+                }
+            }
+            fs::write(output, &md).map_err(|e| format!("failed to write `{output}`: {e}"))?;
+            Ok(json!({
+                "output": output,
+                "columns": hdr_strs.len(),
+                "rows": rows.len()
+            }))
+        }
+        (AppKind::Word, "export_pdf") => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `path` argument".to_string())?;
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `output` argument".to_string())?;
+            let page_size = args
+                .get("page_size")
+                .and_then(|v| v.as_str())
+                .unwrap_or("A4");
+            let orientation = args
+                .get("orientation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("portrait");
+
+            let _src = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+            if let Some(parent) = Path::new(output).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create parent dir: {e}"))?;
+            }
+            let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+            fs::write(output, pdf_bytes)
+                .map_err(|e| format!("failed to write `{output}`: {e}"))?;
+            Ok(json!({
+                "output": output,
+                "source": path,
+                "page_size": page_size,
+                "orientation": orientation,
+                "bytes": pdf_bytes.len()
+            }))
         }
         (AppKind::Mail, "read_inbox") => Ok(json!({
             "messages": load_mock_inbox()
@@ -962,4 +1395,172 @@ fn load_mock_inbox() -> Vec<Value> {
             "attachments": []
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_returns_empty_object() {
+        let mut state = MockState::default();
+        let req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(7)),
+            method: "ping".to_string(),
+            params: json!({}),
+        };
+        let resp = dispatch_rpc_with_guard(AppKind::Word, req, false, false, false, &mut state)
+            .expect("response");
+        assert_eq!(resp["id"], json!(7));
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn dry_run_validates_schema_and_rejects_mismatches() {
+        let mut state = MockState::default();
+
+        // 1. Valid call returns dry_run payload and never touches nonexistent path
+        let ok_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "redact_region",
+                "arguments": {
+                    "path": "/definitely/missing/input.pdf",
+                    "output": "/definitely/missing/out.pdf",
+                    "page": 2,
+                    "x": 10.5,
+                    "y": 20.0,
+                    "width": 100,
+                    "height": 40,
+                    "reason": "pii"
+                }
+            }),
+        };
+        let ok_resp =
+            dispatch_rpc_with_guard(AppKind::Pdf, ok_req, false, true, false, &mut state).unwrap();
+        assert_eq!(ok_resp["result"]["isError"], json!(false));
+        let sc = &ok_resp["result"]["structuredContent"];
+        assert_eq!(sc["dry_run"], json!(true));
+        assert_eq!(sc["app"], json!("pdf"));
+        assert_eq!(sc["tool"], json!("redact_region"));
+        assert_eq!(sc["validated"], json!(true));
+
+        // 2. Missing required parameter
+        let missing_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "redact_region",
+                "arguments": { "path": "a.pdf", "output": "b.pdf" }
+            }),
+        };
+        let missing_resp =
+            dispatch_rpc_with_guard(AppKind::Pdf, missing_req, false, true, false, &mut state)
+                .unwrap();
+        assert_eq!(missing_resp["result"]["isError"], json!(true));
+        assert!(
+            missing_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing required parameter")
+        );
+
+        // 3. Wrong JSON type (float passed for integer `page`)
+        let type_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(3)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "redact_region",
+                "arguments": {
+                    "path": "a.pdf",
+                    "output": "b.pdf",
+                    "page": 1.5,
+                    "x": 0,
+                    "y": 0,
+                    "width": 10,
+                    "height": 10
+                }
+            }),
+        };
+        let type_resp =
+            dispatch_rpc_with_guard(AppKind::Pdf, type_req, false, true, false, &mut state)
+                .unwrap();
+        assert_eq!(type_resp["result"]["isError"], json!(true));
+        assert!(
+            type_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("invalid type")
+        );
+
+        // 4. Invalid enum value
+        let enum_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(4)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "redact_region",
+                "arguments": {
+                    "path": "a.pdf",
+                    "output": "b.pdf",
+                    "page": 1,
+                    "x": 0,
+                    "y": 0,
+                    "width": 10,
+                    "height": 10,
+                    "reason": "not_a_reason"
+                }
+            }),
+        };
+        let enum_resp =
+            dispatch_rpc_with_guard(AppKind::Pdf, enum_req, false, true, false, &mut state)
+                .unwrap();
+        assert_eq!(enum_resp["result"]["isError"], json!(true));
+        assert!(
+            enum_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("invalid enum value")
+        );
+    }
+
+    #[test]
+    fn enriched_tools_cover_requested_tools_enums_and_annotations() {
+        let check = |app: AppKind, expected: &[&str]| {
+            let tools = tools_for_app(app, true);
+            let arr = tools.as_array().unwrap();
+            let mut names = std::collections::HashSet::new();
+            for t in arr {
+                let name = t["name"].as_str().unwrap();
+                assert!(names.insert(name.to_string()), "duplicate tool {name}");
+                assert!(
+                    t["annotations"].is_object(),
+                    "tool {name} missing annotations"
+                );
+            }
+            for exp in expected {
+                assert!(names.contains(*exp), "missing tool {exp} in {app:?}");
+            }
+        };
+
+        check(AppKind::Word, &["write_report", "insert_table", "export_pdf"]);
+        check(
+            AppKind::Grid,
+            &["write_sheet", "read_sheet", "write_range", "delete_sheet"],
+        );
+        check(
+            AppKind::Deck,
+            &["create_deck", "read_deck", "add_slide", "export_outline"],
+        );
+        check(
+            AppKind::Cad,
+            &["check_drawing_standards", "draw_polyline", "delete_layer"],
+        );
+        check(AppKind::Pdf, &["extract_tables", "redact_region"]);
+    }
 }

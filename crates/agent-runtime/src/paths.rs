@@ -60,6 +60,9 @@ pub fn default_mcp_servers(apps_dir: &Path) -> BTreeMap<String, McpServerConfig>
                 &workspaces_dir,
                 &workspaces_dir,
             );
+            if args.is_empty() {
+                continue;
+            }
             let mut cfg = McpServerConfig::stdio(resolved.to_string_lossy().to_string(), args);
             if let Some(secs) = crate::roles::app_call_timeout_secs(app) {
                 cfg.call_timeout_secs = Some(secs);

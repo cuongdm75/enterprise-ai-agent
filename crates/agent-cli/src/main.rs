@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agent_flows::{FlowStore, compile_graph};
@@ -10,9 +10,9 @@ use agent_llm::ScriptedProvider;
 use agent_mcp::McpSupervisor;
 use agent_runtime::{
     AgentRuntime, KeychainSecretResolver, NoopEventSink, ProviderPurpose, SkillStore,
-    build_provider, default_agent_rules, default_mcp_servers, load_agent_rules, load_config,
-    match_skills_for_prompt, ping_llm, purpose_for_flow, resolve_data_dir, resolve_mock_craft_mcp,
-    save_config,
+    build_gateway, build_provider, default_agent_rules, default_mcp_servers, load_agent_rules,
+    load_config, match_skills_for_prompt, ping_llm, purpose_for_flow, resolve_data_dir,
+    resolve_mock_craft_mcp, save_config,
 };
 use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, Role, StartSwarmInput};
@@ -129,12 +129,40 @@ enum Commands {
         #[arg(long, value_enum, default_value = "ollama")]
         llm: LlmMode,
     },
+    /// Discover MCP tools from configured servers and build tools_index.bin
+    SyncTools {
+        #[arg(long = "server")]
+        servers: Vec<String>,
+        #[arg(long, help = "Path to apps.toml / config.toml declaring MCP servers")]
+        config: Option<PathBuf>,
+        #[arg(long, help = "Path to tool_overrides.toml metadata patch file")]
+        overrides: Option<PathBuf>,
+        #[arg(long, help = "Custom output path for tools_index.bin")]
+        output: Option<PathBuf>,
+    },
+    /// Inspect hybrid tool routing scores, matched terms, and domain overlap warnings
+    DiagnoseRouting {
+        prompt: String,
+        #[arg(long, default_value_t = 15)]
+        top_k: usize,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        index: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum LlmCmd {
-    /// Ping configured LLM provider (Ollama Cloud or local)
+    /// Ping configured LLM provider (Ollama Cloud, Gateway, or local)
     Ping,
+    /// Inspect configured LLM gateway routes, fallback order, and pricing
+    Routes {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -206,6 +234,17 @@ enum McpCmd {
     List,
     /// Test connection and list tools for an MCP server
     Test { server: String },
+    /// Sync MCP tools into tools_index.bin for dynamic hybrid routing
+    SyncTools {
+        #[arg(long = "server")]
+        servers: Vec<String>,
+        #[arg(long, help = "Path to apps.toml / config.toml declaring MCP servers")]
+        config: Option<PathBuf>,
+        #[arg(long, help = "Path to tool_overrides.toml metadata patch file")]
+        overrides: Option<PathBuf>,
+        #[arg(long, help = "Custom output path for tools_index.bin")]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -246,6 +285,14 @@ enum SwarmCmd {
 enum LlmMode {
     Scripted,
     Ollama,
+    Openai,
+    #[value(alias = "claude")]
+    Anthropic,
+    #[value(alias = "google")]
+    Gemini,
+    #[value(alias = "local_bridge")]
+    LocalBridge,
+    Gateway,
 }
 
 impl LlmMode {
@@ -253,6 +300,11 @@ impl LlmMode {
         match self {
             Self::Scripted => "scripted",
             Self::Ollama => "ollama",
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::LocalBridge => "local_bridge",
+            Self::Gateway => "gateway",
         }
     }
 }
@@ -284,6 +336,7 @@ async fn main() -> Result<()> {
         Commands::Init => cmd_init(&paths),
         Commands::Llm { sub } => match sub {
             LlmCmd::Ping => cmd_llm_ping(&paths).await,
+            LlmCmd::Routes { json } => cmd_llm_routes(&paths, json),
         },
         Commands::Knowledge { sub } => match sub {
             KnowledgeCmd::Index { dir } => cmd_kb_index(&paths, &dir),
@@ -332,6 +385,21 @@ async fn main() -> Result<()> {
         Commands::Mcp { sub } => match sub {
             McpCmd::List => cmd_mcp_list(&paths),
             McpCmd::Test { server } => cmd_mcp_test(&paths, &server).await,
+            McpCmd::SyncTools {
+                servers,
+                config,
+                overrides,
+                output,
+            } => {
+                cmd_sync_tools(
+                    &paths,
+                    &servers,
+                    config.as_deref(),
+                    overrides.as_deref(),
+                    output.as_deref(),
+                )
+                .await
+            }
         },
         Commands::Pause { job_id } => cmd_pause(&paths, &job_id),
         Commands::Resume { job_id } => cmd_resume(&paths, &job_id).await,
@@ -368,6 +436,28 @@ async fn main() -> Result<()> {
         Commands::Chat { prompt, input, llm } => {
             cmd_chat(&paths, &prompt, input.as_deref(), llm).await
         }
+        Commands::SyncTools {
+            servers,
+            config,
+            overrides,
+            output,
+        } => {
+            cmd_sync_tools(
+                &paths,
+                &servers,
+                config.as_deref(),
+                overrides.as_deref(),
+                output.as_deref(),
+            )
+            .await
+        }
+        Commands::DiagnoseRouting {
+            prompt,
+            top_k,
+            domain,
+            index,
+            json,
+        } => cmd_diagnose_routing(&paths, &prompt, top_k, domain.as_deref(), index.as_deref(), json),
     }
 }
 
@@ -392,6 +482,81 @@ async fn cmd_llm_ping(paths: &DataPaths) -> Result<()> {
     let res = ping_llm(&cfg).await?;
     println!("Model: {}", res.model);
     println!("Reply: {}", res.reply);
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LlmRoutesReport {
+    gateway_enabled: bool,
+    primary_route: Option<String>,
+    fallback_routes: Vec<String>,
+    fallback_on_context_length: bool,
+    routes: Vec<llm_gateway::RouteSummary>,
+}
+
+fn cmd_llm_routes(paths: &DataPaths, json: bool) -> Result<()> {
+    let cfg = load_config(paths)?;
+    let gateway = build_gateway(&cfg)?;
+    let routes = gateway.describe_routes();
+    let primary_route = routes.iter().find(|r| r.is_primary).map(|r| r.id.clone());
+    let fallback_routes: Vec<String> = routes
+        .iter()
+        .filter(|r| !r.is_primary && r.enabled)
+        .map(|r| r.id.clone())
+        .collect();
+
+    if json {
+        let report = LlmRoutesReport {
+            gateway_enabled: cfg.gateway.enabled,
+            primary_route,
+            fallback_routes,
+            fallback_on_context_length: cfg.gateway.fallback_on_context_length,
+            routes,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!(
+        "Gateway enabled: {} | Fallback on context length: {}",
+        cfg.gateway.enabled, cfg.gateway.fallback_on_context_length
+    );
+    println!(
+        "Primary route:   {}",
+        primary_route.as_deref().unwrap_or("(none)")
+    );
+    println!(
+        "Fallback routes: {}",
+        if fallback_routes.is_empty() {
+            "(none)".to_string()
+        } else {
+            fallback_routes.join(" -> ")
+        }
+    );
+    println!("\nRoutes ({}):", routes.len());
+    for r in &routes {
+        let role = if r.is_primary {
+            "primary"
+        } else if r.enabled {
+            "fallback"
+        } else {
+            "disabled"
+        };
+        let cache = r
+            .cache_read_per_million_usd
+            .map(|c| format!(", cache=${c:.3}/1M"))
+            .unwrap_or_default();
+        println!(
+            "  - {} [{}] provider={} model={} pricing=(in=${:.3}/1M, out=${:.3}/1M{})",
+            r.id,
+            role,
+            r.kind,
+            r.model,
+            r.input_per_million_usd,
+            r.output_per_million_usd,
+            cache
+        );
+    }
     Ok(())
 }
 
@@ -463,9 +628,15 @@ async fn cmd_run(
         .list_skills()
         .map(|all| match_skills_for_prompt(&user_prompt, &all, &[], 3))
         .unwrap_or_default();
-    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg)
+    let mut harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg)
         .with_user_rules(rules)
         .with_active_skills(skills);
+    if let Some(reg) = load_optional_tool_registry(paths) {
+        harness = harness.with_tool_registry(reg);
+    }
+    if let Some(sub) = load_optional_subtool_index(paths) {
+        harness = harness.with_subtool_index(sub);
+    }
     let job = harness.create_job(CreateJobRequest {
         title: flow.name.clone(),
         source: "cli".to_string(),
@@ -652,9 +823,15 @@ async fn cmd_approve(
         .list_skills()
         .map(|all| match_skills_for_prompt(&job_snapshot.title, &all, &[], 3))
         .unwrap_or_default();
-    let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg)
+    let mut harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths.clone(), &cfg)
         .with_user_rules(rules)
         .with_active_skills(skills);
+    if let Some(reg) = load_optional_tool_registry(paths) {
+        harness = harness.with_tool_registry(reg);
+    }
+    if let Some(sub) = load_optional_subtool_index(paths) {
+        harness = harness.with_subtool_index(sub);
+    }
     let res = harness.approve_job(job_id, note, flow.as_ref()).await?;
     mcp.shutdown_all().await;
     println!("Job {} -> {}", res.id, res.status.as_str());
@@ -1118,6 +1295,340 @@ async fn cmd_mcp_test(paths: &DataPaths, server: &str) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_sync_tools(
+    paths: &DataPaths,
+    servers: &[String],
+    config: Option<&Path>,
+    overrides: Option<&Path>,
+    output: Option<&Path>,
+) -> Result<()> {
+    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let filter = if servers.is_empty() {
+        None
+    } else {
+        Some(servers)
+    };
+    let report = rt
+        .sync_tools_with_options(filter, config, overrides, output)
+        .await?;
+    rt.mcp_arc().shutdown_all().await;
+
+    if report.servers_synced.is_empty() {
+        println!("Synced servers: (none)");
+    } else {
+        let details: Vec<String> = report
+            .server_counts
+            .iter()
+            .map(|(srv, count)| format!("{srv} ({count})"))
+            .collect();
+        println!(
+            "Synced servers ({}): {}",
+            report.servers_synced.len(),
+            details.join(", ")
+        );
+    }
+    for (srv, err) in &report.failed_servers {
+        println!("Failed server `{srv}`: {err}");
+    }
+    println!("Tool count: {}", report.total_tools);
+    println!("Overrides applied: {}", report.overrides_applied);
+    println!(
+        "Embedding dim: {} (embedder: {})",
+        report.embedding_dim, report.embedder_id
+    );
+    println!(
+        "Index file: {} ({} bytes)",
+        report.index_path.display(),
+        report.index_size_bytes
+    );
+    println!("Subtools count: {}", report.subtool_count);
+    if let Some(ref sub_path) = report.subtools_index_path {
+        let sub_size = std::fs::metadata(sub_path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "Subtools index file: {} ({} bytes)",
+            sub_path.display(),
+            sub_size
+        );
+    }
+    Ok(())
+}
+
+fn format_diagnose_routing_output(
+    paths: &DataPaths,
+    prompt: &str,
+    top_k: usize,
+    domain: Option<&str>,
+    index: Option<&Path>,
+    json: bool,
+) -> Result<String> {
+    let index_path = index
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.tools_index_path.clone());
+    if !index_path.is_file() {
+        bail!(
+            "tool index not found at {}. Run `eaa sync-tools` (or `eaa sync-tools --config <apps.toml>`) first.",
+            index_path.display()
+        );
+    }
+
+    let registry = mcp_router::ToolRegistry::load_bincode(&index_path).with_context(|| {
+        format!(
+            "failed to load tool index at {} (try re-running `eaa sync-tools`)",
+            index_path.display()
+        )
+    })?;
+
+    let parsed_domain = match domain {
+        Some(raw) => {
+            let parsed = mcp_router::AppDomain::parse_alias(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown app domain `{raw}` (expected e.g. word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note)"
+                )
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let retriever = mcp_router::HybridRetriever::with_default_embedder(Arc::new(registry));
+    let mut report = mcp_router::diagnose_routing(&retriever, prompt, parsed_domain, top_k)?;
+
+    let hybrid_report = if paths.db_path.is_file() {
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).with_context(|| {
+            format!(
+                "failed to open state database at {} for hybrid routing telemetry",
+                paths.db_path.display()
+            )
+        })?;
+        build_hybrid_routing_report(&storage)?
+    } else {
+        mcp_router::HybridRoutingReport::from_rows(Vec::new(), Vec::new())
+    };
+    report = report.with_hybrid_report(hybrid_report);
+
+    let subtools_dir = index
+        .map(|p| p.with_file_name("subtools"))
+        .unwrap_or_else(|| paths.subtools_dir());
+    let subtools_path = index
+        .map(|p| p.with_file_name("subtools_index.bin"))
+        .unwrap_or_else(|| paths.subtools_index_path());
+    let subtool_report = load_diagnose_subtool_index(&subtools_dir, &subtools_path)?
+        .map(|sub_index| mcp_router::diagnose_subtools(&sub_index, prompt, parsed_domain, top_k));
+
+    if json {
+        let mut val = serde_json::to_value(&report)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "subtools".to_string(),
+                serde_json::to_value(&subtool_report)?,
+            );
+        }
+        Ok(format!("{}\n", serde_json::to_string_pretty(&val)?))
+    } else {
+        let mut out = mcp_router::format_diagnostic_table(&report);
+        if let Some(ref sub_report) = subtool_report {
+            out.push('\n');
+            out.push_str(&mcp_router::format_subtool_diagnostic_table(sub_report));
+        } else {
+            out.push_str(&format!(
+                "\nTier-2 Subtools: (index not found at {} or {}; run `eaa sync-tools` to build it)\n",
+                subtools_dir.display(),
+                subtools_path.display()
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn load_diagnose_subtool_index(
+    subtools_dir: &Path,
+    subtools_path: &Path,
+) -> Result<Option<mcp_router::SubtoolIndex>> {
+    if subtools_dir.join("manifest.bin").is_file() {
+        match mcp_router::SubtoolIndex::load_sharded(subtools_dir) {
+            Ok(idx) => return Ok(Some(idx)),
+            Err(err) if subtools_path.is_file() => {
+                eprintln!(
+                    "Warning: failed to load sharded subtools at {}: {err}; falling back to {}",
+                    subtools_dir.display(),
+                    subtools_path.display()
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to load sharded subtool index at {} (try re-running `eaa sync-tools`)",
+                        subtools_dir.display()
+                    )
+                });
+            }
+        }
+    }
+    if subtools_path.is_file() {
+        let idx = mcp_router::SubtoolIndex::load_bincode(subtools_path).with_context(|| {
+            format!(
+                "failed to load subtool index at {} (try re-running `eaa sync-tools`)",
+                subtools_path.display()
+            )
+        })?;
+        return Ok(Some(idx));
+    }
+    Ok(None)
+}
+
+fn build_hybrid_routing_report(storage: &Storage) -> Result<mcp_router::HybridRoutingReport> {
+    let installed_apps = storage.list_installed_apps(None)?;
+    let app_commands = storage.list_app_commands(None)?;
+    let app_mcp_tools = storage.list_app_mcp_tools(None)?;
+    let telemetry_aggs = storage.aggregate_routing_telemetry(None, None)?;
+
+    let mut cli_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for cmd in app_commands {
+        *cli_counts.entry(cmd.app_name).or_insert(0) += 1;
+    }
+
+    let mut mcp_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for tool in app_mcp_tools {
+        *mcp_counts.entry(tool.app_name).or_insert(0) += 1;
+    }
+
+    let apps: Vec<mcp_router::AppStatusDiagnostic> = installed_apps
+        .into_iter()
+        .map(|app| {
+            let cli_commands = cli_counts.get(&app.app_name).copied().unwrap_or(0);
+            let mcp_tools = mcp_counts.get(&app.app_name).copied().unwrap_or(0);
+            mcp_router::AppStatusDiagnostic {
+                app_name: app.app_name,
+                domain_scope: app.domain,
+                status: app.status.as_str().to_string(),
+                batch_transport: app.batch_transport,
+                cli_commands,
+                mcp_tools,
+            }
+        })
+        .collect();
+
+    #[derive(Default)]
+    struct DomainAccum {
+        cli_calls: u64,
+        mcp_calls: u64,
+        fallback_calls: u64,
+        total_calls: u64,
+        weighted_latency_ms: f64,
+        est_tokens_saved: u64,
+    }
+
+    let mut by_domain: std::collections::BTreeMap<String, DomainAccum> =
+        std::collections::BTreeMap::new();
+    for agg in telemetry_aggs {
+        let calls = u64::try_from(agg.total_calls.max(0)).unwrap_or(0);
+        let fallback = u64::try_from(agg.fallback_calls.max(0)).unwrap_or(0);
+        let tokens_saved = u64::try_from(agg.total_est_tokens_saved.max(0)).unwrap_or(0);
+        let entry = by_domain.entry(agg.domain_scope).or_default();
+        let mode = agg.execution_mode.trim().to_ascii_lowercase();
+        if mode.starts_with("cli") || mode == "hybrid" {
+            entry.cli_calls = entry.cli_calls.saturating_add(calls);
+        } else {
+            entry.mcp_calls = entry.mcp_calls.saturating_add(calls);
+        }
+        entry.fallback_calls = entry.fallback_calls.saturating_add(fallback);
+        entry.total_calls = entry.total_calls.saturating_add(calls);
+        entry.weighted_latency_ms += agg.avg_latency_ms * (calls as f64);
+        entry.est_tokens_saved = entry.est_tokens_saved.saturating_add(tokens_saved);
+    }
+
+    let domains: Vec<mcp_router::DomainRoutingTelemetryRow> = by_domain
+        .into_iter()
+        .map(|(domain_scope, acc)| {
+            let exec_total = acc.cli_calls.saturating_add(acc.mcp_calls);
+            let cli_ratio = if exec_total == 0 {
+                0.0
+            } else {
+                acc.cli_calls as f64 / exec_total as f64
+            };
+            let avg_latency_ms = if acc.total_calls == 0 {
+                0.0
+            } else {
+                acc.weighted_latency_ms / (acc.total_calls as f64)
+            };
+            mcp_router::DomainRoutingTelemetryRow {
+                domain_scope,
+                cli_calls: acc.cli_calls,
+                mcp_calls: acc.mcp_calls,
+                fallback_calls: acc.fallback_calls,
+                cli_ratio,
+                avg_latency_ms,
+                est_tokens_saved: acc.est_tokens_saved,
+            }
+        })
+        .collect();
+
+    Ok(mcp_router::HybridRoutingReport::from_rows(apps, domains))
+}
+
+fn cmd_diagnose_routing(
+    paths: &DataPaths,
+    prompt: &str,
+    top_k: usize,
+    domain: Option<&str>,
+    index: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let rendered = format_diagnose_routing_output(paths, prompt, top_k, domain, index, json)?;
+    print!("{rendered}");
+    Ok(())
+}
+
+fn load_optional_tool_registry(paths: &DataPaths) -> Option<Arc<RwLock<mcp_router::ToolRegistry>>> {
+    if !paths.tools_index_path.is_file() {
+        return None;
+    }
+    match mcp_router::ToolRegistry::load_bincode(&paths.tools_index_path) {
+        Ok(reg) if !reg.is_empty() => Some(Arc::new(RwLock::new(reg))),
+        Ok(_) => None,
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to load {}: {err}",
+                paths.tools_index_path.display()
+            );
+            None
+        }
+    }
+}
+
+fn load_optional_subtool_index(paths: &DataPaths) -> Option<Arc<RwLock<mcp_router::SubtoolIndex>>> {
+    let subtools_dir = paths.subtools_dir();
+    if subtools_dir.join("manifest.bin").is_file() {
+        match mcp_router::SubtoolIndex::load_sharded(&subtools_dir) {
+            Ok(idx) if !idx.is_empty() => return Some(Arc::new(RwLock::new(idx))),
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "Warning: failed to load sharded subtools {}: {err}",
+                    subtools_dir.display()
+                );
+            }
+        }
+    }
+    let subtools_path = paths.subtools_index_path();
+    if !subtools_path.is_file() {
+        return None;
+    }
+    match mcp_router::SubtoolIndex::load_bincode(&subtools_path) {
+        Ok(idx) if !idx.is_empty() => Some(Arc::new(RwLock::new(idx))),
+        Ok(_) => None,
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to load {}: {err}",
+                subtools_path.display()
+            );
+            None
+        }
+    }
+}
+
 fn cmd_pause(paths: &DataPaths, job_id: &str) -> Result<()> {
     let rt = AgentRuntime::open(Some(paths.root.clone()))?;
     let job = rt.pause(job_id)?;
@@ -1349,4 +1860,416 @@ fn cmd_swarm_show(paths: &DataPaths, swarm_id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_sync_tools_top_level_and_mcp_subcommands() {
+        let top_all = Cli::try_parse_from(["eaa", "sync-tools"]).unwrap();
+        match top_all.command {
+            Commands::SyncTools {
+                servers,
+                config,
+                overrides,
+                output,
+            } => {
+                assert!(servers.is_empty());
+                assert!(config.is_none());
+                assert!(overrides.is_none());
+                assert!(output.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let top_filtered = Cli::try_parse_from([
+            "eaa",
+            "sync-tools",
+            "--server",
+            "cad",
+            "--server",
+            "grid",
+            "--config",
+            "samples/apps.example.toml",
+            "--overrides",
+            "samples/tool_overrides.example.toml",
+            "--output",
+            "custom_index.bin",
+        ])
+        .unwrap();
+        match top_filtered.command {
+            Commands::SyncTools {
+                servers,
+                config,
+                overrides,
+                output,
+            } => {
+                assert_eq!(servers, vec!["cad".to_string(), "grid".to_string()]);
+                assert_eq!(config, Some(PathBuf::from("samples/apps.example.toml")));
+                assert_eq!(
+                    overrides,
+                    Some(PathBuf::from("samples/tool_overrides.example.toml"))
+                );
+                assert_eq!(output, Some(PathBuf::from("custom_index.bin")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mcp_sub = Cli::try_parse_from([
+            "eaa",
+            "mcp",
+            "sync-tools",
+            "--server",
+            "word",
+            "--config",
+            "apps.toml",
+            "--overrides",
+            "overrides.toml",
+            "--output",
+            "out.bin",
+        ])
+        .unwrap();
+        match mcp_sub.command {
+            Commands::Mcp {
+                sub:
+                    McpCmd::SyncTools {
+                        servers,
+                        config,
+                        overrides,
+                        output,
+                    },
+            } => {
+                assert_eq!(servers, vec!["word".to_string()]);
+                assert_eq!(config, Some(PathBuf::from("apps.toml")));
+                assert_eq!(overrides, Some(PathBuf::from("overrides.toml")));
+                assert_eq!(output, Some(PathBuf::from("out.bin")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_diagnose_routing_with_defaults_and_flags() {
+        let default_diag =
+            Cli::try_parse_from(["eaa", "diagnose-routing", "chèn bảng vào báo cáo Word"]).unwrap();
+        match default_diag.command {
+            Commands::DiagnoseRouting {
+                prompt,
+                top_k,
+                domain,
+                index,
+                json,
+            } => {
+                assert_eq!(prompt, "chèn bảng vào báo cáo Word");
+                assert_eq!(top_k, 15);
+                assert!(domain.is_none());
+                assert!(index.is_none());
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let full_diag = Cli::try_parse_from([
+            "eaa",
+            "diagnose-routing",
+            "ghi bảng tính doanh thu",
+            "--top-k",
+            "10",
+            "--domain",
+            "grid",
+            "--index",
+            "tmp/tools_index.bin",
+            "--json",
+        ])
+        .unwrap();
+        match full_diag.command {
+            Commands::DiagnoseRouting {
+                prompt,
+                top_k,
+                domain,
+                index,
+                json,
+            } => {
+                assert_eq!(prompt, "ghi bảng tính doanh thu");
+                assert_eq!(top_k, 10);
+                assert_eq!(domain.as_deref(), Some("grid"));
+                assert_eq!(index, Some(PathBuf::from("tmp/tools_index.bin")));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_llm_routes_and_gateway_llm_modes() {
+        let routes_json = Cli::try_parse_from(["eaa", "llm", "routes", "--json"]).unwrap();
+        match routes_json.command {
+            Commands::Llm {
+                sub: LlmCmd::Routes { json },
+            } => assert!(json),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (flag, expected) in [
+            ("openai", "openai"),
+            ("anthropic", "anthropic"),
+            ("gemini", "gemini"),
+            ("local-bridge", "local_bridge"),
+            ("local_bridge", "local_bridge"),
+            ("gateway", "gateway"),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["eaa", "chat", "hello", "--llm", flag]).unwrap();
+            match parsed.command {
+                Commands::Chat { llm, .. } => assert_eq!(llm.as_str(), expected),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn diagnose_routing_output_includes_tier2_subtools_table_and_json() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let embedder = mcp_router::default_embedder();
+        let reg = mcp_router::ToolRegistry::bundled_craft_registry_for_servers(
+            &["photo"],
+            embedder.as_ref(),
+        )
+        .unwrap();
+        reg.save_bincode(&paths.tools_index_path).unwrap();
+
+        let subtools = mcp_router::bundled_craft_subtools_for_servers(&["photo"]).unwrap();
+        subtools.save_bincode(&paths.subtools_index_path()).unwrap();
+
+        let text = format_diagnose_routing_output(
+            &paths,
+            "gaussian blur portrait",
+            5,
+            Some("photo"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(text.contains("Subtools Query:"));
+        assert!(text.contains("Latency:") && text.contains("us"));
+        assert!(text.contains("photo__command_run"));
+
+        let json_out = format_diagnose_routing_output(
+            &paths,
+            "gaussian blur portrait",
+            5,
+            Some("photo"),
+            None,
+            true,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert!(parsed["rows"].is_array());
+        assert!(parsed["subtools"]["rows"].is_array());
+        assert!(!parsed["subtools"]["rows"].as_array().unwrap().is_empty());
+        assert!(parsed["subtools"]["latency_us"].as_u64().is_some());
+    }
+
+    #[test]
+    fn diagnose_routing_custom_index_prefers_sibling_sharded_subtools_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_paths = DataPaths::from_root(tmp.path().join("data"));
+        let custom_dir = tmp.path().join("custom");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let custom_index = custom_dir.join("tools_index.bin");
+
+        let embedder = mcp_router::default_embedder();
+        let reg = mcp_router::ToolRegistry::bundled_craft_registry_for_servers(
+            &["word", "photo"],
+            embedder.as_ref(),
+        )
+        .unwrap();
+        reg.save_bincode(&custom_index).unwrap();
+
+        // Put `word` in monolithic subtools_index.bin and `photo` in sibling subtools/ shards.
+        // diagnose-routing --index <custom_index> must prefer sibling subtools/ (photo).
+        let word_sub = mcp_router::bundled_craft_subtools_for_servers(&["word"]).unwrap();
+        word_sub
+            .save_bincode(&custom_index.with_file_name("subtools_index.bin"))
+            .unwrap();
+        let photo_sub = mcp_router::bundled_craft_subtools_for_servers(&["photo"]).unwrap();
+        photo_sub
+            .save_sharded(&custom_index.with_file_name("subtools"))
+            .unwrap();
+
+        let json_out = format_diagnose_routing_output(
+            &data_paths,
+            "gaussian blur portrait",
+            5,
+            Some("photo"),
+            Some(&custom_index),
+            true,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        let rows = parsed["subtools"]["rows"].as_array().unwrap();
+        assert!(
+            !rows.is_empty(),
+            "expected photo hits from sibling subtools/ directory"
+        );
+        assert_eq!(rows[0]["server_id"], "photo");
+        assert_eq!(parsed["subtools"]["index_total_subtools"], 961);
+
+        // Removing sibling subtools/ falls back to subtools_index.bin (`word`).
+        fs::remove_dir_all(custom_index.with_file_name("subtools")).unwrap();
+        let fallback_json = format_diagnose_routing_output(
+            &data_paths,
+            "page margins",
+            5,
+            Some("word"),
+            Some(&custom_index),
+            true,
+        )
+        .unwrap();
+        let fallback_parsed: serde_json::Value = serde_json::from_str(&fallback_json).unwrap();
+        assert_eq!(fallback_parsed["subtools"]["index_total_subtools"], 685);
+        assert_eq!(
+            fallback_parsed["subtools"]["rows"][0]["server_id"],
+            "word"
+        );
+    }
+
+    #[test]
+    fn load_optional_subtool_index_prefers_sharded_dir_over_bincode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+
+        let word_sub = mcp_router::bundled_craft_subtools_for_servers(&["word"]).unwrap();
+        word_sub.save_bincode(&paths.subtools_index_path()).unwrap();
+
+        let photo_sub = mcp_router::bundled_craft_subtools_for_servers(&["photo"]).unwrap();
+        photo_sub.save_sharded(&paths.subtools_dir()).unwrap();
+
+        let loaded = load_optional_subtool_index(&paths).expect("should load subtools");
+        let guard = loaded.read().unwrap();
+        assert_eq!(guard.len(), 961);
+        assert!(guard.shard_for_domain(mcp_router::AppDomain::Photo).is_some());
+    }
+
+    #[test]
+    fn diagnose_routing_output_includes_hybrid_report_from_storage() {
+        use agent_storage::{
+            CommandIndexEntry, InstalledApp, InstalledAppStatus, McpToolEntry, NewRoutingTelemetry,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+
+        let embedder = mcp_router::default_embedder();
+        let reg = mcp_router::ToolRegistry::bundled_craft_registry_for_servers(
+            &["word"],
+            embedder.as_ref(),
+        )
+        .unwrap();
+        reg.save_bincode(&paths.tools_index_path).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let mut word_app = InstalledApp::new("word", "office.document", "hash-word-1");
+        word_app.batch_transport = "stdin".to_string();
+        word_app.status = InstalledAppStatus::Active;
+        storage.upsert_installed_app(&word_app).unwrap();
+
+        let mut grid_app = InstalledApp::new("grid", "office.spreadsheet", "hash-grid-0");
+        grid_app.status = InstalledAppStatus::Dormant;
+        storage.upsert_installed_app(&grid_app).unwrap();
+
+        let cmd_entry: CommandIndexEntry = serde_json::from_value(serde_json::json!({
+            "id": "word:convert",
+            "app_name": "word",
+            "domain_scope": "office.document",
+            "action_group": "convert",
+            "command_name": "convert",
+            "execution_mode": "cli_direct",
+            "summary": "Convert DOCX to PDF",
+            "schema_json": null,
+            "batch_schema_json": null,
+            "updated_at": "2026-12-15T00:00:00Z"
+        }))
+        .unwrap();
+        storage.replace_app_commands("word", &[cmd_entry]).unwrap();
+
+        let mcp_entry: McpToolEntry = serde_json::from_value(serde_json::json!({
+            "full_name": "word__read_doc",
+            "app_name": "word",
+            "tool_name": "read_doc",
+            "domain_scope": "office.document",
+            "action_group": "inspect",
+            "execution_mode": "mcp_stateful",
+            "read_only": true,
+            "schema_json": null,
+            "updated_at": "2026-12-15T00:00:00Z"
+        }))
+        .unwrap();
+        storage.replace_app_mcp_tools("word", &[mcp_entry]).unwrap();
+
+        storage
+            .insert_routing_telemetry(&NewRoutingTelemetry {
+                ts: None,
+                domain_scope: "office.document".to_string(),
+                app_name: Some("word".to_string()),
+                routing_tier: "tier1_deterministic".to_string(),
+                execution_mode: "cli_batch".to_string(),
+                used_fallback: false,
+                latency_ms: 40,
+                est_tokens_saved: 1200,
+                success: true,
+                error_summary: None,
+            })
+            .unwrap();
+        storage
+            .insert_routing_telemetry(&NewRoutingTelemetry {
+                ts: None,
+                domain_scope: "office.document".to_string(),
+                app_name: Some("word".to_string()),
+                routing_tier: "tier2_intent_complexity".to_string(),
+                execution_mode: "mcp_stateful".to_string(),
+                used_fallback: false,
+                latency_ms: 100,
+                est_tokens_saved: 0,
+                success: true,
+                error_summary: None,
+            })
+            .unwrap();
+
+        let text = format_diagnose_routing_output(
+            &paths,
+            "convert report docx to pdf",
+            5,
+            Some("word"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(text.contains("Hybrid Routing Diagnostics"));
+        assert!(text.contains("office.document"));
+        assert!(text.contains("dormant"));
+        assert!(text.contains("1200"));
+
+        let json_out = format_diagnose_routing_output(
+            &paths,
+            "convert report docx to pdf",
+            5,
+            Some("word"),
+            None,
+            true,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        let hybrid = &parsed["hybrid_report"];
+        assert_eq!(hybrid["total_cli_calls"], 1);
+        assert_eq!(hybrid["total_mcp_calls"], 1);
+        assert_eq!(hybrid["total_est_tokens_saved"], 1200);
+        assert_eq!(hybrid["apps"].as_array().unwrap().len(), 2);
+    }
 }

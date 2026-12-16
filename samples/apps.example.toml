@@ -1,0 +1,46 @@
+# Sample application / MCP server declaration for `eaa sync-tools --config samples/apps.example.toml`
+#
+# Relative `overrides` and relative `command` paths (those containing `/`, `\`, or starting with `.`)
+# are resolved against this file's directory. Bare binary names (e.g. `mock-craft-mcp`) are resolved via PATH.
+
+overrides = "tool_overrides.example.toml"
+
+[apps.word]
+display_name = "WordCraft"
+transport = "stdio"
+command = "mock-craft-mcp"
+args = ["--app", "word"]
+enabled = true
+call_timeout_secs = 30
+
+[apps.grid]
+display_name = "GridCraft (Excel)"
+transport = "stdio"
+command = "mock-craft-mcp"
+args = ["--app", "grid"]
+enabled = true
+call_timeout_secs = 30
+
+[apps.deck]
+display_name = "DeckCraft (PowerPoint)"
+transport = "stdio"
+command = "mock-craft-mcp"
+args = ["--app", "deck"]
+enabled = true
+call_timeout_secs = 30
+
+[apps.cad]
+display_name = "CadCraft (AutoCAD)"
+transport = "stdio"
+command = "mock-craft-mcp"
+args = ["--app", "cad"]
+enabled = true
+call_timeout_secs = 45
+
+[apps.pdf]
+display_name = "PdfCraft"
+transport = "stdio"
+command = "mock-craft-mcp"
+args = ["--app", "pdf"]
+enabled = true
+call_timeout_secs = 30

@@ -9,8 +9,12 @@ use agent_llm::{
     scripted_pdf_grid_word_responses, scripted_resume_finish,
 };
 use agent_storage::secrets;
-use agent_types::{AppConfig, FlowDefinition, LlmModelProfile, Message};
+use agent_types::{AppConfig, FlowDefinition, GatewayRouteConfig, LlmModelProfile, Message};
 use anyhow::Result;
+use llm_gateway::{
+    FallbackPolicy, GatewayProviderConfig, LlmGateway, LlmGatewayBuilder, ModelPricing,
+    ProviderKind, RetryPolicy, WebProviderKind, WebSessionTransport, is_web_model_alias,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -80,39 +84,359 @@ pub fn purpose_for_flow(
     }
 }
 
-pub fn resolve_ollama_api_key() -> Option<String> {
-    if let Some(val) = secrets::get_secret("ollama_api_key") {
-        return Some(val);
+fn read_secret_or_env(secret_keys: &[&str], env_vars: &[&str]) -> Option<String> {
+    for key in secret_keys {
+        if let Some(val) = secrets::get_secret(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
     }
-    std::env::var("OLLAMA_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    for var in env_vars {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_ollama_api_key() -> Option<String> {
+    read_secret_or_env(&["ollama_api_key"], &["OLLAMA_API_KEY"])
 }
 
 pub fn resolve_provider_api_key(provider: &str) -> Option<String> {
     let lower = provider.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "openai" | "openai_compatible" | "openai-compatible" | "openrouter"
-    ) {
-        if let Some(val) = secrets::get_secret("openai_api_key") {
+    match lower.as_str() {
+        "openai" | "openai_compatible" | "openai-compatible" | "openrouter" | "vllm"
+        | "lmstudio" => {
+            read_secret_or_env(&["openai_api_key"], &["OPENAI_API_KEY"]).or_else(resolve_ollama_api_key)
+        }
+        "anthropic" | "claude" => {
+            read_secret_or_env(&["anthropic_api_key"], &["ANTHROPIC_API_KEY"])
+        }
+        "gemini" | "google" | "google_gemini" => read_secret_or_env(
+            &["gemini_api_key", "google_api_key"],
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        "local_bridge" | "local-bridge" | "bridge" => read_secret_or_env(
+            &["local_bridge_api_key", "bridge_api_key"],
+            &["LOCAL_BRIDGE_API_KEY", "BRIDGE_API_KEY"],
+        ),
+        _ => resolve_ollama_api_key(),
+    }
+}
+
+fn resolve_route_api_key(route: &GatewayRouteConfig) -> Option<String> {
+    if let Some(env_name) = route
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let secret_key = env_name.to_ascii_lowercase();
+        if let Some(val) = read_secret_or_env(&[secret_key.as_str()], &[env_name]) {
             return Some(val);
         }
-        if let Ok(val) = std::env::var("OPENAI_API_KEY") {
-            let t = val.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
+    }
+    resolve_provider_api_key(&route.provider)
+}
+
+fn default_base_url_for_kind(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenAiCompatible => "https://api.openai.com",
+        ProviderKind::Anthropic => "https://api.anthropic.com",
+        ProviderKind::Gemini => "https://generativelanguage.googleapis.com",
+        ProviderKind::LocalBridge | ProviderKind::Ollama => "http://127.0.0.1:11434",
+        ProviderKind::WebAccount => "",
+    }
+}
+
+fn is_ollama_cloud_url(url: &str) -> bool {
+    let lower = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    lower == "https://ollama.com"
+        || lower == "https://ollama.com/api"
+        || lower == "https://ollama.com/v1"
+}
+
+fn is_mismatched_well_known_base_url(url: &str, kind: ProviderKind) -> bool {
+    let lower = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let is_ollama_cloud = is_ollama_cloud_url(&lower);
+    let is_openai_cloud =
+        lower == "https://api.openai.com" || lower == "https://api.openai.com/v1";
+    let is_anthropic_cloud =
+        lower == "https://api.anthropic.com" || lower == "https://api.anthropic.com/v1";
+    let is_gemini_cloud = lower == "https://generativelanguage.googleapis.com"
+        || lower == "https://generativelanguage.googleapis.com/v1beta"
+        || lower == "https://generativelanguage.googleapis.com/v1";
+
+    match kind {
+        ProviderKind::OpenAiCompatible => {
+            is_ollama_cloud || is_anthropic_cloud || is_gemini_cloud
+        }
+        ProviderKind::Anthropic => is_ollama_cloud || is_openai_cloud || is_gemini_cloud,
+        ProviderKind::Gemini => is_ollama_cloud || is_openai_cloud || is_anthropic_cloud,
+        ProviderKind::LocalBridge => {
+            is_ollama_cloud || is_openai_cloud || is_anthropic_cloud || is_gemini_cloud
+        }
+        ProviderKind::Ollama => is_openai_cloud || is_anthropic_cloud || is_gemini_cloud,
+        ProviderKind::WebAccount => false,
+    }
+}
+
+pub fn effective_base_url_for_mode(cfg_base_url: &str, kind: ProviderKind) -> String {
+    let trimmed = cfg_base_url.trim();
+    if trimmed.is_empty() || is_mismatched_well_known_base_url(trimmed, kind) {
+        default_base_url_for_kind(kind).to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_gateway_provider_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "anthropic"
+            | "claude"
+            | "gemini"
+            | "google"
+            | "google_gemini"
+            | "local_bridge"
+            | "local-bridge"
+            | "bridge"
+            | "gateway"
+            | "web_account"
+            | "web-account"
+            | "web"
+            | "chatgpt_web"
+            | "chat_gpt_web"
+            | "chatgpt-web"
+            | "claude_web"
+            | "claude-web"
+            | "gemini_web"
+            | "gemini-web"
+            | "web/chatgpt-default"
+            | "web/claude-default"
+            | "web/gemini-default"
+    )
+}
+
+fn gateway_flags_active(cfg: &AppConfig) -> bool {
+    cfg.gateway.enabled
+        || !cfg.gateway.routes.is_empty()
+        || !cfg.gateway.fallback_routes.is_empty()
+}
+
+fn synthesize_single_gateway_route(
+    cfg: &AppConfig,
+    mode: &str,
+    kind: ProviderKind,
+) -> Result<GatewayProviderConfig> {
+    if kind == ProviderKind::WebAccount {
+        let web_kind = WebProviderKind::parse(mode)
+            .or_else(|| WebProviderKind::parse(&cfg.llm.model))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot determine WebProviderKind from provider `{mode}` or model `{}`",
+                    cfg.llm.model
+                )
+            })?;
+        return Ok(GatewayProviderConfig {
+            id: web_kind.route_id().to_string(),
+            kind: ProviderKind::WebAccount,
+            base_url: String::new(),
+            model: web_kind.model_alias().to_string(),
+            api_key: None,
+            timeout_secs: cfg.llm.timeout_secs,
+            max_output_tokens: None,
+            extra_headers: Default::default(),
+            pricing: Some(ModelPricing::free()),
+            enabled: true,
+        });
+    }
+    let model = cfg.llm.model.trim();
+    if model.is_empty() {
+        anyhow::bail!("llm.model cannot be empty when building gateway route");
+    }
+    Ok(GatewayProviderConfig {
+        id: kind.as_str().to_string(),
+        kind,
+        base_url: effective_base_url_for_mode(&cfg.llm.base_url, kind),
+        model: model.to_string(),
+        api_key: resolve_provider_api_key(mode),
+        timeout_secs: cfg.llm.timeout_secs,
+        max_output_tokens: None,
+        extra_headers: Default::default(),
+        pricing: None,
+        enabled: true,
+    })
+}
+
+pub fn build_gateway(cfg: &AppConfig) -> Result<Arc<LlmGateway>> {
+    build_gateway_with_web_transport(cfg, None, None)
+}
+
+pub fn build_gateway_with_override(
+    cfg: &AppConfig,
+    provider_override: Option<&str>,
+) -> Result<Arc<LlmGateway>> {
+    build_gateway_with_web_transport(cfg, provider_override, None)
+}
+
+pub fn build_gateway_with_web_transport(
+    cfg: &AppConfig,
+    provider_override: Option<&str>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Result<Arc<LlmGateway>> {
+    let override_str = provider_override.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut route_configs = Vec::with_capacity(cfg.gateway.routes.len());
+    for (idx, route) in cfg.gateway.routes.iter().enumerate() {
+        let id = {
+            let trimmed = route.id.trim();
+            if trimmed.is_empty() {
+                format!("route-{}", idx + 1)
+            } else {
+                trimmed.to_string()
             }
+        };
+        let kind = ProviderKind::parse(&route.provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown gateway provider `{}` on route `{id}`",
+                route.provider
+            )
+        })?;
+        let base_url = effective_base_url_for_mode(route.base_url.as_deref().unwrap_or(""), kind);
+        let model = {
+            let trimmed = route.model.trim();
+            if trimmed.is_empty() {
+                cfg.llm.model.trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        route_configs.push(GatewayProviderConfig {
+            id,
+            kind,
+            base_url,
+            model,
+            api_key: resolve_route_api_key(route),
+            timeout_secs: route.timeout_secs.unwrap_or(cfg.llm.timeout_secs),
+            max_output_tokens: route.max_output_tokens,
+            extra_headers: route.extra_headers.clone(),
+            pricing: None,
+            enabled: route.enabled,
+        });
+    }
+
+    let mut primary_route = cfg
+        .gateway
+        .primary_route
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut fallback_routes = cfg.gateway.fallback_routes.clone();
+
+    if route_configs.is_empty() {
+        let raw_mode = override_str.unwrap_or(cfg.llm.provider.as_str()).trim();
+        let effective_mode = if raw_mode.eq_ignore_ascii_case("gateway") {
+            let fallback_mode = cfg.llm.provider.trim();
+            if fallback_mode.eq_ignore_ascii_case("gateway")
+                || fallback_mode.eq_ignore_ascii_case("scripted")
+                || fallback_mode.is_empty()
+            {
+                anyhow::bail!(
+                    "gateway mode requires at least one route in [gateway.routes] or a concrete llm.provider"
+                );
+            }
+            fallback_mode
+        } else {
+            raw_mode
+        };
+        let kind = ProviderKind::parse(effective_mode)
+            .ok_or_else(|| anyhow::anyhow!("unknown gateway provider `{effective_mode}`"))?;
+        let single = synthesize_single_gateway_route(cfg, effective_mode, kind)?;
+        primary_route = Some(single.id.clone());
+        fallback_routes.clear();
+        route_configs.push(single);
+    } else if let Some(ov) = override_str
+        && !ov.eq_ignore_ascii_case("gateway")
+    {
+        if let Some(matched) = route_configs
+            .iter()
+            .find(|c| c.enabled && c.id.eq_ignore_ascii_case(ov))
+        {
+            primary_route = Some(matched.id.clone());
+        } else if let Some(ov_kind) = ProviderKind::parse(ov) {
+            if let Some(matched) = route_configs
+                .iter()
+                .find(|c| c.enabled && c.kind == ov_kind)
+            {
+                primary_route = Some(matched.id.clone());
+            } else {
+                let single = synthesize_single_gateway_route(cfg, ov, ov_kind)?;
+                primary_route = Some(single.id.clone());
+                fallback_routes.clear();
+                route_configs = vec![single];
+            }
+        } else {
+            anyhow::bail!("unknown gateway provider override `{ov}`");
         }
     }
-    resolve_ollama_api_key()
+
+    let retry = RetryPolicy {
+        max_retries: cfg.gateway.retry.max_retries as usize,
+        base_delay_ms: cfg.gateway.retry.base_delay_ms,
+        max_delay_ms: cfg.gateway.retry.max_delay_ms,
+    };
+    let fallback = FallbackPolicy {
+        fallback_on_context_length: cfg.gateway.fallback_on_context_length,
+        ..FallbackPolicy::default()
+    };
+
+    let mut builder = LlmGatewayBuilder::new()
+        .add_providers(route_configs)
+        .fallback_routes(fallback_routes)
+        .retry_policy(retry)
+        .fallback_policy(fallback);
+    if let Some(transport) = web_transport {
+        builder = builder.web_transport(transport);
+    }
+    if let Some(pid) = primary_route {
+        builder = builder.primary_route(pid);
+    }
+    for (model_pattern, ov) in &cfg.gateway.pricing {
+        builder = builder.override_pricing(
+            model_pattern,
+            ModelPricing {
+                input_per_million_usd: ov.input_per_million_usd,
+                output_per_million_usd: ov.output_per_million_usd,
+                cache_read_per_million_usd: ov.cache_read_per_million_usd,
+            },
+        );
+    }
+
+    let gateway = builder.build()?;
+    Ok(Arc::new(gateway))
 }
 
 pub fn build_provider(
     cfg: &AppConfig,
     purpose: ProviderPurpose,
     provider_override: Option<&str>,
+) -> Result<Arc<dyn LlmProvider>> {
+    build_provider_with_web_transport(cfg, purpose, provider_override, None)
+}
+
+pub fn build_provider_with_web_transport(
+    cfg: &AppConfig,
+    purpose: ProviderPurpose,
+    provider_override: Option<&str>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
 ) -> Result<Arc<dyn LlmProvider>> {
     let mode = provider_override.unwrap_or(cfg.llm.provider.as_str());
     if mode.eq_ignore_ascii_case("scripted") {
@@ -140,15 +464,32 @@ pub fn build_provider(
         return Ok(Arc::new(ScriptedProvider::new(responses)));
     }
 
+    if is_gateway_provider_mode(mode)
+        || is_web_model_alias(&cfg.llm.model)
+        || gateway_flags_active(cfg)
+    {
+        let effective_override = if provider_override.is_none() && is_web_model_alias(&cfg.llm.model)
+        {
+            Some(cfg.llm.model.as_str())
+        } else {
+            provider_override
+        };
+        let gateway = build_gateway_with_web_transport(cfg, effective_override, web_transport)?;
+        return Ok(gateway as Arc<dyn LlmProvider>);
+    }
+
     let api_key = resolve_provider_api_key(mode);
-    if matches!(
-        mode.trim().to_ascii_lowercase().as_str(),
-        "openai" | "openai_compatible" | "openai-compatible" | "openrouter"
-    ) {
-        let provider = OpenAiCompatibleProvider::from_config(&cfg.llm, api_key)?;
+    if is_openai_compatible_mode(mode) {
+        let mut effective_cfg = cfg.llm.clone();
+        effective_cfg.provider = mode.to_string();
+        effective_cfg.base_url =
+            effective_base_url_for_mode(&cfg.llm.base_url, ProviderKind::OpenAiCompatible);
+        let provider = OpenAiCompatibleProvider::from_config(&effective_cfg, api_key)?;
         return Ok(Arc::new(provider));
     }
-    let provider = OllamaProvider::from_config(&cfg.llm, api_key)?;
+    let mut effective_cfg = cfg.llm.clone();
+    effective_cfg.base_url = effective_base_url_for_mode(&cfg.llm.base_url, ProviderKind::Ollama);
+    let provider = OllamaProvider::from_config(&effective_cfg, api_key)?;
     Ok(Arc::new(provider))
 }
 
@@ -240,13 +581,42 @@ pub fn build_provider_for_profile(
     profile_cfg.base_url = base_url.to_string();
     profile_cfg.model = model.to_string();
 
+    if is_gateway_provider_mode(mode) || gateway_flags_active(cfg) {
+        let mut app_cfg = cfg.clone();
+        app_cfg.llm = profile_cfg;
+        let mut gw_override = Some(mode);
+        if profile.provider.is_some() || profile.base_url.is_some() {
+            app_cfg.gateway.routes.clear();
+            app_cfg.gateway.primary_route = None;
+            app_cfg.gateway.fallback_routes.clear();
+        } else if !app_cfg.gateway.routes.is_empty() {
+            if let Some(matched) = app_cfg.gateway.routes.iter().find(|r| {
+                r.enabled
+                    && (r.model.eq_ignore_ascii_case(model) || r.id.eq_ignore_ascii_case(model))
+            }) {
+                app_cfg.gateway.primary_route = Some(matched.id.clone());
+                gw_override = None;
+            } else if !model.eq_ignore_ascii_case(cfg.llm.model.trim()) {
+                app_cfg.gateway.routes.clear();
+                app_cfg.gateway.primary_route = None;
+                app_cfg.gateway.fallback_routes.clear();
+            }
+        }
+        let gateway = build_gateway_with_override(&app_cfg, gw_override)?;
+        return Ok(gateway as Arc<dyn LlmProvider>);
+    }
+
     let api_key = resolve_provider_api_key(mode);
     if is_openai_compatible_mode(mode) {
+        profile_cfg.base_url =
+            effective_base_url_for_mode(&profile_cfg.base_url, ProviderKind::OpenAiCompatible);
         Ok(Arc::new(OpenAiCompatibleProvider::from_config(
             &profile_cfg,
             api_key,
         )?))
     } else {
+        profile_cfg.base_url =
+            effective_base_url_for_mode(&profile_cfg.base_url, ProviderKind::Ollama);
         Ok(Arc::new(OllamaProvider::from_config(
             &profile_cfg,
             api_key,
@@ -266,14 +636,43 @@ pub fn build_provider_for_model_name(
         return None;
     }
 
+    if is_gateway_provider_mode(&cfg.llm.provider) || gateway_flags_active(cfg) {
+        let mut model_cfg = cfg.clone();
+        model_cfg.llm.model = trimmed.to_string();
+        if !model_cfg.gateway.routes.is_empty() {
+            if let Some(matched) = model_cfg
+                .gateway
+                .routes
+                .iter()
+                .find(|r| r.enabled && (r.model.eq_ignore_ascii_case(trimmed) || r.id.eq_ignore_ascii_case(trimmed)))
+            {
+                model_cfg.gateway.primary_route = Some(matched.id.clone());
+            } else {
+                for r in &mut model_cfg.gateway.routes {
+                    if r.enabled {
+                        r.model = trimmed.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        return build_gateway(&model_cfg)
+            .ok()
+            .map(|g| g as Arc<dyn LlmProvider>);
+    }
+
     let mut model_cfg = cfg.llm.clone();
     model_cfg.model = trimmed.to_string();
     let api_key = resolve_provider_api_key(&model_cfg.provider);
     if is_openai_compatible_mode(&model_cfg.provider) {
+        model_cfg.base_url =
+            effective_base_url_for_mode(&model_cfg.base_url, ProviderKind::OpenAiCompatible);
         OpenAiCompatibleProvider::from_config(&model_cfg, api_key)
             .ok()
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
     } else {
+        model_cfg.base_url =
+            effective_base_url_for_mode(&model_cfg.base_url, ProviderKind::Ollama);
         OllamaProvider::from_config(&model_cfg, api_key)
             .ok()
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
@@ -326,6 +725,62 @@ pub fn build_vision_provider(cfg: &AppConfig) -> Option<Arc<dyn LlmProvider>> {
     build_provider_for_model_name(cfg, vm)
 }
 
+/// Builds a lightweight provider for background tasks (e.g. title summary, keyword extraction)
+/// using `llm.fast_model` or a non-web API/Ollama route so slow consumer WebAccount tabs are
+/// never consumed by background housekeeping.
+pub fn build_fast_provider(cfg: &AppConfig) -> Option<Arc<dyn LlmProvider>> {
+    if cfg.llm.provider.trim().eq_ignore_ascii_case("scripted") {
+        return None;
+    }
+
+    if let Some(fast) = cfg
+        .llm
+        .fast_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_web_model_alias(s))
+    {
+        let mut non_web_cfg = cfg.clone();
+        non_web_cfg.gateway.routes.retain(|r| {
+            r.enabled
+                && ProviderKind::parse(&r.provider) != Some(ProviderKind::WebAccount)
+                && !is_web_model_alias(&r.model)
+        });
+        if is_web_model_alias(&non_web_cfg.llm.model)
+            || ProviderKind::parse(&non_web_cfg.llm.provider) == Some(ProviderKind::WebAccount)
+        {
+            non_web_cfg.llm.provider = "ollama".to_string();
+        }
+        if let Some(p) = build_provider_for_model_name(&non_web_cfg, fast) {
+            return Some(p);
+        }
+    }
+
+    // If no explicit fast_model, pick the first enabled non-web gateway route if available.
+    if let Some(route) = cfg.gateway.routes.iter().find(|r| {
+        r.enabled
+            && ProviderKind::parse(&r.provider) != Some(ProviderKind::WebAccount)
+            && !is_web_model_alias(&r.model)
+    }) {
+        let mut non_web_cfg = cfg.clone();
+        non_web_cfg.gateway.routes = vec![route.clone()];
+        non_web_cfg.gateway.primary_route = Some(route.id.clone());
+        non_web_cfg.gateway.fallback_routes.clear();
+        if let Ok(gw) = build_gateway(&non_web_cfg) {
+            return Some(gw as Arc<dyn LlmProvider>);
+        }
+    }
+
+    // If the primary provider is already a non-web API/Ollama model, use it.
+    if !is_web_model_alias(&cfg.llm.model)
+        && ProviderKind::parse(&cfg.llm.provider) != Some(ProviderKind::WebAccount)
+    {
+        return build_provider_for_model_name(cfg, &cfg.llm.model);
+    }
+
+    None
+}
+
 pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
     let recommended = recommended_cloud_vision_models();
     let profiles = cfg
@@ -376,7 +831,10 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
         let p_api_key = resolve_provider_api_key(p_provider);
         let supports = if p_provider.eq_ignore_ascii_case("scripted") {
             true
-        } else if is_openai_compatible_mode(p_provider) {
+        } else if is_openai_compatible_mode(p_provider)
+            || is_gateway_provider_mode(p_provider)
+            || gateway_flags_active(cfg)
+        {
             infer_vision_support(&profile.model)
         } else {
             probe_ollama_model_capabilities(p_base_url, &profile.model, p_api_key.as_deref())
@@ -392,9 +850,11 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
     {
         *supports
     } else {
-        let is_openai = is_openai_compatible_mode(&cfg.llm.provider);
+        let is_cloud_or_gateway = is_openai_compatible_mode(&cfg.llm.provider)
+            || is_gateway_provider_mode(&cfg.llm.provider)
+            || gateway_flags_active(cfg);
         let api_key = resolve_provider_api_key(&cfg.llm.provider);
-        if is_openai {
+        if is_cloud_or_gateway {
             infer_vision_support(&cfg.llm.model)
         } else {
             probe_ollama_model_capabilities(&cfg.llm.base_url, &cfg.llm.model, api_key.as_deref())
@@ -410,7 +870,10 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
                 .find(|(p, _)| p.model.eq_ignore_ascii_case(vm))
             {
                 *supports
-            } else if is_openai_compatible_mode(&cfg.llm.provider) {
+            } else if is_openai_compatible_mode(&cfg.llm.provider)
+                || is_gateway_provider_mode(&cfg.llm.provider)
+                || gateway_flags_active(cfg)
+            {
                 infer_vision_support(vm)
             } else {
                 let api_key = resolve_provider_api_key(&cfg.llm.provider);
@@ -478,5 +941,230 @@ pub async fn check_vision_status(cfg: &AppConfig) -> VisionStatusDto {
         warning_vi,
         guidance_vi,
         recommended_cloud_models: recommended,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_types::{GatewayPricingOverride, GatewayRetryConfig, GatewayRouteConfig};
+
+    #[test]
+    fn build_provider_preserves_scripted_and_routes_gateway_modes() {
+        let mut cfg = AppConfig::default();
+        cfg.gateway.enabled = true;
+        cfg.gateway.routes.push(GatewayRouteConfig {
+            id: "claude-main".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: Some("http://127.0.0.1:9999".to_string()),
+            model: "claude-sonnet-4-20250514".to_string(),
+            ..Default::default()
+        });
+
+        // Scripted override still yields ScriptedProvider even when gateway.enabled = true.
+        let scripted = build_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "hello".to_string(),
+            },
+            Some("scripted"),
+        )
+        .expect("scripted provider");
+        assert_eq!(scripted.model_name(), "scripted-m1");
+
+        // Gateway enabled returns gateway's primary route model.
+        let gw_provider = build_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "hello".to_string(),
+            },
+            None,
+        )
+        .expect("gateway provider");
+        assert_eq!(gw_provider.model_name(), "claude-sonnet-4-20250514");
+
+        // Explicit Stage 1 ollama without gateway flags preserves OllamaProvider.
+        let mut ollama_cfg = AppConfig::default();
+        ollama_cfg.llm.provider = "ollama".to_string();
+        ollama_cfg.llm.base_url = "http://127.0.0.1:11434".to_string();
+        ollama_cfg.llm.model = "qwen3:8b".to_string();
+        let ollama = build_provider(
+            &ollama_cfg,
+            ProviderPurpose::Chat {
+                prompt: "hi".to_string(),
+            },
+            None,
+        )
+        .expect("ollama provider");
+        assert_eq!(ollama.model_name(), "qwen3:8b");
+    }
+
+    #[test]
+    fn build_gateway_applies_primary_fallback_retry_and_pricing_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("anthropic-primary".to_string());
+        cfg.gateway.fallback_routes = vec!["openai-backup".to_string(), "local-bridge".to_string()];
+        cfg.gateway.fallback_on_context_length = true;
+        cfg.gateway.retry = GatewayRetryConfig {
+            max_retries: 3,
+            base_delay_ms: 150,
+            max_delay_ms: 2500,
+        };
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "openai-backup".to_string(),
+                provider: "openai".to_string(),
+                base_url: None,
+                model: "gpt-4o".to_string(),
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "anthropic-primary".to_string(),
+                provider: "anthropic".to_string(),
+                base_url: None,
+                model: "claude-sonnet-4-20250514".to_string(),
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "local-bridge".to_string(),
+                provider: "local_bridge".to_string(),
+                base_url: None,
+                model: "qwen3:8b".to_string(),
+                ..Default::default()
+            },
+        ];
+        cfg.gateway.pricing.insert(
+            "qwen3:8b".to_string(),
+            GatewayPricingOverride {
+                input_per_million_usd: 0.2,
+                output_per_million_usd: 0.8,
+                cache_read_per_million_usd: Some(0.05),
+            },
+        );
+
+        let gw = build_gateway(&cfg).expect("build gateway");
+        assert_eq!(
+            gw.route_order(),
+            vec![
+                "anthropic-primary".to_string(),
+                "openai-backup".to_string(),
+                "local-bridge".to_string(),
+            ]
+        );
+        assert_eq!(gw.retry_policy().max_retries, 3);
+        assert_eq!(gw.retry_policy().base_delay_ms, 150);
+        assert!(gw.fallback_policy().fallback_on_context_length);
+
+        let summaries = gw.describe_routes();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries[0].is_primary);
+        assert_eq!(summaries[0].id, "anthropic-primary");
+        assert_eq!(summaries[2].id, "local-bridge");
+        assert!((summaries[2].input_per_million_usd - 0.2).abs() < 1e-9);
+        assert_eq!(summaries[2].cache_read_per_million_usd, Some(0.05));
+    }
+
+    #[test]
+    fn build_gateway_with_override_handles_provider_aliases_without_routes() {
+        let mut cfg = AppConfig::default();
+        cfg.llm.model = "gemini-2.5-flash".to_string();
+        let gw = build_gateway_with_override(&cfg, Some("google_gemini")).expect("gemini gateway");
+        let routes = gw.describe_routes();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].kind, ProviderKind::Gemini);
+        assert_eq!(routes[0].model, "gemini-2.5-flash");
+
+        let bridge = build_gateway_with_override(&cfg, Some("local-bridge")).expect("bridge gw");
+        assert_eq!(bridge.describe_routes()[0].kind, ProviderKind::LocalBridge);
+    }
+
+    #[test]
+    fn build_provider_for_profile_routes_vision_profile_when_gateway_enabled() {
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "ollama".to_string();
+        cfg.llm.base_url = "https://ollama.com".to_string();
+        cfg.llm.model = "deepseek-v4.1-flash".to_string();
+        cfg.harness.vision_model = Some("gemma4:31b".to_string());
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("ollama-primary".to_string());
+        cfg.gateway.fallback_routes = vec!["ollama-fallback".to_string()];
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "ollama-primary".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "deepseek-v4.1-flash".to_string(),
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "ollama-fallback".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "gpt-oss:120b".to_string(),
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "ollama-vision".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "gemma4:31b".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let vision_profile = LlmModelProfile {
+            id: "vision".to_string(),
+            label: "Vision".to_string(),
+            model: "gemma4:31b".to_string(),
+            provider: None,
+            base_url: None,
+            role: "vision".to_string(),
+            strengths: "Vision".to_string(),
+            supports_vision: true,
+        };
+        let provider = build_provider_for_profile(&cfg, &vision_profile).expect("vision gateway");
+        assert_eq!(provider.model_name(), "gemma4:31b");
+    }
+
+    #[test]
+    fn effective_base_url_prevents_cross_provider_clobbering() {
+        assert_eq!(
+            effective_base_url_for_mode("https://ollama.com", ProviderKind::OpenAiCompatible),
+            "https://api.openai.com"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("https://ollama.com/v1/", ProviderKind::OpenAiCompatible),
+            "https://api.openai.com"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("https://ollama.com", ProviderKind::Anthropic),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("https://ollama.com", ProviderKind::Gemini),
+            "https://generativelanguage.googleapis.com"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("https://api.openai.com/v1", ProviderKind::Anthropic),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("https://api.anthropic.com", ProviderKind::Ollama),
+            "http://127.0.0.1:11434"
+        );
+        // Valid provider-specific and custom URLs are preserved.
+        assert_eq!(
+            effective_base_url_for_mode("https://ollama.com", ProviderKind::Ollama),
+            "https://ollama.com"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("http://127.0.0.1:8080/v1", ProviderKind::OpenAiCompatible),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            effective_base_url_for_mode("https://openrouter.ai/api/v1", ProviderKind::OpenAiCompatible),
+            "https://openrouter.ai/api/v1"
+        );
     }
 }

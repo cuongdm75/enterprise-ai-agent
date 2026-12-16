@@ -1,0 +1,1402 @@
+# Bundled bilingual (Vietnamese + English) metadata overrides for all 10 live Craft MCP apps.
+# Applied as a base layer underneath user data_dir/tool_overrides.toml.
+
+# ==================== WORD ====================
+
+[tools."word__list_commands"]
+domain = "word"
+append_description = "Discover WordCraft command IDs via `query`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."word__execute"]
+domain = "word"
+append_description = "Thực thi một lệnh WordCraft theo id và tham số (`command`, `params`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "chạy lệnh", "chay lenh", "định dạng", "dinh dang", "execute command", "format"]
+
+[tools."word__insert_table"]
+domain = "word"
+append_description = "Chèn bảng biểu có sẵn dữ liệu vào tài liệu Word (`values`, `header`, `style`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "chèn bảng", "chen bang", "bảng biểu", "bang bieu", "insert table"]
+
+[tools."word__batch"]
+domain = "word"
+append_description = "Chạy hàng loạt lệnh WordCraft theo thứ tự (`commands`, `doc`, `keepGoing`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "chạy hàng loạt", "chay hang loat", "batch commands", "nhiều lệnh", "nhieu lenh"]
+
+[tools."word__new_document"]
+domain = "word"
+append_description = "Tạo tài liệu Word mới từ mẫu (`template`: blank/letter/resume/report)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "tạo tài liệu", "tao tai lieu", "tài liệu mới", "tai lieu moi", "new document", "hợp đồng", "hop dong", "soạn công văn", "soan cong van"]
+
+[tools."word__open_document"]
+domain = "word"
+append_description = "Mở file tài liệu Word/văn bản (.docx, .doc, .odt, .rtf, .md, .txt) (`path`, `password`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "mở tài liệu", "mo tai lieu", "open document", "đọc file word", "doc file word"]
+
+[tools."word__save_document"]
+domain = "word"
+append_description = "Lưu hoặc xuất tài liệu Word theo đuôi file (.docx, .pdf, .html, .md, .txt) (`path`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "lưu tài liệu", "luu tai lieu", "xuất pdf", "xuat pdf", "save document", "export"]
+
+[tools."word__type_text"]
+domain = "word"
+append_description = "Nhập văn bản tại con trỏ trong tài liệu Word (`text`, `paragraphs`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "gõ chữ", "go chu", "nhập văn bản", "nhap van ban", "viết nội dung", "viet noi dung", "type text"]
+
+[tools."word__select_text"]
+domain = "word"
+append_description = "Chọn cụm văn bản theo lần xuất hiện trong tài liệu (`text`, `occurrence`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "chọn chữ", "chon chu", "tìm và chọn", "tim va chon", "select text"]
+
+[tools."word__get_text"]
+domain = "word"
+append_description = "Đọc toàn bộ nội dung chữ trong tài liệu Word (`doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "đọc văn bản", "doc van ban", "lấy nội dung", "lay noi dung", "get text", "read document"]
+
+[tools."word__inspect_document"]
+domain = "word"
+append_description = "Kiểm tra cấu trúc khối, style, danh sách và bảng trong tài liệu Word (`doc`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "kiểm tra tài liệu", "kiem tra tai lieu", "cấu trúc văn bản", "cau truc van ban", "inspect document"]
+
+[tools."word__render_page"]
+domain = "word"
+append_description = "Kết xuất trang tài liệu Word ra ảnh PNG để xem trước (`doc`, `page`, `scale`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "xem trước trang", "xem truoc trang", "render trang", "render page", "preview"]
+
+[tools."word__list_documents"]
+domain = "word"
+append_description = "Liệt kê các tài liệu Word đang mở và id tài liệu (`id`, `title`, `path`)."
+is_core = true
+is_destructive = false
+tags = ["word", "wordcraft", "docx", "văn bản", "van ban", "tài liệu", "tai lieu", "soạn thảo", "soan thao", "soạn", "soan", "công văn", "cong van", "báo cáo", "bao cao", "danh sách tài liệu", "danh sach tai lieu", "tài liệu đang mở", "tai lieu dang mo", "list documents"]
+
+[tools."word__parity"]
+domain = "word"
+append_description = "Check WordCraft feature parity coverage."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["parity"]
+
+[tools."word__screenshot"]
+domain = "word"
+append_description = "Capture desktop window screenshot."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["screenshot"]
+
+[tools."word__click"]
+domain = "word"
+append_description = "Click window coordinates (`x`, `y`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["click"]
+
+[tools."word__key"]
+domain = "word"
+append_description = "Press keyboard key or shortcut (`key`, `ctrl`, `cmd`, `shift`, `alt`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["keyboard", "shortcut"]
+
+[tools."word__ui_inspect"]
+domain = "word"
+append_description = "Inspect desktop UI state."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."word__agent_folders"]
+domain = "word"
+append_description = "Query permitted read/write folders."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["agent_folders"]
+
+# ==================== GRID ====================
+
+[tools."grid__execute_command"]
+domain = "excel"
+append_description = "Thực thi lệnh GridCraft theo id và JSON params (`command`, `params`, `doc`, `window`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "chạy lệnh excel", "chay lenh excel", "execute command", "thao tác bảng tính", "thao tac bang tinh"]
+
+[tools."grid__list_windows"]
+domain = "excel"
+append_description = "List open GridCraft windows and workbook IDs."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_windows"]
+
+[tools."grid__list_commands"]
+domain = "excel"
+append_description = "Discover GridCraft command IDs via `search`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."grid__inspect_workbook"]
+domain = "excel"
+append_description = "Xem tóm tắt workbook: danh sách sheet, vùng dữ liệu, bảng, biểu đồ (`doc`, `window`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "kiểm tra workbook", "kiem tra workbook", "xem sheet", "inspect workbook", "cấu trúc bảng tính", "cau truc bang tinh"]
+
+[tools."grid__read_range"]
+domain = "excel"
+append_description = "Đọc giá trị hoặc công thức vùng ô bảng tính (`range`, `sheet`, `formatted`, `formulas`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "đọc vùng ô", "doc vung o", "đọc bảng tính", "doc bang tinh", "read range", "read sheet"]
+
+[tools."grid__write_range"]
+domain = "excel"
+append_description = "Ghi mảng 2 chiều giá trị hoặc công thức vào vùng ô Excel (`range`, `values`, `parse`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "ghi vùng ô", "ghi vung o", "nhập liệu", "nhap lieu", "write range", "cập nhật bảng tính", "cap nhat bang tinh"]
+
+[tools."grid__set_cell"]
+domain = "excel"
+append_description = "Ghi giá trị hoặc công thức vào một ô cụ thể (`cell`, `input`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "ghi ô", "ghi o", "nhập ô", "nhap o", "set cell", "công thức", "cong thuc"]
+
+[tools."grid__get_cell"]
+domain = "excel"
+append_description = "Đọc chi tiết giá trị, công thức và định dạng của một ô (`cell`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "đọc ô", "doc o", "chi tiết ô", "chi tiet o", "get cell"]
+
+[tools."grid__evaluate_formula"]
+domain = "excel"
+append_description = "Tính thử công thức Excel không làm thay đổi bảng tính (`formula`, `cell`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "tính công thức", "tinh cong thuc", "evaluate formula", "tính tổng", "tinh tong", "sum", "vlookup"]
+
+[tools."grid__select"]
+domain = "excel"
+append_description = "Set active cell selection (`range`, `active`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["select"]
+
+[tools."grid__format_range"]
+domain = "excel"
+append_description = "Định dạng vùng ô: đậm, nghiêng, cỡ chữ, màu nền, viền, kiểu số (`range`, `bold`, `fillColor`, `numberFormat`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "định dạng ô", "dinh dang o", "format range", "kẻ viền", "ke vien", "tô màu", "to mau"]
+
+[tools."grid__insert_chart"]
+domain = "excel"
+append_description = "Chèn biểu đồ từ vùng dữ liệu bảng tính (`range`, `type`, `title`, `at`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "chèn biểu đồ", "chen bieu do", "vẽ biểu đồ", "ve bieu do", "insert chart", "đồ thị", "do thi"]
+
+[tools."grid__create_table"]
+domain = "excel"
+append_description = "Tạo bảng Excel Table có tiêu đề và bộ lọc trên vùng ô (`range`, `name`, `header`, `style`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "tạo bảng", "tao bang", "create table", "excel table"]
+
+[tools."grid__sort_range"]
+domain = "excel"
+append_description = "Sắp xếp dữ liệu theo một hoặc nhiều cột (`keys`, `range`, `header`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "sắp xếp", "sap xep", "sort range", "xếp thứ tự", "xep thu tu"]
+
+[tools."grid__filter"]
+domain = "excel"
+append_description = "Lọc dòng dữ liệu theo cột trên bảng tính (`column`, `values`, `custom`, `top`, `clear`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "lọc dữ liệu", "loc du lieu", "filter", "bộ lọc", "bo loc"]
+
+[tools."grid__open_workbook"]
+domain = "excel"
+append_description = "Mở file bảng tính (.xlsx, .xlsm, .xls, .xlsb, .ods, .csv, .tsv) (`path`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "mở bảng tính", "mo bang tinh", "mở file excel", "mo file excel", "open workbook", "csv"]
+
+[tools."grid__save_workbook"]
+domain = "excel"
+append_description = "Lưu workbook ra file (.xlsx, .csv, .tsv, .json, .html) (`path`, `doc`)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "lưu bảng tính", "luu bang tinh", "lưu excel", "luu excel", "save workbook"]
+
+[tools."grid__new_workbook"]
+domain = "excel"
+append_description = "Tạo workbook bảng tính mới hoặc từ mẫu (`sample`: budget/sales/grades)."
+is_core = true
+is_destructive = false
+tags = ["grid", "gridcraft", "excel", "xlsx", "bảng tính", "bang tinh", "trang tính", "trang tinh", "số liệu", "so lieu", "doanh thu", "tạo bảng tính mới", "tao bang tinh moi", "new workbook"]
+
+[tools."grid__undo"]
+domain = "excel"
+append_description = "Undo last workbook edit (`steps`, `doc`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["undo"]
+
+[tools."grid__redo"]
+domain = "excel"
+append_description = "Redo undone workbook edit (`steps`, `doc`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["redo"]
+
+[tools."grid__screenshot"]
+domain = "excel"
+append_description = "Capture desktop window screenshot to `path`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["screenshot"]
+
+[tools."grid__list_functions"]
+domain = "excel"
+append_description = "Discover worksheet function signatures via `category` or `search`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_functions"]
+
+# ==================== DECK ====================
+
+[tools."deck__list_commands"]
+domain = "powerpoint"
+append_description = "Discover DeckCraft command IDs via `filter`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."deck__run_command"]
+domain = "powerpoint"
+append_description = "Chạy một lệnh DeckCraft theo id và JSON params (`command`, `params`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "chạy lệnh slide", "chay lenh slide", "run command", "chỉnh sửa slide", "chinh sua slide"]
+
+[tools."deck__batch"]
+domain = "powerpoint"
+append_description = "Chạy nhiều lệnh DeckCraft theo thứ tự (`commands`, `keepGoing`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "chạy hàng loạt", "chay hang loat", "batch"]
+
+[tools."deck__new_presentation"]
+domain = "powerpoint"
+append_description = "Tạo bài thuyết trình mới với chủ đề tùy chọn (`blank`, `theme`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "tạo bài thuyết trình", "tao bai thuyet trinh", "tạo slide mới", "tao slide moi", "new presentation", "báo cáo quý", "bao cao quy"]
+
+[tools."deck__open_presentation"]
+domain = "powerpoint"
+append_description = "Mở file bài thuyết trình (.deckcraft, .pptx) (`path`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "mở thuyết trình", "mo thuyet trinh", "mở pptx", "mo pptx", "open presentation"]
+
+[tools."deck__save_presentation"]
+domain = "powerpoint"
+append_description = "Lưu bài thuyết trình hiện hành (.deckcraft hoặc .pptx) (`path`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "lưu thuyết trình", "luu thuyet trinh", "lưu pptx", "luu pptx", "save presentation"]
+
+[tools."deck__export"]
+domain = "powerpoint"
+append_description = "Xuất slide ra PNG/JPEG/PDF/PPTX/GIF/outline (`path`, `format`, `all`, `slide`, `slides`, `dpi`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "xuất slide", "xuat slide", "xuất pdf", "xuat pdf", "export", "png"]
+
+[tools."deck__inspect_document"]
+domain = "powerpoint"
+append_description = "Kiểm tra danh sách slide, bố cục, chủ đề và ghi chú bài thuyết trình."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "kiểm tra bài thuyết trình", "kiem tra bai thuyet trinh", "inspect presentation", "inspect document"]
+
+[tools."deck__inspect_slide"]
+domain = "powerpoint"
+append_description = "Xem chi tiết các shape, văn bản, bảng, biểu đồ trên một slide (`index`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "kiểm tra slide", "kiem tra slide", "xem slide", "inspect slide"]
+
+[tools."deck__render_slide"]
+domain = "powerpoint"
+append_description = "Kết xuất một slide thành ảnh PNG để kiểm tra trực quan (`slide`, `scale`, `edit`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "xem trước slide", "xem truoc slide", "render slide", "preview slide"]
+
+[tools."deck__add_slide"]
+domain = "powerpoint"
+append_description = "Thêm slide mới vào bài thuyết trình (`layout`, `title`, `body`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "thêm slide", "them slide", "tạo trang chiếu", "tao trang chieu", "add slide", "báo cáo", "bao cao"]
+
+[tools."deck__go_to_slide"]
+domain = "powerpoint"
+append_description = "Chuyển tới slide theo chỉ số (`index`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "chuyển slide", "chuyen slide", "go to slide"]
+
+[tools."deck__add_shape"]
+domain = "powerpoint"
+append_description = "Chèn hình khối vào slide hiện tại (`preset`, `x`, `y`, `w`, `h`, `text`, `fill`, `line`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "thêm hình khối", "them hinh khoi", "add shape", "vẽ hình", "ve hinh"]
+
+[tools."deck__add_text_box"]
+domain = "powerpoint"
+append_description = "Chèn hộp văn bản vào slide (`x`, `y`, `w`, `text`, `align`, `color`, `size`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "thêm hộp chữ", "them hop chu", "add text box", "chèn chữ", "chen chu"]
+
+[tools."deck__set_text"]
+domain = "powerpoint"
+append_description = "Cập nhật nội dung văn bản của một shape theo id (`id`, `text`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "sửa chữ slide", "sua chu slide", "set text", "đổi nội dung", "doi noi dung"]
+
+[tools."deck__insert_picture"]
+domain = "powerpoint"
+append_description = "Chèn hình ảnh từ file hoặc base64 vào slide (`path`, `data`, `x`, `y`, `w`, `h`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "chèn ảnh", "chen anh", "insert picture", "thêm hình", "them hinh"]
+
+[tools."deck__insert_table"]
+domain = "powerpoint"
+append_description = "Chèn bảng dữ liệu vào slide (`rows`, `cols`, `data`, `x`, `y`, `w`, `h`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "chèn bảng", "chen bang", "insert table"]
+
+[tools."deck__insert_chart"]
+domain = "powerpoint"
+append_description = "Chèn biểu đồ vào slide (`type`, `categories`, `series`, `title`, `x`, `y`, `w`, `h`)."
+is_core = true
+is_destructive = false
+tags = ["deck", "deckcraft", "powerpoint", "pptx", "slide", "thuyết trình", "thuyet trinh", "trình chiếu", "trinh chieu", "chèn biểu đồ", "chen bieu do", "insert chart"]
+
+[tools."deck__select"]
+domain = "powerpoint"
+append_description = "Select shapes by ID (`ids`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["select"]
+
+[tools."deck__pointer"]
+domain = "powerpoint"
+append_description = "Send pointer events (`events`, `mods`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["pointer"]
+
+[tools."deck__select_tool"]
+domain = "powerpoint"
+append_description = "Select canvas pointer tool (`tool`, `preset`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["select_tool"]
+
+[tools."deck__key"]
+domain = "powerpoint"
+append_description = "Press keyboard key (`key`, `mods`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["keyboard", "shortcut"]
+
+[tools."deck__type_text"]
+domain = "powerpoint"
+append_description = "Type raw text into active editor (`text`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["type_text"]
+
+[tools."deck__screenshot"]
+domain = "powerpoint"
+append_description = "Capture desktop window screenshot."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["screenshot"]
+
+[tools."deck__call_app"]
+domain = "powerpoint"
+append_description = "Invoke desktop UI control method (`method`, `params`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["call_app", "ui_automation"]
+
+# ==================== MAIL ====================
+
+[tools."mail__list_commands"]
+domain = "mail"
+append_description = "Discover MailCraft command IDs via `query`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."mail__execute"]
+domain = "mail"
+append_description = "Chạy một lệnh MailCraft theo id và params (`command`, `params`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "chạy lệnh mail", "chay lenh mail", "execute command", "gắn cờ", "gan co"]
+
+[tools."mail__batch"]
+domain = "mail"
+append_description = "Chạy nhiều lệnh MailCraft theo thứ tự (`commands`, `keepGoing`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "chạy hàng loạt", "chay hang loat", "batch"]
+
+[tools."mail__open_mailbox"]
+domain = "mail"
+append_description = "Mở file hộp thư .mailcraft hoặc hộp thư mẫu (`path`, `sample`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "mở hộp thư", "mo hop thu", "open mailbox"]
+
+[tools."mail__save_mailbox"]
+domain = "mail"
+append_description = "Lưu hộp thư ra file .mailcraft (`path`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "lưu hộp thư", "luu hop thu", "save mailbox"]
+
+[tools."mail__import_file"]
+domain = "mail"
+append_description = "Nhập file email (.eml, .mbox), lịch (.ics) hoặc danh bạ (.vcf) (`path`, `folder`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "nhập email", "nhap email", "import eml", "ics", "vcf"]
+
+[tools."mail__inspect_mailbox"]
+domain = "mail"
+append_description = "Xem tổng quan tài khoản và số lượng thư/lịch/danh bạ trong hộp thư."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "kiểm tra hộp thư", "kiem tra hop thu", "inspect mailbox", "hộp thư đến", "hop thu den"]
+
+[tools."mail__list_folders"]
+domain = "mail"
+append_description = "Liệt kê cây thư mục và số thư chưa đọc của từng tài khoản."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "danh sách thư mục", "danh sach thu muc", "list folders", "hộp thư đến", "hop thu den"]
+
+[tools."mail__list_messages"]
+domain = "mail"
+append_description = "Tìm và liệt kê email trong thư mục (`account`, `folder`, `limit`, `query`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "danh sách email", "danh sach email", "tìm thư", "tim thu", "list messages", "inbox", "đọc hộp thư đến", "doc hop thu den"]
+
+[tools."mail__read_message"]
+domain = "mail"
+append_description = "Đọc toàn bộ nội dung, tệp đính kèm và xác thực SPF/DKIM/DMARC của email (`id`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "đọc email", "doc email", "đọc thư", "doc thu", "read message"]
+
+[tools."mail__save_attachment"]
+domain = "mail"
+append_description = "Lưu tệp đính kèm của email ra file hoặc lấy base64 (`id`, `index`, `path`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "lưu đính kèm", "luu dinh kem", "save attachment", "tải file đính kèm", "tai file dinh kem"]
+
+[tools."mail__send_message"]
+domain = "mail"
+append_description = "Soạn và gửi email mới (`to`, `subject`, `body`, `cc`, `bcc`, `confirmed`)."
+is_core = true
+is_destructive = true
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "gửi email", "gui email", "gửi thư", "gui thu", "send message"]
+
+[tools."mail__list_events"]
+domain = "mail"
+append_description = "Liệt kê sự kiện lịch trong khoảng thời gian (`calendars`, `from`, `to`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "xem lịch", "xem lich", "sự kiện", "su kien", "list events", "calendar"]
+
+[tools."mail__list_contacts"]
+domain = "mail"
+append_description = "Tìm và liệt kê danh bạ liên hệ (`account`, `query`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "danh bạ", "danh ba", "liên hệ", "lien he", "list contacts"]
+
+[tools."mail__list_tasks"]
+domain = "mail"
+append_description = "Liệt kê công việc cần làm trong hộp thư (`account`, `filter`)."
+is_core = true
+is_destructive = false
+tags = ["mail", "mailcraft", "email", "thư điện tử", "thu dien tu", "hộp thư", "hop thu", "lịch", "lich", "công việc", "cong viec", "to-do", "list tasks"]
+
+[tools."mail__status"]
+domain = "mail"
+append_description = "Check whether the desktop mailbox finished opening."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["status"]
+
+[tools."mail__parity"]
+domain = "mail"
+append_description = "Check MailCraft feature parity coverage."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["parity"]
+
+[tools."mail__screenshot"]
+domain = "mail"
+append_description = "Capture desktop window screenshot."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["screenshot"]
+
+[tools."mail__click"]
+domain = "mail"
+append_description = "Click window coordinates or UI element (`x`, `y`, `id`, `kind`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["click"]
+
+[tools."mail__key"]
+domain = "mail"
+append_description = "Press keyboard key (`key`, `cmd`, `ctrl`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["keyboard", "shortcut"]
+
+[tools."mail__ui_inspect"]
+domain = "mail"
+append_description = "Inspect desktop UI state."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation"]
+
+# ==================== NOTE ====================
+
+[tools."note__list_commands"]
+domain = "note"
+append_description = "Discover NoteCraft command IDs."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."note__execute"]
+domain = "note"
+append_description = "Thực thi lệnh NoteCraft theo id và params (`command`, `params`, ví dụ `node.delete`)."
+is_core = true
+is_destructive = true
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "chạy lệnh ghi chú", "chay lenh ghi chu", "execute command"]
+
+[tools."note__tree"]
+domain = "note"
+append_description = "Liệt kê cây sổ tay, nhóm mục, mục và trang ghi chú (`path`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "cây ghi chú", "cay ghi chu", "danh sách trang", "danh sach trang", "tree"]
+
+[tools."note__search"]
+domain = "note"
+append_description = "Tìm kiếm văn bản trong toàn bộ các trang ghi chú (`query`, `limit`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "tìm ghi chú", "tim ghi chu", "search notes"]
+
+[tools."note__read_page"]
+domain = "note"
+append_description = "Đọc định dạng, tiêu đề và nội dung trang ghi chú (`path`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "đọc ghi chú", "doc ghi chu", "đọc trang", "doc trang", "read page"]
+
+[tools."note__write_page"]
+domain = "note"
+append_description = "Ghi hoặc cập nhật nội dung trang ghi chú HTML/Markdown (`path`, `body`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "viết trang", "viet trang", "write page", "cập nhật ghi chú", "cap nhat ghi chu", "tạo ghi chú", "tao ghi chu"]
+
+[tools."note__new_notebook"]
+domain = "note"
+append_description = "Tạo sổ tay ghi chú mới (`name`, `format`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "tạo sổ tay", "tao so tay", "new notebook", "tạo ghi chú", "tao ghi chu"]
+
+[tools."note__new_node"]
+domain = "note"
+append_description = "Tạo nhóm mục, mục hoặc trang mới trong sổ tay (`parent`, `kind`, `title`, `format`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "tạo trang mới", "tao trang moi", "tạo mục", "tao muc", "new node", "tạo ghi chú", "tao ghi chu"]
+
+[tools."note__check"]
+domain = "note"
+append_description = "Kiểm tra cấu trúc và quy tắc thư mục của sổ tay (`path`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "kiểm tra sổ tay", "kiem tra so tay", "check notebook"]
+
+[tools."note__open"]
+domain = "note"
+append_description = "Mở sổ tay, mục hoặc trang trong cửa sổ NoteCraft (`path`)."
+is_core = true
+is_destructive = false
+tags = ["note", "notecraft", "markdown", "ghi chú", "ghi chu", "sổ tay", "so tay", "notebook", "mở ghi chú", "mo ghi chu", "open note"]
+
+# ==================== PDF ====================
+
+[tools."pdf__doc_open"]
+domain = "pdf"
+append_description = "Mở file PDF và trả về id tài liệu + số trang (`path`, `password`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "mở pdf", "mo pdf", "open pdf"]
+
+[tools."pdf__doc_info"]
+domain = "pdf"
+append_description = "Xem metadata, kích thước trang, bookmark, chú thích, form field và layer của PDF (`doc`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "thông tin pdf", "thong tin pdf", "chi tiết pdf", "chi tiet pdf", "doc info"]
+
+[tools."pdf__doc_save"]
+domain = "pdf"
+append_description = "Lưu file PDF (cập nhật tăng dần hoặc ghi lại toàn bộ tới `path`, hỗ trợ `flatten_fill_sign`) (`doc`, `path`, `full`, `flatten_fill_sign`)."
+is_core = true
+is_destructive = true
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "lưu pdf", "luu pdf", "save pdf", "flatten"]
+
+[tools."pdf__doc_close"]
+domain = "pdf"
+append_description = "Close an open PDF handle (`doc`, `discard_changes`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["doc_close"]
+
+[tools."pdf__page_render"]
+domain = "pdf"
+append_description = "Kết xuất một trang PDF ra ảnh PNG theo DPI (`doc`, `page`, `dpi`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "render trang pdf", "chuyển trang thành ảnh", "chuyen trang thanh anh", "page render"]
+
+[tools."pdf__text_extract"]
+domain = "pdf"
+append_description = "Trích xuất văn bản từ các trang PDF hoặc vùng `rect` (`doc`, `pages`, `format`, `rect`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "trích xuất", "trich xuat", "trích xuất văn bản", "trich xuat van ban", "đọc pdf", "doc pdf", "extract text", "text extract"]
+
+[tools."pdf__text_find"]
+domain = "pdf"
+append_description = "Tìm cụm từ trong PDF và trả về trang + tọa độ khớp (`doc`, `query`, `limit`, `start_page`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "tìm chữ trong pdf", "tim chu trong pdf", "find text", "search pdf"]
+
+[tools."pdf__doc_combine"]
+domain = "pdf"
+append_description = "Ghép nhiều file PDF, ảnh hoặc tài liệu Office thành một file PDF (`paths`, `out`, `pages`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "ghép pdf", "ghep pdf", "gộp trang", "gop trang", "combine pdf", "merge pdf"]
+
+[tools."pdf__doc_split"]
+domain = "pdf"
+append_description = "Tách file PDF thành nhiều file theo số trang, bookmark hoặc dung lượng (`doc`, `out_dir`, `every`, `bookmarks`, `max_mb`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "tách pdf", "tach pdf", "chia trang", "split pdf"]
+
+[tools."pdf__edit_undo"]
+domain = "pdf"
+append_description = "Undo last PDF edit (`doc`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["undo"]
+
+[tools."pdf__command_list"]
+domain = "pdf"
+append_description = "Discover PdfCraft registry command IDs (`doc`, `enabled_only`, `filter`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["command_list"]
+
+[tools."pdf__command_run"]
+domain = "pdf"
+append_description = "Chạy lệnh PdfCraft theo id và params (`id`, `params`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "chạy lệnh pdf", "chay lenh pdf", "command run"]
+
+[tools."pdf__command_batch"]
+domain = "pdf"
+append_description = "Chạy nhiều lệnh PdfCraft theo thứ tự (`steps`, `stop_on_error`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "chạy hàng loạt", "chay hang loat", "command batch"]
+
+[tools."pdf__doc_inspect"]
+domain = "pdf"
+append_description = "Kiểm tra danh sách tài liệu PDF đang mở hoặc thông tin một `doc` (`doc`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "kiểm tra pdf", "kiem tra pdf", "inspect pdf"]
+
+[tools."pdf__render_preview"]
+domain = "pdf"
+append_description = "Xem trước nhanh một trang PDF dạng PNG (`doc`, `page`, `max_side`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "xem trước pdf", "xem truoc pdf", "preview pdf"]
+
+[tools."pdf__tool_search"]
+domain = "pdf"
+append_description = "Tìm công cụ chuyên sâu của PdfCraft trong chế độ compact như vector, dxf, form, redact, ocr (`query`, `category`, `name`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "tìm công cụ pdf", "tim cong cu pdf", "tool search", "ocr", "redact", "form", "dxf", "xuất dxf", "xuat dxf", "vector"]
+
+[tools."pdf__tool_call"]
+domain = "pdf"
+append_description = "Gọi bất kỳ công cụ chuyên sâu PdfCraft nào đã tìm thấy qua `tool_search` (`name`, `arguments`, ví dụ `doc_export_dxf`, `doc_extract_vectors`, `ocr_recognize`)."
+is_core = true
+is_destructive = false
+tags = ["pdf", "pdfcraft", "tài liệu pdf", "tai lieu pdf", "trang pdf", "gọi công cụ pdf", "goi cong cu pdf", "tool call", "ocr", "redact", "form", "dxf", "xuất dxf", "xuat dxf", "extract vectors"]
+
+# ==================== CAD ====================
+
+[tools."cad__command_line"]
+domain = "autocad"
+append_description = "Nhập một dòng lệnh AutoCAD/CADCraft như LINE, CIRCLE, PLINE, LAYER, TRIM (`text`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "dòng lệnh cad", "dong lenh cad", "command line", "autocad command", "vẽ mặt bằng", "ve mat bang"]
+
+[tools."cad__script"]
+domain = "autocad"
+append_description = "Chạy script AutoCAD nhiều dòng giống file .scr (`text`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "chạy script cad", "chay script cad", "cad script"]
+
+[tools."cad__execute"]
+domain = "autocad"
+append_description = "Thực thi lệnh CADCraft có cấu trúc JSON (`command`, `params`, ví dụ `line`, `circle`, `layer.new`, `export`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "chạy lệnh cad", "chay lenh cad", "execute cad", "vẽ cad", "ve cad", "polyline", "layer", "vẽ mặt bằng", "ve mat bang"]
+
+[tools."cad__list_commands"]
+domain = "autocad"
+append_description = "Discover CADCraft command IDs via `filter`."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."cad__inspect_drawing"]
+domain = "autocad"
+append_description = "Kiểm tra tóm tắt bản vẽ CAD: đối tượng, layer, block, layout, kích thước khung (`entities`, `limit`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "kiểm tra bản vẽ", "kiem tra ban ve", "inspect drawing", "thông tin bản vẽ", "thong tin ban ve"]
+
+[tools."cad__query_entities"]
+domain = "autocad"
+append_description = "Truy vấn các đối tượng CAD theo loại, layer, vùng chọn hoặc cửa sổ (`type`, `layer`, `window`, `limit`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "truy vấn đối tượng", "truy van doi tuong", "query entities", "bóc tách", "boc tach", "đếm đối tượng", "dem doi tuong"]
+
+[tools."cad__render"]
+domain = "autocad"
+append_description = "Kết xuất bản vẽ CAD ra ảnh PNG hoặc lưu file (`path`, `width`, `height`, `window`, `plot_style`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "render bản vẽ", "render ban ve", "xuất ảnh cad", "xuat anh cad", "cad render"]
+
+[tools."cad__find_text"]
+domain = "autocad"
+append_description = "Đọc và tìm chữ TEXT/MTEXT/attribute trong bản vẽ CAD (`query`, `contains`, `layer`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "tìm chữ bản vẽ", "tim chu ban ve", "find text cad", "đọc chữ cad", "doc chu cad"]
+
+[tools."cad__new_drawing"]
+domain = "autocad"
+append_description = "Tạo bản vẽ CAD mới hệ mét hoặc inch (`metric`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "tạo bản vẽ mới", "tao ban ve moi", "new drawing", "vẽ mặt bằng", "ve mat bang"]
+
+[tools."cad__open"]
+domain = "autocad"
+append_description = "Mở file bản vẽ .dxf hoặc .dwg (`path`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "mở bản vẽ", "mo ban ve", "mở dwg", "mo dwg", "mở dxf", "mo dxf", "open drawing"]
+
+[tools."cad__save"]
+domain = "autocad"
+append_description = "Lưu hoặc xuất bản vẽ CAD ra .dxf/.dwg/.svg/.png/.pdf (`path`)."
+is_core = true
+is_destructive = false
+tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "lưu bản vẽ", "luu ban ve", "xuất bản vẽ", "xuat ban ve", "save drawing"]
+
+[tools."cad__cancel"]
+domain = "autocad"
+append_description = "Cancel active CAD command or clear selection."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["cancel"]
+
+# ==================== FIG ====================
+
+[tools."fig__list_commands"]
+domain = "fig"
+append_description = "Discover FigCraft command IDs (`filter`, `brief`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["list_commands"]
+
+[tools."fig__run_command"]
+domain = "fig"
+append_description = "Chạy lệnh FigCraft theo id và JSON params (`command`, `params`, `document`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "chạy lệnh fig", "chay lenh fig", "run command", "frame", "node"]
+
+[tools."fig__batch"]
+domain = "fig"
+append_description = "Chạy nhiều lệnh FigCraft gộp thành một bước undo (`commands`, `document`, `onError`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "chạy hàng loạt", "chay hang loat", "batch"]
+
+[tools."fig__create_node"]
+domain = "fig"
+append_description = "Tạo layer/frame/text/shape mới trong FigCraft (`type`, `x`, `y`, `width`, `height`, `parent`, `text`, `props`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "tạo layer", "tao layer", "tạo frame", "tao frame", "create node", "thiết kế giao diện", "thiet ke giao dien", "ui card"]
+
+[tools."fig__set_properties"]
+domain = "fig"
+append_description = "Cập nhật thuộc tính cho một hoặc nhiều layer (`props`, `ids`, `document`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "sửa thuộc tính", "sua thuoc tinh", "set properties", "chỉnh layer", "chinh layer"]
+
+[tools."fig__inspect_document"]
+domain = "fig"
+append_description = "Kiểm tra cây layer, trang hiện tại và vùng chọn của tài liệu FigCraft (`document`, `depth`, `allPages`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "kiểm tra thiết kế", "kiem tra thiet ke", "inspect document", "cây layer", "cay layer"]
+
+[tools."fig__get_node"]
+domain = "fig"
+append_description = "Lấy chi tiết một layer và các layer con theo `id` (`id`, `depth`, `document`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "xem layer", "xem node", "get node"]
+
+[tools."fig__design_context"]
+domain = "fig"
+append_description = "Lấy đầy đủ ngữ cảnh thiết kế (layout, token, giá trị explicit/derived) để chuyển sang code (`ids`, `scope`, `depth`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "ngữ cảnh thiết kế", "ngu canh thiet ke", "design context", "code ui"]
+
+[tools."fig__export_assets"]
+domain = "fig"
+append_description = "Xuất tài nguyên ảnh và vector của vùng chọn vào thư mục (`dir`, `ids`, `dryRun`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "xuất tài nguyên", "xuat tai nguyen", "export assets"]
+
+[tools."fig__compare_design"]
+domain = "fig"
+append_description = "So sánh ảnh chụp giao diện đã code với frame thiết kế (`image`, `id`, `tolerance`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "so sánh thiết kế", "so sanh thiet ke", "compare design"]
+
+[tools."fig__component_mappings"]
+domain = "fig"
+append_description = "Xem ánh xạ giữa component thiết kế và component code (`ids`, `root`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "ánh xạ component", "anh xa component", "component mappings"]
+
+[tools."fig__sync_mappings"]
+domain = "fig"
+append_description = "Đồng bộ `figcraft.connect.json` với mã nguồn (`direction`: import/export, `path`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "đồng bộ mapping", "dong bo mapping", "sync mappings"]
+
+[tools."fig__select"]
+domain = "fig"
+append_description = "Select layer IDs (`ids`, `document`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["select"]
+
+[tools."fig__export"]
+domain = "fig"
+append_description = "Xuất layer/trang ra PNG, JPG, SVG, WEBP, PDF hoặc Android XML (`format`, `path`, `ids`, `scale`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "xuất thiết kế", "xuat thiet ke", "export svg", "export png", "fig export"]
+
+[tools."fig__screenshot"]
+domain = "fig"
+append_description = "Capture canvas viewport screenshot (`ids`, `scale`, `maxSize`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["screenshot"]
+
+[tools."fig__open_file"]
+domain = "fig"
+append_description = "Mở file thiết kế .figcraft, .json, .fig, .sketch hoặc .xd (`path`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "mở file thiết kế", "mo file thiet ke", "mở figma", "mo figma", "open file"]
+
+[tools."fig__save_file"]
+domain = "fig"
+append_description = "Lưu tài liệu thiết kế ra .figcraft hoặc .fig (`path`, `document`)."
+is_core = true
+is_destructive = false
+tags = ["fig", "figcraft", "figma", "thiết kế ui", "thiet ke ui", "giao diện", "giao dien", "ui", "card", "lưu thiết kế", "luu thiet ke", "save file"]
+
+[tools."fig__undo"]
+domain = "fig"
+append_description = "Undo last canvas edit (`document`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["undo"]
+
+[tools."fig__redo"]
+domain = "fig"
+append_description = "Redo undone canvas edit (`document`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["redo"]
+
+[tools."fig__pointer"]
+domain = "fig"
+append_description = "Send pointer gesture (`x`, `y`, `to`, `tool`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["pointer"]
+
+[tools."fig__key"]
+domain = "fig"
+append_description = "Press keyboard key (`key`, `cmd`, `ctrl`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["keyboard", "shortcut"]
+
+[tools."fig__type_text"]
+domain = "fig"
+append_description = "Type raw text into focused text node (`text`, `id`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["type_text"]
+
+[tools."fig__inspect_ui"]
+domain = "fig"
+append_description = "Inspect desktop window UI state."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."fig__wait_for_changes"]
+domain = "fig"
+append_description = "Wait for comment events (`after`, `timeoutMs`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["wait_for_changes"]
+
+[tools."fig__agent_folders"]
+domain = "fig"
+append_description = "Query permitted read/write folders."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["agent_folders"]
+
+# ==================== PHOTO ====================
+
+[tools."photo__agent_folders"]
+domain = "photo"
+append_description = "Query permitted read/write folders."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["agent_folders"]
+
+[tools."photo__command_batch"]
+domain = "photo"
+append_description = "Chạy hàng loạt lệnh chỉnh ảnh PhotoCraft theo thứ tự (`steps`, `stop_on_error`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "chạy hàng loạt", "chay hang loat", "command batch"]
+
+[tools."photo__command_list"]
+domain = "photo"
+append_description = "Discover PhotoCraft command IDs (`compact`, `id`, `filter`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["command_list"]
+
+[tools."photo__command_run"]
+domain = "photo"
+append_description = "Chạy lệnh chỉnh sửa ảnh PhotoCraft theo id và params (`id`, `params`, `wait`, ví dụ `image.imageSize`, `filter.blur.gaussianBlur`, `layer.new.layer`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "chạy lệnh ảnh", "chay lenh anh", "command run", "resize", "crop", "filter", "layer"]
+
+[tools."photo__doc_close"]
+domain = "photo"
+append_description = "Close active image handle without saving (`index`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["doc_close"]
+
+[tools."photo__doc_export"]
+domain = "photo"
+append_description = "Xuất ảnh sang định dạng khác như PNG, JPG, WEBP, PSD, TIFF (`path`, `format`, `quality`, `index`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "xuất ảnh", "xuat anh", "export image", "png", "jpg", "webp"]
+
+[tools."photo__doc_export_data_sets"]
+domain = "photo"
+append_description = "Export variable data sets to `dir` (`dir`, `format`, `data_sets`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["export_data_sets"]
+
+[tools."photo__doc_export_layers"]
+domain = "photo"
+append_description = "Xuất từng layer thành file ảnh riêng vào thư mục (`dir`, `format`, `prefix`, `visible_only`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "xuất layer", "xuat layer", "export layers", "tách layer", "tach layer"]
+
+[tools."photo__doc_import_data_sets"]
+domain = "photo"
+append_description = "Import variable data sets CSV (`path`, `delimiter`, `index`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["import_data_sets"]
+
+[tools."photo__doc_inspect"]
+domain = "photo"
+append_description = "Kiểm tra trạng thái tài liệu ảnh: cây layer, lịch sử, vùng chọn (`index`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "kiểm tra ảnh", "kiem tra anh", "xem layer", "doc inspect"]
+
+[tools."photo__doc_new"]
+domain = "photo"
+append_description = "Tạo canvas ảnh mới với kích thước, nền và hệ màu (`width`, `height`, `mode`, `background`, `name`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "tạo ảnh mới", "tao anh moi", "tạo canvas", "tao canvas", "doc new", "new image", "thiết kế poster", "thiet ke poster"]
+
+[tools."photo__doc_open"]
+domain = "photo"
+append_description = "Mở file ảnh hoặc PSD/PSB (`path`, `approve_high_memory`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "mở ảnh", "mo anh", "mở psd", "mo psd", "open image", "doc open"]
+
+[tools."photo__doc_place"]
+domain = "photo"
+append_description = "Chèn thêm ảnh hoặc file thành Smart Object vào tài liệu đang mở (`path`, `scale`, `fit`, `center`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "chèn ảnh", "chen anh", "place embedded", "doc place", "ghép ảnh", "ghep anh"]
+
+[tools."photo__doc_replace_smart_object"]
+domain = "photo"
+append_description = "Thay nội dung Smart Object layer bằng file khác giữ nguyên biến đổi (`path`, `layer`, `index`)."
+is_core = true
+is_destructive = true
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "thay smart object", "replace smart object"]
+
+[tools."photo__doc_save"]
+domain = "photo"
+append_description = "Lưu tài liệu ảnh (.pcraft, .psd, .png, .jpg, .webp, .tif) (`path`, `format`, `quality`, `index`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "lưu ảnh", "luu anh", "save image", "doc save"]
+
+[tools."photo__doc_select"]
+domain = "photo"
+append_description = "Switch active open document index (`index`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["doc_select"]
+
+[tools."photo__jobs_cancel"]
+domain = "photo"
+append_description = "Cancel background job by id (`job`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["jobs", "cancel"]
+
+[tools."photo__jobs_list"]
+domain = "photo"
+append_description = "List background job progress and history."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["jobs"]
+
+[tools."photo__render_preview"]
+domain = "photo"
+append_description = "Kết xuất ảnh gộp hiện tại ra PNG để xem trước (`index`, `max_side`)."
+is_core = true
+is_destructive = false
+tags = ["photo", "photocraft", "photoshop", "psd", "ảnh", "anh", "hình ảnh", "hinh anh", "chỉnh ảnh", "chinh anh", "thiết kế ảnh", "thiet ke anh", "poster", "xem trước ảnh", "xem truoc anh", "render preview", "preview"]
+
+[tools."photo__session_list"]
+domain = "photo"
+append_description = "List open session document indices."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["session_list"]
+
+# ==================== FILM ====================
+
+[tools."film__command_batch"]
+domain = "film"
+append_description = "Chạy hàng loạt lệnh dựng phim FilmCraft theo thứ tự (`steps`, `stop_on_error`)."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "chạy hàng loạt", "chay hang loat", "command batch"]
+
+[tools."film__command_list"]
+domain = "film"
+append_description = "Discover FilmCraft command IDs (`filter`, `enabled_only`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["command_list"]
+
+[tools."film__command_run"]
+domain = "film"
+append_description = "Chạy lệnh dựng phim FilmCraft theo id và params (`id`, `params`, ví dụ `file.newProject`, `file.newSequence`, `timeline.place`, `timeline.razor`)."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "chạy lệnh video", "chay lenh video", "cắt ghép video", "cat ghep video", "command run", "thêm phụ đề", "them phu de"]
+
+[tools."film__doc_inspect"]
+domain = "film"
+append_description = "Kiểm tra toàn bộ dự án video và sequence đang hoạt động dạng JSON."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "kiểm tra dự án video", "kiem tra du an video", "doc inspect"]
+
+[tools."film__media_import"]
+domain = "film"
+append_description = "Nhập file video, âm thanh hoặc chuỗi ảnh vào dự án FilmCraft (`paths`, `bin`, `image_sequence`)."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "nhập media", "nhap media", "nhập video", "nhap video", "media import"]
+
+[tools."film__project_inspect"]
+domain = "film"
+append_description = "Xem cây thư mục bin, clip nguồn và sequence trong dự án video."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "kiểm tra project", "kiem tra project", "project inspect"]
+
+[tools."film__render_frame"]
+domain = "film"
+append_description = "Kết xuất một khung hình của sequence tại giây `seconds` ra PNG (`seconds`, `max_side`)."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "xuất khung hình", "xuat khung hinh", "render frame"]
+
+[tools."film__render_preview"]
+domain = "film"
+append_description = "Xem trước khung hình sequence tại playhead hoặc giây `seconds` dạng PNG (`seconds`, `max_side`)."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "xem trước video", "xem truoc video", "render preview"]
+
+[tools."film__sequence_inspect"]
+domain = "film"
+append_description = "Xem chi tiết track, clip, hiệu ứng, chuyển cảnh và marker trên sequence hiện hành."
+is_core = true
+is_destructive = false
+tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "kiểm tra timeline", "kiem tra timeline", "sequence inspect"]
+
+[tools."film__ui_click"]
+domain = "film"
+append_description = "Click desktop UI element (`id`, `x`, `y`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["ui_automation", "click"]
+
+[tools."film__ui_control"]
+domain = "film"
+append_description = "Call desktop UI control method (`method`, `params`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."film__ui_drag"]
+domain = "film"
+append_description = "Drag desktop UI element (`from`, `to`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."film__ui_elements"]
+domain = "film"
+append_description = "List visible desktop UI elements (`prefix`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."film__ui_inspect"]
+domain = "film"
+append_description = "Inspect desktop UI playback/panel state."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."film__ui_key"]
+domain = "film"
+append_description = "Press desktop UI key (`key`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["ui_automation", "keyboard", "shortcut"]
+
+[tools."film__ui_screenshot"]
+domain = "film"
+append_description = "Capture desktop UI panel screenshot (`panel`, `max_side`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation", "screenshot"]
+
+[tools."film__ui_type"]
+domain = "film"
+append_description = "Type text into focused UI field (`text`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["ui_automation"]

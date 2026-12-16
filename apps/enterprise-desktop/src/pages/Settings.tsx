@@ -1,13 +1,45 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, LlmModelProfile, RoleId, RolePack, VisionStatusDto } from "../api";
+import {
+  api,
+  HitlLevel,
+  LlmModelProfile,
+  ProviderMode,
+  RoleId,
+  RolePack,
+  VisionStatusDto,
+  WebAccountInfo,
+} from "../api";
+import WebAccountsPanel, {
+  DEFAULT_WEB_ACCOUNTS,
+  getWebProviderByAlias,
+  isWebRouteOrModel,
+  mergeWebAccounts,
+  WEB_PROVIDER_LIST,
+} from "../components/WebAccountsPanel";
+
+export type ProviderSettingsSubTab = "api" | "local" | "web_accounts";
 
 interface SettingsProps {
   onSaved?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  embedded?: boolean;
+  initialProviderTab?: ProviderSettingsSubTab;
 }
 
-type ProviderMode = "ollama_cloud" | "ollama_local" | "scripted";
+const KNOWN_SETTINGS_PROVIDERS = new Set([
+  "ollama_cloud",
+  "ollama_local",
+  "scripted",
+  "openai",
+  "anthropic",
+  "gemini",
+  "local_bridge",
+  "gateway",
+  "chatgpt_web",
+  "claude_web",
+  "gemini_web",
+]);
 
 const MAX_LLM_MODELS = 3;
 
@@ -18,6 +50,20 @@ const MODEL_PRESET_CHIPS = [
   "kimi-k3",
   "glm-5.4",
   "mistral-large-4",
+  "web/chatgpt-default",
+  "web/claude-default",
+  "web/gemini-default",
+];
+
+const FALLBACK_ROUTE_PRESETS: { id: string; label: string; group: "web" | "cloud" | "local" }[] = [
+  { id: "web/chatgpt-default", label: "ChatGPT Web (web/chatgpt-default)", group: "web" },
+  { id: "web/claude-default", label: "Claude Web (web/claude-default)", group: "web" },
+  { id: "web/gemini-default", label: "Gemini Web (web/gemini-default)", group: "web" },
+  { id: "ollama_cloud", label: "Ollama Cloud", group: "cloud" },
+  { id: "openai", label: "OpenAI API", group: "cloud" },
+  { id: "anthropic", label: "Anthropic API", group: "cloud" },
+  { id: "gemini", label: "Google Gemini API", group: "cloud" },
+  { id: "ollama_local", label: "Local Ollama", group: "local" },
 ];
 
 const MODEL_ROLE_OPTIONS: { value: string; label: string }[] = [
@@ -109,7 +155,18 @@ function findSyncedVisionModel(profiles: LlmModelProfile[]): string {
   return found ? found.model.trim() : "";
 }
 
-export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
+export default function Settings({
+  onSaved,
+  onDirtyChange,
+  embedded = false,
+  initialProviderTab,
+}: SettingsProps) {
+  const [providerSubTab, setProviderSubTab] = useState<ProviderSettingsSubTab>(
+    initialProviderTab ?? "api",
+  );
+  const [webAccounts, setWebAccounts] = useState<WebAccountInfo[]>(DEFAULT_WEB_ACCOUNTS);
+  const [fallbackRoutes, setFallbackRoutes] = useState<string[]>([]);
+  const [customFallbackInput, setCustomFallbackInput] = useState("");
   const [provider, setProvider] = useState<ProviderMode>("ollama_cloud");
   const [baseUrl, setBaseUrl] = useState("https://ollama.com");
   const [model, setModel] = useState("gpt-oss:120b");
@@ -128,6 +185,7 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
   const [workspacesDir, setWorkspacesDir] = useState("");
   const [manifestUrl, setManifestUrl] = useState("");
   const [autoUpdateOnStartup, setAutoUpdateOnStartup] = useState(true);
+  const [hitlLevel, setHitlLevel] = useState<HitlLevel>("balanced");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -138,9 +196,22 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
   }, [dirty, onDirtyChange]);
 
   useEffect(() => {
+    if (initialProviderTab) {
+      setProviderSubTab(initialProviderTab);
+    }
+  }, [initialProviderTab]);
+
+  useEffect(() => {
     Promise.all([api.getSettings(), api.listRoles()])
       .then(([s, r]) => {
         setProvider(s.providerMode);
+        if (!initialProviderTab) {
+          if (s.providerMode === "ollama_local" || s.providerMode === "local_bridge") {
+            setProviderSubTab("local");
+          } else if (isWebRouteOrModel(s.providerMode) || isWebRouteOrModel(s.model)) {
+            setProviderSubTab("web_accounts");
+          }
+        }
         setBaseUrl(s.baseUrl);
         setModel(s.model);
         const initialModels = normalizeInitialModels(s.models, s.model);
@@ -155,12 +226,18 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         setWorkspacesDir(s.workspacesDir ?? "");
         setManifestUrl(s.manifestUrl ?? "");
         setAutoUpdateOnStartup(s.autoUpdateOnStartup ?? true);
+        setHitlLevel(s.hitlLevel ?? "balanced");
+        setFallbackRoutes(s.fallbackRoutes ?? []);
         setRoles(r);
         setDirty(false);
         api.checkVisionStatus().then(setVisionStatus).catch(() => {});
+        api
+          .getAllWebProvidersStatus()
+          .then((list) => setWebAccounts(mergeWebAccounts(list)))
+          .catch(() => {});
       })
       .catch((e) => setError(String(e)));
-  }, []);
+  }, [initialProviderTab]);
 
   const applyModelsChange = (nextModels: LlmModelProfile[]) => {
     const clamped = nextModels.slice(0, MAX_LLM_MODELS);
@@ -211,6 +288,22 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
           prev.map((m, i) => (i === 0 ? { ...m, model: "llama3.2" } : m)),
         );
       }
+    } else if (next === "openai") {
+      if (!baseUrl.trim() || baseUrl.includes("ollama.com") || baseUrl.includes("11434")) {
+        setBaseUrl("https://api.openai.com");
+      }
+    } else if (next === "anthropic") {
+      if (!baseUrl.trim() || baseUrl.includes("ollama.com") || baseUrl.includes("11434")) {
+        setBaseUrl("https://api.anthropic.com");
+      }
+    } else if (next === "gemini") {
+      if (!baseUrl.trim() || baseUrl.includes("ollama.com") || baseUrl.includes("11434")) {
+        setBaseUrl("https://generativelanguage.googleapis.com");
+      }
+    } else if (next === "local_bridge") {
+      if (!baseUrl.trim() || baseUrl.includes("ollama.com")) {
+        setBaseUrl("http://127.0.0.1:11434");
+      }
     }
   };
 
@@ -247,6 +340,8 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         workspacesDir: workspacesDir.trim(),
         manifestUrl: manifestUrl.trim(),
         autoUpdateOnStartup,
+        hitlLevel,
+        fallbackRoutes,
       });
       setProvider(updated.providerMode);
       setBaseUrl(updated.baseUrl);
@@ -260,6 +355,8 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
       setWorkspacesDir(updated.workspacesDir);
       setManifestUrl(updated.manifestUrl ?? "");
       setAutoUpdateOnStartup(updated.autoUpdateOnStartup);
+      setHitlLevel(updated.hitlLevel ?? "balanced");
+      setFallbackRoutes(updated.fallbackRoutes ?? fallbackRoutes);
       setApiKey("");
       setDirty(false);
       setStatusMsg("Đã lưu cấu hình.");
@@ -315,6 +412,32 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
     }
   };
 
+  const handleAddFallbackRoute = (routeId: string) => {
+    const trimmed = routeId.trim();
+    if (!trimmed) return;
+    if (fallbackRoutes.some((r) => r.toLowerCase() === trimmed.toLowerCase())) return;
+    setFallbackRoutes((prev) => [...prev, trimmed]);
+    setDirty(true);
+  };
+
+  const handleRemoveFallbackRoute = (routeId: string) => {
+    setFallbackRoutes((prev) => prev.filter((r) => r !== routeId));
+    setDirty(true);
+  };
+
+  const handleMoveFallbackRoute = (index: number, delta: -1 | 1) => {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= fallbackRoutes.length) return;
+    setFallbackRoutes((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(nextIdx, 0, item);
+      return copy;
+    });
+    setDirty(true);
+  };
+
+  const connectedWebCount = webAccounts.filter((a) => a.status === "connected").length;
   const hasVisionSlot = models.some(
     (m) => (m.supportsVision || m.role === "vision") && m.model.trim().length > 0,
   );
@@ -323,10 +446,14 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
     : (visionStatus?.effectiveVisionReady ?? (hasVisionSlot || Boolean(visionModel.trim())));
 
   return (
-    <div>
+    <div className={embedded ? "embedded-page" : undefined}>
       <div className="page-header">
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <h1>Cài đặt Hệ thống & LLM</h1>
+          {embedded ? (
+            <h2 style={{ margin: 0, fontSize: 17 }}>Cấu hình Hệ thống & LLM</h2>
+          ) : (
+            <h1>Cài đặt Hệ thống & LLM</h1>
+          )}
           {dirty && <span className="badge warn">Chưa lưu thay đổi</span>}
         </div>
       </div>
@@ -342,16 +469,96 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
         </div>
       )}
 
-      <div className="card" style={{ maxWidth: 760 }}>
+      <div className="card" style={{ maxWidth: 820 }}>
+        {/* Provider Mode Sub-Tabs: API Keys | Local (Ollama) | Tài khoản Web (Không cần API Key) */}
+        <div
+          className="provider-subtabs"
+          role="tablist"
+          aria-label="Nguồn nhà cung cấp AI"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={providerSubTab === "api"}
+            className={`provider-subtab${providerSubTab === "api" ? " active" : ""}`}
+            onClick={() => {
+              setProviderSubTab("api");
+              if (provider === "ollama_local" || provider === "local_bridge") {
+                handleProviderChange("ollama_cloud");
+              }
+            }}
+          >
+            <span>API Keys</span>
+            {hasApiKey && <span className="badge ok">Đã cấu hình</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={providerSubTab === "local"}
+            className={`provider-subtab${providerSubTab === "local" ? " active" : ""}`}
+            onClick={() => {
+              setProviderSubTab("local");
+              if (provider !== "ollama_local" && provider !== "local_bridge") {
+                handleProviderChange("ollama_local");
+              }
+            }}
+          >
+            <span>Local (Ollama)</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={providerSubTab === "web_accounts"}
+            className={`provider-subtab${providerSubTab === "web_accounts" ? " active" : ""}`}
+            onClick={() => setProviderSubTab("web_accounts")}
+          >
+            <span>Tài khoản Web (Không cần API Key)</span>
+            <span className={`badge ${connectedWebCount > 0 ? "ok" : "primary"}`}>
+              {connectedWebCount > 0 ? `${connectedWebCount} kết nối • $0` : "$0"}
+            </span>
+          </button>
+        </div>
+
+        {providerSubTab === "web_accounts" && (
+          <div style={{ marginBottom: 16 }}>
+            <WebAccountsPanel onAccountsChange={setWebAccounts} />
+          </div>
+        )}
+
+        {providerSubTab !== "web_accounts" && (
+          <>
         <div className="form-field">
           <label>Nhà cung cấp LLM</label>
           <select
             value={provider}
             onChange={(e) => handleProviderChange(e.target.value as ProviderMode)}
           >
-            <option value="ollama_cloud">Ollama Cloud</option>
-            <option value="ollama_local">Local Ollama</option>
-            <option value="scripted">Scripted (Offline Test)</option>
+            {providerSubTab === "local" ? (
+              <>
+                <option value="ollama_local">Local Ollama</option>
+                <option value="local_bridge">Local Bridge</option>
+                <option value="scripted">Scripted (Offline Test)</option>
+                {provider !== "ollama_local" &&
+                  provider !== "local_bridge" &&
+                  provider !== "scripted" && (
+                    <option value={provider}>{provider}</option>
+                  )}
+              </>
+            ) : (
+              <>
+                <option value="ollama_cloud">Ollama Cloud</option>
+                <option value="ollama_local">Local Ollama</option>
+                <option value="openai">OpenAI / Compatible</option>
+                <option value="anthropic">Anthropic (Claude)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="local_bridge">Local Bridge</option>
+                <option value="gateway">LLM Gateway</option>
+                <option value="scripted">Scripted (Offline Test)</option>
+                {!KNOWN_SETTINGS_PROVIDERS.has(provider) && (
+                  <option value={provider}>{provider}</option>
+                )}
+              </>
+            )}
           </select>
         </div>
 
@@ -665,6 +872,145 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
             }}
           />
         </div>
+          </>
+        )}
+
+        {/* Fallback Model Chain (supports web/*, cloud API, and local Ollama routes) */}
+        <div
+          className="form-field"
+          style={{
+            border: "1px solid var(--border)",
+            borderRadius: 10,
+            padding: 12,
+            background: "var(--surface-alt)",
+          }}
+        >
+          <label style={{ marginBottom: 2 }}>
+            Chuỗi Model Dự phòng (Fallback Chain)
+          </label>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>
+            Tự động chuyển sang model tiếp theo khi model chính gặp giới hạn tốc độ (Rate Limit)
+            hoặc hết phiên đăng nhập. Hỗ trợ cả các tài khoản Web (<code>web/chatgpt-default</code>,{" "}
+            <code>web/claude-default</code>, <code>web/gemini-default</code>).
+          </div>
+
+          <div className="fallback-chain-list">
+            {fallbackRoutes.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                Chưa cấu hình model dự phòng. Chọn nhanh bên dưới để thêm vào chuỗi fallback.
+              </div>
+            ) : (
+              fallbackRoutes.map((routeId, idx) => {
+                const webMeta = getWebProviderByAlias(routeId);
+                const webAcc = webMeta
+                  ? webAccounts.find((a) => a.provider === webMeta.provider)
+                  : undefined;
+                return (
+                  <div key={`${routeId}-${idx}`} className="fallback-chain-row">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <span className="badge primary">#{idx + 1}</span>
+                      <code style={{ fontSize: 12 }}>{routeId}</code>
+                      {webMeta && <span className="web-cost-badge compact">Gói Web • $0</span>}
+                      {webAcc && webAcc.status !== "connected" && (
+                        <span className="badge warn">Chưa kết nối</span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveFallbackRoute(idx, -1)}
+                        style={{ padding: "2px 7px", fontSize: 11 }}
+                        title="Đưa lên ưu tiên cao hơn"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === fallbackRoutes.length - 1}
+                        onClick={() => handleMoveFallbackRoute(idx, 1)}
+                        style={{ padding: "2px 7px", fontSize: 11 }}
+                        title="Đưa xuống ưu tiên thấp hơn"
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => handleRemoveFallbackRoute(routeId)}
+                        style={{ padding: "2px 8px", fontSize: 11 }}
+                      >
+                        Xóa
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="fallback-quick-add">
+            <span style={{ fontSize: 11.5, color: "var(--muted)", marginRight: 4 }}>
+              Thêm nhanh:
+            </span>
+            {FALLBACK_ROUTE_PRESETS.map((preset) => {
+              const alreadyAdded = fallbackRoutes.some(
+                (r) => r.toLowerCase() === preset.id.toLowerCase(),
+              );
+              const webMeta = WEB_PROVIDER_LIST.find((w) => w.modelAlias === preset.id);
+              const webAcc = webMeta
+                ? webAccounts.find((a) => a.provider === webMeta.provider)
+                : undefined;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={alreadyAdded}
+                  onClick={() => handleAddFallbackRoute(preset.id)}
+                  className="fallback-preset-chip"
+                  title={preset.label}
+                >
+                  <span>+ {preset.id}</span>
+                  {webMeta && (
+                    <span
+                      className={`fallback-chip-dot ${
+                        webAcc?.status === "connected" ? "ok" : "muted"
+                      }`}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+            <input
+              type="text"
+              placeholder="Hoặc nhập route/model ID tùy chỉnh (VD: web/claude-default, openai)..."
+              value={customFallbackInput}
+              onChange={(e) => setCustomFallbackInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && customFallbackInput.trim()) {
+                  e.preventDefault();
+                  handleAddFallbackRoute(customFallbackInput);
+                  setCustomFallbackInput("");
+                }
+              }}
+              style={{ fontSize: 12, padding: "6px 9px" }}
+            />
+            <button
+              type="button"
+              disabled={!customFallbackInput.trim()}
+              onClick={() => {
+                handleAddFallbackRoute(customFallbackInput);
+                setCustomFallbackInput("");
+              }}
+              style={{ whiteSpace: "nowrap", fontSize: 12 }}
+            >
+              + Thêm vào Fallback
+            </button>
+          </div>
+        </div>
 
         <div className="form-field">
           <label>Thư mục Workspace mặc định (nơi lưu tệp kết quả của Agent)</label>
@@ -795,6 +1141,74 @@ export default function Settings({ onSaved, onDirtyChange }: SettingsProps) {
           </div>
 
           <button onClick={handleAddReadDir}>+ Thêm thư mục được phép đọc...</button>
+        </div>
+
+        <div
+          className="form-field"
+          style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 12 }}
+        >
+          <label>Cấp độ xác nhận người dùng (HITL)</label>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>
+            Chọn mức độ Agent tự động thực thi với snapshot bảo vệ hay dừng lại chờ bạn xác nhận.
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {(
+              [
+                {
+                  value: "system_only",
+                  title: "Chỉ hỏi khi ảnh hưởng hệ thống Local (system_only)",
+                  desc: "Craft Apps và hầu hết thao tác công việc tự động chạy kèm snapshot. Chỉ dừng hỏi khi có lệnh shell/OS/plugin hệ thống, rủi ro bảo mật (tainted input), hoặc checkpoint trung gian.",
+                },
+                {
+                  value: "balanced",
+                  title: "Cân bằng (Khuyên dùng) (balanced)",
+                  desc: "Craft Apps (Word, Excel, Slide, PDF, CAD, Art...) chạy thông suốt với snapshot tự động. Dừng hỏi xác nhận với lệnh hệ thống local, gửi mail/tin nhắn ra ngoài, Business MCP, hoặc checkpoint trung gian có kết quả.",
+                },
+                {
+                  value: "strict",
+                  title: "Chặt chẽ (strict)",
+                  desc: "Dừng hỏi phê duyệt cho cả các thao tác xóa, ghi đè hoặc in ấn trong Craft Apps bên cạnh lệnh hệ thống và thao tác gửi ra ngoài.",
+                },
+              ] as { value: HitlLevel; title: string; desc: string }[]
+            ).map((opt) => {
+              const selected = hitlLevel === opt.value;
+              return (
+                <label
+                  key={opt.value}
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 10,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: selected ? "1px solid var(--primary, #2563eb)" : "1px solid var(--border)",
+                    background: selected ? "var(--surface-alt)" : "var(--surface)",
+                    cursor: "pointer",
+                    fontWeight: 400,
+                    marginBottom: 0,
+                  }}
+                >
+                  <input
+                    type="radio"
+                    name="hitl-level"
+                    value={opt.value}
+                    checked={selected}
+                    onChange={() => {
+                      setHitlLevel(opt.value);
+                      setDirty(true);
+                    }}
+                    style={{ marginTop: 3 }}
+                  />
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{opt.title}</div>
+                    <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                      {opt.desc}
+                    </div>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
         </div>
 
         <div style={{ display: "flex", gap: 10, marginTop: 14 }}>

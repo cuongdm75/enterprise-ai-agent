@@ -57,6 +57,14 @@ max_read_file_bytes = 33554432
 # max_tokens_per_agent = 150000
 
 [policy]
+# Human-in-the-Loop (HITL) approval strictness level:
+# - "system_only": Require approval only for OS/shell/process/registry/arbitrary-code execution tools
+#   and intermediate checkpoints (plus tainted external actions when untrusted input is active).
+# - "balanced" (default): Auto-allow local Craft App document tools with workspace snapshots; require
+#   approval for system-impacting commands, external messaging/business writes (Mail/Zalo/Jira/etc.),
+#   and explicit intermediate checkpoints.
+# - "strict": Legacy strict mode; also requires approval for destructive/print Craft App tools.
+hitl_level = "balanced"
 # Allow agent to read files outside the job workspace (read-only; writes are always sandboxed).
 # Note: Only DeckCraft and FigCraft support repeatable --automation-read-root CLI flags for external dirs;
 # single-root ArtCraft CLIs (WordCraft, PdfCraft, CADCraft) confine reads to workspaces_dir, and GridCraft uses `mcp` without root flags.

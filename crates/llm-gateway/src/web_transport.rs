@@ -1,0 +1,287 @@
+use std::fmt;
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::types::GatewayResult;
+
+pub const WEB_CHATGPT_MODEL_ALIAS: &str = "web/chatgpt-default";
+pub const WEB_CLAUDE_MODEL_ALIAS: &str = "web/claude-default";
+pub const WEB_GEMINI_MODEL_ALIAS: &str = "web/gemini-default";
+pub const WEB_SUBSCRIPTION_COST_LABEL: &str = "Web Subscription";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WebProviderKind {
+    #[serde(rename = "chatgpt_web")]
+    ChatGptWeb,
+    #[serde(rename = "claude_web")]
+    ClaudeWeb,
+    #[serde(rename = "gemini_web")]
+    GeminiWeb,
+}
+
+impl WebProviderKind {
+    pub const ALL: [Self; 3] = [Self::ChatGptWeb, Self::ClaudeWeb, Self::GeminiWeb];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ChatGptWeb => "chatgpt_web",
+            Self::ClaudeWeb => "claude_web",
+            Self::GeminiWeb => "gemini_web",
+        }
+    }
+
+    pub const fn profile_dir_name(&self) -> &'static str {
+        match self {
+            Self::ChatGptWeb => "chatgpt",
+            Self::ClaudeWeb => "claude",
+            Self::GeminiWeb => "gemini",
+        }
+    }
+
+    pub const fn model_alias(&self) -> &'static str {
+        match self {
+            Self::ChatGptWeb => WEB_CHATGPT_MODEL_ALIAS,
+            Self::ClaudeWeb => WEB_CLAUDE_MODEL_ALIAS,
+            Self::GeminiWeb => WEB_GEMINI_MODEL_ALIAS,
+        }
+    }
+
+    pub const fn route_id(&self) -> &'static str {
+        self.model_alias()
+    }
+
+    pub const fn display_label(&self) -> &'static str {
+        match self {
+            Self::ChatGptWeb => "ChatGPT",
+            Self::ClaudeWeb => "Claude",
+            Self::GeminiWeb => "Gemini",
+        }
+    }
+
+    pub const fn login_url(&self) -> &'static str {
+        match self {
+            Self::ChatGptWeb => "https://chatgpt.com/",
+            Self::ClaudeWeb => "https://claude.ai/",
+            Self::GeminiWeb => "https://gemini.google.com/app",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "chatgpt_web"
+            | "chat_gpt_web"
+            | "chatgpt-web"
+            | "chatgpt"
+            | "web/chatgpt-default"
+            | "web/chatgpt" => Some(Self::ChatGptWeb),
+            "claude_web"
+            | "claude-web"
+            | "web/claude-default"
+            | "web/claude" => Some(Self::ClaudeWeb),
+            "gemini_web"
+            | "gemini-web"
+            | "web/gemini-default"
+            | "web/gemini" => Some(Self::GeminiWeb),
+            _ => None,
+        }
+    }
+
+    pub fn from_model_alias(model: &str) -> Option<Self> {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower == WEB_CHATGPT_MODEL_ALIAS || lower.starts_with("web/chatgpt") {
+            Some(Self::ChatGptWeb)
+        } else if lower == WEB_CLAUDE_MODEL_ALIAS || lower.starts_with("web/claude") {
+            Some(Self::ClaudeWeb)
+        } else if lower == WEB_GEMINI_MODEL_ALIAS || lower.starts_with("web/gemini") {
+            Some(Self::GeminiWeb)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for WebProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WebProviderKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown web provider `{s}`"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebProviderStatus {
+    #[default]
+    Disconnected,
+    LoggingIn,
+    Connected,
+    RequiresAttention,
+}
+
+impl WebProviderStatus {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::LoggingIn => "logging_in",
+            Self::Connected => "connected",
+            Self::RequiresAttention => "requires_attention",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disconnected" => Some(Self::Disconnected),
+            "logging_in" | "logging-in" | "loggingin" => Some(Self::LoggingIn),
+            "connected" => Some(Self::Connected),
+            "requires_attention" | "requires-attention" | "requiresattention" => {
+                Some(Self::RequiresAttention)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for WebProviderStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAccountInfo {
+    pub provider: WebProviderKind,
+    pub status: WebProviderStatus,
+    pub display_name: Option<String>,
+    pub last_verified_at: Option<i64>,
+}
+
+impl WebAccountInfo {
+    pub fn disconnected(provider: WebProviderKind) -> Self {
+        Self {
+            provider,
+            status: WebProviderStatus::Disconnected,
+            display_name: None,
+            last_verified_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebStreamEvent {
+    Delta(String),
+    Done,
+    RateLimited { retry_after_secs: Option<u64> },
+    AuthRequired,
+    Error(String),
+}
+
+/// Pure-Rust transport abstraction decoupling `llm-gateway` from Tauri / WebView UI.
+///
+/// The Tauri desktop backend implements this trait (`TauriWebSessionTransport`) and injects it
+/// into `AgentRuntime` / `LlmGateway`, while standalone tests use `MockWebSessionTransport`.
+#[async_trait]
+pub trait WebSessionTransport: Send + Sync {
+    async fn send_prompt(
+        &self,
+        provider: WebProviderKind,
+        request_id: &str,
+        prompt: &str,
+        is_new_chat: bool,
+    ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>>;
+
+    async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo;
+}
+
+/// Returns true if `model` refers to one of the registered `web/*` subscription aliases.
+pub fn is_web_model_alias(model: &str) -> bool {
+    WebProviderKind::from_model_alias(model).is_some()
+}
+
+/// Local tokenizer approximation for web-subscription calls where the remote web UI
+/// does not return exact API token counts.
+///
+/// Uses ~4 chars/token for ASCII/Latin text and ~2 chars/token for non-ASCII (e.g., CJK/Vietnamese
+/// multi-byte scripts), always returning at least 1 for non-empty input.
+pub fn estimate_tokens_local(text: &str) -> u64 {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let mut ascii_chars = 0u64;
+    let mut non_ascii_chars = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let est = ascii_chars.div_ceil(4) + non_ascii_chars.div_ceil(2);
+    est.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_provider_kind_serde_and_aliases() {
+        for kind in WebProviderKind::ALL {
+            let json = serde_json::to_string(&kind).unwrap();
+            let roundtrip: WebProviderKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, kind);
+            assert_eq!(WebProviderKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(WebProviderKind::parse(kind.model_alias()), Some(kind));
+            assert_eq!(WebProviderKind::from_model_alias(kind.model_alias()), Some(kind));
+            assert!(is_web_model_alias(kind.model_alias()));
+        }
+        assert_eq!(
+            serde_json::to_string(&WebProviderKind::ChatGptWeb).unwrap(),
+            "\"chatgpt_web\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WebProviderKind::ClaudeWeb).unwrap(),
+            "\"claude_web\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WebProviderKind::GeminiWeb).unwrap(),
+            "\"gemini_web\""
+        );
+        assert_eq!(WebProviderKind::ChatGptWeb.model_alias(), "web/chatgpt-default");
+        assert_eq!(WebProviderKind::ClaudeWeb.model_alias(), "web/claude-default");
+        assert_eq!(WebProviderKind::GeminiWeb.model_alias(), "web/gemini-default");
+        assert!(!is_web_model_alias("gpt-4o"));
+    }
+
+    #[test]
+    fn web_provider_status_serde() {
+        let cases = [
+            (WebProviderStatus::Disconnected, "\"disconnected\""),
+            (WebProviderStatus::LoggingIn, "\"logging_in\""),
+            (WebProviderStatus::Connected, "\"connected\""),
+            (WebProviderStatus::RequiresAttention, "\"requires_attention\""),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(serde_json::to_string(&status).unwrap(), expected);
+            assert_eq!(WebProviderStatus::parse(status.as_str()), Some(status));
+        }
+    }
+
+    #[test]
+    fn local_token_estimator_handles_ascii_and_unicode() {
+        assert_eq!(estimate_tokens_local(""), 0);
+        assert_eq!(estimate_tokens_local("   "), 0);
+        assert_eq!(estimate_tokens_local("hello world!"), 3);
+        let vn = estimate_tokens_local("Xin chào thế giới");
+        assert!(vn >= 5);
+    }
+}

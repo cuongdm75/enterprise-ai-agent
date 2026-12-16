@@ -1,0 +1,22 @@
+[package]
+name = "eval-suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mcp-router.workspace = true
+
+[dev-dependencies]
+agent-harness.workspace = true
+agent-knowledge.workspace = true
+agent-llm.workspace = true
+agent-mcp.workspace = true
+agent-runtime.workspace = true
+agent-storage.workspace = true
+agent-types.workspace = true
+chrono.workspace = true
+llm-gateway.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

@@ -11,48 +11,53 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
         AppKind::Cad => json!([
             {
                 "name": "read_drawing",
-                "description": "Read raw drawing records and metadata from a CAD drawing file.",
+                "description": "Read raw drawing records, layers, and entity counts from a CAD drawing file.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "list_layers",
-                "description": "List declared layers in a CAD drawing.",
+                "description": "List all declared layers in a CAD drawing.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "list_blocks",
-                "description": "List block definitions and instances in a CAD drawing.",
+                "description": "List block definitions and instance counts in a CAD drawing.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "get_title_block",
-                "description": "Extract title block attributes from a CAD drawing.",
+                "description": "Extract title block metadata attributes from a CAD drawing.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "measure_entities",
-                "description": "Measure lengths and dimensions of entities in a CAD drawing.",
+                "description": "Measure total lengths and dimensions of line entities in a CAD drawing.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "find_text",
@@ -60,38 +65,49 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "query": { "type": "string" }
+                        "path": { "type": "string", "description": "Path to CAD drawing file" },
+                        "query": { "type": "string", "description": "Case-insensitive substring to search" }
                     },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "list_xrefs",
                 "description": "List external references attached to a CAD drawing.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "check_drawing_standards",
                 "description": "Validate CAD drawing standards (title block, units, scale, layers, placeholders).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": {
+                        "path": { "type": "string", "description": "Path to CAD drawing file" },
+                        "standard": {
+                            "type": "string",
+                            "enum": ["ISO", "TCVN", "ANSI"],
+                            "description": "Drafting standard profile to validate against"
+                        }
+                    },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "extract_quantities",
                 "description": "Extract quantity take-off rows (blocks and wall lengths) from a CAD drawing.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to CAD drawing file" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "write_markup",
@@ -99,11 +115,12 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "output": { "type": "string" }
+                        "path": { "type": "string", "description": "Input CAD drawing path" },
+                        "output": { "type": "string", "description": "Output Markdown markup report path" }
                     },
                     "required": ["path", "output"]
-                }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
             },
             {
                 "name": "export_sheet_summary",
@@ -115,7 +132,8 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
                         "output": { "type": "string" }
                     },
                     "required": ["path", "output"]
-                }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
             },
             {
                 "name": "purge_unused",
@@ -127,7 +145,59 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
                         "output": { "type": "string" }
                     },
                     "required": ["path", "output"]
-                }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
+            },
+            {
+                "name": "draw_polyline",
+                "description": "Draw a polyline entity onto a specified CAD layer and save the updated drawing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Input CAD drawing path" },
+                        "output": { "type": "string", "description": "Output CAD drawing path" },
+                        "layer": { "type": "string", "description": "Target layer name (e.g. A-WALL)" },
+                        "points": {
+                            "type": "array",
+                            "description": "Ordered 2D vertices of the polyline",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "x": { "type": "number" },
+                                    "y": { "type": "number" }
+                                },
+                                "required": ["x", "y"]
+                            }
+                        },
+                        "closed": { "type": "boolean", "description": "Whether the polyline forms a closed loop" },
+                        "line_type": {
+                            "type": "string",
+                            "enum": ["continuous", "dashed", "center", "hidden"],
+                            "description": "Line style applied to the polyline"
+                        }
+                    },
+                    "required": ["path", "output", "layer", "points"]
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
+            },
+            {
+                "name": "delete_layer",
+                "description": "Delete a declared layer and handle its entities in a CAD drawing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Input CAD drawing path" },
+                        "output": { "type": "string", "description": "Output CAD drawing path" },
+                        "layer": { "type": "string", "description": "Name of the layer to delete" },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["remove_entities", "reassign_to_0"],
+                            "description": "How to handle entities currently on the deleted layer"
+                        }
+                    },
+                    "required": ["path", "output", "layer"]
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
             }
         ]),
         AppKind::Solid => json!([
@@ -618,12 +688,17 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
         AppKind::Deck => json!([
             {
                 "name": "create_deck",
-                "description": "Create a Markdown presentation deck from slides.",
+                "description": "Create a Markdown presentation deck from structured slide definitions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "output": { "type": "string" },
-                        "title": { "type": "string" },
+                        "output": { "type": "string", "description": "Output presentation file path" },
+                        "title": { "type": "string", "description": "Deck main title" },
+                        "theme": {
+                            "type": "string",
+                            "enum": ["corporate", "minimal", "dark"],
+                            "description": "Visual theme preset"
+                        },
                         "slides": {
                             "type": "array",
                             "items": {
@@ -640,41 +715,60 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
                         }
                     },
                     "required": ["output", "title", "slides"]
-                }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
             },
             {
                 "name": "read_deck",
-                "description": "Read a presentation deck file.",
+                "description": "Read a presentation deck file from the workspace.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": { "path": { "type": "string", "description": "Path to presentation deck" } },
                     "required": ["path"]
-                }
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
             },
             {
                 "name": "add_slide",
-                "description": "Append a slide to a presentation deck file.",
+                "description": "Append a new slide with optional layout and bullet points to a presentation deck.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "output": { "type": "string" },
-                        "title": { "type": "string" }
+                        "path": { "type": "string", "description": "Input presentation deck path" },
+                        "output": { "type": "string", "description": "Output presentation deck path" },
+                        "title": { "type": "string", "description": "New slide title" },
+                        "layout": {
+                            "type": "string",
+                            "enum": ["title", "title_and_content", "two_column", "blank"],
+                            "description": "Slide layout template"
+                        },
+                        "bullets": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Bullet points for the slide body"
+                        }
                     },
                     "required": ["path", "output"]
-                }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
             },
             {
                 "name": "export_outline",
-                "description": "Export slide outline from a deck.",
+                "description": "Export a structured slide outline from a presentation deck.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "output": { "type": "string" }
+                        "path": { "type": "string", "description": "Input presentation deck path" },
+                        "output": { "type": "string", "description": "Output outline file path" },
+                        "format": {
+                            "type": "string",
+                            "enum": ["markdown", "txt", "json"],
+                            "description": "Output outline format"
+                        }
                     },
                     "required": ["path", "output"]
-                }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false }
             }
         ]),
         AppKind::Note => json!([
@@ -731,6 +825,8 @@ pub fn handle_extended_tool_call(
         (AppKind::Cad, "check_drawing_standards") => cad_check_standards(args),
         (AppKind::Cad, "extract_quantities") => cad_extract_quantities(args),
         (AppKind::Cad, "write_markup") => cad_write_markup(args),
+        (AppKind::Cad, "draw_polyline") => cad_draw_polyline(args),
+        (AppKind::Cad, "delete_layer") => cad_delete_layer(args),
         (AppKind::Cad, "export_sheet_summary")
         | (AppKind::Cad, "purge_unused") => passthrough_copy(args),
 
@@ -798,7 +894,8 @@ pub fn handle_extended_tool_call(
         (AppKind::Deck, "read_deck") => {
             require_str(args, "path").and_then(|p| fs::read_to_string(p).map(|c| json!({ "path": p, "content": c })).map_err(|e| format!("failed to read `{p}`: {e}")))
         }
-        (AppKind::Deck, "add_slide") | (AppKind::Deck, "export_outline") => passthrough_copy(args),
+        (AppKind::Deck, "add_slide") => deck_add_slide(args),
+        (AppKind::Deck, "export_outline") => passthrough_copy(args),
 
         (AppKind::Note, "write_note") => note_write_note(args),
         (AppKind::Note, "read_note") => {
@@ -1231,6 +1328,104 @@ fn cad_write_markup(args: &Value) -> Result<Value, String> {
     }))
 }
 
+fn cad_draw_polyline(args: &Value) -> Result<Value, String> {
+    let path = require_str(args, "path")?;
+    let output = require_str(args, "output")?;
+    let layer = require_str(args, "layer")?;
+    let points = args
+        .get("points")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing `points` array".to_string())?;
+    if points.len() < 2 {
+        return Err("`points` must contain at least 2 vertices".to_string());
+    }
+    let closed = args.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+
+    let mut total_len = 0.0_f64;
+    let mut coords: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    for pt in points {
+        let x = pt
+            .get("x")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "polyline point missing numeric `x`".to_string())?;
+        let y = pt
+            .get("y")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| "polyline point missing numeric `y`".to_string())?;
+        coords.push((x, y));
+    }
+    for seg in coords.windows(2) {
+        let dx = seg[1].0 - seg[0].0;
+        let dy = seg[1].1 - seg[0].1;
+        total_len += (dx * dx + dy * dy).sqrt();
+    }
+    if closed && let (Some(first), Some(last)) = (coords.first(), coords.last()) {
+        let dx = first.0 - last.0;
+        let dy = first.1 - last.1;
+        total_len += (dx * dx + dy * dy).sqrt();
+    }
+
+    content.push_str(&format!(
+        "LINE layer={layer} length_mm={total_len:.2} vertices={}\n",
+        coords.len()
+    ));
+    ensure_parent(output)?;
+    fs::write(output, &content).map_err(|e| format!("failed to write `{output}`: {e}"))?;
+    Ok(json!({
+        "output": output,
+        "layer": layer,
+        "vertex_count": coords.len(),
+        "total_length_mm": total_len,
+    }))
+}
+
+fn cad_delete_layer(args: &Value) -> Result<Value, String> {
+    let path = require_str(args, "path")?;
+    let output = require_str(args, "output")?;
+    let layer = require_str(args, "layer")?;
+    let mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("remove_entities");
+
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let mut out_lines = Vec::new();
+    let layer_attr = format!("layer={layer}");
+
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("LAYER")
+            && rest.split_whitespace().next() == Some(layer)
+        {
+            continue;
+        }
+        if trimmed.contains(&layer_attr) {
+            if mode == "reassign_to_0" {
+                out_lines.push(raw.replace(&layer_attr, "layer=0"));
+            }
+            continue;
+        }
+        out_lines.push(raw.to_string());
+    }
+
+    let mut updated = out_lines.join("\n");
+    updated.push('\n');
+    ensure_parent(output)?;
+    fs::write(output, &updated).map_err(|e| format!("failed to write `{output}`: {e}"))?;
+    Ok(json!({
+        "output": output,
+        "deleted_layer": layer,
+        "mode": mode,
+    }))
+}
+
 // --- Solid Handlers ---
 
 fn parse_solid_parts(path: &str) -> Result<Vec<(String, String, u64, f64)>, String> {
@@ -1528,6 +1723,39 @@ fn deck_create_deck(args: &Value) -> Result<Value, String> {
     Ok(json!({ "output": output, "slide_count": slides.len() }))
 }
 
+fn deck_add_slide(args: &Value) -> Result<Value, String> {
+    let has_slide_fields = args.get("title").is_some() || args.get("bullets").is_some();
+    if !has_slide_fields {
+        return passthrough_copy(args);
+    }
+    let path = require_str(args, "path")?;
+    let output = require_str(args, "output")?;
+    let mut content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("New Slide");
+    let layout = args
+        .get("layout")
+        .and_then(|v| v.as_str())
+        .unwrap_or("title_and_content");
+    content.push_str(&format!("\n## {title} ({layout})\n\n"));
+    if let Some(bullets) = args.get("bullets").and_then(|v| v.as_array()) {
+        for b in bullets {
+            if let Some(line) = b.as_str() {
+                content.push_str(&format!("- {line}\n"));
+            }
+        }
+    }
+    ensure_parent(output)?;
+    fs::write(output, &content).map_err(|e| format!("failed to write `{output}`: {e}"))?;
+    Ok(json!({ "output": output, "added_title": title, "layout": layout }))
+}
+
 fn note_write_note(args: &Value) -> Result<Value, String> {
     let output = require_str(args, "output")?;
     let title = require_str(args, "title")?;
@@ -1537,7 +1765,14 @@ fn note_write_note(args: &Value) -> Result<Value, String> {
 
 // --- Real ArtCraft CLI Schema & Lifecycle Aliases ---
 
-fn schema_tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
+fn schema_tool_ann(
+    name: &str,
+    desc: &str,
+    props: Value,
+    required: &[&str],
+    read_only: bool,
+    destructive: bool,
+) -> Value {
     json!({
         "name": name,
         "description": desc,
@@ -1545,6 +1780,10 @@ fn schema_tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value
             "type": "object",
             "properties": props,
             "required": required
+        },
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive
         }
     })
 }
@@ -1552,56 +1791,56 @@ fn schema_tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value
 pub fn real_artcraft_schema_tools(app: AppKind) -> Option<Vec<Value>> {
     let tools = match app {
         AppKind::Word => vec![
-            schema_tool("new_document", "Create a new WordCraft document in memory.", json!({}), &[]),
-            schema_tool("open_document", "Open an existing document.", json!({ "path": { "type": "string" } }), &["path"]),
-            schema_tool("list_documents", "List open WordCraft documents.", json!({}), &[]),
-            schema_tool("type_text", "Insert text into the active document.", json!({ "doc": { "type": "string" }, "text": { "type": "string" } }), &["text"]),
-            schema_tool("get_text", "Get plain text of the active document.", json!({ "doc": { "type": "string" } }), &[]),
-            schema_tool("list_commands", "List WordCraft meta-commands.", json!({ "query": { "type": "string" } }), &[]),
-            schema_tool("execute", "Execute a WordCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" }, "doc": { "type": "string" } }), &["command"]),
-            schema_tool("save_document", "Save the active document to disk (.docx/.md).", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["path"]),
+            schema_tool_ann("new_document", "Create a new WordCraft document in memory.", json!({}), &[], false, false),
+            schema_tool_ann("open_document", "Open an existing document.", json!({ "path": { "type": "string" } }), &["path"], true, false),
+            schema_tool_ann("list_documents", "List open WordCraft documents.", json!({}), &[], true, false),
+            schema_tool_ann("type_text", "Insert text into the active document.", json!({ "doc": { "type": "string" }, "text": { "type": "string" } }), &["text"], false, false),
+            schema_tool_ann("get_text", "Get plain text of the active document.", json!({ "doc": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("list_commands", "List WordCraft meta-commands.", json!({ "query": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("execute", "Execute a WordCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" }, "doc": { "type": "string" } }), &["command"], false, false),
+            schema_tool_ann("save_document", "Save the active document to disk (.docx/.md).", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["path"], false, false),
         ],
         AppKind::Grid => vec![
-            schema_tool("new_workbook", "Create a new GridCraft workbook.", json!({}), &[]),
-            schema_tool("open_workbook", "Open an existing workbook.", json!({ "path": { "type": "string" } }), &["path"]),
-            schema_tool("write_range", "Write a 2D values array to an A1 range.", json!({ "doc": { "type": "string" }, "range": { "type": "string" }, "values": { "type": "array" } }), &["range", "values"]),
-            schema_tool("read_range", "Read values from an A1 range.", json!({ "doc": { "type": "string" }, "range": { "type": "string" } }), &["range"]),
-            schema_tool("list_commands", "List GridCraft meta-commands.", json!({ "query": { "type": "string" } }), &[]),
-            schema_tool("execute_command", "Execute a GridCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" }, "doc": { "type": "string" } }), &["command"]),
-            schema_tool("save_workbook", "Save workbook to .xlsx or .csv.", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["path"]),
+            schema_tool_ann("new_workbook", "Create a new GridCraft workbook.", json!({}), &[], false, false),
+            schema_tool_ann("open_workbook", "Open an existing workbook.", json!({ "path": { "type": "string" } }), &["path"], true, false),
+            schema_tool_ann("write_range", "Write a 2D values array to an A1 range.", json!({ "doc": { "type": "string" }, "range": { "type": "string" }, "values": { "type": "array" }, "value_input_option": { "type": "string", "enum": ["raw", "user_entered"] } }), &["range", "values"], false, false),
+            schema_tool_ann("read_range", "Read values from an A1 range.", json!({ "doc": { "type": "string" }, "range": { "type": "string" } }), &["range"], true, false),
+            schema_tool_ann("list_commands", "List GridCraft meta-commands.", json!({ "query": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("execute_command", "Execute a GridCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" }, "doc": { "type": "string" } }), &["command"], false, false),
+            schema_tool_ann("save_workbook", "Save workbook to .xlsx or .csv.", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["path"], false, false),
         ],
         AppKind::Deck => vec![
-            schema_tool("new_presentation", "Create a new DeckCraft presentation.", json!({}), &[]),
-            schema_tool("open_presentation", "Open an existing presentation.", json!({ "path": { "type": "string" } }), &["path"]),
-            schema_tool("list_commands", "List DeckCraft commands.", json!({ "query": { "type": "string" } }), &[]),
-            schema_tool("run_command", "Run a DeckCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"]),
-            schema_tool("save_presentation", "Save presentation to .pptx or .deckcraft.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool_ann("new_presentation", "Create a new DeckCraft presentation.", json!({}), &[], false, false),
+            schema_tool_ann("open_presentation", "Open an existing presentation.", json!({ "path": { "type": "string" } }), &["path"], true, false),
+            schema_tool_ann("list_commands", "List DeckCraft commands.", json!({ "query": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("run_command", "Run a DeckCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"], false, false),
+            schema_tool_ann("save_presentation", "Save presentation to .pptx or .deckcraft.", json!({ "path": { "type": "string" } }), &["path"], false, false),
         ],
         AppKind::Pdf => vec![
-            schema_tool("doc_open", "Open a PDF document (supports #page=N).", json!({ "path": { "type": "string" } }), &["path"]),
-            schema_tool("doc_info", "Inspect open PDF document metadata.", json!({ "doc": { "type": "string" } }), &["doc"]),
-            schema_tool("text_extract", "Extract text from an open PDF.", json!({ "doc": { "type": "string" }, "page": { "type": "integer" } }), &["doc"]),
-            schema_tool("tool_search", "Search PdfCraft compact tools.", json!({ "query": { "type": "string" }, "category": { "type": "string" } }), &[]),
-            schema_tool("tool_call", "Invoke any PdfCraft tool by name.", json!({ "name": { "type": "string" }, "arguments": { "type": "object" } }), &["name"]),
-            schema_tool("command_list", "List PdfCraft commands.", json!({}), &[]),
-            schema_tool("command_run", "Run a PdfCraft command.", json!({ "id": { "type": "string" }, "params": { "type": "object" } }), &["id"]),
-            schema_tool("doc_save", "Save open PDF document to path.", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["doc", "path"]),
-            schema_tool("doc_close", "Close open PDF document handle.", json!({ "doc": { "type": "string" } }), &["doc"]),
+            schema_tool_ann("doc_open", "Open a PDF document (supports #page=N).", json!({ "path": { "type": "string" } }), &["path"], true, false),
+            schema_tool_ann("doc_info", "Inspect open PDF document metadata.", json!({ "doc": { "type": "string" } }), &["doc"], true, false),
+            schema_tool_ann("text_extract", "Extract text from an open PDF.", json!({ "doc": { "type": "string" }, "page": { "type": "integer" } }), &["doc"], true, false),
+            schema_tool_ann("tool_search", "Search PdfCraft compact tools.", json!({ "query": { "type": "string" }, "category": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("tool_call", "Invoke any PdfCraft tool by name.", json!({ "name": { "type": "string" }, "arguments": { "type": "object" } }), &["name"], false, false),
+            schema_tool_ann("command_list", "List PdfCraft commands.", json!({}), &[], true, false),
+            schema_tool_ann("command_run", "Run a PdfCraft command.", json!({ "id": { "type": "string" }, "params": { "type": "object" } }), &["id"], false, false),
+            schema_tool_ann("doc_save", "Save open PDF document to path.", json!({ "doc": { "type": "string" }, "path": { "type": "string" } }), &["doc", "path"], false, false),
+            schema_tool_ann("doc_close", "Close open PDF document handle.", json!({ "doc": { "type": "string" } }), &["doc"], false, false),
         ],
         AppKind::Cad => vec![
-            schema_tool("new_drawing", "Create a new CADCraft drawing.", json!({ "metric": { "type": "boolean" } }), &[]),
-            schema_tool("open", "Open a CAD drawing file.", json!({ "path": { "type": "string" } }), &["path"]),
-            schema_tool("command_line", "Run AutoCAD-syntax command line text.", json!({ "text": { "type": "string" } }), &["text"]),
-            schema_tool("list_commands", "List CADCraft commands.", json!({ "query": { "type": "string" } }), &[]),
-            schema_tool("execute", "Execute a CADCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"]),
-            schema_tool("save", "Save CAD drawing (.dxf/.dwg/.svg/.pdf).", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool_ann("new_drawing", "Create a new CADCraft drawing.", json!({ "metric": { "type": "boolean" } }), &[], false, false),
+            schema_tool_ann("open", "Open a CAD drawing file.", json!({ "path": { "type": "string" } }), &["path"], true, false),
+            schema_tool_ann("command_line", "Run AutoCAD-syntax command line text.", json!({ "text": { "type": "string" } }), &["text"], false, false),
+            schema_tool_ann("list_commands", "List CADCraft commands.", json!({ "query": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("execute", "Execute a CADCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"], false, false),
+            schema_tool_ann("save", "Save CAD drawing (.dxf/.dwg/.svg/.pdf).", json!({ "path": { "type": "string" } }), &["path"], false, false),
         ],
         AppKind::Fig => vec![
-            schema_tool("open_file", "Open a FigCraft design file.", json!({ "path": { "type": "string" } }), &["path"]),
-            schema_tool("list_commands", "List FigCraft commands.", json!({ "query": { "type": "string" } }), &[]),
-            schema_tool("run_command", "Run a FigCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"]),
-            schema_tool("batch", "Run atomic FigCraft batch commands.", json!({ "commands": { "type": "array" } }), &["commands"]),
-            schema_tool("save_file", "Save FigCraft file.", json!({ "path": { "type": "string" } }), &["path"]),
+            schema_tool_ann("open_file", "Open a FigCraft design file.", json!({ "path": { "type": "string" } }), &["path"], true, false),
+            schema_tool_ann("list_commands", "List FigCraft commands.", json!({ "query": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("run_command", "Run a FigCraft command.", json!({ "command": { "type": "string" }, "params": { "type": "object" } }), &["command"], false, false),
+            schema_tool_ann("batch", "Run atomic FigCraft batch commands.", json!({ "commands": { "type": "array" } }), &["commands"], false, false),
+            schema_tool_ann("save_file", "Save FigCraft file.", json!({ "path": { "type": "string" } }), &["path"], false, false),
         ],
         _ => return None,
     };

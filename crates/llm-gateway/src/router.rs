@@ -1,0 +1,1474 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider, StreamChunkCallback, is_context_length_error};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use crate::accounting::{CallRecord, ModelPricing, PricingCatalog, UsageLedger};
+use crate::providers::{
+    AnthropicProvider, GatewayBackend, GeminiProvider, LocalBridgeProvider, OpenAiGatewayProvider,
+};
+use crate::types::{
+    EmbeddingRequest, EmbeddingResponse, FallbackPolicy, GatewayChatResponse, GatewayError,
+    GatewayProviderConfig, GatewayRequestOptions, GatewayResult, ProviderKind, RetryPolicy,
+    StreamEvent, StreamEventCallback,
+};
+use crate::web_provider::WebAccountProvider;
+use crate::web_transport::{
+    WEB_SUBSCRIPTION_COST_LABEL, WebProviderKind, WebSessionTransport,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteSummary {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub model: String,
+    pub is_primary: bool,
+    pub enabled: bool,
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    pub cache_read_per_million_usd: Option<f64>,
+}
+
+struct RouteEntry {
+    backend: Arc<dyn GatewayBackend>,
+    pricing_override: Option<ModelPricing>,
+    enabled: bool,
+    in_active_chain: bool,
+}
+
+#[derive(Default)]
+pub struct LlmGatewayBuilder {
+    configs: Vec<GatewayProviderConfig>,
+    custom_backends: Vec<(Arc<dyn GatewayBackend>, Option<ModelPricing>, bool)>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    primary_route: Option<String>,
+    fallback_routes: Vec<String>,
+    retry_policy: RetryPolicy,
+    fallback_policy: FallbackPolicy,
+    pricing: PricingCatalog,
+    ledger: Option<UsageLedger>,
+}
+
+impl LlmGatewayBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_provider(mut self, cfg: GatewayProviderConfig) -> Self {
+        self.configs.push(cfg);
+        self
+    }
+
+    pub fn add_providers(mut self, cfgs: impl IntoIterator<Item = GatewayProviderConfig>) -> Self {
+        self.configs.extend(cfgs);
+        self
+    }
+
+    pub fn add_backend(
+        mut self,
+        backend: Arc<dyn GatewayBackend>,
+        pricing_override: Option<ModelPricing>,
+    ) -> Self {
+        self.custom_backends.push((backend, pricing_override, true));
+        self
+    }
+
+    pub fn web_transport(mut self, transport: Arc<dyn WebSessionTransport>) -> Self {
+        self.web_transport = Some(transport);
+        self
+    }
+
+    pub fn add_web_provider(
+        mut self,
+        kind: WebProviderKind,
+        transport: Arc<dyn WebSessionTransport>,
+    ) -> Self {
+        let provider = Arc::new(WebAccountProvider::new(kind, transport));
+        self.custom_backends
+            .push((provider, Some(ModelPricing::free()), true));
+        self
+    }
+
+    pub fn add_all_web_providers(mut self, transport: Arc<dyn WebSessionTransport>) -> Self {
+        for kind in WebProviderKind::ALL {
+            let provider = Arc::new(WebAccountProvider::new(kind, Arc::clone(&transport)));
+            self.custom_backends
+                .push((provider, Some(ModelPricing::free()), true));
+        }
+        self
+    }
+
+    pub fn primary_route(mut self, id: impl Into<String>) -> Self {
+        self.primary_route = Some(id.into());
+        self
+    }
+
+    pub fn fallback_routes(mut self, ids: Vec<String>) -> Self {
+        self.fallback_routes = ids;
+        self
+    }
+
+    pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
+        self.fallback_policy = policy;
+        self
+    }
+
+    pub fn pricing_catalog(mut self, catalog: PricingCatalog) -> Self {
+        self.pricing = catalog;
+        self
+    }
+
+    pub fn override_pricing(mut self, model: impl AsRef<str>, pricing: ModelPricing) -> Self {
+        self.pricing.set_override(model, pricing);
+        self
+    }
+
+    pub fn ledger(mut self, ledger: UsageLedger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    pub fn build(self) -> GatewayResult<LlmGateway> {
+        let mut entries = Vec::with_capacity(self.configs.len() + self.custom_backends.len());
+        for cfg in self.configs {
+            let enabled = cfg.enabled;
+            let pricing_override = cfg.pricing;
+            let backend = instantiate_backend(cfg, self.retry_policy, self.web_transport.as_ref())?;
+            entries.push(RouteEntry {
+                backend,
+                pricing_override,
+                enabled,
+                in_active_chain: true,
+            });
+        }
+        for (backend, pricing_override, enabled) in self.custom_backends {
+            entries.push(RouteEntry {
+                backend,
+                pricing_override,
+                enabled,
+                in_active_chain: true,
+            });
+        }
+
+        assemble_gateway(
+            entries,
+            self.primary_route.as_deref(),
+            &self.fallback_routes,
+            self.retry_policy,
+            self.fallback_policy,
+            self.pricing,
+            self.ledger.unwrap_or_default(),
+        )
+    }
+}
+
+pub struct LlmGateway {
+    routes: Vec<RouteEntry>,
+    retry_policy: RetryPolicy,
+    fallback_policy: FallbackPolicy,
+    pricing: PricingCatalog,
+    ledger: UsageLedger,
+}
+
+impl LlmGateway {
+    pub fn builder() -> LlmGatewayBuilder {
+        LlmGatewayBuilder::new()
+    }
+
+    pub fn from_configs(
+        configs: Vec<GatewayProviderConfig>,
+        primary_id: Option<&str>,
+        fallback_ids: &[String],
+        retry: RetryPolicy,
+        fallback: FallbackPolicy,
+        pricing: PricingCatalog,
+    ) -> GatewayResult<Self> {
+        let mut entries = Vec::with_capacity(configs.len());
+        for cfg in configs {
+            let enabled = cfg.enabled;
+            let pricing_override = cfg.pricing;
+            let backend = instantiate_backend(cfg, retry, None)?;
+            entries.push(RouteEntry {
+                backend,
+                pricing_override,
+                enabled,
+                in_active_chain: true,
+            });
+        }
+
+        assemble_gateway(
+            entries,
+            primary_id,
+            fallback_ids,
+            retry,
+            fallback,
+            pricing,
+            UsageLedger::new(),
+        )
+    }
+
+    pub fn ledger(&self) -> &UsageLedger {
+        &self.ledger
+    }
+
+    pub fn pricing(&self) -> &PricingCatalog {
+        &self.pricing
+    }
+
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.retry_policy
+    }
+
+    pub fn fallback_policy(&self) -> FallbackPolicy {
+        self.fallback_policy
+    }
+
+    pub fn route_order(&self) -> Vec<String> {
+        self.routes
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.backend.id().to_string())
+            .collect()
+    }
+
+    pub fn describe_routes(&self) -> Vec<RouteSummary> {
+        let mut first_enabled_seen = false;
+        self.routes
+            .iter()
+            .map(|r| {
+                let is_primary = if r.enabled && !first_enabled_seen {
+                    first_enabled_seen = true;
+                    true
+                } else {
+                    false
+                };
+                let pricing = r
+                    .pricing_override
+                    .unwrap_or_else(|| self.pricing.lookup(r.backend.model_name()));
+                RouteSummary {
+                    id: r.backend.id().to_string(),
+                    kind: r.backend.kind(),
+                    model: r.backend.model_name().to_string(),
+                    is_primary,
+                    enabled: r.enabled,
+                    input_per_million_usd: pricing.input_per_million_usd,
+                    output_per_million_usd: pricing.output_per_million_usd,
+                    cache_read_per_million_usd: pricing.cache_read_per_million_usd,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn chat_gateway(
+        &self,
+        req: ChatRequest,
+        opts: GatewayRequestOptions,
+    ) -> GatewayResult<GatewayChatResponse> {
+        self.execute_gateway(req, opts, None).await
+    }
+
+    pub async fn chat_stream_gateway(
+        &self,
+        req: ChatRequest,
+        opts: GatewayRequestOptions,
+        on_event: Option<StreamEventCallback>,
+    ) -> GatewayResult<GatewayChatResponse> {
+        self.execute_gateway(req, opts, on_event).await
+    }
+
+    pub async fn embed_batch(&self, req: EmbeddingRequest) -> GatewayResult<EmbeddingResponse> {
+        self.embed_batch_with_options(req, GatewayRequestOptions::default())
+            .await
+    }
+
+    pub async fn embed_batch_with_options(
+        &self,
+        req: EmbeddingRequest,
+        opts: GatewayRequestOptions,
+    ) -> GatewayResult<EmbeddingResponse> {
+        let candidates = self.select_candidates(opts.provider_id.as_deref())?;
+        let total_candidates = candidates.len();
+        let mut attempt_errors = Vec::new();
+        let mut attempts = 0usize;
+
+        for (idx, route) in candidates.into_iter().enumerate() {
+            attempts += 1;
+            let fallback_used = idx > 0;
+            let has_more = idx + 1 < total_candidates;
+            let started = Instant::now();
+
+            let mut effective_req = req.clone();
+            if let Some(ref model_override) = opts.model_override {
+                let trimmed = model_override.trim();
+                if !trimmed.is_empty() {
+                    effective_req.model = trimmed.to_string();
+                }
+            }
+
+            let result = route.backend.embed_batch(effective_req.clone()).await;
+            let latency_ms = started.elapsed().as_millis() as u64;
+
+            match result {
+                Ok(resp) => {
+                    let pricing = route
+                        .pricing_override
+                        .unwrap_or_else(|| self.pricing.lookup(&resp.model));
+                    let cost_usd = pricing.compute_cost(&resp.usage);
+
+                    self.ledger.record(CallRecord {
+                        timestamp: Utc::now(),
+                        provider_id: route.backend.id().to_string(),
+                        provider_kind: route.backend.kind(),
+                        model: resp.model.clone(),
+                        prompt_tokens: resp.usage.prompt_tokens,
+                        completion_tokens: resp.usage.completion_tokens,
+                        cache_read_tokens: resp.usage.cache_read_tokens,
+                        cache_write_tokens: resp.usage.cache_write_tokens,
+                        cost_usd,
+                        cost_label: None,
+                        latency_ms,
+                        success: true,
+                        fallback_used,
+                        error: None,
+                    });
+
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let recorded_model = if effective_req.model.trim().is_empty() {
+                        route.backend.model_name().to_string()
+                    } else {
+                        effective_req.model.clone()
+                    };
+
+                    self.ledger.record(CallRecord {
+                        timestamp: Utc::now(),
+                        provider_id: route.backend.id().to_string(),
+                        provider_kind: route.backend.kind(),
+                        model: recorded_model,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        cost_usd: 0.0,
+                        cost_label: None,
+                        latency_ms,
+                        success: false,
+                        fallback_used,
+                        error: Some(err_msg.clone()),
+                    });
+
+                    attempt_errors.push(format!("{}: {}", route.backend.id(), err_msg));
+
+                    if !has_more || !self.should_fallback(&err) {
+                        if attempts <= 1 {
+                            return Err(err);
+                        }
+                        return Err(GatewayError::NoHealthyProvider {
+                            attempts: attempt_errors,
+                        });
+                    }
+
+                    tracing::warn!(
+                        provider = %route.backend.id(),
+                        error = %err_msg,
+                        "gateway embed_batch falling back to next route"
+                    );
+                }
+            }
+        }
+
+        Err(GatewayError::NoHealthyProvider {
+            attempts: attempt_errors,
+        })
+    }
+
+    async fn execute_gateway(
+        &self,
+        req: ChatRequest,
+        opts: GatewayRequestOptions,
+        on_event: Option<StreamEventCallback>,
+    ) -> GatewayResult<GatewayChatResponse> {
+        let candidates = self.select_candidates(opts.provider_id.as_deref())?;
+        let total_candidates = candidates.len();
+        let mut attempt_errors = Vec::new();
+        let mut attempts = 0usize;
+
+        for (idx, route) in candidates.into_iter().enumerate() {
+            attempts += 1;
+            let fallback_used = idx > 0;
+            let has_more = idx + 1 < total_candidates;
+            let started = Instant::now();
+
+            let deferred_terminal_events: Option<Arc<Mutex<Vec<StreamEvent>>>> =
+                if has_more && on_event.is_some() {
+                    Some(Arc::new(Mutex::new(Vec::new())))
+                } else {
+                    None
+                };
+
+            let result = match (&on_event, &deferred_terminal_events) {
+                (Some(cb), Some(deferred)) => {
+                    let cb_inner = Arc::clone(cb);
+                    let deferred_inner = Arc::clone(deferred);
+                    let wrapped: StreamEventCallback = Arc::new(move |ev: StreamEvent| {
+                        match ev {
+                            StreamEvent::Usage(_) | StreamEvent::Done { .. } => {
+                                if let Ok(mut guard) = deferred_inner.lock() {
+                                    guard.push(ev);
+                                }
+                            }
+                            other => cb_inner(other),
+                        }
+                    });
+                    route
+                        .backend
+                        .chat_stream_normalized(req.clone(), &opts, Some(wrapped))
+                        .await
+                }
+                (Some(cb), None) => {
+                    route
+                        .backend
+                        .chat_stream_normalized(req.clone(), &opts, Some(Arc::clone(cb)))
+                        .await
+                }
+                (None, _) => route.backend.chat_normalized(req.clone(), &opts).await,
+            };
+
+            let latency_ms = started.elapsed().as_millis() as u64;
+
+            match result {
+                Ok(norm) => {
+                    let is_web_account = route.backend.kind() == ProviderKind::WebAccount;
+                    let pricing = route
+                        .pricing_override
+                        .unwrap_or_else(|| self.pricing.lookup(&norm.model));
+                    let cost_usd = if is_web_account {
+                        0.0
+                    } else {
+                        pricing.compute_cost(&norm.usage)
+                    };
+                    let cost_label = if is_web_account {
+                        Some(WEB_SUBSCRIPTION_COST_LABEL.to_string())
+                    } else {
+                        None
+                    };
+                    let is_empty_reply =
+                        norm.content.trim().is_empty() && norm.tool_calls.is_empty();
+
+                    if is_empty_reply && has_more {
+                        let empty_err =
+                            "empty assistant reply (no content and no tool calls)".to_string();
+                        self.ledger.record(CallRecord {
+                            timestamp: Utc::now(),
+                            provider_id: route.backend.id().to_string(),
+                            provider_kind: route.backend.kind(),
+                            model: norm.model.clone(),
+                            prompt_tokens: norm.usage.prompt_tokens,
+                            completion_tokens: norm.usage.completion_tokens,
+                            cache_read_tokens: norm.usage.cache_read_tokens,
+                            cache_write_tokens: norm.usage.cache_write_tokens,
+                            cost_usd,
+                            cost_label: cost_label.clone(),
+                            latency_ms,
+                            success: false,
+                            fallback_used,
+                            error: Some(empty_err.clone()),
+                        });
+                        attempt_errors.push(format!("{}: {}", route.backend.id(), empty_err));
+                        tracing::warn!(
+                            provider = %route.backend.id(),
+                            model = %norm.model,
+                            completion_tokens = norm.usage.completion_tokens,
+                            "gateway route returned empty assistant reply; falling back to next route"
+                        );
+                        continue;
+                    }
+
+                    if let (Some(cb), Some(deferred)) = (&on_event, &deferred_terminal_events)
+                        && let Ok(mut guard) = deferred.lock()
+                    {
+                        for ev in guard.drain(..) {
+                            cb(ev);
+                        }
+                    }
+
+                    self.ledger.record(CallRecord {
+                        timestamp: Utc::now(),
+                        provider_id: route.backend.id().to_string(),
+                        provider_kind: route.backend.kind(),
+                        model: norm.model.clone(),
+                        prompt_tokens: norm.usage.prompt_tokens,
+                        completion_tokens: norm.usage.completion_tokens,
+                        cache_read_tokens: norm.usage.cache_read_tokens,
+                        cache_write_tokens: norm.usage.cache_write_tokens,
+                        cost_usd,
+                        cost_label: cost_label.clone(),
+                        latency_ms,
+                        success: true,
+                        fallback_used,
+                        error: None,
+                    });
+
+                    return Ok(GatewayChatResponse {
+                        response: ChatResponse {
+                            content: norm.content,
+                            tool_calls: norm.tool_calls,
+                            usage: norm.usage.to_token_usage(),
+                        },
+                        usage: norm.usage,
+                        provider_id: route.backend.id().to_string(),
+                        provider_kind: route.backend.kind(),
+                        model: norm.model,
+                        finish_reason: norm.finish_reason,
+                        cost_usd,
+                        cost_label,
+                        latency_ms,
+                        attempts,
+                        fallback_used,
+                    });
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    self.ledger.record(CallRecord {
+                        timestamp: Utc::now(),
+                        provider_id: route.backend.id().to_string(),
+                        provider_kind: route.backend.kind(),
+                        model: opts
+                            .model_override
+                            .as_deref()
+                            .unwrap_or_else(|| route.backend.model_name())
+                            .to_string(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        cost_usd: 0.0,
+                        cost_label: if route.backend.kind() == ProviderKind::WebAccount {
+                            Some(WEB_SUBSCRIPTION_COST_LABEL.to_string())
+                        } else {
+                            None
+                        },
+                        latency_ms,
+                        success: false,
+                        fallback_used,
+                        error: Some(err_msg.clone()),
+                    });
+
+                    attempt_errors.push(format!("{}: {}", route.backend.id(), err_msg));
+
+                    if !has_more || !self.should_fallback(&err) {
+                        if attempts <= 1 {
+                            return Err(err);
+                        }
+                        return Err(GatewayError::NoHealthyProvider {
+                            attempts: attempt_errors,
+                        });
+                    }
+
+                    tracing::warn!(
+                        provider = %route.backend.id(),
+                        error = %err_msg,
+                        "gateway falling back to next route"
+                    );
+                }
+            }
+        }
+
+        Err(GatewayError::NoHealthyProvider {
+            attempts: attempt_errors,
+        })
+    }
+
+    fn select_candidates(&self, pinned_provider: Option<&str>) -> GatewayResult<Vec<&RouteEntry>> {
+        if let Some(target) = pinned_provider.map(str::trim).filter(|s| !s.is_empty()) {
+            let route = self
+                .routes
+                .iter()
+                .find(|r| r.enabled && r.backend.id() == target)
+                .ok_or_else(|| GatewayError::ProviderNotFound(target.to_string()))?;
+            return Ok(vec![route]);
+        }
+
+        let enabled: Vec<&RouteEntry> = self
+            .routes
+            .iter()
+            .filter(|r| r.enabled && r.in_active_chain)
+            .collect();
+        if enabled.is_empty() {
+            return Err(GatewayError::NoHealthyProvider {
+                attempts: vec!["no enabled providers configured".to_string()],
+            });
+        }
+        Ok(enabled)
+    }
+
+    fn should_fallback(&self, err: &GatewayError) -> bool {
+        match err {
+            GatewayError::Api { status, body, .. } => self.should_fallback_status(*status, body),
+            GatewayError::PayloadTooLarge { .. } => self.fallback_policy.fallback_on_context_length,
+            GatewayError::Http(req_err) => {
+                if req_err.is_timeout() {
+                    self.fallback_policy.fallback_on_timeout
+                } else {
+                    self.fallback_policy.fallback_on_transport_error
+                }
+            }
+            GatewayError::Upstream(llm_err) => match llm_err {
+                LlmError::Api { status, body } => self.should_fallback_status(*status, body),
+                LlmError::PayloadTooLarge { .. } => self.fallback_policy.fallback_on_context_length,
+                LlmError::Http(req_err) => {
+                    if req_err.is_timeout() {
+                        self.fallback_policy.fallback_on_timeout
+                    } else {
+                        self.fallback_policy.fallback_on_transport_error
+                    }
+                }
+                _ => false,
+            },
+            GatewayError::RateLimited { .. } => self.fallback_policy.fallback_on_rate_limit,
+            GatewayError::AuthenticationRequired { .. } => {
+                self.fallback_policy.fallback_on_auth_required
+            }
+            GatewayError::Timeout { .. } => self.fallback_policy.fallback_on_timeout,
+            GatewayError::UnsupportedOperation { .. } => true,
+            GatewayError::MissingApiKey { .. }
+            | GatewayError::Json(_)
+            | GatewayError::NoHealthyProvider { .. }
+            | GatewayError::ProviderNotFound(_)
+            | GatewayError::InvalidConfig(_) => false,
+        }
+    }
+
+    fn should_fallback_status(&self, status: u16, body: &str) -> bool {
+        match status {
+            429 => self.fallback_policy.fallback_on_rate_limit,
+            408 => self.fallback_policy.fallback_on_timeout,
+            504 => self.fallback_policy.fallback_on_timeout || self.fallback_policy.fallback_on_server_error,
+            500..=599 => self.fallback_policy.fallback_on_server_error,
+            400 | 413 | 422 => {
+                let probe = LlmError::Api {
+                    status,
+                    body: body.to_string(),
+                };
+                if is_context_length_error(&probe) {
+                    self.fallback_policy.fallback_on_context_length
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for LlmGateway {
+    fn model_name(&self) -> &str {
+        self.routes
+            .iter()
+            .find(|r| r.enabled)
+            .or_else(|| self.routes.first())
+            .map(|r| r.backend.model_name())
+            .unwrap_or("gateway")
+    }
+
+    fn max_output_tokens(&self) -> Option<u64> {
+        self.routes
+            .iter()
+            .find(|r| r.enabled && r.in_active_chain)
+            .or_else(|| self.routes.iter().find(|r| r.enabled))
+            .or_else(|| self.routes.first())
+            .and_then(|r| r.backend.effective_max_output_tokens())
+    }
+
+    async fn chat(&self, req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+        self.chat_gateway(req, GatewayRequestOptions::default())
+            .await
+            .map(|r| r.response)
+            .map_err(LlmError::from)
+    }
+
+    async fn chat_with_meta(
+        &self,
+        req: ChatRequest,
+    ) -> agent_llm::Result<(ChatResponse, Option<String>)> {
+        let gw_resp = self
+            .chat_gateway(req, GatewayRequestOptions::default())
+            .await
+            .map_err(LlmError::from)?;
+        Ok((gw_resp.response, gw_resp.finish_reason))
+    }
+
+    async fn chat_stream(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> agent_llm::Result<ChatResponse> {
+        let (resp, _) = self.chat_stream_with_meta(req, on_chunk).await?;
+        Ok(resp)
+    }
+
+    async fn chat_stream_with_meta(
+        &self,
+        req: ChatRequest,
+        on_chunk: Option<StreamChunkCallback>,
+    ) -> agent_llm::Result<(ChatResponse, Option<String>)> {
+        let on_event: Option<StreamEventCallback> = on_chunk.map(|cb| {
+            Arc::new(move |ev: StreamEvent| {
+                if let StreamEvent::TextDelta(delta) = ev {
+                    cb(&delta);
+                }
+            }) as StreamEventCallback
+        });
+
+        let gw_resp = self
+            .chat_stream_gateway(req, GatewayRequestOptions::default(), on_event)
+            .await
+            .map_err(LlmError::from)?;
+        Ok((gw_resp.response, gw_resp.finish_reason))
+    }
+}
+
+fn instantiate_backend(
+    cfg: GatewayProviderConfig,
+    retry: RetryPolicy,
+    web_transport: Option<&Arc<dyn WebSessionTransport>>,
+) -> GatewayResult<Arc<dyn GatewayBackend>> {
+    match cfg.kind {
+        ProviderKind::OpenAiCompatible => {
+            Ok(Arc::new(OpenAiGatewayProvider::from_config(cfg, retry)?))
+        }
+        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::from_config(cfg, retry)?)),
+        ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::from_config(cfg, retry)?)),
+        ProviderKind::LocalBridge | ProviderKind::Ollama => {
+            Ok(Arc::new(LocalBridgeProvider::from_config(cfg, retry)?))
+        }
+        ProviderKind::WebAccount => {
+            let transport = web_transport.ok_or_else(|| {
+                GatewayError::InvalidConfig(format!(
+                    "web session transport not configured for web route `{}`",
+                    cfg.id
+                ))
+            })?;
+            let web_kind = WebProviderKind::parse(&cfg.model)
+                .or_else(|| WebProviderKind::parse(&cfg.id))
+                .ok_or_else(|| {
+                    GatewayError::InvalidConfig(format!(
+                        "cannot determine WebProviderKind from model `{}` or route id `{}`",
+                        cfg.model, cfg.id
+                    ))
+                })?;
+            let model = if cfg.model.trim().is_empty() {
+                web_kind.model_alias().to_string()
+            } else {
+                cfg.model
+            };
+            let id = if cfg.id.trim().is_empty() {
+                web_kind.route_id().to_string()
+            } else {
+                cfg.id
+            };
+            Ok(Arc::new(
+                WebAccountProvider::new(web_kind, Arc::clone(transport))
+                    .with_id_and_model(id, model)
+                    .with_timeout_secs(cfg.timeout_secs),
+            ))
+        }
+    }
+}
+
+fn assemble_gateway(
+    entries: Vec<RouteEntry>,
+    primary_id: Option<&str>,
+    fallback_ids: &[String],
+    retry_policy: RetryPolicy,
+    fallback_policy: FallbackPolicy,
+    pricing: PricingCatalog,
+    ledger: UsageLedger,
+) -> GatewayResult<LlmGateway> {
+    if entries.is_empty() {
+        return Err(GatewayError::InvalidConfig(
+            "gateway requires at least one provider route".to_string(),
+        ));
+    }
+
+    let mut seen_ids = HashSet::new();
+    for entry in &entries {
+        let id = entry.backend.id().trim();
+        if id.is_empty() {
+            return Err(GatewayError::InvalidConfig(
+                "gateway route id cannot be empty".to_string(),
+            ));
+        }
+        if !seen_ids.insert(id.to_string()) {
+            return Err(GatewayError::InvalidConfig(format!(
+                "duplicate gateway route id `{id}`"
+            )));
+        }
+    }
+
+    let mut remaining: Vec<Option<RouteEntry>> = entries.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(remaining.len());
+
+    if let Some(pid) = primary_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let pos = remaining
+            .iter()
+            .position(|opt| opt.as_ref().is_some_and(|e| e.backend.id() == pid))
+            .ok_or_else(|| GatewayError::ProviderNotFound(pid.to_string()))?;
+        if let Some(entry) = remaining[pos].take() {
+            if !entry.enabled {
+                return Err(GatewayError::InvalidConfig(format!(
+                    "primary route `{pid}` is disabled"
+                )));
+            }
+            ordered.push(entry);
+        }
+    } else if let Some(pos) = remaining
+        .iter()
+        .position(|opt| opt.as_ref().is_some_and(|e| e.enabled))
+        && let Some(entry) = remaining[pos].take()
+    {
+        ordered.push(entry);
+    }
+
+    for fid in fallback_ids {
+        let trimmed = fid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pos) = remaining
+            .iter()
+            .position(|opt| opt.as_ref().is_some_and(|e| e.backend.id() == trimmed))
+        {
+            if let Some(entry) = remaining[pos].take() {
+                ordered.push(entry);
+            }
+        } else if !ordered.iter().any(|e| e.backend.id() == trimmed) {
+            return Err(GatewayError::ProviderNotFound(trimmed.to_string()));
+        }
+    }
+
+    let explicit_chain = primary_id.is_some_and(|s| !s.trim().is_empty())
+        || fallback_ids.iter().any(|s| !s.trim().is_empty());
+
+    for mut item in remaining.into_iter().flatten() {
+        if explicit_chain {
+            // Aux routes (e.g., dedicated vision/embedding routes) remain
+            // registered for explicit pinned routing and UI inspection, but
+            // do not participate in automatic fallback unless listed.
+            item.in_active_chain = false;
+        }
+        ordered.push(item);
+    }
+
+    if !ordered.iter().any(|r| r.enabled && r.in_active_chain) {
+        return Err(GatewayError::InvalidConfig(
+            "gateway requires at least one enabled provider route".to_string(),
+        ));
+    }
+
+    Ok(LlmGateway {
+        routes: ordered,
+        retry_policy,
+        fallback_policy,
+        pricing,
+        ledger,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::NormalizedChatResponse;
+    use agent_types::Message;
+    use std::sync::Mutex;
+
+    struct FakeBackend {
+        id: String,
+        kind: ProviderKind,
+        model: String,
+        outcomes: Mutex<Vec<GatewayResult<NormalizedChatResponse>>>,
+    }
+
+    impl FakeBackend {
+        fn new(
+            id: &str,
+            kind: ProviderKind,
+            model: &str,
+            outcomes: Vec<GatewayResult<NormalizedChatResponse>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                id: id.to_string(),
+                kind,
+                model: model.to_string(),
+                outcomes: Mutex::new(outcomes),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GatewayBackend for FakeBackend {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+        fn model_name(&self) -> &str {
+            &self.model
+        }
+        async fn chat_normalized(
+            &self,
+            _req: ChatRequest,
+            _opts: &GatewayRequestOptions,
+        ) -> GatewayResult<NormalizedChatResponse> {
+            let mut guard = self.outcomes.lock().unwrap();
+            if guard.is_empty() {
+                return Err(GatewayError::InvalidConfig("no fake outcome".into()));
+            }
+            guard.remove(0)
+        }
+        async fn chat_stream_normalized(
+            &self,
+            req: ChatRequest,
+            opts: &GatewayRequestOptions,
+            on_event: Option<StreamEventCallback>,
+        ) -> GatewayResult<NormalizedChatResponse> {
+            let resp = self.chat_normalized(req, opts).await?;
+            if let Some(cb) = on_event {
+                if !resp.content.is_empty() {
+                    cb(StreamEvent::TextDelta(resp.content.clone()));
+                }
+                cb(StreamEvent::Usage(resp.usage));
+                cb(StreamEvent::Done {
+                    finish_reason: resp.finish_reason.clone(),
+                });
+            }
+            Ok(resp)
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_falls_back_on_503_records_ledger_and_costs() {
+        let primary = FakeBackend::new(
+            "anthropic-main",
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            vec![Err(GatewayError::Api {
+                provider: "anthropic-main".into(),
+                status: 503,
+                body: "overloaded".into(),
+            })],
+        );
+        let fallback = FakeBackend::new(
+            "openai-backup",
+            ProviderKind::OpenAiCompatible,
+            "gpt-4o-mini",
+            vec![Ok(NormalizedChatResponse {
+                content: "recovered ok".to_string(),
+                tool_calls: Vec::new(),
+                usage: crate::types::UsageStats {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 1_000_000,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                finish_reason: Some("stop".to_string()),
+                model: "gpt-4o-mini".to_string(),
+            })],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(fallback, None)
+            .add_backend(primary, None)
+            .primary_route("anthropic-main")
+            .fallback_routes(vec!["openai-backup".to_string()])
+            .build()
+            .unwrap();
+
+        assert_eq!(gw.route_order(), vec!["anthropic-main", "openai-backup"]);
+        let resp = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("hello")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.provider_id, "openai-backup");
+        assert!(resp.fallback_used);
+        assert_eq!(resp.attempts, 2);
+        assert!((resp.cost_usd - 0.75).abs() < 1e-9);
+
+        let snap = gw.ledger().snapshot();
+        assert_eq!(snap.total_calls, 2);
+        assert_eq!(snap.failed_calls, 1);
+        assert_eq!(snap.successful_calls, 1);
+        assert_eq!(snap.fallback_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn gateway_fast_fails_on_400_and_context_length_respects_policy() {
+        let primary = FakeBackend::new(
+            "primary",
+            ProviderKind::OpenAiCompatible,
+            "gpt-4o",
+            vec![
+                Err(GatewayError::Api {
+                    provider: "primary".into(),
+                    status: 400,
+                    body: "invalid schema".into(),
+                }),
+                Err(GatewayError::Api {
+                    provider: "primary".into(),
+                    status: 400,
+                    body: "maximum context length exceeded".into(),
+                }),
+            ],
+        );
+        let backup = FakeBackend::new(
+            "backup",
+            ProviderKind::OpenAiCompatible,
+            "gpt-4o-mini",
+            vec![Ok(NormalizedChatResponse {
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                finish_reason: Some("stop".into()),
+                model: "gpt-4o-mini".into(),
+            })],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(backup, None)
+            .build()
+            .unwrap();
+
+        // 400 invalid schema should fast-fail without calling backup
+        let err1 = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("a")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, GatewayError::Api { status: 400, .. }));
+
+        // 400 context length with default fallback_on_context_length = false should also fast-fail
+        let err2 = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("b")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, GatewayError::Api { status: 400, .. }));
+        assert_eq!(gw.ledger().snapshot().by_provider.get("backup").map(|s| s.calls).unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn gateway_max_output_tokens_reflects_active_primary_route_cap() {
+        let mut reasoning_cfg = GatewayProviderConfig::new(
+            "ollama-primary",
+            ProviderKind::Ollama,
+            "http://127.0.0.1:11434",
+            "deepseek-v4.1-flash",
+        );
+        let gw_default = LlmGateway::builder()
+            .add_provider(reasoning_cfg.clone())
+            .build()
+            .unwrap();
+        assert_eq!(gw_default.max_output_tokens(), Some(32_768));
+
+        reasoning_cfg.max_output_tokens = Some(4_096);
+        let gw_capped = LlmGateway::builder()
+            .add_provider(reasoning_cfg)
+            .build()
+            .unwrap();
+        assert_eq!(gw_capped.max_output_tokens(), Some(4_096));
+
+        let saturated_resp = ChatResponse {
+            content: String::new(),
+            tool_calls: Vec::new(),
+            usage: agent_llm::TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 4_096,
+            },
+        };
+        assert!(agent_llm::is_thinking_saturated(
+            &saturated_resp,
+            gw_capped.max_output_tokens()
+        ));
+    }
+
+    #[tokio::test]
+    async fn gateway_falls_back_when_primary_returns_empty_http_200_reply() {
+        let primary = FakeBackend::new(
+            "ollama-primary",
+            ProviderKind::Ollama,
+            "deepseek-v4.1-flash",
+            vec![
+                Ok(NormalizedChatResponse {
+                    content: "   ".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: crate::types::UsageStats {
+                        prompt_tokens: 200,
+                        completion_tokens: 8_192,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("length".to_string()),
+                    model: "deepseek-v4.1-flash".to_string(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: crate::types::UsageStats {
+                        prompt_tokens: 200,
+                        completion_tokens: 8_192,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("length".to_string()),
+                    model: "deepseek-v4.1-flash".to_string(),
+                }),
+            ],
+        );
+        let fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "gpt-oss:120b",
+            vec![
+                Ok(NormalizedChatResponse {
+                    content: "Poem recovered on fallback".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: crate::types::UsageStats {
+                        prompt_tokens: 200,
+                        completion_tokens: 80,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                    model: "gpt-oss:120b".to_string(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "Streamed fallback answer".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: crate::types::UsageStats {
+                        prompt_tokens: 200,
+                        completion_tokens: 40,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                    model: "gpt-oss:120b".to_string(),
+                }),
+            ],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(fallback, None)
+            .primary_route("ollama-primary")
+            .fallback_routes(vec!["ollama-fallback".to_string()])
+            .build()
+            .unwrap();
+
+        // Non-streaming fallback on empty reply
+        let resp = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("soan bai tho")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.provider_id, "ollama-fallback");
+        assert!(resp.fallback_used);
+        assert_eq!(resp.attempts, 2);
+        assert_eq!(resp.response.content, "Poem recovered on fallback");
+
+        // Streaming fallback suppresses premature Done from empty primary route
+        let events: Arc<Mutex<Vec<StreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_ref = Arc::clone(&events);
+        let cb: StreamEventCallback = Arc::new(move |ev| {
+            events_ref.lock().unwrap().push(ev);
+        });
+        let stream_resp = gw
+            .chat_stream_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("soan bai tho")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+                Some(cb),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.provider_id, "ollama-fallback");
+        assert!(stream_resp.fallback_used);
+        assert_eq!(stream_resp.response.content, "Streamed fallback answer");
+
+        let recorded = events.lock().unwrap();
+        let done_count = recorded
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::Done { .. }))
+            .count();
+        assert_eq!(done_count, 1, "expected only fallback route's Done event");
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "Streamed fallback answer"))
+        );
+
+        let snap = gw.ledger().snapshot();
+        assert_eq!(snap.total_calls, 4);
+        assert_eq!(snap.failed_calls, 2);
+        assert_eq!(snap.successful_calls, 2);
+        assert_eq!(snap.fallback_calls, 2);
+    }
+
+    struct FakeEmbeddingBackend {
+        id: String,
+        kind: ProviderKind,
+        model: String,
+        embed_outcomes: Mutex<Vec<GatewayResult<EmbeddingResponse>>>,
+    }
+
+    impl FakeEmbeddingBackend {
+        fn new(
+            id: &str,
+            kind: ProviderKind,
+            model: &str,
+            embed_outcomes: Vec<GatewayResult<EmbeddingResponse>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                id: id.to_string(),
+                kind,
+                model: model.to_string(),
+                embed_outcomes: Mutex::new(embed_outcomes),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GatewayBackend for FakeEmbeddingBackend {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+        fn model_name(&self) -> &str {
+            &self.model
+        }
+        async fn chat_normalized(
+            &self,
+            _req: ChatRequest,
+            _opts: &GatewayRequestOptions,
+        ) -> GatewayResult<NormalizedChatResponse> {
+            Err(GatewayError::UnsupportedOperation {
+                provider: self.id.clone(),
+                operation: "chat".into(),
+            })
+        }
+        async fn chat_stream_normalized(
+            &self,
+            _req: ChatRequest,
+            _opts: &GatewayRequestOptions,
+            _on_event: Option<StreamEventCallback>,
+        ) -> GatewayResult<NormalizedChatResponse> {
+            Err(GatewayError::UnsupportedOperation {
+                provider: self.id.clone(),
+                operation: "chat_stream".into(),
+            })
+        }
+        async fn embed_batch(&self, _req: EmbeddingRequest) -> GatewayResult<EmbeddingResponse> {
+            let mut guard = self.embed_outcomes.lock().unwrap();
+            if guard.is_empty() {
+                return Err(GatewayError::InvalidConfig("no fake embed outcome".into()));
+            }
+            guard.remove(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_embed_batch_falls_back_and_accounts_cost() {
+        let unsupported_chat_only = FakeBackend::new(
+            "anthropic-chat",
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            vec![],
+        );
+        let openai_embed = FakeEmbeddingBackend::new(
+            "openai-embed",
+            ProviderKind::OpenAiCompatible,
+            "text-embedding-3-small",
+            vec![Ok(EmbeddingResponse {
+                embeddings: vec![vec![0.6, 0.8], vec![1.0, 0.0]],
+                dim: 2,
+                model: "text-embedding-3-small".to_string(),
+                usage: crate::types::UsageStats {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            })],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(unsupported_chat_only, None)
+            .add_backend(openai_embed, None)
+            .primary_route("anthropic-chat")
+            .fallback_routes(vec!["openai-embed".to_string()])
+            .build()
+            .unwrap();
+
+        let resp = gw
+            .embed_batch(EmbeddingRequest::new(
+                "text-embedding-3-small",
+                vec!["alpha".into(), "beta".into()],
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.dim, 2);
+        assert_eq!(resp.embeddings.len(), 2);
+        assert_eq!(resp.usage.prompt_tokens, 1_000_000);
+
+        let snap = gw.ledger().snapshot();
+        assert_eq!(snap.total_calls, 2);
+        assert_eq!(snap.failed_calls, 1);
+        assert_eq!(snap.successful_calls, 1);
+        assert_eq!(snap.fallback_calls, 1);
+        assert!(
+            (snap.total_cost_usd - 0.02).abs() < 1e-9,
+            "expected $0.02 for 1M tokens of text-embedding-3-small, got {}",
+            snap.total_cost_usd
+        );
+    }
+
+    #[tokio::test]
+    async fn embedding_service_api_with_fallback_degrades_to_local_on_failure() {
+        let failing_api = FakeEmbeddingBackend::new(
+            "openai-down",
+            ProviderKind::OpenAiCompatible,
+            "text-embedding-3-small",
+            vec![Err(GatewayError::Api {
+                provider: "openai-down".into(),
+                status: 503,
+                body: "service unavailable".into(),
+            })],
+        );
+        let gw = Arc::new(
+            LlmGateway::builder()
+                .add_backend(failing_api, None)
+                .build()
+                .unwrap(),
+        );
+
+        let service =
+            crate::embedding::EmbeddingService::api_with_fallback(Arc::clone(&gw), "text-embedding-3-small");
+        let resp = service
+            .embed_texts(vec!["Báo cáo tài chính".into(), "Financial report".into()])
+            .await
+            .unwrap();
+
+        assert_eq!(resp.dim, 384);
+        assert_eq!(resp.model, crate::embedding::LOCAL_FALLBACK_MODEL_NAME);
+        assert_eq!(resp.embeddings.len(), 2);
+
+        let snap = gw.ledger().snapshot();
+        assert_eq!(snap.total_calls, 2);
+        assert_eq!(snap.failed_calls, 1);
+        assert_eq!(snap.successful_calls, 1);
+        assert_eq!(snap.fallback_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_aux_routes_do_not_act_as_silent_fallback() {
+        let primary = FakeBackend::new(
+            "primary",
+            ProviderKind::Ollama,
+            "deepseek-v4.1-flash",
+            vec![Err(GatewayError::Api {
+                provider: "primary".into(),
+                status: 503,
+                body: "overloaded".into(),
+            })],
+        );
+        let vision_only = FakeBackend::new(
+            "ollama-vision",
+            ProviderKind::Ollama,
+            "gemma4:31b",
+            vec![Ok(NormalizedChatResponse {
+                content: "should not fall back here".to_string(),
+                tool_calls: Vec::new(),
+                usage: crate::types::UsageStats::default(),
+                finish_reason: Some("stop".to_string()),
+                model: "gemma4:31b".to_string(),
+            })],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(vision_only, None)
+            .primary_route("primary")
+            .build()
+            .unwrap();
+
+        assert_eq!(gw.route_order(), vec!["primary", "ollama-vision"]);
+        let err = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::Api { status: 503, .. }));
+
+        // Explicit pinned routing to the aux route still works.
+        let pinned = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("describe image")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions {
+                    provider_id: Some("ollama-vision".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pinned.provider_id, "ollama-vision");
+        assert_eq!(pinned.finish_reason.as_deref(), Some("stop"));
+    }
+}

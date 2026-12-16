@@ -1,11 +1,22 @@
 pub mod auth;
+pub mod capability_cache;
+pub mod file_handoff;
 pub mod http;
 
-use std::collections::{BTreeMap, HashMap};
+pub use capability_cache::{
+    CachedServerCapabilities, MAX_DIGEST_CHARS_PER_SERVER, McpCapabilityCache,
+    extract_compact_commands_from_text, server_fingerprint,
+};
+pub use file_handoff::{
+    FileExecutionOwner, FileHandoffGuard, FileLockHandoff, FileOwnershipRecord,
+    canonicalize_handoff_path,
+};
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_types::{McpServerConfig, McpTransportKind, ToolSpec};
 use async_trait::async_trait;
@@ -16,11 +27,20 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 pub const DEFAULT_MAX_ACTIVE_TOOLS: usize = 128;
 pub const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CRASH_RESTARTS: usize = 2;
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -68,7 +88,7 @@ pub struct McpToolAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolInfo {
     pub name: String,
     #[serde(default)]
@@ -206,7 +226,13 @@ pub trait McpTransport: Send + Sync {
     async fn server_instructions(&self) -> Option<String> {
         None
     }
+    async fn ping(&self) -> Result<()> {
+        Ok(())
+    }
     async fn is_alive(&self) -> bool;
+    async fn process_id(&self) -> Option<u32> {
+        None
+    }
     async fn shutdown(&self) -> Result<()>;
 }
 
@@ -458,11 +484,18 @@ impl StdioMcpClient {
                 };
                 if let Some(tx) = out_pending.lock().await.remove(&id) {
                     if let Some(err) = val.get("error") {
-                        let msg = err
+                        let code = err.get("code").and_then(|c| c.as_i64());
+                        let raw_msg = err
                             .get("message")
                             .and_then(|m| m.as_str())
-                            .unwrap_or("unknown json-rpc error")
-                            .to_string();
+                            .unwrap_or("unknown json-rpc error");
+                        let msg = if code == Some(-32601)
+                            && !raw_msg.to_ascii_lowercase().contains("method not found")
+                        {
+                            format!("method not found (-32601): {raw_msg}")
+                        } else {
+                            raw_msg.to_string()
+                        };
                         let _ = tx.send(Err(McpError::Protocol(msg)));
                     } else {
                         let result = val.get("result").cloned().unwrap_or(Value::Null);
@@ -615,6 +648,11 @@ impl McpTransport for StdioMcpClient {
         self.instructions.clone()
     }
 
+    async fn ping(&self) -> Result<()> {
+        let _ = self.request("ping", json!({})).await?;
+        Ok(())
+    }
+
     async fn is_alive(&self) -> bool {
         if !self.alive.load(Ordering::SeqCst) {
             return false;
@@ -628,6 +666,10 @@ impl McpTransport for StdioMcpClient {
             Ok(None) => true,
             Err(_) => false,
         }
+    }
+
+    async fn process_id(&self) -> Option<u32> {
+        self.child.lock().await.id()
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -654,16 +696,149 @@ impl McpTransport for StdioMcpClient {
 struct ManagedClient {
     transport: Arc<dyn McpTransport>,
     last_used: Instant,
+    last_used_at_ms: u64,
     tools_cache: Option<Vec<McpToolInfo>>,
+    epoch: u64,
 }
+
+pub struct ServerPinGuard {
+    pool: Arc<McpSupervisor>,
+    server: String,
+    active: bool,
+}
+
+impl ServerPinGuard {
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub fn release(mut self) {
+        if self.active {
+            self.active = false;
+            self.pool.unpin_server(&self.server);
+        }
+    }
+}
+
+impl Drop for ServerPinGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.pool.unpin_server(&self.server);
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    pool: &'a McpSupervisor,
+    server: &'a str,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let drained = {
+            let mut guard = self
+                .pool
+                .in_flight_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = guard.get_mut(self.server) {
+                if *count <= 1 {
+                    guard.remove(self.server);
+                    true
+                } else {
+                    *count -= 1;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if drained {
+            self.pool.in_flight_notify.notify_waiters();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHealth {
+    pub server_id: String,
+    pub alive: bool,
+    pub idle_secs: u64,
+    pub restart_count: u32,
+    pub tools_cached: usize,
+    pub ping_ok: Option<bool>,
+}
+
+/// Active lifecycle diagnostics for a managed MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerLifecycleStatus {
+    pub server_id: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    /// Unix epoch milliseconds when the server was last used or touched, if ever.
+    pub last_used_at: Option<u64>,
+    pub idle_secs: u64,
+    pub pinned_count: usize,
+    pub in_flight_calls: usize,
+    pub epoch: u64,
+    pub idle_ttl_secs: u64,
+}
+
+pub struct IdleReaperHandle {
+    cancel: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl IdleReaperHandle {
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for IdleReaperHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+const HEALTH_PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub type McpPool = McpSupervisor;
+pub type McpConnectionPool = McpSupervisor;
+pub type DynamicMcpManager = McpSupervisor;
+
+#[cfg(test)]
+type MockTransportFactory = Arc<dyn Fn() -> Arc<dyn McpTransport> + Send + Sync>;
 
 pub struct McpSupervisor {
     configs: BTreeMap<String, McpServerConfig>,
     clients: Mutex<HashMap<String, ManagedClient>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    restart_counts: Mutex<HashMap<String, u32>>,
+    pending_crash_respawn: Mutex<HashSet<String>>,
+    pinned_counts: std::sync::Mutex<HashMap<String, usize>>,
+    in_flight_calls: std::sync::Mutex<HashMap<String, usize>>,
+    in_flight_notify: Notify,
+    last_touched: std::sync::Mutex<HashMap<String, (Instant, u64)>>,
+    server_epochs: std::sync::Mutex<HashMap<String, u64>>,
+    idle_ttl: std::sync::Mutex<Duration>,
     call_timeout: Duration,
     max_active_tools: usize,
     secret_resolver: Arc<dyn SecretResolver>,
+    capability_cache: Option<Arc<McpCapabilityCache>>,
+    #[cfg(test)]
+    mock_factories: Mutex<HashMap<String, MockTransportFactory>>,
 }
 
 impl McpSupervisor {
@@ -690,10 +865,55 @@ impl McpSupervisor {
             configs,
             clients: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
+            restart_counts: Mutex::new(HashMap::new()),
+            pending_crash_respawn: Mutex::new(HashSet::new()),
+            pinned_counts: std::sync::Mutex::new(HashMap::new()),
+            in_flight_calls: std::sync::Mutex::new(HashMap::new()),
+            in_flight_notify: Notify::new(),
+            last_touched: std::sync::Mutex::new(HashMap::new()),
+            server_epochs: std::sync::Mutex::new(HashMap::new()),
+            idle_ttl: std::sync::Mutex::new(DEFAULT_IDLE_TTL),
             call_timeout,
             max_active_tools: max_active_tools.min(DEFAULT_MAX_ACTIVE_TOOLS),
             secret_resolver,
+            capability_cache: None,
+            #[cfg(test)]
+            mock_factories: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_capability_cache(mut self, cache: Arc<McpCapabilityCache>) -> Self {
+        self.capability_cache = Some(cache);
+        self
+    }
+
+    pub fn with_idle_ttl(self, idle_ttl: Duration) -> Self {
+        self.set_idle_ttl(idle_ttl);
+        self
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        *self.idle_ttl.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_idle_ttl(&self, idle_ttl: Duration) {
+        let mut guard = self.idle_ttl.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = idle_ttl;
+    }
+
+    pub fn capability_cache(&self) -> Option<Arc<McpCapabilityCache>> {
+        self.capability_cache.as_ref().map(Arc::clone)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register_mock_transport_factory<F>(&self, server: &str, factory: F)
+    where
+        F: Fn() -> Arc<dyn McpTransport> + Send + Sync + 'static,
+    {
+        self.mock_factories
+            .lock()
+            .await
+            .insert(server.to_string(), Arc::new(factory));
     }
 
     async fn server_spawn_lock(&self, server: &str) -> Arc<Mutex<()>> {
@@ -709,6 +929,10 @@ impl McpSupervisor {
         self.configs.get(server)
     }
 
+    pub fn configured_servers(&self) -> Vec<String> {
+        self.configs.keys().cloned().collect()
+    }
+
     pub fn business_server_names(&self) -> Vec<String> {
         self.configs
             .iter()
@@ -717,15 +941,154 @@ impl McpSupervisor {
             .collect()
     }
 
+    fn enter_in_flight<'a>(&'a self, server: &'a str) -> InFlightGuard<'a> {
+        let mut guard = self
+            .in_flight_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(server.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        InFlightGuard { pool: self, server }
+    }
+
+    /// Pin a server so `shutdown_idle` skips it while an active job or `WaitingApproval` holds state.
+    pub fn pin_server(&self, server: &str) -> usize {
+        let mut guard = self
+            .pinned_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(server.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Unpin a server; when the pin count reaches 0, refreshes activity timestamp to avoid immediate reaping.
+    pub fn unpin_server(&self, server: &str) -> usize {
+        let remaining = {
+            let mut guard = self
+                .pinned_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.get_mut(server) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    *count
+                }
+                Some(_) => {
+                    guard.remove(server);
+                    0
+                }
+                None => 0,
+            }
+        };
+        if remaining == 0 {
+            self.touch_server(server);
+        }
+        remaining
+    }
+
+    /// Acquire an RAII guard that keeps `server` pinned until dropped or released.
+    pub fn pin_guard(self: &Arc<Self>, server: &str) -> ServerPinGuard {
+        self.pin_server(server);
+        ServerPinGuard {
+            pool: Arc::clone(self),
+            server: server.to_string(),
+            active: true,
+        }
+    }
+
+    pub fn is_server_pinned(&self, server: &str) -> bool {
+        self.pinned_count(server) > 0
+    }
+
+    pub fn pinned_count(&self, server: &str) -> usize {
+        let guard = self
+            .pinned_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(server).copied().unwrap_or(0)
+    }
+
+    pub fn in_flight_count(&self, server: &str) -> usize {
+        let guard = self
+            .in_flight_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(server).copied().unwrap_or(0)
+    }
+
+    pub fn pinned_servers(&self) -> Vec<String> {
+        let guard = self
+            .pinned_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = guard
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Refresh the last-activity timestamp for `server` without acquiring the async client map lock.
+    pub fn touch_server(&self, server: &str) {
+        let mut guard = self
+            .last_touched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(server.to_string(), (Instant::now(), now_epoch_ms()));
+    }
+
+    /// Monotonic spawn/respawn generation counter for `server` (0 if never spawned).
+    pub fn server_epoch(&self, server: &str) -> u64 {
+        let guard = self
+            .server_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(server).copied().unwrap_or(0)
+    }
+
+    pub fn server_epochs(&self) -> BTreeMap<String, u64> {
+        let guard = self
+            .server_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    /// Returns the epoch of the currently live client for `server`, or `None` if stopped/dead.
+    pub async fn live_server_epoch(&self, server: &str) -> Option<u64> {
+        let snapshot = {
+            let guard = self.clients.lock().await;
+            guard
+                .get(server)
+                .map(|c| (Arc::clone(&c.transport), c.epoch))
+        };
+        let (transport, epoch) = snapshot?;
+        if transport.is_alive().await {
+            Some(epoch)
+        } else {
+            None
+        }
+    }
+
     async fn get_or_spawn(&self, server: &str) -> Result<Arc<dyn McpTransport>> {
-        // Fast path: check existing live client first
+        // Fast path: check existing live client without holding the clients map lock across `.await`.
+        let candidate = {
+            let guard = self.clients.lock().await;
+            guard.get(server).map(|c| Arc::clone(&c.transport))
+        };
+        if let Some(transport) = candidate
+            && transport.is_alive().await
         {
             let mut guard = self.clients.lock().await;
             if let Some(existing) = guard.get_mut(server)
-                && existing.transport.is_alive().await
+                && Arc::ptr_eq(&existing.transport, &transport)
             {
                 existing.last_used = Instant::now();
-                return Ok(Arc::clone(&existing.transport));
+                existing.last_used_at_ms = now_epoch_ms();
+                return Ok(transport);
             }
         }
 
@@ -733,20 +1096,31 @@ impl McpSupervisor {
         let spawn_lock = self.server_spawn_lock(server).await;
         let _spawn_guard = spawn_lock.lock().await;
 
-        let dead_client = {
-            let mut guard = self.clients.lock().await;
-            if let Some(existing) = guard.get_mut(server) {
-                if existing.transport.is_alive().await {
+        let recheck_candidate = {
+            let guard = self.clients.lock().await;
+            guard.get(server).map(|c| Arc::clone(&c.transport))
+        };
+        let dead_client = if let Some(transport) = recheck_candidate {
+            if transport.is_alive().await {
+                let mut guard = self.clients.lock().await;
+                if let Some(existing) = guard.get_mut(server)
+                    && Arc::ptr_eq(&existing.transport, &transport)
+                {
                     existing.last_used = Instant::now();
-                    return Ok(Arc::clone(&existing.transport));
+                    existing.last_used_at_ms = now_epoch_ms();
+                    return Ok(transport);
                 }
-                guard.remove(server)
-            } else {
                 None
+            } else {
+                let mut guard = self.clients.lock().await;
+                guard.remove(server)
             }
+        } else {
+            None
         };
         if let Some(dead) = dead_client {
             let _ = dead.transport.shutdown().await;
+            self.mark_crashed(server).await;
         }
 
         let cfg = self
@@ -759,23 +1133,17 @@ impl McpSupervisor {
             return Err(McpError::ServerDisabled(server.to_string()));
         }
 
-        let spawned: Arc<dyn McpTransport> = match cfg.transport {
-            McpTransportKind::Stdio => {
-                let timeout = cfg
-                    .call_timeout_secs
-                    .map(Duration::from_secs)
-                    .unwrap_or(self.call_timeout);
-                Arc::new(StdioMcpClient::spawn_with_timeout(server, &cfg, timeout).await?)
-            }
-            McpTransportKind::StreamableHttp | McpTransportKind::Sse => Arc::new(
-                HttpMcpClient::connect(
-                    server,
-                    &cfg,
-                    Arc::clone(&self.secret_resolver),
-                    self.call_timeout,
-                )
-                .await?,
-            ),
+        let spawned: Arc<dyn McpTransport> = self.connect_transport(server, &cfg).await?;
+        self.record_respawn_if_crashed(server).await;
+
+        let epoch = {
+            let mut epochs = self
+                .server_epochs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = epochs.entry(server.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
         };
 
         let mut guard = self.clients.lock().await;
@@ -784,13 +1152,76 @@ impl McpSupervisor {
             ManagedClient {
                 transport: Arc::clone(&spawned),
                 last_used: Instant::now(),
+                last_used_at_ms: now_epoch_ms(),
                 tools_cache: None,
+                epoch,
             },
         );
         Ok(spawned)
     }
 
+    async fn connect_transport(
+        &self,
+        server: &str,
+        cfg: &McpServerConfig,
+    ) -> Result<Arc<dyn McpTransport>> {
+        #[cfg(test)]
+        {
+            let factory = self.mock_factories.lock().await.get(server).cloned();
+            if let Some(factory) = factory {
+                return Ok(factory());
+            }
+        }
+
+        match cfg.transport {
+            McpTransportKind::Stdio => {
+                let timeout = cfg
+                    .call_timeout_secs
+                    .map(Duration::from_secs)
+                    .unwrap_or(self.call_timeout);
+                Ok(Arc::new(
+                    StdioMcpClient::spawn_with_timeout(server, cfg, timeout).await?,
+                ))
+            }
+            McpTransportKind::StreamableHttp | McpTransportKind::Sse => Ok(Arc::new(
+                HttpMcpClient::connect(
+                    server,
+                    cfg,
+                    Arc::clone(&self.secret_resolver),
+                    self.call_timeout,
+                )
+                .await?,
+            )),
+        }
+    }
+
     async fn list_tools_cached(&self, server: &str) -> Result<Vec<McpToolInfo>> {
+        let cfg = self
+            .configs
+            .get(server)
+            .ok_or_else(|| McpError::UnknownServer(server.to_string()))?;
+        if !cfg.enabled {
+            return Err(McpError::ServerDisabled(server.to_string()));
+        }
+
+        {
+            let mut guard = self.clients.lock().await;
+            if let Some(entry) = guard.get_mut(server)
+                && let Some(cached) = &entry.tools_cache
+            {
+                entry.last_used = Instant::now();
+                entry.last_used_at_ms = now_epoch_ms();
+                return Ok(cached.clone());
+            }
+        }
+
+        let fp = server_fingerprint(cfg);
+        if let Some(cache) = &self.capability_cache
+            && let Some(cached) = cache.get_if_fresh(server, &fp)
+        {
+            return Ok(cached.tools);
+        }
+
         let client = self.get_or_spawn(server).await?;
         {
             let mut guard = self.clients.lock().await;
@@ -798,6 +1229,7 @@ impl McpSupervisor {
                 && let Some(cached) = &entry.tools_cache
             {
                 entry.last_used = Instant::now();
+                entry.last_used_at_ms = now_epoch_ms();
                 return Ok(cached.clone());
             }
         }
@@ -807,13 +1239,277 @@ impl McpSupervisor {
         if let Some(entry) = self.clients.lock().await.get_mut(server) {
             entry.tools_cache = Some(tools.clone());
             entry.last_used = Instant::now();
+            entry.last_used_at_ms = now_epoch_ms();
+        }
+        if let Some(cache) = &self.capability_cache {
+            let instructions = client.server_instructions().await;
+            cache.upsert_tools(server, fp, tools.clone(), instructions);
         }
         Ok(tools)
     }
 
     pub async fn discover_server_tools(&self, server: &str) -> Result<Vec<McpToolInfo>> {
+        self.clear_pending_crash(server).await;
         self.drop_client(server).await;
+        if let Some(cache) = &self.capability_cache {
+            cache.invalidate(server);
+        }
         self.list_tools_cached(server).await
+    }
+
+    pub async fn list_tools_ephemeral(
+        &self,
+        server: &str,
+        timeout: Duration,
+    ) -> Result<Vec<McpToolInfo>> {
+        let cfg = self
+            .configs
+            .get(server)
+            .ok_or_else(|| McpError::UnknownServer(server.to_string()))?;
+        if !cfg.enabled {
+            return Err(McpError::ServerDisabled(server.to_string()));
+        }
+
+        let had_live_client = {
+            let existing = {
+                let guard = self.clients.lock().await;
+                guard.get(server).map(|c| Arc::clone(&c.transport))
+            };
+            match existing {
+                Some(tr) => tr.is_alive().await,
+                None => false,
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        let res = async {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpError::Timeout(timeout));
+            }
+            let client = tokio::time::timeout(remaining, self.get_or_spawn(server))
+                .await
+                .map_err(|_| McpError::Timeout(timeout))??;
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpError::Timeout(timeout));
+            }
+            let tools = tokio::time::timeout(remaining, client.list_tools())
+                .await
+                .map_err(|_| McpError::Timeout(timeout))??;
+
+            if had_live_client
+                && let Some(entry) = self.clients.lock().await.get_mut(server)
+            {
+                entry.tools_cache = Some(tools.clone());
+                entry.last_used = Instant::now();
+                entry.last_used_at_ms = now_epoch_ms();
+            }
+
+            Ok(tools)
+        }
+        .await;
+
+        if !had_live_client {
+            self.drop_client(server).await;
+        }
+
+        res
+    }
+
+    pub async fn warm_server_capabilities(
+        &self,
+        server: &str,
+        timeout: Duration,
+    ) -> Result<CachedServerCapabilities> {
+        let cfg = self
+            .configs
+            .get(server)
+            .ok_or_else(|| McpError::UnknownServer(server.to_string()))?
+            .clone();
+        if !cfg.enabled {
+            return Err(McpError::ServerDisabled(server.to_string()));
+        }
+
+        let fp = server_fingerprint(&cfg);
+        if let Some(cache) = &self.capability_cache
+            && let Some(fresh) = cache.get_if_fresh(server, &fp)
+        {
+            return Ok(fresh);
+        }
+
+        let had_live_client = {
+            let existing = {
+                let guard = self.clients.lock().await;
+                guard.get(server).map(|c| Arc::clone(&c.transport))
+            };
+            match existing {
+                Some(tr) => tr.is_alive().await,
+                None => false,
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        let warm_res = async {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpError::Timeout(timeout));
+            }
+            let client = tokio::time::timeout(remaining, self.get_or_spawn(server))
+                .await
+                .map_err(|_| McpError::Timeout(timeout))??;
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpError::Timeout(timeout));
+            }
+            let tools = tokio::time::timeout(remaining, client.list_tools())
+                .await
+                .map_err(|_| McpError::Timeout(timeout))??;
+
+            if let Some(entry) = self.clients.lock().await.get_mut(server) {
+                entry.tools_cache = Some(tools.clone());
+                entry.last_used = Instant::now();
+                entry.last_used_at_ms = now_epoch_ms();
+            }
+
+            let instructions = client.server_instructions().await;
+            if let Some(cache) = &self.capability_cache {
+                cache.upsert_tools(server, fp.clone(), tools.clone(), instructions.clone());
+            }
+
+            let mut commands = BTreeMap::new();
+            for cmd_tool in tools
+                .iter()
+                .filter(|t| is_command_discovery_tool(&t.name) && tool_info_is_read_only(t))
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, client.call_tool(&cmd_tool.name, json!({})))
+                    .await
+                {
+                    Ok(Ok(call_res)) if !call_res.is_error => {
+                        let extracted = extract_compact_commands_from_text(&call_res.text);
+                        if !extracted.is_empty() {
+                            if let Some(cache) = &self.capability_cache {
+                                cache.merge_commands(server, fp.clone(), extracted.clone());
+                            }
+                            commands.extend(extracted);
+                        }
+                    }
+                    Ok(Ok(_)) => {
+                        tracing::debug!(
+                            server = %server,
+                            tool = %cmd_tool.name,
+                            "warmup command probe returned tool error"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            server = %server,
+                            tool = %cmd_tool.name,
+                            error = %err,
+                            "warmup command probe failed"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            server = %server,
+                            tool = %cmd_tool.name,
+                            "warmup command probe timed out"
+                        );
+                    }
+                }
+            }
+
+            let caps = self
+                .capability_cache
+                .as_ref()
+                .and_then(|cache| cache.get_any(server))
+                .unwrap_or_else(|| CachedServerCapabilities {
+                    server: server.to_string(),
+                    fingerprint: fp.clone(),
+                    cached_at_epoch_secs: 0,
+                    tools,
+                    commands,
+                    server_instructions: instructions,
+                });
+            Ok(caps)
+        }
+        .await;
+
+        if !had_live_client {
+            self.drop_client(server).await;
+        }
+
+        warm_res
+    }
+
+    pub async fn warm_servers_capabilities(
+        &self,
+        servers: &[String],
+        per_server_timeout: Duration,
+    ) -> Vec<(String, std::result::Result<usize, String>)> {
+        let mut results = Vec::with_capacity(servers.len());
+        for server in servers {
+            let res = match self
+                .warm_server_capabilities(server, per_server_timeout)
+                .await
+            {
+                Ok(caps) => Ok(caps.tools.len()),
+                Err(err) => Err(err.to_string()),
+            };
+            results.push((server.clone(), res));
+        }
+        results
+    }
+
+    pub fn cached_capability_digest(
+        &self,
+        servers: &[String],
+        max_chars_per_server: usize,
+    ) -> String {
+        let Some(cache) = &self.capability_cache else {
+            return String::new();
+        };
+        let fresh_servers: Vec<String> = servers
+            .iter()
+            .filter(|server| {
+                self.configs
+                    .get(server.as_str())
+                    .filter(|cfg| cfg.enabled)
+                    .is_some_and(|cfg| {
+                        cache
+                            .get_if_fresh(server, &server_fingerprint(cfg))
+                            .is_some()
+                    })
+            })
+            .cloned()
+            .collect();
+        cache.format_compact_digest(&fresh_servers, max_chars_per_server)
+    }
+
+    async fn mark_crashed(&self, server: &str) {
+        self.pending_crash_respawn
+            .lock()
+            .await
+            .insert(server.to_string());
+    }
+
+    async fn clear_pending_crash(&self, server: &str) {
+        self.pending_crash_respawn.lock().await.remove(server);
+    }
+
+    async fn record_respawn_if_crashed(&self, server: &str) {
+        let was_crashed = self.pending_crash_respawn.lock().await.remove(server);
+        if was_crashed {
+            let mut counts = self.restart_counts.lock().await;
+            let entry = counts.entry(server.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
     }
 
     async fn drop_client(&self, server: &str) {
@@ -853,16 +1549,31 @@ impl McpSupervisor {
     }
 
     pub async fn server_instructions(&self, servers: &[String]) -> Vec<(String, String)> {
-        let transports: Vec<(String, Arc<dyn McpTransport>)> = {
+        let transports: Vec<(String, Option<Arc<dyn McpTransport>>)> = {
             let guard = self.clients.lock().await;
             servers
                 .iter()
-                .filter_map(|s| guard.get(s).map(|c| (s.clone(), Arc::clone(&c.transport))))
+                .map(|s| {
+                    (
+                        s.clone(),
+                        guard.get(s).map(|c| Arc::clone(&c.transport)),
+                    )
+                })
                 .collect()
         };
         let mut out = Vec::new();
-        for (name, tr) in transports {
-            if let Some(instr) = tr.server_instructions().await {
+        for (name, tr_opt) in transports {
+            let live_instr = match tr_opt {
+                Some(tr) => tr.server_instructions().await,
+                None => None,
+            };
+            if let Some(instr) = live_instr {
+                out.push((name, instr));
+            } else if let (Some(cache), Some(cfg)) = (&self.capability_cache, self.configs.get(&name))
+                && cfg.enabled
+                && let Some(cached) = cache.get_if_fresh(&name, &server_fingerprint(cfg))
+                && let Some(instr) = cached.server_instructions
+            {
                 out.push((name, instr));
             }
         }
@@ -952,7 +1663,7 @@ impl McpSupervisor {
     }
 
     async fn tool_is_safe_to_retry(&self, server: &str, raw_tool: &str) -> bool {
-        let ann = {
+        let mut ann = {
             let guard = self.clients.lock().await;
             guard
                 .get(server)
@@ -960,6 +1671,16 @@ impl McpSupervisor {
                 .and_then(|list| list.iter().find(|t| t.name == raw_tool))
                 .and_then(|t| t.annotations.clone())
         };
+        if ann.is_none()
+            && let (Some(cache), Some(cfg)) = (&self.capability_cache, self.configs.get(server))
+            && let Some(cached) = cache.get_if_fresh(server, &server_fingerprint(cfg))
+        {
+            ann = cached
+                .tools
+                .iter()
+                .find(|t| t.name == raw_tool)
+                .and_then(|t| t.annotations.clone());
+        }
         if let Some(a) = ann {
             if a.destructive_hint == Some(true) {
                 return false;
@@ -999,12 +1720,14 @@ impl McpSupervisor {
             || lower.starts_with("craft_list_")
             || lower.starts_with("craft_find_")
             || lower.starts_with("craft_describe_")
+            || is_command_discovery_tool(raw_tool)
     }
 
     pub async fn call_tool(&self, namespaced: &str, arguments: Value) -> Result<McpCallResult> {
         let (server, raw_tool) = namespaced
             .split_once("__")
             .ok_or_else(|| McpError::InvalidToolName(namespaced.to_string()))?;
+        let _in_flight = self.enter_in_flight(server);
 
         let timeout = self
             .configs
@@ -1031,6 +1754,17 @@ impl McpSupervisor {
                 Ok(Ok(call_res)) => {
                     if let Some(entry) = self.clients.lock().await.get_mut(server) {
                         entry.last_used = Instant::now();
+                        entry.last_used_at_ms = now_epoch_ms();
+                    }
+                    if is_command_discovery_tool(raw_tool)
+                        && !call_res.is_error
+                        && let (Some(cache), Some(cfg)) =
+                            (&self.capability_cache, self.configs.get(server))
+                    {
+                        let cmds = extract_compact_commands_from_text(&call_res.text);
+                        if !cmds.is_empty() {
+                            cache.merge_commands(server, server_fingerprint(cfg), cmds);
+                        }
                     }
                     return Ok(call_res);
                 }
@@ -1052,6 +1786,7 @@ impl McpSupervisor {
                         safe_retry,
                         "MCP server transport closed during tool call"
                     );
+                    self.mark_crashed(server).await;
                     self.drop_client(server).await;
                     if !safe_retry {
                         return Err(McpError::TransportClosed);
@@ -1065,13 +1800,197 @@ impl McpSupervisor {
         Err(last_err.unwrap_or(McpError::TransportClosed))
     }
 
+    pub async fn health_check(&self, server: &str) -> Result<ServerHealth> {
+        if !self.configs.contains_key(server) {
+            return Err(McpError::UnknownServer(server.to_string()));
+        }
+
+        let restart_count = self
+            .restart_counts
+            .lock()
+            .await
+            .get(server)
+            .copied()
+            .unwrap_or(0);
+
+        let snapshot = {
+            let guard = self.clients.lock().await;
+            guard.get(server).map(|c| {
+                (
+                    Arc::clone(&c.transport),
+                    c.last_used,
+                    c.tools_cache.as_ref().map_or(0, Vec::len),
+                )
+            })
+        };
+
+        let Some((transport, last_used, tools_cached)) = snapshot else {
+            return Ok(ServerHealth {
+                server_id: server.to_string(),
+                alive: false,
+                idle_secs: 0,
+                restart_count,
+                tools_cached: 0,
+                ping_ok: None,
+            });
+        };
+
+        let idle_secs = Instant::now().duration_since(last_used).as_secs();
+        if !transport.is_alive().await {
+            return Ok(ServerHealth {
+                server_id: server.to_string(),
+                alive: false,
+                idle_secs,
+                restart_count,
+                tools_cached,
+                ping_ok: None,
+            });
+        }
+
+        let (alive, ping_ok) =
+            match tokio::time::timeout(HEALTH_PING_TIMEOUT, transport.ping()).await {
+                Ok(Ok(())) => (true, Some(true)),
+                Ok(Err(ref err)) if is_method_not_found_error(err) => (true, Some(true)),
+                Ok(Err(_)) | Err(_) => (false, Some(false)),
+            };
+
+        Ok(ServerHealth {
+            server_id: server.to_string(),
+            alive,
+            idle_secs,
+            restart_count,
+            tools_cached,
+            ping_ok,
+        })
+    }
+
+    pub async fn health_check_all(&self) -> Vec<ServerHealth> {
+        let mut results = Vec::with_capacity(self.configs.len());
+        for server in self.configs.keys() {
+            if let Ok(health) = self.health_check(server).await {
+                results.push(health);
+            }
+        }
+        results
+    }
+
+    pub fn start_idle_reaper(
+        self: &Arc<Self>,
+        check_interval: Duration,
+        max_idle: Duration,
+    ) -> IdleReaperHandle {
+        self.set_idle_ttl(max_idle);
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let weak = Arc::downgrade(self);
+        let interval_dur = check_interval.max(Duration::from_millis(1));
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut rx => break,
+                    _ = ticker.tick() => {
+                        let Some(sup) = weak.upgrade() else {
+                            break;
+                        };
+                        let reaped = sup.shutdown_idle(max_idle).await;
+                        if reaped > 0 {
+                            tracing::debug!(reaped, "idle MCP reaper shut down idle servers");
+                        }
+                    }
+                }
+            }
+        });
+        IdleReaperHandle {
+            cancel: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    /// Start a background idle reaper that dynamically reads `self.idle_ttl()` on each tick.
+    pub fn start_configured_idle_reaper(
+        self: &Arc<Self>,
+        check_interval: Duration,
+    ) -> IdleReaperHandle {
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let weak = Arc::downgrade(self);
+        let interval_dur = check_interval.max(Duration::from_millis(1));
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut rx => break,
+                    _ = ticker.tick() => {
+                        let Some(sup) = weak.upgrade() else {
+                            break;
+                        };
+                        let reaped = sup.shutdown_idle_with_configured_ttl().await;
+                        if reaped > 0 {
+                            tracing::debug!(reaped, "configured idle MCP reaper shut down idle servers");
+                        }
+                    }
+                }
+            }
+        });
+        IdleReaperHandle {
+            cancel: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    /// Reap idle servers using the supervisor's currently configured `idle_ttl()`.
+    pub async fn shutdown_idle_with_configured_ttl(&self) -> usize {
+        self.shutdown_idle(self.idle_ttl()).await
+    }
+
     pub async fn shutdown_idle(&self, max_idle: Duration) -> usize {
         let now = Instant::now();
+        let pinned_snapshot: HashSet<String> = {
+            let guard = self
+                .pinned_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let in_flight_snapshot: HashSet<String> = {
+            let guard = self
+                .in_flight_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let touched_snapshot: HashMap<String, (Instant, u64)> = {
+            let guard = self
+                .last_touched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
         let mut to_remove = Vec::new();
         {
             let guard = self.clients.lock().await;
             for (name, c) in guard.iter() {
-                if now.duration_since(c.last_used) >= max_idle {
+                if pinned_snapshot.contains(name) || in_flight_snapshot.contains(name) {
+                    continue;
+                }
+                let effective_last_used = touched_snapshot
+                    .get(name)
+                    .map(|(inst, _)| *inst)
+                    .map_or(c.last_used, |t| c.last_used.max(t));
+                if now.duration_since(effective_last_used) >= max_idle {
                     to_remove.push(name.clone());
                 }
             }
@@ -1081,6 +2000,209 @@ impl McpSupervisor {
             self.drop_client(&name).await;
         }
         count
+    }
+
+    /// Gracefully drain in-flight calls and shut down a single MCP server.
+    ///
+    /// Respects active server pins (returns `Ok(false)` without killing a pinned server).
+    /// Returns `Ok(true)` if the server was running and shut down cleanly, or `Ok(false)`
+    /// if the server was not running or was skipped due to an active pin.
+    pub async fn shutdown_server(&self, server_id: &str) -> anyhow::Result<bool> {
+        self.shutdown_server_with_options(server_id, false, DEFAULT_GRACEFUL_DRAIN_TIMEOUT)
+            .await
+    }
+
+    /// Gracefully drain in-flight calls up to `drain_timeout` and shut down `server_id`.
+    ///
+    /// When `ignore_pins` is `false`, active pins prevent shutdown and this returns `Ok(false)`.
+    /// When `ignore_pins` is `true` (e.g. during an explicit CLI <-> MCP file-lock handoff),
+    /// in-flight calls are still drained cleanly up to `drain_timeout` before shutting down
+    /// the server so OS file handles are released.
+    pub async fn shutdown_server_with_options(
+        &self,
+        server_id: &str,
+        ignore_pins: bool,
+        drain_timeout: Duration,
+    ) -> anyhow::Result<bool> {
+        let is_present = self.clients.lock().await.contains_key(server_id);
+        if !is_present {
+            return Ok(false);
+        }
+
+        if !ignore_pins && self.is_server_pinned(server_id) {
+            tracing::debug!(
+                server = %server_id,
+                pinned_count = self.pinned_count(server_id),
+                "deferring shutdown_server because server is pinned"
+            );
+            return Ok(false);
+        }
+
+        // Wait for any in-flight tool calls on this server to finish cleanly.
+        let deadline = Instant::now() + drain_timeout;
+        loop {
+            let notified = self.in_flight_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.in_flight_count(server_id) == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(
+                    server = %server_id,
+                    in_flight = self.in_flight_count(server_id),
+                    "graceful drain timed out; proceeding with server shutdown"
+                );
+                break;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                tracing::warn!(
+                    server = %server_id,
+                    in_flight = self.in_flight_count(server_id),
+                    "graceful drain timed out; proceeding with server shutdown"
+                );
+                break;
+            }
+        }
+
+        if !ignore_pins && self.is_server_pinned(server_id) {
+            tracing::debug!(
+                server = %server_id,
+                pinned_count = self.pinned_count(server_id),
+                "deferring shutdown_server because server became pinned during drain"
+            );
+            return Ok(false);
+        }
+
+        // Serialize against concurrent lazy spawns for the same server.
+        let spawn_lock = self.server_spawn_lock(server_id).await;
+        let _spawn_guard = spawn_lock.lock().await;
+
+        self.clear_pending_crash(server_id).await;
+        let removed = self.clients.lock().await.remove(server_id);
+        match removed {
+            Some(client) => {
+                client
+                    .transport
+                    .shutdown()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed shutting down MCP server `{server_id}`: {e}"))?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub async fn is_server_running(&self, server_id: &str) -> bool {
+        let transport = {
+            let guard = self.clients.lock().await;
+            guard.get(server_id).map(|c| Arc::clone(&c.transport))
+        };
+        match transport {
+            Some(tr) => tr.is_alive().await,
+            None => false,
+        }
+    }
+
+    /// Return non-spawning lifecycle diagnostics for a single configured server.
+    pub async fn server_lifecycle_status(&self, server_id: &str) -> Result<ServerLifecycleStatus> {
+        if !self.configs.contains_key(server_id) {
+            return Err(McpError::UnknownServer(server_id.to_string()));
+        }
+        Ok(self.build_lifecycle_status(server_id).await)
+    }
+
+    /// Return non-spawning lifecycle diagnostics for all configured servers.
+    pub async fn lifecycle_statuses(&self) -> Vec<ServerLifecycleStatus> {
+        let mut out = Vec::with_capacity(self.configs.len());
+        for server_id in self.configs.keys() {
+            out.push(self.build_lifecycle_status(server_id).await);
+        }
+        out
+    }
+
+    /// Return lifecycle diagnostics for currently running MCP servers only.
+    pub async fn active_server_diagnostics(&self) -> Vec<ServerLifecycleStatus> {
+        let mut names: Vec<String> = self.clients.lock().await.keys().cloned().collect();
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for server_id in names {
+            let status = self.build_lifecycle_status(&server_id).await;
+            if status.running {
+                out.push(status);
+            }
+        }
+        out
+    }
+
+    async fn build_lifecycle_status(&self, server_id: &str) -> ServerLifecycleStatus {
+        let now = Instant::now();
+        let pinned_count = self.pinned_count(server_id);
+        let in_flight_calls = self.in_flight_count(server_id);
+        let epoch = self.server_epoch(server_id);
+        let idle_ttl_secs = self.idle_ttl().as_secs();
+        let touched = {
+            let guard = self
+                .last_touched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(server_id).copied()
+        };
+
+        let snapshot = {
+            let guard = self.clients.lock().await;
+            guard.get(server_id).map(|c| {
+                (
+                    Arc::clone(&c.transport),
+                    c.last_used,
+                    c.last_used_at_ms,
+                )
+            })
+        };
+
+        match snapshot {
+            Some((transport, last_used, last_used_at_ms)) => {
+                let running = transport.is_alive().await;
+                let pid = if running {
+                    transport.process_id().await
+                } else {
+                    None
+                };
+                let (effective_instant, effective_epoch_ms) = match touched {
+                    Some((t_inst, t_ms)) if t_inst > last_used => (t_inst, t_ms),
+                    _ => (last_used, last_used_at_ms),
+                };
+                let idle_secs = if running {
+                    now.duration_since(effective_instant).as_secs()
+                } else {
+                    0
+                };
+                ServerLifecycleStatus {
+                    server_id: server_id.to_string(),
+                    running,
+                    pid,
+                    last_used_at: Some(effective_epoch_ms),
+                    idle_secs,
+                    pinned_count,
+                    in_flight_calls,
+                    epoch,
+                    idle_ttl_secs,
+                }
+            }
+            None => ServerLifecycleStatus {
+                server_id: server_id.to_string(),
+                running: false,
+                pid: None,
+                last_used_at: touched.map(|(_, ms)| ms),
+                idle_secs: 0,
+                pinned_count,
+                in_flight_calls,
+                epoch,
+                idle_ttl_secs,
+            },
+        }
     }
 
     pub async fn running_servers(&self) -> Vec<String> {
@@ -1094,11 +2216,62 @@ impl McpSupervisor {
         out
     }
 
+    pub async fn server_pids(&self) -> BTreeMap<String, u32> {
+        let transports: Vec<(String, Arc<dyn McpTransport>)> = {
+            let guard = self.clients.lock().await;
+            guard
+                .iter()
+                .map(|(server_id, client)| (server_id.clone(), Arc::clone(&client.transport)))
+                .collect()
+        };
+        let mut pids = BTreeMap::new();
+        for (server_id, transport) in transports {
+            if let Some(pid) = transport.process_id().await {
+                pids.insert(server_id, pid);
+            }
+        }
+        pids
+    }
+
     pub async fn shutdown_all(&self) {
+        self.pending_crash_respawn.lock().await.clear();
         let names: Vec<String> = self.clients.lock().await.keys().cloned().collect();
         for name in names {
             self.drop_client(&name).await;
         }
+    }
+}
+
+fn is_method_not_found_error(err: &McpError) -> bool {
+    match err {
+        McpError::Protocol(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("method not found") || lower.contains("-32601")
+        }
+        _ => false,
+    }
+}
+
+fn is_command_discovery_tool(raw_tool: &str) -> bool {
+    let lower = raw_tool.trim().to_ascii_lowercase();
+    lower == "list_commands"
+        || lower
+            .strip_suffix("_list_commands")
+            .is_some_and(|prefix| !prefix.is_empty())
+        || lower == "command_list"
+        || lower
+            .strip_suffix("_command_list")
+            .is_some_and(|prefix| !prefix.is_empty())
+        || lower == "list_functions"
+        || lower
+            .strip_suffix("_list_functions")
+            .is_some_and(|prefix| !prefix.is_empty())
+}
+
+fn tool_info_is_read_only(info: &McpToolInfo) -> bool {
+    match &info.annotations {
+        Some(ann) => ann.destructive_hint != Some(true) && ann.read_only_hint != Some(false),
+        None => true,
     }
 }
 
@@ -1242,5 +2415,1248 @@ mod tests {
         .to_string();
         assert!(oversized_msg.contains("word"));
         assert!(oversized_msg.contains(&MAX_MCP_MESSAGE_BYTES.to_string()));
+    }
+
+    struct MockTransport {
+        tools: Vec<McpToolInfo>,
+        instructions: Option<String>,
+        command_response: std::result::Result<McpCallResult, String>,
+        alive: AtomicBool,
+        list_calls: Arc<AtomicU64>,
+        tool_calls: Arc<Mutex<Vec<(String, Value)>>>,
+        shutdown_calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl McpTransport for MockTransport {
+        async fn list_tools(&self) -> Result<Vec<McpToolInfo>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.tools.clone())
+        }
+
+        async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallResult> {
+            self.tool_calls
+                .lock()
+                .await
+                .push((name.to_string(), arguments));
+            match &self.command_response {
+                Ok(res) => Ok(res.clone()),
+                Err(msg) => Err(McpError::Protocol(msg.clone())),
+            }
+        }
+
+        async fn server_instructions(&self) -> Option<String> {
+            self.instructions.clone()
+        }
+
+        async fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            self.alive.store(false, Ordering::SeqCst);
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn warmup_probes_commands_drops_idle_client_and_skips_spawn_on_fresh_cache() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache_path = tmp.path().join("mcp_capabilities.json");
+        let bin = tmp.path().join("word-mcp.exe");
+        std::fs::write(&bin, b"binary-v1").unwrap();
+
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "word".to_string(),
+            McpServerConfig::stdio(
+                bin.to_string_lossy().to_string(),
+                vec!["--stdio".to_string()],
+            ),
+        );
+
+        let spawn_count = Arc::new(AtomicU64::new(0));
+        let list_calls = Arc::new(AtomicU64::new(0));
+        let tool_calls = Arc::new(Mutex::new(Vec::new()));
+        let shutdown_calls = Arc::new(AtomicU64::new(0));
+
+        let cache = Arc::new(McpCapabilityCache::load_or_new(cache_path.clone()));
+        let pool = McpPool::new(configs.clone(), Duration::from_secs(5), 64)
+            .with_capability_cache(Arc::clone(&cache));
+
+        {
+            let sc = Arc::clone(&spawn_count);
+            let lc = Arc::clone(&list_calls);
+            let tc = Arc::clone(&tool_calls);
+            let sh = Arc::clone(&shutdown_calls);
+            pool.register_mock_transport_factory("word", move || {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Arc::new(MockTransport {
+                    tools: vec![
+                        McpToolInfo {
+                            name: "new_document".to_string(),
+                            description: "Create doc".to_string(),
+                            input_schema: json!({"type": "object"}),
+                            annotations: None,
+                        },
+                        McpToolInfo {
+                            name: "list_commands".to_string(),
+                            description: "List commands".to_string(),
+                            input_schema: json!({"type": "object"}),
+                            annotations: Some(McpToolAnnotations {
+                                read_only_hint: Some(true),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    instructions: Some("Prefer batch".to_string()),
+                    command_response: Ok(McpCallResult {
+                        text: json!({
+                            "commands": [
+                                { "id": "para.style", "params": { "style": "string" } },
+                                "format.bold"
+                            ]
+                        })
+                        .to_string(),
+                        structured: None,
+                        is_error: false,
+                        images: Vec::new(),
+                    }),
+                    alive: AtomicBool::new(true),
+                    list_calls: Arc::clone(&lc),
+                    tool_calls: Arc::clone(&tc),
+                    shutdown_calls: Arc::clone(&sh),
+                })
+            })
+            .await;
+        }
+
+        // Warmup connects once, lists tools, calls list_commands({}), caches, and drops client.
+        let caps = pool
+            .warm_server_capabilities("word", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(caps.tools.len(), 2);
+        assert_eq!(caps.commands.len(), 2);
+        assert_eq!(caps.server_instructions.as_deref(), Some("Prefer batch"));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
+        assert!(pool.running_servers().await.is_empty());
+        assert_eq!(
+            tool_calls.lock().await.as_slice(),
+            &[("list_commands".to_string(), json!({}))]
+        );
+
+        // Second warmup is a fast no-op.
+        let caps2 = pool
+            .warm_server_capabilities("word", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(caps2.commands.len(), 2);
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // New pool loading persisted cache from disk skips spawning on list_active_tools.
+        let reloaded_cache = Arc::new(McpCapabilityCache::load_or_new(cache_path));
+        let pool2 = McpPool::new(configs.clone(), Duration::from_secs(5), 64)
+            .with_capability_cache(reloaded_cache);
+        let spawn_count_2 = Arc::new(AtomicU64::new(0));
+        {
+            let sc = Arc::clone(&spawn_count_2);
+            let lc = Arc::clone(&list_calls);
+            let tc = Arc::clone(&tool_calls);
+            let sh = Arc::clone(&shutdown_calls);
+            pool2
+                .register_mock_transport_factory("word", move || {
+                    sc.fetch_add(1, Ordering::SeqCst);
+                    Arc::new(MockTransport {
+                        tools: vec![],
+                        instructions: None,
+                        command_response: Ok(McpCallResult {
+                            text: "{\"commands\":[\"doc.save\"]}".to_string(),
+                            structured: None,
+                            is_error: false,
+                            images: Vec::new(),
+                        }),
+                        alive: AtomicBool::new(true),
+                        list_calls: Arc::clone(&lc),
+                        tool_calls: Arc::clone(&tc),
+                        shutdown_calls: Arc::clone(&sh),
+                    })
+                })
+                .await;
+        }
+
+        let specs = pool2
+            .list_active_tools(&["word".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(spawn_count_2.load(Ordering::SeqCst), 0);
+        assert!(pool2.running_servers().await.is_empty());
+
+        let digest = pool2.cached_capability_digest(&["word".to_string()], 500);
+        assert!(digest.contains("new_document"));
+        assert!(digest.contains("para.style"));
+
+        // Actual call_tool spawns the server and auto-learns new commands from list_commands.
+        let res = pool2.call_tool("word__list_commands", json!({})).await.unwrap();
+        assert!(!res.is_error);
+        assert_eq!(spawn_count_2.load(Ordering::SeqCst), 1);
+        let entry = pool2
+            .capability_cache()
+            .unwrap()
+            .get_any("word")
+            .unwrap();
+        assert!(entry.commands.contains_key("doc.save"));
+
+        // Binary upgrade invalidates digest and forces fresh list_tools on next discovery.
+        std::fs::write(&bin, b"binary-v2-upgraded").unwrap();
+        assert!(pool2
+            .cached_capability_digest(&["word".to_string()], 500)
+            .is_empty());
+        pool2.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn warmup_skips_non_readonly_list_commands_and_reports_batch_results() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(McpCapabilityCache::load_or_new(
+            tmp.path().join("cache.json"),
+        ));
+
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "pdf".to_string(),
+            McpServerConfig::stdio("mock-pdf", vec![]),
+        );
+        configs.insert(
+            "broken".to_string(),
+            McpServerConfig::stdio("definitely-missing-binary-xyz", vec![]),
+        );
+
+        let tool_calls = Arc::new(Mutex::new(Vec::new()));
+        let pool = McpPool::new(configs, Duration::from_secs(5), 64)
+            .with_capability_cache(Arc::clone(&cache));
+
+        {
+            let tc = Arc::clone(&tool_calls);
+            pool.register_mock_transport_factory("pdf", move || {
+                Arc::new(MockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "command_list".to_string(),
+                        description: "Unsafe command list".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: Some(McpToolAnnotations {
+                            read_only_hint: Some(false),
+                            ..Default::default()
+                        }),
+                    }],
+                    instructions: None,
+                    command_response: Ok(McpCallResult::default()),
+                    alive: AtomicBool::new(true),
+                    list_calls: Arc::new(AtomicU64::new(0)),
+                    tool_calls: Arc::clone(&tc),
+                    shutdown_calls: Arc::new(AtomicU64::new(0)),
+                })
+            })
+            .await;
+        }
+
+        let results = pool
+            .warm_servers_capabilities(
+                &["pdf".to_string(), "broken".to_string()],
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "pdf");
+        assert_eq!(results[0].1, Ok(1));
+        assert_eq!(results[1].0, "broken");
+        assert!(results[1].1.is_err());
+        assert!(tool_calls.lock().await.is_empty());
+    }
+
+    #[derive(Clone, Copy)]
+    enum PingMode {
+        Ok,
+        MethodNotFound,
+        FailClosed,
+    }
+
+    struct ConfigurableMockTransport {
+        tools: Vec<McpToolInfo>,
+        alive: Arc<AtomicBool>,
+        ping_mode: PingMode,
+        fail_next_call: Arc<AtomicBool>,
+        spawn_id: u64,
+        shutdown_calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl McpTransport for ConfigurableMockTransport {
+        async fn list_tools(&self) -> Result<Vec<McpToolInfo>> {
+            Ok(self.tools.clone())
+        }
+
+        async fn call_tool(&self, name: &str, _arguments: Value) -> Result<McpCallResult> {
+            if self.fail_next_call.swap(false, Ordering::SeqCst) {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(McpError::TransportClosed);
+            }
+            Ok(McpCallResult {
+                text: format!("{name}:{}", self.spawn_id),
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
+            })
+        }
+
+        async fn ping(&self) -> Result<()> {
+            match self.ping_mode {
+                PingMode::Ok => Ok(()),
+                PingMode::MethodNotFound => {
+                    Err(McpError::Protocol("Method not found: ping".to_string()))
+                }
+                PingMode::FailClosed => Err(McpError::TransportClosed),
+            }
+        }
+
+        async fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            self.alive.store(false, Ordering::SeqCst);
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn health_check_and_health_check_all_cover_ping_and_states() {
+        let mut configs = BTreeMap::new();
+        configs.insert("alpha".to_string(), McpServerConfig::stdio("a", vec![]));
+        configs.insert("beta".to_string(), McpServerConfig::stdio("b", vec![]));
+        configs.insert("gamma".to_string(), McpServerConfig::stdio("c", vec![]));
+
+        let pool = McpConnectionPool::new(configs, Duration::from_secs(5), 64);
+        assert_eq!(pool.configured_servers(), vec!["alpha", "beta", "gamma"]);
+        assert!(matches!(
+            pool.health_check("missing").await,
+            Err(McpError::UnknownServer(_))
+        ));
+
+        let alpha_alive = Arc::new(AtomicBool::new(true));
+        pool.register_mock_transport_factory("alpha", {
+            let alive = Arc::clone(&alpha_alive);
+            move || {
+                Arc::new(ConfigurableMockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "read_doc".to_string(),
+                        description: "Read".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: None,
+                    }],
+                    alive: Arc::clone(&alive),
+                    ping_mode: PingMode::Ok,
+                    fail_next_call: Arc::new(AtomicBool::new(false)),
+                    spawn_id: 1,
+                    shutdown_calls: Arc::new(AtomicU64::new(0)),
+                })
+            }
+        })
+        .await;
+
+        pool.register_mock_transport_factory("beta", || {
+            Arc::new(ConfigurableMockTransport {
+                tools: vec![McpToolInfo {
+                    name: "read_sheet".to_string(),
+                    description: "Read".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    annotations: None,
+                }],
+                alive: Arc::new(AtomicBool::new(true)),
+                ping_mode: PingMode::MethodNotFound,
+                fail_next_call: Arc::new(AtomicBool::new(false)),
+                spawn_id: 1,
+                shutdown_calls: Arc::new(AtomicU64::new(0)),
+            })
+        })
+        .await;
+
+        pool.register_mock_transport_factory("gamma", || {
+            Arc::new(ConfigurableMockTransport {
+                tools: vec![],
+                alive: Arc::new(AtomicBool::new(true)),
+                ping_mode: PingMode::FailClosed,
+                fail_next_call: Arc::new(AtomicBool::new(false)),
+                spawn_id: 1,
+                shutdown_calls: Arc::new(AtomicU64::new(0)),
+            })
+        })
+        .await;
+
+        // Before spawn: not alive, ping_ok = None
+        let pre = pool.health_check("alpha").await.unwrap();
+        assert!(!pre.alive);
+        assert_eq!(pre.ping_ok, None);
+        assert_eq!(pre.tools_cached, 0);
+
+        // Spawn alpha and beta via list_active_tools, and gamma via call_tool
+        pool.list_active_tools(&["alpha".to_string(), "beta".to_string()])
+            .await
+            .unwrap();
+        pool.call_tool("gamma__noop", json!({})).await.unwrap();
+
+        let all = pool.health_check_all().await;
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].server_id, "alpha");
+        assert!(all[0].alive);
+        assert_eq!(all[0].ping_ok, Some(true));
+        assert_eq!(all[0].tools_cached, 1);
+
+        assert_eq!(all[1].server_id, "beta");
+        assert!(all[1].alive);
+        assert_eq!(all[1].ping_ok, Some(true));
+
+        assert_eq!(all[2].server_id, "gamma");
+        assert!(!all[2].alive);
+        assert_eq!(all[2].ping_ok, Some(false));
+
+        // If transport reports is_alive() == false, health_check skips ping -> ping_ok = None
+        alpha_alive.store(false, Ordering::SeqCst);
+        let dead = pool.health_check("alpha").await.unwrap();
+        assert!(!dead.alive);
+        assert_eq!(dead.ping_ok, None);
+    }
+
+    #[tokio::test]
+    async fn restart_count_tracks_crash_respawns_only() {
+        let mut configs = BTreeMap::new();
+        configs.insert("worker".to_string(), McpServerConfig::stdio("w", vec![]));
+
+        let pool = McpSupervisor::new(configs, Duration::from_secs(5), 64);
+        let spawns = Arc::new(AtomicU64::new(0));
+        let fail_first_call = Arc::new(AtomicBool::new(true));
+        let first_alive = Arc::new(AtomicBool::new(true));
+
+        pool.register_mock_transport_factory("worker", {
+            let spawns = Arc::clone(&spawns);
+            let fail_first = Arc::clone(&fail_first_call);
+            let first_alive = Arc::clone(&first_alive);
+            move || {
+                let id = spawns.fetch_add(1, Ordering::SeqCst) + 1;
+                Arc::new(ConfigurableMockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "read_data".to_string(),
+                        description: "Read".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: Some(McpToolAnnotations {
+                            read_only_hint: Some(true),
+                            ..Default::default()
+                        }),
+                    }],
+                    alive: if id == 1 {
+                        Arc::clone(&first_alive)
+                    } else {
+                        Arc::new(AtomicBool::new(true))
+                    },
+                    ping_mode: PingMode::Ok,
+                    fail_next_call: if id == 1 {
+                        Arc::clone(&fail_first)
+                    } else {
+                        Arc::new(AtomicBool::new(false))
+                    },
+                    spawn_id: id,
+                    shutdown_calls: Arc::new(AtomicU64::new(0)),
+                })
+            }
+        })
+        .await;
+
+        // First call crashes (TransportClosed) and auto-respawns (restart_count = 1)
+        let res = pool.call_tool("worker__read_data", json!({})).await.unwrap();
+        assert_eq!(res.text, "read_data:2");
+        let h1 = pool.health_check("worker").await.unwrap();
+        assert_eq!(h1.restart_count, 1);
+        assert!(h1.alive);
+
+        // Intentional shutdown_all + respawn must NOT increment restart_count
+        pool.shutdown_all().await;
+        let res2 = pool.call_tool("worker__read_data", json!({})).await.unwrap();
+        assert_eq!(res2.text, "read_data:3");
+        let h2 = pool.health_check("worker").await.unwrap();
+        assert_eq!(h2.restart_count, 1);
+
+        // Background death detected via is_alive() == false on next call increments restart_count
+        {
+            let guard = pool.clients.lock().await;
+            let tr = &guard.get("worker").unwrap().transport;
+            let _ = tr.shutdown().await;
+        }
+        let res3 = pool.call_tool("worker__read_data", json!({})).await.unwrap();
+        assert_eq!(res3.text, "read_data:4");
+        let h3 = pool.health_check("worker").await.unwrap();
+        assert_eq!(h3.restart_count, 2);
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_shuts_down_idle_servers_and_stops_cleanly() {
+        let mut configs = BTreeMap::new();
+        configs.insert("idle_srv".to_string(), McpServerConfig::stdio("i", vec![]));
+
+        let pool = Arc::new(McpSupervisor::new(configs, Duration::from_secs(5), 64));
+        let shutdowns = Arc::new(AtomicU64::new(0));
+        pool.register_mock_transport_factory("idle_srv", {
+            let shutdowns = Arc::clone(&shutdowns);
+            move || {
+                Arc::new(ConfigurableMockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "ping_tool".to_string(),
+                        description: "Ping".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: None,
+                    }],
+                    alive: Arc::new(AtomicBool::new(true)),
+                    ping_mode: PingMode::Ok,
+                    fail_next_call: Arc::new(AtomicBool::new(false)),
+                    spawn_id: 1,
+                    shutdown_calls: Arc::clone(&shutdowns),
+                })
+            }
+        })
+        .await;
+
+        pool.call_tool("idle_srv__ping_tool", json!({})).await.unwrap();
+        assert_eq!(pool.running_servers().await, vec!["idle_srv"]);
+
+        let reaper = pool.start_idle_reaper(Duration::from_millis(15), Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(pool.running_servers().await.is_empty());
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+        reaper.stop().await;
+
+        // Also verify Drop stops cleanly without leaking
+        pool.call_tool("idle_srv__ping_tool", json!({})).await.unwrap();
+        let reaper2 = pool.start_idle_reaper(Duration::from_millis(15), Duration::from_millis(25));
+        drop(reaper2);
+        pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn list_tools_ephemeral_spawns_and_cleans_up_when_not_live() {
+        let mut configs = BTreeMap::new();
+        configs.insert("ephem".to_string(), McpServerConfig::stdio("e", vec![]));
+
+        let pool = McpSupervisor::new(configs, Duration::from_secs(5), 64);
+        let spawns = Arc::new(AtomicU64::new(0));
+        let shutdowns = Arc::new(AtomicU64::new(0));
+        pool.register_mock_transport_factory("ephem", {
+            let spawns = Arc::clone(&spawns);
+            let shutdowns = Arc::clone(&shutdowns);
+            move || {
+                let id = spawns.fetch_add(1, Ordering::SeqCst) + 1;
+                Arc::new(ConfigurableMockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "inspect".to_string(),
+                        description: "Inspect".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: None,
+                    }],
+                    alive: Arc::new(AtomicBool::new(true)),
+                    ping_mode: PingMode::Ok,
+                    fail_next_call: Arc::new(AtomicBool::new(false)),
+                    spawn_id: id,
+                    shutdown_calls: Arc::clone(&shutdowns),
+                })
+            }
+        })
+        .await;
+
+        // Not live beforehand -> spawns, lists tools, shuts down
+        let tools = pool
+            .list_tools_ephemeral("ephem", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "inspect");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+        assert!(pool.running_servers().await.is_empty());
+
+        // Already live -> reuses live client and does NOT shut it down
+        pool.call_tool("ephem__inspect", json!({})).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        let tools2 = pool
+            .list_tools_ephemeral("ephem", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(tools2.len(), 1);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.running_servers().await, vec!["ephem"]);
+
+        pool.shutdown_all().await;
+    }
+
+    struct PidMockTransport {
+        pid: Option<u32>,
+    }
+
+    #[async_trait]
+    impl McpTransport for PidMockTransport {
+        async fn list_tools(&self) -> Result<Vec<McpToolInfo>> {
+            Ok(vec![McpToolInfo {
+                name: "noop".to_string(),
+                description: "Noop".to_string(),
+                input_schema: json!({"type": "object"}),
+                annotations: None,
+            }])
+        }
+
+        async fn call_tool(&self, _name: &str, _arguments: Value) -> Result<McpCallResult> {
+            Ok(McpCallResult::default())
+        }
+
+        async fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn process_id(&self) -> Option<u32> {
+            self.pid
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn server_pids_returns_empty_when_idle_and_collects_running_pids() {
+        let mut configs = BTreeMap::new();
+        configs.insert("alpha".to_string(), McpServerConfig::stdio("a", vec![]));
+        configs.insert("beta".to_string(), McpServerConfig::stdio("b", vec![]));
+
+        let pool = McpSupervisor::new(configs, Duration::from_secs(5), 64);
+        assert!(pool.server_pids().await.is_empty());
+
+        pool.register_mock_transport_factory("alpha", || {
+            Arc::new(PidMockTransport { pid: Some(4242) })
+        })
+        .await;
+        pool.register_mock_transport_factory("beta", || {
+            Arc::new(PidMockTransport { pid: None })
+        })
+        .await;
+
+        pool.list_active_tools(&["alpha".to_string(), "beta".to_string()])
+            .await
+            .unwrap();
+
+        let pids = pool.server_pids().await;
+        assert_eq!(pids.len(), 1);
+        assert_eq!(pids.get("alpha").copied(), Some(4242));
+        assert!(!pids.contains_key("beta"));
+
+        pool.shutdown_all().await;
+        assert!(pool.server_pids().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pinned_server_survives_shutdown_idle_and_unpin_refreshes_grace() {
+        let mut configs = BTreeMap::new();
+        configs.insert("stateful".to_string(), McpServerConfig::stdio("s", vec![]));
+
+        let pool = Arc::new(McpSupervisor::new(configs, Duration::from_secs(5), 64));
+        let shutdowns = Arc::new(AtomicU64::new(0));
+        pool.register_mock_transport_factory("stateful", {
+            let shutdowns = Arc::clone(&shutdowns);
+            move || {
+                Arc::new(ConfigurableMockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "doc_new".to_string(),
+                        description: "New doc".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: None,
+                    }],
+                    alive: Arc::new(AtomicBool::new(true)),
+                    ping_mode: PingMode::Ok,
+                    fail_next_call: Arc::new(AtomicBool::new(false)),
+                    spawn_id: 1,
+                    shutdown_calls: Arc::clone(&shutdowns),
+                })
+            }
+        })
+        .await;
+
+        pool.call_tool("stateful__doc_new", json!({})).await.unwrap();
+        assert_eq!(pool.running_servers().await, vec!["stateful"]);
+
+        assert_eq!(pool.pin_server("stateful"), 1);
+        let guard = pool.pin_guard("stateful");
+        assert!(pool.is_server_pinned("stateful"));
+        assert_eq!(pool.pinned_servers(), vec!["stateful"]);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(pool.shutdown_idle(Duration::from_millis(25)).await, 0);
+        assert_eq!(pool.running_servers().await, vec!["stateful"]);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
+
+        drop(guard);
+        assert!(pool.is_server_pinned("stateful"));
+        assert_eq!(pool.shutdown_idle(Duration::from_millis(25)).await, 0);
+
+        // Unpinning to 0 refreshes last_touched so immediate idle check does not reap mid-resume.
+        assert_eq!(pool.unpin_server("stateful"), 0);
+        assert!(!pool.is_server_pinned("stateful"));
+        assert!(pool.pinned_servers().is_empty());
+        assert_eq!(pool.shutdown_idle(Duration::from_millis(35)).await, 0);
+        assert_eq!(pool.running_servers().await, vec!["stateful"]);
+
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        assert_eq!(pool.shutdown_idle(Duration::from_millis(35)).await, 1);
+        assert!(pool.running_servers().await.is_empty());
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn server_epoch_increments_on_spawn_and_respawn() {
+        let mut configs = BTreeMap::new();
+        configs.insert("docapp".to_string(), McpServerConfig::stdio("d", vec![]));
+
+        let pool = McpSupervisor::new(configs, Duration::from_secs(5), 64);
+        assert_eq!(pool.server_epoch("docapp"), 0);
+        assert_eq!(pool.live_server_epoch("docapp").await, None);
+
+        let spawns = Arc::new(AtomicU64::new(0));
+        pool.register_mock_transport_factory("docapp", {
+            let spawns = Arc::clone(&spawns);
+            move || {
+                let id = spawns.fetch_add(1, Ordering::SeqCst) + 1;
+                Arc::new(ConfigurableMockTransport {
+                    tools: vec![McpToolInfo {
+                        name: "doc_info".to_string(),
+                        description: "Info".to_string(),
+                        input_schema: json!({"type": "object"}),
+                        annotations: Some(McpToolAnnotations {
+                            read_only_hint: Some(true),
+                            ..Default::default()
+                        }),
+                    }],
+                    alive: Arc::new(AtomicBool::new(true)),
+                    ping_mode: PingMode::Ok,
+                    fail_next_call: Arc::new(AtomicBool::new(false)),
+                    spawn_id: id,
+                    shutdown_calls: Arc::new(AtomicU64::new(0)),
+                })
+            }
+        })
+        .await;
+
+        let r1 = pool.call_tool("docapp__doc_info", json!({})).await.unwrap();
+        assert_eq!(r1.text, "doc_info:1");
+        assert_eq!(pool.server_epoch("docapp"), 1);
+        assert_eq!(pool.live_server_epoch("docapp").await, Some(1));
+        assert_eq!(pool.server_epochs().get("docapp").copied(), Some(1));
+
+        pool.shutdown_all().await;
+        assert_eq!(pool.server_epoch("docapp"), 1);
+        assert_eq!(pool.live_server_epoch("docapp").await, None);
+
+        let r2 = pool.call_tool("docapp__doc_info", json!({})).await.unwrap();
+        assert_eq!(r2.text, "doc_info:2");
+        assert_eq!(pool.server_epoch("docapp"), 2);
+        assert_eq!(pool.live_server_epoch("docapp").await, Some(2));
+    }
+
+    #[test]
+    fn is_command_discovery_tool_matches_all_expected_patterns() {
+        for matched in [
+            "list_commands",
+            "word_list_commands",
+            "word__list_commands",
+            "craft_list_commands",
+            "command_list",
+            "photo_command_list",
+            "pdf__command_list",
+            "list_functions",
+            "grid_list_functions",
+            "grid__list_functions",
+            "List_Commands",
+            "Photo__Command_List",
+        ] {
+            assert!(
+                is_command_discovery_tool(matched),
+                "expected `{matched}` to match command discovery"
+            );
+        }
+
+        for unmatched in [
+            "",
+            "_list_commands",
+            "_command_list",
+            "_list_functions",
+            "tool_search",
+            "pdf__tool_search",
+            "list_documents",
+            "execute",
+            "list_commands_extra",
+            "command_list_v2",
+        ] {
+            assert!(
+                !is_command_discovery_tool(unmatched),
+                "expected `{unmatched}` NOT to match command discovery"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn warmup_probes_command_list_and_list_functions_and_compacts_digest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(McpCapabilityCache::load_or_new(
+            tmp.path().join("caps.json"),
+        ));
+
+        let mut configs = BTreeMap::new();
+        configs.insert("grid".to_string(), McpServerConfig::stdio("g", vec![]));
+
+        let pool = McpPool::new(configs, Duration::from_secs(5), 64)
+            .with_capability_cache(Arc::clone(&cache));
+        let tool_calls = Arc::new(Mutex::new(Vec::new()));
+        let tc = Arc::clone(&tool_calls);
+
+        pool.register_mock_transport_factory("grid", move || {
+            let tc = Arc::clone(&tc);
+            struct GridMockTransport {
+                tc: Arc<Mutex<Vec<(String, Value)>>>,
+            }
+            #[async_trait]
+            impl McpTransport for GridMockTransport {
+                async fn list_tools(&self) -> Result<Vec<McpToolInfo>> {
+                    Ok(vec![
+                        McpToolInfo {
+                            name: "command_list".to_string(),
+                            description: "List grid commands".to_string(),
+                            input_schema: json!({"type": "object"}),
+                            annotations: Some(McpToolAnnotations {
+                                read_only_hint: Some(true),
+                                ..Default::default()
+                            }),
+                        },
+                        McpToolInfo {
+                            name: "list_functions".to_string(),
+                            description: "List formula functions".to_string(),
+                            input_schema: json!({"type": "object"}),
+                            annotations: Some(McpToolAnnotations {
+                                read_only_hint: Some(true),
+                                ..Default::default()
+                            }),
+                        },
+                    ])
+                }
+
+                async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallResult> {
+                    self.tc.lock().await.push((name.to_string(), arguments));
+                    let payload = if name == "command_list" {
+                        let cmds: Vec<String> = (0..30).map(|i| format!("cell.op_{i:02}")).collect();
+                        json!({ "commands": cmds })
+                    } else {
+                        let funcs: Vec<String> = (0..20).map(|i| format!("math.fn_{i:02}")).collect();
+                        json!({ "functions": funcs })
+                    };
+                    Ok(McpCallResult {
+                        text: payload.to_string(),
+                        structured: None,
+                        is_error: false,
+                        images: Vec::new(),
+                    })
+                }
+
+                async fn is_alive(&self) -> bool {
+                    true
+                }
+
+                async fn shutdown(&self) -> Result<()> {
+                    Ok(())
+                }
+            }
+            Arc::new(GridMockTransport { tc })
+        })
+        .await;
+
+        let caps = pool
+            .warm_server_capabilities("grid", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(caps.commands.len(), 50);
+        assert_eq!(tool_calls.lock().await.len(), 2);
+
+        let digest = pool.cached_capability_digest(&["grid".to_string()], 900);
+        assert!(digest.chars().count() <= MAX_DIGEST_CHARS_PER_SERVER);
+        assert!(digest.contains("commands(50) groups:"));
+        assert!(digest.contains("cell(30)"));
+        assert!(digest.contains("math(20)"));
+        assert!(!digest.contains("cell.op_00"));
+        assert!(!digest.contains("math.fn_00"));
+    }
+
+    struct SlowCallMockTransport {
+        pid: Option<u32>,
+        alive: AtomicBool,
+        call_delay: Duration,
+        call_started: Arc<Notify>,
+        call_finished: Arc<AtomicBool>,
+        shutdown_calls: Arc<AtomicU64>,
+        shutdown_saw_call_finished: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl McpTransport for SlowCallMockTransport {
+        async fn list_tools(&self) -> Result<Vec<McpToolInfo>> {
+            Ok(vec![McpToolInfo {
+                name: "edit_doc".to_string(),
+                description: "Edit document".to_string(),
+                input_schema: json!({"type": "object"}),
+                annotations: None,
+            }])
+        }
+
+        async fn call_tool(&self, name: &str, _arguments: Value) -> Result<McpCallResult> {
+            self.call_started.notify_waiters();
+            if !self.call_delay.is_zero() {
+                tokio::time::sleep(self.call_delay).await;
+            }
+            self.call_finished.store(true, Ordering::SeqCst);
+            Ok(McpCallResult {
+                text: format!("ok:{name}"),
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
+            })
+        }
+
+        async fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        async fn process_id(&self) -> Option<u32> {
+            self.pid
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            self.shutdown_saw_call_finished
+                .store(self.call_finished.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.alive.store(false, Ordering::SeqCst);
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_server_respects_pins_and_drains_in_flight_calls() {
+        let mut configs = BTreeMap::new();
+        configs.insert("word".to_string(), McpServerConfig::stdio("w", vec![]));
+
+        let sup = Arc::new(DynamicMcpManager::new(configs, Duration::from_secs(5), 64));
+        let call_started = Arc::new(Notify::new());
+        let call_finished = Arc::new(AtomicBool::new(false));
+        let shutdown_calls = Arc::new(AtomicU64::new(0));
+        let shutdown_saw_call_finished = Arc::new(AtomicBool::new(false));
+
+        sup.register_mock_transport_factory("word", {
+            let call_started = Arc::clone(&call_started);
+            let call_finished = Arc::clone(&call_finished);
+            let shutdown_calls = Arc::clone(&shutdown_calls);
+            let shutdown_saw_call_finished = Arc::clone(&shutdown_saw_call_finished);
+            move || {
+                Arc::new(SlowCallMockTransport {
+                    pid: Some(7777),
+                    alive: AtomicBool::new(true),
+                    call_delay: Duration::from_millis(80),
+                    call_started: Arc::clone(&call_started),
+                    call_finished: Arc::clone(&call_finished),
+                    shutdown_calls: Arc::clone(&shutdown_calls),
+                    shutdown_saw_call_finished: Arc::clone(&shutdown_saw_call_finished),
+                })
+            }
+        })
+        .await;
+
+        // Not running yet -> returns Ok(false) and does NOT lazy-spawn.
+        assert!(!sup.shutdown_server("word").await.unwrap());
+        assert!(!sup.is_server_running("word").await);
+        assert_eq!(sup.server_epoch("word"), 0);
+
+        // Start a slow in-flight call on `word`.
+        let sup_call = Arc::clone(&sup);
+        let started_fut = call_started.notified();
+        tokio::pin!(started_fut);
+        started_fut.as_mut().enable();
+        let call_handle = tokio::spawn(async move {
+            sup_call
+                .call_tool("word__edit_doc", json!({}))
+                .await
+                .unwrap()
+        });
+        started_fut.await;
+
+        // While pinned, shutdown_server defers and returns Ok(false).
+        let pin = sup.pin_guard("word");
+        assert!(!sup.shutdown_server("word").await.unwrap());
+        assert_eq!(shutdown_calls.load(Ordering::SeqCst), 0);
+        drop(pin);
+
+        // Unpinned: shutdown_server waits for the in-flight call to finish before shutting down.
+        let shut = sup.shutdown_server("word").await.unwrap();
+        assert!(shut);
+        assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            shutdown_saw_call_finished.load(Ordering::SeqCst),
+            "shutdown_server must drain in-flight call before killing transport"
+        );
+        assert!(!sup.is_server_running("word").await);
+        let res = call_handle.await.unwrap();
+        assert_eq!(res.text, "ok:edit_doc");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_diagnostics_and_configured_idle_reaper() {
+        let mut configs = BTreeMap::new();
+        configs.insert("alpha".to_string(), McpServerConfig::stdio("a", vec![]));
+        configs.insert("beta".to_string(), McpServerConfig::stdio("b", vec![]));
+
+        let sup = Arc::new(
+            McpSupervisor::new(configs, Duration::from_secs(5), 64)
+                .with_idle_ttl(Duration::from_millis(40)),
+        );
+        assert_eq!(sup.idle_ttl(), Duration::from_millis(40));
+
+        let alpha_shutdowns = Arc::new(AtomicU64::new(0));
+        sup.register_mock_transport_factory("alpha", {
+            let alpha_shutdowns = Arc::clone(&alpha_shutdowns);
+            move || {
+                Arc::new(SlowCallMockTransport {
+                    pid: Some(12345),
+                    alive: AtomicBool::new(true),
+                    call_delay: Duration::ZERO,
+                    call_started: Arc::new(Notify::new()),
+                    call_finished: Arc::new(AtomicBool::new(false)),
+                    shutdown_calls: Arc::clone(&alpha_shutdowns),
+                    shutdown_saw_call_finished: Arc::new(AtomicBool::new(false)),
+                })
+            }
+        })
+        .await;
+
+        // Strict lazy-spawn: diagnostics never spawn servers.
+        let pre = sup.server_lifecycle_status("alpha").await.unwrap();
+        assert!(!pre.running);
+        assert_eq!(pre.pid, None);
+        assert_eq!(pre.pinned_count, 0);
+        assert_eq!(pre.epoch, 0);
+        assert!(sup.active_server_diagnostics().await.is_empty());
+        assert_eq!(sup.lifecycle_statuses().await.len(), 2);
+
+        // Spawn alpha via call_tool and pin it twice.
+        sup.call_tool("alpha__edit_doc", json!({})).await.unwrap();
+        let g1 = sup.pin_guard("alpha");
+        let g2 = sup.pin_guard("alpha");
+
+        let active = sup.active_server_diagnostics().await;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].server_id, "alpha");
+        assert!(active[0].running);
+        assert_eq!(active[0].pid, Some(12345));
+        assert!(active[0].last_used_at.is_some());
+        assert_eq!(active[0].pinned_count, 2);
+        assert_eq!(active[0].epoch, 1);
+
+        // Configured idle reaper respects pins, then reaps once unpinned & idle > idle_ttl.
+        let reaper = sup.start_configured_idle_reaper(Duration::from_millis(15));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(sup.is_server_running("alpha").await);
+
+        drop(g1);
+        drop(g2);
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        assert!(!sup.is_server_running("alpha").await);
+        assert_eq!(alpha_shutdowns.load(Ordering::SeqCst), 1);
+        assert!(sup.active_server_diagnostics().await.is_empty());
+
+        reaper.stop().await;
+    }
+
+    #[tokio::test]
+    async fn file_lock_handoff_sequential_mcp_to_cli_shuts_down_conflicting_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let doc_path = tmp.path().join("Report.docx");
+        std::fs::write(&doc_path, b"v1").unwrap();
+
+        let mut configs = BTreeMap::new();
+        configs.insert("word".to_string(), McpServerConfig::stdio("w", vec![]));
+
+        let sup = Arc::new(McpSupervisor::new(configs, Duration::from_secs(5), 64));
+        let shutdowns = Arc::new(AtomicU64::new(0));
+        sup.register_mock_transport_factory("word", {
+            let shutdowns = Arc::clone(&shutdowns);
+            move || {
+                Arc::new(SlowCallMockTransport {
+                    pid: Some(9001),
+                    alive: AtomicBool::new(true),
+                    call_delay: Duration::ZERO,
+                    call_started: Arc::new(Notify::new()),
+                    call_finished: Arc::new(AtomicBool::new(false)),
+                    shutdown_calls: Arc::clone(&shutdowns),
+                    shutdown_saw_call_finished: Arc::new(AtomicBool::new(false)),
+                })
+            }
+        })
+        .await;
+
+        let handoff = FileLockHandoff::new();
+
+        // 1. MCP acquires file, spawns server, and pins it (simulating stateful session).
+        let mcp_guard = handoff.acquire_for_mcp(&doc_path, "word").await.unwrap();
+        assert!(!mcp_guard.handoff_triggered());
+        assert_eq!(
+            mcp_guard.owner(),
+            &FileExecutionOwner::Mcp("word".to_string())
+        );
+        sup.call_tool("word__edit_doc", json!({})).await.unwrap();
+        let _pin = sup.pin_guard("word");
+        assert!(sup.is_server_running("word").await);
+        drop(mcp_guard);
+
+        // 2. CLI requests the same file (even via mixed-case path on Windows) ->
+        //    handoff must gracefully shut down `word` even though it is pinned.
+        #[cfg(windows)]
+        let cli_path = tmp.path().join("report.DOCX");
+        #[cfg(not(windows))]
+        let cli_path = doc_path.clone();
+
+        let cli_guard = handoff
+            .acquire_for_cli(&cli_path, "word-cli", &sup)
+            .await
+            .unwrap();
+        assert!(cli_guard.handoff_triggered());
+        assert_eq!(cli_guard.shutdown_mcp_server(), Some("word"));
+        assert_eq!(
+            cli_guard.owner(),
+            &FileExecutionOwner::Cli("word-cli".to_string())
+        );
+        assert!(!sup.is_server_running("word").await);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+        let rec = handoff.ownership(&doc_path).unwrap();
+        assert_eq!(
+            rec.current_owner,
+            Some(FileExecutionOwner::Cli("word-cli".to_string()))
+        );
+        assert_eq!(rec.handoff_count, 1);
+        assert!(!handoff.forget_path(&doc_path));
+        drop(cli_guard);
+
+        // 3. MCP re-acquires file after CLI finishes.
+        let mcp_guard2 = handoff.acquire_for_mcp(&doc_path, "word").await.unwrap();
+        assert!(mcp_guard2.handoff_triggered());
+        assert_eq!(mcp_guard2.shutdown_mcp_server(), None);
+        drop(mcp_guard2);
+
+        let rec2 = handoff.ownership(&doc_path).unwrap();
+        assert_eq!(rec2.current_owner, None);
+        assert_eq!(
+            rec2.last_owner,
+            Some(FileExecutionOwner::Mcp("word".to_string()))
+        );
+        assert_eq!(rec2.handoff_count, 2);
+        assert!(handoff.forget_path(&doc_path));
+        assert!(handoff.ownership(&doc_path).is_none());
+    }
+
+    #[tokio::test]
+    async fn file_lock_handoff_serializes_concurrent_cli_and_mcp_on_same_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Also tests non-existent target file canonicalization!
+        let target_file = tmp.path().join("subdir").join("output.xlsx");
+        let other_file = tmp.path().join("other.xlsx");
+
+        let mut configs = BTreeMap::new();
+        configs.insert("grid".to_string(), McpServerConfig::stdio("g", vec![]));
+        let sup = Arc::new(McpSupervisor::new(configs, Duration::from_secs(5), 64));
+        sup.register_mock_transport_factory("grid", || {
+            Arc::new(SlowCallMockTransport {
+                pid: Some(5555),
+                alive: AtomicBool::new(true),
+                call_delay: Duration::ZERO,
+                call_started: Arc::new(Notify::new()),
+                call_finished: Arc::new(AtomicBool::new(false)),
+                shutdown_calls: Arc::new(AtomicU64::new(0)),
+                shutdown_saw_call_finished: Arc::new(AtomicBool::new(false)),
+            })
+        })
+        .await;
+
+        let handoff = Arc::new(FileLockHandoff::new());
+        let active_in_cs = Arc::new(AtomicU64::new(0));
+        let max_concurrent_in_cs = Arc::new(AtomicU64::new(0));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        // Acquire MCP guard on target_file first, then launch a CLI task waiting on the same path,
+        // plus an unrelated task on `other_file` that must NOT block.
+        let mcp_guard = handoff.acquire_for_mcp(&target_file, "grid").await.unwrap();
+        sup.call_tool("grid__edit_doc", json!({})).await.unwrap();
+        active_in_cs.fetch_add(1, Ordering::SeqCst);
+        events.lock().await.push("mcp_enter");
+
+        // Unrelated file acquires immediately without blocking on target_file.
+        let other_guard = tokio::time::timeout(
+            Duration::from_millis(100),
+            handoff.acquire_for_cli(&other_file, "grid-cli", &sup),
+        )
+        .await
+        .expect("different file path should not block")
+        .unwrap();
+        drop(other_guard);
+
+        let cli_handoff = Arc::clone(&handoff);
+        let cli_sup = Arc::clone(&sup);
+        let cli_path = target_file.clone();
+        let cli_active = Arc::clone(&active_in_cs);
+        let cli_max = Arc::clone(&max_concurrent_in_cs);
+        let cli_events = Arc::clone(&events);
+        let cli_task = tokio::spawn(async move {
+            let guard = cli_handoff
+                .acquire_for_cli(&cli_path, "grid-cli", &cli_sup)
+                .await
+                .unwrap();
+            let cur = cli_active.fetch_add(1, Ordering::SeqCst) + 1;
+            cli_max.fetch_max(cur, Ordering::SeqCst);
+            cli_events.lock().await.push("cli_enter");
+            assert!(!cli_sup.is_server_running("grid").await);
+            assert_eq!(guard.shutdown_mcp_server(), Some("grid"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cli_events.lock().await.push("cli_exit");
+            cli_active.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+        });
+
+        // Give CLI task time to block on the per-path mutex while MCP holds the guard.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(events.lock().await.as_slice(), &["mcp_enter"]);
+
+        events.lock().await.push("mcp_exit");
+        active_in_cs.fetch_sub(1, Ordering::SeqCst);
+        drop(mcp_guard);
+
+        cli_task.await.unwrap();
+
+        assert_eq!(max_concurrent_in_cs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.lock().await.as_slice(),
+            &["mcp_enter", "mcp_exit", "cli_enter", "cli_exit"]
+        );
     }
 }

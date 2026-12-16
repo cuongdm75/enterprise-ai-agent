@@ -20,6 +20,14 @@ export type PermissionTier =
   | "ExternalSideEffect"
   | "Disabled";
 
+export type HitlLevel = "system_only" | "balanced" | "strict";
+
+export type ApprovalKind =
+  | "system_command"
+  | "intermediate_checkpoint"
+  | "external_action"
+  | "destructive_tool";
+
 export interface Job {
   id: string;
   title: string;
@@ -201,6 +209,7 @@ export interface JobDetailDto {
   tasks: TaskRecord[];
   snapshots: SnapshotRecord[];
   citations: string[];
+  citationHits?: HybridCitationHit[];
   previews: PreviewImageDto[];
   artifacts: ArtifactDto[];
   totalTokens: number;
@@ -271,11 +280,53 @@ export interface LlmModelProfile {
   supportsVision: boolean;
 }
 
+export type ProviderMode =
+  | "ollama_cloud"
+  | "ollama_local"
+  | "scripted"
+  | "openai"
+  | "openai_compatible"
+  | "anthropic"
+  | "gemini"
+  | "local_bridge"
+  | "gateway"
+  | "chatgpt_web"
+  | "claude_web"
+  | "gemini_web"
+  | (string & {});
+
+export type WebProviderId = "chatgpt_web" | "claude_web" | "gemini_web";
+
+export type WebProviderStatus =
+  | "disconnected"
+  | "logging_in"
+  | "connected"
+  | "requires_attention";
+
+export type WebModelAlias =
+  | "web/chatgpt-default"
+  | "web/claude-default"
+  | "web/gemini-default";
+
+export interface WebAccountInfo {
+  provider: WebProviderId;
+  status: WebProviderStatus;
+  displayName: string | null;
+  lastVerifiedAt: number | null;
+  modelAlias: WebModelAlias;
+}
+
+export interface WebProviderAttentionEvent {
+  provider: WebProviderId;
+  reason: string;
+  message: string;
+}
+
 export interface SetupStateDto {
   completed: boolean;
   roles: RoleId[];
   knowledgeDirs: string[];
-  providerMode: "ollama_cloud" | "ollama_local" | "scripted";
+  providerMode: ProviderMode;
   baseUrl: string;
   model: string;
   visionModel: string | null;
@@ -287,6 +338,8 @@ export interface SetupStateDto {
   manifestUrl: string | null;
   workspacesDir: string;
   autoUpdateOnStartup: boolean;
+  hitlLevel?: HitlLevel;
+  fallbackRoutes?: string[];
 }
 
 export interface AgentRule {
@@ -299,7 +352,7 @@ export interface AgentRule {
 
 export interface CompleteSetupInput {
   roles: RoleId[];
-  provider: "ollama_cloud" | "ollama_local" | "scripted";
+  provider: ProviderMode;
   baseUrl: string;
   model: string;
   apiKey?: string;
@@ -319,7 +372,7 @@ export interface VisionStatusDto {
 }
 
 export interface SaveSettingsInput {
-  provider: "ollama_cloud" | "ollama_local" | "scripted";
+  provider: ProviderMode;
   baseUrl: string;
   model: string;
   visionModel?: string;
@@ -332,6 +385,8 @@ export interface SaveSettingsInput {
   manifestUrl?: string;
   workspacesDir?: string;
   autoUpdateOnStartup?: boolean;
+  hitlLevel?: HitlLevel;
+  fallbackRoutes?: string[];
 }
 
 export interface ConversationSummaryDto {
@@ -635,6 +690,646 @@ export interface StartSwarmInput {
   autoApplySkillImprovements?: boolean;
 }
 
+// ---- Session 8: Agent Stream Events, Checkpoints, HITL, MCP Inventory & LLM Gateway ----
+
+export interface ExecutionPlan {
+  task_summary: string;
+  steps: string[];
+  target_domains: string[];
+}
+
+export interface ChatLogEntry {
+  id: number;
+  session_id: string;
+  turn_no: number;
+  role: string;
+  content: string;
+  tool_name: string | null;
+  tool_args_json: string | null;
+  tool_result_summary: string | null;
+  is_error: boolean;
+  latency_ms: number;
+  created_at: string;
+}
+
+export type AgentStreamEvent =
+  | {
+      kind: "thought";
+      jobId: string;
+      messageIndex: number;
+      role: string;
+      content: string;
+      timestamp: string;
+    }
+  | {
+      kind: "planCommitted";
+      jobId: string;
+      plan: ExecutionPlan;
+      stepIndex: number;
+      timestamp: string;
+    }
+  | {
+      kind: "toolCall";
+      jobId: string;
+      stepNo: number;
+      toolName: string;
+      phase: string;
+      status: string;
+      latencyMs: number;
+      resultSummary?: string | null;
+      timestamp: string;
+    }
+  | {
+      kind: "tokenUsage";
+      jobId: string;
+      tokenIn: number;
+      tokenOut: number;
+      totalTokens: number;
+      costUsd: number;
+      provider: string;
+      model: string;
+      routeId?: string | null;
+      timestamp: string;
+    }
+  | {
+      kind: "checkpointProgress";
+      jobId: string;
+      checkpointId: number;
+      stepIndex: number;
+      status: string;
+      activeTools: string[];
+      tempFiles: string[];
+      hasHandoff: boolean;
+      timestamp: string;
+    }
+  | {
+      kind: "requireApproval";
+      jobId: string;
+      approvalId: string;
+      stepId: string;
+      toolName: string;
+      argsJson: string;
+      summary: string;
+      approvalKind?: ApprovalKind;
+      isDestructive: boolean;
+      snapshots: SnapshotRecord[];
+      timestamp: string;
+    }
+  | {
+      kind: "statusChanged";
+      jobId: string;
+      status: string;
+      error?: string | null;
+      timestamp: string;
+    }
+  | {
+      kind: "optimizationSuggested";
+      jobId: string;
+      proposalId: string;
+      targetToolFullName: string;
+      humanReadableSummary: string;
+      proposedTags: string[];
+      confidence: number;
+      timestamp: string;
+    };
+
+export interface SendMessageResponse {
+  jobId: string;
+  status: string;
+}
+
+export interface RollbackSnapshotResponse {
+  jobId: string;
+  status: string;
+  restoredFiles: string[];
+}
+
+export interface TaskCheckpointRecord {
+  id: number;
+  task_id: string;
+  step_index: number;
+  plan_json: string | null;
+  active_session_tools_json: string;
+  temp_files_json: string;
+  handoff_state_json: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskCheckpointDto {
+  id: number;
+  taskId: string;
+  taskTitle: string;
+  jobStatus: string;
+  stepIndex: number;
+  plan: ExecutionPlan | null;
+  activeSessionTools: string[];
+  tempFiles: string[];
+  hasHandoff: boolean;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  resumable: boolean;
+}
+
+export interface PendingApprovalDto {
+  approval: Approval;
+  approvalKind?: ApprovalKind;
+  isDestructive: boolean;
+  snapshots: SnapshotRecord[];
+}
+
+export interface SessionHistoryDto {
+  sessionId: string;
+  job: Job;
+  detail: JobDetailDto;
+  chatLogs: ChatLogEntry[];
+  latestCheckpoint: TaskCheckpointRecord | null;
+  pendingApproval: PendingApprovalDto | null;
+}
+
+export interface SyncedToolItemDto {
+  fullName: string;
+  serverId: string;
+  domain: string | null;
+  description: string;
+  isCore: boolean;
+  isDestructive: boolean;
+  tags: string[];
+}
+
+export interface SyncedToolsInventoryDto {
+  indexPath: string;
+  indexSizeBytes: number;
+  routingCachePath: string;
+  routingCacheExists: boolean;
+  embedderId: string;
+  totalTools: number;
+  domains: Record<string, number>;
+  tools: SyncedToolItemDto[];
+}
+
+export interface SyncToolsReport {
+  serversSynced: string[];
+  serverCounts: Record<string, number>;
+  failedServers: [string, string][];
+  totalTools: number;
+  embedderId: string;
+  embeddingDim: number;
+  indexPath: string;
+  indexSizeBytes: number;
+  overridesApplied: number;
+}
+
+export interface ToolsIndexUpdatedEvent {
+  reason: string;
+  totalTools: number;
+}
+
+export interface RoutingDiagnosticRow {
+  rank: number;
+  full_name: string;
+  server_id: string;
+  raw_name: string;
+  domain: string | null;
+  semantic_score: number;
+  keyword_score: number;
+  domain_bonus: number;
+  total_score: number;
+  is_core: boolean;
+  is_destructive: boolean;
+  description: string;
+  matched_terms: string[];
+  warnings: string[];
+}
+
+export interface RoutingDiagnosticReport {
+  query: string;
+  inferred_domains: string[];
+  filter_domain: string | null;
+  index_total_tools: number;
+  embedder_id: string;
+  latency_us: number;
+  top_k: number;
+  rows: RoutingDiagnosticRow[];
+  overlap_warnings: string[];
+}
+
+export interface RoutingDiagnosticDto {
+  report: RoutingDiagnosticReport;
+  formattedTable: string;
+}
+
+export interface McpProcessStatusDto {
+  serverId: string;
+  displayName: string;
+  transport: string;
+  enabled: boolean;
+  alive: boolean;
+  idleSecs: number;
+  restartCount: number;
+  toolsCached: number;
+  syncedToolCount: number;
+  pingOk: boolean | null;
+  pid: number | null;
+  memoryKb: number | null;
+}
+
+export interface GatewayRouteInfoDto {
+  id: string;
+  provider: string;
+  model: string;
+  baseUrl: string | null;
+  isPrimary: boolean;
+  isFallback: boolean;
+  hasApiKey: boolean;
+}
+
+export interface LlmGatewayStatusDto {
+  activeProvider: string;
+  activeModel: string;
+  activeRouteId: string | null;
+  gatewayEnabled: boolean;
+  routes: GatewayRouteInfoDto[];
+  fallbackRoutes: string[];
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCostUsd: number;
+  ledgerCalls: number;
+}
+
+// ---- Session 9: One-Click Self-Tuning Routing Proposals ----
+
+export type RoutingProposalStatus = "pending" | "approved" | "rejected" | "reverted";
+export type FrictionSignalKind = "retrieval_miss" | "validation_retry" | "user_correction";
+
+export interface ImprovementProposalDto {
+  proposalId: string;
+  jobId: string | null;
+  signalKind: FrictionSignalKind;
+  userIntentSample: string;
+  targetToolFullName: string;
+  humanReadableSummary: string;
+  proposedTags: string[];
+  proposedAppendDescription: string;
+  confidence: number;
+  status: RoutingProposalStatus;
+  createdAt: string;
+}
+
+export interface ImprovementProposalsListDto {
+  proposals: ImprovementProposalDto[];
+  historyCount: number;
+  canUndo: boolean;
+}
+
+export interface ApplyImprovementReportDto {
+  proposal: ImprovementProposalDto;
+  snapshotId: string;
+  addedTags: string[];
+  updatedDescription: boolean;
+  totalToolsReindexed: number;
+  routingCacheWarmed: boolean;
+}
+
+export interface RevertImprovementReportDto {
+  revertedSnapshotId: string;
+  revertedProposalId: string | null;
+  restoredOverrides: boolean;
+  restoredRoutingCache: boolean;
+  totalToolsReloaded: number;
+  remainingHistoryCount: number;
+}
+
+// ---- Session 10: Optimization Pack (.eaa-opt) Export, Preview & Import ----
+
+export type OptimizationPackMergeMode = "merge" | "replace";
+export type EmbedderCompatibility =
+  | "exact_match"
+  | "compatible_reembed_required"
+  | "unknown";
+export type PackToolDiffKind = "added" | "updated" | "removed" | "unchanged";
+
+export interface PackToolDiffItemDto {
+  displayName: string;
+  changeKind: PackToolDiffKind;
+  addedTags: string[];
+  removedTags: string[];
+  descriptionChanged: boolean;
+  flagsChanged: boolean;
+  humanSummary: string;
+}
+
+export interface ExportOptimizationPackDto {
+  outputPath: string;
+  fileSizeBytes: number;
+  packName: string;
+  packDescription: string;
+  author: string;
+  createdAt: string;
+  formatVersion: number;
+  embedderFingerprint: string;
+  toolOverrideCount: number;
+  routingHintCount: number;
+  humanSummary: string;
+}
+
+export interface PreviewOptimizationPackDto {
+  packPath: string;
+  packName: string;
+  packDescription: string;
+  author: string;
+  createdAt: string;
+  formatVersion: number;
+  sha256Verified: boolean;
+  packEmbedderFingerprint: string;
+  localEmbedderFingerprint: string;
+  embedderCompatibility: EmbedderCompatibility;
+  compatibilityWarning: string | null;
+  mergeMode: OptimizationPackMergeMode;
+  addedTools: number;
+  updatedTools: number;
+  removedTools: number;
+  unchangedTools: number;
+  totalAddedTags: number;
+  totalRemovedTags: number;
+  items: PackToolDiffItemDto[];
+  routingHintsCount: number;
+  routingHintsPreview: string[];
+  coveredDomains: string[];
+  humanSummary: string;
+}
+
+export interface ImportOptimizationPackDto {
+  packPath: string;
+  packName: string;
+  mergeMode: OptimizationPackMergeMode;
+  snapshotId: string;
+  sha256Verified: boolean;
+  embedderCompatibility: EmbedderCompatibility;
+  compatibilityWarning: string | null;
+  addedTools: number;
+  updatedTools: number;
+  removedTools: number;
+  totalAddedTags: number;
+  totalOverridesAfter: number;
+  totalToolsReindexed: number;
+  routingHintsApplied: number;
+  routingCacheWarmed: boolean;
+  historyCount: number;
+  humanSummary: string;
+}
+
+// ---- Phase 4: Dual-DB Knowledge Base & Hybrid RAG Citations ----
+
+export interface HybridCitationHit {
+  chunk_id: number;
+  chunk_uid: string;
+  doc_id: string;
+  workspace_id: string;
+  file_path: string;
+  file_name: string;
+  app_source: string;
+  structural_path: string;
+  heading: string;
+  content: string;
+  tag: string;
+  rrf_score: number;
+  fts_rank: number | null;
+  vec_rank: number | null;
+  source_type?: string;
+  source_url?: string | null;
+  domain?: string | null;
+}
+
+export interface KbWorkspaceProgressDto {
+  id: string;
+  name: string;
+  rootPath: string | null;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  totalDocs: number;
+  totalChunks: number;
+  indexed: number;
+  pendingCli: number;
+  indexing: number;
+  failed: number;
+  stale: number;
+  missingCliApps: string[];
+}
+
+export interface KbAddWatchFolderResponse {
+  workspace: KbWorkspaceProgressDto;
+  queuedBackground: boolean;
+  filesDiscovered: number;
+}
+
+export interface KbIndexingQueueItemDto {
+  id: number;
+  docId: string | null;
+  workspaceId: string;
+  filePath: string;
+  requiredApp: string;
+  reason: string;
+  status: string;
+  retryCount: number;
+  lastError: string | null;
+  enqueuedAt: string;
+  updatedAt: string;
+}
+
+export interface KbIndexingProgressDto {
+  workspaceId: string | null;
+  totalDocs: number;
+  totalChunks: number;
+  indexed: number;
+  pendingCli: number;
+  indexing: number;
+  failed: number;
+  stale: number;
+  missingCliApps: string[];
+  pendingQueue: KbIndexingQueueItemDto[];
+}
+
+export interface KbBackupResponse {
+  path: string;
+  mode: "live" | "compacted";
+  sizeBytes: number;
+  blake3Hash: string;
+}
+
+export interface KbExportResponse {
+  bundlePath: string;
+  scope: string;
+  workspaceIds: string[];
+  docCount: number;
+  chunkCount: number;
+  bundleSizeBytes: number;
+  sqliteBlake3: string;
+  createdAt: string;
+}
+
+export interface KbRestoreResponse {
+  preRestoreSnapshotPath: string;
+  workspacesRestored: number;
+  docsRestored: number;
+  chunksRestored: number;
+  embedderMismatchWarning: string | null;
+}
+
+export interface KbMergeResponse {
+  docsInserted: number;
+  docsSkippedDedup: number;
+  docsUpdated: number;
+  chunksInserted: number;
+  reembedQueued: number;
+  preMergeSnapshotPath: string;
+}
+
+export interface KbIndexingUpdatedEvent {
+  workspaceId: string | null;
+  reason: string;
+}
+
+// ---- Phase 4: Web Research & Deep Research ----
+
+export type ResearchStage =
+  | "decomposing_queries"
+  | "searching"
+  | "fetching"
+  | "indexing"
+  | "synthesizing"
+  | "exporting"
+  | "completed"
+  | (string & {});
+
+export interface ResearchSourceCardDto {
+  docId: string;
+  citationIndex: number;
+  title: string;
+  domain: string;
+  url: string;
+  faviconUrl: string | null;
+  snippet: string;
+  savedToWorkspace: boolean;
+  expiresAt: string | null;
+}
+
+export interface ResearchProgressEvent {
+  jobId: string;
+  stage: ResearchStage;
+  message: string;
+  queriesDone: number;
+  queriesTotal: number;
+  urlsFetched: number;
+  urlsTotal: number;
+  chunksIndexed: number;
+  contradictions: number;
+  sources: ResearchSourceCardDto[];
+}
+
+export interface ResearchProviderDto {
+  providerId: string;
+  enabled: boolean;
+  endpointUrl: string | null;
+  priority: number;
+  defaultTtlHours: number;
+  hasApiKey: boolean;
+  updatedAt: string;
+}
+
+export interface SaveResearchProviderInput {
+  providerId: string;
+  enabled: boolean;
+  endpointUrl?: string | null;
+  priority?: number | null;
+  defaultTtlHours?: number | null;
+  apiKey?: string | null;
+}
+
+export interface SearchResultItemDto {
+  url: string;
+  canonicalUrl: string;
+  title: string;
+  snippet: string;
+  content: string | null;
+  domain: string;
+  publishedAt: string | null;
+  score: number | null;
+  provider: string;
+}
+
+export interface SearchTelemetryDto {
+  provider: string;
+  providerId: string;
+  queryCount: number;
+  latencyMs: number;
+  resultCount: number;
+  fallbackUsed: boolean;
+  dedupedCount: number;
+}
+
+export interface SearchResponseDto {
+  results: SearchResultItemDto[];
+  telemetry: SearchTelemetryDto;
+  warnings: string[];
+}
+
+export interface WebReadUrlDocumentDto {
+  docId: string;
+  url: string;
+  finalUrl: string;
+  canonicalUrl: string;
+  title: string;
+  domain: string;
+  contentType: string;
+  markdown: string;
+  chunksIndexed: number;
+  savedToWorkspace: boolean;
+  fetchedAt: string;
+}
+
+export interface WebReadUrlErrorDto {
+  url: string;
+  error: string;
+}
+
+export interface WebReadUrlsResponseDto {
+  documents: WebReadUrlDocumentDto[];
+  sources: ResearchSourceCardDto[];
+  errors: WebReadUrlErrorDto[];
+}
+
+export interface ContradictionNoteDto {
+  claim: string;
+  sources: string[];
+  summary: string;
+}
+
+export interface DeepResearchReportDto {
+  topic: string;
+  queries: string[];
+  markdownReport: string;
+  sources: ResearchSourceCardDto[];
+  contradictions: ContradictionNoteDto[];
+  chunksIndexed: number;
+  searchTelemetry: SearchTelemetryDto;
+  exportArtifactPath: string | null;
+}
+
+export interface DeepResearchInput {
+  topic: string;
+  depth?: "quick" | "deep";
+  maxSources?: number;
+  saveToWorkspace?: boolean;
+  workspaceId?: string | null;
+  ttlHours?: number | null;
+  exportFormat?: "docx" | "xlsx" | "pptx" | null;
+  allowPdfHandoff?: boolean;
+}
+
 export const api = {
   getSetupState: () => invoke<SetupStateDto>("get_setup_state"),
   listRoles: () => invoke<RolePack[]>("list_roles"),
@@ -703,6 +1398,7 @@ export const api = {
     invoke<SetupStateDto>("save_settings", { input }),
   openFileInCraft: (filePath: string) =>
     invoke<string>("open_file_in_craft", { filePath }),
+  launchCraftApp: (app: string) => invoke<string>("launch_craft_app", { app }),
   listAgentRules: () => invoke<AgentRule[]>("list_agent_rules"),
   saveAgentRules: (rules: AgentRule[]) => invoke<void>("save_agent_rules", { rules }),
   resetAgentRules: () => invoke<AgentRule[]>("reset_agent_rules"),
@@ -740,4 +1436,193 @@ export const api = {
       filePath,
       instruction,
     }),
+
+  // ---- Session 8 Commands ----
+  sendMessage: (
+    text: string,
+    conversationId?: string,
+    inputPath?: string,
+    routeId?: string,
+  ) =>
+    invoke<SendMessageResponse>("send_message", {
+      text,
+      conversationId,
+      inputPath,
+      routeId,
+    }),
+  getSessionHistory: (sessionId: string) =>
+    invoke<SessionHistoryDto>("get_session_history", { sessionId }),
+  approveDestructiveAction: (jobId: string, note?: string) =>
+    invoke<Job>("approve_destructive_action", { jobId, note }),
+  rollbackSnapshot: (jobId: string, rejectPending?: boolean, note?: string) =>
+    invoke<RollbackSnapshotResponse>("rollback_snapshot", {
+      jobId,
+      rejectPending,
+      note,
+    }),
+  listSyncedTools: (domainFilter?: string, query?: string) =>
+    invoke<SyncedToolsInventoryDto>("list_synced_tools", {
+      domainFilter,
+      query,
+    }),
+  diagnoseToolRouting: (prompt: string, topK?: number, domain?: string) =>
+    invoke<RoutingDiagnosticDto>("diagnose_tool_routing", {
+      prompt,
+      topK,
+      domain,
+    }),
+  inspectMcpProcesses: () =>
+    invoke<McpProcessStatusDto[]>("inspect_mcp_processes"),
+  syncMcpTools: (
+    servers?: string[],
+    appsConfigPath?: string,
+    overridesPath?: string,
+  ) =>
+    invoke<SyncToolsReport>("sync_mcp_tools", {
+      servers,
+      appsConfigPath,
+      overridesPath,
+    }),
+  getLlmGatewayStatus: () =>
+    invoke<LlmGatewayStatusDto>("get_llm_gateway_status"),
+  switchLlmRoute: (routeIdOrProvider: string, model?: string) =>
+    invoke<LlmGatewayStatusDto>("switch_llm_route", {
+      routeIdOrProvider,
+      model,
+    }),
+  listTaskCheckpoints: (taskId?: string) =>
+    invoke<TaskCheckpointDto[]>("list_task_checkpoints", { taskId }),
+  resumeTaskCheckpoint: (jobId: string) =>
+    invoke<Job>("resume_task_checkpoint", { jobId }),
+
+  // ---- Session 9 Commands ----
+  listImprovementProposals: (status?: RoutingProposalStatus) =>
+    invoke<ImprovementProposalsListDto>("list_improvement_proposals", { status }),
+  approveImprovementProposal: (proposalId: string) =>
+    invoke<ApplyImprovementReportDto>("approve_improvement_proposal", { proposalId }),
+  rejectImprovementProposal: (proposalId: string) =>
+    invoke<ImprovementProposalDto>("reject_improvement_proposal", { proposalId }),
+  revertLastImprovement: () =>
+    invoke<RevertImprovementReportDto>("revert_last_improvement"),
+
+  // ---- Session 10 Commands ----
+  exportOptimizationPack: (
+    outputPath: string,
+    name?: string,
+    description?: string,
+    author?: string,
+    includeRoutingHints?: boolean,
+  ) =>
+    invoke<ExportOptimizationPackDto>("export_optimization_pack", {
+      outputPath,
+      name,
+      description,
+      author,
+      includeRoutingHints,
+    }),
+  previewOptimizationPack: (
+    packPath: string,
+    mergeMode?: OptimizationPackMergeMode,
+  ) =>
+    invoke<PreviewOptimizationPackDto>("preview_optimization_pack", {
+      packPath,
+      mergeMode,
+    }),
+  importOptimizationPack: (
+    packPath: string,
+    mergeMode?: OptimizationPackMergeMode,
+  ) =>
+    invoke<ImportOptimizationPackDto>("import_optimization_pack", {
+      packPath,
+      mergeMode,
+    }),
+
+  // ---- Phase 4: Knowledge Base Management & Hybrid RAG Commands ----
+  kbAddWatchFolder: (folderPath: string, workspaceName?: string | null) =>
+    invoke<KbAddWatchFolderResponse>("kb_add_watch_folder", {
+      folderPath,
+      workspaceName: workspaceName ?? null,
+    }),
+  kbRemoveWatchFolder: (workspaceId: string) =>
+    invoke<boolean>("kb_remove_watch_folder", { workspaceId }),
+  kbListWorkspaces: () => invoke<KbWorkspaceProgressDto[]>("kb_list_workspaces"),
+  kbGetIndexingProgress: (workspaceId?: string | null) =>
+    invoke<KbIndexingProgressDto>("kb_get_indexing_progress", {
+      workspaceId: workspaceId ?? null,
+    }),
+  kbHybridSearch: (
+    query: string,
+    workspaceId?: string | null,
+    topK?: number | null,
+  ) =>
+    invoke<HybridCitationHit[]>("kb_hybrid_search", {
+      query,
+      workspaceId: workspaceId ?? null,
+      topK: topK ?? null,
+    }),
+  kbBackupDb: (destPath?: string | null, compacted?: boolean | null) =>
+    invoke<KbBackupResponse>("kb_backup_db", {
+      destPath: destPath ?? null,
+      compacted: compacted ?? null,
+    }),
+  kbExportWorkspace: (destPath: string, workspaceId?: string | null) =>
+    invoke<KbExportResponse>("kb_export_workspace", {
+      destPath,
+      workspaceId: workspaceId ?? null,
+    }),
+  kbRestoreDb: (bundlePath: string, confirmed: boolean) =>
+    invoke<KbRestoreResponse>("kb_restore_db", { bundlePath, confirmed }),
+  kbMergeBundle: (bundlePath: string, targetWorkspaceId?: string | null) =>
+    invoke<KbMergeResponse>("kb_merge_bundle", {
+      bundlePath,
+      targetWorkspaceId: targetWorkspaceId ?? null,
+    }),
+  kbSaveResearchSource: (docId: string, targetWorkspaceId?: string | null) =>
+    invoke<boolean>("kb_save_research_source", {
+      docId,
+      targetWorkspaceId: targetWorkspaceId ?? null,
+    }),
+  kbPurgeExpiredResearch: () => invoke<number>("kb_purge_expired_research"),
+
+  // ---- Phase 4: Web Research & Deep Research Commands ----
+  researchWebSearch: (queries: string[], maxResults?: number | null) =>
+    invoke<SearchResponseDto>("research_web_search", {
+      queries,
+      maxResults: maxResults ?? null,
+    }),
+  researchWebReadUrls: (
+    urls: string[],
+    saveToWorkspace?: boolean | null,
+    workspaceId?: string | null,
+  ) =>
+    invoke<WebReadUrlsResponseDto>("research_web_read_urls", {
+      urls,
+      saveToWorkspace: saveToWorkspace ?? null,
+      workspaceId: workspaceId ?? null,
+    }),
+  researchDeepResearch: (input: DeepResearchInput) =>
+    invoke<DeepResearchReportDto>("research_deep_research", {
+      topic: input.topic,
+      depth: input.depth ?? null,
+      maxSources: input.maxSources ?? null,
+      saveToWorkspace: input.saveToWorkspace ?? null,
+      workspaceId: input.workspaceId ?? null,
+      ttlHours: input.ttlHours ?? null,
+      exportFormat: input.exportFormat ?? null,
+      allowPdfHandoff: input.allowPdfHandoff ?? null,
+    }),
+  researchListProviders: () =>
+    invoke<ResearchProviderDto[]>("research_list_providers"),
+  researchSaveProvider: (input: SaveResearchProviderInput) =>
+    invoke<ResearchProviderDto>("research_save_provider", { input }),
+
+  // ---- Phase 5: Web Account Provider (No API Key) Commands ----
+  openWebLoginWindow: (provider: WebProviderId) =>
+    invoke<WebAccountInfo>("open_web_login_window", { provider }),
+  completeWebLoginManually: (provider: WebProviderId) =>
+    invoke<WebAccountInfo>("complete_web_login_manually", { provider }),
+  disconnectWebProvider: (provider: WebProviderId) =>
+    invoke<WebAccountInfo>("disconnect_web_provider", { provider }),
+  getAllWebProvidersStatus: () =>
+    invoke<WebAccountInfo[]>("get_all_web_providers_status"),
 };

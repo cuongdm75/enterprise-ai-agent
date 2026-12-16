@@ -156,7 +156,7 @@ mcp_args = ["mcp"]
 
 [apps.targets.windows]
 url = "https://github.com/storytold/cadcraft/releases/download/v0.21.0/cadcraft-0.21.0-windows-x64-portable.zip"
-sha256 = "643844ba39f53e830cc950a31be0219b1768fd9ef250964ce0d417115be79ef"
+sha256 = "643844ba39f53e830cc950a31be0219b1768fd9ef250964ce0d417115be79ef2"
 binary_name = "cadcraft-cli.exe"
 
 [apps.targets.macos]
@@ -288,6 +288,38 @@ binary_name = "filmcraft-cli"
 url = "https://github.com/storytold/filmcraft/releases/download/v0.21.0/filmcraft-0.21.0-linux-x86_64.tar.gz"
 sha256 = "4023f8c864ee2bf9b66319cd5b6e719e66c5f49b892720ae78bf62253af8d39d"
 binary_name = "filmcraft-cli"
+
+[[apps]]
+app = "skylark"
+display_name = "Skylark"
+version = "0.0.1"
+repo = "cuongdm75/Skylark"
+asset_stem = "skylark"
+mcp_args = []
+
+[apps.targets.windows]
+url = "https://github.com/cuongdm75/Skylark/releases/download/v0.0.1/Skylark-0.0.1-windows-x64-portable.zip"
+sha256 = "eeb2e087b5c7f9d92bb1a9d7c2c2e518880e6ea3d40cdd8e44ff41821fea4a6a"
+binary_name = "Skylark.exe"
+
+[[apps]]
+app = "zalo"
+display_name = "Zalo Lite"
+version = "0.1.6"
+repo = "cuongdm75/ctdozlite"
+upstream_repo = "ctdoteam1110/ctdozlite"
+asset_stem = "ctdozlite"
+mcp_args = ["--mcp"]
+
+[apps.targets.windows]
+url = "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.6/ctdozlite-0.1.6-portable-windows-x86_64.zip"
+sha256 = "c1a5dc91e86f57181b3fc3a4cd34680c75eca5f6694efc13f8cba50e380fb50c"
+binary_name = "ctdozlite.exe"
+
+[apps.targets.linux]
+url = "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.6/ctdozlite-0.1.6-linux-x86_64.tar.gz"
+sha256 = "9b5c1be963272ad957b1fdf8699950420519713798e29a7131f76b64542e6465"
+binary_name = "ctdozlite"
 
 # --- Extra 10 ArtCraft Suite Apps ---
 

@@ -500,3 +500,546 @@ async fn swarm_e2e_loop_detector_taint_and_dag_failure_propagation() {
         .unwrap();
     assert_eq!(synth.status, SwarmAgentStatus::Skipped);
 }
+
+#[tokio::test]
+async fn swarm_e2e_rework_respects_depends_on_waves_and_skips_downstream_on_upstream_failure() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+    use agent_types::ToolCall;
+    use serde_json::json;
+
+    struct ReworkWaveLlm {
+        fail_analyst_on_rework: bool,
+        eval_calls: AtomicUsize,
+        analyst_calls: AtomicUsize,
+        synth_calls: AtomicUsize,
+        analyst_reworked: AtomicBool,
+        synth_saw_fresh_rework_output: AtomicBool,
+    }
+
+    impl LlmProvider for ReworkWaveLlm {
+        fn chat<'life0, 'async_trait>(
+            &'life0 self,
+            req: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+            let usr = req.messages.get(1).map(|m| m.content.as_str()).unwrap_or("");
+
+            let resp = if sys.contains("Swarm Orchestrator Planner") {
+                ChatResponse {
+                    content: json!({
+                        "goal": "Test rework wave DAG ordering",
+                        "analysis": "2-wave DAG",
+                        "selectedSkills": [],
+                        "tasks": [
+                            {
+                                "agentKey": "analyst",
+                                "name": "Analyst",
+                                "objective": "Produce QTO CSV",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": [],
+                                "expectedOutputs": []
+                            },
+                            {
+                                "agentKey": "synthesizer",
+                                "name": "Synthesizer",
+                                "objective": "Summarize QTO",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": ["analyst"],
+                                "expectedOutputs": []
+                            }
+                        ]
+                    })
+                    .to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 40, completion_tokens: 20 },
+                }
+            } else if sys.contains("Swarm Quality Evaluator") {
+                let n = self.eval_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Request rework for BOTH downstream (`synthesizer`) and upstream (`analyst`);
+                    // even though `synthesizer` is listed first in reworkTargets, `analyst` must
+                    // execute its rework wave BEFORE `synthesizer`.
+                    ChatResponse {
+                        content: json!({
+                            "approved": false,
+                            "score": 55,
+                            "summary": "Need refreshed QTO and summary",
+                            "findings": ["Recalculate QTO"],
+                            "reworkTargets": [
+                                { "agentKey": "synthesizer", "feedback": "Rebuild summary from refreshed QTO" },
+                                { "agentKey": "analyst", "feedback": "Recalculate QTO quantities" }
+                            ]
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage { prompt_tokens: 40, completion_tokens: 20 },
+                    }
+                } else {
+                    ChatResponse {
+                        content: json!({
+                            "approved": true,
+                            "score": 96,
+                            "summary": "Rework waves verified",
+                            "findings": [],
+                            "reworkTargets": []
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage { prompt_tokens: 40, completion_tokens: 20 },
+                    }
+                }
+            } else if sys.contains("Swarm Skill-Improver Agent") {
+                ChatResponse {
+                    content: "fallback".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                }
+            } else if usr.contains("(`analyst`)") {
+                let n = self.analyst_calls.fetch_add(1, Ordering::SeqCst);
+                let is_rework = usr.contains("[EVALUATOR REWORK FEEDBACK");
+                if is_rework {
+                    if self.fail_analyst_on_rework {
+                        ChatResponse {
+                            content: format!("Failing rework call {n}"),
+                            tool_calls: vec![ToolCall {
+                                id: Some(format!("fail_{n}")),
+                                name: "file__read_chunk".to_string(),
+                                arguments: json!({ "path": "missing_rework.txt" }),
+                            }],
+                            usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                        }
+                    } else if n == 1 {
+                        // Write updated CSV via file__write_text inside workspace during rework
+                        ChatResponse {
+                            content: "Writing refreshed QTO CSV".to_string(),
+                            tool_calls: vec![ToolCall {
+                                id: Some("w_qto".to_string()),
+                                name: "file__write_text".to_string(),
+                                arguments: json!({
+                                    "path": "qto_rework.csv",
+                                    "content": "element,qty\nBeam,12\n"
+                                }),
+                            }],
+                            usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                        }
+                    } else {
+                        self.analyst_reworked.store(true, Ordering::SeqCst);
+                        ChatResponse {
+                            content: "ANALYST_V2_FRESH_REWORK".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                        }
+                    }
+                } else {
+                    ChatResponse {
+                        content: "ANALYST_V1_INITIAL".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                    }
+                }
+            } else if usr.contains("(`synthesizer`)") {
+                self.synth_calls.fetch_add(1, Ordering::SeqCst);
+                let is_rework = usr.contains("[EVALUATOR REWORK FEEDBACK");
+                if is_rework {
+                    assert!(
+                        self.analyst_reworked.load(Ordering::SeqCst),
+                        "downstream synthesizer started rework before upstream analyst finished!"
+                    );
+                    if usr.contains("ANALYST_V2_FRESH_REWORK") {
+                        self.synth_saw_fresh_rework_output
+                            .store(true, Ordering::SeqCst);
+                    }
+                    ChatResponse {
+                        content: "SYNTH_V2_FROM_FRESH_ANALYST".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                    }
+                } else {
+                    ChatResponse {
+                        content: "SYNTH_V1_INITIAL".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                    }
+                }
+            } else {
+                ChatResponse {
+                    content: "unexpected prompt".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 10, completion_tokens: 5 },
+                }
+            };
+
+            Box::pin(async move { Ok(resp) })
+        }
+
+        fn model_name(&self) -> &str {
+            "mock-gpt-4o"
+        }
+    }
+
+    // Scenario A: Upstream analyst succeeds in rework wave 0 -> downstream synthesizer waits,
+    // receives fresh rework output `ANALYST_V2_FRESH_REWORK`, and completes round 1.
+    let tmp_ok = TempDir::new().unwrap();
+    let paths_ok = DataPaths::from_root(tmp_ok.path().join("data"));
+    paths_ok.ensure_dirs().unwrap();
+    let ws_ok = tmp_ok.path().join("ws_rework_ok");
+    fs::create_dir_all(&ws_ok).unwrap();
+
+    let storage_ok = Storage::open(&paths_ok.db_path, &paths_ok.snapshots_dir).unwrap();
+    let knowledge_ok = KnowledgeStore::new(storage_ok.clone()).unwrap();
+    let mut cfg_ok = AppConfig::default();
+    cfg_ok.harness.loop_repeat_threshold = 2;
+    cfg_ok.harness.max_worker_tool_turns = 8;
+    let mcp_ok = Arc::new(McpSupervisor::new(
+        cfg_ok.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm_ok = Arc::new(ReworkWaveLlm {
+        fail_analyst_on_rework: false,
+        eval_calls: AtomicUsize::new(0),
+        analyst_calls: AtomicUsize::new(0),
+        synth_calls: AtomicUsize::new(0),
+        analyst_reworked: AtomicBool::new(false),
+        synth_saw_fresh_rework_output: AtomicBool::new(false),
+    });
+
+    let orch_ok = SwarmOrchestrator::new(
+        storage_ok,
+        knowledge_ok,
+        mcp_ok,
+        llm_ok.clone(),
+        paths_ok,
+        &cfg_ok,
+    );
+    let req_ok = CreateSwarmRequest {
+        prompt: "Rework DAG ordering test".to_string(),
+        input_path: None,
+        workspace: ws_ok.to_string_lossy().to_string(),
+        max_rework_rounds: 2,
+        skill_hints: Vec::new(),
+        auto_apply_skill_improvements: false,
+    };
+    let run_ok = orch_ok.create_run(req_ok).unwrap();
+    let detail_ok = orch_ok.execute_run(&run_ok.id, &[], false).await.unwrap();
+    assert_eq!(detail_ok.run.status, SwarmStatus::Completed);
+    assert_eq!(detail_ok.run.rework_round, 1);
+    assert!(llm_ok.analyst_reworked.load(Ordering::SeqCst));
+    assert!(llm_ok.synth_saw_fresh_rework_output.load(Ordering::SeqCst));
+    assert_eq!(
+        fs::read_to_string(ws_ok.join("qto_rework.csv")).unwrap(),
+        "element,qty\nBeam,12\n"
+    );
+
+    // Scenario B: Upstream analyst fails during rework wave 0 -> downstream synthesizer is Skipped
+    // and never runs a rework LLM turn (total synth_calls remains 1 from initial wave).
+    let tmp_fail = TempDir::new().unwrap();
+    let paths_fail = DataPaths::from_root(tmp_fail.path().join("data"));
+    paths_fail.ensure_dirs().unwrap();
+    let ws_fail = tmp_fail.path().join("ws_rework_fail");
+    fs::create_dir_all(&ws_fail).unwrap();
+
+    let storage_fail = Storage::open(&paths_fail.db_path, &paths_fail.snapshots_dir).unwrap();
+    let knowledge_fail = KnowledgeStore::new(storage_fail.clone()).unwrap();
+    let mut cfg_fail = AppConfig::default();
+    cfg_fail.harness.loop_repeat_threshold = 2;
+    cfg_fail.harness.max_worker_tool_turns = 8;
+    let mcp_fail = Arc::new(McpSupervisor::new(
+        cfg_fail.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm_fail = Arc::new(ReworkWaveLlm {
+        fail_analyst_on_rework: true,
+        eval_calls: AtomicUsize::new(0),
+        analyst_calls: AtomicUsize::new(0),
+        synth_calls: AtomicUsize::new(0),
+        analyst_reworked: AtomicBool::new(false),
+        synth_saw_fresh_rework_output: AtomicBool::new(false),
+    });
+
+    let orch_fail = SwarmOrchestrator::new(
+        storage_fail,
+        knowledge_fail,
+        mcp_fail,
+        llm_fail.clone(),
+        paths_fail,
+        &cfg_fail,
+    );
+    let req_fail = CreateSwarmRequest {
+        prompt: "Rework DAG failure skip test".to_string(),
+        input_path: None,
+        workspace: ws_fail.to_string_lossy().to_string(),
+        max_rework_rounds: 1,
+        skill_hints: Vec::new(),
+        auto_apply_skill_improvements: false,
+    };
+    let run_fail = orch_fail.create_run(req_fail).unwrap();
+    let detail_fail = orch_fail.execute_run(&run_fail.id, &[], false).await.unwrap();
+
+    // synth_calls == 1 (only initial wave, skipped on rework wave)
+    assert_eq!(llm_fail.synth_calls.load(Ordering::SeqCst), 1);
+    let analyst_fail = detail_fail
+        .agents
+        .iter()
+        .find(|a| a.agent_key == "analyst")
+        .unwrap();
+    assert_eq!(analyst_fail.status, SwarmAgentStatus::Failed);
+    let synth_fail = detail_fail
+        .agents
+        .iter()
+        .find(|a| a.agent_key == "synthesizer")
+        .unwrap();
+    assert_eq!(synth_fail.status, SwarmAgentStatus::Skipped);
+}
+
+#[tokio::test]
+async fn swarm_e2e_worker_empty_retry_deliverable_gate_and_honest_failure() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+    use agent_types::ToolCall;
+    use serde_json::json;
+
+    struct GateLlm {
+        always_empty: bool,
+        worker_calls: AtomicUsize,
+        saw_empty_nudge: AtomicBool,
+        saw_deliverable_nudge: AtomicBool,
+    }
+
+    impl LlmProvider for GateLlm {
+        fn chat<'life0, 'async_trait>(
+            &'life0 self,
+            req: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+            let usr_all: String = req
+                .messages
+                .iter()
+                .filter(|m| m.role == agent_types::MessageRole::User)
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let resp = if sys.contains("Swarm Orchestrator Planner") {
+                ChatResponse {
+                    content: json!({
+                        "goal": "Test worker empty retry & deliverable gate",
+                        "analysis": "Single worker with expectedOutputs",
+                        "selectedSkills": [],
+                        "tasks": [
+                            {
+                                "agentKey": "cad-analyst",
+                                "name": "CAD Analyst",
+                                "objective": "Save QTO CSV deliverable",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": [],
+                                "expectedOutputs": ["qto_deliverable.csv"]
+                            }
+                        ]
+                    })
+                    .to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 30, completion_tokens: 15 },
+                }
+            } else if sys.contains("Swarm Quality Evaluator") {
+                ChatResponse {
+                    content: json!({
+                        "approved": true,
+                        "score": 95,
+                        "summary": "Deliverable verified",
+                        "findings": [],
+                        "reworkTargets": []
+                    })
+                    .to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                }
+            } else if sys.contains("Swarm Skill-Improver Agent") {
+                ChatResponse {
+                    content: "fallback".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 15, completion_tokens: 10 },
+                }
+            } else if usr_all.contains("(`cad-analyst`)") {
+                let n = self.worker_calls.fetch_add(1, Ordering::SeqCst);
+                if usr_all.contains("Your previous response was empty") {
+                    self.saw_empty_nudge.store(true, Ordering::SeqCst);
+                }
+                if usr_all.contains("You have not created any required deliverable files yet") {
+                    self.saw_deliverable_nudge.store(true, Ordering::SeqCst);
+                }
+
+                if self.always_empty {
+                    ChatResponse {
+                        content: "   ".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage { prompt_tokens: 10, completion_tokens: 1 },
+                    }
+                } else {
+                    match n {
+                        // Turn 0: empty response -> triggers empty-reply nudge
+                        0 => ChatResponse {
+                            content: "   ".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage { prompt_tokens: 10, completion_tokens: 1 },
+                        },
+                        // Turn 1: text-only without writing expected output -> triggers deliverable nudge
+                        1 => ChatResponse {
+                            content: "I finished analyzing the drawing.".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage { prompt_tokens: 15, completion_tokens: 10 },
+                        },
+                        // Turn 2: writes qto_deliverable.csv via file__write_text
+                        2 => ChatResponse {
+                            content: "Writing deliverable CSV".to_string(),
+                            tool_calls: vec![ToolCall {
+                                id: Some("save_csv".to_string()),
+                                name: "file__write_text".to_string(),
+                                arguments: json!({
+                                    "path": "qto_deliverable.csv",
+                                    "content": "item,qty\nColumn,6\n"
+                                }),
+                            }],
+                            usage: TokenUsage { prompt_tokens: 20, completion_tokens: 12 },
+                        },
+                        // Turn 3: final summary
+                        _ => ChatResponse {
+                            content: "Saved qto_deliverable.csv cleanly.".to_string(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage { prompt_tokens: 20, completion_tokens: 10 },
+                        },
+                    }
+                }
+            } else {
+                ChatResponse {
+                    content: "unexpected".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage { prompt_tokens: 5, completion_tokens: 5 },
+                }
+            };
+
+            Box::pin(async move { Ok(resp) })
+        }
+
+        fn model_name(&self) -> &str {
+            "mock-gpt-4o"
+        }
+    }
+
+    // Case (a): empty response retry + deliverable nudge leads to saved file and Completed worker.
+    let tmp_a = TempDir::new().unwrap();
+    let paths_a = DataPaths::from_root(tmp_a.path().join("data"));
+    paths_a.ensure_dirs().unwrap();
+    let ws_a = tmp_a.path().join("ws_gate_ok");
+    fs::create_dir_all(&ws_a).unwrap();
+
+    let storage_a = Storage::open(&paths_a.db_path, &paths_a.snapshots_dir).unwrap();
+    let knowledge_a = KnowledgeStore::new(storage_a.clone()).unwrap();
+    let cfg_a = AppConfig::default();
+    let mcp_a = Arc::new(McpSupervisor::new(
+        cfg_a.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm_a = Arc::new(GateLlm {
+        always_empty: false,
+        worker_calls: AtomicUsize::new(0),
+        saw_empty_nudge: AtomicBool::new(false),
+        saw_deliverable_nudge: AtomicBool::new(false),
+    });
+
+    let orch_a = SwarmOrchestrator::new(storage_a, knowledge_a, mcp_a, llm_a.clone(), paths_a, &cfg_a);
+    let run_a = orch_a
+        .create_run(CreateSwarmRequest {
+            prompt: "Save QTO CSV".to_string(),
+            input_path: None,
+            workspace: ws_a.to_string_lossy().to_string(),
+            max_rework_rounds: 0,
+            skill_hints: Vec::new(),
+            auto_apply_skill_improvements: false,
+        })
+        .unwrap();
+    let detail_a = orch_a.execute_run(&run_a.id, &[], false).await.unwrap();
+
+    assert!(llm_a.saw_empty_nudge.load(Ordering::SeqCst));
+    assert!(llm_a.saw_deliverable_nudge.load(Ordering::SeqCst));
+    let worker_a = detail_a
+        .agents
+        .iter()
+        .find(|a| a.agent_key == "cad-analyst")
+        .unwrap();
+    assert_eq!(worker_a.status, SwarmAgentStatus::Completed);
+    assert!(!worker_a.artifacts.is_empty());
+    assert_eq!(
+        fs::read_to_string(ws_a.join("qto_deliverable.csv")).unwrap(),
+        "item,qty\nColumn,6\n"
+    );
+
+    // Case (b): always returning empty responses with expectedOutputs fails honestly instead of
+    // fabricating a fake Vietnamese completion summary.
+    let tmp_b = TempDir::new().unwrap();
+    let paths_b = DataPaths::from_root(tmp_b.path().join("data"));
+    paths_b.ensure_dirs().unwrap();
+    let ws_b = tmp_b.path().join("ws_gate_fail");
+    fs::create_dir_all(&ws_b).unwrap();
+
+    let storage_b = Storage::open(&paths_b.db_path, &paths_b.snapshots_dir).unwrap();
+    let knowledge_b = KnowledgeStore::new(storage_b.clone()).unwrap();
+    let cfg_b = AppConfig::default();
+    let mcp_b = Arc::new(McpSupervisor::new(
+        cfg_b.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm_b = Arc::new(GateLlm {
+        always_empty: true,
+        worker_calls: AtomicUsize::new(0),
+        saw_empty_nudge: AtomicBool::new(false),
+        saw_deliverable_nudge: AtomicBool::new(false),
+    });
+
+    let orch_b = SwarmOrchestrator::new(storage_b, knowledge_b, mcp_b, llm_b.clone(), paths_b, &cfg_b);
+    let run_b = orch_b
+        .create_run(CreateSwarmRequest {
+            prompt: "Save QTO CSV or fail honestly".to_string(),
+            input_path: None,
+            workspace: ws_b.to_string_lossy().to_string(),
+            max_rework_rounds: 0,
+            skill_hints: Vec::new(),
+            auto_apply_skill_improvements: false,
+        })
+        .unwrap();
+    let detail_b = orch_b.execute_run(&run_b.id, &[], false).await.unwrap();
+
+    assert!(llm_b.saw_empty_nudge.load(Ordering::SeqCst));
+    assert!(llm_b.saw_deliverable_nudge.load(Ordering::SeqCst));
+    assert_eq!(llm_b.worker_calls.load(Ordering::SeqCst), 4);
+    let worker_b = detail_b
+        .agents
+        .iter()
+        .find(|a| a.agent_key == "cad-analyst")
+        .unwrap();
+    assert_eq!(worker_b.status, SwarmAgentStatus::Failed);
+    let err_msg = worker_b.error.as_deref().unwrap_or("");
+    assert!(
+        err_msg.contains("returned an empty response and did not create expected output file(s)"),
+        "expected honest failure error, got: {err_msg}"
+    );
+}

@@ -1,0 +1,202 @@
+//! Bundled Craft MCP tool catalog and bilingual metadata overrides.
+//!
+//! Embeds the live-verified 10-app Craft tool catalog (`craft_tools_catalog.json`)
+//! and bilingual Vietnamese + English overrides (`craft_tool_overrides.toml`) via
+//! `include_str!` so `ToolRegistry` can be seeded offline without spawning all 10
+//! binaries first and `sync_tools` always benefits from curated base overrides.
+
+use std::collections::HashSet;
+
+use agent_mcp::{McpToolAnnotations, McpToolInfo};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::embedder::Embedder;
+use crate::error::Result;
+use crate::overrides::ToolOverrides;
+use crate::registry::ToolRegistry;
+
+const CRAFT_TOOLS_CATALOG_JSON: &str = include_str!("../assets/craft_tools_catalog.json");
+const CRAFT_TOOL_OVERRIDES_TOML: &str = include_str!("../assets/craft_tool_overrides.toml");
+
+#[derive(Debug, Deserialize)]
+struct BundledCraftToolSpec {
+    server_id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default, alias = "inputSchema")]
+    input_schema: Value,
+    #[serde(default)]
+    annotations: Option<McpToolAnnotations>,
+}
+
+/// Returns all bundled live-verified Craft MCP tool specs as `(server_id, McpToolInfo)` pairs.
+pub fn bundled_craft_tools() -> Result<Vec<(String, McpToolInfo)>> {
+    let parsed: Vec<BundledCraftToolSpec> = serde_json::from_str(CRAFT_TOOLS_CATALOG_JSON)?;
+    Ok(parsed
+        .into_iter()
+        .map(|spec| {
+            (
+                spec.server_id,
+                McpToolInfo {
+                    name: spec.name,
+                    description: spec.description,
+                    input_schema: spec.input_schema,
+                    annotations: spec.annotations,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Returns bundled Craft MCP tool specs filtered to the requested `servers` (case-insensitive).
+pub fn bundled_craft_tools_for_servers<S: AsRef<str>>(
+    servers: &[S],
+) -> Result<Vec<(String, McpToolInfo)>> {
+    let allowed: HashSet<String> = servers
+        .iter()
+        .map(|s| s.as_ref().trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if allowed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = bundled_craft_tools()?;
+    Ok(all
+        .into_iter()
+        .filter(|(server_id, _)| allowed.contains(&server_id.to_ascii_lowercase()))
+        .collect())
+}
+
+/// Parses and returns the bundled bilingual Craft [`ToolOverrides`].
+pub fn bundled_craft_overrides() -> Result<ToolOverrides> {
+    ToolOverrides::from_toml_str(CRAFT_TOOL_OVERRIDES_TOML)
+}
+
+impl ToolRegistry {
+    /// Builds a [`ToolRegistry`] pre-seeded with all 10 bundled Craft apps and
+    /// bundled bilingual [`ToolOverrides`].
+    pub fn bundled_craft_registry(embedder: &dyn Embedder) -> Result<Self> {
+        let tools = bundled_craft_tools()?;
+        let overrides = bundled_craft_overrides()?;
+        Self::build_from_tools_with_overrides(tools, embedder, Some(&overrides))
+    }
+
+    /// Builds a [`ToolRegistry`] pre-seeded with bundled Craft apps matching `servers`
+    /// and bundled bilingual [`ToolOverrides`].
+    pub fn bundled_craft_registry_for_servers<S: AsRef<str>>(
+        servers: &[S],
+        embedder: &dyn Embedder,
+    ) -> Result<Self> {
+        Self::bundled_craft_registry_for_servers_with_overrides(servers, embedder, None)
+    }
+
+    /// Builds a [`ToolRegistry`] pre-seeded with bundled Craft apps matching `servers`,
+    /// layering optional `user_overrides` on top of [`bundled_craft_overrides`].
+    pub fn bundled_craft_registry_for_servers_with_overrides<S: AsRef<str>>(
+        servers: &[S],
+        embedder: &dyn Embedder,
+        user_overrides: Option<&ToolOverrides>,
+    ) -> Result<Self> {
+        let tools = bundled_craft_tools_for_servers(servers)?;
+        let base_overrides = bundled_craft_overrides()?;
+        let effective_overrides = match user_overrides {
+            Some(user) => ToolOverrides::merge_layers(&base_overrides, user),
+            None => base_overrides,
+        };
+        Self::build_from_tools_with_overrides(tools, embedder, Some(&effective_overrides))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::AppDomain;
+    use crate::embedder::default_embedder;
+    use crate::overrides::ToolOverride;
+
+    #[test]
+    fn bundled_catalog_and_overrides_cover_all_ten_craft_apps() {
+        let tools = bundled_craft_tools().unwrap();
+        assert_eq!(tools.len(), 188);
+
+        let overrides = bundled_craft_overrides().unwrap();
+        assert_eq!(overrides.len(), 188);
+
+        let embedder = default_embedder();
+        let registry = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
+        assert_eq!(registry.len(), 188);
+        assert_eq!(registry.embedder_dim, 384);
+
+        for app in [
+            "word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film",
+        ] {
+            let count = registry.entries.iter().filter(|e| e.server_id == app).count();
+            assert!(count > 0, "expected bundled tools for app `{app}`");
+        }
+        assert!(
+            registry.entries.iter().all(|e| e.domain.is_some()),
+            "every bundled Tier-1 Craft tool must map to an AppDomain"
+        );
+
+        // Core execution/lifecycle tools are marked core; discovery/UI tools are non-core.
+        assert!(registry.get_entry("photo__command_run").unwrap().is_core);
+        assert!(registry.get_entry("photo__doc_open").unwrap().is_core);
+        assert!(!registry.get_entry("photo__command_list").unwrap().is_core);
+        assert!(!registry.get_entry("photo__session_list").unwrap().is_core);
+        assert!(!registry.get_entry("word__list_commands").unwrap().is_core);
+        assert!(!registry.get_entry("grid__list_functions").unwrap().is_core);
+        assert!(!registry.get_entry("fig__screenshot").unwrap().is_core);
+        assert!(!registry.get_entry("word__click").unwrap().is_core);
+        assert!(!registry.get_entry("word__key").unwrap().is_core);
+        assert!(!registry.get_entry("deck__pointer").unwrap().is_core);
+        assert!(!registry.get_entry("film__ui_click").unwrap().is_core);
+        assert!(!registry.get_entry("mail__parity").unwrap().is_core);
+
+        assert!(registry.get_entry("mail__send_message").unwrap().is_destructive);
+        assert_eq!(
+            registry.get_entry("grid__write_range").unwrap().domain,
+            Some(AppDomain::Excel)
+        );
+    }
+
+    #[test]
+    fn bundled_craft_registry_for_servers_filters_cleanly_and_layers_user_overrides() {
+        let embedder = default_embedder();
+        let filtered =
+            ToolRegistry::bundled_craft_registry_for_servers(&["photo", "word"], embedder.as_ref())
+                .unwrap();
+        assert_eq!(filtered.len(), 39);
+        assert!(filtered
+            .entries
+            .iter()
+            .all(|e| e.server_id == "photo" || e.server_id == "word"));
+
+        let empty =
+            ToolRegistry::bundled_craft_registry_for_servers(&["nonexistent"], embedder.as_ref())
+                .unwrap();
+        assert!(empty.is_empty());
+
+        let mut user = ToolOverrides::default();
+        user.tools.insert(
+            "photo__doc_open".to_string(),
+            ToolOverride {
+                append_description: Some("Custom user photo hint.".to_string()),
+                tags: vec!["custom-user-tag".to_string()],
+                ..Default::default()
+            },
+        );
+        let layered = ToolRegistry::bundled_craft_registry_for_servers_with_overrides(
+            &["photo"],
+            embedder.as_ref(),
+            Some(&user),
+        )
+        .unwrap();
+        let entry = layered.get_entry("photo__doc_open").unwrap();
+        assert!(entry.description.contains("Custom user photo hint."));
+        assert!(entry.tags.iter().any(|t| t == "custom-user-tag"));
+        assert!(entry.tags.iter().any(|t| t == "photocraft"));
+        assert!(entry.is_core);
+    }
+}

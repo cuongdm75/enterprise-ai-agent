@@ -1,0 +1,174 @@
+# Declarative Web Provider Adapters for Enterprise AI Agent (EAA)
+# Hot-loaded from `<app_data_dir>/web_adapters.toml` if present,
+# falling back to this bundled default via `include_str!`.
+# Users or IT admins can update CSS selectors or endpoint patterns without recompiling.
+
+version = 1
+
+[oauth]
+allowed_popup_hosts = [
+  "accounts.google.com",
+  "appleid.apple.com",
+  "auth0.openai.com",
+  "auth.openai.com",
+  "login.microsoftonline.com",
+  "login.live.com",
+  "github.com",
+]
+
+[providers.chatgpt_web]
+display_name = "ChatGPT Web"
+model_alias = "web/chatgpt-default"
+login_url = "https://chatgpt.com/"
+chat_url = "https://chatgpt.com/"
+ready_url_prefixes = [
+  "https://chatgpt.com/",
+  "https://chat.openai.com/",
+]
+login_url_patterns = [
+  "auth.openai.com",
+  "auth0.openai.com",
+  "/auth/login",
+  "/u/login",
+]
+stream_endpoint_patterns = [
+  "/backend-api/conversation",
+  "/backend-api/f/conversation",
+]
+stream_format = "chatgpt_sse"
+input_selectors = [
+  "#prompt-textarea",
+  "div#prompt-textarea[contenteditable='true']",
+  "textarea[data-id='root']",
+  "div[contenteditable='true'][data-placeholder]",
+]
+send_button_selectors = [
+  "button[data-testid='send-button']",
+  "button[aria-label='Send prompt']",
+  "button[aria-label*='Send']",
+  "form button[type='submit']",
+]
+new_chat_selectors = [
+  "a[data-testid='create-new-chat-button']",
+  "button[data-testid='create-new-chat-button']",
+  "a[href='/']",
+  "button[aria-label*='New chat']",
+]
+file_input_selectors = [
+  "input[type='file']",
+]
+captcha_selectors = [
+  "iframe[src*='challenges.cloudflare.com']",
+  "#cf-turnstile",
+  ".cf-turnstile",
+  "#challenge-form",
+  "input[name='cf-turnstile-response']",
+]
+login_dom_selectors = [
+  "button[data-testid='login-button']",
+  "button[data-testid='welcome-login-button']",
+]
+max_inline_chars = 15000
+
+[providers.claude_web]
+display_name = "Claude Web"
+model_alias = "web/claude-default"
+login_url = "https://claude.ai/login"
+chat_url = "https://claude.ai/new"
+ready_url_prefixes = [
+  "https://claude.ai/new",
+  "https://claude.ai/chat/",
+  "https://claude.ai/project/",
+]
+login_url_patterns = [
+  "claude.ai/login",
+  "accounts.google.com",
+  "challenges.cloudflare.com",
+]
+stream_endpoint_patterns = [
+  "/chat_conversations/",
+  "/completion",
+]
+stream_format = "claude_sse"
+input_selectors = [
+  "div.ProseMirror[contenteditable='true']",
+  "fieldset div[contenteditable='true']",
+  "div[contenteditable='true'][aria-label*='Claude']",
+  "div[contenteditable='true']",
+]
+send_button_selectors = [
+  "button[aria-label='Send Message']",
+  "button[aria-label='Send message']",
+  "button[aria-label*='Send']",
+  "fieldset button[type='button']:last-of-type",
+]
+new_chat_selectors = [
+  "a[href='/new']",
+  "button[aria-label*='New chat']",
+  "a[aria-label*='New chat']",
+]
+file_input_selectors = [
+  "input[type='file'][data-testid='file-upload']",
+  "input[type='file']",
+]
+captcha_selectors = [
+  "iframe[src*='challenges.cloudflare.com']",
+  "#cf-turnstile",
+  ".cf-turnstile",
+  "#challenge-form",
+  "input[name='cf-turnstile-response']",
+]
+login_dom_selectors = [
+  "button[data-testid='login-with-google']",
+  "input[name='email'][type='email']",
+]
+max_inline_chars = 15000
+
+[providers.gemini_web]
+display_name = "Gemini Web"
+model_alias = "web/gemini-default"
+login_url = "https://gemini.google.com/app"
+chat_url = "https://gemini.google.com/app"
+ready_url_prefixes = [
+  "https://gemini.google.com/app",
+  "https://gemini.google.com/u/",
+]
+login_url_patterns = [
+  "accounts.google.com",
+  "servicelogin",
+  "signin",
+]
+stream_endpoint_patterns = [
+  "StreamGenerate",
+  "BardFrontendService/StreamGenerate",
+]
+stream_format = "gemini_batch"
+input_selectors = [
+  "rich-textarea div.ql-editor[contenteditable='true']",
+  "div.ql-editor[contenteditable='true']",
+  "div[contenteditable='true'][role='textbox']",
+  "textarea[aria-label*='prompt']",
+]
+send_button_selectors = [
+  "button.send-button",
+  "button[aria-label='Send message']",
+  "button[aria-label*='Send']",
+  "button[mattooltip*='Send']",
+]
+new_chat_selectors = [
+  "button[aria-label*='New chat']",
+  "a[aria-label*='New chat']",
+  "a[href='/app']",
+]
+file_input_selectors = [
+  "input[type='file']",
+]
+captcha_selectors = [
+  "iframe[src*='recaptcha']",
+  "#captcha-form",
+  "iframe[src*='challenges.cloudflare.com']",
+]
+login_dom_selectors = [
+  "a[href*='accounts.google.com/ServiceLogin']",
+]
+max_inline_chars = 15000

@@ -1,0 +1,58 @@
+# Sample multi-model LLM Gateway configuration for Enterprise AI Agent (EAA).
+# Copy the `[llm]` and `[gateway]` sections into `<data_dir>/config.toml`, then inspect
+# routes with `eaa llm routes` (or `eaa llm routes --json`) and test via `eaa llm ping`.
+
+[llm]
+provider = "gateway"
+model = "claude-sonnet-4-20250514"
+timeout_secs = 120
+
+[gateway]
+enabled = true
+primary_route = "anthropic-primary"
+fallback_routes = ["openai-fallback", "gemini-fallback", "local-bridge"]
+fallback_on_context_length = true
+
+[gateway.retry]
+max_retries = 2
+base_delay_ms = 300
+max_delay_ms = 5000
+
+[[gateway.routes]]
+id = "anthropic-primary"
+provider = "anthropic"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-20250514"
+api_key_env = "ANTHROPIC_API_KEY"
+max_output_tokens = 8192
+enabled = true
+
+[[gateway.routes]]
+id = "openai-fallback"
+provider = "openai"
+base_url = "https://api.openai.com"
+model = "gpt-4o"
+api_key_env = "OPENAI_API_KEY"
+timeout_secs = 120
+enabled = true
+
+[[gateway.routes]]
+id = "gemini-fallback"
+provider = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+enabled = true
+
+[[gateway.routes]]
+id = "local-bridge"
+provider = "local_bridge"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3:8b"
+enabled = true
+
+# Optional per-model pricing overrides (USD per 1M tokens)
+[gateway.pricing."qwen3:8b"]
+input_per_million_usd = 0.0
+output_per_million_usd = 0.0
+cache_read_per_million_usd = 0.0

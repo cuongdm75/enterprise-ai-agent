@@ -1,0 +1,37 @@
+# Sample user tool metadata overrides for `eaa sync-tools --overrides samples/tool_overrides.example.toml`
+# (or placed at `<data_dir>/tool_overrides.toml`).
+#
+# Keys use `<server>__<tool>` (or fallback `<tool>`).
+# Note: Bundled bilingual Vietnamese/English overrides for all 10 Craft MCP apps are
+# applied automatically as the base layer; entries here are layered on top via
+# `ToolOverrides::merge_layers(bundled, user)` before building `tools_index.bin`.
+
+[tools."word__insert_table"]
+domain = "word"
+append_description = "Chèn bảng biểu báo cáo tài chính, bảng tổng hợp dữ liệu, hoặc bảng so sánh vào tài liệu Word (.docx)."
+tags = ["bảng", "chèn bảng", "tài liệu", "báo cáo", "financial table", "docx"]
+
+[tools."grid__write_range"]
+domain = "excel"
+append_description = "Ghi dữ liệu bảng tính Excel theo vùng ô A1:C10, cập nhật công thức và số liệu doanh thu/chi phí."
+tags = ["excel", "bảng tính", "doanh thu", "chi phí", "vùng ô", "spreadsheet", "range"]
+
+[tools."deck__add_slide"]
+domain = "powerpoint"
+append_description = "Thêm slide thuyết trình mới với tiêu đề và nội dung vào bài trình chiếu PowerPoint."
+tags = ["slide", "thuyết trình", "trình chiếu", "powerpoint", "presentation"]
+
+[tools."cad__execute"]
+domain = "autocad"
+append_description = "Thực thi lệnh bản vẽ kỹ thuật AutoCAD (line, circle, layer.new, export) theo tiêu chuẩn TCVN/ISO/ANSI."
+tags = ["bản vẽ", "tcvn", "autocad", "cad", "dwg", "dxf"]
+
+[tools."pdf__tool_call"]
+domain = "pdf"
+append_description = "Gọi công cụ chuyên sâu PdfCraft (doc_extract_vectors, doc_export_dxf, form_fill, redact_apply, ocr_recognize) sau khi tìm bằng pdf__tool_search."
+tags = ["pdf", "ocr", "redact", "form", "dxf", "vector"]
+
+[tools."photo__command_run"]
+domain = "photo"
+append_description = "Chạy lệnh chỉnh sửa ảnh PhotoCraft theo id (image.imageSize, image.canvasSize, layer.new.layer, filter.blur.gaussianBlur)."
+tags = ["photo", "chỉnh ảnh", "resize", "crop", "filter", "psd"]

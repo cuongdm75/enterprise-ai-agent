@@ -1,20 +1,24 @@
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path};
 
 use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{TaskRecord, ToolSpec};
 use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const DEFAULT_SCRATCH_CHUNK_BYTES: usize = 4096;
+const DEFAULT_SCRATCH_CHUNK_BYTES: usize = 8192;
 const MAX_SCRATCH_CHUNK_BYTES: usize = 16384;
 const DEFAULT_FILE_CHUNK_BYTES: usize = 8192;
 const INSPECT_MAX_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES: usize = 4096;
 const DEFAULT_READ_LINES: usize = 100;
 const MAX_READ_LINES: usize = 400;
+const DEFAULT_LIST_DIR_ENTRIES: usize = 200;
+const MAX_LIST_DIR_ENTRIES: usize = 500;
+const MAX_WRITE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn scratch_tool_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -36,7 +40,7 @@ pub fn scratch_tool_specs() -> Vec<ToolSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 16384,
-                    "description": "Maximum bytes to return per chunk (default: 4096, max: 16384)"
+                    "description": "Maximum bytes to return per chunk (default: 8192, max: 16384)"
                 },
                 "start_line": {
                     "type": "integer",
@@ -55,6 +59,268 @@ pub fn scratch_tool_specs() -> Vec<ToolSpec> {
     }]
 }
 
+pub fn read_temp_slice_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "read_temp_slice".to_string(),
+        description: "Read a slice (by byte offset/start + max_bytes/length or 1-based line range) of an offloaded scratch payload file for this job.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path (or filename) of the offloaded scratch file for this job"
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Byte offset to start reading from (default: 0)"
+                },
+                "start": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Alias for `offset`"
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16384,
+                    "description": "Maximum bytes to return per slice (default: 8192, max: 16384)"
+                },
+                "length": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16384,
+                    "description": "Alias for `max_bytes`"
+                },
+                "start_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional 1-based line number to read in line-range mode"
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 400,
+                    "description": "Maximum lines to return in line-range mode (default: 100, max: 400)"
+                }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+pub fn plan_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "commit_execution_plan".to_string(),
+        description: "Commit a structured execution plan for the current task into task checkpoints.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "task_summary": {
+                    "type": "string",
+                    "description": "Concise summary of the task goal and execution strategy"
+                },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "description": "Ordered list of concrete steps to complete the task"
+                },
+                "target_domains": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional target application domains (e.g., word, excel, autocad, pdf)"
+                }
+            },
+            "required": ["task_summary", "steps"]
+        }),
+    }
+}
+
+pub fn parse_commit_execution_plan(
+    args: &Value,
+) -> std::result::Result<agent_storage::ExecutionPlan, String> {
+    let task_summary = args
+        .get("task_summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing or empty `task_summary` argument".to_string())?
+        .to_string();
+
+    let raw_steps = args
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing `steps` array argument".to_string())?;
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (idx, item) in raw_steps.iter().enumerate() {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| format!("step at index {idx} must be a non-empty string"))?;
+        steps.push(s.to_string());
+    }
+    if steps.is_empty() {
+        return Err("`steps` array must contain at least one step".to_string());
+    }
+
+    let target_domains = match args.get("target_domains") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut domains = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let d = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        format!("target_domains[{idx}] must be a non-empty string")
+                    })?;
+                domains.push(d.to_string());
+            }
+            domains
+        }
+        Some(_) => return Err("`target_domains` must be an array of strings".to_string()),
+    };
+
+    Ok(agent_storage::ExecutionPlan {
+        task_summary,
+        steps,
+        target_domains,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserCheckpointRequest {
+    pub summary: String,
+    pub intermediate_results: Vec<String>,
+    pub question: Option<String>,
+    pub next_step: Option<String>,
+}
+
+pub fn request_user_checkpoint_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "request_user_checkpoint".to_string(),
+        description: "Pause for human review ONLY after concrete intermediate results or artifacts have been produced toward the goal (for example, a draft file, outline, extracted dataset, or first pass). Never call this before doing real work, and never use it to ask permission before calling Craft App MCP tools.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Concise summary of the concrete intermediate work completed so far"
+                },
+                "intermediate_results": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 },
+                    "minItems": 1,
+                    "description": "Non-empty list of concrete intermediate outputs, artifacts, or findings already produced"
+                },
+                "question": {
+                    "type": "string",
+                    "description": "Optional specific question or decision for the user to review"
+                },
+                "next_step": {
+                    "type": "string",
+                    "description": "Optional planned next step after user confirmation"
+                }
+            },
+            "required": ["summary", "intermediate_results"]
+        }),
+    }
+}
+
+pub fn parse_request_user_checkpoint(
+    args: &Value,
+) -> std::result::Result<UserCheckpointRequest, String> {
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing or empty `summary` argument".to_string())?
+        .to_string();
+
+    let raw_results = args
+        .get("intermediate_results")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing `intermediate_results` array argument".to_string())?;
+    let mut intermediate_results = Vec::with_capacity(raw_results.len());
+    for (idx, item) in raw_results.iter().enumerate() {
+        let entry = item
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                format!("intermediate_results[{idx}] must be a non-empty string")
+            })?;
+        intermediate_results.push(entry.to_string());
+    }
+    if intermediate_results.is_empty() {
+        return Err(
+            "`intermediate_results` array must contain at least one non-empty item".to_string(),
+        );
+    }
+
+    let parse_optional_str = |key: &str| -> std::result::Result<Option<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
+            Some(_) => Err(format!("`{key}` must be a string")),
+        }
+    };
+
+    let question = parse_optional_str("question")?;
+    let next_step = parse_optional_str("next_step")?;
+
+    Ok(UserCheckpointRequest {
+        summary,
+        intermediate_results,
+        question,
+        next_step,
+    })
+}
+
+pub fn format_checkpoint_approval_summary(req: &UserCheckpointRequest) -> String {
+    let mut out = format!("[INTERMEDIATE CHECKPOINT] {}", req.summary);
+    if !req.intermediate_results.is_empty() {
+        out.push_str("\nIntermediate results:");
+        for item in &req.intermediate_results {
+            out.push_str(&format!("\n- {item}"));
+        }
+    }
+    if let Some(ref q) = req.question {
+        out.push_str(&format!("\nQuestion: {q}"));
+    }
+    if let Some(ref next) = req.next_step {
+        out.push_str(&format!("\nNext step: {next}"));
+    }
+    out
+}
+
+pub fn format_checkpoint_approved_result(
+    req: &UserCheckpointRequest,
+    reviewer_note: Option<&str>,
+) -> String {
+    let note = reviewer_note.map(str::trim).filter(|s| !s.is_empty());
+    json!({
+        "status": "approved",
+        "summary": req.summary,
+        "intermediate_results": req.intermediate_results,
+        "reviewer_note": note,
+        "instruction": "User confirmed the intermediate checkpoint. Continue toward the final goal and apply any reviewer_note guidance.",
+    })
+    .to_string()
+}
+
 pub fn execute_scratch_tool(
     scratch_dir: &Path,
     job_id: &str,
@@ -62,7 +328,7 @@ pub fn execute_scratch_tool(
     args: &Value,
 ) -> std::result::Result<String, String> {
     match tool_name {
-        "scratch__read_chunk" => {
+        "scratch__read_chunk" | "read_temp_slice" => {
             let raw_path = args
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -110,13 +376,47 @@ pub fn file_tool_specs(max_chunk_bytes: usize) -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "file__inspect".to_string(),
-            description: "Inspect a file's size, binary/text status, estimated line count, and 600-char preview without loading the whole file.".to_string(),
+            description: "Inspect a file (size, binary/text status, line count, 600-char preview) or list directory entries if `path` is a directory.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to the file to inspect"
+                        "description": "Path to the file or directory to inspect"
+                    },
+                    "extension": {
+                        "type": "string",
+                        "description": "Optional extension filter when `path` is a directory"
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_LIST_DIR_ENTRIES,
+                        "description": "Max directory entries to return when `path` is a directory (default: 200, max: 500)"
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "file__list_dir".to_string(),
+            description: "List sorted directory entries with file kinds, sizes, and extensions.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory path to list"
+                    },
+                    "extension": {
+                        "type": "string",
+                        "description": "Optional file extension filter (e.g. 'dwg', 'csv')"
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_LIST_DIR_ENTRIES,
+                        "description": "Maximum entries to return (default: 200, max: 500)"
                     }
                 },
                 "required": ["path"]
@@ -158,10 +458,41 @@ pub fn file_tool_specs(max_chunk_bytes: usize) -> Vec<ToolSpec> {
                 "required": ["path"]
             }),
         },
+        ToolSpec {
+            name: "file__write_text".to_string(),
+            description: "Write or append UTF-8 text (.txt, .md, .html, .svg, .csv, .json, .yaml, .xml, .srt) to a file inside the job workspace.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Target file path (relative to workspace or absolute inside workspace)"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "UTF-8 text content to write (max 4 MiB)"
+                    },
+                    "append": {
+                        "type": "boolean",
+                        "description": "Append instead of overwriting (default: false)"
+                    }
+                },
+                "required": ["path", "content"]
+            }),
+        },
     ]
 }
 
 pub fn execute_file_tool(
+    tool_name: &str,
+    args: &Value,
+    max_chunk_bytes: usize,
+) -> std::result::Result<String, String> {
+    execute_file_tool_with_workspace(None, tool_name, args, max_chunk_bytes)
+}
+
+pub fn execute_file_tool_with_workspace(
+    workspace: Option<&Path>,
     tool_name: &str,
     args: &Value,
     max_chunk_bytes: usize,
@@ -172,19 +503,286 @@ pub fn execute_file_tool(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing `path` argument".to_string())?;
-    let path = Path::new(raw_path);
-    if !path.exists() || !path.is_file() {
-        return Err(format!("file not found: `{}`", path.display()));
-    }
 
     match tool_name {
-        "file__inspect" => inspect_file_streaming(path, max_chunk_bytes.max(1024)),
+        "file__inspect" => {
+            let path = Path::new(raw_path);
+            if !path.exists() {
+                return Err(format!("path not found: `{}`", path.display()));
+            }
+            if path.is_dir() {
+                return inspect_directory_entries(path, args);
+            }
+            if !path.is_file() {
+                return Err(format!("file not found: `{}`", path.display()));
+            }
+            inspect_file_streaming(path, max_chunk_bytes.max(1024))
+        }
+        "file__list_dir" => {
+            let path = Path::new(raw_path);
+            if !path.exists() {
+                return Err(format!("path not found: `{}`", path.display()));
+            }
+            if !path.is_dir() {
+                return Err(format!(
+                    "not a directory: `{}` (use `file__inspect` or `file__read_chunk` for files)",
+                    path.display()
+                ));
+            }
+            inspect_directory_entries(path, args)
+        }
         "file__read_chunk" => {
+            let path = Path::new(raw_path);
+            if !path.exists() {
+                return Err(format!("path not found: `{}`", path.display()));
+            }
+            if path.is_dir() {
+                return Err(format!(
+                    "`{}` is a directory; use `file__list_dir` or `file__inspect` to list directory entries",
+                    path.display()
+                ));
+            }
+            if !path.is_file() {
+                return Err(format!("file not found: `{}`", path.display()));
+            }
             let cap = max_chunk_bytes.max(1024);
             read_file_chunk_streaming(path, args, DEFAULT_FILE_CHUNK_BYTES.min(cap), cap)
         }
+        "file__write_text" => execute_write_text(workspace, raw_path, args),
         other => Err(format!("unknown builtin file tool `{other}`")),
     }
+}
+
+pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
+    crate::doc_tools::doc_tool_specs_for_servers(active_servers)
+}
+
+pub fn doc_extract_text_tool_spec() -> ToolSpec {
+    crate::doc_tools::doc_extract_text_tool_spec()
+}
+
+pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
+    crate::doc_tools::all_doc_tool_specs()
+}
+
+pub fn execute_doc_tool(
+    tool_name: &str,
+    args: &Value,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    crate::doc_tools::execute_doc_tool(tool_name, args, max_bytes)
+}
+
+pub fn image_tool_specs() -> Vec<ToolSpec> {
+    crate::image_tools::image_tool_specs()
+}
+
+pub fn execute_image_tool(
+    workspace: Option<&Path>,
+    tool_name: &str,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    crate::image_tools::execute_image_tool(workspace, tool_name, args)
+}
+
+pub fn research_tool_specs() -> Vec<ToolSpec> {
+    crate::research_tools::research_tool_specs()
+}
+
+fn inspect_directory_entries(
+    path: &Path,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let ext_filter = args
+        .get("extension")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let max_entries = args
+        .get("max_entries")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, MAX_LIST_DIR_ENTRIES))
+        .unwrap_or(DEFAULT_LIST_DIR_ENTRIES);
+
+    let read_dir = fs::read_dir(path)
+        .map_err(|e| format!("failed to list directory `{}`: {e}", path.display()))?;
+
+    let mut entries = Vec::new();
+    for item in read_dir {
+        let entry =
+            item.map_err(|e| format!("failed to read directory entry in `{}`: {e}", path.display()))?;
+        let entry_path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = fs::metadata(&entry_path)
+            .ok()
+            .or_else(|| entry.metadata().ok());
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir()) || entry_path.is_dir();
+        let kind = if is_dir { "dir" } else { "file" };
+        let size_bytes = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let extension = if is_dir {
+            None
+        } else {
+            entry_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+        };
+
+        if let Some(ref wanted_ext) = ext_filter
+            && (is_dir || extension.as_deref() != Some(wanted_ext.as_str()))
+        {
+            continue;
+        }
+
+        entries.push((
+            !is_dir,
+            name.to_ascii_lowercase(),
+            name,
+            entry_path.to_string_lossy().to_string(),
+            kind,
+            size_bytes,
+            extension,
+        ));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let total_entries = entries.len();
+    let truncated = total_entries > max_entries;
+    let json_entries: Vec<Value> = entries
+        .into_iter()
+        .take(max_entries)
+        .map(|(_, _, name, entry_path, kind, size_bytes, extension)| {
+            json!({
+                "name": name,
+                "path": entry_path,
+                "kind": kind,
+                "size_bytes": size_bytes,
+                "extension": extension,
+            })
+        })
+        .collect();
+    let returned_entries = json_entries.len();
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "is_directory": true,
+        "total_entries": total_entries,
+        "returned_entries": returned_entries,
+        "truncated": truncated,
+        "entries": json_entries,
+    })
+    .to_string())
+}
+
+fn execute_write_text(
+    workspace: Option<&Path>,
+    raw_path: &str,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let ws = workspace
+        .ok_or_else(|| "file__write_text requires an active workspace directory".to_string())?;
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing `content` string argument".to_string())?;
+    if content.len() > MAX_WRITE_TEXT_BYTES {
+        return Err(format!(
+            "content exceeds maximum allowed size of {} bytes (got {} bytes)",
+            MAX_WRITE_TEXT_BYTES,
+            content.len()
+        ));
+    }
+    let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    fs::create_dir_all(ws)
+        .map_err(|e| format!("failed to access workspace `{}`: {e}", ws.display()))?;
+    let ws_canon = normalize_absolute_path(ws)
+        .map_err(|e| format!("failed to canonicalize workspace `{}`: {e}", ws.display()))?;
+
+    let candidate = Path::new(raw_path);
+    let has_parent_dir = candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    let resolved = if candidate.is_absolute() {
+        normalize_absolute_path(candidate)
+    } else {
+        normalize_absolute_path(&ws_canon.join(candidate))
+    }
+    .map_err(|e| format!("invalid workspace file path `{raw_path}`: {e}"))?;
+
+    if !resolved.starts_with(&ws_canon) {
+        return Err(format!(
+            "sandbox violation: path `{raw_path}` resolves to `{}` outside workspace `{}`",
+            resolved.display(),
+            ws_canon.display()
+        ));
+    }
+    if has_parent_dir && !resolved.starts_with(&ws_canon) {
+        return Err(format!(
+            "sandbox violation: `..` traversal outside workspace `{}` is not permitted",
+            ws_canon.display()
+        ));
+    }
+    if resolved == ws_canon || resolved.is_dir() {
+        return Err(format!(
+            "target path `{}` must be a file inside workspace, not a directory",
+            resolved.display()
+        ));
+    }
+
+    if let Some(parent) = resolved.parent() {
+        let parent_norm = normalize_absolute_path(parent)
+            .map_err(|e| format!("invalid parent directory for `{}`: {e}", resolved.display()))?;
+        if !parent_norm.starts_with(&ws_canon) {
+            return Err(format!(
+                "sandbox violation: parent directory `{}` escapes workspace `{}`",
+                parent_norm.display(),
+                ws_canon.display()
+            ));
+        }
+        fs::create_dir_all(&parent_norm).map_err(|e| {
+            format!(
+                "failed to create parent directory `{}`: {e}",
+                parent_norm.display()
+            )
+        })?;
+        let post_parent = normalize_absolute_path(&parent_norm)
+            .map_err(|e| format!("failed to verify parent directory: {e}"))?;
+        if !post_parent.starts_with(&ws_canon) {
+            return Err(format!(
+                "sandbox violation: parent directory `{}` resolves outside workspace `{}`",
+                post_parent.display(),
+                ws_canon.display()
+            ));
+        }
+    }
+
+    if append {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&resolved)
+            .map_err(|e| format!("failed to open `{}` for append: {e}", resolved.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to append `{}`: {e}", resolved.display()))?;
+    } else {
+        fs::write(&resolved, content.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", resolved.display()))?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "path": resolved.to_string_lossy(),
+        "bytes_written": content.len(),
+        "appended": append,
+    })
+    .to_string())
 }
 
 fn inspect_file_streaming(
@@ -298,9 +896,14 @@ fn read_file_chunk_streaming(
         return read_lines_streaming(path, total_bytes, start_line, max_lines);
     }
 
-    let req_offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    let req_offset = args
+        .get("offset")
+        .or_else(|| args.get("start"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let max_bytes = args
         .get("max_bytes")
+        .or_else(|| args.get("length"))
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).clamp(1, max_bytes_cap))
         .unwrap_or_else(|| default_bytes.clamp(1, max_bytes_cap));
@@ -862,9 +1465,11 @@ mod tests {
         fs::write(&text_file, &text).unwrap();
 
         let specs = file_tool_specs(16384);
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 4);
         assert!(specs.iter().any(|s| s.name == "file__inspect"));
+        assert!(specs.iter().any(|s| s.name == "file__list_dir"));
         assert!(specs.iter().any(|s| s.name == "file__read_chunk"));
+        assert!(specs.iter().any(|s| s.name == "file__write_text"));
 
         let insp = execute_file_tool(
             "file__inspect",
@@ -923,5 +1528,310 @@ mod tests {
         let content_str = lv["content"].as_str().unwrap();
         assert!(content_str.contains("line truncated at 4096 bytes"));
         assert!(content_str.contains("second line"));
+    }
+
+    #[test]
+    fn read_temp_slice_supports_aliases_and_commit_execution_plan_parses_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let scratch_root = tmp.path().join("scratch");
+        let job_dir = scratch_root.join("job-alias");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(job_dir.join("step_1.txt"), "0123456789ABCDEF").unwrap();
+
+        let out = execute_scratch_tool(
+            &scratch_root,
+            "job-alias",
+            "read_temp_slice",
+            &json!({ "path": "step_1.txt", "start": 4, "length": 6 }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["offset"], 4);
+        assert_eq!(parsed["next_offset"], 10);
+        assert_eq!(parsed["content"], "456789");
+
+        // Traversal blocked for read_temp_slice too
+        assert!(
+            execute_scratch_tool(
+                &scratch_root,
+                "job-alias",
+                "read_temp_slice",
+                &json!({ "path": "../outside.txt" }),
+            )
+            .is_err()
+        );
+
+        let spec = plan_tool_spec();
+        assert_eq!(spec.name, "commit_execution_plan");
+        assert_eq!(spec.input_schema["type"], "object");
+        assert_eq!(spec.input_schema["required"], json!(["task_summary", "steps"]));
+        assert!(spec.input_schema["properties"]["task_summary"].is_object());
+        assert!(spec.input_schema["properties"]["steps"].is_object());
+        assert!(spec.input_schema["properties"]["target_domains"].is_object());
+
+        let plan = parse_commit_execution_plan(&json!({
+            "task_summary": "Audit PDF and update workbook",
+            "steps": ["Extract PDF table", "Update Excel totals"],
+            "target_domains": ["pdf", "excel"]
+        }))
+        .unwrap();
+        assert_eq!(plan.task_summary, "Audit PDF and update workbook");
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.target_domains, vec!["pdf", "excel"]);
+
+        let plan_no_domains = parse_commit_execution_plan(&json!({
+            "task_summary": "Quick summary",
+            "steps": ["Read input"]
+        }))
+        .unwrap();
+        assert!(plan_no_domains.target_domains.is_empty());
+
+        assert!(parse_commit_execution_plan(&json!({ "task_summary": "", "steps": ["a"] })).is_err());
+        assert!(parse_commit_execution_plan(&json!({ "task_summary": "ok", "steps": [] })).is_err());
+    }
+
+    #[test]
+    fn file_inspect_dir_and_list_dir_filter_and_sort_entries() {
+        let tmp = TempDir::new().unwrap();
+        let sub = tmp.path().join("drawings");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(tmp.path().join("plan_b.dwg"), b"DWG123").unwrap();
+        fs::write(tmp.path().join("plan_a.DWG"), b"DWG1").unwrap();
+        fs::write(tmp.path().join("notes.md"), "hello").unwrap();
+
+        // file__inspect on directory delegates cleanly to directory listing
+        let insp = execute_file_tool(
+            "file__inspect",
+            &json!({ "path": tmp.path().to_string_lossy() }),
+            16384,
+        )
+        .unwrap();
+        let iv: Value = serde_json::from_str(&insp).unwrap();
+        assert_eq!(iv["is_directory"], true);
+        assert_eq!(iv["total_entries"], 4);
+        assert_eq!(iv["returned_entries"], 4);
+        assert_eq!(iv["truncated"], false);
+        let entries = iv["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["name"], "drawings");
+        assert_eq!(entries[0]["kind"], "dir");
+        assert_eq!(entries[1]["name"], "notes.md");
+
+        // file__list_dir with extension filter (case-insensitive)
+        let filtered = execute_file_tool(
+            "file__list_dir",
+            &json!({ "path": tmp.path().to_string_lossy(), "extension": ".dwg" }),
+            16384,
+        )
+        .unwrap();
+        let fv: Value = serde_json::from_str(&filtered).unwrap();
+        assert_eq!(fv["total_entries"], 2);
+        assert_eq!(fv["entries"][0]["name"], "plan_a.DWG");
+        assert_eq!(fv["entries"][0]["extension"], "dwg");
+        assert_eq!(fv["entries"][1]["name"], "plan_b.dwg");
+
+        // file__read_chunk on directory returns helpful guidance
+        let chunk_err = execute_file_tool(
+            "file__read_chunk",
+            &json!({ "path": tmp.path().to_string_lossy() }),
+            16384,
+        )
+        .unwrap_err();
+        assert!(chunk_err.contains("file__list_dir"));
+
+        // Non-existent path returns clear error
+        let missing_err = execute_file_tool(
+            "file__list_dir",
+            &json!({ "path": tmp.path().join("missing_dir").to_string_lossy() }),
+            16384,
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("path not found"));
+    }
+
+    #[test]
+    fn file_write_text_writes_appends_and_enforces_workspace_sandbox() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Relative path creates nested parent dir inside workspace
+        let w1 = execute_file_tool_with_workspace(
+            Some(&ws),
+            "file__write_text",
+            &json!({
+                "path": "reports/qto_summary.csv",
+                "content": "item,qty\nBeam,4\n"
+            }),
+            16384,
+        )
+        .unwrap();
+        let v1: Value = serde_json::from_str(&w1).unwrap();
+        assert_eq!(v1["ok"], true);
+        assert_eq!(v1["appended"], false);
+        assert_eq!(
+            fs::read_to_string(ws.join("reports").join("qto_summary.csv")).unwrap(),
+            "item,qty\nBeam,4\n"
+        );
+
+        // Absolute path inside workspace + append mode
+        let abs_target = ws.join("reports").join("qto_summary.csv");
+        let w2 = execute_file_tool_with_workspace(
+            Some(&ws),
+            "file__write_text",
+            &json!({
+                "path": abs_target.to_string_lossy(),
+                "content": "Column,8\n",
+                "append": true
+            }),
+            16384,
+        )
+        .unwrap();
+        let v2: Value = serde_json::from_str(&w2).unwrap();
+        assert_eq!(v2["ok"], true);
+        assert_eq!(v2["appended"], true);
+        assert_eq!(
+            fs::read_to_string(&abs_target).unwrap(),
+            "item,qty\nBeam,4\nColumn,8\n"
+        );
+
+        // Reject traversal & absolute escape outside workspace
+        assert!(
+            execute_file_tool_with_workspace(
+                Some(&ws),
+                "file__write_text",
+                &json!({ "path": "../escape.txt", "content": "nope" }),
+                16384,
+            )
+            .is_err()
+        );
+        assert!(
+            execute_file_tool_with_workspace(
+                Some(&ws),
+                "file__write_text",
+                &json!({ "path": outside.join("escape.txt").to_string_lossy(), "content": "nope" }),
+                16384,
+            )
+            .is_err()
+        );
+        // Reject when workspace is None
+        assert!(
+            execute_file_tool(
+                "file__write_text",
+                &json!({ "path": "x.txt", "content": "nope" }),
+                16384,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn request_user_checkpoint_spec_parsing_and_formatting() {
+        let spec = request_user_checkpoint_tool_spec();
+        assert_eq!(spec.name, "request_user_checkpoint");
+        assert!(spec.description.contains("ONLY after concrete intermediate results"));
+        assert!(spec.description.contains("Craft App MCP"));
+        assert_eq!(
+            spec.input_schema["required"],
+            json!(["summary", "intermediate_results"])
+        );
+        assert_eq!(spec.input_schema["properties"]["intermediate_results"]["minItems"], 1);
+
+        // Valid full request
+        let parsed = parse_request_user_checkpoint(&json!({
+            "summary": "  Drafted Q3 financial summary workbook  ",
+            "intermediate_results": ["  draft_q3.xlsx  ", "summary_notes.md"],
+            "question": "  Should we include APAC breakdown in sheet 2? ",
+            "next_step": "Generate final executive deck"
+        }))
+        .unwrap();
+        assert_eq!(parsed.summary, "Drafted Q3 financial summary workbook");
+        assert_eq!(
+            parsed.intermediate_results,
+            vec!["draft_q3.xlsx", "summary_notes.md"]
+        );
+        assert_eq!(
+            parsed.question.as_deref(),
+            Some("Should we include APAC breakdown in sheet 2?")
+        );
+        assert_eq!(
+            parsed.next_step.as_deref(),
+            Some("Generate final executive deck")
+        );
+
+        let summary = format_checkpoint_approval_summary(&parsed);
+        assert!(summary.starts_with("[INTERMEDIATE CHECKPOINT] Drafted Q3 financial summary workbook"));
+        assert!(summary.contains("\n- draft_q3.xlsx\n- summary_notes.md"));
+        assert!(summary.contains("Question: Should we include APAC breakdown in sheet 2?"));
+        assert!(summary.contains("Next step: Generate final executive deck"));
+
+        // Formatting approved result with and without reviewer_note
+        let approved_with_note: Value = serde_json::from_str(&format_checkpoint_approved_result(
+            &parsed,
+            Some("  Include APAC on sheet 2  "),
+        ))
+        .unwrap();
+        assert_eq!(approved_with_note["status"], "approved");
+        assert_eq!(
+            approved_with_note["summary"],
+            "Drafted Q3 financial summary workbook"
+        );
+        assert_eq!(
+            approved_with_note["intermediate_results"],
+            json!(["draft_q3.xlsx", "summary_notes.md"])
+        );
+        assert_eq!(
+            approved_with_note["reviewer_note"],
+            "Include APAC on sheet 2"
+        );
+        assert_eq!(
+            approved_with_note["instruction"],
+            "User confirmed the intermediate checkpoint. Continue toward the final goal and apply any reviewer_note guidance."
+        );
+
+        let approved_without_note: Value =
+            serde_json::from_str(&format_checkpoint_approved_result(&parsed, None)).unwrap();
+        assert_eq!(approved_without_note["status"], "approved");
+        assert!(approved_without_note["reviewer_note"].is_null());
+
+        let approved_blank_note: Value =
+            serde_json::from_str(&format_checkpoint_approved_result(&parsed, Some("   "))).unwrap();
+        assert!(approved_blank_note["reviewer_note"].is_null());
+
+        // Reject missing/empty summary or missing/empty/blank intermediate_results
+        assert!(
+            parse_request_user_checkpoint(&json!({
+                "intermediate_results": ["a.docx"]
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_request_user_checkpoint(&json!({
+                "summary": "   ",
+                "intermediate_results": ["a.docx"]
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_request_user_checkpoint(&json!({
+                "summary": "Done step 1"
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_request_user_checkpoint(&json!({
+                "summary": "Done step 1",
+                "intermediate_results": []
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_request_user_checkpoint(&json!({
+                "summary": "Done step 1",
+                "intermediate_results": ["a.docx", "   "]
+            }))
+            .is_err()
+        );
     }
 }

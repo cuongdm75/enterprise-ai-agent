@@ -1,0 +1,1144 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use agent_llm::ChatRequest;
+use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
+use async_trait::async_trait;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::embedding::{DEFAULT_EMBEDDING_BATCH_SIZE, l2_normalize};
+use crate::normalize::{
+    MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size, compact_json_schema,
+    detect_image_media_type, extract_inline_tool_calls, is_local_url, normalize_tool_arguments,
+    uses_max_completion_tokens,
+};
+use crate::providers::{
+    GatewayBackend, apply_extra_headers, build_http_client, emit_normalized_fallback_events,
+    resolve_effective_max_output_tokens, resolve_effective_model, send_request_with_retry,
+};
+use crate::types::{
+    EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
+    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, RetryPolicy,
+    StreamEvent, StreamEventCallback, UsageStats,
+};
+
+pub struct OpenAiGatewayProvider {
+    id: String,
+    kind: ProviderKind,
+    client: reqwest::Client,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    max_output_tokens: Option<u64>,
+    extra_headers: BTreeMap<String, String>,
+    retry: RetryPolicy,
+}
+
+impl OpenAiGatewayProvider {
+    pub fn from_config(cfg: GatewayProviderConfig, retry: RetryPolicy) -> GatewayResult<Self> {
+        let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(GatewayError::InvalidConfig(format!(
+                "provider `{}` has empty base_url",
+                cfg.id
+            )));
+        }
+        let model = cfg.model.trim().to_string();
+        if model.is_empty() {
+            return Err(GatewayError::InvalidConfig(format!(
+                "provider `{}` has empty model",
+                cfg.id
+            )));
+        }
+        let client = build_http_client(cfg.timeout_secs)?;
+        Ok(Self {
+            id: cfg.id,
+            kind: cfg.kind,
+            client,
+            base_url,
+            model,
+            api_key: cfg.api_key.filter(|k| !k.trim().is_empty()),
+            max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
+            extra_headers: cfg.extra_headers,
+            retry,
+        })
+    }
+
+    fn endpoint_url(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
+        }
+    }
+
+    pub fn embeddings_endpoint_url(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/embeddings", self.base_url)
+        } else {
+            format!("{}/v1/embeddings", self.base_url)
+        }
+    }
+
+    fn build_headers(&self) -> GatewayResult<HeaderMap> {
+        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+            return Err(GatewayError::MissingApiKey {
+                provider: self.id.clone(),
+            });
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(ref key) = self.api_key {
+            let val = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|e| {
+                GatewayError::InvalidConfig(format!(
+                    "invalid api_key header for provider `{}`: {e}",
+                    self.id
+                ))
+            })?;
+            headers.insert(AUTHORIZATION, val);
+        }
+        apply_extra_headers(&mut headers, &self.extra_headers)?;
+        Ok(headers)
+    }
+}
+
+#[async_trait]
+impl GatewayBackend for OpenAiGatewayProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn effective_max_output_tokens(&self) -> Option<u64> {
+        Some(
+            self.max_output_tokens
+                .unwrap_or_else(|| agent_llm::effective_max_output_tokens(&self.model) as u64),
+        )
+    }
+
+    async fn chat_normalized(
+        &self,
+        req: ChatRequest,
+        opts: &GatewayRequestOptions,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        let headers = self.build_headers()?;
+        let model = resolve_effective_model(&self.model, opts);
+        let max_tokens = Some(resolve_effective_max_output_tokens(
+            self.max_output_tokens,
+            opts,
+            model,
+        ));
+        let payload = build_openai_payload(
+            model,
+            &req.messages,
+            &req.tools,
+            max_tokens,
+            opts.temperature,
+            false,
+        );
+        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let url = self.endpoint_url();
+        let resp = send_request_with_retry(
+            &self.client,
+            &self.id,
+            &url,
+            &headers,
+            &body_bytes,
+            &self.retry,
+        )
+        .await?;
+        let raw_body = resp.text().await?;
+        parse_openai_response(&raw_body, model)
+    }
+
+    async fn chat_stream_normalized(
+        &self,
+        req: ChatRequest,
+        opts: &GatewayRequestOptions,
+        on_event: Option<StreamEventCallback>,
+    ) -> GatewayResult<NormalizedChatResponse> {
+        let headers = self.build_headers()?;
+        let model = resolve_effective_model(&self.model, opts);
+        let max_tokens = Some(resolve_effective_max_output_tokens(
+            self.max_output_tokens,
+            opts,
+            model,
+        ));
+        let payload = build_openai_payload(
+            model,
+            &req.messages,
+            &req.tools,
+            max_tokens,
+            opts.temperature,
+            true,
+        );
+        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let url = self.endpoint_url();
+        let resp = send_request_with_retry(
+            &self.client,
+            &self.id,
+            &url,
+            &headers,
+            &body_bytes,
+            &self.retry,
+        )
+        .await?;
+        consume_openai_stream_response(resp, model, on_event).await
+    }
+
+    async fn embed_batch(&self, req: EmbeddingRequest) -> GatewayResult<EmbeddingResponse> {
+        let model = if req.model.trim().is_empty() {
+            self.model.as_str()
+        } else {
+            req.model.trim()
+        };
+        if req.inputs.is_empty() {
+            return Ok(EmbeddingResponse {
+                embeddings: Vec::new(),
+                dim: req.dimensions.unwrap_or(0),
+                model: model.to_string(),
+                usage: UsageStats::default(),
+            });
+        }
+
+        let headers = self.build_headers()?;
+        let url = self.embeddings_endpoint_url();
+        let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(req.inputs.len());
+        let mut total_usage = UsageStats::default();
+        let mut resolved_model = model.to_string();
+        let mut resolved_dim = req.dimensions.unwrap_or(0);
+
+        for chunk in req.inputs.chunks(DEFAULT_EMBEDDING_BATCH_SIZE) {
+            let payload = build_openai_embeddings_payload(model, chunk, req.dimensions);
+            let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+            let resp = send_request_with_retry(
+                &self.client,
+                &self.id,
+                &url,
+                &headers,
+                &body_bytes,
+                &self.retry,
+            )
+            .await?;
+            let raw_body = resp.text().await?;
+            let parsed = parse_openai_embeddings_response(&raw_body, model, chunk.len())?;
+            if resolved_dim == 0 {
+                resolved_dim = parsed.dim;
+            }
+            if !parsed.model.is_empty() {
+                resolved_model = parsed.model;
+            }
+            total_usage.prompt_tokens = total_usage
+                .prompt_tokens
+                .saturating_add(parsed.usage.prompt_tokens);
+            total_usage.completion_tokens = total_usage
+                .completion_tokens
+                .saturating_add(parsed.usage.completion_tokens);
+            all_embeddings.extend(parsed.embeddings);
+        }
+
+        Ok(EmbeddingResponse {
+            embeddings: all_embeddings,
+            dim: resolved_dim,
+            model: resolved_model,
+            usage: total_usage,
+        })
+    }
+}
+
+pub fn build_openai_embeddings_payload(
+    model: &str,
+    inputs: &[String],
+    dimensions: Option<usize>,
+) -> Value {
+    let mut payload = json!({
+        "model": model,
+        "input": inputs,
+        "encoding_format": "float",
+    });
+    if let Some(dim) = dimensions.filter(|&d| d > 0)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("dimensions".to_string(), json!(dim));
+    }
+    payload
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiEmbeddingsResponseRaw {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    data: Vec<OpenAiEmbeddingItemRaw>,
+    #[serde(default)]
+    usage: Option<OpenAiEmbeddingUsageRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiEmbeddingItemRaw {
+    #[serde(default)]
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiEmbeddingUsageRaw {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    total_tokens: u64,
+}
+
+pub fn parse_openai_embeddings_response(
+    raw: &str,
+    fallback_model: &str,
+    expected_count: usize,
+) -> GatewayResult<EmbeddingResponse> {
+    let parsed: OpenAiEmbeddingsResponseRaw = serde_json::from_str(raw)?;
+    if parsed.data.len() != expected_count {
+        return Err(GatewayError::InvalidConfig(format!(
+            "embedding response count mismatch: expected {expected_count}, got {}",
+            parsed.data.len()
+        )));
+    }
+
+    let mut items = parsed.data;
+    items.sort_by_key(|item| item.index);
+
+    let mut embeddings = Vec::with_capacity(items.len());
+    let mut dim = 0usize;
+    for mut item in items {
+        if dim == 0 {
+            dim = item.embedding.len();
+        } else if item.embedding.len() != dim {
+            return Err(GatewayError::InvalidConfig(format!(
+                "inconsistent embedding dimensions in batch: expected {dim}, got {}",
+                item.embedding.len()
+            )));
+        }
+        l2_normalize(&mut item.embedding);
+        embeddings.push(item.embedding);
+    }
+
+    let prompt_tokens = parsed
+        .usage
+        .as_ref()
+        .map(|u| {
+            if u.prompt_tokens > 0 {
+                u.prompt_tokens
+            } else {
+                u.total_tokens
+            }
+        })
+        .unwrap_or(0);
+
+    let model = parsed
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| fallback_model.to_string());
+
+    Ok(EmbeddingResponse {
+        embeddings,
+        dim,
+        model,
+        usage: UsageStats {
+            prompt_tokens,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    })
+}
+
+pub(crate) async fn consume_openai_stream_response(
+    mut resp: reqwest::Response,
+    fallback_model: &str,
+    on_event: Option<StreamEventCallback>,
+) -> GatewayResult<NormalizedChatResponse> {
+    let is_plain_json = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") && !lower.contains("text/event-stream")
+        });
+
+    if is_plain_json {
+        let raw = resp.text().await?;
+        let normalized = parse_openai_response(&raw, fallback_model)?;
+        emit_normalized_fallback_events(&normalized, on_event.as_ref());
+        return Ok(normalized);
+    }
+
+    let mut parser = SseParser::new();
+    let mut state = OpenAiStreamState::new(fallback_model);
+
+    while let Some(chunk) = resp.chunk().await? {
+        for event in parser.push_bytes(&chunk) {
+            state.process_sse_data(&event.data, on_event.as_ref())?;
+        }
+    }
+    for event in parser.finish() {
+        state.process_sse_data(&event.data, on_event.as_ref())?;
+    }
+
+    Ok(state.finalize(on_event.as_ref()))
+}
+
+pub fn build_openai_payload(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    max_output_tokens: Option<u64>,
+    temperature: Option<f32>,
+    stream: bool,
+) -> Value {
+    let mut pending_tool_calls: VecDeque<(String, String)> = VecDeque::new();
+    let mut openai_messages: Vec<Value> = Vec::with_capacity(messages.len());
+
+    for (idx, m) in messages.iter().enumerate() {
+        let role = match m.role {
+            MessageRole::System => "system",
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::Tool => "tool",
+        };
+        let content_val = if m.images.is_empty() {
+            Value::String(m.content.clone())
+        } else {
+            let mut parts = Vec::with_capacity(m.images.len() + 1);
+            if !m.content.is_empty() {
+                parts.push(json!({ "type": "text", "text": m.content }));
+            }
+            for img in &m.images {
+                let trimmed = img.trim();
+                let url = if trimmed.starts_with("data:")
+                    || trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                {
+                    trimmed.to_string()
+                } else {
+                    let (mime, b64) = detect_image_media_type(trimmed);
+                    format!("data:{mime};base64,{b64}")
+                };
+                parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            Value::Array(parts)
+        };
+
+        let mut obj = json!({
+            "role": role,
+            "content": content_val,
+        });
+        if !m.tool_calls.is_empty() {
+            pending_tool_calls.clear();
+            let tcs: Vec<Value> = m
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(tc_idx, tc)| {
+                    let id = tc
+                        .id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("call_{idx}_{tc_idx}"));
+                    pending_tool_calls.push_back((id.clone(), tc.name.clone()));
+                    let args_str = match &tc.arguments {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": args_str,
+                        }
+                    })
+                })
+                .collect();
+            obj["tool_calls"] = Value::Array(tcs);
+        }
+        if m.role == MessageRole::Tool {
+            let explicit_id = m
+                .tool_call_id
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+            let tc_id = if let Some(id) = explicit_id {
+                if let Some(pos) = pending_tool_calls.iter().position(|(pid, _)| pid == &id) {
+                    let _ = pending_tool_calls.remove(pos);
+                }
+                id
+            } else if let Some(ref tn) = m.tool_name
+                && !tn.trim().is_empty()
+                && let Some(pos) = pending_tool_calls
+                    .iter()
+                    .position(|(_, pname)| pname == tn)
+            {
+                pending_tool_calls
+                    .remove(pos)
+                    .map(|(pid, _)| pid)
+                    .unwrap_or_else(|| format!("call_{idx}"))
+            } else if let Some((pid, _)) = pending_tool_calls.pop_front() {
+                pid
+            } else {
+                format!("call_{idx}")
+            };
+            obj["tool_call_id"] = Value::String(tc_id);
+            if let Some(ref tn) = m.tool_name
+                && !tn.is_empty()
+            {
+                obj["name"] = Value::String(tn.clone());
+            }
+        }
+        openai_messages.push(obj);
+    }
+
+    let openai_tools: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            let mut fn_obj = serde_json::Map::new();
+            fn_obj.insert("name".to_string(), Value::String(t.name.clone()));
+            let desc = t.description.trim();
+            if !desc.is_empty() {
+                fn_obj.insert("description".to_string(), Value::String(desc.to_string()));
+            }
+            if !t.input_schema.is_null() {
+                fn_obj.insert(
+                    "parameters".to_string(),
+                    compact_json_schema(&t.input_schema),
+                );
+            }
+            json!({
+                "type": "function",
+                "function": Value::Object(fn_obj),
+            })
+        })
+        .collect();
+
+    let mut body = json!({
+        "model": model,
+        "messages": openai_messages,
+        "stream": stream,
+    });
+    if stream {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    if !openai_tools.is_empty() {
+        body["tools"] = Value::Array(openai_tools);
+    }
+    if let Some(max_tokens) = max_output_tokens.filter(|&n| n > 0) {
+        if uses_max_completion_tokens(model) {
+            body["max_completion_tokens"] = json!(max_tokens);
+        } else {
+            body["max_tokens"] = json!(max_tokens);
+        }
+    }
+    if let Some(temp) = temperature {
+        body["temperature"] = json!(temp);
+    }
+    body
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawResponse {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<OpenAiRawChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiRawUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawChoice {
+    message: OpenAiRawMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiRawMessage {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiRawToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawToolCall {
+    #[serde(default)]
+    id: Option<String>,
+    function: OpenAiRawFunction,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiRawFunction {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenAiRawUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct OpenAiPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+impl OpenAiRawUsage {
+    fn to_stats(&self) -> UsageStats {
+        UsageStats {
+            prompt_tokens: self.prompt_tokens.unwrap_or(0),
+            completion_tokens: self.completion_tokens.unwrap_or(0),
+            cache_read_tokens: self
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+            cache_write_tokens: 0,
+        }
+    }
+}
+
+pub fn parse_openai_response(
+    raw_json: &str,
+    fallback_model: &str,
+) -> GatewayResult<NormalizedChatResponse> {
+    let parsed: OpenAiRawResponse = serde_json::from_str(raw_json)?;
+    let model = parsed
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| fallback_model.to_string());
+
+    let choice = parsed.choices.into_iter().next();
+    let (msg, finish_reason) = match choice {
+        Some(c) => (c.message, c.finish_reason),
+        None => (OpenAiRawMessage::default(), None),
+    };
+
+    let mut tool_calls = Vec::with_capacity(msg.tool_calls.len());
+    for tc in msg.tool_calls {
+        tool_calls.push(ToolCall {
+            id: tc.id,
+            name: tc.function.name,
+            arguments: normalize_tool_arguments(tc.function.arguments),
+        });
+    }
+
+    let mut content = msg.content.unwrap_or_default();
+    if tool_calls.is_empty() {
+        let (stripped, inline_tcs) = extract_inline_tool_calls(&content);
+        if !inline_tcs.is_empty() {
+            content = stripped;
+            tool_calls = inline_tcs;
+        }
+    }
+    let mut primary_reasoning = msg.reasoning_content.unwrap_or_default();
+    if let Some(t) = msg.thinking
+        && !t.is_empty()
+    {
+        if !primary_reasoning.is_empty() {
+            primary_reasoning.push('\n');
+        }
+        primary_reasoning.push_str(&t);
+    }
+    let secondary_reasoning = msg.reasoning.unwrap_or_default();
+    agent_llm::recover_tool_calls_from_reasoning(
+        &mut tool_calls,
+        &content,
+        &primary_reasoning,
+        &secondary_reasoning,
+    );
+
+    let usage = parsed.usage.unwrap_or_default().to_stats();
+
+    Ok(NormalizedChatResponse {
+        content,
+        tool_calls,
+        usage,
+        finish_reason,
+        model,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChunk {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<OpenAiStreamChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiRawUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChoice {
+    #[serde(default)]
+    delta: Option<OpenAiStreamDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiStreamToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamToolCallDelta {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<OpenAiStreamFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct ToolCallAccumulator {
+    id: Option<String>,
+    name: String,
+    arguments_buf: String,
+}
+
+struct OpenAiStreamState {
+    model: String,
+    content: String,
+    thinking: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, ToolCallAccumulator>,
+    usage: UsageStats,
+    finish_reason: Option<String>,
+    done_emitted: bool,
+}
+
+impl OpenAiStreamState {
+    fn new(fallback_model: &str) -> Self {
+        Self {
+            model: fallback_model.to_string(),
+            content: String::new(),
+            thinking: String::new(),
+            reasoning: String::new(),
+            tool_calls: BTreeMap::new(),
+            usage: UsageStats::default(),
+            finish_reason: None,
+            done_emitted: false,
+        }
+    }
+
+    fn process_sse_data(
+        &mut self,
+        data: &str,
+        on_event: Option<&StreamEventCallback>,
+    ) -> GatewayResult<()> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            self.emit_done_once(on_event);
+            return Ok(());
+        }
+
+        let chunk: OpenAiStreamChunk = serde_json::from_str(trimmed)?;
+        if let Some(m) = chunk.model
+            && !m.trim().is_empty()
+        {
+            self.model = m;
+        }
+
+        if let Some(choice) = chunk.choices.into_iter().next() {
+            if let Some(reason) = choice.finish_reason
+                && !reason.is_empty()
+            {
+                self.finish_reason = Some(reason);
+            }
+            if let Some(delta) = choice.delta {
+                if let Some(text) = delta.content
+                    && !text.is_empty()
+                {
+                    self.content.push_str(&text);
+                    if let Some(cb) = on_event {
+                        cb(StreamEvent::TextDelta(text));
+                    }
+                }
+                if let Some(rc) = delta.reasoning_content
+                    && !rc.is_empty()
+                {
+                    self.thinking.push_str(&rc);
+                }
+                if let Some(t) = delta.thinking
+                    && !t.is_empty()
+                {
+                    self.thinking.push_str(&t);
+                }
+                if let Some(r) = delta.reasoning
+                    && !r.is_empty()
+                {
+                    self.reasoning.push_str(&r);
+                }
+                for tc in delta.tool_calls {
+                    let index = tc.index.unwrap_or(0);
+                    let entry = self.tool_calls.entry(index).or_default();
+                    if let Some(ref id) = tc.id
+                        && !id.is_empty()
+                    {
+                        entry.id = Some(id.clone());
+                    }
+                    let mut name_delta = None;
+                    let mut args_delta = String::new();
+                    if let Some(fn_delta) = tc.function {
+                        if let Some(name) = fn_delta.name
+                            && !name.is_empty()
+                        {
+                            entry.name.push_str(&name);
+                            name_delta = Some(name);
+                        }
+                        if let Some(args) = fn_delta.arguments
+                            && !args.is_empty()
+                        {
+                            entry.arguments_buf.push_str(&args);
+                            args_delta = args;
+                        }
+                    }
+                    if let Some(cb) = on_event {
+                        cb(StreamEvent::ToolCallDelta {
+                            index,
+                            id: tc.id,
+                            name: name_delta,
+                            arguments_delta: args_delta,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(raw_usage) = chunk.usage {
+            let stats = raw_usage.to_stats();
+            self.usage = stats;
+            if let Some(cb) = on_event {
+                cb(StreamEvent::Usage(stats));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn emit_done_once(&mut self, on_event: Option<&StreamEventCallback>) {
+        if !self.done_emitted {
+            self.done_emitted = true;
+            if let Some(cb) = on_event {
+                cb(StreamEvent::Done {
+                    finish_reason: self.finish_reason.clone(),
+                });
+            }
+        }
+    }
+
+    fn finalize(mut self, on_event: Option<&StreamEventCallback>) -> NormalizedChatResponse {
+        self.emit_done_once(on_event);
+        let mut tool_calls: Vec<ToolCall> = self
+            .tool_calls
+            .into_values()
+            .filter(|acc| !acc.name.is_empty())
+            .map(|acc| ToolCall {
+                id: acc.id,
+                name: acc.name,
+                arguments: normalize_tool_arguments(Value::String(acc.arguments_buf)),
+            })
+            .collect();
+
+        let mut content = self.content;
+        if tool_calls.is_empty() {
+            let (stripped, inline_tcs) = extract_inline_tool_calls(&content);
+            if !inline_tcs.is_empty() {
+                content = stripped;
+                tool_calls = inline_tcs;
+            }
+        }
+        agent_llm::recover_tool_calls_from_reasoning(
+            &mut tool_calls,
+            &content,
+            &self.thinking,
+            &self.reasoning,
+        );
+
+        NormalizedChatResponse {
+            content,
+            tool_calls,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+            model: self.model,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn builds_openai_payload_with_multimodal_tools_and_completion_tokens() {
+        let msgs = vec![
+            Message::system("You are helpful"),
+            Message::user_with_images("Check image", vec!["iVBORw0KGgo".to_string()]),
+        ];
+        let tools = vec![agent_types::ToolSpec {
+            name: "grid__read".to_string(),
+            description: "Read sheet".to_string(),
+            input_schema: json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": { "range": { "type": "string" } }
+            }),
+        }];
+
+        let payload = build_openai_payload("o3-mini", &msgs, &tools, Some(2048), Some(0.2), true);
+        assert_eq!(payload["max_completion_tokens"], 2048);
+        assert!(payload.get("max_tokens").is_none());
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["stream_options"]["include_usage"], true);
+        assert_eq!(
+            payload["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo"
+        );
+        assert!(payload["tools"][0]["function"]["parameters"].get("$schema").is_none());
+    }
+
+    #[tokio::test]
+    async fn streams_split_sse_chunks_with_tool_calls_and_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n"
+            );
+            sock.write_all(sse.as_bytes()).await.unwrap();
+
+            let chunks = [
+                "data: {\"model\":\"gpt-4o-mini\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"grid__read\",\"arguments\":\"{\\\"range\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"A1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
+                "data: [DONE]\n\n",
+            ];
+            for ch in chunks {
+                let frame = format!("{:X}\r\n{}\r\n", ch.len(), ch);
+                sock.write_all(frame.as_bytes()).await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let mut cfg = GatewayProviderConfig::new(
+            "openai-test",
+            ProviderKind::OpenAiCompatible,
+            format!("http://{addr}"),
+            "gpt-4o-mini",
+        );
+        cfg.api_key = Some("sk-test".to_string());
+        let provider = OpenAiGatewayProvider::from_config(cfg, RetryPolicy::default()).unwrap();
+
+        let events: Arc<Mutex<Vec<StreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let cb: StreamEventCallback = Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        });
+
+        let resp = provider
+            .chat_stream_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: Vec::new(),
+                },
+                &GatewayRequestOptions::default(),
+                Some(cb),
+            )
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(resp.content, "Hi ");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "grid__read");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"range": "A1"}));
+        assert_eq!(resp.usage.prompt_tokens, 100);
+        assert_eq!(resp.usage.completion_tokens, 25);
+        assert_eq!(resp.usage.cache_read_tokens, 40);
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+
+        let recorded = events.lock().unwrap();
+        assert!(recorded.iter().any(|e| matches!(e, StreamEvent::TextDelta(s) if s == "Hi ")));
+        assert!(recorded.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn openai_payload_matches_synthesized_tool_call_ids_and_recovers_reasoning_calls() {
+        let msgs = vec![
+            Message::user("Inspect workspace"),
+            Message {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: None,
+                        name: "tool_a".to_string(),
+                        arguments: json!({}),
+                    },
+                    ToolCall {
+                        id: None,
+                        name: "tool_b".to_string(),
+                        arguments: json!({}),
+                    },
+                ],
+                tool_name: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            Message::tool_result("tool_a", None, "ok_a"),
+            Message::tool_result("tool_b", None, "ok_b"),
+        ];
+
+        let payload = build_openai_payload("gpt-4o", &msgs, &[], None, None, false);
+        assert_eq!(
+            payload["messages"][2]["tool_call_id"],
+            payload["messages"][1]["tool_calls"][0]["id"]
+        );
+        assert_eq!(
+            payload["messages"][3]["tool_call_id"],
+            payload["messages"][1]["tool_calls"][1]["id"]
+        );
+
+        let non_stream_raw = r#"{
+            "model": "deepseek-r1",
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "Calling tool now <tool_call>{\"name\":\"photo__doc_new\",\"arguments\":{\"width\":1920}}</tool_call>"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+        }"#;
+        let parsed = parse_openai_response(non_stream_raw, "deepseek-r1").unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "photo__doc_new");
+        assert_eq!(parsed.tool_calls[0].arguments["width"], 1920);
+
+        let mut stream_state = OpenAiStreamState::new("deepseek-r1");
+        stream_state
+            .process_sse_data(
+                r#"{"choices":[{"delta":{"reasoning_content":"Think... <tool_call>{\"name\":\"file__list_dir\","}}]}"#,
+                None,
+            )
+            .unwrap();
+        stream_state
+            .process_sse_data(
+                r#"{"choices":[{"delta":{"reasoning_content":"\"arguments\":{\"path\":\".\"}}</tool_call>"},"finish_reason":"stop"}]}"#,
+                None,
+            )
+            .unwrap();
+        let streamed = stream_state.finalize(None);
+        assert_eq!(streamed.tool_calls.len(), 1);
+        assert_eq!(streamed.tool_calls[0].name, "file__list_dir");
+        assert_eq!(streamed.tool_calls[0].arguments["path"], ".");
+    }
+
+    #[test]
+    fn builds_and_parses_openai_embeddings_payload_and_response() {
+        let inputs = vec!["hello world".to_string(), "xin chào".to_string()];
+        let payload = build_openai_embeddings_payload("text-embedding-3-small", &inputs, Some(384));
+        assert_eq!(payload["model"], "text-embedding-3-small");
+        assert_eq!(payload["input"], json!(["hello world", "xin chào"]));
+        assert_eq!(payload["encoding_format"], "float");
+        assert_eq!(payload["dimensions"], 384);
+
+        let payload_no_dim =
+            build_openai_embeddings_payload("text-embedding-3-small", &inputs, None);
+        assert!(payload_no_dim.get("dimensions").is_none());
+
+        // Out-of-order indices should be sorted and L2-normalized
+        let raw = r#"{
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [
+                {"object": "embedding", "index": 1, "embedding": [0.0, 3.0, 4.0]},
+                {"object": "embedding", "index": 0, "embedding": [3.0, 4.0, 0.0]}
+            ],
+            "usage": {"prompt_tokens": 12, "total_tokens": 12}
+        }"#;
+        let parsed =
+            parse_openai_embeddings_response(raw, "text-embedding-3-small", 2).unwrap();
+        assert_eq!(parsed.dim, 3);
+        assert_eq!(parsed.model, "text-embedding-3-small");
+        assert_eq!(parsed.usage.prompt_tokens, 12);
+        assert_eq!(parsed.embeddings.len(), 2);
+        assert!((parsed.embeddings[0][0] - 0.6).abs() < 1e-5);
+        assert!((parsed.embeddings[0][1] - 0.8).abs() < 1e-5);
+        assert!((parsed.embeddings[1][1] - 0.6).abs() < 1e-5);
+        assert!((parsed.embeddings[1][2] - 0.8).abs() < 1e-5);
+
+        let cfg = GatewayProviderConfig::new(
+            "oa",
+            ProviderKind::OpenAiCompatible,
+            "https://api.openai.com",
+            "text-embedding-3-small",
+        );
+        let provider = OpenAiGatewayProvider::from_config(cfg, RetryPolicy::default()).unwrap();
+        assert_eq!(
+            provider.embeddings_endpoint_url(),
+            "https://api.openai.com/v1/embeddings"
+        );
+    }
+}

@@ -74,8 +74,9 @@ async fn supervisor_lists_tools_calls_and_restarts_after_crash() {
     let sup = McpSupervisor::new(servers, Duration::from_secs(10), 40);
 
     let tools = sup.list_active_tools(&["pdf".to_string()]).await.unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "pdf__extract_tables");
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().any(|t| t.name == "pdf__extract_tables"));
+    assert!(tools.iter().any(|t| t.name == "pdf__redact_region"));
 
     // First call crashes child via MOCK_CRASH_ONCE=1, Supervisor restarts and succeeds!
     let res = sup
@@ -90,6 +91,11 @@ async fn supervisor_lists_tools_calls_and_restarts_after_crash() {
     assert!(crash_marker.exists(), "mock should have crashed once");
     let structured = res.structured.unwrap();
     assert_eq!(structured["rows"].as_array().unwrap().len(), 2);
+
+    let health = sup.health_check("pdf").await.unwrap();
+    assert!(health.alive);
+    assert_eq!(health.ping_ok, Some(true));
+    assert_eq!(health.restart_count, 1);
 
     sup.shutdown_all().await;
 }
@@ -163,6 +169,74 @@ async fn supervisor_does_not_auto_retry_non_idempotent_tool_and_uses_tools_cache
         .await
         .unwrap();
     assert!(!ok.is_error);
+
+    sup.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dry_run_mock_validates_schema_and_never_touches_disk() {
+    let bin = mock_craft_bin();
+    let tmp = TempDir::new().unwrap();
+    let out_file = tmp.path().join("should_not_exist.md");
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "word".to_string(),
+        McpServerConfig::stdio(
+            bin.to_string_lossy().to_string(),
+            vec![
+                "--app".to_string(),
+                "word".to_string(),
+                "--dry-run".to_string(),
+            ],
+        ),
+    );
+
+    let sup = McpSupervisor::new(servers, Duration::from_secs(10), 40);
+
+    // Ephemeral listing leaves no running server behind
+    let ephem_tools = sup
+        .list_tools_ephemeral("word", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(ephem_tools.iter().any(|t| t.name == "insert_table"));
+    assert!(ephem_tools.iter().any(|t| t.name == "export_pdf"));
+    assert!(sup.running_servers().await.is_empty());
+
+    // Valid dry-run call succeeds without writing output file
+    let ok = sup
+        .call_tool(
+            "word__insert_table",
+            json!({
+                "output": out_file.to_string_lossy(),
+                "headers": ["Item", "Qty"],
+                "rows": [["Server", "2"]],
+                "alignment": "center"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!ok.is_error);
+    assert!(!out_file.exists(), "dry-run must never write files to disk");
+    let structured = ok.structured.unwrap();
+    assert_eq!(structured["dry_run"], true);
+    assert_eq!(structured["validated"], true);
+
+    // Invalid enum returns isError: true with diagnostic
+    let bad_enum = sup
+        .call_tool(
+            "word__insert_table",
+            json!({
+                "output": out_file.to_string_lossy(),
+                "headers": ["Item"],
+                "rows": [["Server"]],
+                "alignment": "diagonal"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(bad_enum.is_error);
+    assert!(bad_enum.text.contains("alignment"));
 
     sup.shutdown_all().await;
 }

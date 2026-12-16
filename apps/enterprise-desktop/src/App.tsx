@@ -1,34 +1,41 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, AppsUpdateEvent, ArtifactDto, SetupStateDto, VisionStatusDto } from "./api";
-import { confirmAction } from "./utils/dialog";
-import AgentRulesPage from "./pages/AgentRulesPage";
-import AppManager from "./pages/AppManager";
-import BusinessMcps from "./pages/BusinessMcps";
+import {
+  api,
+  AppsUpdateEvent,
+  AppStatusDto,
+  ArtifactDto,
+  SetupStateDto,
+  VisionStatusDto,
+} from "./api";
+import Sidebar, { MainTabKey } from "./components/Sidebar";
 import ControlBoard from "./pages/ControlBoard";
 import CopilotChat from "./pages/CopilotChat";
-import FlowDesigner from "./pages/FlowDesigner";
-import KnowledgePage from "./pages/KnowledgePage";
-import Settings from "./pages/Settings";
+import SettingsHub, { SettingsTabKey } from "./pages/SettingsHub";
+import { ProviderSettingsSubTab } from "./pages/Settings";
 import SetupWizard from "./pages/SetupWizard";
-import SkillsPage from "./pages/SkillsPage";
-
-type TabKey =
-  | "board"
-  | "flows"
-  | "chat"
-  | "knowledge"
-  | "rules"
-  | "skills"
-  | "business_mcps"
-  | "apps"
-  | "settings";
+import { confirmAction } from "./utils/dialog";
 
 const ACTIVE_CONV_STORAGE_KEY = "eaa_active_conversation_id";
 
+interface ToastItem {
+  id: number;
+  kind: "info" | "ok" | "error";
+  text: string;
+}
+
 export default function App() {
   const [setupState, setSetupState] = useState<SetupStateDto | null>(null);
-  const [tab, setTab] = useState<TabKey>("board");
+  const [tab, setTab] = useState<MainTabKey>("chat");
+  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
+  const [providerSettingsSubTab, setProviderSettingsSubTab] =
+    useState<ProviderSettingsSubTab | undefined>(undefined);
+  const [apps, setApps] = useState<AppStatusDto[]>([]);
+  const [launchingApp, setLaunchingApp] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastIdRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [chatJobId, setChatJobId] = useState<string | null>(() => {
@@ -54,11 +61,79 @@ export default function App() {
   const [visionStatus, setVisionStatus] = useState<VisionStatusDto | null>(null);
   const [visionBannerDismissed, setVisionBannerDismissed] = useState(false);
 
-  const loadSetup = async () => {
+  const dismissToast = useCallback((id: number) => {
+    const existingTimer = toastTimersRef.current.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const scheduleToastDismiss = useCallback(
+    (id: number, delayMs: number) => {
+      const prevTimer = toastTimersRef.current.get(id);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, delayMs);
+      toastTimersRef.current.set(id, timer);
+    },
+    [],
+  );
+
+  const pushToast = useCallback(
+    (kind: ToastItem["kind"], text: string, durationMs = 3600): number => {
+      const id = ++toastIdRef.current;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+      if (durationMs > 0) {
+        scheduleToastDismiss(id, durationMs);
+      }
+      return id;
+    },
+    [scheduleToastDismiss],
+  );
+
+  const updateToast = useCallback(
+    (id: number, kind: ToastItem["kind"], text: string, durationMs = 3800) => {
+      setToasts((prev) =>
+        prev.some((t) => t.id === id)
+          ? prev.map((t) => (t.id === id ? { ...t, kind, text } : t))
+          : [...prev.slice(-3), { id, kind, text }],
+      );
+      if (durationMs > 0) {
+        scheduleToastDismiss(id, durationMs);
+      }
+    },
+    [scheduleToastDismiss],
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
+  const refreshApps = useCallback(async () => {
+    try {
+      const list = await api.listApps();
+      setApps(list);
+    } catch {
+      // ignore non-fatal app list refresh error
+    }
+  }, []);
+
+  const loadSetup = useCallback(async () => {
     try {
       const state = await api.getSetupState();
       setSetupState(state);
       if (state.completed) {
+        void refreshApps();
         api
           .checkVisionStatus()
           .then((vs) => {
@@ -72,11 +147,11 @@ export default function App() {
     } catch (e) {
       setLoadError(String(e));
     }
-  };
+  }, [refreshApps]);
 
   useEffect(() => {
-    loadSetup();
-  }, []);
+    void loadSetup();
+  }, [loadSetup]);
 
   useEffect(() => {
     try {
@@ -101,6 +176,7 @@ export default function App() {
           text: "Đang kiểm tra cập nhật Craft Apps...",
         });
       } else if (payload.phase === "completed" && payload.summary) {
+        void refreshApps();
         const s = payload.summary;
         if (s.updated.length > 0) {
           const names = s.updated.map((u) => `${u.displayName} v${u.toVersion}`).join(", ");
@@ -133,7 +209,7 @@ export default function App() {
       active = false;
       void unlistenPromise.then((unlisten) => unlisten());
     };
-  }, []);
+  }, [refreshApps]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -149,8 +225,12 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const switchTab = async (next: TabKey) => {
-    if (next === tab) return;
+  const switchTab = async (next: MainTabKey, nextSettingsTab?: SettingsTabKey) => {
+    const targetSettingsTab = nextSettingsTab ?? settingsTab;
+    const sameMain = next === tab;
+    const sameSub = next !== "settings" || targetSettingsTab === settingsTab;
+    if (sameMain && sameSub) return;
+
     if (
       tabDirty &&
       !(await confirmAction(
@@ -161,7 +241,24 @@ export default function App() {
     }
     setTabDirty(false);
     setGlobalError(null);
+    if (nextSettingsTab) {
+      setSettingsTab(nextSettingsTab);
+    }
     setTab(next);
+  };
+
+  const handleLaunchCraftApp = async (app: AppStatusDto) => {
+    if (launchingApp === app.name) return;
+    setLaunchingApp(app.name);
+    const toastId = pushToast("info", `Đang mở ${app.displayName}...`, 0);
+    try {
+      const launchedName = await api.launchCraftApp(app.name);
+      updateToast(toastId, "ok", `Đã mở ${launchedName || app.displayName}.`, 3500);
+    } catch (e) {
+      updateToast(toastId, "error", String(e), 5500);
+    } finally {
+      setLaunchingApp(null);
+    }
   };
 
   const handlePaletteSubmit = async () => {
@@ -170,10 +267,10 @@ export default function App() {
     setPaletteBusy(true);
     setPaletteError(null);
     try {
-      const jid = await api.chatSend(text);
+      const resp = await api.sendMessage(text);
       setPaletteQuery("");
       setPaletteOpen(false);
-      setChatJobId(jid);
+      setChatJobId(resp.jobId);
       await switchTab("chat");
     } catch (e) {
       setPaletteError(String(e));
@@ -221,89 +318,19 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          Enterprise AI Agent
-          <small>v0.4.0 • User-Space</small>
-        </div>
-
-        <button
-          className={`nav-item ${tab === "board" ? "active" : ""}`}
-          onClick={() => void switchTab("board")}
-        >
-          Control Board
-        </button>
-        <button
-          className={`nav-item ${tab === "flows" ? "active" : ""}`}
-          onClick={() => void switchTab("flows")}
-        >
-          Flow Designer
-        </button>
-        <button
-          className={`nav-item ${tab === "chat" ? "active" : ""}`}
-          onClick={() => void switchTab("chat")}
-        >
-          Copilot Chat
-        </button>
-        <button
-          className={`nav-item ${tab === "knowledge" ? "active" : ""}`}
-          onClick={() => void switchTab("knowledge")}
-        >
-          Source of Knowledge
-        </button>
-        <button
-          className={`nav-item ${tab === "rules" ? "active" : ""}`}
-          onClick={() => void switchTab("rules")}
-        >
-          Quy tắc Agent
-        </button>
-        <button
-          className={`nav-item ${tab === "skills" ? "active" : ""}`}
-          onClick={() => void switchTab("skills")}
-        >
-          Kỹ năng (Skills)
-        </button>
-        <button
-          className={`nav-item ${tab === "business_mcps" ? "active" : ""}`}
-          onClick={() => void switchTab("business_mcps")}
-        >
-          Business MCPs
-        </button>
-        <button
-          className={`nav-item ${tab === "apps" ? "active" : ""}`}
-          onClick={() => void switchTab("apps")}
-        >
-          Craft Apps
-        </button>
-        <button
-          className={`nav-item ${tab === "settings" ? "active" : ""}`}
-          onClick={() => void switchTab("settings")}
-        >
-          Cài đặt
-        </button>
-
-        <div className="sidebar-footer">
-          <button
-            type="button"
-            style={{
-              width: "100%",
-              marginBottom: 8,
-              padding: "6px 8px",
-              fontSize: 12,
-              background: "rgba(255,255,255,0.08)",
-              color: "#e2e8f0",
-              borderColor: "rgba(255,255,255,0.16)",
-            }}
-            onClick={() => {
-              setPaletteError(null);
-              setPaletteOpen(true);
-            }}
-          >
-            ⚡ Lệnh nhanh (Ctrl+K)
-          </button>
-          <div>LLM: {setupState.model}</div>
-        </div>
-      </aside>
+      <Sidebar
+        activeTab={tab}
+        onSelectTab={(next) => void switchTab(next)}
+        apps={apps}
+        launchingApp={launchingApp}
+        onLaunchApp={(app) => void handleLaunchCraftApp(app)}
+        onOpenCraftAppsSettings={() => void switchTab("settings", "apps")}
+        onOpenCommandPalette={() => {
+          setPaletteError(null);
+          setPaletteOpen(true);
+        }}
+        modelName={setupState.model}
+      />
 
       <main className="main-area">
         {visionStatus && !visionStatus.effectiveVisionReady && !visionBannerDismissed && (
@@ -324,10 +351,10 @@ export default function App() {
               )}
             </div>
             <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-              {tab !== "settings" && (
+              {!(tab === "settings" && settingsTab === "general") && (
                 <button
                   className="primary"
-                  onClick={() => void switchTab("settings")}
+                  onClick={() => void switchTab("settings", "general")}
                   style={{ padding: "4px 10px", fontSize: 12 }}
                 >
                   Cấu hình Vision Model
@@ -355,9 +382,9 @@ export default function App() {
           >
             <span>{appsUpdateBanner.text}</span>
             <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-              {tab !== "apps" && (
+              {!(tab === "settings" && settingsTab === "apps") && (
                 <button
-                  onClick={() => void switchTab("apps")}
+                  onClick={() => void switchTab("settings", "apps")}
                   style={{ padding: "2px 8px", fontSize: 12 }}
                 >
                   Mở Craft Apps
@@ -394,7 +421,7 @@ export default function App() {
             initialViewMode={boardInitialView}
             initialSwarmId={selectedSwarmId}
             onViewModeChange={(mode) => setBoardInitialView(mode)}
-            onOpenSkills={() => void switchTab("skills")}
+            onOpenSkills={() => void switchTab("settings", "skills")}
             onOpenChatJob={(jobId) => {
               setChatJobId(jobId);
               void switchTab("chat");
@@ -402,37 +429,63 @@ export default function App() {
             onEditArtifactInChat={handleEditArtifactInChat}
           />
         )}
-        {tab === "flows" && (
-          <FlowDesigner
-            initialFlowId={flowIdToOpen}
-            onFlowStarted={() => void switchTab("board")}
-            onDirtyChange={setTabDirty}
-          />
-        )}
-        <div style={{ display: tab === "chat" ? "block" : "none", height: "100%" }}>
+        <div
+          style={{
+            display: tab === "chat" ? "flex" : "none",
+            flexDirection: "column",
+            flex: 1,
+            minHeight: 0,
+          }}
+        >
           <CopilotChat
             activeConversationId={chatJobId}
             onSelectConversation={(id) => setChatJobId(id)}
             onOpenFlow={(flowId) => {
               setFlowIdToOpen(flowId);
-              void switchTab("flows");
+              void switchTab("settings", "flows");
             }}
             onOpenSwarm={(swarmId) => {
               setSelectedSwarmId(swarmId);
               setBoardInitialView("swarm");
               void switchTab("board");
             }}
+            onOpenWebAccountsSettings={() => {
+              setProviderSettingsSubTab("web_accounts");
+              void switchTab("settings", "general");
+            }}
             focusedArtifactPath={focusedArtifactPath}
             onClearFocusedArtifact={() => setFocusedArtifactPath(null)}
           />
         </div>
-        {tab === "knowledge" && <KnowledgePage />}
-        {tab === "rules" && <AgentRulesPage onDirtyChange={setTabDirty} />}
-        {tab === "skills" && <SkillsPage onDirtyChange={setTabDirty} />}
-        {tab === "business_mcps" && <BusinessMcps />}
-        {tab === "apps" && <AppManager />}
-        {tab === "settings" && <Settings onSaved={loadSetup} onDirtyChange={setTabDirty} />}
+        {tab === "settings" && (
+          <SettingsHub
+            activeTab={settingsTab}
+            onTabChange={(next) => setSettingsTab(next)}
+            tabDirty={tabDirty}
+            onDirtyChange={setTabDirty}
+            onSettingsSaved={() => void loadSetup()}
+            onAppsChanged={() => void refreshApps()}
+            flowIdToOpen={flowIdToOpen}
+            onFlowStarted={() => void switchTab("board")}
+            initialProviderTab={providerSettingsSubTab}
+          />
+        )}
       </main>
+
+      {toasts.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`toast-item toast-${toast.kind}`}
+              onClick={() => dismissToast(toast.id)}
+              title="Nhấn để đóng"
+            >
+              {toast.text}
+            </div>
+          ))}
+        </div>
+      )}
 
       {paletteOpen && (
         <div className="palette-backdrop" onClick={() => !paletteBusy && setPaletteOpen(false)}>

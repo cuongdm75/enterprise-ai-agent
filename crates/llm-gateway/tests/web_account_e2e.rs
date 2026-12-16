@@ -1,0 +1,341 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use agent_llm::{ChatRequest, LlmProvider};
+use agent_types::{Message, ToolSpec};
+use async_trait::async_trait;
+use llm_gateway::{
+    GatewayError, GatewayProviderConfig, GatewayRequestOptions, LlmGateway, ProviderKind,
+    StreamEvent, StreamEventCallback, WEB_CHATGPT_MODEL_ALIAS, WEB_CLAUDE_MODEL_ALIAS,
+    WEB_GEMINI_MODEL_ALIAS, WEB_SUBSCRIPTION_COST_LABEL, WebAccountInfo, WebProviderKind,
+    WebProviderStatus, WebSessionTransport, WebStreamEvent,
+};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+struct RecordedCall {
+    provider: WebProviderKind,
+    prompt: String,
+    is_new_chat: bool,
+}
+
+struct MockWebSessionTransport {
+    scripted: Mutex<VecDeque<Vec<WebStreamEvent>>>,
+    calls: Mutex<Vec<RecordedCall>>,
+}
+
+impl MockWebSessionTransport {
+    fn new(scripted: Vec<Vec<WebStreamEvent>>) -> Self {
+        Self {
+            scripted: Mutex::new(scripted.into()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl WebSessionTransport for MockWebSessionTransport {
+    async fn send_prompt(
+        &self,
+        provider: WebProviderKind,
+        _request_id: &str,
+        prompt: &str,
+        is_new_chat: bool,
+    ) -> llm_gateway::GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+        self.calls.lock().unwrap().push(RecordedCall {
+            provider,
+            prompt: prompt.to_string(),
+            is_new_chat,
+        });
+
+        let events = self
+            .scripted
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![WebStreamEvent::Delta("default".into()), WebStreamEvent::Done]);
+
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+        WebAccountInfo {
+            provider,
+            status: WebProviderStatus::Connected,
+            display_name: Some("enterprise-user@corp.com".into()),
+            last_verified_at: Some(1_735_000_000),
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_agent_tool_loop_with_web_account_provider_and_incremental_sync() {
+    // Turn 1 streams prose + split `<eaa_tool>` with markdown code fence.
+    // Turn 2 receives tool result (`is_new_chat = false`) and returns final answer.
+    let transport = Arc::new(MockWebSessionTransport::new(vec![
+        vec![
+            WebStreamEvent::Delta("Tôi sẽ đọc báo cáo doanh thu ".into()),
+            WebStreamEvent::Delta("<eaa_".into()),
+            WebStreamEvent::Delta("tool>\n```json\n".into()),
+            WebStreamEvent::Delta(
+                r#"{"name": "grid_read_sheet", "arguments": {"path": "q4.xlsx", "sheet": "Summary"}}"#
+                    .into(),
+            ),
+            WebStreamEvent::Delta("\n```\n</eaa_".into()),
+            WebStreamEvent::Delta("tool>".into()),
+            WebStreamEvent::Done,
+        ],
+        vec![
+            WebStreamEvent::Delta("Doanh thu Q4 đạt ".into()),
+            WebStreamEvent::Delta("125 tỷ VND (+18% YoY).".into()),
+            WebStreamEvent::Done,
+        ],
+    ]));
+
+    let gateway = LlmGateway::builder()
+        .add_web_provider(WebProviderKind::ChatGptWeb, transport.clone())
+        .primary_route(WEB_CHATGPT_MODEL_ALIAS)
+        .build()
+        .unwrap();
+
+    // Dynamic router Top-K filtered toolset (5 tools)
+    let top_k_tools = vec![
+        ToolSpec {
+            name: "grid_read_sheet".into(),
+            description: "Read values from a spreadsheet sheet".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "sheet": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "word_write_docx".into(),
+            description: "Write a Word report".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        },
+    ];
+
+    let mut messages = vec![
+        Message::system("You are Enterprise AI Agent."),
+        Message::user("Tổng hợp doanh thu Q4 từ file q4.xlsx"),
+    ];
+
+    // Collect realtime streamed text deltas on Turn 1
+    let streamed_turn1 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let streamed_clone = streamed_turn1.clone();
+    let cb: StreamEventCallback = Arc::new(move |ev| {
+        if let StreamEvent::TextDelta(t) = ev {
+            streamed_clone.lock().unwrap().push(t);
+        }
+    });
+
+    let turn1 = gateway
+        .chat_stream_gateway(
+            ChatRequest {
+                messages: messages.clone(),
+                tools: top_k_tools.clone(),
+            },
+            GatewayRequestOptions::default(),
+            Some(cb),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(turn1.provider_kind, ProviderKind::WebAccount);
+    assert_eq!(turn1.model, WEB_CHATGPT_MODEL_ALIAS);
+    assert_eq!(turn1.cost_usd, 0.0);
+    assert_eq!(
+        turn1.cost_label.as_deref(),
+        Some(WEB_SUBSCRIPTION_COST_LABEL)
+    );
+    assert!(turn1.usage.prompt_tokens > 0);
+    assert!(turn1.usage.completion_tokens > 0);
+    assert_eq!(turn1.response.tool_calls.len(), 1);
+    assert_eq!(turn1.response.tool_calls[0].name, "grid_read_sheet");
+    assert_eq!(
+        turn1.response.tool_calls[0].arguments,
+        json!({"path": "q4.xlsx", "sheet": "Summary"})
+    );
+    assert!(
+        turn1.response.tool_calls[0]
+            .id
+            .as_deref()
+            .unwrap()
+            .starts_with("call_web_")
+    );
+    let streamed_text: String = streamed_turn1.lock().unwrap().concat();
+    assert_eq!(streamed_text, "Tôi sẽ đọc báo cáo doanh thu ");
+    assert!(!streamed_text.contains("<eaa_tool>"));
+
+    // Simulate local tool execution & append assistant + tool result to history
+    let tool_call = turn1.response.tool_calls[0].clone();
+    messages.push(Message::assistant(
+        turn1.response.content.clone(),
+        turn1.response.tool_calls.clone(),
+    ));
+    messages.push(Message::tool_result(
+        &tool_call.name,
+        tool_call.id.clone(),
+        r#"{"revenue_vnd": "125B", "yoy_growth": "+18%"}"#,
+    ));
+
+    // Turn 2: WebAccountProvider detects prefix extension -> sends ONLY tool result with is_new_chat = false
+    let turn2 = gateway
+        .chat_gateway(
+            ChatRequest {
+                messages,
+                tools: top_k_tools,
+            },
+            GatewayRequestOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        turn2.response.content,
+        "Doanh thu Q4 đạt 125 tỷ VND (+18% YoY)."
+    );
+    assert!(turn2.response.tool_calls.is_empty());
+    assert_eq!(turn2.cost_usd, 0.0);
+    assert_eq!(
+        turn2.cost_label.as_deref(),
+        Some(WEB_SUBSCRIPTION_COST_LABEL)
+    );
+
+    let recorded = transport.calls();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].provider, WebProviderKind::ChatGptWeb);
+    assert!(recorded[0].is_new_chat, "Turn 1 must start a new web chat");
+    assert!(recorded[0].prompt.contains("grid_read_sheet"));
+    assert_eq!(recorded[1].provider, WebProviderKind::ChatGptWeb);
+    assert!(
+        !recorded[1].is_new_chat,
+        "Turn 2 tool result must reuse active chat (is_new_chat = false)"
+    );
+    assert!(recorded[1].prompt.contains("<eaa_tool_result"));
+    assert!(recorded[1].prompt.contains("125B"));
+
+    // Verify usage ledger recorded $0.0 + Web Subscription label
+    let ledger = gateway.ledger().snapshot();
+    assert_eq!(ledger.successful_calls, 2);
+    assert_eq!(ledger.total_cost_usd, 0.0);
+    assert!(
+        ledger
+            .recent_records
+            .iter()
+            .all(|r| r.cost_label.as_deref() == Some(WEB_SUBSCRIPTION_COST_LABEL))
+    );
+}
+
+#[tokio::test]
+async fn rate_limited_and_auth_required_trigger_automatic_fallback() {
+    // Primary (ChatGPT Web) -> RateLimited
+    // Fallback 1 (Claude Web) -> AuthRequired
+    // Fallback 2 (Gemini Web) -> Success
+    let transport = Arc::new(MockWebSessionTransport::new(vec![
+        vec![WebStreamEvent::RateLimited {
+            retry_after_secs: Some(30),
+        }],
+        vec![WebStreamEvent::AuthRequired],
+        vec![
+            WebStreamEvent::Delta("Answered by Gemini Web fallback".into()),
+            WebStreamEvent::Done,
+        ],
+    ]));
+
+    let gateway = LlmGateway::builder()
+        .web_transport(transport.clone())
+        .add_provider(GatewayProviderConfig::new(
+            WEB_CHATGPT_MODEL_ALIAS,
+            ProviderKind::WebAccount,
+            "",
+            WEB_CHATGPT_MODEL_ALIAS,
+        ))
+        .add_provider(GatewayProviderConfig::new(
+            WEB_CLAUDE_MODEL_ALIAS,
+            ProviderKind::WebAccount,
+            "",
+            WEB_CLAUDE_MODEL_ALIAS,
+        ))
+        .add_provider(GatewayProviderConfig::new(
+            WEB_GEMINI_MODEL_ALIAS,
+            ProviderKind::WebAccount,
+            "",
+            WEB_GEMINI_MODEL_ALIAS,
+        ))
+        .primary_route(WEB_CHATGPT_MODEL_ALIAS)
+        .fallback_routes(vec![
+            WEB_CLAUDE_MODEL_ALIAS.to_string(),
+            WEB_GEMINI_MODEL_ALIAS.to_string(),
+        ])
+        .build()
+        .unwrap();
+
+    let resp = gateway
+        .chat_gateway(
+            ChatRequest {
+                messages: vec![Message::user("Hello fallback chain")],
+                tools: vec![],
+            },
+            GatewayRequestOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.provider_id, WEB_GEMINI_MODEL_ALIAS);
+    assert_eq!(resp.model, WEB_GEMINI_MODEL_ALIAS);
+    assert_eq!(resp.response.content, "Answered by Gemini Web fallback");
+    assert!(resp.fallback_used);
+    assert_eq!(resp.attempts, 3);
+    assert_eq!(resp.cost_usd, 0.0);
+
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].provider, WebProviderKind::ChatGptWeb);
+    assert_eq!(calls[1].provider, WebProviderKind::ClaudeWeb);
+    assert_eq!(calls[2].provider, WebProviderKind::GeminiWeb);
+}
+
+#[tokio::test]
+async fn standalone_auth_required_without_fallback_returns_authentication_required_error() {
+    let transport = Arc::new(MockWebSessionTransport::new(vec![vec![
+        WebStreamEvent::AuthRequired,
+    ]]));
+    let gateway = LlmGateway::builder()
+        .add_web_provider(WebProviderKind::ClaudeWeb, transport)
+        .primary_route(WEB_CLAUDE_MODEL_ALIAS)
+        .build()
+        .unwrap();
+
+    let err = gateway
+        .chat_gateway(
+            ChatRequest {
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+            },
+            GatewayRequestOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GatewayError::AuthenticationRequired { .. }));
+
+    // Also verify LlmProvider trait works cleanly on gateway with web provider
+    assert_eq!(gateway.model_name(), WEB_CLAUDE_MODEL_ALIAS);
+}

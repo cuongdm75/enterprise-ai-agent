@@ -284,11 +284,18 @@ impl HttpMcpClient {
         };
 
         if let Some(err) = rpc_val.get("error") {
-            let msg = err
+            let code = err.get("code").and_then(|c| c.as_i64());
+            let raw_msg = err
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("unknown json-rpc error")
-                .to_string();
+                .unwrap_or("unknown json-rpc error");
+            let msg = if code == Some(-32601)
+                && !raw_msg.to_ascii_lowercase().contains("method not found")
+            {
+                format!("method not found (-32601): {raw_msg}")
+            } else {
+                raw_msg.to_string()
+            };
             return Err(McpError::Protocol(msg));
         }
 
@@ -383,11 +390,18 @@ async fn dispatch_complete_sse_events(buf: &mut String, pending: &HttpPendingMap
         };
         if let Some(tx) = pending.lock().await.remove(&id) {
             if let Some(err) = val.get("error") {
-                let msg = err
+                let code = err.get("code").and_then(|c| c.as_i64());
+                let raw_msg = err
                     .get("message")
                     .and_then(|m| m.as_str())
-                    .unwrap_or("unknown json-rpc error")
-                    .to_string();
+                    .unwrap_or("unknown json-rpc error");
+                let msg = if code == Some(-32601)
+                    && !raw_msg.to_ascii_lowercase().contains("method not found")
+                {
+                    format!("method not found (-32601): {raw_msg}")
+                } else {
+                    raw_msg.to_string()
+                };
                 let _ = tx.send(Err(McpError::Protocol(msg)));
             } else {
                 let result = val.get("result").cloned().unwrap_or(Value::Null);
@@ -478,6 +492,11 @@ impl McpTransport for HttpMcpClient {
 
     async fn server_instructions(&self) -> Option<String> {
         self.instructions.clone()
+    }
+
+    async fn ping(&self) -> Result<()> {
+        let _ = self.request("ping", json!({})).await?;
+        Ok(())
     }
 
     async fn is_alive(&self) -> bool {

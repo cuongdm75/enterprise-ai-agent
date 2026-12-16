@@ -5,8 +5,10 @@ export interface ArtCraftAppInfo {
   id: string;
   displayName: string;
   cliBinary: string;
-  category: "office" | "engineering" | "creative";
+  category: "office" | "engineering" | "creative" | "utility" | "communication";
   extensions: string[];
+  subtitle?: string;
+  mcpCapable?: boolean;
 }
 
 export const ARTCRAFT_APPS: ArtCraftAppInfo[] = [
@@ -22,6 +24,8 @@ export const ARTCRAFT_APPS: ArtCraftAppInfo[] = [
   { id: "vector", displayName: "VectorCraft", cliBinary: "vectorcraft-cli", category: "creative", extensions: ["svg", "ai", "eps"] },
   { id: "fig", displayName: "FigCraft", cliBinary: "figcraft-cli", category: "creative", extensions: ["fig", "figcraft"] },
   { id: "film", displayName: "FilmCraft", cliBinary: "filmcraft-cli", category: "creative", extensions: ["srt", "vtt", "mp4", "mov"] },
+  { id: "skylark", displayName: "Skylark", cliBinary: "Skylark.exe", category: "utility", extensions: [], subtitle: "GPUI File Explorer & Multi-Cloud Sync (Arke + DriveCraft)", mcpCapable: false },
+  { id: "zalo", displayName: "Zalo Lite", cliBinary: "ctdozlite", category: "communication", extensions: [], subtitle: "Zalo PC Native Client • MCP (--mcp)", mcpCapable: true },
 ];
 
 export function classifyArtifactPath(filePath: string): {

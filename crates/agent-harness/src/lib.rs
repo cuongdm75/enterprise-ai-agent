@@ -1,10 +1,17 @@
 pub mod app_guides;
 pub mod builtin;
 pub mod context;
+pub mod doc_tools;
 pub mod domain_verifier;
+pub mod friction;
 pub mod guard;
+pub mod handoff;
+pub mod hybrid_dispatch;
+pub mod image_tools;
 pub mod loop_detector;
 pub mod policy;
+pub mod research_tools;
+pub use research_tools::ResearchToolExecutor;
 pub mod skills;
 pub mod swarm;
 pub mod toolset;
@@ -12,20 +19,23 @@ pub mod trace;
 pub mod verifier;
 pub mod visual_verifier;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use agent_knowledge::KnowledgeStore;
 use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider};
-use agent_mcp::{McpCallResult, McpError, McpImageContent, McpSupervisor};
-use agent_storage::{Storage, StorageError, normalize_absolute_path};
+use agent_mcp::{McpCallResult, McpError, McpImageContent, McpSupervisor, McpToolAnnotations};
+use agent_storage::{
+    ExecutionPlan, NewChatLogEntry, NewTaskCheckpoint, Storage, StorageError,
+    normalize_absolute_path,
+};
 use agent_types::{
     AgentRule, AppConfig, Approval, ApprovalDecision, DataPaths, FlowDefinition, HarnessConfig,
-    Job, JobStatus, LlmModelProfile, Message, MessageRole, PermissionTier, SkillDocument, Step,
-    ToolCall, ToolSpec,
+    HitlLevel, Job, JobStatus, LlmModelProfile, Message, MessageRole, PermissionTier,
+    SkillDocument, Step, ToolCall, ToolSpec,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -52,6 +62,8 @@ pub enum HarnessError {
     Llm(#[from] LlmError),
     #[error("mcp error: {0}")]
     Mcp(#[from] McpError),
+    #[error("router error: {0}")]
+    Router(#[from] mcp_router::RouterError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -295,12 +307,18 @@ pub struct Harness {
     model_pool: Option<Arc<ModelPool>>,
     paths: DataPaths,
     config: HarnessConfig,
+    hitl_level: HitlLevel,
     global_tool_tiers: std::collections::BTreeMap<String, PermissionTier>,
     business_servers: BTreeSet<String>,
     allow_external_read: bool,
     allowed_read_dirs: Vec<PathBuf>,
     user_rules: Vec<AgentRule>,
     active_skills: Vec<SkillDocument>,
+    tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
+    subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
+    embedder: Option<Arc<dyn mcp_router::Embedder>>,
+    hybrid_executor: hybrid_dispatch::HybridExecutor,
+    research_executor: Option<Arc<dyn research_tools::ResearchToolExecutor>>,
 }
 
 impl Harness {
@@ -334,13 +352,32 @@ impl Harness {
             model_pool: None,
             paths,
             config: app_config.harness.clone(),
+            hitl_level: app_config.policy.hitl_level,
             global_tool_tiers: app_config.policy.tool_tiers.clone(),
             business_servers,
             allow_external_read: app_config.policy.allow_external_read,
             allowed_read_dirs,
             user_rules: Vec::new(),
             active_skills: Vec::new(),
+            tool_registry: None,
+            subtool_index: None,
+            embedder: None,
+            hybrid_executor: hybrid_dispatch::HybridExecutor::default(),
+            research_executor: None,
         }
+    }
+
+    pub fn with_research_executor(
+        mut self,
+        executor: Arc<dyn research_tools::ResearchToolExecutor>,
+    ) -> Self {
+        self.research_executor = Some(executor);
+        self
+    }
+
+    pub fn with_file_lock_handoff(mut self, handoff: Arc<agent_mcp::FileLockHandoff>) -> Self {
+        self.hybrid_executor = hybrid_dispatch::HybridExecutor::new(handoff);
+        self
     }
 
     pub fn with_vision_llm(mut self, vision_llm: Option<Arc<dyn LlmProvider>>) -> Self {
@@ -360,6 +397,27 @@ impl Harness {
 
     pub fn with_active_skills(mut self, skills: Vec<SkillDocument>) -> Self {
         self.active_skills = skills;
+        self
+    }
+
+    pub fn with_tool_registry(
+        mut self,
+        registry: Arc<RwLock<mcp_router::ToolRegistry>>,
+    ) -> Self {
+        self.tool_registry = Some(registry);
+        self
+    }
+
+    pub fn with_subtool_index(
+        mut self,
+        index: Arc<RwLock<mcp_router::SubtoolIndex>>,
+    ) -> Self {
+        self.subtool_index = Some(index);
+        self
+    }
+
+    pub fn with_embedder(mut self, embedder: Arc<dyn mcp_router::Embedder>) -> Self {
+        self.embedder = Some(embedder);
         self
     }
 
@@ -506,106 +564,443 @@ impl Harness {
         let flow_tiers = flow.map(|f| f.tool_tiers.clone()).unwrap_or_default();
 
         let servers: Vec<String> = serde_json::from_str(&job.active_servers_json)?;
-        let has_board = servers.iter().any(|s| s == "board");
+        let has_board = servers.iter().any(|s| s.eq_ignore_ascii_case("board"));
+        let has_builtin_marker = servers.iter().any(|s| s.eq_ignore_ascii_case("builtin"));
+        let has_research_marker = servers.iter().any(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            lower == "research" || lower == "research.web"
+        });
         let mcp_servers: Vec<String> = servers
             .iter()
-            .filter(|s| s.as_str() != "board")
+            .filter(|s| {
+                !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "board" | "builtin" | "research" | "research.web"
+                )
+            })
             .cloned()
             .collect();
-        let (mut all_mcp_tools, unavailable_servers) = if mcp_servers.is_empty() {
-            (Vec::new(), Vec::new())
-        } else if flow.is_none() {
-            self.mcp.list_all_tools_lenient(&mcp_servers).await
+        let _pin_guards: Vec<agent_mcp::ServerPinGuard> =
+            mcp_servers.iter().map(|s| self.mcp.pin_guard(s)).collect();
+
+        let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
+        messages.retain(|m| !is_ephemeral_harness_nudge(m));
+
+        let initial_workspace_files = snapshot_workspace_files(Path::new(&job.workspace));
+        let latest_user_intent = latest_real_user_prompt(&messages, &job);
+        let activate_research_tools = self.research_executor.is_some()
+            && research_tools::should_activate_research_tools(
+                &servers,
+                &mcp_servers,
+                &latest_user_intent,
+            );
+        let is_direct_text = mcp_servers.is_empty()
+            && !has_builtin_marker
+            && !has_board
+            && !has_research_marker
+            && !activate_research_tools
+            && job.input_path.is_none()
+            && flow.is_none()
+            && initial_workspace_files.is_empty()
+            && !prompt_indicates_workspace_or_file_work(&latest_user_intent);
+
+        let dynamic_snapshot: Option<Arc<mcp_router::ToolRegistry>> =
+            if self.config.dynamic_routing_enabled && !mcp_servers.is_empty() {
+                self.tool_registry.as_ref().and_then(|lock| match lock.read() {
+                    Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "tool_registry lock poisoned; falling back to legacy tool loading"
+                        );
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+        let dynamic_subtool_snapshot: Option<Arc<mcp_router::SubtoolIndex>> =
+            if dynamic_snapshot.is_some() {
+                self.subtool_index.as_ref().and_then(|lock| match lock.read() {
+                    Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "subtool_index lock poisoned; skipping Tier-2 subtool retrieval"
+                        );
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+        let server_instrs = self.mcp.server_instructions(&mcp_servers).await;
+        let cached_cap_digest = self.mcp.cached_capability_digest(&mcp_servers, 900);
+
+        let JobToolsetSetup {
+            policy,
+            mut tools,
+            schema_map,
+            unavailable_servers,
+            mut dynamic_router,
+            dynamic_embedder,
+        } = if let Some(reg) = dynamic_snapshot {
+            let (reg_annotations, reg_destructive) = collect_policy_metadata_from_registry(&reg);
+            let policy = PolicyEngine::with_business_servers(
+                self.global_tool_tiers.clone(),
+                flow_tiers,
+                self.business_servers.clone(),
+            )
+            .with_hitl_level(self.hitl_level)
+            .with_read_policy(self.allow_external_read, self.allowed_read_dirs.clone())
+            .with_tool_annotations(reg_annotations)
+            .with_destructive_tools(reg_destructive);
+
+            let embedder = self
+                .embedder
+                .clone()
+                .unwrap_or_else(mcp_router::default_embedder);
+            let retriever = mcp_router::HybridRetriever::new(Arc::clone(&reg), Arc::clone(&embedder));
+            let mut sticky =
+                mcp_router::StickyToolTracker::new(self.config.sticky_turn_window.max(1));
+            seed_sticky_from_messages(&messages, &reg, &mut sticky);
+
+            if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
+                refresh_active_skills_block(&mut sys.content, &self.active_skills);
+                refresh_cached_mcp_capabilities_block(&mut sys.content, &cached_cap_digest);
+            }
+
+            let dynamic_cap = clamped_dynamic_tool_limit(&self.config);
+            append_trace(
+                &self.paths.traces_dir,
+                &job.id,
+                "toolset_loaded",
+                json!({
+                    "mode": "dynamic_hybrid",
+                    "servers": servers,
+                    "indexed_tools": reg.len(),
+                    "cap": dynamic_cap,
+                    "lazy_spawning": true,
+                }),
+            )?;
+
+            JobToolsetSetup {
+                policy,
+                tools: Vec::new(),
+                schema_map: HashMap::new(),
+                unavailable_servers: Vec::new(),
+                dynamic_router: Some((reg, retriever, sticky)),
+                dynamic_embedder: Some(embedder),
+            }
+        } else if is_direct_text {
+            let policy = PolicyEngine::with_business_servers(
+                self.global_tool_tiers.clone(),
+                flow_tiers,
+                self.business_servers.clone(),
+            )
+            .with_hitl_level(self.hitl_level)
+            .with_read_policy(self.allow_external_read, self.allowed_read_dirs.clone());
+
+            if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                refresh_active_tools_block_with_dropped(
+                    &mut sys.content,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                refresh_user_rules_block(&mut sys.content, &self.user_rules, &[]);
+                refresh_active_skills_block(&mut sys.content, &self.active_skills);
+                refresh_cached_mcp_capabilities_block(&mut sys.content, "");
+            }
+
+            append_trace(
+                &self.paths.traces_dir,
+                &job.id,
+                "toolset_loaded",
+                json!({
+                    "mode": "direct_text",
+                    "servers": [],
+                    "active": 0,
+                    "available": 0,
+                    "dropped": [],
+                    "unavailable": [],
+                    "cap": 0,
+                }),
+            )?;
+
+            JobToolsetSetup {
+                policy,
+                tools: Vec::new(),
+                schema_map: HashMap::new(),
+                unavailable_servers: Vec::new(),
+                dynamic_router: None,
+                dynamic_embedder: None,
+            }
         } else {
-            (self.mcp.list_all_tools(&mcp_servers).await?, Vec::new())
+            let (mut all_mcp_tools, unavailable_servers) = if mcp_servers.is_empty() {
+                (Vec::new(), Vec::new())
+            } else if flow.is_none() {
+                self.mcp.list_all_tools_lenient(&mcp_servers).await
+            } else {
+                (self.mcp.list_all_tools(&mcp_servers).await?, Vec::new())
+            };
+            let annotations = self.mcp.server_tool_annotations(&mcp_servers).await;
+            let policy = PolicyEngine::with_business_servers(
+                self.global_tool_tiers.clone(),
+                flow_tiers,
+                self.business_servers.clone(),
+            )
+            .with_hitl_level(self.hitl_level)
+            .with_read_policy(self.allow_external_read, self.allowed_read_dirs.clone())
+            .with_tool_annotations(annotations);
+            all_mcp_tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+            let mut board_specs = if has_board {
+                builtin::board_tool_specs()
+            } else {
+                Vec::new()
+            };
+            board_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+            let mut file_specs = builtin::file_tool_specs(self.config.max_file_chunk_bytes);
+            file_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+            let mut image_specs = builtin::image_tool_specs();
+            image_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+            let mut doc_specs = builtin::doc_tool_specs_for_servers(&servers);
+            let extract_spec = builtin::doc_extract_text_tool_spec();
+            if !doc_specs.iter().any(|s| s.name == extract_spec.name) {
+                doc_specs.insert(0, extract_spec);
+            }
+            doc_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+            let mut research_specs = if activate_research_tools || has_research_marker {
+                builtin::research_tool_specs()
+            } else {
+                Vec::new()
+            };
+            research_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+
+            let mut schema_map = HashMap::new();
+            for spec in all_mcp_tools
+                .iter()
+                .chain(board_specs.iter())
+                .chain(file_specs.iter())
+                .chain(image_specs.iter())
+                .chain(doc_specs.iter())
+                .chain(research_specs.iter())
+            {
+                schema_map.insert(spec.name.clone(), spec.input_schema.clone());
+            }
+            for spec in builtin::scratch_tool_specs() {
+                schema_map.insert(spec.name.clone(), spec.input_schema.clone());
+            }
+            let rts_spec = builtin::read_temp_slice_tool_spec();
+            schema_map.insert(rts_spec.name.clone(), rts_spec.input_schema);
+            let plan_spec = builtin::plan_tool_spec();
+            schema_map.insert(plan_spec.name.clone(), plan_spec.input_schema.clone());
+            let checkpoint_spec = builtin::request_user_checkpoint_tool_spec();
+            schema_map.insert(
+                checkpoint_spec.name.clone(),
+                checkpoint_spec.input_schema.clone(),
+            );
+
+            let total_cap = toolset::effective_active_tool_cap(
+                self.config
+                    .max_active_tools
+                    .min(agent_mcp::DEFAULT_MAX_ACTIVE_TOOLS),
+                mcp_servers.len(),
+            );
+            let builtin_count =
+                board_specs.len()
+                    + file_specs.len()
+                    + image_specs.len()
+                    + doc_specs.len()
+                    + research_specs.len()
+                    + 1;
+            let mcp_cap = total_cap.saturating_sub(builtin_count);
+            let mut preferred: Vec<String> = flow
+                .map(|f| f.tool_tiers.keys().cloned().collect())
+                .unwrap_or_default();
+            for sk in &self.active_skills {
+                for pat in &sk.frontmatter.allowed_tools {
+                    if !preferred.contains(pat) {
+                        preferred.push(pat.clone());
+                    }
+                }
+            }
+            let selection = toolset::select_toolset(all_mcp_tools, &preferred, mcp_cap);
+
+            let mut tools = toolset::prune_tool_schemas(selection.tools);
+            let mut builtin_bundle: Vec<ToolSpec> = research_specs
+                .iter()
+                .chain(board_specs.iter())
+                .chain(file_specs.iter())
+                .chain(image_specs.iter())
+                .chain(doc_specs.iter())
+                .cloned()
+                .collect();
+            if policy.classify(&plan_spec.name) != PermissionTier::Disabled {
+                builtin_bundle.push(plan_spec);
+            }
+            for spec in toolset::prune_tool_schemas(builtin_bundle) {
+                if tools.len() >= total_cap {
+                    break;
+                }
+                tools.push(spec);
+            }
+            let has_existing_scratch = self.paths.scratch_dir.join(&job.id).exists();
+            if has_existing_scratch {
+                ensure_scratch_tool_present(&mut tools);
+            }
+            if policy.classify("request_user_checkpoint") != PermissionTier::Disabled
+                && let Some(pruned_cp) = toolset::prune_tool_schemas(vec![checkpoint_spec])
+                    .into_iter()
+                    .next()
+            {
+                ensure_tool_within_cap(&mut tools, pruned_cp, total_cap, 0);
+            }
+
+            append_trace(
+                &self.paths.traces_dir,
+                &job.id,
+                "toolset_loaded",
+                json!({
+                    "mode": if mcp_servers.is_empty() { "workspace_builtin" } else { "legacy_mcp" },
+                    "servers": servers,
+                    "active": tools.len(),
+                    "available": selection.available + board_specs.len() + file_specs.len() + image_specs.len() + doc_specs.len(),
+                    "dropped": selection.dropped,
+                    "unavailable": unavailable_servers.iter().map(|(s, _)| s).collect::<Vec<_>>(),
+                    "cap": total_cap,
+                }),
+            )?;
+
+            if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                refresh_active_tools_block_with_dropped(
+                    &mut sys.content,
+                    &tools,
+                    &selection.dropped,
+                    &unavailable_servers,
+                    &server_instrs,
+                    &servers,
+                );
+                refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
+                refresh_active_skills_block(&mut sys.content, &self.active_skills);
+                refresh_cached_mcp_capabilities_block(&mut sys.content, &cached_cap_digest);
+            }
+
+            JobToolsetSetup {
+                policy,
+                tools,
+                schema_map,
+                unavailable_servers,
+                dynamic_router: None,
+                dynamic_embedder: None,
+            }
         };
-        let annotations = self.mcp.server_tool_annotations(&mcp_servers).await;
-        let policy = PolicyEngine::with_business_servers(
-            self.global_tool_tiers.clone(),
-            flow_tiers,
-            self.business_servers.clone(),
-        )
-        .with_read_policy(self.allow_external_read, self.allowed_read_dirs.clone())
-        .with_tool_annotations(annotations);
-        all_mcp_tools.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
-        let mut board_specs = if has_board {
-            builtin::board_tool_specs()
-        } else {
-            Vec::new()
-        };
-        board_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
+        let routing_cache_path = self.paths.routing_cache_path();
+        let mut routing_cache: Option<mcp_router::SemanticRoutingCache> =
+            if self.config.enable_semantic_routing_cache && dynamic_router.is_some() {
+                if routing_cache_path.exists() {
+                    match mcp_router::SemanticRoutingCache::load_bincode(&routing_cache_path) {
+                        Ok(c) => Some(c),
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %routing_cache_path.display(),
+                                error = %err,
+                                "failed to load semantic routing cache; starting fresh"
+                            );
+                            Some(mcp_router::SemanticRoutingCache::new())
+                        }
+                    }
+                } else {
+                    Some(mcp_router::SemanticRoutingCache::new())
+                }
+            } else {
+                None
+            };
+        let mut routing_cache_dirty = false;
+        let mut last_turn_retrieval: Option<(String, Option<mcp_router::AppDomain>, Vec<String>)> =
+            None;
 
-        let mut file_specs = builtin::file_tool_specs(self.config.max_file_chunk_bytes);
-        file_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
-
-        let total_cap = self
-            .config
-            .max_active_tools
-            .min(agent_mcp::DEFAULT_MAX_ACTIVE_TOOLS);
-        let mcp_cap = total_cap.saturating_sub(board_specs.len() + file_specs.len());
-        let mut preferred: Vec<String> = flow
-            .map(|f| f.tool_tiers.keys().cloned().collect())
-            .unwrap_or_default();
-        for sk in &self.active_skills {
-            for pat in &sk.frontmatter.allowed_tools {
-                if !preferred.contains(pat) {
-                    preferred.push(pat.clone());
+        let mut checkpoint_state = CheckpointState::default();
+        let mut restored_handoff_step: Option<usize> = None;
+        if let Some(cp) = self.storage.get_latest_task_checkpoint(&job.id)? {
+            checkpoint_state.committed_plan = cp.parse_plan()?;
+            for f in cp.parse_temp_files()? {
+                if !checkpoint_state.temp_files.contains(&f) {
+                    checkpoint_state.temp_files.push(f);
+                }
+            }
+            let saved_tools = cp.parse_active_session_tools()?;
+            if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
+                let valid_tools: Vec<String> = saved_tools
+                    .into_iter()
+                    .filter(|t| reg.index_of(t).is_some())
+                    .collect();
+                sticky.unlock_many(valid_tools);
+            } else if !checkpoint_state.temp_files.is_empty() {
+                ensure_scratch_tool_present(&mut tools);
+            }
+            if let Some(ref hs_json) = cp.handoff_state_json {
+                checkpoint_state.handoff_state_json = Some(hs_json.clone());
+                if let Ok(mut h_cp) = serde_json::from_str::<handoff::HandoffCheckpoint>(hs_json) {
+                    let mut live_epochs = collect_live_server_epochs(&self.mcp, &mcp_servers).await;
+                    for rec in &h_cp.handle_records {
+                        if !live_epochs.contains_key(&rec.server) {
+                            let ep = self.mcp.live_server_epoch(&rec.server).await.unwrap_or(0);
+                            live_epochs.insert(rec.server.clone(), ep);
+                        }
+                    }
+                    let invalidated = h_cp.invalidate_stale_handles(&live_epochs);
+                    if !invalidated.is_empty()
+                        && let Ok(updated_json) = serde_json::to_string(&h_cp)
+                    {
+                        checkpoint_state.handoff_state_json = Some(updated_json);
+                        let _ = append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "stale_handles_invalidated",
+                            json!({
+                                "handoff_no": h_cp.handoff_no,
+                                "invalidated": invalidated,
+                                "live_epochs": live_epochs,
+                            }),
+                        );
+                    }
+                    restored_handoff_step = Some(h_cp.turn_step_at_handoff);
+                    let handoff_marker = format!("Handoff #{}", h_cp.handoff_no);
+                    let already_in_messages = messages.iter().any(|m| {
+                        m.content.trim_start().starts_with("<context_handoff>")
+                            && m.content.contains(&handoff_marker)
+                    });
+                    if !already_in_messages || !invalidated.is_empty() {
+                        let rel_name = format!("handoff_{}.json", h_cp.handoff_no);
+                        let handoff_msg = Message::user(h_cp.to_prompt_message(&rel_name));
+                        let insert_idx = usize::from(
+                            messages
+                                .first()
+                                .is_some_and(|m| m.role == MessageRole::System),
+                        );
+                        messages
+                            .retain(|m| !m.content.trim_start().starts_with("<context_handoff>"));
+                        let safe_idx = insert_idx.min(messages.len());
+                        messages.insert(safe_idx, handoff_msg);
+                    }
                 }
             }
         }
-        let selection = toolset::select_toolset(all_mcp_tools, &preferred, mcp_cap);
-
-        let mut tools = toolset::prune_tool_schemas(selection.tools);
-        for spec in toolset::prune_tool_schemas(
-            board_specs
-                .iter()
-                .chain(file_specs.iter())
-                .cloned()
-                .collect(),
-        ) {
-            if tools.len() >= total_cap {
-                break;
-            }
-            tools.push(spec);
-        }
-        let has_existing_scratch = self.paths.scratch_dir.join(&job.id).exists();
-        if has_existing_scratch {
-            ensure_scratch_tool_present(&mut tools);
-        }
-
-        append_trace(
-            &self.paths.traces_dir,
-            &job.id,
-            "toolset_loaded",
-            json!({
-                "servers": servers,
-                "active": tools.len(),
-                "available": selection.available + board_specs.len() + file_specs.len(),
-                "dropped": selection.dropped,
-                "unavailable": unavailable_servers.iter().map(|(s, _)| s).collect::<Vec<_>>(),
-                "cap": total_cap,
-            }),
-        )?;
-
-        let server_instrs = self.mcp.server_instructions(&mcp_servers).await;
-
-        let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
-        if let Some(sys) = messages
-            .iter_mut()
-            .find(|m| m.role == MessageRole::System)
-        {
-            refresh_active_tools_block_with_dropped(
-                &mut sys.content,
-                &tools,
-                &selection.dropped,
-                &unavailable_servers,
-                &server_instrs,
-                &servers,
-            );
-            refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
-            refresh_active_skills_block(&mut sys.content, &self.active_skills);
-        }
+        let preflight = mcp_router::PreflightValidator::new();
+        let mut friction_tracker = friction::FrictionTracker::from_messages(&job.id, &messages);
         let mut loop_detector = LoopDetector::new(self.config.loop_repeat_threshold);
         if let Ok(prev_steps) = self.storage.list_steps(&job.id) {
             let start = prev_steps.len().saturating_sub(16);
@@ -618,7 +1013,11 @@ impl Harness {
                         .unwrap_or_else(|| json!({}));
                     let is_err = matches!(
                         st.status.as_str(),
-                        "tool_error" | "mcp_error" | "sandbox_denied" | "policy_denied"
+                        "tool_error"
+                            | "mcp_error"
+                            | "validation_error"
+                            | "sandbox_denied"
+                            | "policy_denied"
                     );
                     let is_ro = policy.classify_with_args(tname, &args_val)
                         == PermissionTier::ReadOnly;
@@ -627,12 +1026,70 @@ impl Harness {
             }
         }
 
+        const MAX_DISCOVERY_META_STEPS_PER_TURN: usize = 3;
+        let mut turn_steps: usize = if job.step_count == 0 {
+            0
+        } else {
+            count_current_turn_execution_steps(&messages).min(job.step_count.max(0) as usize)
+        };
+        let mut discovery_meta_steps: usize = if job.step_count == 0 {
+            0
+        } else {
+            count_current_turn_discovery_meta_steps(&messages).min(job.step_count.max(0) as usize)
+        };
+        let mut discovery_guard = guard::DiscoveryLoopGuard::default_turn();
+        seed_discovery_guard_from_current_turn(&messages, &mut discovery_guard);
+        let mut turn_saved_output = current_turn_has_saved_output(&messages);
+        let mut progress_nudge_sent = current_turn_has_progress_nudge(&messages);
+        let mut ro_memo_cache = ReadOnlyMemoCache::default();
+        let mut handoff_count: usize = count_existing_handoffs(&messages);
+        let mut last_handoff_step: Option<usize> = restored_handoff_step
+            .filter(|&s| s <= turn_steps);
+        let mut turn_no: i64 = messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .count() as i64;
+        let mut effective_mcp_servers: Vec<String> = mcp_servers.clone();
+        let mut llm_turn_index: usize = 0;
+        let mut empty_reply_retries: u8 = 0;
+        let mut deliverable_nudge_retries: u8 = 0;
+
+        if let Some(last_user) = messages.last()
+            && last_user.role == MessageRole::User
+            && !is_synthetic_user_message(&last_user.content)
+        {
+            let initial_turn = (turn_no + 1).max(1);
+            best_effort_append_chat_log(
+                &self.storage,
+                &NewChatLogEntry::message(&job.id, initial_turn, "user", &last_user.content),
+            );
+        }
+
         loop {
             let live = self.storage.get_job(&job.id)?;
             if matches!(live.status, JobStatus::Paused | JobStatus::Cancelled) {
                 job.status = live.status;
-                job.messages_json = serde_json::to_string(&messages)?;
+                job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                 self.storage.update_job(&job)?;
+                let cp_status = if job.status == JobStatus::Paused {
+                    "paused"
+                } else {
+                    "cancelled"
+                };
+                let active_tools = active_tools_from_router(&dynamic_router);
+                persist_task_checkpoint(
+                    &self.storage,
+                    &job.id,
+                    job.step_count,
+                    &checkpoint_state,
+                    &active_tools,
+                    cp_status,
+                )?;
+                if routing_cache_dirty
+                    && let Some(ref cache) = routing_cache
+                {
+                    persist_routing_cache_best_effort(cache, &routing_cache_path);
+                }
                 return Ok(job);
             }
 
@@ -647,11 +1104,22 @@ impl Harness {
             let tool_calls_to_run = if !pending_batch.is_empty() {
                 pending_batch
             } else {
-                if job.step_count as usize >= self.config.max_steps {
-                    return self.fail_job(
+                if turn_steps >= self.config.max_steps {
+                    if routing_cache_dirty
+                        && let Some(ref cache) = routing_cache
+                    {
+                        persist_routing_cache_best_effort(cache, &routing_cache_path);
+                    }
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    let err_msg = format!(
+                        "Exceeded max_steps ({}) [turn_steps: {turn_steps}, job.step_count: {}, discovery_meta_steps: {discovery_meta_steps}]",
+                        self.config.max_steps, job.step_count
+                    );
+                    return self.fail_job_with_checkpoint(
                         job,
                         messages,
-                        format!("Exceeded max_steps ({})", self.config.max_steps),
+                        err_msg,
+                        Some((&checkpoint_state, &active_tools)),
                     );
                 }
 
@@ -660,7 +1128,18 @@ impl Harness {
                     self.config.max_tokens_per_job,
                     &format!("job `{}`", job.id),
                 ) {
-                    return self.fail_job(job, messages, budget_err);
+                    if routing_cache_dirty
+                        && let Some(ref cache) = routing_cache
+                    {
+                        persist_routing_cache_best_effort(cache, &routing_cache_path);
+                    }
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    return self.fail_job_with_checkpoint(
+                        job,
+                        messages,
+                        budget_err,
+                        Some((&checkpoint_state, &active_tools)),
+                    );
                 }
 
                 let ctx_mgr = context::ContextManager::new(
@@ -669,9 +1148,155 @@ impl Harness {
                     &job.id,
                     "job",
                 );
+                if let Some((ref reg, ref retriever, ref mut sticky)) = dynamic_router {
+                    if llm_turn_index > 0 {
+                        sticky.advance_turn();
+                    }
+                    let dynamic_cap = clamped_dynamic_tool_limit(&self.config);
+                    let (query, domain_hints) = build_turn_retrieval_context_multi(
+                        &messages,
+                        &job,
+                        flow,
+                        &effective_mcp_servers,
+                    );
+                    let primary_domain_hint = if domain_hints.len() == 1 {
+                        Some(domain_hints[0])
+                    } else {
+                        None
+                    };
+                    let hybrid_sel = hybrid_dispatch::select_turn_tools_hybrid(
+                        &self.storage,
+                        reg,
+                        retriever,
+                        sticky,
+                        &query,
+                        &domain_hints,
+                        &effective_mcp_servers,
+                        dynamic_cap,
+                        self.config.enable_schema_minification,
+                        routing_cache.as_mut(),
+                    )?;
+                    let sel = hybrid_sel.selection;
+                    let routing_plan = hybrid_sel.plan;
+                    if routing_cache.is_some() && !query.trim().is_empty() {
+                        routing_cache_dirty = true;
+                    }
+                    let (subtool_hits, subtool_latency_us) = if (!domain_hints.is_empty()
+                        || !effective_mcp_servers.is_empty())
+                        && let Some(ref sub_idx) = dynamic_subtool_snapshot
+                    {
+                        let sub_started = Instant::now();
+                        let hits = sub_idx.search(
+                            &query,
+                            &mcp_router::SubtoolSearchOptions {
+                                top_k: 6,
+                                domain: primary_domain_hint,
+                                domains: domain_hints.clone(),
+                                subdomain: None,
+                                servers: effective_mcp_servers.clone(),
+                                strict_domain_filter: !domain_hints.is_empty(),
+                                include_destructive: true,
+                            },
+                        );
+                        let elapsed_us = sub_started.elapsed().as_micros() as u64;
+                        (hits, elapsed_us)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    let subtools_block =
+                        mcp_router::format_relevant_subtools_block(&subtool_hits, 1_200);
+                    let subtool_hit_ids: Vec<String> = subtool_hits
+                        .iter()
+                        .map(|h| format!("{}:{}", h.server_id, h.subtool_id))
+                        .collect();
+                    let allowed_server_set: BTreeSet<String> = effective_mcp_servers
+                        .iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                    let mut selected = sel.tools;
+                    selected.retain(|t| {
+                        if policy.classify(&t.name) == PermissionTier::Disabled {
+                            return false;
+                        }
+                        if mcp_router::is_meta_tool(&t.name) || is_builtin_tool(&t.name) {
+                            return true;
+                        }
+                        t.name
+                            .split_once("__")
+                            .map(|(srv, _)| allowed_server_set.contains(&srv.to_ascii_lowercase()))
+                            .unwrap_or(false)
+                    });
+                    let candidate_reg_tools: Vec<String> = selected
+                        .iter()
+                        .filter(|t| reg.index_of(&t.name).is_some())
+                        .map(|t| t.name.clone())
+                        .collect();
+                    friction_tracker.record_turn_candidates(&query, &candidate_reg_tools);
+                    last_turn_retrieval = Some((query.clone(), primary_domain_hint, candidate_reg_tools));
+
+                    let protected_prefix = (sel.meta_tool_count + sel.sticky_count)
+                        .min(selected.len());
+                    inject_dynamic_builtins(
+                        &mut selected,
+                        &policy,
+                        &servers,
+                        &mcp_servers,
+                        has_board,
+                        self.research_executor.is_some(),
+                        &query,
+                        &job,
+                        &checkpoint_state,
+                        self.config.max_file_chunk_bytes,
+                        dynamic_cap,
+                        protected_prefix,
+                        sel.meta_tool_count,
+                    );
+                    selected.truncate(dynamic_cap);
+                    let selected_names: Vec<String> =
+                        selected.iter().map(|t| t.name.clone()).collect();
+                    tools = if self.config.enable_schema_minification || routing_plan.cli_preferred {
+                        hybrid_dispatch::compress_turn_tools(selected, true)
+                    } else {
+                        toolset::prune_tool_schemas(selected)
+                    };
+                    if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                        refresh_active_tools_block_with_dropped(
+                            &mut sys.content,
+                            &tools,
+                            &[],
+                            &unavailable_servers,
+                            &server_instrs,
+                            &servers,
+                        );
+                        refresh_relevant_subtools_block(&mut sys.content, &subtools_block);
+                    }
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "turn_tools_selected",
+                        json!({
+                            "turn_no": turn_no + 1,
+                            "domain_hint": primary_domain_hint.map(|d| d.canonical_name()),
+                            "domain_hints": domain_hints.iter().map(|d| d.canonical_name()).collect::<Vec<_>>(),
+                            "meta_tool_count": sel.meta_tool_count,
+                            "sticky_count": sel.sticky_count,
+                            "retrieved_count": sel.retrieved_count,
+                            "tools": selected_names,
+                            "subtool_hits": subtool_hit_ids,
+                            "subtool_latency_us": subtool_latency_us,
+                            "routing_tier": routing_plan.routing_tier,
+                            "domain_scope": routing_plan.domain_scope,
+                            "execution_mode": routing_plan.execution_mode.canonical_name(),
+                            "cli_preferred": routing_plan.cli_preferred,
+                            "est_tokens_saved": routing_plan.est_tokens_saved,
+                        }),
+                    )?;
+                }
                 let compaction = ctx_mgr.prepare_messages(&mut messages, &tools);
                 if compaction.compacted {
-                    ensure_scratch_tool_present(&mut tools);
+                    if dynamic_router.is_none() {
+                        ensure_scratch_tool_present(&mut tools);
+                    }
                     append_trace(
                         &self.paths.traces_dir,
                         &job.id,
@@ -680,14 +1305,123 @@ impl Harness {
                     )?;
                 }
 
-                let (resp, vision_warning) = chat_with_image_fallback(
-                    effective_llm.as_ref(),
-                    effective_vision_llm,
-                    &mut messages,
-                    &tools,
-                    Path::new(&job.workspace),
-                )
-                .await?;
+                let post_prune_tokens =
+                    context::estimate_messages_tokens(&messages) + context::estimate_tools_tokens(&tools);
+                let window_tokens = self.config.context_window_tokens.max(1);
+                let compact_pct =
+                    (self.config.compact_trigger_ratio.clamp(0.4, 0.92) * 100.0) as usize;
+                let handoff_pct = compact_pct.saturating_add(8).min(92);
+                let handoff_cooldown_ok =
+                    last_handoff_step.is_none_or(|prev| turn_steps.saturating_sub(prev) >= 4);
+                let should_handoff = handoff_cooldown_ok
+                    && messages.len() > 4
+                    && post_prune_tokens.saturating_mul(100)
+                        > window_tokens.saturating_mul(handoff_pct);
+                if should_handoff {
+                    let snapshot_paths: Vec<String> = self
+                        .storage
+                        .list_snapshots(&job.id)?
+                        .into_iter()
+                        .map(|s| s.file_path)
+                        .collect();
+                    let live_epochs = collect_live_server_epochs(&self.mcp, &mcp_servers).await;
+                    if let Some((cp, cp_path)) = handoff::perform_context_handoff_with_epochs(
+                        &self.paths.scratch_dir,
+                        &job.id,
+                        handoff_count + 1,
+                        turn_steps,
+                        self.config.compact_keep_recent_messages,
+                        &snapshot_paths,
+                        &live_epochs,
+                        &mut messages,
+                    )? {
+                        handoff_count += 1;
+                        last_handoff_step = Some(turn_steps);
+                        let handoff_json = serde_json::to_string(&cp)?;
+                        checkpoint_state.handoff_state_json = Some(handoff_json);
+                        let active_tools = active_tools_from_router(&dynamic_router);
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            job.step_count,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                        )?;
+                        let after_tokens = context::estimate_messages_tokens(&messages)
+                            + context::estimate_tools_tokens(&tools);
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "context_handoff",
+                            json!({
+                                "handoff_no": cp.handoff_no,
+                                "turn_step": turn_steps,
+                                "checkpoint_path": cp_path,
+                                "before_tokens": post_prune_tokens,
+                                "after_tokens": after_tokens,
+                                "active_handles": cp.active_handles,
+                                "artifacts_written": cp.artifacts_written,
+                            }),
+                        )?;
+                    }
+                }
+
+                const MAX_CONTEXT_OVERFLOW_RETRIES: u8 = 2;
+                let mut overflow_attempt: u8 = 0;
+                let (resp, vision_warning, finish_reason, sent_tools) = loop {
+                    let tools_for_llm: Vec<ToolSpec> = if self.config.enable_schema_minification {
+                        mcp_router::minify_tool_specs(&tools)
+                    } else {
+                        tools.clone()
+                    };
+                    match chat_with_image_fallback_with_meta(
+                        effective_llm.as_ref(),
+                        effective_vision_llm,
+                        &mut messages,
+                        &tools_for_llm,
+                        Path::new(&job.workspace),
+                    )
+                    .await
+                    {
+                        Ok((resp, warn, fr)) => break (resp, warn, fr, tools_for_llm),
+                        Err(err)
+                            if agent_llm::is_context_length_error(&err)
+                                && overflow_attempt < MAX_CONTEXT_OVERFLOW_RETRIES =>
+                        {
+                            overflow_attempt += 1;
+                            let report = ctx_mgr.emergency_compact(
+                                &mut messages,
+                                &mut tools,
+                                true,
+                                overflow_attempt,
+                            );
+                            if dynamic_router.is_none() {
+                                ensure_scratch_tool_present(&mut tools);
+                            }
+                            append_trace(
+                                &self.paths.traces_dir,
+                                &job.id,
+                                "context_overflow_recovered",
+                                json!({
+                                    "attempt": overflow_attempt,
+                                    "before_tokens": report.before_tokens,
+                                    "after_tokens": report.after_tokens,
+                                    "tools_remaining": tools.len(),
+                                    "error": err.to_string(),
+                                }),
+                            )?;
+                        }
+                        Err(err) => {
+                            if routing_cache_dirty
+                                && let Some(ref cache) = routing_cache
+                            {
+                                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                            }
+                            return Err(err.into());
+                        }
+                    }
+                };
                 if let Some(ref warn_msg) = vision_warning {
                     append_trace(
                         &self.paths.traces_dir,
@@ -700,13 +1434,99 @@ impl Harness {
                 let (d_in, d_out) = context::resolve_token_usage(
                     &ChatRequest {
                         messages: messages.clone(),
-                        tools: tools.clone(),
+                        tools: sent_tools,
                     },
                     &resp,
                 );
                 job.token_in += d_in;
                 job.token_out += d_out;
                 self.storage.add_job_tokens(&job.id, d_in, d_out)?;
+                let turn_cost = llm_gateway::estimate_cost_usd(
+                    effective_llm.model_name(),
+                    d_in.max(0) as u64,
+                    d_out.max(0) as u64,
+                );
+                job.cost_usd += turn_cost;
+                if turn_cost > 0.0 {
+                    self.storage.add_job_cost(&job.id, turn_cost)?;
+                }
+                turn_no += 1;
+                llm_turn_index += 1;
+
+                if resp.tool_calls.is_empty() && resp.content.trim().is_empty() {
+                    let thinking_saturated = agent_llm::is_thinking_saturated_with_reason(
+                        &resp,
+                        effective_llm.max_output_tokens(),
+                        finish_reason.as_deref(),
+                    );
+                    if empty_reply_retries < 2 && turn_steps < self.config.max_steps {
+                        empty_reply_retries += 1;
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "empty_llm_reply",
+                            json!({
+                                "turn_no": turn_no,
+                                "retry": empty_reply_retries,
+                                "thinking_saturated": thinking_saturated,
+                                "finish_reason": finish_reason,
+                                "completion_tokens": resp.usage.completion_tokens,
+                            }),
+                        )?;
+                        let nudge = if thinking_saturated {
+                            "Thinking budget exhausted before producing output. Stop reasoning immediately, skip step-by-step CoT, and emit the exact tool call or concise final answer (<150 words) now."
+                        } else {
+                            "Your previous response was empty (no text and no tool calls). Output your final answer or call the required tool directly now."
+                        };
+                        messages.push(Message::user(nudge));
+                        continue;
+                    }
+
+                    if routing_cache_dirty
+                        && let Some(ref cache) = routing_cache
+                    {
+                        persist_routing_cache_best_effort(cache, &routing_cache_path);
+                    }
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    let fail_reason = if thinking_saturated {
+                        format!(
+                            "Thinking/output token budget exhausted ({} completion tokens) with empty assistant reply and no tool calls after {} retries",
+                            resp.usage.completion_tokens, empty_reply_retries
+                        )
+                    } else {
+                        format!(
+                            "Model returned empty assistant reply with no tool calls after {} retries",
+                            empty_reply_retries
+                        )
+                    };
+                    return self.fail_job_with_checkpoint(
+                        job,
+                        messages,
+                        fail_reason,
+                        Some((&checkpoint_state, &active_tools)),
+                    );
+                }
+
+                // Remove any prior ephemeral retry nudges once the model produces output or tool calls
+                messages.retain(|m| !is_ephemeral_harness_nudge(m));
+
+                let assistant_log_content = if !resp.content.trim().is_empty() {
+                    resp.content.clone()
+                } else if !resp.tool_calls.is_empty() {
+                    let names: Vec<&str> = resp.tool_calls.iter().map(|c| c.name.as_str()).collect();
+                    format!("[tool_calls: {}]", names.join(", "))
+                } else {
+                    String::new()
+                };
+                best_effort_append_chat_log(
+                    &self.storage,
+                    &NewChatLogEntry::message(
+                        &job.id,
+                        turn_no,
+                        "assistant",
+                        context::truncate_for_prompt(&assistant_log_content, 2000),
+                    ),
+                );
 
                 messages.push(Message::assistant(
                     resp.content.clone(),
@@ -717,10 +1537,37 @@ impl Harness {
                     job.status = JobStatus::Verifying;
                     self.storage.update_job(&job)?;
 
+                    let input_canon = job
+                        .input_path
+                        .as_deref()
+                        .and_then(|p| normalize_absolute_path(Path::new(p)).ok());
+                    let inputs_dir = Path::new(&job.workspace).join("inputs");
                     let touched_files: Vec<String> = self
                         .storage
                         .list_snapshots(&job.id)?
                         .into_iter()
+                        .filter(|s| {
+                            if !s.existed {
+                                return true;
+                            }
+                            let p = Path::new(&s.file_path);
+                            let is_input = p.starts_with(&inputs_dir)
+                                || input_canon.as_ref().is_some_and(|ic| {
+                                    normalize_absolute_path(p).ok().as_ref() == Some(ic)
+                                        || p == ic.as_path()
+                                });
+                            if !is_input {
+                                return true;
+                            }
+                            let unchanged = initial_workspace_files
+                                .get(p)
+                                .is_some_and(|&(len0, mtime0)| {
+                                    fs::metadata(p).ok().is_some_and(|m| {
+                                        m.len() == len0 && m.modified().ok() == mtime0
+                                    })
+                                });
+                            !unchanged
+                        })
                         .map(|s| s.file_path)
                         .collect();
                     let mut issues = verify_files(&touched_files);
@@ -735,7 +1582,13 @@ impl Harness {
                         && tool_steps.iter().all(|s| {
                             matches!(
                                 s.status.as_str(),
-                                "tool_error" | "mcp_error" | "error" | "failed"
+                                "tool_error"
+                                    | "mcp_error"
+                                    | "validation_error"
+                                    | "policy_denied"
+                                    | "sandbox_denied"
+                                    | "error"
+                                    | "failed"
                             )
                         });
                     let any_touched_exists = touched_files.iter().any(|p| Path::new(p).exists());
@@ -745,8 +1598,22 @@ impl Harness {
                                 .to_string();
                         job.status = JobStatus::Failed;
                         job.last_error = Some(msg.clone());
-                        job.messages_json = serde_json::to_string(&messages)?;
+                        job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                         self.storage.update_job(&job)?;
+                        let active_tools = active_tools_from_router(&dynamic_router);
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            job.step_count,
+                            &checkpoint_state,
+                            &active_tools,
+                            "failed",
+                        )?;
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
                         append_trace(
                             &self.paths.traces_dir,
                             &job.id,
@@ -754,6 +1621,54 @@ impl Harness {
                             json!({ "issues": [msg] }),
                         )?;
                         return Ok(job);
+                    }
+
+                    // Zero-file fake completion guard: if user requested creating/saving a file or image
+                    // and the model responded with text-only without calling any tool or creating any file,
+                    // nudge once (ephemerally) to actually invoke an output tool.
+                    let workspace_changed = workspace_has_new_or_modified_files(
+                        Path::new(&job.workspace),
+                        &initial_workspace_files,
+                    );
+                    if !is_direct_text
+                        && !tools.is_empty()
+                        && touched_files.is_empty()
+                        && !workspace_changed
+                        && !turn_saved_output
+                        && deliverable_nudge_retries < 1
+                        && turn_steps < self.config.max_steps
+                        && prompt_requires_file_or_image_output(&latest_real_user_prompt(
+                            &messages, &job,
+                        ))
+                    {
+                        deliverable_nudge_retries += 1;
+                        let preferred_tool = if tools.iter().any(|t| t.name == "image__render_svg")
+                            && prompt_mentions_image_output(&latest_real_user_prompt(
+                                &messages, &job,
+                            ))
+                        {
+                            "`image__render_svg` (or `photo__*`)"
+                        } else if tools.iter().any(|t| t.name == "file__write_text") {
+                            "`file__write_text`, `image__render_svg`, or the matching Craft MCP save tool"
+                        } else {
+                            "the required file/image creation tool in `<active_tools>`"
+                        };
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "deliverable_missing_nudge",
+                            json!({
+                                "turn_no": turn_no,
+                                "retry": deliverable_nudge_retries,
+                                "preferred_tool": preferred_tool,
+                            }),
+                        )?;
+                        job.status = JobStatus::Executing;
+                        messages.push(Message::user(format!(
+                            "[System Deliverable Check] No output file has been created in `{}` yet. Do not stop with a plan or text-only summary — call {} right now to actually save the requested file/image inside the workspace, then report the exact saved file path.",
+                            job.workspace, preferred_tool
+                        )));
+                        continue;
                     }
 
                     if self.config.enable_visual_verifier && !touched_files.is_empty() {
@@ -793,14 +1708,29 @@ impl Harness {
 
                     if issues.is_empty() {
                         job.status = JobStatus::Completed;
-                        job.messages_json = serde_json::to_string(&messages)?;
+                        job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                         self.storage.update_job(&job)?;
+                        let active_tools = active_tools_from_router(&dynamic_router);
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            job.step_count,
+                            &checkpoint_state,
+                            &active_tools,
+                            "completed",
+                        )?;
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
                         append_trace(
                             &self.paths.traces_dir,
                             &job.id,
                             "job_completed",
                             json!({
                                 "steps": job.step_count,
+                                "turn_steps": turn_steps,
                                 "token_in": job.token_in,
                                 "token_out": job.token_out,
                             }),
@@ -821,8 +1751,22 @@ impl Harness {
                         );
                         job.status = JobStatus::Failed;
                         job.last_error = Some(msg.clone());
-                        job.messages_json = serde_json::to_string(&messages)?;
+                        job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                         self.storage.update_job(&job)?;
+                        let active_tools = active_tools_from_router(&dynamic_router);
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            job.step_count,
+                            &checkpoint_state,
+                            &active_tools,
+                            "failed",
+                        )?;
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
                         append_trace(
                             &self.paths.traces_dir,
                             &job.id,
@@ -852,20 +1796,52 @@ impl Harness {
                 resp.tool_calls
             };
 
+            let mut turn_used_reg_tools: Vec<String> = Vec::new();
             for tc in &tool_calls_to_run {
                 let live = self.storage.get_job(&job.id)?;
                 if matches!(live.status, JobStatus::Paused | JobStatus::Cancelled) {
                     job.status = live.status;
-                    job.messages_json = serde_json::to_string(&messages)?;
+                    job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                     self.storage.update_job(&job)?;
+                    let cp_status = if job.status == JobStatus::Paused {
+                        "paused"
+                    } else {
+                        "cancelled"
+                    };
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        job.step_count,
+                        &checkpoint_state,
+                        &active_tools,
+                        cp_status,
+                    )?;
+                    if routing_cache_dirty
+                        && let Some(ref cache) = routing_cache
+                    {
+                        persist_routing_cache_best_effort(cache, &routing_cache_path);
+                    }
                     return Ok(job);
                 }
 
-                if job.step_count as usize >= self.config.max_steps {
-                    return self.fail_job(
+                let is_discovery_meta = mcp_router::is_meta_tool(&tc.name);
+                if !is_discovery_meta && turn_steps >= self.config.max_steps {
+                    if routing_cache_dirty
+                        && let Some(ref cache) = routing_cache
+                    {
+                        persist_routing_cache_best_effort(cache, &routing_cache_path);
+                    }
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    let err_msg = format!(
+                        "Exceeded max_steps ({}) [turn_steps: {turn_steps}, job.step_count: {}, discovery_meta_steps: {discovery_meta_steps}]",
+                        self.config.max_steps, job.step_count
+                    );
+                    return self.fail_job_with_checkpoint(
                         job,
                         messages,
-                        format!("Exceeded max_steps ({})", self.config.max_steps),
+                        err_msg,
+                        Some((&checkpoint_state, &active_tools)),
                     );
                 }
 
@@ -873,8 +1849,459 @@ impl Harness {
                 let step_no = job.step_count;
                 let step_id = Uuid::new_v4().to_string();
                 let started = Instant::now();
+                let audit_turn = turn_no.max(1);
 
-                let eval = if tc.name == "scratch__read_chunk" {
+                if is_discovery_meta {
+                    if discovery_meta_steps >= MAX_DISCOVERY_META_STEPS_PER_TURN {
+                        let latency = started.elapsed().as_millis() as i64;
+                        let budget_err = format!(
+                            "ERROR: Discovery meta-tool budget exceeded ({discovery_meta_steps}/{MAX_DISCOVERY_META_STEPS_PER_TURN} in this turn). Stop searching/activating domains and execute the task using your currently active tools."
+                        );
+                        self.storage.insert_step(&Step {
+                            id: step_id,
+                            job_id: job.id.clone(),
+                            step_no,
+                            phase: "executing".to_string(),
+                            tool_name: Some(tc.name.clone()),
+                            args_json: Some(tc.arguments.to_string()),
+                            result_ref: Some(budget_err.clone()),
+                            status: "policy_denied".to_string(),
+                            latency_ms: latency,
+                            created_at: Utc::now(),
+                        })?;
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "discovery_budget_exceeded",
+                            json!({
+                                "step_no": step_no,
+                                "tool": tc.name,
+                                "discovery_meta_steps": discovery_meta_steps,
+                                "cap": MAX_DISCOVERY_META_STEPS_PER_TURN,
+                            }),
+                        )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("Discovery budget exceeded for {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(tc.arguments.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(
+                                &budget_err,
+                                500,
+                            ))
+                            .with_is_error(true)
+                            .with_latency_ms(latency),
+                        );
+                        messages.push(Message::tool_result(&tc.name, tc.id.clone(), budget_err));
+                        let active_tools = active_tools_from_router(&dynamic_router);
+                        if let LoopAction::Fail(reason) = loop_detector.record_with_tier(
+                            &tc.name,
+                            &tc.arguments,
+                            true,
+                            false,
+                        ) {
+                            if routing_cache_dirty
+                                && let Some(ref cache) = routing_cache
+                            {
+                                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                            }
+                            return self.fail_job_with_checkpoint(
+                                job,
+                                messages,
+                                reason,
+                                Some((&checkpoint_state, &active_tools)),
+                            );
+                        }
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            step_no,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                        )?;
+                        continue;
+                    }
+                    discovery_meta_steps += 1;
+                } else {
+                    turn_steps += 1;
+                }
+
+                if is_direct_text && tools.is_empty() {
+                    let deny_msg = format!(
+                        "ERROR: Tool `{}` is not available in direct-text mode (no active tools loaded for this turn). Answer directly in plain text without calling tools.",
+                        tc.name
+                    );
+                    let latency = started.elapsed().as_millis() as i64;
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(tc.name.clone()),
+                        args_json: Some(tc.arguments.to_string()),
+                        result_ref: Some(deny_msg.clone()),
+                        status: "policy_denied".to_string(),
+                        latency_ms: latency,
+                        created_at: Utc::now(),
+                    })?;
+                    best_effort_append_chat_log(
+                        &self.storage,
+                        &NewChatLogEntry::tool_call(
+                            &job.id,
+                            audit_turn,
+                            "tool",
+                            format!("Tool `{}` rejected in direct-text mode", tc.name),
+                            &tc.name,
+                        )
+                        .with_tool_args_json(tc.arguments.to_string())
+                        .with_tool_result_summary(context::truncate_for_prompt(&deny_msg, 500))
+                        .with_is_error(true)
+                        .with_latency_ms(latency),
+                    );
+                    messages.push(Message::tool_result(&tc.name, tc.id.clone(), deny_msg));
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    if let LoopAction::Fail(reason) = loop_detector.record_with_tier(
+                        &tc.name,
+                        &tc.arguments,
+                        true,
+                        false,
+                    ) {
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
+                        return self.fail_job_with_checkpoint(
+                            job,
+                            messages,
+                            reason,
+                            Some((&checkpoint_state, &active_tools)),
+                        );
+                    }
+                    continue;
+                }
+
+                let tool_schema = resolve_tool_schema(
+                    &tc.name,
+                    dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                    &schema_map,
+                    &tools,
+                )
+                .or_else(|| {
+                    self.tool_registry
+                        .as_ref()
+                        .and_then(|l| l.read().ok())
+                        .and_then(|g| g.parse_input_schema(&tc.name).ok())
+                });
+
+                if mcp_router::is_meta_tool(&tc.name) {
+                    if self.config.enable_preflight_validation
+                        && let Some(ref schema) = tool_schema
+                        && let Ok(mcp_router::ValidationOutcome::Invalid(fb)) =
+                            preflight.validate(&tc.name, schema, &tc.arguments)
+                    {
+                        let latency = started.elapsed().as_millis() as i64;
+                        let err_msg = fb.to_error_message();
+                        self.storage.insert_step(&Step {
+                            id: step_id,
+                            job_id: job.id.clone(),
+                            step_no,
+                            phase: "executing".to_string(),
+                            tool_name: Some(tc.name.clone()),
+                            args_json: Some(tc.arguments.to_string()),
+                            result_ref: Some(err_msg.clone()),
+                            status: "validation_error".to_string(),
+                            latency_ms: latency,
+                            created_at: Utc::now(),
+                        })?;
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "preflight_validation_failed",
+                            json!({
+                                "step_no": step_no,
+                                "tool": tc.name,
+                                "missing_required": fb.missing_required,
+                                "type_mismatches": fb.type_mismatches,
+                                "enum_violations": fb.enum_violations,
+                                "other_errors": fb.other_errors,
+                                "retry_hint": fb.retry_hint,
+                            }),
+                        )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("Preflight validation failed for {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(tc.arguments.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(&err_msg, 500))
+                            .with_is_error(true)
+                            .with_latency_ms(latency),
+                        );
+                    messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    if let LoopAction::Fail(reason) =
+                        loop_detector.record_with_tier(&tc.name, &tc.arguments, true, false)
+                    {
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
+                        return self.fail_job_with_checkpoint(
+                            job,
+                            messages,
+                            reason,
+                            Some((&checkpoint_state, &active_tools)),
+                        );
+                    }
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        step_no,
+                        &checkpoint_state,
+                        &active_tools,
+                        "executing",
+                    )?;
+                    continue;
+                }
+
+                    let (meta_res_text, is_err, unlocked_tools) =
+                        if let Some((_, ref retriever, ref mut sticky)) = dynamic_router {
+                            let explicit_domain_requested = tc
+                                .arguments
+                                .get("domain")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            let meta_server_filter = if explicit_domain_requested {
+                                None
+                            } else {
+                                Some(effective_mcp_servers.as_slice())
+                            };
+                            match mcp_router::meta_tools::execute_meta_tool_with_subtools_for_servers(
+                                &tc.name,
+                                &tc.arguments,
+                                retriever,
+                                dynamic_subtool_snapshot.as_deref(),
+                                meta_server_filter,
+                                sticky,
+                            ) {
+                                Ok(out) => {
+                                    let unlocked = out.unlocked_tools.clone();
+                                    for tname in &unlocked {
+                                        if let Some((srv, _)) = tname.split_once("__") {
+                                            let srv_s = srv.to_string();
+                                            if !effective_mcp_servers.iter().any(|s| s.eq_ignore_ascii_case(&srv_s)) {
+                                                effective_mcp_servers.push(srv_s);
+                                            }
+                                        }
+                                    }
+                                    let text = serde_json::to_string(&out)
+                                        .unwrap_or_else(|_| out.message.clone());
+                                    (text, false, unlocked)
+                                }
+                                Err(err) => (format!("ERROR: {err}"), true, Vec::new()),
+                            }
+                        } else {
+                            (
+                                format!(
+                                    "ERROR: Meta-tool `{}` requires dynamic tool registry.",
+                                    tc.name
+                                ),
+                                true,
+                                Vec::new(),
+                            )
+                        };
+
+                    let latency = started.elapsed().as_millis() as i64;
+                    friction_tracker.record_discovery_meta_tool(
+                        &tc.name,
+                        &tc.arguments,
+                        &unlocked_tools,
+                        is_err,
+                    );
+                    let status = if is_err { "validation_error" } else { "ok" };
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(tc.name.clone()),
+                        args_json: Some(tc.arguments.to_string()),
+                        result_ref: Some(meta_res_text.clone()),
+                        status: status.to_string(),
+                        latency_ms: latency,
+                        created_at: Utc::now(),
+                    })?;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "meta_tool_call",
+                        json!({
+                            "step_no": step_no,
+                            "tool": tc.name,
+                            "is_error": is_err,
+                            "unlocked_tools": unlocked_tools,
+                            "latency_ms": latency,
+                        }),
+                    )?;
+                    best_effort_append_chat_log(
+                        &self.storage,
+                        &NewChatLogEntry::tool_call(
+                            &job.id,
+                            audit_turn,
+                            "tool",
+                            format!("Executed meta-tool {}", tc.name),
+                            &tc.name,
+                        )
+                        .with_tool_args_json(tc.arguments.to_string())
+                        .with_tool_result_summary(context::truncate_for_prompt(&meta_res_text, 500))
+                        .with_is_error(is_err)
+                        .with_latency_ms(latency),
+                    );
+                    let mut final_meta_text = meta_res_text;
+                    let loop_action =
+                        loop_detector.record_with_tier(&tc.name, &tc.arguments, is_err, true);
+                    if let LoopAction::Warn(ref warn_msg) = loop_action {
+                        final_meta_text.push_str(&format!("\n\n[System Warning: {warn_msg}]"));
+                    }
+                    messages.push(Message::tool_result(
+                        &tc.name,
+                        tc.id.clone(),
+                        final_meta_text,
+                    ));
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    if let LoopAction::Fail(reason) = loop_action {
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
+                        return self.fail_job_with_checkpoint(
+                            job,
+                            messages,
+                            reason,
+                            Some((&checkpoint_state, &active_tools)),
+                        );
+                    }
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        step_no,
+                        &checkpoint_state,
+                        &active_tools,
+                        "executing",
+                    )?;
+                    continue;
+                }
+
+                if self.config.enable_preflight_validation
+                    && policy.classify_with_args(&tc.name, &tc.arguments) != PermissionTier::Disabled
+                    && let Some(ref schema) = tool_schema
+                {
+                    match preflight.validate(&tc.name, schema, &tc.arguments) {
+                        Ok(mcp_router::ValidationOutcome::Valid) => {}
+                        Ok(mcp_router::ValidationOutcome::Invalid(fb)) => {
+                            friction_tracker.record_validation_failure(&tc.name, &fb);
+                            let latency = started.elapsed().as_millis() as i64;
+                            let err_msg = fb.to_error_message();
+                            self.storage.insert_step(&Step {
+                                id: step_id,
+                                job_id: job.id.clone(),
+                                step_no,
+                                phase: "executing".to_string(),
+                                tool_name: Some(tc.name.clone()),
+                                args_json: Some(tc.arguments.to_string()),
+                                result_ref: Some(err_msg.clone()),
+                                status: "validation_error".to_string(),
+                                latency_ms: latency,
+                                created_at: Utc::now(),
+                            })?;
+                            append_trace(
+                                &self.paths.traces_dir,
+                                &job.id,
+                                "preflight_validation_failed",
+                                json!({
+                                    "step_no": step_no,
+                                    "tool": tc.name,
+                                    "missing_required": fb.missing_required,
+                                    "type_mismatches": fb.type_mismatches,
+                                    "enum_violations": fb.enum_violations,
+                                    "other_errors": fb.other_errors,
+                                    "retry_hint": fb.retry_hint,
+                                }),
+                            )?;
+                            best_effort_append_chat_log(
+                                &self.storage,
+                                &NewChatLogEntry::tool_call(
+                                    &job.id,
+                                    audit_turn,
+                                    "tool",
+                                    format!("Preflight validation failed for {}", tc.name),
+                                    &tc.name,
+                                )
+                                .with_tool_args_json(tc.arguments.to_string())
+                                .with_tool_result_summary(context::truncate_for_prompt(
+                                    &err_msg, 500,
+                                ))
+                                .with_is_error(true)
+                                .with_latency_ms(latency),
+                            );
+                            messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
+                            let active_tools = active_tools_from_router(&dynamic_router);
+                            if let LoopAction::Fail(reason) = loop_detector.record_with_tier(
+                                &tc.name,
+                                &tc.arguments,
+                                true,
+                                false,
+                            ) {
+                                if routing_cache_dirty
+                                    && let Some(ref cache) = routing_cache
+                                {
+                                    persist_routing_cache_best_effort(cache, &routing_cache_path);
+                                }
+                                return self.fail_job_with_checkpoint(
+                                    job,
+                                    messages,
+                                    reason,
+                                    Some((&checkpoint_state, &active_tools)),
+                                );
+                            }
+                            persist_task_checkpoint(
+                                &self.storage,
+                                &job.id,
+                                step_no,
+                                &checkpoint_state,
+                                &active_tools,
+                                "executing",
+                            )?;
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                tool = %tc.name,
+                                error = %err,
+                                "preflight schema compilation skipped"
+                            );
+                        }
+                    }
+                }
+
+                let eval = if matches!(
+                    tc.name.as_str(),
+                    "scratch__read_chunk" | "read_temp_slice" | "commit_execution_plan"
+                ) {
                     let tier = policy.classify(&tc.name);
                     if tier == PermissionTier::Disabled {
                         Ok((
@@ -917,16 +2344,49 @@ impl Harness {
                             "sandbox_denied",
                             json!({ "step_no": step_no, "tool": tc.name, "error": sandbox_err }),
                         )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("Sandbox denied {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(tc.arguments.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(&sandbox_err, 500))
+                            .with_is_error(true)
+                            .with_latency_ms(latency),
+                        );
                         messages.push(Message::tool_result(
                             &tc.name,
                             tc.id.clone(),
                             format!("ERROR: {sandbox_err}"),
                         ));
+                        let active_tools = active_tools_from_router(&dynamic_router);
                         if let LoopAction::Fail(reason) =
                             loop_detector.record_with_tier(&tc.name, &tc.arguments, true, false)
                         {
-                            return self.fail_job(job, messages, reason);
+                            if routing_cache_dirty
+                                && let Some(ref cache) = routing_cache
+                            {
+                                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                            }
+                            return self.fail_job_with_checkpoint(
+                                job,
+                                messages,
+                                reason,
+                                Some((&checkpoint_state, &active_tools)),
+                            );
                         }
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            step_no,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                        )?;
                         continue;
                     }
                     Ok((PolicyDecision::Denied { reason }, _)) => {
@@ -949,22 +2409,56 @@ impl Harness {
                             "policy_denied",
                             json!({ "step_no": step_no, "tool": tc.name, "reason": reason }),
                         )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("Policy denied {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(tc.arguments.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(&reason, 500))
+                            .with_is_error(true)
+                            .with_latency_ms(latency),
+                        );
                         messages.push(Message::tool_result(
                             &tc.name,
                             tc.id.clone(),
                             format!("ERROR: {reason}"),
                         ));
+                        let active_tools = active_tools_from_router(&dynamic_router);
                         if let LoopAction::Fail(reason) =
                             loop_detector.record_with_tier(&tc.name, &tc.arguments, true, false)
                         {
-                            return self.fail_job(job, messages, reason);
+                            if routing_cache_dirty
+                                && let Some(ref cache) = routing_cache
+                            {
+                                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                            }
+                            return self.fail_job_with_checkpoint(
+                                job,
+                                messages,
+                                reason,
+                                Some((&checkpoint_state, &active_tools)),
+                            );
                         }
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            step_no,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                        )?;
                         continue;
                     }
                     Ok((
                         PolicyDecision::RequireApproval {
                             mut reason,
                             tainted_guard,
+                            kind,
                         },
                         norm_args,
                     )) => {
@@ -1014,8 +2508,22 @@ impl Harness {
                         })?;
 
                         job.status = JobStatus::WaitingApproval;
-                        job.messages_json = serde_json::to_string(&messages)?;
+                        job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                         self.storage.update_job(&job)?;
+                        let active_tools = active_tools_from_router(&dynamic_router);
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            step_no,
+                            &checkpoint_state,
+                            &active_tools,
+                            "waiting_approval",
+                        )?;
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
                         append_trace(
                             &self.paths.traces_dir,
                             &job.id,
@@ -1024,9 +2532,30 @@ impl Harness {
                                 "step_no": step_no,
                                 "tool": tc.name,
                                 "tainted_guard": tainted_guard,
+                                "approval_kind": kind,
                                 "reason": reason,
                             }),
                         )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("Approval requested for {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(norm_args.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(&reason, 500))
+                            .with_is_error(false)
+                            .with_latency_ms(latency),
+                        );
+                        // Keep active MCP servers pinned across WaitingApproval so the idle reaper
+                        // never drops unsaved in-memory documents while waiting for human approval.
+                        for srv in &mcp_servers {
+                            self.mcp.pin_server(srv);
+                            self.mcp.touch_server(srv);
+                        }
                         return Ok(job);
                     }
                     Ok((PolicyDecision::SnapshotThenAllow { paths }, norm_args)) => {
@@ -1040,21 +2569,206 @@ impl Harness {
                     Ok((PolicyDecision::Allow, norm_args)) => norm_args,
                 };
 
+                let is_read_only_call =
+                    policy.classify_with_args(&tc.name, &normalized_args) == PermissionTier::ReadOnly;
+                let memo_key_args = if is_read_only_call {
+                    Some(canonicalize_json_value(&normalized_args))
+                } else {
+                    None
+                };
+
+                if let Err(guard_err) =
+                    discovery_guard.check_and_record(&tc.name, &normalized_args)
+                {
+                    let latency = started.elapsed().as_millis() as i64;
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(tc.name.clone()),
+                        args_json: Some(normalized_args.to_string()),
+                        result_ref: Some(guard_err.clone()),
+                        status: "policy_denied".to_string(),
+                        latency_ms: latency,
+                        created_at: Utc::now(),
+                    })?;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "discovery_tool_blocked",
+                        json!({
+                            "step_no": step_no,
+                            "tool": tc.name,
+                            "reason": guard_err,
+                        }),
+                    )?;
+                    messages.push(Message::tool_result(
+                        &tc.name,
+                        tc.id.clone(),
+                        format!("ERROR: {guard_err}"),
+                    ));
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    if let LoopAction::Fail(reason) =
+                        loop_detector.record_with_tier(&tc.name, &normalized_args, true, false)
+                    {
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
+                        return self.fail_job_with_checkpoint(
+                            job,
+                            messages,
+                            reason,
+                            Some((&checkpoint_state, &active_tools)),
+                        );
+                    }
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        step_no,
+                        &checkpoint_state,
+                        &active_tools,
+                        "executing",
+                    )?;
+                    continue;
+                }
+
+                if is_read_only_call
+                    && is_memoizable_readonly_tool(&tc.name)
+                    && let Some(ref canon_args) = memo_key_args
+                    && let Some((orig_step, preview)) = ro_memo_cache.get(&tc.name, canon_args)
+                {
+                    let srv = memo_server_of(&tc.name, &normalized_args);
+                    let cached_reply = format!(
+                        "[Cached from step {orig_step}: identical read-only call `{}` already executed in this turn with no intervening mutations on `{srv}`. Summary: {preview}]",
+                        tc.name
+                    );
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(tc.name.clone()),
+                        args_json: Some(normalized_args.to_string()),
+                        result_ref: Some(cached_reply.clone()),
+                        status: "ok".to_string(),
+                        latency_ms: 0,
+                        created_at: Utc::now(),
+                    })?;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "tool_cache_hit",
+                        json!({
+                            "step_no": step_no,
+                            "tool": tc.name,
+                            "cached_from_step": orig_step,
+                        }),
+                    )?;
+                    let mut final_cached = cached_reply;
+                    let loop_action = loop_detector.record_with_tier(
+                        &tc.name,
+                        &normalized_args,
+                        false,
+                        true,
+                    );
+                    if let LoopAction::Warn(ref warn_msg) = loop_action {
+                        final_cached.push_str(&format!("\n\n[System Warning: {warn_msg}]"));
+                    }
+                    messages.push(Message::tool_result(
+                        &tc.name,
+                        tc.id.clone(),
+                        final_cached,
+                    ));
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    if let LoopAction::Fail(reason) = loop_action {
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
+                        return self.fail_job_with_checkpoint(
+                            job,
+                            messages,
+                            reason,
+                            Some((&checkpoint_state, &active_tools)),
+                        );
+                    }
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        step_no,
+                        &checkpoint_state,
+                        &active_tools,
+                        "executing",
+                    )?;
+                    continue;
+                }
+
                 let call_res = dispatch_tool_call(
                     &self.storage,
                     &self.mcp,
+                    &self.hybrid_executor,
+                    self.research_executor.as_deref(),
                     &self.paths.scratch_dir,
+                    Some(Path::new(&job.workspace)),
                     &job.id,
                     self.config.max_file_chunk_bytes,
                     &tc.name,
                     &normalized_args,
+                    is_read_only_call,
                 )
                 .await;
                 let latency = started.elapsed().as_millis() as i64;
 
                 match call_res {
-                    Ok(res) => {
-                        let processed = process_tool_success(
+                    Ok(mut res) => {
+                        let batch_failure = promote_batch_failure_if_needed(&tc.name, &mut res);
+                        if res.is_error {
+                            friction_tracker.record_execution_failure(&tc.name, &res.text);
+                        }
+                        if res.is_error && !is_builtin_tool(&tc.name) {
+                            res.text = mcp_router::format_mcp_execution_error(
+                                &tc.name,
+                                &res.text,
+                                tool_schema.as_ref(),
+                            );
+                        }
+                        if let Some((completed_cnt, failed_cnt)) = batch_failure {
+                            append_trace(
+                                &self.paths.traces_dir,
+                                &job.id,
+                                "batch_partial_failure",
+                                json!({
+                                    "step_no": step_no,
+                                    "tool": tc.name,
+                                    "completed": completed_cnt,
+                                    "failed": failed_cnt,
+                                }),
+                            )?;
+                        }
+                        let fallback_subtool_snap: Option<Arc<mcp_router::SubtoolIndex>> =
+                            if dynamic_subtool_snapshot.is_none()
+                                && !res.is_error
+                                && context::unwrap_discovery_tool_call(&tc.name, &normalized_args)
+                                    .is_some()
+                            {
+                                self.subtool_index.as_ref().and_then(|lock| {
+                                    lock.read()
+                                        .ok()
+                                        .filter(|g| !g.is_empty())
+                                        .map(|g| Arc::new(g.clone()))
+                                })
+                            } else {
+                                None
+                            };
+                        let scoped_subtool_ref = dynamic_subtool_snapshot
+                            .as_deref()
+                            .or(fallback_subtool_snap.as_deref());
+                        let job_query_for_compaction = latest_real_user_prompt(&messages, &job);
+                        let processed = process_tool_success_scoped(
                             &ToolOutputCtx {
                                 scratch_dir: &self.paths.scratch_dir,
                                 job_id: &job.id,
@@ -1065,9 +2779,17 @@ impl Harness {
                             &tc.name,
                             &normalized_args,
                             &res,
+                            self.config.max_tool_result_tokens,
+                            &job_query_for_compaction,
+                            scoped_subtool_ref,
                         )?;
                         let mut result_for_llm = processed.text;
-                        if processed.offloaded {
+                        if let Some(ref offloaded_path) = processed.offloaded_path
+                            && !checkpoint_state.temp_files.contains(offloaded_path)
+                        {
+                            checkpoint_state.temp_files.push(offloaded_path.clone());
+                        }
+                        if processed.offloaded && dynamic_router.is_none() {
                             ensure_scratch_tool_present(&mut tools);
                         }
                         if processed.tainted {
@@ -1109,6 +2831,76 @@ impl Harness {
                         }
 
                         let status = if res.is_error { "tool_error" } else { "ok" };
+                        let srv = memo_server_of(&tc.name, &normalized_args);
+                        if !is_read_only {
+                            ro_memo_cache.invalidate_server(&srv);
+                            if is_save_or_output_tool(&tc.name, &normalized_args) {
+                                ro_memo_cache.invalidate_server("file");
+                                ro_memo_cache.invalidate_server("doc");
+                            }
+                        } else if !res.is_error
+                            && res.images.is_empty()
+                            && is_memoizable_readonly_tool(&tc.name)
+                            && let Some(canon_args) = memo_key_args
+                        {
+                            ro_memo_cache.insert(
+                                tc.name.clone(),
+                                canon_args,
+                                step_no,
+                                srv,
+                                compact_memo_preview(&result_for_llm, 240),
+                            );
+                        }
+                        if !res.is_error {
+                            if tc.name == "commit_execution_plan"
+                                && let Ok(plan) = builtin::parse_commit_execution_plan(&normalized_args)
+                            {
+                                checkpoint_state.committed_plan = Some(plan);
+                            }
+                            if is_save_or_output_tool(&tc.name, &normalized_args) {
+                                turn_saved_output = true;
+                            }
+                            if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
+                                sticky.record_used(&tc.name);
+                                if reg.index_of(&tc.name).is_some()
+                                    && !turn_used_reg_tools.contains(&tc.name)
+                                {
+                                    turn_used_reg_tools.push(tc.name.clone());
+                                }
+                            }
+                            let in_registry = dynamic_router
+                                .as_ref()
+                                .is_some_and(|(reg, _, _)| reg.index_of(&tc.name).is_some())
+                                || self.tool_registry.as_ref().is_some_and(|lock| {
+                                    lock.read()
+                                        .map(|g| g.index_of(&tc.name).is_some())
+                                        .unwrap_or(false)
+                                });
+                            let friction_events =
+                                friction_tracker.on_tool_success(&tc.name, in_registry);
+                            for ev in &friction_events {
+                                let Some(proposal) = friction::try_synthesize_deterministic_proposal(ev)
+                                else {
+                                    continue;
+                                };
+                                append_trace(
+                                    &self.paths.traces_dir,
+                                    &job.id,
+                                    "friction_detected",
+                                    serde_json::to_value(ev)?,
+                                )?;
+                                if let Err(err) =
+                                    self.storage.upsert_pending_routing_proposal(&proposal)
+                                {
+                                    tracing::warn!(
+                                        job_id = %job.id,
+                                        tool = %tc.name,
+                                        error = %err,
+                                        "best-effort routing proposal upsert failed"
+                                    );
+                                }
+                            }
+                        }
                         self.storage.insert_step(&Step {
                             id: step_id,
                             job_id: job.id.clone(),
@@ -1133,6 +2925,23 @@ impl Harness {
                                 "latency_ms": latency,
                             }),
                         )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("Executed {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(normalized_args.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(
+                                &result_for_llm,
+                                500,
+                            ))
+                            .with_is_error(res.is_error)
+                            .with_latency_ms(latency),
+                        );
 
                         let mut tool_msg =
                             Message::tool_result(&tc.name, tc.id.clone(), result_for_llm);
@@ -1141,12 +2950,37 @@ impl Harness {
                         }
                         messages.push(tool_msg);
 
+                        let active_tools = active_tools_from_router(&dynamic_router);
                         if let LoopAction::Fail(reason) = loop_action {
-                            return self.fail_job(job, messages, reason);
+                            if routing_cache_dirty
+                                && let Some(ref cache) = routing_cache
+                            {
+                                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                            }
+                            return self.fail_job_with_checkpoint(
+                                job,
+                                messages,
+                                reason,
+                                Some((&checkpoint_state, &active_tools)),
+                            );
                         }
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            step_no,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                        )?;
                     }
                     Err(err) => {
-                        let err_msg = format!("MCP call failed: {err}");
+                        let raw_err = format!("MCP call failed: {err}");
+                        friction_tracker.record_execution_failure(&tc.name, &raw_err);
+                        let err_msg = mcp_router::format_mcp_execution_error(
+                            &tc.name,
+                            &raw_err,
+                            tool_schema.as_ref(),
+                        );
                         self.storage.insert_step(&Step {
                             id: step_id,
                             job_id: job.id.clone(),
@@ -1169,17 +3003,163 @@ impl Harness {
                                 "error": err_msg,
                             }),
                         )?;
+                        best_effort_append_chat_log(
+                            &self.storage,
+                            &NewChatLogEntry::tool_call(
+                                &job.id,
+                                audit_turn,
+                                "tool",
+                                format!("MCP error for {}", tc.name),
+                                &tc.name,
+                            )
+                            .with_tool_args_json(normalized_args.to_string())
+                            .with_tool_result_summary(context::truncate_for_prompt(&err_msg, 500))
+                            .with_is_error(true)
+                            .with_latency_ms(latency),
+                        );
                         messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
 
+                        let active_tools = active_tools_from_router(&dynamic_router);
                         if let LoopAction::Fail(reason) = loop_detector.record_with_tier(
                             &tc.name,
                             &normalized_args,
                             true,
                             false,
                         ) {
-                            return self.fail_job(job, messages, reason);
+                            if routing_cache_dirty
+                                && let Some(ref cache) = routing_cache
+                            {
+                                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                            }
+                            return self.fail_job_with_checkpoint(
+                                job,
+                                messages,
+                                reason,
+                                Some((&checkpoint_state, &active_tools)),
+                            );
+                        }
+                        persist_task_checkpoint(
+                            &self.storage,
+                            &job.id,
+                            step_no,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                        )?;
+                    }
+                }
+            }
+
+            if !turn_used_reg_tools.is_empty()
+                && let Some(ref mut cache) = routing_cache
+                && let Some(ref embedder) = dynamic_embedder
+                && let Some((ref query, domain_hint, ref candidate_tools)) = last_turn_retrieval
+            {
+                let trimmed = query.trim();
+                if !trimmed.is_empty() {
+                    match embedder.embed_one(trimmed) {
+                        Ok(query_vec) => {
+                            let mut merged = Vec::with_capacity(
+                                turn_used_reg_tools.len() + candidate_tools.len(),
+                            );
+                            for t in &turn_used_reg_tools {
+                                if !merged.contains(t) {
+                                    merged.push(t.clone());
+                                }
+                            }
+                            for t in candidate_tools {
+                                if !merged.contains(t) {
+                                    merged.push(t.clone());
+                                }
+                            }
+                            let mut filtered_merged = if let Some(dom) = domain_hint {
+                                let has_dom_tools = dynamic_router.as_ref().is_some_and(|(reg, _, _)| {
+                                    reg.entries.iter().any(|e| {
+                                        e.domain == Some(dom) || dom.matches_server(&e.server_id)
+                                    })
+                                });
+                                if has_dom_tools {
+                                    merged
+                                        .into_iter()
+                                        .filter(|full_name| {
+                                            dynamic_router.as_ref().is_some_and(|(reg, _, _)| {
+                                                reg.index_of(full_name)
+                                                    .and_then(|idx| reg.entries.get(idx))
+                                                    .is_some_and(|e| {
+                                                        e.domain == Some(dom)
+                                                            || dom.matches_server(&e.server_id)
+                                                            || (e.domain.is_none()
+                                                                && is_builtin_tool(full_name))
+                                                    })
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                merged
+                            };
+                            if !filtered_merged.is_empty() {
+                                cache.record(query_vec, domain_hint, std::mem::take(&mut filtered_merged));
+                                routing_cache_dirty = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to compute query embedding for routing cache record"
+                            );
                         }
                     }
+                }
+            }
+            if routing_cache_dirty
+                && let Some(ref cache) = routing_cache
+            {
+                persist_routing_cache_best_effort(cache, &routing_cache_path);
+                routing_cache_dirty = false;
+            }
+
+            if !progress_nudge_sent
+                && !turn_saved_output
+                && self.config.max_steps >= 3
+                && turn_steps < self.config.max_steps
+                && turn_steps * 100 > self.config.max_steps * 60
+            {
+                let remaining = self.config.max_steps.saturating_sub(turn_steps);
+                let needs_file_output = prompt_requires_file_or_image_output(
+                    &latest_real_user_prompt(&messages, &job),
+                );
+                let nudge = if needs_file_output {
+                    format!(
+                        "[System Progress Notice: You have used {turn_steps}/{} steps in this turn ({remaining} step(s) remaining) without saving or exporting a final output file yet. Stop exploratory calls and immediately create, populate, and save/export the final deliverable inside the workspace.]",
+                        self.config.max_steps
+                    )
+                } else {
+                    format!(
+                        "[System Progress Notice: You have used {turn_steps}/{} steps in this turn ({remaining} step(s) remaining). Stop additional exploratory or page-rendering calls and immediately synthesize your findings into a clear final response for the user.]",
+                        self.config.max_steps
+                    )
+                };
+                if let Some(last_msg) = messages.last_mut()
+                    && matches!(last_msg.role, MessageRole::Tool | MessageRole::User)
+                {
+                    if !last_msg.content.is_empty() {
+                        last_msg.content.push_str("\n\n");
+                    }
+                    last_msg.content.push_str(&nudge);
+                    progress_nudge_sent = true;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "progress_nudge",
+                        json!({
+                            "turn_steps": turn_steps,
+                            "max_steps": self.config.max_steps,
+                            "remaining_steps": remaining,
+                        }),
+                    )?;
                 }
             }
 
@@ -1198,21 +3178,28 @@ impl Harness {
         if job.status != JobStatus::WaitingApproval {
             return Err(HarnessError::NotWaitingApproval(job_id.to_string()));
         }
+        let _waiting_pin_release = WaitingApprovalPinRelease::from_job(&self.mcp, &job);
         let pending = self
             .storage
             .get_pending_approval(job_id)?
             .ok_or_else(|| HarnessError::MissingPendingApproval(job_id.to_string()))?;
 
+        let reviewer_note = note.clone();
         self.storage
             .decide_approval(&pending.id, ApprovalDecision::Approved, note)?;
 
         let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
-        if job.step_count as usize >= self.config.max_steps {
-            return self.fail_job(
-                job,
-                messages,
-                format!("Exceeded max_steps ({})", self.config.max_steps),
+        let turn_steps = if job.step_count == 0 {
+            0
+        } else {
+            count_current_turn_execution_steps(&messages).min(job.step_count.max(0) as usize)
+        };
+        if turn_steps >= self.config.max_steps {
+            let err_msg = format!(
+                "Exceeded max_steps ({}) [turn_steps: {turn_steps}, job.step_count: {}]",
+                self.config.max_steps, job.step_count
             );
+            return self.fail_job(job, messages, err_msg);
         }
         if let Err(budget_err) = context::check_token_budget(
             job.token_in + job.token_out,
@@ -1229,77 +3216,130 @@ impl Harness {
         let started = Instant::now();
 
         let args: Value = serde_json::from_str(&pending.args_json)?;
-        let exec_args = match extract_and_validate_paths_for_tool(
-            &pending.tool_name,
-            &args,
-            Path::new(&job.workspace),
-            job.input_path.as_deref().map(Path::new),
-            PermissionTier::ExternalSideEffect,
-            self.allow_external_read,
-            &self.allowed_read_dirs,
-        ) {
-            Ok((paths, norm)) => {
-                for p in paths {
-                    if !p.is_dir() {
-                        self.storage.snapshot_file(&job.id, &p)?;
+        let (exec_args, mut res) = if pending.tool_name == "request_user_checkpoint" {
+            let checkpoint_res = match builtin::parse_request_user_checkpoint(&args) {
+                Ok(req) => McpCallResult {
+                    text: builtin::format_checkpoint_approved_result(
+                        &req,
+                        reviewer_note.as_deref(),
+                    ),
+                    is_error: false,
+                    images: Vec::new(),
+                    structured: None,
+                },
+                Err(err) => McpCallResult {
+                    text: format!("ERROR: Invalid request_user_checkpoint: {err}"),
+                    is_error: true,
+                    images: Vec::new(),
+                    structured: None,
+                },
+            };
+            (args, checkpoint_res)
+        } else {
+            let exec_args = match extract_and_validate_paths_for_tool(
+                &pending.tool_name,
+                &args,
+                Path::new(&job.workspace),
+                job.input_path.as_deref().map(Path::new),
+                PermissionTier::ExternalSideEffect,
+                self.allow_external_read,
+                &self.allowed_read_dirs,
+            ) {
+                Ok((paths, norm)) => {
+                    for p in paths {
+                        if !p.is_dir() {
+                            self.storage.snapshot_file(&job.id, &p)?;
+                        }
                     }
+                    norm
                 }
-                norm
-            }
-            Err(sandbox_err) => {
-                // Fail closed: never execute unvalidated raw arguments on sandbox error.
-                let latency = started.elapsed().as_millis() as i64;
-                self.storage.insert_step(&Step {
-                    id: step_id,
-                    job_id: job.id.clone(),
-                    step_no,
-                    phase: "executing".to_string(),
-                    tool_name: Some(pending.tool_name.clone()),
-                    args_json: Some(pending.args_json.clone()),
-                    result_ref: Some(sandbox_err.clone()),
-                    status: "sandbox_denied".to_string(),
-                    latency_ms: latency,
-                    created_at: Utc::now(),
-                })?;
-                append_trace(
-                    &self.paths.traces_dir,
-                    &job.id,
-                    "sandbox_denied",
-                    json!({
-                        "step_no": step_no,
-                        "approval_id": pending.id,
-                        "tool": pending.tool_name,
-                        "error": sandbox_err,
-                    }),
-                )?;
-                messages.push(Message::tool_result(
-                    &pending.tool_name,
-                    tc_id,
-                    format!("ERROR: {sandbox_err}"),
-                ));
-                job.status = JobStatus::Executing;
-                job.messages_json = serde_json::to_string(&messages)?;
-                self.storage.update_job(&job)?;
-                return self.run_job(job_id, flow).await;
-            }
-        };
+                Err(sandbox_err) => {
+                    // Fail closed: never execute unvalidated raw arguments on sandbox error.
+                    let latency = started.elapsed().as_millis() as i64;
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(pending.tool_name.clone()),
+                        args_json: Some(pending.args_json.clone()),
+                        result_ref: Some(sandbox_err.clone()),
+                        status: "sandbox_denied".to_string(),
+                        latency_ms: latency,
+                        created_at: Utc::now(),
+                    })?;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "sandbox_denied",
+                        json!({
+                            "step_no": step_no,
+                            "approval_id": pending.id,
+                            "tool": pending.tool_name,
+                            "error": sandbox_err,
+                        }),
+                    )?;
+                    messages.push(Message::tool_result(
+                        &pending.tool_name,
+                        tc_id,
+                        format!("ERROR: {sandbox_err}"),
+                    ));
+                    job.status = JobStatus::Executing;
+                    job.messages_json = serde_json::to_string(&messages)?;
+                    self.storage.update_job(&job)?;
+                    return self.run_job(job_id, flow).await;
+                }
+            };
 
-        let res = dispatch_tool_call(
-            &self.storage,
-            &self.mcp,
-            &self.paths.scratch_dir,
-            &job.id,
-            self.config.max_file_chunk_bytes,
-            &pending.tool_name,
-            &exec_args,
-        )
-        .await?;
+            let res = dispatch_tool_call(
+                &self.storage,
+                &self.mcp,
+                &self.hybrid_executor,
+                self.research_executor.as_deref(),
+                &self.paths.scratch_dir,
+                Some(Path::new(&job.workspace)),
+                &job.id,
+                self.config.max_file_chunk_bytes,
+                &pending.tool_name,
+                &exec_args,
+                false,
+            )
+            .await?;
+            (exec_args, res)
+        };
+        let _ = promote_batch_failure_if_needed(&pending.tool_name, &mut res);
+        if res.is_error && !is_builtin_tool(&pending.tool_name) {
+            let schema = self.tool_registry.as_ref().and_then(|lock| {
+                lock.read()
+                    .ok()
+                    .and_then(|g| g.parse_input_schema(&pending.tool_name).ok())
+            });
+            res.text = mcp_router::format_mcp_execution_error(
+                &pending.tool_name,
+                &res.text,
+                schema.as_ref(),
+            );
+        }
         let latency = started.elapsed().as_millis() as i64;
         let _ = self
             .storage
             .set_task_status_for_job(&job.id, "proposed", "assigned")?;
 
-        let processed = process_tool_success(
+        let approve_subtool_snap: Option<Arc<mcp_router::SubtoolIndex>> =
+            if !res.is_error
+                && context::unwrap_discovery_tool_call(&pending.tool_name, &exec_args).is_some()
+            {
+                self.subtool_index.as_ref().and_then(|lock| {
+                    lock.read()
+                        .ok()
+                        .filter(|g| !g.is_empty())
+                        .map(|g| Arc::new(g.clone()))
+                })
+            } else {
+                None
+            };
+        let approve_query = latest_real_user_prompt(&messages, &job);
+        let processed = process_tool_success_scoped(
             &ToolOutputCtx {
                 scratch_dir: &self.paths.scratch_dir,
                 job_id: &job.id,
@@ -1310,7 +3350,11 @@ impl Harness {
             &pending.tool_name,
             &exec_args,
             &res,
+            self.config.max_tool_result_tokens,
+            &approve_query,
+            approve_subtool_snap.as_deref(),
         )?;
+        let offloaded_path = processed.offloaded_path.clone();
         let mut result_for_llm = processed.text;
         let (effective_llm, pool_vision): (Arc<dyn LlmProvider>, Option<Arc<dyn LlmProvider>>) =
             if let Some(ref pool) = self.model_pool {
@@ -1356,6 +3400,25 @@ impl Harness {
             latency_ms: latency,
             created_at: Utc::now(),
         })?;
+        let approve_turn = (messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .count() as i64)
+            .max(1);
+        best_effort_append_chat_log(
+            &self.storage,
+            &NewChatLogEntry::tool_call(
+                &job.id,
+                approve_turn,
+                "tool",
+                format!("Approved & executed {}", pending.tool_name),
+                &pending.tool_name,
+            )
+            .with_tool_args_json(exec_args.to_string())
+            .with_tool_result_summary(context::truncate_for_prompt(&result_for_llm, 500))
+            .with_is_error(res.is_error)
+            .with_latency_ms(latency),
+        );
 
         let mut tool_msg = Message::tool_result(&pending.tool_name, tc_id, result_for_llm);
         if !attached_images.is_empty() {
@@ -1366,6 +3429,28 @@ impl Harness {
         job.status = JobStatus::Executing;
         job.messages_json = serde_json::to_string(&messages)?;
         self.storage.update_job(&job)?;
+        if let Some(ref path) = offloaded_path {
+            let mut cp_state = CheckpointState::default();
+            let mut active_tools = Vec::new();
+            if let Some(prev) = self.storage.get_latest_task_checkpoint(&job.id)? {
+                cp_state.committed_plan = prev.parse_plan()?;
+                cp_state.temp_files = prev.parse_temp_files()?;
+                cp_state.handoff_state_json = prev.handoff_state_json;
+                active_tools = serde_json::from_str(&prev.active_session_tools_json)
+                    .unwrap_or_default();
+            }
+            if !cp_state.temp_files.contains(path) {
+                cp_state.temp_files.push(path.clone());
+            }
+            persist_task_checkpoint(
+                &self.storage,
+                &job.id,
+                step_no,
+                &cp_state,
+                &active_tools,
+                "executing",
+            )?;
+        }
         append_trace(
             &self.paths.traces_dir,
             &job.id,
@@ -1386,6 +3471,7 @@ impl Harness {
         if job.status != JobStatus::WaitingApproval {
             return Err(HarnessError::NotWaitingApproval(job_id.to_string()));
         }
+        let _waiting_pin_release = WaitingApprovalPinRelease::from_job(&self.mcp, &job);
         if let Some(pending) = self.storage.get_pending_approval(job_id)? {
             self.storage
                 .decide_approval(&pending.id, ApprovalDecision::Rejected, note)?;
@@ -1437,12 +3523,51 @@ impl Harness {
         self.run_job(job_id, flow).await
     }
 
+    pub async fn resume_from_checkpoint(
+        &self,
+        job_id: &str,
+        flow: Option<&FlowDefinition>,
+    ) -> Result<Job> {
+        let mut job = self.storage.get_job(job_id)?;
+        if matches!(job.status, JobStatus::Failed | JobStatus::Paused) {
+            let was_failed = job.status == JobStatus::Failed;
+            job.status = JobStatus::Executing;
+            job.last_error = None;
+            if was_failed
+                && let Ok(mut messages) = serde_json::from_str::<Vec<Message>>(&job.messages_json)
+                && count_current_turn_tool_steps(&messages) > 0
+            {
+                for orphaned in trailing_unresponded_tool_calls(&messages) {
+                    messages.push(Message::tool_result(
+                        &orphaned.name,
+                        orphaned.id,
+                        "Interrupted when job failed before executing this tool call; re-evaluate if still needed.",
+                    ));
+                }
+                messages.push(Message::user(
+                    "[System Resume Notice: Resuming failed job with a fresh per-turn execution step budget. Continue from the current state and produce the remaining deliverable.]",
+                ));
+                job.messages_json = serde_json::to_string(&messages)?;
+            }
+            self.storage.update_job(&job)?;
+            append_trace(
+                &self.paths.traces_dir,
+                &job.id,
+                "job_resumed_from_checkpoint",
+                json!({ "was_failed": was_failed }),
+            )?;
+        }
+        self.run_job(job_id, flow).await
+    }
+
     pub fn cancel_job(&self, job_id: &str) -> Result<Job> {
         let mut job = self.storage.get_job(job_id)?;
         if !matches!(
             job.status,
             JobStatus::Completed | JobStatus::RolledBack | JobStatus::Cancelled
         ) {
+            let _waiting_pin_release = (job.status == JobStatus::WaitingApproval)
+                .then(|| WaitingApprovalPinRelease::from_job(&self.mcp, &job));
             if let Some(pending) = self.storage.get_pending_approval(job_id)? {
                 self.storage.decide_approval(
                     &pending.id,
@@ -1473,11 +3598,32 @@ impl Harness {
         self.run_job(job_id, flow).await
     }
 
-    fn fail_job(&self, mut job: Job, messages: Vec<Message>, reason: String) -> Result<Job> {
+    #[allow(dead_code)]
+    fn fail_job(&self, job: Job, messages: Vec<Message>, reason: String) -> Result<Job> {
+        self.fail_job_with_checkpoint(job, messages, reason, None)
+    }
+
+    fn fail_job_with_checkpoint(
+        &self,
+        mut job: Job,
+        messages: Vec<Message>,
+        reason: String,
+        checkpoint: Option<(&CheckpointState, &[String])>,
+    ) -> Result<Job> {
         job.status = JobStatus::Failed;
         job.last_error = Some(reason.clone());
-        job.messages_json = serde_json::to_string(&messages)?;
+        job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
         self.storage.update_job(&job)?;
+        if let Some((cp_state, active_tools)) = checkpoint {
+            persist_task_checkpoint(
+                &self.storage,
+                &job.id,
+                job.step_count,
+                cp_state,
+                active_tools,
+                "failed",
+            )?;
+        }
         append_trace(
             &self.paths.traces_dir,
             &job.id,
@@ -1488,22 +3634,499 @@ impl Harness {
     }
 }
 
+#[derive(Default)]
+struct CheckpointState {
+    committed_plan: Option<ExecutionPlan>,
+    temp_files: Vec<String>,
+    handoff_state_json: Option<String>,
+}
+
+fn active_tools_from_router(
+    dynamic_router: &Option<(
+        Arc<mcp_router::ToolRegistry>,
+        mcp_router::HybridRetriever,
+        mcp_router::StickyToolTracker,
+    )>,
+) -> Vec<String> {
+    dynamic_router
+        .as_ref()
+        .map(|(_, _, sticky)| sticky.active_tools())
+        .unwrap_or_default()
+}
+
+fn persist_task_checkpoint(
+    storage: &Storage,
+    job_id: &str,
+    step_index: i64,
+    state: &CheckpointState,
+    active_session_tools: &[String],
+    status: &str,
+) -> Result<()> {
+    let mut entry = NewTaskCheckpoint::new(job_id, step_index, status)
+        .with_active_session_tools(active_session_tools)?
+        .with_temp_files(&state.temp_files)?;
+    if let Some(ref plan) = state.committed_plan {
+        entry = entry.with_plan(plan)?;
+    }
+    if let Some(ref hs) = state.handoff_state_json {
+        entry = entry.with_handoff_state_json(hs);
+    }
+    storage.save_task_checkpoint(&entry)?;
+    Ok(())
+}
+
+pub(crate) fn ensure_tool_within_cap(
+    tools: &mut Vec<ToolSpec>,
+    spec: ToolSpec,
+    cap: usize,
+    protected_prefix: usize,
+) {
+    if tools.iter().any(|t| t.name == spec.name) || cap == 0 {
+        return;
+    }
+    if tools.len() < cap {
+        tools.push(spec);
+    } else if let Some(drop_idx) = (protected_prefix..tools.len()).rev().find(|&i| {
+        !is_protected_dynamic_builtin(&tools[i].name)
+    }) {
+        tools.remove(drop_idx);
+        tools.push(spec);
+    }
+}
+
+fn is_protected_dynamic_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "read_temp_slice"
+            | "scratch__read_chunk"
+            | "request_user_checkpoint"
+            | "commit_execution_plan"
+            | "image__render_svg"
+            | "file__write_text"
+            | "file__read_chunk"
+            | "file__inspect"
+            | "file__list_dir"
+            | "doc__extract_text"
+            | "board__create_task"
+    ) || name.starts_with("doc__")
+        || research_tools::is_research_tool(name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inject_dynamic_builtins(
+    selected: &mut Vec<ToolSpec>,
+    policy: &PolicyEngine,
+    servers: &[String],
+    mcp_servers: &[String],
+    has_board: bool,
+    has_research_executor: bool,
+    query: &str,
+    job: &Job,
+    checkpoint_state: &CheckpointState,
+    max_file_chunk_bytes: usize,
+    dynamic_cap: usize,
+    protected_prefix: usize,
+    meta_tool_count: usize,
+) {
+    // Always preserve meta-tools + sticky/unlocked MCP tools, plus at least 3 top retrieved MCP tools
+    // whenever MCP tools are present so MCP servers are never starved by builtins.
+    let mcp_count = selected
+        .iter()
+        .filter(|t| !mcp_router::is_meta_tool(&t.name) && !is_builtin_tool(&t.name))
+        .count();
+    let min_mcp_keep = if mcp_servers.is_empty() {
+        0
+    } else {
+        let sticky_mcp = protected_prefix.saturating_sub(meta_tool_count);
+        sticky_mcp.max(3).min(mcp_count)
+    };
+    let effective_protected = (meta_tool_count + min_mcp_keep)
+        .max(protected_prefix)
+        .min(selected.len());
+
+    let mut try_add = |spec: ToolSpec, force_prefix: Option<usize>| {
+        if policy.classify(&spec.name) == PermissionTier::Disabled {
+            return;
+        }
+        let prefix = force_prefix.unwrap_or(effective_protected);
+        ensure_tool_within_cap(selected, spec, dynamic_cap, prefix);
+    };
+
+    // Priority 1: Critical control / offload tools (must never be starved even at tight cap=10)
+    try_add(builtin::request_user_checkpoint_tool_spec(), Some(meta_tool_count));
+    if !checkpoint_state.temp_files.is_empty() {
+        try_add(builtin::read_temp_slice_tool_spec(), Some(meta_tool_count));
+    }
+    let explicit_research_server = servers.iter().any(|s| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == "research" || lower == "research.web"
+    });
+    if (has_research_executor || explicit_research_server)
+        && research_tools::should_activate_research_tools(servers, mcp_servers, query)
+    {
+        for spec in builtin::research_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+
+    // Priority 2: Visual & file authoring builtins
+    let is_visual_context = mcp_servers.iter().any(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "photo" | "vector" | "fig" | "deck"
+        )
+    }) || prompt_mentions_image_output(query);
+    if is_visual_context {
+        for spec in builtin::image_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+
+    let file_specs = builtin::file_tool_specs(max_file_chunk_bytes);
+    let find_file = |name: &str| file_specs.iter().find(|s| s.name == name).cloned();
+    if let Some(write_spec) = find_file("file__write_text") {
+        try_add(write_spec, None);
+    }
+    if let Some(read_spec) = find_file("file__read_chunk") {
+        try_add(read_spec, None);
+    }
+
+    // Priority 3: Attached file / office reader & execution plan
+    let has_input_or_office = job.input_path.is_some()
+        || mcp_servers.iter().any(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "word" | "grid" | "deck" | "pdf"
+            )
+        });
+    if has_input_or_office {
+        try_add(builtin::doc_extract_text_tool_spec(), None);
+    }
+    if checkpoint_state.committed_plan.is_none() {
+        try_add(builtin::plan_tool_spec(), None);
+    }
+
+    // Priority 4: Workspace navigation & inspection + QA / board tools if cap permits
+    if let Some(list_spec) = find_file("file__list_dir") {
+        try_add(list_spec, None);
+    }
+    if let Some(inspect_spec) = find_file("file__inspect") {
+        try_add(inspect_spec, None);
+    }
+    if !is_visual_context {
+        for spec in builtin::image_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+    if has_board {
+        for spec in builtin::board_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+    for spec in builtin::doc_tool_specs_for_servers(servers) {
+        try_add(spec, None);
+    }
+    if !checkpoint_state.temp_files.is_empty() {
+        for spec in builtin::scratch_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+}
+
+fn is_ephemeral_harness_nudge(msg: &Message) -> bool {
+    if msg.role != MessageRole::User {
+        return false;
+    }
+    let trimmed = msg.content.trim_start();
+    trimmed.starts_with("Your previous response was empty")
+        || trimmed.starts_with("Thinking budget exhausted before producing output")
+        || trimmed.starts_with("[System Deliverable Check]")
+}
+
+fn strip_ephemeral_nudges(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter(|m| !is_ephemeral_harness_nudge(m))
+        .cloned()
+        .collect()
+}
+
+fn snapshot_workspace_files(workspace: &Path) -> BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)> {
+    let mut out = BTreeMap::new();
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        out: &mut BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>,
+    ) {
+        if depth > 4 || !dir.is_dir() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            if p.is_file() {
+                if let Ok(meta) = fs::metadata(&p) {
+                    out.insert(p, (meta.len(), meta.modified().ok()));
+                }
+            } else if p.is_dir() && depth < 4 {
+                walk(&p, depth + 1, out);
+            }
+        }
+    }
+    walk(workspace, 0, &mut out);
+    out
+}
+
+fn workspace_has_new_or_modified_files(
+    workspace: &Path,
+    before: &BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>,
+) -> bool {
+    let after = snapshot_workspace_files(workspace);
+    after.iter().any(|(path, meta)| before.get(path) != Some(meta))
+}
+
+fn latest_real_user_prompt(messages: &[Message], job: &Job) -> String {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User && !is_synthetic_user_message(&m.content))
+        .map(|m| strip_progress_notice_suffix(&m.content).to_string())
+        .unwrap_or_else(|| job.title.clone())
+}
+
+fn prompt_mentions_image_output(prompt: &str) -> bool {
+    let folded = skills::fold_vietnamese_ascii(prompt);
+    const IMAGE_SIGNALS: &[&str] = &[
+        "file anh",
+        "tep anh",
+        "tao anh",
+        "xuat anh",
+        "luu anh",
+        "hinh anh",
+        "anh minh hoa",
+        "anh full hd",
+        "photocraft",
+        "vectorcraft",
+        "cau doi",
+        "thiep",
+        "poster",
+        "ap phich",
+        "infographic",
+        "bieu do",
+        "so do",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "svg",
+        "image",
+        "illustration",
+        "chart",
+        "diagram",
+        "banner",
+    ];
+    IMAGE_SIGNALS
+        .iter()
+        .any(|kw| contains_ascii_phrase(&folded, kw))
+}
+
+fn prompt_indicates_workspace_or_file_work(prompt: &str) -> bool {
+    let folded = skills::fold_vietnamese_ascii(prompt);
+    if prompt_mentions_image_output(prompt) {
+        return true;
+    }
+    const FILE_WORK_SIGNALS: &[&str] = &[
+        "file",
+        "tep",
+        "tap tin",
+        "workspace",
+        "thu muc",
+        "folder",
+        "directory",
+        "luu thanh",
+        "luu file",
+        "luu ra",
+        "tao file",
+        "xuat file",
+        "xuat ra",
+        "ghi file",
+        "doc file",
+        "mo file",
+        "kiem tra file",
+        "save to",
+        "save as",
+        "write file",
+        "create file",
+        "export",
+        "docx",
+        "xlsx",
+        "pptx",
+        "pdf",
+        "csv",
+        "tsv",
+        "json",
+        "yaml",
+        "yml",
+        "xml",
+        "html",
+        "markdown",
+        "srt",
+        "vtt",
+        ".txt",
+        ".md",
+        ".csv",
+        ".json",
+        ".html",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".pdf",
+        "dinh kem",
+        "attached",
+    ];
+    FILE_WORK_SIGNALS
+        .iter()
+        .any(|kw| contains_ascii_phrase(&folded, kw))
+}
+
+pub(crate) fn prompt_requires_file_or_image_output(prompt: &str) -> bool {
+    let folded = skills::fold_vietnamese_ascii(prompt);
+    const NO_FILE_HINTS: &[&str] = &[
+        "khong can file",
+        "khong tao file",
+        "khong xuat file",
+        "chi tra loi",
+        "tra loi truc tiep",
+        "no file",
+        "direct text",
+    ];
+    if NO_FILE_HINTS
+        .iter()
+        .any(|h| contains_ascii_phrase(&folded, h))
+    {
+        return false;
+    }
+    const CREATE_VERBS: &[&str] = &[
+        "tao", "ve", "xuat", "luu", "ghi", "thiet ke", "the hien", "trinh bay", "lam", "soan",
+        "viet", "create", "make", "generate", "render", "draw", "design", "export", "save",
+        "write", "build",
+    ];
+    let has_create_verb = CREATE_VERBS
+        .iter()
+        .any(|v| contains_ascii_phrase(&folded, v));
+
+    if prompt_mentions_image_output(prompt) && has_create_verb {
+        return true;
+    }
+    const EXPLICIT_OUTPUT_PHRASES: &[&str] = &[
+        "tao file",
+        "luu file",
+        "xuat file",
+        "ghi file",
+        "luu thanh",
+        "xuat thanh",
+        "xuat ra",
+        "luu ra",
+        "tao tep",
+        "luu tep",
+        "xuat tep",
+        "create file",
+        "write file",
+        "save file",
+        "save as",
+        "save to",
+        "export to",
+        "export as",
+        "generate file",
+        "tao anh",
+        "file anh",
+        "xuat anh",
+        "luu anh",
+        "create image",
+        "generate image",
+        "render image",
+    ];
+    if EXPLICIT_OUTPUT_PHRASES
+        .iter()
+        .any(|kw| contains_ascii_phrase(&folded, kw))
+    {
+        return true;
+    }
+    const OUTPUT_EXTENSIONS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".webp", ".svg", ".docx", ".xlsx", ".pptx", ".pdf", ".csv",
+        ".md", ".txt", ".html", ".json",
+    ];
+    has_create_verb
+        && OUTPUT_EXTENSIONS
+            .iter()
+            .any(|ext| contains_ascii_phrase(&folded, ext))
+}
+
+fn contains_ascii_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if needle.starts_with('.') {
+        return haystack.contains(needle);
+    }
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn persist_routing_cache_best_effort(cache: &mcp_router::SemanticRoutingCache, path: &Path) {
+    if let Err(err) = cache.save_bincode(path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to persist semantic routing cache"
+        );
+    }
+}
+
 pub(crate) struct ProcessedToolResult {
     pub text: String,
     pub offloaded: bool,
+    pub offloaded_path: Option<String>,
     pub tainted: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_tool_call(
     storage: &Storage,
     mcp: &McpSupervisor,
+    hybrid_executor: &hybrid_dispatch::HybridExecutor,
+    research_executor: Option<&dyn research_tools::ResearchToolExecutor>,
     scratch_dir: &Path,
+    workspace: Option<&Path>,
     job_id: &str,
     max_file_chunk_bytes: usize,
     tool_name: &str,
     normalized_args: &Value,
+    is_read_only: bool,
 ) -> std::result::Result<McpCallResult, McpError> {
-    if tool_name == "scratch__read_chunk" {
+    if matches!(tool_name, "scratch__read_chunk" | "read_temp_slice") {
         Ok(
             match builtin::execute_scratch_tool(scratch_dir, job_id, tool_name, normalized_args) {
                 Ok(text) => McpCallResult {
@@ -1520,9 +4143,71 @@ pub(crate) async fn dispatch_tool_call(
                 },
             },
         )
+    } else if tool_name == "commit_execution_plan" {
+        Ok(match builtin::parse_commit_execution_plan(normalized_args) {
+            Ok(plan) => McpCallResult {
+                text: json!({
+                    "ok": true,
+                    "committed": true,
+                    "task_summary": plan.task_summary,
+                    "step_count": plan.steps.len(),
+                    "steps": plan.steps,
+                    "target_domains": plan.target_domains,
+                })
+                .to_string(),
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
+            },
+            Err(msg) => McpCallResult {
+                text: format!("ERROR: {msg}"),
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else if tool_name.starts_with("file__") {
         Ok(
-            match builtin::execute_file_tool(tool_name, normalized_args, max_file_chunk_bytes) {
+            match builtin::execute_file_tool_with_workspace(
+                workspace,
+                tool_name,
+                normalized_args,
+                max_file_chunk_bytes,
+            ) {
+                Ok(text) => McpCallResult {
+                    text,
+                    structured: None,
+                    is_error: false,
+                    images: Vec::new(),
+                },
+                Err(msg) => McpCallResult {
+                    text: msg,
+                    structured: None,
+                    is_error: true,
+                    images: Vec::new(),
+                },
+            },
+        )
+    } else if tool_name.starts_with("image__") {
+        Ok(
+            match builtin::execute_image_tool(workspace, tool_name, normalized_args) {
+                Ok(text) => McpCallResult {
+                    text,
+                    structured: None,
+                    is_error: false,
+                    images: Vec::new(),
+                },
+                Err(msg) => McpCallResult {
+                    text: msg,
+                    structured: None,
+                    is_error: true,
+                    images: Vec::new(),
+                },
+            },
+        )
+    } else if tool_name.starts_with("doc__") {
+        Ok(
+            match builtin::execute_doc_tool(tool_name, normalized_args, max_file_chunk_bytes) {
                 Ok(text) => McpCallResult {
                     text,
                     structured: None,
@@ -1554,9 +4239,49 @@ pub(crate) async fn dispatch_tool_call(
                 },
             },
         )
+    } else if research_tools::is_research_tool(tool_name) {
+        Ok(match research_executor {
+            Some(exec) => match research_tools::execute_research_tool(exec, tool_name, normalized_args).await {
+                Ok(text) => McpCallResult {
+                    text,
+                    structured: None,
+                    is_error: false,
+                    images: Vec::new(),
+                },
+                Err(msg) => McpCallResult {
+                    text: msg,
+                    structured: None,
+                    is_error: true,
+                    images: Vec::new(),
+                },
+            },
+            None => McpCallResult {
+                text: format!(
+                    "ERROR: research tool `{tool_name}` is not configured on this runtime"
+                ),
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else {
-        mcp.call_tool(tool_name, normalized_args.clone()).await
+        hybrid_executor
+            .dispatch_tool(
+                storage,
+                mcp,
+                scratch_dir,
+                workspace,
+                job_id,
+                tool_name,
+                normalized_args,
+                is_read_only,
+            )
+            .await
     }
+}
+
+pub(crate) fn clamped_dynamic_tool_limit(config: &HarnessConfig) -> usize {
+    config.dynamic_tool_limit.clamp(10, 15)
 }
 
 pub(crate) struct ToolOutputCtx<'a> {
@@ -1566,6 +4291,7 @@ pub(crate) struct ToolOutputCtx<'a> {
     pub business_servers: &'a BTreeSet<String>,
 }
 
+#[allow(dead_code)]
 pub(crate) fn process_tool_success(
     ctx: &ToolOutputCtx<'_>,
     file_stem: &str,
@@ -1573,13 +4299,90 @@ pub(crate) fn process_tool_success(
     args: &Value,
     res: &McpCallResult,
 ) -> std::io::Result<ProcessedToolResult> {
-    let (mut result_for_llm, offloaded) = context::offload_large_payload(
-        ctx.scratch_dir,
-        ctx.job_id,
+    process_tool_success_with_token_limit(ctx, file_stem, tool_name, args, res, usize::MAX)
+}
+
+#[allow(dead_code)]
+pub(crate) fn process_tool_success_with_token_limit(
+    ctx: &ToolOutputCtx<'_>,
+    file_stem: &str,
+    tool_name: &str,
+    args: &Value,
+    res: &McpCallResult,
+    max_tool_result_tokens: usize,
+) -> std::io::Result<ProcessedToolResult> {
+    let effective_text = if !res.is_error {
+        context::compact_list_commands_output(tool_name, &res.text)
+            .unwrap_or_else(|| res.text.clone())
+    } else {
+        res.text.clone()
+    };
+    finalize_processed_tool_result(
+        ctx,
         file_stem,
-        &res.text,
-        ctx.max_tool_result_bytes,
-    )?;
+        tool_name,
+        args,
+        res,
+        effective_text,
+        max_tool_result_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_tool_success_scoped(
+    ctx: &ToolOutputCtx<'_>,
+    file_stem: &str,
+    tool_name: &str,
+    args: &Value,
+    res: &McpCallResult,
+    max_tool_result_tokens: usize,
+    job_query: &str,
+    subtool_index: Option<&mcp_router::SubtoolIndex>,
+) -> std::io::Result<ProcessedToolResult> {
+    let effective_text = if !res.is_error {
+        context::compact_list_commands_scoped(tool_name, args, &res.text, job_query, subtool_index)
+            .or_else(|| context::compact_list_commands_output(tool_name, &res.text))
+            .unwrap_or_else(|| res.text.clone())
+    } else {
+        res.text.clone()
+    };
+    finalize_processed_tool_result(
+        ctx,
+        file_stem,
+        tool_name,
+        args,
+        res,
+        effective_text,
+        max_tool_result_tokens,
+    )
+}
+
+fn finalize_processed_tool_result(
+    ctx: &ToolOutputCtx<'_>,
+    file_stem: &str,
+    tool_name: &str,
+    args: &Value,
+    res: &McpCallResult,
+    effective_text: String,
+    max_tool_result_tokens: usize,
+) -> std::io::Result<ProcessedToolResult> {
+    let (mut result_for_llm, offloaded_path) = if !res.is_error
+        && matches!(
+            tool_name,
+            "scratch__read_chunk" | "read_temp_slice" | "file__read_chunk"
+        ) {
+        (effective_text, None)
+    } else {
+        context::offload_large_payload_with_token_limit(
+            ctx.scratch_dir,
+            ctx.job_id,
+            file_stem,
+            &effective_text,
+            ctx.max_tool_result_bytes,
+            max_tool_result_tokens,
+        )?
+    };
+    let offloaded = offloaded_path.is_some();
     let mut tainted = false;
     if !res.is_error && guard::is_taint_source_with_args(tool_name, args, ctx.business_servers) {
         tainted = true;
@@ -1596,6 +4399,7 @@ pub(crate) fn process_tool_success(
     Ok(ProcessedToolResult {
         text: result_for_llm,
         offloaded,
+        offloaded_path,
         tainted,
     })
 }
@@ -1605,6 +4409,355 @@ fn ensure_scratch_tool_present(tools: &mut Vec<ToolSpec>) {
         let mut specs = toolset::prune_tool_schemas(builtin::scratch_tool_specs());
         tools.append(&mut specs);
     }
+}
+
+pub(crate) fn is_synthetic_user_message(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.starts_with("<compacted_context>")
+        || trimmed.starts_with("<context_handoff>")
+        || trimmed.starts_with("Verification failed with the following issues:")
+        || trimmed.starts_with("Your previous response was empty")
+        || trimmed.starts_with("Thinking budget exhausted before producing output")
+        || trimmed.starts_with("[System Deliverable Check]")
+        || trimmed.starts_with("[System Resume Notice:")
+}
+
+struct WaitingApprovalPinRelease {
+    mcp: Arc<McpSupervisor>,
+    servers: Vec<String>,
+}
+
+impl WaitingApprovalPinRelease {
+    fn from_job(mcp: &Arc<McpSupervisor>, job: &Job) -> Self {
+        let servers = serde_json::from_str::<Vec<String>>(&job.active_servers_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !matches!(s.to_ascii_lowercase().as_str(), "board" | "builtin"))
+            .collect();
+        Self {
+            mcp: Arc::clone(mcp),
+            servers,
+        }
+    }
+}
+
+impl Drop for WaitingApprovalPinRelease {
+    fn drop(&mut self) {
+        for srv in &self.servers {
+            self.mcp.unpin_server(srv);
+        }
+    }
+}
+
+async fn collect_live_server_epochs(
+    mcp: &McpSupervisor,
+    servers: &[String],
+) -> BTreeMap<String, u64> {
+    let mut epochs = BTreeMap::new();
+    for srv in servers {
+        let ep = mcp.live_server_epoch(srv).await.unwrap_or(0);
+        epochs.insert(srv.clone(), ep);
+    }
+    epochs
+}
+
+pub(crate) fn promote_batch_failure_if_needed(
+    tool_name: &str,
+    res: &mut agent_mcp::McpCallResult,
+) -> Option<(u64, u64)> {
+    let raw = tool_name
+        .split_once("__")
+        .map(|(_, r)| r)
+        .unwrap_or(tool_name)
+        .to_ascii_lowercase();
+    if raw != "batch" && !raw.ends_with("_batch") {
+        return None;
+    }
+
+    let val = serde_json::from_str::<Value>(res.text.trim()).ok().or_else(|| {
+        let start = res.text.find('{')?;
+        let end = res.text.rfind('}')?;
+        (end > start)
+            .then(|| serde_json::from_str::<Value>(&res.text[start..=end]).ok())
+            .flatten()
+    })?;
+
+    let obj = val.as_object()?;
+    let (completed, failed) = if let Some(failed_n) = obj.get("failed").and_then(|v| v.as_u64()) {
+        let completed_n = obj
+            .get("completed")
+            .or_else(|| obj.get("succeeded"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        (completed_n, failed_n)
+    } else {
+        let arr = obj
+            .get("results")
+            .or_else(|| obj.get("steps"))
+            .and_then(|v| v.as_array())?;
+        let mut ok_cnt = 0u64;
+        let mut fail_cnt = 0u64;
+        for item in arr {
+            let item_failed = item.get("ok").and_then(|v| v.as_bool()) == Some(false)
+                || item.get("error").is_some_and(|e| !e.is_null());
+            if item_failed {
+                fail_cnt += 1;
+            } else if item.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                ok_cnt += 1;
+            }
+        }
+        (ok_cnt, fail_cnt)
+    };
+
+    if failed == 0 {
+        return None;
+    }
+
+    res.is_error = true;
+    let banner = if completed == 0 {
+        format!("[Batch Failure: 0 completed, {failed} failed]")
+    } else {
+        format!("[Batch Partial Failure: {completed} completed, {failed} failed]")
+    };
+    if !res.text.starts_with("[Batch ") {
+        res.text = format!("{banner}\n{}", res.text);
+    }
+    Some((completed, failed))
+}
+
+fn count_existing_handoffs(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|m| m.content.trim_start().starts_with("<context_handoff>"))
+        .count()
+}
+
+#[derive(Default)]
+struct ReadOnlyMemoCache {
+    entries: std::collections::HashMap<(String, String), (i64, String, String)>,
+}
+
+impl ReadOnlyMemoCache {
+    fn get(&self, tool_name: &str, canonical_args: &str) -> Option<(i64, &str)> {
+        self.entries
+            .get(&(tool_name.to_string(), canonical_args.to_string()))
+            .map(|(step, _, preview)| (*step, preview.as_str()))
+    }
+
+    fn insert(&mut self, tool_name: String, canonical_args: String, step_no: i64, server: String, preview: String) {
+        self.entries
+            .insert((tool_name, canonical_args), (step_no, server, preview));
+    }
+
+    fn invalidate_server(&mut self, server: &str) {
+        let srv_l = server.to_ascii_lowercase();
+        self.entries.retain(|_, (_, s, _)| s != &srv_l);
+    }
+}
+
+fn is_memoizable_readonly_tool(tool_name: &str) -> bool {
+    let Some((srv, raw)) = tool_name.split_once("__") else {
+        return false;
+    };
+    if srv == "board" {
+        return false;
+    }
+    let raw_l = raw.to_ascii_lowercase();
+    !raw_l.starts_with("wait_") && !raw_l.starts_with("poll_")
+}
+
+fn memo_server_of(tool_name: &str, args: &Value) -> String {
+    if tool_name == "craft__craft_call_tool"
+        && let Some(app) = args.get("app").and_then(|v| v.as_str())
+    {
+        let norm = app
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches("-cli")
+            .trim_end_matches("craft")
+            .to_string();
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    tool_name
+        .split_once("__")
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "other".to_string())
+}
+
+fn compact_memo_preview(text: &str, max_chars: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    context::truncate_for_prompt(&one_line, max_chars)
+}
+
+fn canonicalize_json_value(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonicalize_json_value(&map[k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(canonicalize_json_value).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn current_turn_slice(messages: &[Message]) -> &[Message] {
+    if let Some(last_user_idx) = messages.iter().rposition(|m| {
+        m.role == MessageRole::User
+            && (!is_synthetic_user_message(&m.content)
+                || m.content.trim_start().starts_with("[System Resume Notice:"))
+    }) {
+        &messages[last_user_idx + 1..]
+    } else {
+        messages
+    }
+}
+
+fn count_current_turn_tool_steps(messages: &[Message]) -> usize {
+    current_turn_slice(messages)
+        .iter()
+        .filter(|m| m.role == MessageRole::Tool)
+        .count()
+}
+
+fn count_current_turn_execution_steps(messages: &[Message]) -> usize {
+    current_turn_slice(messages)
+        .iter()
+        .filter(|m| {
+            m.role == MessageRole::Tool
+                && m.tool_name
+                    .as_deref()
+                    .is_none_or(|name| !mcp_router::is_meta_tool(name))
+        })
+        .count()
+}
+
+fn count_current_turn_discovery_meta_steps(messages: &[Message]) -> usize {
+    current_turn_slice(messages)
+        .iter()
+        .filter(|m| {
+            m.role == MessageRole::Tool
+                && m.tool_name
+                    .as_deref()
+                    .is_some_and(mcp_router::is_meta_tool)
+        })
+        .count()
+}
+
+fn seed_discovery_guard_from_current_turn(
+    messages: &[Message],
+    guard: &mut guard::DiscoveryLoopGuard,
+) {
+    let turn = current_turn_slice(messages);
+    let mut blocked_ids = std::collections::HashSet::new();
+    for m in turn {
+        if m.role == MessageRole::Tool
+            && m.content.starts_with("ERROR: Discovery tool")
+            && let Some(ref id) = m.tool_call_id
+        {
+            blocked_ids.insert(id.as_str());
+        }
+    }
+    for m in turn {
+        if m.role == MessageRole::Assistant {
+            for tc in &m.tool_calls {
+                if tc
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| blocked_ids.contains(id))
+                {
+                    continue;
+                }
+                guard.record_existing(&tc.name, &tc.arguments);
+            }
+        }
+    }
+}
+
+fn current_turn_has_progress_nudge(messages: &[Message]) -> bool {
+    current_turn_slice(messages)
+        .iter()
+        .any(|m| m.content.contains("[System Progress Notice:"))
+}
+
+fn is_save_or_output_tool(tool_name: &str, args: &Value) -> bool {
+    let Some((srv, raw)) = tool_name.split_once("__") else {
+        return false;
+    };
+    let raw_l = raw.to_ascii_lowercase();
+    if raw_l.contains("save")
+        || raw_l.contains("export")
+        || raw_l == "write_file"
+        || raw_l == "write_text"
+        || raw_l == "write"
+        || raw_l == "render_svg"
+        || raw_l.starts_with("create_doc")
+        || raw_l.starts_with("create_xlsx")
+        || raw_l.starts_with("create_pptx")
+        || raw_l.starts_with("write_doc")
+    {
+        return true;
+    }
+    if matches!(
+        raw_l.as_str(),
+        "execute" | "execute_command" | "run_command" | "tool_call"
+    ) && let Some(cmd) = args
+        .get("command")
+        .or_else(|| args.get("name"))
+        .and_then(|v| v.as_str())
+    {
+        let cmd_l = cmd.to_ascii_lowercase();
+        return cmd_l.contains("save") || cmd_l.contains("export");
+    }
+    if srv == "craft"
+        && raw_l == "craft_call_tool"
+        && let Some(inner) = args.get("tool").and_then(|v| v.as_str())
+    {
+        let inner_l = inner.to_ascii_lowercase();
+        return inner_l.contains("save") || inner_l.contains("export");
+    }
+    false
+}
+
+fn current_turn_has_saved_output(messages: &[Message]) -> bool {
+    let turn = current_turn_slice(messages);
+    let mut error_ids = std::collections::HashSet::new();
+    for m in turn {
+        if m.role == MessageRole::Tool
+            && is_failed_tool_message(&m.content)
+            && let Some(ref id) = m.tool_call_id
+        {
+            error_ids.insert(id.as_str());
+        }
+    }
+    for m in turn {
+        if m.role == MessageRole::Assistant {
+            for tc in &m.tool_calls {
+                if tc.id.as_deref().is_some_and(|id| error_ids.contains(id)) {
+                    continue;
+                }
+                if is_save_or_output_tool(&tc.name, &tc.arguments) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn trailing_unresponded_tool_calls(messages: &[Message]) -> Vec<ToolCall> {
@@ -1665,7 +4818,12 @@ pub fn build_artcraft_system_guide(
     allow_external_read: bool,
     allowed_read_dirs: &[PathBuf],
 ) -> String {
-    build_artcraft_system_guide_for_servers(workspace, allow_external_read, allowed_read_dirs, &[])
+    build_artcraft_system_guide_inner(
+        workspace,
+        allow_external_read,
+        allowed_read_dirs,
+        app_guides::build_ecosystem_overview(&[]),
+    )
 }
 
 pub fn build_artcraft_system_guide_for_servers(
@@ -1673,6 +4831,16 @@ pub fn build_artcraft_system_guide_for_servers(
     allow_external_read: bool,
     allowed_read_dirs: &[PathBuf],
     active_servers: &[String],
+) -> String {
+    let ecosystem = app_guides::build_active_ecosystem_overview(active_servers);
+    build_artcraft_system_guide_inner(workspace, allow_external_read, allowed_read_dirs, ecosystem)
+}
+
+fn build_artcraft_system_guide_inner(
+    workspace: &str,
+    allow_external_read: bool,
+    allowed_read_dirs: &[PathBuf],
+    ecosystem: String,
 ) -> String {
     let read_policy_note = if allow_external_read {
         if allowed_read_dirs.is_empty() {
@@ -1700,8 +4868,6 @@ pub fn build_artcraft_system_guide_for_servers(
         "External read policy: STRICT SANDBOX (only files inside workspace or explicitly attached input_path can be read; ask the user to attach a file or enable external read in Settings if needed).".to_string()
     };
 
-    let ecosystem = app_guides::build_active_ecosystem_overview(active_servers);
-
     format!(
         "You are Enterprise AI Agent running inside a sandboxed workspace at `{workspace}`.\n\
         Follow instructions carefully and ONLY write or modify files inside `{workspace}`. ALWAYS pass explicit full paths inside `{workspace}` for output arguments (especially inside meta-commands like `execute`/`run_command`/`tool_call`/`batch`, where relative paths are not automatically rewritten).\n\
@@ -1711,11 +4877,11 @@ pub fn build_artcraft_system_guide_for_servers(
         {ecosystem}\n\n\
         Rules for using ArtCraft tools:\n\
         1. Always respond in the same language as the user (e.g. Vietnamese if the user writes in Vietnamese).\n\
-        2. When the user asks to compose, generate, edit, or export a file (e.g. a Word document/report, spreadsheet, slide deck, PDF, CAD drawing, Figma design, SVG, or SRT), ALWAYS invoke the appropriate `<server>__<tool>` from `<active_tools>` below — never claim you cannot create files when a matching tool is active.\n\
-        3. Follow `<server_instructions>` and `<app_playbooks>` closely. For example, with WordCraft (`word__*`), create/open a document (`word__new_document`), add content (`word__type_text` / `word__execute` / `word__insert_table`), and explicitly call `word__save_document` with a `.docx` path inside `{workspace}` before finishing; then report the exact saved file path.\n\
-        4. Always save generated output files inside `{workspace}` and use exact output file names requested by the user or active flow steps.\n\
-        5. If a requested Craft App tool is NOT listed in `<active_tools>` below (or is listed under unavailable servers), check whether a meta-tool (`word__list_commands`+`word__execute`, `grid__list_commands`+`grid__execute_command`, `deck__list_commands`+`deck__run_command`, `pdf__tool_search`+`pdf__tool_call`, `cad__command_line`, `fig__run_command`, `craft__craft_find_tools`+`craft__craft_call_tool`) exposes it; otherwise do NOT invent tool names — provide the requested content directly and explain which Craft App needs to be installed in **Craft Apps**.\n\
-        6. When inspecting or reading large files inside `{workspace}` or allowed input paths, call `file__inspect` first to check size, binary status, line count, and preview, then paginate cleanly using `file__read_chunk` (`offset`/`max_bytes` or `start_line`/`max_lines`) instead of loading whole large files at once.\n"
+        2. When asked to create, edit, or export files (.docx, .xlsx, .pptx, .pdf, .dwg/.dxf, Figma, PNG/SVG, SRT), ALWAYS invoke matching tools from `<active_tools>`.\n\
+        3. Follow `<server_instructions>` and `<app_playbooks>`. Save outputs inside `{workspace}` with the exact requested filename (e.g. `word__save_document` for `.docx`, `image__render_svg` or `photo__doc_export` for `.png`) and report the exact saved path.\n\
+        4. If a Craft App tool is not in `<active_tools>`, check its meta-command (`*_list_commands`+`execute`/`run_command`, `pdf__tool_search`+`pdf__tool_call`, `cad__command_line`, `craft__craft_find_tools`+`craft__craft_call_tool`) or use built-in workspace tools (`image__render_svg`, `file__write_text`, `doc__extract_text`); never invent tool names.\n\
+        5. Inspect directories/files with `file__list_dir` or `file__inspect`, read slices with `file__read_chunk`, extract Office text with `doc__extract_text`, write `.txt`/`.md`/`.html`/`.svg`/`.csv`/`.json`/`.yaml`/`.xml`/`.srt` via `file__write_text`, and render crisp PNG/SVG images (poem cards, câu đối, posters, charts, diagrams) via `image__render_svg`.\n\
+        6. HITL & Checkpoints: Built-in workspace tools and Craft App MCP tools (`word__*`, `grid__*`, `deck__*`, `pdf__*`, `cad__*`, `fig__*`, `photo__*`, `vector__*`, `film__*`, `note__*`, `solid__*`, `craft__*`) execute directly with automatic workspace snapshots — NEVER ask permission before using them. System/local-impacting commands always require human approval. Use `request_user_checkpoint` ONLY after producing concrete intermediate results/artifacts in `{workspace}` when user confirmation/choice is needed for the final goal.\n"
     )
 }
 
@@ -1866,7 +5032,8 @@ pub fn refresh_active_tools_block_with_dropped(
     if !server_instructions.is_empty() {
         block.push_str("\n<server_instructions>\n");
         for (srv, instr) in server_instructions {
-            block.push_str(&format!("- `{srv}`: {instr}\n"));
+            let bounded = context::truncate_for_prompt(instr.trim(), 1_200);
+            block.push_str(&format!("- `{srv}`: {bounded}\n"));
         }
         block.push_str("</server_instructions>\n");
     }
@@ -1954,6 +5121,57 @@ pub fn refresh_active_skills_block(system_content: &mut String, skills: &[SkillD
     block.push_str(formatted.trim());
     block.push_str(END_TAG);
     system_content.push_str(&block);
+}
+
+pub fn refresh_cached_mcp_capabilities_block(system_content: &mut String, digest: &str) {
+    const START_TAG: &str = "\n<cached_mcp_capabilities>\n";
+    const END_TAG: &str = "\n</cached_mcp_capabilities>";
+    if let Some(start_idx) = system_content.find(START_TAG) {
+        if let Some(rel_end) = system_content[start_idx..].find(END_TAG) {
+            let end_idx = start_idx + rel_end + END_TAG.len();
+            system_content.replace_range(start_idx..end_idx, "");
+        } else {
+            system_content.truncate(start_idx);
+        }
+    }
+
+    let trimmed = digest.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let mut block = String::from(START_TAG);
+    block.push_str(trimmed);
+    block.push_str(END_TAG);
+    system_content.push_str(&block);
+}
+
+pub fn refresh_relevant_subtools_block(system_content: &mut String, formatted_block: &str) {
+    const OPEN_TAG: &str = "<relevant_subtools>";
+    const CLOSE_TAG: &str = "</relevant_subtools>";
+    if let Some(tag_idx) = system_content.find(OPEN_TAG) {
+        let start_idx = if tag_idx > 0 && system_content.as_bytes()[tag_idx - 1] == b'\n' {
+            tag_idx - 1
+        } else {
+            tag_idx
+        };
+        if let Some(rel_end) = system_content[tag_idx..].find(CLOSE_TAG) {
+            let end_idx = tag_idx + rel_end + CLOSE_TAG.len();
+            system_content.replace_range(start_idx..end_idx, "");
+        } else {
+            system_content.truncate(start_idx);
+        }
+    }
+
+    let trimmed = formatted_block.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if !system_content.is_empty() {
+        system_content.push('\n');
+    }
+    system_content.push_str(trimmed);
 }
 
 pub(crate) fn save_tool_images_to_workspace(
@@ -2074,19 +5292,47 @@ pub(crate) async fn route_tool_images(
     images.iter().map(|i| i.data.clone()).collect()
 }
 
+pub(crate) type DynamicRouterState = (
+    Arc<mcp_router::ToolRegistry>,
+    mcp_router::HybridRetriever,
+    mcp_router::StickyToolTracker,
+);
+
+struct JobToolsetSetup {
+    policy: PolicyEngine,
+    tools: Vec<ToolSpec>,
+    schema_map: HashMap<String, Value>,
+    unavailable_servers: Vec<(String, String)>,
+    dynamic_router: Option<DynamicRouterState>,
+    dynamic_embedder: Option<Arc<dyn mcp_router::Embedder>>,
+}
+
+#[cfg(test)]
 pub(crate) async fn chat_with_image_fallback(
     llm: &dyn LlmProvider,
     vision_llm: Option<&dyn LlmProvider>,
-    messages: &mut Vec<Message>,
+    messages: &mut [Message],
     tools: &[ToolSpec],
     workspace: &Path,
 ) -> std::result::Result<(ChatResponse, Option<String>), LlmError> {
+    let (resp, warn, _) =
+        chat_with_image_fallback_with_meta(llm, vision_llm, messages, tools, workspace).await?;
+    Ok((resp, warn))
+}
+
+pub(crate) async fn chat_with_image_fallback_with_meta(
+    llm: &dyn LlmProvider,
+    vision_llm: Option<&dyn LlmProvider>,
+    messages: &mut [Message],
+    tools: &[ToolSpec],
+    workspace: &Path,
+) -> std::result::Result<(ChatResponse, Option<String>, Option<String>), LlmError> {
     let req = ChatRequest {
-        messages: messages.clone(),
+        messages: messages.to_vec(),
         tools: tools.to_vec(),
     };
-    match llm.chat(req).await {
-        Ok(resp) => Ok((resp, None)),
+    match llm.chat_with_meta(req).await {
+        Ok((resp, fr)) => Ok((resp, None, fr)),
         Err(err) if agent_llm::is_image_unsupported_error(&err) => {
             let mut had_images = false;
             let mut routed_with_vision = false;
@@ -2156,14 +5402,309 @@ pub(crate) async fn chat_with_image_fallback(
             };
 
             let retry_req = ChatRequest {
-                messages: messages.clone(),
+                messages: messages.to_vec(),
                 tools: tools.to_vec(),
             };
-            let resp = llm.chat(retry_req).await?;
-            Ok((resp, warning))
+            let (resp, fr) = llm.chat_with_meta(retry_req).await?;
+            Ok((resp, warning, fr))
         }
         Err(err) => Err(err),
     }
+}
+
+pub(crate) fn collect_policy_metadata_from_registry(
+    registry: &mcp_router::ToolRegistry,
+) -> (
+    std::collections::BTreeMap<String, McpToolAnnotations>,
+    BTreeSet<String>,
+) {
+    let mut annotations = std::collections::BTreeMap::new();
+    let mut destructive_tools = BTreeSet::new();
+    for (entry, payload) in registry.entries.iter().zip(registry.payloads.iter()) {
+        if let Some(ref ann) = payload.annotations {
+            annotations.insert(entry.full_name.clone(), McpToolAnnotations::from(ann));
+        }
+        if entry.is_destructive {
+            destructive_tools.insert(entry.full_name.clone());
+        }
+    }
+    (annotations, destructive_tools)
+}
+
+fn seed_sticky_from_messages(
+    messages: &[Message],
+    registry: &mcp_router::ToolRegistry,
+    sticky: &mut mcp_router::StickyToolTracker,
+) {
+    for msg in current_turn_slice(messages) {
+        if msg.role != MessageRole::Tool {
+            continue;
+        }
+        let Some(ref tool_name) = msg.tool_name else {
+            continue;
+        };
+        if mcp_router::is_meta_tool(tool_name) {
+            if let Ok(parsed) = serde_json::from_str::<mcp_router::MetaToolOutput>(&msg.content) {
+                sticky.unlock_many(parsed.unlocked_tools);
+            }
+        } else if registry.index_of(tool_name).is_some() && !is_failed_tool_message(&msg.content) {
+            sticky.record_used(tool_name);
+        }
+    }
+}
+
+fn strip_progress_notice_suffix(text: &str) -> &str {
+    text.split("\n\n[System Progress Notice:")
+        .next()
+        .unwrap_or(text)
+        .trim()
+}
+
+#[allow(dead_code)]
+fn build_turn_retrieval_context(
+    messages: &[Message],
+    job: &Job,
+    flow: Option<&FlowDefinition>,
+    mcp_servers: &[String],
+) -> (String, Option<mcp_router::AppDomain>) {
+    let (query, domains) = build_turn_retrieval_context_multi(messages, job, flow, mcp_servers);
+    let single = if domains.len() == 1 {
+        Some(domains[0])
+    } else {
+        None
+    };
+    (query, single)
+}
+
+pub(crate) fn strip_internal_wrapper_tags(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for (open, close) in [
+        ("<request_plan", "</request_plan>"),
+        ("<untrusted_data", "</untrusted_data>"),
+        ("<compacted_context", "</compacted_context>"),
+        ("<context_handoff", "</context_handoff>"),
+    ] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(start) = lower.find(open) else {
+                break;
+            };
+            if let Some(rel_end) = lower[start..].find(close) {
+                out.replace_range(start..start + rel_end + close.len(), " ");
+            } else {
+                out.truncate(start);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn build_turn_retrieval_context_multi(
+    messages: &[Message],
+    job: &Job,
+    flow: Option<&FlowDefinition>,
+    mcp_servers: &[String],
+) -> (String, Vec<mcp_router::AppDomain>) {
+    let latest_user_raw = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User && !is_synthetic_user_message(&m.content))
+        .map(|m| strip_progress_notice_suffix(&m.content))
+        .unwrap_or(job.title.as_str());
+
+    let effective_user = if friction::is_low_signal_user_intent(latest_user_raw) {
+        messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == MessageRole::User && !is_synthetic_user_message(&m.content))
+            .map(|m| strip_progress_notice_suffix(&m.content))
+            .find(|txt| !friction::is_low_signal_user_intent(txt))
+            .unwrap_or(job.title.as_str())
+    } else {
+        latest_user_raw
+    };
+
+    let cleaned_user = strip_internal_wrapper_tags(effective_user);
+    let mut query_parts = Vec::new();
+    let user_snippet = context::truncate_for_prompt(cleaned_user.trim(), 500);
+    if !user_snippet.is_empty() {
+        query_parts.push(user_snippet);
+    }
+
+    if let Some(last_asst) = messages.iter().rev().find(|m| m.role == MessageRole::Assistant) {
+        let mut asst_bits = Vec::new();
+        let trimmed = last_asst.content.trim();
+        if !trimmed.is_empty() {
+            asst_bits.push(context::truncate_for_prompt(trimmed, 240));
+        }
+        if !last_asst.tool_calls.is_empty() {
+            let names: Vec<&str> = last_asst
+                .tool_calls
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            asst_bits.push(names.join(" "));
+        }
+        if !asst_bits.is_empty() {
+            query_parts.push(asst_bits.join(" "));
+        }
+    }
+
+    if let Some(last_tool) = messages.iter().rev().find(|m| m.role == MessageRole::Tool) {
+        let tool_name = last_tool.tool_name.as_deref().unwrap_or("");
+        let tool_snippet = context::truncate_for_prompt(last_tool.content.trim(), 200);
+        if !tool_name.is_empty() || !tool_snippet.is_empty() {
+            query_parts.push(format!("{tool_name} {tool_snippet}").trim().to_string());
+        }
+    }
+
+    if let Some(f) = flow
+        && !f.description.trim().is_empty()
+    {
+        query_parts.push(context::truncate_for_prompt(f.description.trim(), 160));
+    }
+
+    let query = query_parts.join(" | ");
+    let allowed_domains: Vec<mcp_router::AppDomain> = mcp_servers
+        .iter()
+        .filter_map(|s| mcp_router::AppDomain::from_server_id(s))
+        .collect();
+    let raw_inferred = mcp_router::AppDomain::infer_from_query(&cleaned_user);
+    let mut domains: Vec<mcp_router::AppDomain> = if allowed_domains.is_empty() {
+        raw_inferred
+    } else {
+        raw_inferred
+            .into_iter()
+            .filter(|d| allowed_domains.contains(d))
+            .collect()
+    };
+
+    if domains.is_empty() {
+        if let Some(ext_dom) = job
+            .input_path
+            .as_deref()
+            .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+            .and_then(mcp_router::AppDomain::from_extension)
+            .filter(|d| allowed_domains.is_empty() || allowed_domains.contains(d))
+        {
+            domains.push(ext_dom);
+        } else if mcp_servers.len() == 1
+            && let Some(single_dom) = mcp_router::AppDomain::from_server_id(&mcp_servers[0])
+        {
+            domains.push(single_dom);
+        }
+    }
+
+    (query, domains)
+}
+
+pub(crate) fn resolve_tool_schema(
+    tool_name: &str,
+    dynamic_reg: Option<&mcp_router::ToolRegistry>,
+    schema_map: &HashMap<String, Value>,
+    active_tools: &[ToolSpec],
+) -> Option<Value> {
+    if mcp_router::is_meta_tool(tool_name) {
+        return mcp_router::meta_tool_specs()
+            .into_iter()
+            .find(|s| s.name == tool_name)
+            .map(|s| s.input_schema);
+    }
+    if tool_name == "scratch__read_chunk" {
+        return builtin::scratch_tool_specs()
+            .into_iter()
+            .next()
+            .map(|s| s.input_schema);
+    }
+    if tool_name == "read_temp_slice" {
+        return Some(builtin::read_temp_slice_tool_spec().input_schema);
+    }
+    if tool_name == "commit_execution_plan" {
+        return Some(builtin::plan_tool_spec().input_schema);
+    }
+    if tool_name == "request_user_checkpoint" {
+        return Some(builtin::request_user_checkpoint_tool_spec().input_schema);
+    }
+    if tool_name.starts_with("file__")
+        && let Some(spec) = builtin::file_tool_specs(16_384)
+            .into_iter()
+            .find(|s| s.name == tool_name)
+    {
+        return Some(spec.input_schema);
+    }
+    if tool_name.starts_with("image__")
+        && let Some(spec) = builtin::image_tool_specs()
+            .into_iter()
+            .find(|s| s.name == tool_name)
+    {
+        return Some(spec.input_schema);
+    }
+    if tool_name.starts_with("doc__")
+        && let Some(spec) = builtin::all_doc_tool_specs()
+            .into_iter()
+            .find(|s| s.name == tool_name)
+    {
+        return Some(spec.input_schema);
+    }
+    if tool_name.starts_with("board__")
+        && let Some(spec) = builtin::board_tool_specs()
+            .into_iter()
+            .find(|s| s.name == tool_name)
+    {
+        return Some(spec.input_schema);
+    }
+    if research_tools::is_research_tool(tool_name)
+        && let Some(spec) = builtin::research_tool_specs().into_iter().find(|s| {
+            s.name == tool_name
+                || s.name.strip_prefix("research__") == Some(tool_name)
+        })
+    {
+        return Some(spec.input_schema);
+    }
+    if let Some(reg) = dynamic_reg
+        && let Ok(schema) = reg.parse_input_schema(tool_name)
+    {
+        return Some(schema);
+    }
+    if let Some(schema) = schema_map.get(tool_name) {
+        return Some(schema.clone());
+    }
+    active_tools
+        .iter()
+        .find(|t| t.name == tool_name)
+        .map(|t| t.input_schema.clone())
+}
+
+fn best_effort_append_chat_log(storage: &Storage, entry: &NewChatLogEntry) {
+    if let Err(err) = storage.append_chat_log(entry) {
+        tracing::debug!(
+            session_id = %entry.session_id,
+            error = %err,
+            "best-effort chat_logs append failed"
+        );
+    }
+}
+
+pub(crate) fn is_builtin_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "scratch__read_chunk"
+            | "read_temp_slice"
+            | "commit_execution_plan"
+            | "request_user_checkpoint"
+    ) || tool_name.starts_with("file__")
+        || tool_name.starts_with("image__")
+        || tool_name.starts_with("doc__")
+        || tool_name.starts_with("board__")
+        || research_tools::is_research_tool(tool_name)
+}
+
+fn is_failed_tool_message(content: &str) -> bool {
+    content.starts_with("ERROR:")
+        || content.starts_with("MCP call failed:")
+        || content.starts_with("MCP tool `")
+        || content.starts_with("Preflight argument validation failed")
 }
 
 #[cfg(test)]
@@ -2893,5 +6434,2199 @@ mod tests {
         // Fallback to default primary model
         let (chosen_default, _) = pool.resolve_for_skills_and_hint(&[], None);
         assert_eq!(chosen_default, "gpt-oss:120b");
+    }
+
+    #[tokio::test]
+    async fn followup_turn_gets_fresh_max_steps_and_progress_nudge_fires_past_60_percent() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let mut cfg = AppConfig::default();
+        cfg.harness.max_steps = 3;
+
+        // Turn 1 burns all 3 steps (3 > 60% won't fire on step 3 because 3 == max_steps,
+        // wait: at step 2 of 3, 200 > 180 -> progress nudge fires once after step 2!).
+        // Then follow-up user turn runs 2 more steps and completes cleanly even though
+        // cumulative job.step_count reaches 5 (> max_steps 3).
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            // Turn 1, step 1
+            ChatResponse {
+                content: "Step 1".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("s1".into()),
+                    name: "board__create_task".into(),
+                    arguments: json!({"title":"T1","assignee":"A","summary":"S1"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            // Turn 1, step 2 -> >60% (2/3) triggers progress nudge
+            ChatResponse {
+                content: "Step 2".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("s2".into()),
+                    name: "board__create_task".into(),
+                    arguments: json!({"title":"T2","assignee":"A","summary":"S2"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            // Turn 1, steps 3 & 4 -> step 4 hits max_steps(3)
+            ChatResponse {
+                content: "Step 3 and 4".into(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: Some("s3".into()),
+                        name: "board__create_task".into(),
+                        arguments: json!({"title":"T3","assignee":"A","summary":"S3"}),
+                    },
+                    ToolCall {
+                        id: Some("s4".into()),
+                        name: "board__create_task".into(),
+                        arguments: json!({"title":"T4","assignee":"A","summary":"S4"}),
+                    },
+                ],
+                usage: TokenUsage::default(),
+            },
+            // Follow-up turn (steps 4 & 5 cumulatively, steps 1 & 2 in turn 2)
+            ChatResponse {
+                content: "Followup step 1".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("f1".into()),
+                    name: "board__create_task".into(),
+                    arguments: json!({"title":"F1","assignee":"A","summary":"FS1"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Followup complete".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage.clone(), kb, mcp, llm, paths.clone(), &cfg);
+        let mut job = harness
+            .create_job(CreateJobRequest {
+                title: "Per-turn max_steps".into(),
+                source: "chat".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["board".into()],
+                user_prompt: "Turn 1".into(),
+            })
+            .unwrap();
+
+        let failed = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(failed.status, JobStatus::Failed);
+        assert_eq!(failed.step_count, 3);
+        assert!(failed.last_error.unwrap_or_default().contains("Exceeded max_steps"));
+
+        let msgs_t1: Vec<Message> = serde_json::from_str(&failed.messages_json).unwrap();
+        assert_eq!(
+            msgs_t1
+                .iter()
+                .filter(|m| m.content.contains("[System Progress Notice:"))
+                .count(),
+            1,
+            "expected exactly one progress nudge in turn 1"
+        );
+
+        // Simulate runtime.rs follow-up turn: append User message & re-queue without resetting job.step_count
+        let mut msgs_followup = msgs_t1;
+        msgs_followup.push(Message::user("continue"));
+        job = storage.get_job(&job.id).unwrap();
+        job.status = JobStatus::Queued;
+        job.last_error = None;
+        job.messages_json = serde_json::to_string(&msgs_followup).unwrap();
+        storage.update_job(&job).unwrap();
+
+        let completed = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(completed.status, JobStatus::Completed);
+        assert_eq!(completed.step_count, 4);
+    }
+
+    #[test]
+    fn process_tool_success_compacts_list_commands_before_offload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let biz = BTreeSet::new();
+
+        // Build ~11KB verbose JSON array like real word__list_commands output
+        let entries: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "id": format!("format.cmd{i}"),
+                    "label": format!("Command {i} Label"),
+                    "location": "Home › Font › Formatting Ribbon",
+                    "mutates": true,
+                    "params": "{\"value\"?: bool}",
+                    "shortcut": format!("Mod+Shift+{i}")
+                })
+            })
+            .collect();
+        let pretty = serde_json::to_string_pretty(&entries).unwrap();
+        assert!(pretty.len() > 8192);
+
+        let res = McpCallResult {
+            text: pretty,
+            structured: None,
+            is_error: false,
+            images: Vec::new(),
+        };
+        let out_ctx = ToolOutputCtx {
+            scratch_dir: tmp.path(),
+            job_id: "j_compact",
+            max_tool_result_bytes: 8192,
+            business_servers: &biz,
+        };
+        let processed = process_tool_success(
+            &out_ctx,
+            "step_2",
+            "word__list_commands",
+            &json!({"query": "font"}),
+            &res,
+        )
+        .unwrap();
+
+        assert!(
+            !processed.offloaded,
+            "compacted list_commands should fit inline without offloading, got {} bytes",
+            processed.text.len()
+        );
+        assert!(processed.text.len() < 2500);
+        assert!(processed.text.contains("format.cmd0: {\"value\"?: bool}"));
+        assert!(!processed.text.contains("Home › Font"));
+    }
+
+    #[tokio::test]
+    async fn run_job_blocks_excessive_list_commands_calls_per_server_per_turn() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let cfg = AppConfig::default();
+
+        // 4 calls to word__list_commands with different queries in one batch:
+        // first 3 pass the discovery guard (and fail on missing MCP server), 4th is blocked by guard
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "Listing commands repeatedly".into(),
+                tool_calls: (0..4)
+                    .map(|i| ToolCall {
+                        id: Some(format!("lc_{i}")),
+                        name: "word__list_commands".into(),
+                        arguments: json!({"query": format!("q_{i}")}),
+                    })
+                    .collect(),
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Fallback ok".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("b_ok".into()),
+                    name: "board__create_task".into(),
+                    arguments: json!({"title":"Done","assignee":"A","summary":"S"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Finished".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage, kb, mcp, llm, paths.clone(), &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Discovery guard".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["word".into(), "board".into()],
+                user_prompt: "Run".into(),
+            })
+            .unwrap();
+
+        let res = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(res.status, JobStatus::Completed);
+
+        let msgs: Vec<Message> = serde_json::from_str(&res.messages_json).unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.role == MessageRole::Tool
+                && m.content.contains("ERROR: Discovery tool `word__list_commands` blocked")
+        }));
+
+        let trace_text =
+            std::fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job.id))).unwrap();
+        assert!(trace_text.contains("\"event\":\"discovery_tool_blocked\""));
+    }
+
+    #[tokio::test]
+    async fn run_job_compacts_and_guards_command_list_tools() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let biz = BTreeSet::new();
+        let entries: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "id": format!("image.cmd{i}"),
+                    "label": format!("Photo Command {i}"),
+                    "menu": ["Image", "Adjustments"],
+                    "enabled": true,
+                    "params": "{\"width\":number}",
+                    "shortcut": format!("Ctrl+{i}")
+                })
+            })
+            .collect();
+        let pretty = serde_json::to_string_pretty(&entries).unwrap();
+        assert!(pretty.len() > 8192);
+
+        for tool_name in ["photo__command_list", "film__command_list", "pdf__command_list"] {
+            let res = McpCallResult {
+                text: pretty.clone(),
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
+            };
+            let out_ctx = ToolOutputCtx {
+                scratch_dir: tmp.path(),
+                job_id: "j_cmd_list_compact",
+                max_tool_result_bytes: 8192,
+                business_servers: &biz,
+            };
+            let processed = process_tool_success(
+                &out_ctx,
+                "step_1",
+                tool_name,
+                &json!({"filter": "image"}),
+                &res,
+            )
+            .unwrap();
+            assert!(!processed.offloaded, "{tool_name} should compact inline");
+            assert!(processed.text.contains("60 commands:"));
+            assert!(processed.text.contains("image.cmd0: {\"width\":number}"));
+            assert!(!processed.text.contains("Photo Command 0"));
+        }
+
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws_cmd_list");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let cfg = AppConfig::default();
+
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "Listing photo commands repeatedly".into(),
+                tool_calls: (0..4)
+                    .map(|i| ToolCall {
+                        id: Some(format!("pcl_{i}")),
+                        name: "photo__command_list".into(),
+                        arguments: json!({"filter": format!("f_{i}")}),
+                    })
+                    .collect(),
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Done".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage, kb, mcp, llm, paths.clone(), &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Command list guard".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["photo".into()],
+                user_prompt: "Edit photo".into(),
+            })
+            .unwrap();
+
+        let res = harness.run_job(&job.id, None).await.unwrap();
+        // All 4 tool calls failed (3 unknown-server mcp_error + 1 discovery guard policy_denied)
+        // with no output files -> fail closed while recording the discovery guard block.
+        assert_eq!(res.status, JobStatus::Failed);
+
+        let msgs: Vec<Message> = serde_json::from_str(&res.messages_json).unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.role == MessageRole::Tool
+                && m.content
+                    .contains("ERROR: Discovery tool `photo__command_list` blocked")
+        }));
+    }
+
+    #[test]
+    fn build_turn_retrieval_context_ignores_empty_reply_retry_and_respects_active_servers() {
+        let mut job = Job {
+            id: "j_ret".into(),
+            title: "Thiết kế poster Tết".into(),
+            source: "chat".into(),
+            flow_id: None,
+            workspace: "D:/ws".into(),
+            input_path: None,
+            status: JobStatus::Executing,
+            step_count: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            tainted: false,
+            verify_attempts: 0,
+            active_servers_json: "[\"photo\"]".into(),
+            messages_json: "[]".into(),
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("Làm báo cáo chúc mừng năm mới bằng ảnh"),
+            Message::user("làm tiếp task dang dở"),
+            Message::user(
+                "Your previous response was empty (no text and no tool calls). Output your final answer or call the required tool directly now.",
+            ),
+        ];
+        let (query, domain_hint) =
+            build_turn_retrieval_context(&msgs, &job, None, &["photo".to_string()]);
+        assert!(query.contains("chúc mừng năm mới"));
+        assert!(!query.contains("Your previous response was empty"));
+        assert_eq!(domain_hint, Some(mcp_router::AppDomain::Photo));
+
+        // Even if user mentions "báo cáo" (Word synonym), single active server "photo" wins over inactive domains.
+        job.title = "Tạo báo cáo".into();
+        let msgs2 = vec![Message::system("sys"), Message::user("Làm báo cáo")];
+        let (_, domain_hint2) =
+            build_turn_retrieval_context(&msgs2, &job, None, &["photo".to_string()]);
+        assert_eq!(domain_hint2, Some(mcp_router::AppDomain::Photo));
+    }
+
+    #[test]
+    fn refresh_cached_mcp_capabilities_block_replaces_cleanly() {
+        let mut sys = String::from("Base prompt");
+        refresh_cached_mcp_capabilities_block(&mut sys, "### word\n- `word__save_document`");
+        assert!(sys.contains("<cached_mcp_capabilities>"));
+        assert!(sys.contains("word__save_document"));
+
+        refresh_cached_mcp_capabilities_block(&mut sys, "### grid\n- `grid__save_workbook`");
+        assert_eq!(sys.matches("<cached_mcp_capabilities>").count(), 1);
+        assert!(!sys.contains("word__save_document"));
+        assert!(sys.contains("grid__save_workbook"));
+
+        refresh_cached_mcp_capabilities_block(&mut sys, "");
+        assert!(!sys.contains("<cached_mcp_capabilities>"));
+    }
+
+    #[tokio::test]
+    async fn read_only_memo_cache_hits_and_invalidates_on_mutation() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("notes.txt"), "initial line\n").unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let cfg = AppConfig::default();
+
+        // Call file__inspect twice (2nd hits cache), then file__write_file (invalidates),
+        // then file__inspect again (runs live and sees updated size).
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "Inspect 1".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("i1".into()),
+                    name: "file__inspect".into(),
+                    arguments: json!({"path": "notes.txt"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Inspect 2 (cache hit)".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("i2".into()),
+                    name: "file__inspect".into(),
+                    arguments: json!({"path": "notes.txt"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Mutate file".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("w1".into()),
+                    name: "file__write_file".into(),
+                    arguments: json!({"path": "notes.txt", "content": "updated much longer line\n"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Inspect 3 (after mutation)".into(),
+                tool_calls: vec![ToolCall {
+                    id: Some("i3".into()),
+                    name: "file__inspect".into(),
+                    arguments: json!({"path": "notes.txt"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Done".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage, kb, mcp, llm, paths.clone(), &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "RO memo cache".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec![],
+                user_prompt: "Check notes".into(),
+            })
+            .unwrap();
+
+        let done = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+
+        let msgs: Vec<Message> = serde_json::from_str(&done.messages_json).unwrap();
+        let tool_msgs: Vec<&Message> = msgs.iter().filter(|m| m.role == MessageRole::Tool).collect();
+        assert_eq!(tool_msgs.len(), 4);
+        assert!(tool_msgs[1].content.starts_with("[Cached from step 1:"));
+        assert!(!tool_msgs[3].content.starts_with("[Cached from step"));
+
+        let trace_text =
+            std::fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job.id))).unwrap();
+        assert_eq!(trace_text.matches("\"event\":\"tool_cache_hit\"").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_job_triggers_context_handoff_and_persists_checkpoint() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "A".repeat(400)).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let mut cfg = AppConfig::default();
+        // Tight window so post-prune tokens exceed handoff threshold once >4 messages exist
+        cfg.harness.context_window_tokens = 1350;
+        cfg.harness.compact_trigger_ratio = 0.65;
+        cfg.harness.compact_keep_recent_messages = 2;
+
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "Step 1 ".repeat(60),
+                tool_calls: vec![ToolCall {
+                    id: Some("h1".into()),
+                    name: "file__read_chunk".into(),
+                    arguments: json!({"path": "a.txt", "offset": 0, "max_bytes": 400}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Step 2 ".repeat(60),
+                tool_calls: vec![ToolCall {
+                    id: Some("h2".into()),
+                    name: "file__write_file".into(),
+                    arguments: json!({"path": "out.txt", "content": "saved poem"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Step 3 ".repeat(60),
+                tool_calls: vec![ToolCall {
+                    id: Some("h3".into()),
+                    name: "file__inspect".into(),
+                    arguments: json!({"path": "out.txt"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Completed after handoff".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage, kb, mcp, llm, paths.clone(), &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Context handoff".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec![],
+                user_prompt: "Read a.txt and save out.txt".into(),
+            })
+            .unwrap();
+
+        let done = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+
+        let cp_path = paths.scratch_dir.join(&job.id).join("handoff_1.json");
+        assert!(cp_path.exists(), "expected handoff_1.json checkpoint");
+        let cp: handoff::HandoffCheckpoint =
+            serde_json::from_str(&std::fs::read_to_string(&cp_path).unwrap()).unwrap();
+        assert_eq!(cp.handoff_no, 1);
+        assert!(cp.artifacts_written.iter().any(|p| p.ends_with("out.txt")));
+
+        let trace_text =
+            std::fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job.id))).unwrap();
+        assert!(trace_text.contains("\"event\":\"context_handoff\""));
+
+        let msgs: Vec<Message> = serde_json::from_str(&done.messages_json).unwrap();
+        assert!(msgs.iter().any(|m| m.content.contains("<context_handoff>")));
+    }
+
+    #[tokio::test]
+    async fn session3_4_dynamic_routing_cache_minification_token_offload_and_plan_checkpoint() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, TokenUsage};
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct CapturingProvider {
+            turns: Mutex<VecDeque<ChatResponse>>,
+            reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for CapturingProvider {
+            fn model_name(&self) -> &str {
+                "capturing-scripted"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.reqs.lock().unwrap().push(req);
+                    self.turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let dense_text = "Xin chào Việt Nam báo cáo kỹ thuật. ".repeat(30);
+        std::fs::write(ws.join("dense.txt"), &dense_text).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+
+        let embedder = mcp_router::default_embedder();
+        let mut catalog = mcp_router::build_mock_catalog();
+        // Add a tool with verbose metadata so minification removes $schema / title / $comment,
+        // plus file__inspect so a locally-dispatched tool in the registry succeeds and updates
+        // SemanticRoutingCache with used_tools.
+        catalog.push((
+            "word".to_string(),
+            agent_mcp::McpToolInfo {
+                name: "draft_summary".to_string(),
+                description: "Draft   a   summary   document   with   whitespace".to_string(),
+                input_schema: json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "title": "DraftSummaryArgs",
+                    "$comment": "redundant comment",
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "examples": ["sample"] }
+                    },
+                    "required": ["text"]
+                }),
+                annotations: None,
+            },
+        ));
+        catalog.push((
+            "file".to_string(),
+            agent_mcp::McpToolInfo {
+                name: "inspect".to_string(),
+                description: "Inspect a file inside workspace".to_string(),
+                input_schema: json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "title": "InspectArgs",
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+                annotations: None,
+            },
+        ));
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::build_from_tools(catalog, embedder.as_ref()).unwrap(),
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.dynamic_tool_limit = 12;
+        cfg.harness.enable_schema_minification = true;
+        cfg.harness.enable_semantic_routing_cache = true;
+        cfg.harness.max_tool_result_bytes = 65536;
+        cfg.harness.max_tool_result_tokens = 40;
+
+        let llm = Arc::new(CapturingProvider {
+            turns: Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    content: "Committing execution plan".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("p1".into()),
+                        name: "commit_execution_plan".into(),
+                        arguments: json!({
+                            "task_summary": "Read dense.txt via slice and summarize",
+                            "steps": ["Read dense.txt", "Slice scratch payload", "Finish"],
+                            "target_domains": ["word"]
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Inspecting and reading dense.txt".into(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: Some("i1".into()),
+                            name: "file__inspect".into(),
+                            arguments: json!({ "path": "dense.txt" }),
+                        },
+                        ToolCall {
+                            id: Some("f1".into()),
+                            name: "file__read_chunk".into(),
+                            arguments: json!({ "path": "dense.txt", "offset": 0, "max_bytes": 4096 }),
+                        },
+                    ],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Reading offloaded slice with read_temp_slice".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("s1".into()),
+                        name: "read_temp_slice".into(),
+                        arguments: json!({ "path": "step_2.txt", "start": 0, "length": 64 }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Done".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            reqs: Mutex::new(Vec::new()),
+        });
+
+        let harness = Harness::new(
+            storage.clone(),
+            kb,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(registry)
+        .with_embedder(embedder);
+
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Dense offload & plan".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["word".into()],
+                user_prompt: "Analyze dense.txt and draft summary".into(),
+            })
+            .unwrap();
+
+        let done = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+
+        // Verify tool budget guard, meta-tools pinned at 0..2, minification, and read_temp_slice exposure after offload
+        let reqs = llm.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        for (i, req) in reqs.iter().enumerate() {
+            assert!(
+                req.tools.len() >= 10 && req.tools.len() <= 12,
+                "turn {} tools len {} out of bounds",
+                i + 1,
+                req.tools.len()
+            );
+            assert_eq!(req.tools[0].name, "search_available_tools");
+            assert_eq!(req.tools[1].name, "activate_app_domain");
+            for tool in &req.tools {
+                let s = serde_json::to_string(&tool.input_schema).unwrap();
+                assert!(!s.contains("\"$schema\""), "unminified $schema in {}", tool.name);
+                assert!(!s.contains("\"$comment\""), "unminified $comment in {}", tool.name);
+            }
+        }
+        assert!(
+            reqs[2].tools.iter().any(|t| t.name == "read_temp_slice"),
+            "expected read_temp_slice in req[2] after token-limit offload"
+        );
+
+        // Verify checkpoints saved for plan, offloaded temp file, and final completion
+        let cps = storage.list_task_checkpoints(&job.id).unwrap();
+        assert!(cps.len() >= 3);
+        let latest = storage.get_latest_task_checkpoint(&job.id).unwrap().unwrap();
+        assert_eq!(latest.status, "completed");
+        let plan = latest.parse_plan().unwrap().expect("expected committed plan");
+        assert_eq!(plan.task_summary, "Read dense.txt via slice and summarize");
+        assert_eq!(plan.steps.len(), 3);
+        let temp_files = latest.parse_temp_files().unwrap();
+        assert!(
+            temp_files.iter().any(|p| p.ends_with("step_2.txt")),
+            "expected step_2.txt in temp_files: {temp_files:?}"
+        );
+        assert!(
+            !temp_files.iter().any(|p| p.ends_with("step_3.txt")),
+            "file__read_chunk (step 3) must not be re-offloaded: {temp_files:?}"
+        );
+
+        // Verify read_temp_slice execution succeeded
+        let steps = storage.list_steps(&job.id).unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.tool_name.as_deref() == Some("commit_execution_plan") && s.status == "ok")
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.tool_name.as_deref() == Some("read_temp_slice") && s.status == "ok")
+        );
+
+        // Verify semantic routing cache persisted on disk with recorded used tool
+        let cache_path = paths.routing_cache_path();
+        assert!(cache_path.exists(), "expected routing_cache.bin on disk");
+        let loaded_cache = mcp_router::SemanticRoutingCache::load_bincode(&cache_path).unwrap();
+        assert!(!loaded_cache.is_empty());
+        assert!(
+            loaded_cache
+                .entries()
+                .iter()
+                .any(|e| e.selected_tools.first().map(String::as_str) == Some("file__inspect")),
+            "expected file__inspect recorded at front of routing cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_from_checkpoint_restores_plan_sticky_tools_temp_files_and_handoff() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, TokenUsage};
+        use agent_storage::NewTaskCheckpoint;
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct CapturingProvider {
+            turns: Mutex<VecDeque<ChatResponse>>,
+            reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for CapturingProvider {
+            fn model_name(&self) -> &str {
+                "resume-scripted"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.reqs.lock().unwrap().push(req);
+                    self.turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let embedder = mcp_router::default_embedder();
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::build_from_tools(
+                mcp_router::build_mock_catalog(),
+                embedder.as_ref(),
+            )
+            .unwrap(),
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.dynamic_tool_limit = 12;
+
+        let llm = Arc::new(CapturingProvider {
+            turns: Mutex::new(VecDeque::from(vec![ChatResponse {
+                content: "Resumed and finished".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            }])),
+            reqs: Mutex::new(Vec::new()),
+        });
+
+        let harness = Harness::new(
+            storage.clone(),
+            kb,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(registry)
+        .with_embedder(embedder);
+
+        let mut job = harness
+            .create_job(CreateJobRequest {
+                title: "Resume checkpoint".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["word".into(), "cad".into()],
+                user_prompt: "Write a Word report".into(),
+            })
+            .unwrap();
+
+        // Simulate a job that paused/failed after saving a checkpoint with plan, sticky tool,
+        // temp file, and a handoff state not yet reflected in messages_json.
+        job.status = JobStatus::Failed;
+        job.step_count = 3;
+        job.last_error = Some("Simulated crash".into());
+        storage.update_job(&job).unwrap();
+
+        let scratch_file = paths.scratch_dir.join(&job.id).join("step_2.txt");
+        std::fs::create_dir_all(scratch_file.parent().unwrap()).unwrap();
+        std::fs::write(&scratch_file, "offloaded content").unwrap();
+
+        let plan = ExecutionPlan {
+            task_summary: "Complete CAD + Word workflow".into(),
+            steps: vec!["Draw CAD".into(), "Save Word".into()],
+            target_domains: vec!["autocad".into(), "word".into()],
+        };
+        let handoff_cp = handoff::HandoffCheckpoint {
+            handoff_no: 1,
+            turn_step_at_handoff: 3,
+            original_goal: "Complete CAD + Word workflow".into(),
+            completed_actions: vec!["cad__draw_polyline(WALLS)".into()],
+            active_handles: vec!["doc_1".into()],
+            artifacts_written: vec![],
+            failed_approaches: vec![],
+            remaining_guidance: "Continue from doc_1".into(),
+            ..Default::default()
+        };
+
+        storage
+            .save_task_checkpoint(
+                &NewTaskCheckpoint::new(&job.id, 3, "failed")
+                    .with_plan(&plan)
+                    .unwrap()
+                    .with_active_session_tools(&["cad__draw_polyline".to_string()])
+                    .unwrap()
+                    .with_temp_files(&[scratch_file.to_string_lossy().to_string()])
+                    .unwrap()
+                    .with_handoff_state(&serde_json::to_value(&handoff_cp).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let resumed = harness.resume_from_checkpoint(&job.id, None).await.unwrap();
+        assert_eq!(resumed.status, JobStatus::Completed);
+        assert_eq!(resumed.last_error, None);
+
+        let reqs = llm.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].tools.len() <= 12);
+        assert_eq!(reqs[0].tools[0].name, "search_available_tools");
+        assert_eq!(reqs[0].tools[1].name, "activate_app_domain");
+        assert!(
+            reqs[0].tools.iter().any(|t| t.name == "cad__draw_polyline"),
+            "expected restored sticky tool cad__draw_polyline"
+        );
+        assert!(
+            reqs[0].tools.iter().any(|t| t.name == "read_temp_slice"),
+            "expected read_temp_slice exposed for restored temp_files"
+        );
+        assert!(
+            reqs[0]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("<context_handoff>")
+                    && m.content.contains("Handoff #1")
+                    && m.content.contains("doc_1")),
+            "expected restored <context_handoff> message injected on resume"
+        );
+
+        let final_cp = storage.get_latest_task_checkpoint(&job.id).unwrap().unwrap();
+        assert_eq!(final_cp.status, "completed");
+        assert_eq!(final_cp.parse_plan().unwrap(), Some(plan));
+        assert!(
+            final_cp
+                .parse_temp_files()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("step_2.txt"))
+        );
+        assert!(final_cp.handoff_state_json.is_some());
+    }
+
+    pub(crate) fn test_mock_craft_bin() -> PathBuf {
+        let exe_name = if cfg!(windows) {
+            "mock-craft-mcp.exe"
+        } else {
+            "mock-craft-mcp"
+        };
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let candidate = target_dir.join("debug").join(exe_name);
+        if !candidate.exists() {
+            let status = std::process::Command::new("cargo")
+                .args(["build", "-p", "mock-craft-mcp"])
+                .current_dir(&workspace_root)
+                .status()
+                .expect("build mock-craft-mcp");
+            assert!(status.success(), "cargo build -p mock-craft-mcp failed");
+        }
+        assert!(
+            candidate.exists(),
+            "mock-craft-mcp binary missing at {}",
+            candidate.display()
+        );
+        candidate
+    }
+
+    #[tokio::test]
+    async fn run_job_detects_retrieval_miss_validation_retry_and_user_correction_and_persists_proposals()
+    {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, TokenUsage};
+        use agent_storage::{FrictionSignalKind, RoutingProposalStatus};
+        use std::collections::{BTreeMap, VecDeque};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct ScriptedCapturingLlm {
+            turns: Mutex<VecDeque<ChatResponse>>,
+            reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for ScriptedCapturingLlm {
+            fn model_name(&self) -> &str {
+                "friction-scripted"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.reqs.lock().unwrap().push(req);
+                    self.turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let bin = test_mock_craft_bin();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mut servers_map = BTreeMap::new();
+        for app in ["word", "grid"] {
+            servers_map.insert(
+                app.to_string(),
+                agent_types::McpServerConfig::stdio(
+                    bin.to_string_lossy().to_string(),
+                    vec!["--app".to_string(), app.to_string()],
+                ),
+            );
+        }
+        let mcp = Arc::new(McpSupervisor::new(servers_map, Duration::from_secs(10), 40));
+        let embedder = mcp_router::default_embedder();
+        let catalog = mcp_router::build_mock_catalog();
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::build_from_tools(catalog, embedder.as_ref()).unwrap(),
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.dynamic_tool_limit = 10;
+        cfg.harness.enable_preflight_validation = true;
+
+        // Scenario 1: RetrievalMiss + ValidationRetry in a single job
+        let llm1 = Arc::new(ScriptedCapturingLlm {
+            turns: Mutex::new(VecDeque::from(vec![
+                // Turn 1: initial Top-K scoped to word misses grid__write_range; discover via meta-tool
+                ChatResponse {
+                    content: "Searching for grid tools".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("d1".into()),
+                        name: "search_available_tools".into(),
+                        arguments: json!({ "query": "write range values spreadsheet", "domain": "excel" }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                // Turn 2: call grid__write_range with missing required args -> preflight invalid
+                ChatResponse {
+                    content: "Calling write_range".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("v1".into()),
+                        name: "grid__write_range".into(),
+                        arguments: json!({}),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                // Turn 3: retry grid__write_range with valid args -> succeeds
+                ChatResponse {
+                    content: "Retrying write_range".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("v2".into()),
+                        name: "grid__write_range".into(),
+                        arguments: json!({
+                            "path": ws.join("out.xlsx").to_string_lossy().to_string(),
+                            "sheet": "Sheet1",
+                            "range": "A1:B2",
+                            "values": [["Name", "Qty"], ["Bolt", 10]]
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Done".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            reqs: Mutex::new(Vec::new()),
+        });
+
+        let harness1 = Harness::new(
+            storage.clone(),
+            kb,
+            Arc::clone(&mcp),
+            Arc::clone(&llm1) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(Arc::clone(&registry))
+        .with_embedder(Arc::clone(&embedder));
+
+        let job1 = harness1
+            .create_job(CreateJobRequest {
+                title: "Word report".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["word".into()],
+                user_prompt: "Soạn báo cáo tổng hợp chi phí tháng 10".into(),
+            })
+            .unwrap();
+
+        let done1 = harness1.run_job(&job1.id, None).await.unwrap();
+        assert_eq!(done1.status, JobStatus::Completed);
+
+        let trace1 =
+            std::fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job1.id))).unwrap();
+        assert!(trace1.contains("\"event\":\"friction_detected\""));
+        assert!(trace1.contains("\"retrieval_miss\""));
+        assert!(trace1.contains("\"validation_retry\""));
+
+        let props1 = storage.list_routing_proposals_for_job(&job1.id).unwrap();
+        assert_eq!(
+            props1.len(),
+            1,
+            "expected RetrievalMiss + ValidationRetry for same tool+intent to deduplicate into 1 pending proposal, got {props1:?}"
+        );
+        assert_eq!(props1[0].target_tool_full_name, "grid__write_range");
+        assert_eq!(props1[0].status, RoutingProposalStatus::Pending);
+        assert!(props1[0].confidence >= 0.88);
+        assert!(
+            props1[0].proposed_append_description.contains("range"),
+            "expected merged proposal to retain validation parameter hint, got {:?}",
+            props1[0].proposed_append_description
+        );
+        assert!(!friction::contains_raw_json_or_toml(&props1[0].human_readable_summary));
+
+        // Scenario 2: UserCorrection follow-up turn
+        let llm2 = Arc::new(ScriptedCapturingLlm {
+            turns: Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    content: "Switching to grid__write_range".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("uc1".into()),
+                        name: "grid__write_range".into(),
+                        arguments: json!({
+                            "path": ws.join("plan.xlsx").to_string_lossy().to_string(),
+                            "sheet": "Sheet1",
+                            "range": "A1:B2",
+                            "values": [["Col1", "Col2"], ["A", "B"]]
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Updated in Excel".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            reqs: Mutex::new(Vec::new()),
+        });
+        let harness2 = Harness::new(
+            storage.clone(),
+            KnowledgeStore::new(storage.clone()).unwrap(),
+            Arc::clone(&mcp),
+            Arc::clone(&llm2) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(registry)
+        .with_embedder(embedder);
+
+        let mut job2 = harness2
+            .create_job(CreateJobRequest {
+                title: "Correction job".into(),
+                source: "chat".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["word".into(), "grid".into()],
+                user_prompt: "Tạo bảng kế hoạch".into(),
+            })
+            .unwrap();
+
+        let mut msgs2: Vec<Message> = serde_json::from_str(&job2.messages_json).unwrap();
+        msgs2.push(Message::assistant(
+            "Using Word",
+            vec![ToolCall {
+                id: Some("prev1".into()),
+                name: "word__new_document".into(),
+                arguments: json!({}),
+            }],
+        ));
+        msgs2.push(Message::tool_result(
+            "word__new_document",
+            Some("prev1".into()),
+            "{\"ok\":true}",
+        ));
+        msgs2.push(Message::user(
+            "Không phải Word, đổi sang bảng tính Excel giúp tôi",
+        ));
+        job2.messages_json = serde_json::to_string(&msgs2).unwrap();
+        storage.update_job(&job2).unwrap();
+
+        let done2 = harness2.run_job(&job2.id, None).await.unwrap();
+        assert_eq!(done2.status, JobStatus::Completed);
+
+        let trace2 =
+            std::fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job2.id))).unwrap();
+        assert!(trace2.contains("\"user_correction\""));
+
+        let props2 = storage.list_routing_proposals_for_job(&job2.id).unwrap();
+        assert!(
+            props2.iter().any(|p| {
+                p.signal_kind == FrictionSignalKind::UserCorrection
+                    && p.target_tool_full_name == "grid__write_range"
+                    && p.confidence >= 0.90
+                    && !friction::contains_raw_json_or_toml(&p.human_readable_summary)
+            }),
+            "expected persisted UserCorrection proposal, got {props2:?}"
+        );
+
+        mcp.shutdown_all().await;
+    }
+
+    #[test]
+    fn chunk_reading_tools_are_never_reoffloaded_while_mcp_tools_still_offload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch_dir = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let payload = "X".repeat(12 * 1024);
+        let ctx = ToolOutputCtx {
+            scratch_dir: &scratch_dir,
+            job_id: "job-no-reoffload",
+            max_tool_result_bytes: 2048,
+            business_servers: &std::collections::BTreeSet::new(),
+        };
+        let res = McpCallResult {
+            text: payload.clone(),
+            structured: None,
+            is_error: false,
+            images: Vec::new(),
+        };
+
+        for chunk_tool in ["scratch__read_chunk", "read_temp_slice", "file__read_chunk"] {
+            let processed = process_tool_success_with_token_limit(
+                &ctx,
+                &format!("stem_{chunk_tool}"),
+                chunk_tool,
+                &json!({ "path": "big.txt", "offset": 0 }),
+                &res,
+                1000,
+            )
+            .unwrap();
+            assert!(!processed.offloaded, "{chunk_tool} must not be re-offloaded");
+            assert!(processed.offloaded_path.is_none());
+            assert_eq!(processed.text.len(), payload.len());
+        }
+
+        let mcp_processed = process_tool_success_with_token_limit(
+            &ctx,
+            "stem_cad_find",
+            "cad__find_text",
+            &json!({ "pattern": "BEAM" }),
+            &res,
+            1000,
+        )
+        .unwrap();
+        assert!(mcp_processed.offloaded, "normal MCP tool payload should offload");
+        assert!(mcp_processed.offloaded_path.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_job_retries_empty_llm_response_with_nudge_and_succeeds() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws_empty_retry");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let cfg = AppConfig::default();
+
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: "   \n ".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: "Final recovered answer".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage, kb, mcp, llm.clone(), paths, &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Empty reply retry".into(),
+                source: "chat".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: Vec::new(),
+                user_prompt: "Summarize".into(),
+            })
+            .unwrap();
+
+        let done = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+        // LLM received the ephemeral retry nudge on attempt 2, but persisted messages_json stays clean.
+        let recorded = llm.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[1]
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::User && m.content.contains("Your previous response was empty"))
+        );
+        let msgs: Vec<Message> = serde_json::from_str(&done.messages_json).unwrap();
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m.role == MessageRole::User && m.content.contains("Your previous response was empty"))
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m.role == MessageRole::Assistant && m.content.trim().is_empty())
+        );
+        assert_eq!(
+            msgs.last().map(|m| m.content.as_str()),
+            Some("Final recovered answer")
+        );
+    }
+
+    #[test]
+    fn refresh_relevant_subtools_block_replaces_and_clears_cleanly() {
+        let mut sys = String::from("System prompt.\n<active_tools>\n- `photo__command_run`\n</active_tools>");
+        let block1 = "<relevant_subtools>\n- [photo] filter.blur (command) -> photo__command_run\n</relevant_subtools>";
+        refresh_relevant_subtools_block(&mut sys, block1);
+        assert!(sys.contains(block1));
+
+        let block2 = "<relevant_subtools>\n- [word] text.insert (command) -> word__execute\n</relevant_subtools>";
+        refresh_relevant_subtools_block(&mut sys, block2);
+        assert!(!sys.contains("filter.blur"));
+        assert!(sys.contains(block2));
+
+        refresh_relevant_subtools_block(&mut sys, "");
+        assert_eq!(
+            sys,
+            "System prompt.\n<active_tools>\n- `photo__command_run`\n</active_tools>"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn1_injects_relevant_subtools_and_search_available_tools_unlocks_parent_and_batch() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, TokenUsage};
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct CapturingProvider {
+            turns: Mutex<VecDeque<ChatResponse>>,
+            reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for CapturingProvider {
+            fn model_name(&self) -> &str {
+                "subtool-scripted"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.reqs.lock().unwrap().push(req);
+                    self.turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let embedder = mcp_router::default_embedder();
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap(),
+        ));
+        let subtools = Arc::new(RwLock::new(
+            mcp_router::bundled_craft_subtools().unwrap(),
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.dynamic_tool_limit = 10;
+
+        let llm = Arc::new(CapturingProvider {
+            turns: Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    content: "Searching for Fig node.create subtool".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("meta_sub_1".into()),
+                        name: "search_available_tools".into(),
+                        arguments: json!({
+                            "query": "node.create",
+                            "domain": "fig",
+                            "limit": 4
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Done".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            reqs: Mutex::new(Vec::new()),
+        });
+
+        let harness = Harness::new(
+            storage.clone(),
+            kb,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(registry)
+        .with_subtool_index(subtools)
+        .with_embedder(embedder);
+
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Photo blur and fig node".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["photo".into()],
+                user_prompt: "Làm mờ vùng nền ảnh chân dung".into(),
+            })
+            .unwrap();
+
+        let done = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+
+        let reqs = llm.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+
+        // Turn 1: <relevant_subtools> injected into system prompt, bounded <= 1200 chars, scoped to photo
+        let sys1 = reqs[0]
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .unwrap();
+        let start = sys1
+            .find("<relevant_subtools>")
+            .expect("expected <relevant_subtools> in Turn 1 system prompt");
+        let end = sys1[start..]
+            .find("</relevant_subtools>")
+            .map(|rel| start + rel + "</relevant_subtools>".len())
+            .expect("expected closing </relevant_subtools> tag");
+        let block = &sys1[start..end];
+        assert!(block.chars().count() <= 1200, "block too long: {}", block.len());
+        assert!(
+            block.contains("[photo]") && block.contains("photo__command_run"),
+            "expected photo subtools in Turn 1 block: {block}"
+        );
+        assert!(
+            !reqs[0].tools.iter().any(|t| t.name == "fig__run_command"),
+            "fig__run_command should not be in Turn 1 active tools scoped to photo"
+        );
+
+        // Turn 2: tool result includes subtool_matches and both parent_tool + batch_tool are auto-unlocked
+        let tool_msg = reqs[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Tool)
+            .expect("expected tool result for search_available_tools");
+        let out: mcp_router::meta_tools::MetaToolOutput =
+            serde_json::from_str(&tool_msg.content).expect("valid MetaToolOutput JSON");
+        assert!(
+            out.subtool_matches
+                .iter()
+                .any(|m| m.subtool_id == "node.create" && m.parent_tool == "fig__run_command"),
+            "expected node.create in subtool_matches: {:?}",
+            out.subtool_matches
+        );
+        assert!(
+            out.unlocked_tools.iter().any(|t| t == "fig__run_command"),
+            "expected fig__run_command unlocked: {:?}",
+            out.unlocked_tools
+        );
+        assert!(
+            out.unlocked_tools.iter().any(|t| t == "fig__batch"),
+            "expected fig__batch unlocked: {:?}",
+            out.unlocked_tools
+        );
+        assert!(
+            reqs[1].tools.iter().any(|t| t.name == "fig__run_command"),
+            "expected fig__run_command active in Turn 2"
+        );
+        assert!(
+            reqs[1].tools.iter().any(|t| t.name == "fig__batch"),
+            "expected fig__batch active in Turn 2"
+        );
+
+        // Trace contains turn_tools_selected with subtool_hits and subtool_latency_us
+        let trace =
+            std::fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job.id))).unwrap();
+        let selected_line = trace
+            .lines()
+            .find(|l| l.contains("\"event\":\"turn_tools_selected\""))
+            .expect("expected turn_tools_selected trace event");
+        let ev: Value = serde_json::from_str(selected_line).unwrap();
+        let hits = ev["data"]["subtool_hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "expected non-empty subtool_hits in trace");
+        assert!(ev["data"]["subtool_latency_us"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn thinking_saturated_empty_replies_inject_nudge_and_fail_never_complete() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let cfg = AppConfig::default();
+
+        // 3 consecutive thinking-saturated empty responses (initial + 2 retries)
+        let saturated_resp = || ChatResponse {
+            content: String::new(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 1000,
+                completion_tokens: 16_384,
+            },
+        };
+        let llm = Arc::new(
+            ScriptedProvider::new(vec![saturated_resp(), saturated_resp(), saturated_resp()])
+                .with_max_output_tokens(Some(16_384)),
+        );
+        let harness = Harness::new(storage.clone(), kb, mcp, llm.clone(), paths, &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Thinking saturation test".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec![],
+                user_prompt: "Analyze something".into(),
+            })
+            .unwrap();
+
+        let finished = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(finished.status, JobStatus::Failed);
+        assert!(
+            finished
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("exhausted") && e.contains("16384")),
+            "unexpected last_error: {:?}",
+            finished.last_error
+        );
+
+        let recorded = llm.recorded_requests();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[1]
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("Stop reasoning")),
+            "expected stop-reasoning nudge on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_partial_failure_promotes_is_error_and_feeds_db_and_loop_detector() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+        use agent_types::ToolCall;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mock_bin = test_mock_craft_bin();
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "photo".to_string(),
+            agent_types::McpServerConfig::stdio(
+                mock_bin.to_string_lossy().to_string(),
+                vec!["--app".into(), "photo".into()],
+            ),
+        );
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(servers, Duration::from_secs(5), 40));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.loop_repeat_threshold = 2;
+
+        // Batch call with completed: 0, failed: 3 must trigger tool_error and eventually LoopDetector
+        let call_batch = || ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: Some("b1".into()),
+                name: "photo__command_batch".into(),
+                arguments: json!({"steps": [{"id": "bad.cmd", "params": {}}]}),
+            }],
+            usage: TokenUsage::default(),
+        };
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            call_batch(),
+            call_batch(),
+            call_batch(),
+        ]));
+
+        let harness = Harness::new(storage.clone(), kb, mcp, llm, paths, &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Batch failure test".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["photo".into()],
+                user_prompt: "Run photo batch".into(),
+            })
+            .unwrap();
+
+        let res = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(res.status, JobStatus::Failed);
+
+        let steps = storage.list_steps(&job.id).unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.tool_name.as_deref() == Some("photo__command_batch")
+                    && s.status == "tool_error"),
+            "expected batch failure recorded as tool_error in job_steps: {:?}",
+            steps
+        );
+        let logs = storage.list_chat_logs(&job.id).unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.tool_name.as_deref() == Some("photo__command_batch") && l.is_error),
+            "expected batch failure recorded with is_error=true in chat_logs"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_meta_steps_do_not_exhaust_execution_budget_and_resume_resets_turn_steps() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+        use agent_types::ToolCall;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let embedder = mcp_router::default_embedder();
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::build_from_tools(
+                mcp_router::build_mock_catalog(),
+                embedder.as_ref(),
+            )
+            .unwrap(),
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.max_steps = 2;
+        cfg.harness.loop_repeat_threshold = 10;
+
+        // 3 discovery meta calls + 2 real execution steps -> must hit max_steps only after the 2nd execution step
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: Some("d1".into()),
+                        name: "search_available_tools".into(),
+                        arguments: json!({"query": "board task"}),
+                    },
+                    ToolCall {
+                        id: Some("d2".into()),
+                        name: "activate_app_domain".into(),
+                        arguments: json!({"domain": "word"}),
+                    },
+                    ToolCall {
+                        id: Some("d3".into()),
+                        name: "activate_app_domain".into(),
+                        arguments: json!({"domain": "excel"}),
+                    },
+                ],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: Some("e1".into()),
+                        name: "board__create_task".into(),
+                        arguments: json!({"title": "T1", "assignee": "a", "summary": "s"}),
+                    },
+                    ToolCall {
+                        id: Some("e2".into()),
+                        name: "board__create_task".into(),
+                        arguments: json!({"title": "T2", "assignee": "a", "summary": "s"}),
+                    },
+                    ToolCall {
+                        id: Some("e3".into()),
+                        name: "board__create_task".into(),
+                        arguments: json!({"title": "T3", "assignee": "a", "summary": "s"}),
+                    },
+                ],
+                usage: TokenUsage::default(),
+            },
+            // Used on resume_from_checkpoint after failure: must NOT fail immediately with 0 work!
+            ChatResponse {
+                content: "Resumed and finished".into(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage.clone(), kb, mcp, llm, paths, &cfg)
+            .with_tool_registry(registry)
+            .with_embedder(embedder);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Discovery budget separation".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["board".into(), "word".into(), "grid".into()],
+                user_prompt: "Create board tasks".into(),
+            })
+            .unwrap();
+
+        let failed = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(failed.status, JobStatus::Failed);
+        assert_eq!(failed.step_count, 5); // 3 discovery + 2 execution steps before hitting max_steps(2)
+        let err = failed.last_error.unwrap_or_default();
+        assert!(err.contains("Exceeded max_steps (2)"));
+        assert!(err.contains("turn_steps: 2"));
+        assert!(err.contains("job.step_count: 5"));
+        assert!(err.contains("discovery_meta_steps: 3"));
+
+        // Resuming failed job grants fresh per-turn step budget instead of failing immediately
+        let resumed = harness.resume_from_checkpoint(&job.id, None).await.unwrap();
+        assert_eq!(resumed.status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn waiting_approval_pins_mcp_server_against_shutdown_idle() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+        use agent_types::ToolCall;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mock_bin = test_mock_craft_bin();
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "mail".to_string(),
+            agent_types::McpServerConfig::stdio(
+                mock_bin.to_string_lossy().to_string(),
+                vec!["--app".into(), "mail".into()],
+            ),
+        );
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(servers, Duration::from_secs(5), 40));
+        let cfg = AppConfig::default();
+
+        // First call: read mailbox (spawns mail server); second call: mail__send_message (Tier 3 approval)
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: Some("m1".into()),
+                    name: "mail__list_messages".into(),
+                    arguments: json!({}),
+                }],
+                usage: TokenUsage::default(),
+            },
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: Some("m2".into()),
+                    name: "mail__send_message".into(),
+                    arguments: json!({"to": "a@example.com", "subject": "Hi", "body": "Body"}),
+                }],
+                usage: TokenUsage::default(),
+            },
+        ]));
+
+        let harness = Harness::new(storage.clone(), kb, Arc::clone(&mcp), llm, paths, &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Pin server during WaitingApproval".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["mail".into()],
+                user_prompt: "List and send mail".into(),
+            })
+            .unwrap();
+
+        let waiting = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(waiting.status, JobStatus::WaitingApproval);
+        assert!(mcp.is_server_pinned("mail"));
+        let epoch_before = mcp.server_epoch("mail");
+        assert!(epoch_before >= 1);
+
+        // Even with 0ms idle timeout, pinned server is NOT reaped
+        let reaped = mcp.shutdown_idle(Duration::from_millis(0)).await;
+        assert_eq!(reaped, 0);
+        assert_eq!(mcp.live_server_epoch("mail").await, Some(epoch_before));
+
+        // Rejecting approval unpins the server cleanly
+        let rejected = harness.reject_job(&job.id, Some("no".into())).unwrap();
+        assert_eq!(rejected.status, JobStatus::RolledBack);
+        assert!(!mcp.is_server_pinned("mail"));
+    }
+
+    #[tokio::test]
+    async fn multi_domain_turn1_scopes_relevant_subtools_while_keeping_all_shards_for_meta_search()
+    {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, TokenUsage};
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        struct CapturingProvider {
+            turns: Mutex<VecDeque<ChatResponse>>,
+            reqs: Mutex<Vec<ChatRequest>>,
+        }
+
+        impl LlmProvider for CapturingProvider {
+            fn model_name(&self) -> &str {
+                "multi-domain-scripted"
+            }
+
+            fn chat<'life0, 'async_trait>(
+                &'life0 self,
+                req: ChatRequest,
+            ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.reqs.lock().unwrap().push(req);
+                    self.turns
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .ok_or(LlmError::ScriptExhausted)
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws_multi");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            std::collections::BTreeMap::new(),
+            Duration::from_secs(5),
+            40,
+        ));
+        let embedder = mcp_router::default_embedder();
+        let registry = Arc::new(RwLock::new(
+            mcp_router::ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap(),
+        ));
+        let subtools = Arc::new(RwLock::new(
+            mcp_router::bundled_craft_subtools().unwrap(),
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_routing_enabled = true;
+        cfg.harness.dynamic_tool_limit = 99; // verifies 10..=15 clamp
+        assert_eq!(clamped_dynamic_tool_limit(&cfg.harness), 15);
+        cfg.harness.dynamic_tool_limit = 4;
+        assert_eq!(clamped_dynamic_tool_limit(&cfg.harness), 10);
+        cfg.harness.dynamic_tool_limit = 12;
+
+        let llm = Arc::new(CapturingProvider {
+            turns: Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    content: "Also check Fig node.create".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("meta_fig".into()),
+                        name: "search_available_tools".into(),
+                        arguments: json!({
+                            "query": "node.create",
+                            "domain": "fig",
+                            "limit": 4
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
+                    content: "Done".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                },
+            ])),
+            reqs: Mutex::new(Vec::new()),
+        });
+
+        let harness = Harness::new(
+            storage,
+            kb,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths.clone(),
+            &cfg,
+        )
+        .with_tool_registry(registry)
+        .with_subtool_index(subtools)
+        .with_embedder(embedder);
+
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Word report and Excel table".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec!["word".into(), "grid".into()],
+                user_prompt: "Soạn báo cáo Word và bảng tính Excel công thức SUM".into(),
+            })
+            .unwrap();
+
+        let done = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+
+        let reqs = llm.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].tools.len() <= 12);
+
+        let sys1 = reqs[0]
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .unwrap();
+        let start = sys1.find("<relevant_subtools>").unwrap();
+        let end = sys1[start..]
+            .find("</relevant_subtools>")
+            .map(|rel| start + rel + "</relevant_subtools>".len())
+            .unwrap();
+        let block = &sys1[start..end];
+        assert!(block.chars().count() <= 1200);
+        assert!(
+            block.contains("[word]") || block.contains("[grid]"),
+            "expected word/grid subtools in Turn 1: {block}"
+        );
+        assert!(
+            !block.contains("[photo]") && !block.contains("[fig]") && !block.contains("[cad]"),
+            "unexpected off-domain subtool leak in Turn 1: {block}"
+        );
+
+        // All shards remained cheaply shared so explicit cross-domain search_available_tools { domain: "fig" } succeeds
+        let tool_msg = reqs[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Tool)
+            .unwrap();
+        let out: mcp_router::meta_tools::MetaToolOutput =
+            serde_json::from_str(&tool_msg.content).unwrap();
+        assert!(
+            out.subtool_matches
+                .iter()
+                .any(|m| m.subtool_id == "node.create" && m.parent_tool == "fig__run_command")
+        );
+    }
+
+    #[test]
+    fn process_tool_success_scoped_bounds_discovery_inline_without_offload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let biz = BTreeSet::new();
+        let entries: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "id": if i == 90 { "filter.gaussianBlur" } else { "layer.op" },
+                    "category": if i == 90 { "Filter > Blur" } else { "Layer" },
+                    "label": format!("Command {i}"),
+                    "params": "{\"radius\": number}"
+                })
+            })
+            .collect();
+        let raw_json = serde_json::to_string_pretty(&entries).unwrap();
+        assert!(raw_json.len() > 8192);
+
+        let subtools = mcp_router::bundled_craft_subtools_for_servers(&["photo"]).unwrap();
+        let res = McpCallResult {
+            text: raw_json,
+            structured: None,
+            is_error: false,
+            images: Vec::new(),
+        };
+        let out_ctx = ToolOutputCtx {
+            scratch_dir: tmp.path(),
+            job_id: "j_scoped",
+            max_tool_result_bytes: 8192,
+            business_servers: &biz,
+        };
+        let processed = process_tool_success_scoped(
+            &out_ctx,
+            "step_1",
+            "photo__command_list",
+            &json!({}),
+            &res,
+            1500,
+            "làm mờ ảnh blur",
+            Some(&subtools),
+        )
+        .unwrap();
+        assert!(!processed.offloaded);
+        assert!(processed.text.len() <= 2_400);
+        assert!(processed.text.contains("filter.gaussianBlur"));
+        assert!(processed.text.contains("Sub-domains:"));
     }
 }

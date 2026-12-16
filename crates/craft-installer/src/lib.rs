@@ -420,12 +420,13 @@ impl CraftInstaller {
     pub fn resolve_mcp_command(&self, app_name: &str) -> Result<Option<McpServerConfig>> {
         let reg = self.load_registry()?;
         Ok(reg.apps.get(app_name).and_then(|app| {
-            if !app.binary_path.is_file() {
+            if !app.binary_path.is_file() || app.mcp_args.is_empty() {
                 return None;
             }
+            let args = sanitize_artcraft_mcp_args(app_name, &app.mcp_args);
             Some(McpServerConfig::stdio(
                 app.binary_path.to_string_lossy().to_string(),
-                app.mcp_args.clone(),
+                args,
             ))
         }))
     }
@@ -434,38 +435,43 @@ impl CraftInstaller {
         let (cli_candidates, fallback_candidates) = candidate_binary_names(app_name);
         let app_dir_name = artcraft_app_dir_name(app_name);
         let mut search_dirs: Vec<PathBuf> = Vec::new();
+        let mut version_dirs: Vec<PathBuf> = Vec::new();
 
         // Check installed apps subdirs first (sorted descending by semver so 0.10.0 > 0.9.0)
         let app_dir = self.apps_dir.join(app_name);
         if app_dir.is_dir()
             && let Ok(entries) = fs::read_dir(&app_dir)
         {
-            let mut version_dirs: Vec<PathBuf> = entries
+            version_dirs = entries
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_dir())
                 .collect();
             version_dirs.sort_by(|a, b| compare_version_dirs_desc(a, b));
-            search_dirs.extend(version_dirs);
+            search_dirs.extend(version_dirs.iter().cloned());
         }
         search_dirs.push(self.apps_dir.clone());
 
         if let Some(pf) = std::env::var_os("ProgramFiles") {
-            search_dirs.push(PathBuf::from(pf).join("ArtCraft").join(app_dir_name));
+            let pf_path = PathBuf::from(pf);
+            search_dirs.push(pf_path.join("ArtCraft").join(app_dir_name));
+            search_dirs.push(pf_path.join(app_dir_name));
         } else if cfg!(windows) {
-            search_dirs.push(
-                PathBuf::from(r"C:\Program Files")
-                    .join("ArtCraft")
-                    .join(app_dir_name),
-            );
+            let pf_path = PathBuf::from(r"C:\Program Files");
+            search_dirs.push(pf_path.join("ArtCraft").join(app_dir_name));
+            search_dirs.push(pf_path.join(app_dir_name));
         }
         if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
-            search_dirs.push(PathBuf::from(pf86).join("ArtCraft").join(app_dir_name));
+            let pf86_path = PathBuf::from(pf86);
+            search_dirs.push(pf86_path.join("ArtCraft").join(app_dir_name));
+            search_dirs.push(pf86_path.join(app_dir_name));
         }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let base = PathBuf::from(local_app_data);
             search_dirs.push(base.join("Programs").join("ArtCraft").join(app_dir_name));
+            search_dirs.push(base.join("Programs").join(app_dir_name));
             search_dirs.push(base.join("ArtCraft").join(app_dir_name));
+            search_dirs.push(base.join(app_dir_name));
             search_dirs.push(base.join("ArtCraft").join("bin"));
             search_dirs.push(base.join("Craft").join("bin"));
             search_dirs.push(base.join("Programs").join("ArtCraft"));
@@ -496,6 +502,20 @@ impl CraftInstaller {
                 }
             }
         }
+        // Fallback for versioned portable binaries (e.g., ctdozlite-0.1.6-portable-windows-x86_64.exe)
+        let expected_fallback = cli_candidates
+            .first()
+            .or_else(|| fallback_candidates.first())
+            .cloned()
+            .unwrap_or_default();
+        for dir in &version_dirs {
+            if let Some(rel) = find_installed_binary_rel(dir, app_name, &expected_fallback) {
+                let candidate = dir.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
         None
     }
 
@@ -514,9 +534,10 @@ impl CraftInstaller {
         }
         let bytes = fs::read(&resolved_path)?;
         let sha256 = sha256_hex(&bytes);
+        let should_probe_version = !mcp_args.is_empty() && app_name != "skylark";
         let resolved_version = version
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| probe_binary_version(&resolved_path))
+            .or_else(|| should_probe_version.then(|| probe_binary_version(&resolved_path)).flatten())
             .unwrap_or_else(|| "local".to_string());
         let installed = InstalledApp {
             app: app_name.to_string(),
@@ -570,6 +591,8 @@ pub fn artcraft_app_dir_name(app_name: &str) -> &'static str {
         "craft-anything" => "CraftAnything",
         "stencil" => "StencilCraft",
         "loop" => "LoopCraft",
+        "skylark" => "Skylark",
+        "zalo" => "ctdozlite",
         "craft" | "craft-ai-mcp" => "Launcher",
         _ => "ArtCraft",
     }
@@ -624,6 +647,9 @@ pub fn is_artcraft_app_binary(app_name: &str, binary_path: &Path) -> bool {
         return false;
     }
     let app = app_name.to_ascii_lowercase();
+    if matches!(app.as_str(), "skylark" | "zalo") {
+        return false;
+    }
     if app == "craft" || app == "craft-ai-mcp" {
         return stem == "craft-ai-mcp";
     }
@@ -633,12 +659,54 @@ pub fn is_artcraft_app_binary(app_name: &str, binary_path: &Path) -> bool {
         || stem == app
 }
 
+fn has_non_empty_flag_value(args: &[String], flag: &str) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            if let Some(val) = iter.next()
+                && !val.trim().is_empty()
+                && !val.starts_with("--")
+            {
+                return true;
+            }
+        } else if let Some(val) = arg.strip_prefix(&format!("{flag}="))
+            && !val.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures app-specific MCP launch invariants (for example, `fig` never receives
+/// `--headless` unless both `--automation-read-root` and `--automation-write-root` are set).
+pub fn sanitize_artcraft_mcp_args(app_name: &str, args: &[String]) -> Vec<String> {
+    if app_name == "fig"
+        && args.iter().any(|a| a == "--headless")
+        && (!has_non_empty_flag_value(args, "--automation-read-root")
+            || !has_non_empty_flag_value(args, "--automation-write-root"))
+    {
+        return args
+            .iter()
+            .filter(|a| a.as_str() != "--headless")
+            .cloned()
+            .collect();
+    }
+    args.to_vec()
+}
+
 pub fn default_artcraft_mcp_args(
     app_name: &str,
     binary_path: &Path,
     read_root: &Path,
     write_root: &Path,
 ) -> Vec<String> {
+    if app_name == "skylark" {
+        return Vec::new();
+    }
+    if app_name == "zalo" {
+        return vec!["--mcp".to_string()];
+    }
     let stem_lower = binary_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -652,30 +720,58 @@ pub fn default_artcraft_mcp_args(
     }
     let read_str = read_root.to_string_lossy().to_string();
     let write_str = write_root.to_string_lossy().to_string();
+    let has_roots = !read_str.trim().is_empty() && !write_str.trim().is_empty();
     match app_name {
-        "word" | "cad" | "deck" => vec![
+        "word" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string()]
+            }
+        }
+        "cad" | "deck" => vec![
             "mcp".to_string(),
             "--automation-read-root".to_string(),
             read_str,
             "--automation-write-root".to_string(),
             write_str,
         ],
-        "pdf" => vec![
-            "mcp".to_string(),
-            "--compact".to_string(),
-            "--automation-read-root".to_string(),
-            read_str,
-            "--automation-write-root".to_string(),
-            write_str,
-        ],
-        "fig" => vec![
-            "mcp".to_string(),
-            "--headless".to_string(),
-            "--automation-read-root".to_string(),
-            read_str,
-            "--automation-write-root".to_string(),
-            write_str,
-        ],
+        "pdf" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--compact".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string(), "--compact".to_string()]
+            }
+        }
+        "fig" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string()]
+            }
+        }
         // gridcraft-cli rejects --automation-read-root / --automation-write-root (exits 1).
         "grid" => vec!["mcp".to_string()],
         _ => {
@@ -702,11 +798,18 @@ pub fn default_artcraft_mcp_args_with_roots(
     read_roots: &[PathBuf],
     write_root: &Path,
 ) -> Vec<String> {
-    let primary_read = read_roots.first().map(PathBuf::as_path).unwrap_or(write_root);
+    let valid_reads: Vec<&PathBuf> = read_roots
+        .iter()
+        .filter(|p| !p.to_string_lossy().trim().is_empty())
+        .collect();
+    let primary_read = valid_reads
+        .first()
+        .map(|p| p.as_path())
+        .unwrap_or(write_root);
     let mut args = default_artcraft_mcp_args(app_name, binary_path, primary_read, write_root);
-    if args.iter().any(|a| a == "--automation-read-root") && read_roots.len() > 1 {
+    if args.iter().any(|a| a == "--automation-read-root") && valid_reads.len() > 1 {
         let mut extra = Vec::new();
-        for dir in &read_roots[1..] {
+        for dir in &valid_reads[1..] {
             extra.push("--automation-read-root".to_string());
             extra.push(dir.to_string_lossy().to_string());
         }
@@ -716,7 +819,7 @@ pub fn default_artcraft_mcp_args_with_roots(
             args.extend(extra);
         }
     }
-    args
+    sanitize_artcraft_mcp_args(app_name, &args)
 }
 
 pub fn probe_binary_version(binary_path: &Path) -> Option<String> {
@@ -883,6 +986,26 @@ fn candidate_binary_names(app_name: &str) -> (Vec<String>, Vec<String>) {
         };
         return (vec![bin], Vec::new());
     }
+    if app_name == "skylark" {
+        let fb = if cfg!(windows) {
+            vec![
+                "Skylark.exe".to_string(),
+                "skylark.exe".to_string(),
+                "arke.exe".to_string(),
+            ]
+        } else {
+            vec!["skylark".to_string(), "arke".to_string()]
+        };
+        return (Vec::new(), fb);
+    }
+    if app_name == "zalo" {
+        let cli = if cfg!(windows) {
+            vec!["ctdozlite.exe".to_string()]
+        } else {
+            vec!["ctdozlite".to_string()]
+        };
+        return (cli, Vec::new());
+    }
     let craft_stem = if app_name.contains("craft") {
         app_name.to_string()
     } else {
@@ -1036,7 +1159,7 @@ pub fn select_best_asset(
         if bad_ext.iter().any(|ext| name_lower.ends_with(ext)) {
             return true;
         }
-        let bad_tokens = ["symbols", "pdb", "policy", "server", "web"];
+        let bad_tokens = ["symbols", "pdb", "policy", "server", "web", "setup"];
         bad_tokens.iter().any(|tok| {
             rest.contains(&format!("-{tok}-"))
                 || rest.contains(&format!("-{tok}."))
@@ -1088,11 +1211,12 @@ pub fn select_best_asset(
             };
             for arch_toks in arch_groups {
                 let has_arch = |l: &str| arch_toks.iter().any(|t| l.contains(t));
-                // Tier 1: *-windows-{arch}-portable.zip
+                // Tier 1: *-windows-{arch}-portable.zip or *portable*windows*{arch}*.zip
                 if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
                     l.contains("windows")
                         && has_arch(l)
-                        && l.ends_with("-portable.zip")
+                        && l.ends_with(".zip")
+                        && l.contains("portable")
                 }) {
                     return Some((*orig).to_string());
                 }
@@ -1164,7 +1288,16 @@ pub fn select_best_asset(
             };
             let has_arch = |l: &str| arch_toks.iter().any(|t| l.contains(t));
             let is_tarball = |l: &str| l.ends_with(".tar.gz") || l.ends_with(".tgz");
-            // Tier 1: *-linux-{arch}.tar.gz (non-cli)
+            // Tier 1: *-linux-{arch}.tar.gz (non-cli, prefer non-legacy over legacy)
+            if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
+                !l.contains("-cli-")
+                    && !l.contains("legacy")
+                    && l.contains("linux")
+                    && has_arch(l)
+                    && is_tarball(l)
+            }) {
+                return Some((*orig).to_string());
+            }
             if let Some((orig, _)) = candidates.iter().find(|(_, l)| {
                 !l.contains("-cli-") && l.contains("linux") && has_arch(l) && is_tarball(l)
             }) {
@@ -1364,6 +1497,8 @@ struct GhReleaseItem {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GhReleaseAsset>,
 }
 
@@ -1403,10 +1538,11 @@ async fn resolve_repo_github_api(
     if !resp.status().is_success() {
         return Err(format!("GitHub API HTTP {}", resp.status()));
     }
-    let releases: Vec<GhReleaseItem> = resp
+    let mut releases: Vec<GhReleaseItem> = resp
         .json()
         .await
         .map_err(|e| format!("GitHub API JSON parse failed: {e}"))?;
+    releases.sort_by_key(|r| r.prerelease);
     for rel in releases {
         if rel.draft || rel.assets.is_empty() {
             continue;
@@ -1825,6 +1961,54 @@ fn find_installed_binary_rel(
         }
     }
 
+    // 3. Versioned portable binary prefix match (e.g. ctdozlite-0.1.6-portable-windows-x86_64.exe)
+    let mut stems: Vec<String> = Vec::new();
+    for cand in std::iter::once(expected_bin_name)
+        .chain(cli_candidates.iter().map(String::as_str))
+        .chain(fallback_candidates.iter().map(String::as_str))
+    {
+        if cand.is_empty() {
+            continue;
+        }
+        let stem = Path::new(cand)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cand)
+            .to_ascii_lowercase();
+        if !stem.is_empty() && !stems.contains(&stem) {
+            stems.push(stem);
+        }
+    }
+    let non_bin_exts = [
+        ".md", ".txt", ".json", ".sh", ".asc", ".sig", ".sha256", ".yml", ".yaml", ".toml",
+    ];
+    for stem in &stems {
+        let dash_prefix = format!("{stem}-");
+        let underscore_prefix = format!("{stem}_");
+        if let Some(found) = all_files.iter().find(|rel| {
+            let Some(name_lower) = rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase())
+            else {
+                return false;
+            };
+            if !(name_lower.starts_with(&dash_prefix) || name_lower.starts_with(&underscore_prefix)) {
+                return false;
+            }
+            if name_lower.contains("setup") || name_lower.contains("unins") {
+                return false;
+            }
+            if cfg!(windows) {
+                name_lower.ends_with(".exe")
+            } else {
+                !non_bin_exts.iter().any(|ext| name_lower.ends_with(ext))
+            }
+        }) {
+            return Some(found.clone());
+        }
+    }
+
     None
 }
 
@@ -2102,9 +2286,9 @@ mod tests {
     }
 
     #[test]
-    fn bundled_manifest_parses_all_12_apps() {
+    fn bundled_manifest_parses_all_14_apps() {
         let manifest = AppManifest::bundled().unwrap();
-        assert_eq!(manifest.apps.len(), 12);
+        assert_eq!(manifest.apps.len(), 14);
         assert_eq!(manifest.extra_apps.len(), 10);
         for app in [
             "word", "grid", "deck", "pdf", "mail", "note", "cad", "solid", "photo", "vector",
@@ -2116,6 +2300,24 @@ mod tests {
             assert!(entry.upstream_repo.is_some());
             assert!(entry.asset_stem.is_some());
         }
+        let skylark = manifest.find_entry("skylark").unwrap();
+        assert_eq!(skylark.repo.as_deref(), Some("cuongdm75/Skylark"));
+        assert!(skylark.mcp_args.is_empty());
+        assert_eq!(
+            skylark
+                .targets
+                .get("windows")
+                .and_then(|t| t.binary_name.as_deref()),
+            Some("Skylark.exe")
+        );
+
+        let zalo = manifest.find_entry("zalo").unwrap();
+        assert_eq!(zalo.repo.as_deref(), Some("cuongdm75/ctdozlite"));
+        assert_eq!(zalo.upstream_repo.as_deref(), Some("ctdoteam1110/ctdozlite"));
+        assert_eq!(zalo.mcp_args, vec!["--mcp".to_string()]);
+        assert!(zalo.targets.contains_key("windows"));
+        assert!(zalo.targets.contains_key("linux"));
+
         for extra in [
             "light",
             "effect",
@@ -2137,7 +2339,7 @@ mod tests {
                     .is_some_and(|r| r.starts_with("storytold/"))
             );
         }
-        assert_eq!(manifest.all_entries().count(), 22);
+        assert_eq!(manifest.all_entries().count(), 24);
     }
 
     #[test]
@@ -2173,6 +2375,7 @@ mod tests {
             default_artcraft_mcp_args("word", &cli_bin, &root, &root),
             vec![
                 "mcp".to_string(),
+                "--headless".to_string(),
                 "--automation-read-root".to_string(),
                 root.to_string_lossy().to_string(),
                 "--automation-write-root".to_string(),
@@ -2183,6 +2386,7 @@ mod tests {
             default_artcraft_mcp_args("pdf", &tmp.path().join("pdfcraft-cli.exe"), &root, &root),
             vec![
                 "mcp".to_string(),
+                "--headless".to_string(),
                 "--compact".to_string(),
                 "--automation-read-root".to_string(),
                 root.to_string_lossy().to_string(),
@@ -2212,6 +2416,7 @@ mod tests {
             default_artcraft_mcp_args("word", &non_cli_word, &root, &root),
             vec![
                 "mcp".to_string(),
+                "--headless".to_string(),
                 "--automation-read-root".to_string(),
                 root.to_string_lossy().to_string(),
                 "--automation-write-root".to_string(),
@@ -2625,6 +2830,140 @@ mod tests {
             select_best_asset("figcraft", &fig_files, "linux", "x86_64").as_deref(),
             Some("figcraft-0.19.0-linux-x86_64.tar.gz")
         );
+
+        let skylark_files = vec![
+            "Skylark-0.0.1-windows-x64-setup.exe".to_string(),
+            "Skylark-0.0.1-windows-x64-portable.zip".to_string(),
+            "Skylark-0.0.1-windows-x64-portable.zip.sha256".to_string(),
+        ];
+        assert_eq!(
+            select_best_asset("skylark", &skylark_files, "windows", "x86_64").as_deref(),
+            Some("Skylark-0.0.1-windows-x64-portable.zip")
+        );
+
+        let ctdoz_files = vec![
+            "ctdozlite-0.1.6-setup-windows-x86_64.exe".to_string(),
+            "ctdozlite-0.1.6-portable-windows-x86_64.exe".to_string(),
+            "ctdozlite-0.1.6-portable-windows-x86_64.zip".to_string(),
+            "ctdozlite-0.1.6-linux-x86_64-legacy-glibc2.31.tar.gz".to_string(),
+            "ctdozlite-0.1.6-linux-x86_64.tar.gz".to_string(),
+        ];
+        assert_eq!(
+            select_best_asset("ctdozlite", &ctdoz_files, "windows", "x86_64").as_deref(),
+            Some("ctdozlite-0.1.6-portable-windows-x86_64.zip")
+        );
+        assert_eq!(
+            select_best_asset("ctdozlite", &ctdoz_files, "linux", "x86_64").as_deref(),
+            Some("ctdozlite-0.1.6-linux-x86_64.tar.gz")
+        );
+    }
+
+    #[tokio::test]
+    async fn skylark_and_ctdozlite_zip_install_and_mcp_resolution() {
+        use std::io::Write;
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+
+        // 1. Skylark zip containing Skylark.exe + rclone.exe (GUI-only, empty mcp_args)
+        let skylark_zip = tmp.path().join("Skylark-0.0.1-windows-x64-portable.zip");
+        let mut sbuf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut sbuf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("Skylark.exe", opts).unwrap();
+            zw.write_all(b"skylark-gui-bin").unwrap();
+            zw.start_file("rclone.exe", opts).unwrap();
+            zw.write_all(b"rclone-helper-bin").unwrap();
+            zw.finish().unwrap();
+        }
+        let sbytes = sbuf.into_inner();
+        fs::write(&skylark_zip, &sbytes).unwrap();
+        let skylark_entry = AppManifestEntry {
+            app: "skylark".to_string(),
+            version: "0.0.1".to_string(),
+            display_name: Some("Skylark".to_string()),
+            repo: Some("cuongdm75/Skylark".to_string()),
+            asset_stem: Some("skylark".to_string()),
+            mcp_args: Vec::new(),
+            ..Default::default()
+        };
+        let skylark_rel = ResolvedRelease {
+            app: "skylark".to_string(),
+            version: "0.0.1".to_string(),
+            tag: "v0.0.1".to_string(),
+            repo: "cuongdm75/Skylark".to_string(),
+            source_kind: "fork".to_string(),
+            asset_name: "Skylark-0.0.1-windows-x64-portable.zip".to_string(),
+            download_url: make_file_url(&skylark_zip),
+            sha256: Some(sha256_hex(&sbytes)),
+            binary_name: "Skylark.exe".to_string(),
+        };
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        let s_inst = installer
+            .install_resolved_release(&skylark_entry, &skylark_rel, ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap();
+        assert_eq!(
+            s_inst.binary_path,
+            apps_dir.join("skylark").join("0.0.1").join("Skylark.exe")
+        );
+        assert!(installer.resolve_mcp_command("skylark").unwrap().is_none());
+        let root = tmp.path().join("ws");
+        assert!(default_artcraft_mcp_args("skylark", &s_inst.binary_path, &root, &root).is_empty());
+
+        // 2. ctdozlite zip containing versioned portable executable
+        let zalo_zip = tmp.path().join("ctdozlite-0.1.6-portable-windows-x86_64.zip");
+        let mut zbuf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zbuf);
+            let opts = zip::write::SimpleFileOptions::default();
+            let bin_in_zip = if cfg!(windows) {
+                "ctdozlite-0.1.6-portable-windows-x86_64.exe"
+            } else {
+                "ctdozlite-0.1.6-linux-x86_64"
+            };
+            zw.start_file(bin_in_zip, opts).unwrap();
+            zw.write_all(b"ctdozlite-bin").unwrap();
+            zw.start_file("README.md", opts).unwrap();
+            zw.write_all(b"# readme").unwrap();
+            zw.finish().unwrap();
+        }
+        let zbytes = zbuf.into_inner();
+        fs::write(&zalo_zip, &zbytes).unwrap();
+        let zalo_entry = AppManifestEntry {
+            app: "zalo".to_string(),
+            version: "0.1.6".to_string(),
+            display_name: Some("Zalo Lite".to_string()),
+            repo: Some("cuongdm75/ctdozlite".to_string()),
+            upstream_repo: Some("ctdoteam1110/ctdozlite".to_string()),
+            asset_stem: Some("ctdozlite".to_string()),
+            mcp_args: vec!["--mcp".to_string()],
+            ..Default::default()
+        };
+        let zalo_rel = ResolvedRelease {
+            app: "zalo".to_string(),
+            version: "0.1.6".to_string(),
+            tag: "v0.1.6".to_string(),
+            repo: "ctdoteam1110/ctdozlite".to_string(),
+            source_kind: "upstream".to_string(),
+            asset_name: "ctdozlite-0.1.6-portable-windows-x86_64.zip".to_string(),
+            download_url: make_file_url(&zalo_zip),
+            sha256: Some(sha256_hex(&zbytes)),
+            binary_name: if cfg!(windows) {
+                "ctdozlite.exe".to_string()
+            } else {
+                "ctdozlite".to_string()
+            },
+        };
+        let z_inst = installer
+            .install_resolved_release(&zalo_entry, &zalo_rel, ChecksumPolicy::RequireSha256)
+            .await
+            .unwrap();
+        assert!(z_inst.binary_path.is_file());
+        let cmd = installer.resolve_mcp_command("zalo").unwrap().unwrap();
+        assert_eq!(cmd.args, vec!["--mcp".to_string()]);
+        assert_eq!(resolve_gui_sibling(&z_inst.binary_path), Some(z_inst.binary_path.clone()));
     }
 
     #[test]
@@ -2683,5 +3022,80 @@ mod tests {
         assert_eq!(installed.sha256, sha);
         assert_eq!(installed.release_source.as_deref(), Some("manifest"));
         assert!(installed.binary_path.is_file());
+    }
+
+    #[test]
+    fn bundled_manifest_cad_windows_sha256_is_valid_64_hex_and_fig_never_headless_without_roots() {
+        let manifest = AppManifest::bundled().unwrap();
+        let cad = manifest.find_entry("cad").unwrap();
+        let cad_win = cad.targets.get("windows").unwrap();
+        assert_eq!(
+            cad_win.sha256,
+            "643844ba39f53e830cc950a31be0219b1768fd9ef250964ce0d417115be79ef2"
+        );
+        for entry in manifest.all_entries() {
+            for (os, target) in &entry.targets {
+                if !target.sha256.trim().is_empty() {
+                    assert_eq!(
+                        target.sha256.trim().len(),
+                        64,
+                        "invalid sha256 length for {} ({os})",
+                        entry.app
+                    );
+                    assert!(
+                        target.sha256.trim().chars().all(|c| c.is_ascii_hexdigit()),
+                        "non-hex sha256 for {} ({os})",
+                        entry.app
+                    );
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let fig_bin = tmp.path().join("figcraft-cli.exe");
+        fs::write(&fig_bin, b"fig").unwrap();
+        let empty = Path::new("");
+        let root = tmp.path().join("ws");
+
+        let no_read = default_artcraft_mcp_args("fig", &fig_bin, empty, &root);
+        assert!(!no_read.iter().any(|a| a == "--headless"));
+        let no_write = default_artcraft_mcp_args("fig", &fig_bin, &root, empty);
+        assert!(!no_write.iter().any(|a| a == "--headless"));
+
+        let stripped = sanitize_artcraft_mcp_args(
+            "fig",
+            &["mcp".to_string(), "--headless".to_string()],
+        );
+        assert_eq!(stripped, vec!["mcp".to_string()]);
+
+        let installer = CraftInstaller::new(tmp.path().join("apps"));
+        installer
+            .register_local_binary(
+                "fig",
+                &fig_bin,
+                vec!["mcp".to_string(), "--headless".to_string()],
+                Some("0.20.0".to_string()),
+            )
+            .unwrap();
+        let resolved_missing_roots = installer.resolve_mcp_command("fig").unwrap().unwrap();
+        assert!(!resolved_missing_roots.args.iter().any(|a| a == "--headless"));
+
+        installer
+            .register_local_binary(
+                "fig",
+                &fig_bin,
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--automation-read-root".to_string(),
+                    root.to_string_lossy().to_string(),
+                    "--automation-write-root".to_string(),
+                    root.to_string_lossy().to_string(),
+                ],
+                Some("0.20.0".to_string()),
+            )
+            .unwrap();
+        let resolved_with_roots = installer.resolve_mcp_command("fig").unwrap().unwrap();
+        assert!(resolved_with_roots.args.iter().any(|a| a == "--headless"));
     }
 }

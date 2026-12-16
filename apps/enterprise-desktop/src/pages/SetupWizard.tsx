@@ -16,6 +16,8 @@ const APP_LABELS: Record<string, string> = {
   vector: "VectorCraft",
   fig: "FigCraft",
   film: "FilmCraft",
+  skylark: "Skylark",
+  zalo: "Zalo Lite",
 };
 
 interface Props {
