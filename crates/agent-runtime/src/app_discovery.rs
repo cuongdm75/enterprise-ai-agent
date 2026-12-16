@@ -343,9 +343,14 @@ impl AppDiscoveryWatcher {
             let is_cli_binary = KNOWN_CRAFT_CLI_APPS
                 .iter()
                 .any(|d| d.app_name == app_name.as_str());
+            let has_existing_explicit_binary = prev
+                .cli_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file());
             let is_builtin_or_mcp = prev.version_hash.starts_with("builtin-")
                 || prev.version_hash.starts_with("mcp-")
-                || prev.cli_path.is_none();
+                || prev.cli_path.is_none()
+                || (prev.mcp_endpoint.is_some() && has_existing_explicit_binary);
             if prev.status == InstalledAppStatus::Active
                 && is_cli_binary
                 && !is_builtin_or_mcp
