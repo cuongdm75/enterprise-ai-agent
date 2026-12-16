@@ -240,6 +240,8 @@ jobs:
       - name: Generate SHA-256 checksums
         shell: bash
         run: |
+          find release-assets -mindepth 2 -type f -exec mv -t release-assets -- {} +
+          find release-assets -mindepth 1 -type d -empty -delete
           (
             cd release-assets
             rm -f checksums-sha256.txt
