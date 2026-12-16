@@ -24,15 +24,10 @@ pub fn resolve_mock_craft_mcp() -> String {
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
     {
-        let sibling = dir.join(exe_name);
-        if sibling.exists() {
-            return sibling.to_string_lossy().to_string();
-        }
-        // When running under `cargo test` in `target/debug/deps/`, check parent `target/debug/`.
-        if let Some(parent_dir) = dir.parent() {
-            let parent_sibling = parent_dir.join(exe_name);
-            if parent_sibling.exists() {
-                return parent_sibling.to_string_lossy().to_string();
+        for ancestor in dir.ancestors().take(6) {
+            let candidate = ancestor.join(exe_name);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().to_string();
             }
         }
     }
