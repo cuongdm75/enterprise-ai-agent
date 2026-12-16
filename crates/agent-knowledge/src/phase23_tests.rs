@@ -615,10 +615,11 @@ async fn hybrid_rrf_search_matches_exact_codes_and_vietnamese_citations() {
         &ChunkerConfig::default(),
     );
 
+    let ke_toan_path = tmp.path().join("docs").join("ke_toan.md");
     ingestor
         .ingest_preextracted_chunks(
             "ws_acc",
-            Path::new(r"C:\docs\ke_toan.md"),
+            &ke_toan_path,
             DocumentSourceKind::NativeMarkdown,
             "hash_acc_1",
             "Finance",
