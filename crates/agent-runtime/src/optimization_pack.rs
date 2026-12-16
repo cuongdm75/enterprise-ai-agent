@@ -359,9 +359,7 @@ impl SelfTuningEngine {
             let is_active = match installed_status_by_app.get(&app_name) {
                 Some(agent_storage::InstalledAppStatus::Active) => true,
                 Some(_) => false,
-                None => {
-                    installed_status_by_app.is_empty() && registry_servers.contains(&app_name)
-                }
+                None => registry_servers.contains(&app_name),
             };
             if !is_active {
                 ov.dormant = true;
