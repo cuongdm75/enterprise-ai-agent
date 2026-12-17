@@ -272,6 +272,9 @@ pub fn effective_base_url_for_mode(cfg_base_url: &str, kind: ProviderKind) -> St
 }
 
 fn is_gateway_provider_mode(mode: &str) -> bool {
+    if is_web_model_alias(mode) {
+        return true;
+    }
     matches!(
         mode.trim().to_ascii_lowercase().as_str(),
         "anthropic"
@@ -319,11 +322,18 @@ fn synthesize_single_gateway_route(
                     cfg.llm.model
                 )
             })?;
+        let effective_model = if is_web_model_alias(mode) {
+            mode.trim().to_string()
+        } else if is_web_model_alias(&cfg.llm.model) {
+            cfg.llm.model.trim().to_string()
+        } else {
+            web_kind.model_alias().to_string()
+        };
         return Ok(GatewayProviderConfig {
             id: web_kind.route_id().to_string(),
             kind: ProviderKind::WebAccount,
             base_url: String::new(),
-            model: web_kind.model_alias().to_string(),
+            model: effective_model,
             api_key: None,
             timeout_secs: cfg.llm.timeout_secs,
             max_output_tokens: None,
@@ -591,18 +601,26 @@ pub fn build_provider_with_web_transport(
 }
 
 pub async fn ping_llm(cfg: &AppConfig) -> Result<ProviderPingResult> {
+    ping_llm_with_web_transport(cfg, None).await
+}
+
+pub async fn ping_llm_with_web_transport(
+    cfg: &AppConfig,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Result<ProviderPingResult> {
     if cfg.llm.provider.eq_ignore_ascii_case("scripted") {
         return Ok(ProviderPingResult {
             model: "scripted-m1".to_string(),
             reply: "pong (offline scripted)".to_string(),
         });
     }
-    let provider = build_provider(
+    let provider = build_provider_with_web_transport(
         cfg,
         ProviderPurpose::Chat {
             prompt: "ping".to_string(),
         },
         None,
+        web_transport,
     )?;
     let resp = provider
         .chat(ChatRequest {
@@ -651,6 +669,14 @@ pub fn build_provider_for_profile(
     cfg: &AppConfig,
     profile: &LlmModelProfile,
 ) -> Result<Arc<dyn LlmProvider>> {
+    build_provider_for_profile_with_web_transport(cfg, profile, None)
+}
+
+pub fn build_provider_for_profile_with_web_transport(
+    cfg: &AppConfig,
+    profile: &LlmModelProfile,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Result<Arc<dyn LlmProvider>> {
     let model = profile.model.trim();
     if model.is_empty() {
         anyhow::bail!("model profile `{}` has an empty model name", profile.id);
@@ -678,10 +704,14 @@ pub fn build_provider_for_profile(
     profile_cfg.base_url = base_url.to_string();
     profile_cfg.model = model.to_string();
 
-    if is_gateway_provider_mode(mode) || gateway_flags_active(cfg) {
+    if is_gateway_provider_mode(mode) || is_web_model_alias(model) || gateway_flags_active(cfg) {
         let mut app_cfg = cfg.clone();
         app_cfg.llm = profile_cfg;
-        let mut gw_override = Some(mode);
+        let mut gw_override = if is_web_model_alias(model) {
+            Some(model)
+        } else {
+            Some(mode)
+        };
         if profile.provider.is_some() || profile.base_url.is_some() {
             app_cfg.gateway.routes.clear();
             app_cfg.gateway.primary_route = None;
@@ -699,7 +729,7 @@ pub fn build_provider_for_profile(
                 app_cfg.gateway.fallback_routes.clear();
             }
         }
-        let gateway = build_gateway_with_override(&app_cfg, gw_override)?;
+        let gateway = build_gateway_with_web_transport(&app_cfg, gw_override, web_transport)?;
         return Ok(gateway as Arc<dyn LlmProvider>);
     }
 
@@ -725,6 +755,14 @@ pub fn build_provider_for_model_name(
     cfg: &AppConfig,
     model_name: &str,
 ) -> Option<Arc<dyn LlmProvider>> {
+    build_provider_for_model_name_with_web_transport(cfg, model_name, None)
+}
+
+pub fn build_provider_for_model_name_with_web_transport(
+    cfg: &AppConfig,
+    model_name: &str,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Option<Arc<dyn LlmProvider>> {
     if cfg.llm.provider.trim().eq_ignore_ascii_case("scripted") {
         return None;
     }
@@ -733,9 +771,17 @@ pub fn build_provider_for_model_name(
         return None;
     }
 
-    if is_gateway_provider_mode(&cfg.llm.provider) || gateway_flags_active(cfg) {
+    if is_gateway_provider_mode(&cfg.llm.provider)
+        || is_web_model_alias(trimmed)
+        || gateway_flags_active(cfg)
+    {
         let mut model_cfg = cfg.clone();
         model_cfg.llm.model = trimmed.to_string();
+        let gw_override = if is_web_model_alias(trimmed) {
+            Some(trimmed)
+        } else {
+            None
+        };
         if !model_cfg.gateway.routes.is_empty() {
             if let Some(matched) = model_cfg
                 .gateway
@@ -753,7 +799,7 @@ pub fn build_provider_for_model_name(
                 }
             }
         }
-        return build_gateway(&model_cfg)
+        return build_gateway_with_web_transport(&model_cfg, gw_override, web_transport)
             .ok()
             .map(|g| g as Arc<dyn LlmProvider>);
     }
@@ -780,11 +826,19 @@ pub fn build_model_pool(
     cfg: &AppConfig,
     default_provider: Arc<dyn LlmProvider>,
 ) -> Arc<ModelPool> {
+    build_model_pool_with_web_transport(cfg, default_provider, None)
+}
+
+pub fn build_model_pool_with_web_transport(
+    cfg: &AppConfig,
+    default_provider: Arc<dyn LlmProvider>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Arc<ModelPool> {
     if default_provider.model_name().starts_with("scripted") {
         return Arc::new(ModelPool::single(default_provider));
     }
 
-    let key = config_fingerprint(cfg, None, None);
+    let key = config_fingerprint(cfg, None, web_transport.as_ref());
     if let Ok(guard) = model_pool_cache().read()
         && let Some((cached_entries, cached_factory)) = guard.get(&key)
     {
@@ -803,7 +857,7 @@ pub fn build_model_pool(
         profile.supports_vision = profile.supports_vision
             || profile.role.eq_ignore_ascii_case("vision")
             || infer_vision_support(&profile.model);
-        match build_provider_for_profile(cfg, &profile) {
+        match build_provider_for_profile_with_web_transport(cfg, &profile, web_transport.clone()) {
             Ok(provider) => entries.push(ModelPoolEntry { profile, provider }),
             Err(err) => {
                 tracing::warn!(
@@ -817,8 +871,10 @@ pub fn build_model_pool(
     }
 
     let cfg_clone = cfg.clone();
-    let factory: ModelFactory =
-        Arc::new(move |name: &str| build_provider_for_model_name(&cfg_clone, name));
+    let wt_clone = web_transport.clone();
+    let factory: ModelFactory = Arc::new(move |name: &str| {
+        build_provider_for_model_name_with_web_transport(&cfg_clone, name, wt_clone.clone())
+    });
 
     if let Ok(mut guard) = model_pool_cache().write() {
         if guard.len() >= MAX_CACHED_MODEL_POOLS {
@@ -831,13 +887,20 @@ pub fn build_model_pool(
 }
 
 pub fn build_vision_provider(cfg: &AppConfig) -> Option<Arc<dyn LlmProvider>> {
+    build_vision_provider_with_web_transport(cfg, None)
+}
+
+pub fn build_vision_provider_with_web_transport(
+    cfg: &AppConfig,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Option<Arc<dyn LlmProvider>> {
     let vm = cfg
         .harness
         .vision_model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    build_provider_for_model_name(cfg, vm)
+    build_provider_for_model_name_with_web_transport(cfg, vm, web_transport)
 }
 
 /// Builds a lightweight provider for background tasks (e.g. title summary, keyword extraction)

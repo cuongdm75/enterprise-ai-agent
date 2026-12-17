@@ -51,7 +51,8 @@ use state::{APP_INDEX_UPDATED_EVENT, AppIndexUpdatedDto, AppState};
 use tauri::{Emitter, Manager};
 use web_transport::{
     TauriWebSessionTransport, complete_web_login_manually, disconnect_web_provider,
-    get_all_web_providers_status, on_web_bridge_event, on_web_stream_chunk, open_web_login_window,
+    discover_web_provider_models, get_all_web_providers_status, on_web_bridge_event,
+    on_web_stream_chunk, open_web_login_window, select_web_provider_model,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -372,6 +373,8 @@ pub fn run() {
             complete_web_login_manually,
             disconnect_web_provider,
             get_all_web_providers_status,
+            discover_web_provider_models,
+            select_web_provider_model,
             on_web_stream_chunk,
             on_web_bridge_event,
             eaa_get_update_status,

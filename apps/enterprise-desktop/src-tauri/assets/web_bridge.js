@@ -34,7 +34,11 @@
     captchaSelectors: ["iframe[src*='challenges.cloudflare.com']", "#cf-turnstile", ".cf-turnstile"],
     loginDomSelectors: [],
     loginUrlPatterns: ["/login", "accounts.google.com"],
-    maxInlineChars: 15000,
+    modelPickerSelectors: [],
+    modelOptionSelectors: ["[role='menuitemradio']", "[role='menuitem']", "[role='option']"],
+    currentModelSelectors: [],
+    knownModels: [],
+    maxInlineChars: 32000,
   };
 
   function getAdapter() {
@@ -61,6 +65,8 @@
     lastReportedStatus: null,
     streamCompletedForRequest: false,
     hasSentMessageInTab: false,
+    hasEmittedFirstDelta: false,
+    lastDiscoveredActiveModel: null,
     pendingDelta: "",
     flushTimer: null,
     ipcChain: Promise.resolve(),
@@ -102,11 +108,17 @@
       }
       return;
     }
+    // Flush the first non-empty token immediately for minimum TTFT
+    if (!state.hasEmittedFirstDelta && state.pendingDelta) {
+      state.hasEmittedFirstDelta = true;
+      flushChunkBuffer(reqId, false, null);
+      return;
+    }
     if (!state.flushTimer) {
       state.flushTimer = setTimeout(() => {
         state.flushTimer = null;
         flushChunkBuffer(reqId, false, null);
-      }, 20);
+      }, 16);
     }
   }
 
@@ -374,11 +386,249 @@
   }
 
   function isVisible(el) {
-    if (!el) return false;
+    if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
+    // Hidden background WebViews on Windows WebView2 can report 0x0 bounding rects
+    // even when the SPA chat input is mounted and interactive.
+    if (document.hidden || document.visibilityState === "hidden") {
+      return !el.hasAttribute("hidden");
+    }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  }
+
+  function normalizeModelToken(str) {
+    return String(str || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9.]+/g, " ")
+      .trim();
+  }
+
+  function slugifyModelLabel(str) {
+    return String(str || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9.]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  }
+
+  function extractCleanLabel(el) {
+    if (!el) return "";
+    const aria = (el.getAttribute("aria-label") || "").trim();
+    const raw = (el.innerText || el.textContent || "").trim();
+    const firstLine = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)[0];
+    const candidate = firstLine || aria;
+    return candidate.replace(/\s+/g, " ").trim().slice(0, 80);
+  }
+
+  function readCurrentModelLabel(adapter) {
+    const el = queryFirst(adapter.currentModelSelectors || adapter.modelPickerSelectors);
+    if (!el) return null;
+    const label = extractCleanLabel(el);
+    return label || null;
+  }
+
+  function patternsForTargetModel(targetModel, adapter) {
+    const raw = String(targetModel || "").trim();
+    if (!raw) return [];
+    const normTarget = normalizeModelToken(raw);
+    const patterns = [normTarget];
+    const known = Array.isArray(adapter.knownModels) ? adapter.knownModels : [];
+    for (const km of known) {
+      if (!km) continue;
+      const kmId = normalizeModelToken(km.id);
+      const kmLabel = normalizeModelToken(km.label);
+      if (kmId === normTarget || kmLabel === normTarget || normTarget.includes(kmId)) {
+        if (kmLabel) patterns.push(kmLabel);
+        if (Array.isArray(km.matchPatterns)) {
+          for (const p of km.matchPatterns) {
+            const np = normalizeModelToken(p);
+            if (np) patterns.push(np);
+          }
+        }
+      }
+    }
+    return Array.from(new Set(patterns.filter(Boolean)));
+  }
+
+  function scoreModelCandidate(candidateText, patterns) {
+    const norm = normalizeModelToken(candidateText);
+    if (!norm) return 0;
+    let best = 0;
+    for (const pat of patterns) {
+      if (!pat) continue;
+      if (norm === pat) {
+        best = Math.max(best, 100);
+      } else if (norm.includes(pat)) {
+        best = Math.max(best, 70 + Math.min(20, pat.length));
+      } else {
+        const patTokens = pat.split(" ").filter(Boolean);
+        if (patTokens.length > 0 && patTokens.every((t) => norm.includes(t))) {
+          best = Math.max(best, 55 + patTokens.length * 5);
+        }
+      }
+    }
+    return best;
+  }
+
+  function queryAllModelOptions(adapter) {
+    const selectors = adapter.modelOptionSelectors || [
+      "[role='menuitemradio']",
+      "[role='menuitem']",
+      "[role='option']",
+    ];
+    const seen = new Set();
+    const out = [];
+    for (const sel of selectors) {
+      try {
+        const nodes = document.querySelectorAll(sel);
+        for (const node of nodes) {
+          if (!seen.has(node) && isVisible(node)) {
+            seen.add(node);
+            const label = extractCleanLabel(node);
+            if (label && label.length >= 2) {
+              out.push({ el: node, label });
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  async function discoverModels(openMenu) {
+    const adapter = getAdapter();
+    const activeModel = readCurrentModelLabel(adapter);
+    const models = [];
+
+    if (openMenu && state.activeRequestId === null) {
+      const picker = queryFirst(adapter.modelPickerSelectors);
+      if (picker && isVisible(picker)) {
+        try {
+          picker.click();
+          const options = await waitForCondition(
+            () => {
+              const found = queryAllModelOptions(adapter);
+              return found.length > 0 ? found : null;
+            },
+            550,
+            { childList: true, subtree: true, attributes: true }
+          );
+          if (Array.isArray(options)) {
+            const seenIds = new Set();
+            for (const opt of options) {
+              const id = slugifyModelLabel(opt.label);
+              if (!id || seenIds.has(id)) continue;
+              seenIds.add(id);
+              const isSelected =
+                opt.el.getAttribute("aria-checked") === "true" ||
+                opt.el.getAttribute("aria-selected") === "true" ||
+                (activeModel && normalizeModelToken(opt.label) === normalizeModelToken(activeModel));
+              models.push({
+                id,
+                label: opt.label,
+                isActive: Boolean(isSelected),
+              });
+            }
+          }
+          // Close menu cleanly without triggering submission
+          document.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
+          );
+        } catch (_) {}
+      }
+    }
+
+    state.lastDiscoveredActiveModel = activeModel;
+    emitBridgeEvent(
+      "models_discovered",
+      JSON.stringify({ activeModel, models })
+    );
+    return { activeModel, models };
+  }
+
+  async function selectModel(targetModel) {
+    const raw = String(targetModel || "").trim();
+    if (!raw || raw.toLowerCase() === "default") {
+      return true;
+    }
+    const adapter = getAdapter();
+    const patterns = patternsForTargetModel(raw, adapter);
+    if (patterns.length === 0) return true;
+
+    const currentLabel = readCurrentModelLabel(adapter);
+    if (currentLabel && scoreModelCandidate(currentLabel, patterns) >= 70) {
+      return true;
+    }
+
+    const picker = queryFirst(adapter.modelPickerSelectors);
+    if (!picker || !isVisible(picker)) {
+      return false;
+    }
+
+    try {
+      picker.click();
+      const options = await waitForCondition(
+        () => {
+          const found = queryAllModelOptions(adapter);
+          return found.length > 0 ? found : null;
+        },
+        650,
+        { childList: true, subtree: true, attributes: true }
+      );
+      if (!Array.isArray(options) || options.length === 0) {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
+        );
+        return false;
+      }
+
+      let bestOpt = null;
+      let bestScore = 0;
+      for (const opt of options) {
+        const s = scoreModelCandidate(opt.label, patterns);
+        if (s > bestScore) {
+          bestScore = s;
+          bestOpt = opt;
+        }
+      }
+
+      if (bestOpt && bestScore >= 55) {
+        bestOpt.el.click();
+        await waitForCondition(
+          () => {
+            const updated = readCurrentModelLabel(adapter);
+            return updated && updated !== currentLabel ? updated : null;
+          },
+          350,
+          { childList: true, subtree: true, characterData: true }
+        );
+        const afterLabel = readCurrentModelLabel(adapter) || bestOpt.label;
+        state.lastDiscoveredActiveModel = afterLabel;
+        emitBridgeEvent(
+          "models_discovered",
+          JSON.stringify({
+            activeModel: afterLabel,
+            models: options.map((o) => ({
+              id: slugifyModelLabel(o.label),
+              label: o.label,
+              isActive: o === bestOpt,
+            })),
+          })
+        );
+        return true;
+      }
+
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
+      );
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   function waitForCondition(predicate, timeoutMs, observerOpts) {
@@ -494,26 +744,22 @@
       inputEl.dispatchEvent(dropEvent);
     } catch (_) {}
 
-    await waitForCondition(
+    const attached = await waitForCondition(
       () => {
         if (
           queryFirst([
             "button[aria-label*='Remove']",
             "[data-testid*='attachment']",
             ".file-attachment",
+            ".attachment-chip",
+            "[aria-label*='context.txt']",
           ])
         ) {
           return true;
         }
-        const btn = queryFirst(adapter.sendButtonSelectors);
-        return (
-          btn &&
-          isVisible(btn) &&
-          !btn.disabled &&
-          btn.getAttribute("aria-disabled") !== "true"
-        );
+        return false;
       },
-      450,
+      600,
       {
         childList: true,
         subtree: true,
@@ -521,13 +767,19 @@
         attributeFilter: ["disabled", "aria-disabled", "class"],
       }
     );
-    setInputText(
-      inputEl,
-      "Please read the attached context.txt file and respond strictly following all instructions inside it."
-    );
+    if (attached) {
+      setInputText(
+        inputEl,
+        "Please read the attached context.txt file and respond strictly following all instructions inside it."
+      );
+    } else {
+      // Fallback: if the web UI did not accept programmatic file upload (common on Gemini Web),
+      // inject the full prompt inline so skill & tool instructions are never silently dropped.
+      setInputText(inputEl, promptText);
+    }
   }
 
-  async function sendPrompt(requestId, promptText, isNewChat) {
+  async function sendPrompt(requestId, promptText, isNewChat, targetModel) {
     const adapter = getAdapter();
     if (state.flushTimer) {
       clearTimeout(state.flushTimer);
@@ -537,6 +789,7 @@
     state.activeRequestId = String(requestId);
     state.lastCumulativeText = "";
     state.streamCompletedForRequest = false;
+    state.hasEmittedFirstDelta = false;
 
     try {
       if (isNewChat && (state.hasSentMessageInTab || !isFreshChatUrl())) {
@@ -555,10 +808,14 @@
               }
               return null;
             },
-            hadNonFreshUrl ? 800 : 180,
+            hadNonFreshUrl ? 700 : 160,
             { childList: true, subtree: true }
           );
         }
+      }
+
+      if (targetModel && typeof targetModel === "string" && targetModel.trim()) {
+        await selectModel(targetModel.trim());
       }
 
       const inputEl = await waitForCondition(
@@ -582,7 +839,7 @@
         return false;
       }
 
-      const maxInline = Number(adapter.maxInlineChars || 15000);
+      const maxInline = Number(adapter.maxInlineChars || 32000);
       if (typeof promptText === "string" && promptText.length > maxInline) {
         await attachContextFile(inputEl, promptText, adapter);
       } else {
@@ -675,6 +932,14 @@
         state.lastReportedStatus = "ready";
         emitBridgeEvent("ready", href);
       }
+      const activeModel = readCurrentModelLabel(adapter);
+      if (activeModel && activeModel !== state.lastDiscoveredActiveModel) {
+        state.lastDiscoveredActiveModel = activeModel;
+        emitBridgeEvent(
+          "models_discovered",
+          JSON.stringify({ activeModel, models: [] })
+        );
+      }
     }
   }
 
@@ -720,7 +985,10 @@
   window.__EAA_BRIDGE__ = {
     sendPrompt,
     detectPageState,
-    version: "1.0.1",
+    discoverModels,
+    selectModel,
+    getActiveModel: () => readCurrentModelLabel(getAdapter()),
+    version: "1.1.0",
   };
   } catch (err) {
     console.warn("[EAA Bridge] initialization error:", err);

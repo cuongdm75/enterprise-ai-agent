@@ -68,7 +68,57 @@ login_dom_selectors = [
   "button[data-testid='login-button']",
   "button[data-testid='welcome-login-button']",
 ]
-max_inline_chars = 15000
+model_picker_selectors = [
+  "button[data-testid='model-switcher-dropdown-button']",
+  "button[aria-label*='Model selector']",
+  "button[aria-haspopup='menu'][data-testid*='model']",
+]
+model_option_selectors = [
+  "[role='menuitem']",
+  "[role='option']",
+  "[data-testid*='model-switcher-']",
+]
+current_model_selectors = [
+  "button[data-testid='model-switcher-dropdown-button']",
+  "button[aria-label*='Model selector']",
+]
+max_inline_chars = 32000
+
+[[providers.chatgpt_web.known_models]]
+id = "gpt-5"
+label = "GPT-5"
+tier = "pro"
+match_patterns = ["gpt-5", "gpt 5", "chatgpt 5"]
+
+[[providers.chatgpt_web.known_models]]
+id = "gpt-5-thinking"
+label = "GPT-5 Thinking"
+tier = "thinking"
+match_patterns = ["thinking", "gpt-5 thinking", "reason"]
+
+[[providers.chatgpt_web.known_models]]
+id = "o3"
+label = "o3"
+tier = "thinking"
+match_patterns = ["o3"]
+
+[[providers.chatgpt_web.known_models]]
+id = "o4-mini"
+label = "o4-mini"
+tier = "fast"
+match_patterns = ["o4-mini", "o4 mini"]
+
+[[providers.chatgpt_web.known_models]]
+id = "gpt-4o"
+label = "GPT-4o"
+tier = "pro"
+match_patterns = ["gpt-4o", "4o"]
+
+[[providers.chatgpt_web.known_models]]
+id = "gpt-4.1"
+label = "GPT-4.1"
+tier = "pro"
+match_patterns = ["gpt-4.1", "4.1"]
 
 [providers.claude_web]
 display_name = "Claude Web"
@@ -122,7 +172,45 @@ login_dom_selectors = [
   "button[data-testid='login-with-google']",
   "input[name='email'][type='email']",
 ]
-max_inline_chars = 15000
+model_picker_selectors = [
+  "button[data-testid='model-selector-dropdown']",
+  "button[aria-label*='Select model']",
+  "button[aria-haspopup='menu'][class*='model']",
+]
+model_option_selectors = [
+  "[role='menuitem']",
+  "[role='option']",
+  "[data-testid*='model-option']",
+]
+current_model_selectors = [
+  "button[data-testid='model-selector-dropdown']",
+  "button[aria-label*='Select model']",
+]
+max_inline_chars = 32000
+
+[[providers.claude_web.known_models]]
+id = "opus-4"
+label = "Claude Opus 4"
+tier = "pro"
+match_patterns = ["opus 4", "opus-4", "opus"]
+
+[[providers.claude_web.known_models]]
+id = "sonnet-4"
+label = "Claude Sonnet 4"
+tier = "pro"
+match_patterns = ["sonnet 4", "sonnet-4", "sonnet 4.5", "sonnet"]
+
+[[providers.claude_web.known_models]]
+id = "sonnet-3.7"
+label = "Claude 3.7 Sonnet"
+tier = "thinking"
+match_patterns = ["3.7 sonnet", "3.7"]
+
+[[providers.claude_web.known_models]]
+id = "haiku-4"
+label = "Claude Haiku"
+tier = "fast"
+match_patterns = ["haiku"]
 
 [providers.gemini_web]
 display_name = "Gemini Web"
@@ -171,4 +259,63 @@ captcha_selectors = [
 login_dom_selectors = [
   "a[href*='accounts.google.com/ServiceLogin']",
 ]
-max_inline_chars = 15000
+model_picker_selectors = [
+  "button[data-test-id='bard-mode-menu-button']",
+  "bard-mode-switcher button",
+  "button.input-area-switch",
+  "button[aria-label*='Open mode picker']",
+  "button[aria-label*='mode picker']",
+  "button[aria-label*='Choose your model']",
+  "button[aria-label*='Switch model']",
+  "button[aria-haspopup='menu'][data-test-id*='mode']",
+]
+model_option_selectors = [
+  "[role='menuitemradio']",
+  "[role='menuitem']",
+  "[role='option']",
+  "button.bard-mode-list-button",
+  ".mat-mdc-menu-item",
+]
+current_model_selectors = [
+  "button[data-test-id='bard-mode-menu-button']",
+  "bard-mode-switcher button",
+  "button.input-area-switch",
+  ".logo-pill-label-container",
+]
+max_inline_chars = 32000
+
+[[providers.gemini_web.known_models]]
+id = "4-neon"
+label = "Gemini 4 Neon"
+tier = "pro"
+match_patterns = ["4 neon", "neon"]
+
+[[providers.gemini_web.known_models]]
+id = "4-hydrogen"
+label = "Gemini 4 Hydrogen"
+tier = "thinking"
+match_patterns = ["4 hydrogen", "hydrogen"]
+
+[[providers.gemini_web.known_models]]
+id = "4-carbon"
+label = "Gemini 4 Carbon"
+tier = "fast"
+match_patterns = ["4 carbon", "carbon"]
+
+[[providers.gemini_web.known_models]]
+id = "pro"
+label = "Gemini Pro"
+tier = "pro"
+match_patterns = ["2.5 pro", "3 pro", "pro"]
+
+[[providers.gemini_web.known_models]]
+id = "thinking"
+label = "Gemini Thinking"
+tier = "thinking"
+match_patterns = ["thinking", "deep think", "reason"]
+
+[[providers.gemini_web.known_models]]
+id = "flash"
+label = "Gemini Flash"
+tier = "fast"
+match_patterns = ["2.5 flash", "3 flash", "flash", "fast"]

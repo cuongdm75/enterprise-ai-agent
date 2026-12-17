@@ -81,8 +81,9 @@ use crate::knowledge_service::{
     default_workspace_name_for_folder, validate_restore_confirmed, workspace_id_for_folder,
 };
 use crate::llm::{
-    ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool, build_provider,
-    build_provider_with_web_transport, build_vision_provider, check_vision_status, purpose_for_flow,
+    ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool_with_web_transport,
+    build_provider, build_provider_with_web_transport, build_vision_provider_with_web_transport,
+    check_vision_status, purpose_for_flow,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::optimization_pack::{
@@ -1625,7 +1626,12 @@ impl AgentRuntime {
     fn harness_for(&self, cfg: &AppConfig, provider: Arc<dyn LlmProvider>) -> Result<Harness> {
         let kb = (*self.knowledge_store).clone();
         let rules = self.load_rules_with_fallback();
-        let pool = build_model_pool(cfg, Arc::clone(&provider));
+        let web_transport = self.web_transport();
+        let pool = build_model_pool_with_web_transport(
+            cfg,
+            Arc::clone(&provider),
+            web_transport.clone(),
+        );
         let stream_tx = self.stream_delta_tx.clone();
         let stream_cb: agent_harness::HarnessStreamCallback =
             Arc::new(move |job_id, message_index, delta| {
@@ -1646,7 +1652,7 @@ impl AgentRuntime {
             self.paths.clone(),
             cfg,
         )
-        .with_vision_llm(build_vision_provider(cfg))
+        .with_vision_llm(build_vision_provider_with_web_transport(cfg, web_transport))
         .with_model_pool(pool)
         .with_user_rules(rules)
         .with_tool_registry(Arc::clone(&self.tool_registry))
@@ -1907,7 +1913,10 @@ impl AgentRuntime {
     }
 
     fn condense_auto_matched_skill(mut skill: SkillDocument) -> SkillDocument {
-        const MAX_AUTO_SKILL_BODY_CHARS: usize = 1_500;
+        // Align with `format_active_skills_prompt`'s 4,000-char single-skill ceiling so
+        // critical formatting rules and mandatory QA gates (e.g. `docx` OOXML validation)
+        // are never silently truncated out of auto-matched skills.
+        const MAX_AUTO_SKILL_BODY_CHARS: usize = 4_000;
         if skill.body.chars().count() <= MAX_AUTO_SKILL_BODY_CHARS {
             return skill;
         }
@@ -1928,6 +1937,27 @@ impl AgentRuntime {
         skill
     }
 
+    fn has_explicit_document_intent(prompt: &str) -> bool {
+        let folded = fold_vietnamese_ascii(prompt);
+        const DOC_SIGNALS: &[&str] = &[
+            ".docx",
+            "docx",
+            "wordcraft",
+            "file word",
+            "tai lieu word",
+            "bao cao word",
+            "bao cao docx",
+            "word document",
+            "executive report",
+            "bao cao dieu hanh",
+            "to trinh",
+            "bien ban",
+        ];
+        DOC_SIGNALS
+            .iter()
+            .any(|sig| folded.contains(sig))
+    }
+
     fn match_skills_for_inputs(
         &self,
         user_prompts: &[String],
@@ -1935,20 +1965,24 @@ impl AgentRuntime {
         flow: Option<&FlowDefinition>,
         active_servers: Option<&[String]>,
     ) -> Vec<SkillDocument> {
-        let max_non_explicit_skills: usize = if flow.is_some() { 2 } else { 1 };
-
         let latest = user_prompts
             .last()
             .map(String::as_str)
             .unwrap_or(fallback_title);
         let latest_slashes = Self::extract_explicit_slash_slugs(latest);
+        let has_doc_intent = Self::has_explicit_document_intent(latest)
+            || Self::has_explicit_document_intent(fallback_title);
+        // Allow up to 2 auto-matched skills for flows or explicit document/report tasks
+        // (e.g. `docx` technical OOXML/WordCraft skill + `executive-word-report` structure).
+        let max_non_explicit_skills: usize = if flow.is_some() || has_doc_intent { 2 } else { 1 };
 
         // Pure DirectText turns (active_servers == Some(&[]), no flow): never inject
-        // unsolicited skills — only honor explicit `/skill-name` invocations, skipping
-        // the skills-dir scan completely when no `/skill-name` was typed.
+        // unsolicited skills — only honor explicit `/skill-name` invocations or explicit
+        // document/report creation prompts (e.g. `.docx` when WordCraft MCP isn't pre-selected).
         if flow.is_none()
             && active_servers.is_some_and(|srvs| srvs.is_empty())
             && latest_slashes.is_empty()
+            && !has_doc_intent
         {
             return Vec::new();
         }
@@ -1961,8 +1995,8 @@ impl AgentRuntime {
             }
         };
 
-        // Pure DirectText turns with explicit `/skill-name` invocation.
-        if flow.is_none() && active_servers.is_some_and(|srvs| srvs.is_empty()) {
+        // Pure DirectText turns with explicit `/skill-name` invocation (and no doc intent).
+        if flow.is_none() && active_servers.is_some_and(|srvs| srvs.is_empty()) && !has_doc_intent {
             return all_skills
                 .into_iter()
                 .filter(|s| {
@@ -2263,7 +2297,12 @@ impl AgentRuntime {
         let kb = (*self.knowledge_store).clone();
         let user_rules = self.load_rules_with_fallback();
 
-        let pool = build_model_pool(&cfg, Arc::clone(&provider));
+        let web_transport = self.web_transport();
+        let pool = build_model_pool_with_web_transport(
+            &cfg,
+            Arc::clone(&provider),
+            web_transport.clone(),
+        );
         let orchestrator = Arc::new(
             SwarmOrchestrator::new(
                 self.storage.clone(),
@@ -2273,7 +2312,7 @@ impl AgentRuntime {
                 self.paths.clone(),
                 &cfg,
             )
-            .with_vision_llm(build_vision_provider(&cfg))
+            .with_vision_llm(build_vision_provider_with_web_transport(&cfg, web_transport))
             .with_model_pool(pool)
             .with_user_rules(user_rules)
             .with_event_sink(event_sink)

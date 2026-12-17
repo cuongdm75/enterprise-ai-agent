@@ -49,6 +49,46 @@ impl WebProviderKind {
         }
     }
 
+    pub const fn model_prefix(&self) -> &'static str {
+        match self {
+            Self::ChatGptWeb => "web/chatgpt/",
+            Self::ClaudeWeb => "web/claude/",
+            Self::GeminiWeb => "web/gemini/",
+        }
+    }
+
+    /// Formats a model alias for a specific variant (e.g. `web/gemini/4-neon`).
+    /// Falls back to the default alias when `variant` is empty or `"default"`.
+    pub fn format_model_alias(&self, variant: &str) -> String {
+        let trimmed = variant.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return self.model_alias().to_string();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with(self.model_prefix()) || lower == self.model_alias() {
+            return trimmed.to_string();
+        }
+        format!("{}{}", self.model_prefix(), trimmed)
+    }
+
+    /// Extracts the requested model variant from a `web/<provider>/<variant>` alias.
+    /// Returns `None` for default aliases (`web/gemini-default`, `web/gemini`, `web/gemini/default`).
+    pub fn extract_model_variant(model: &str) -> Option<String> {
+        let trimmed = model.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for kind in Self::ALL {
+            let prefix = kind.model_prefix();
+            if lower.starts_with(prefix) {
+                let variant = trimmed[prefix.len()..].trim();
+                if !variant.is_empty() && !variant.eq_ignore_ascii_case("default") {
+                    return Some(variant.to_string());
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     pub const fn route_id(&self) -> &'static str {
         self.model_alias()
     }
@@ -71,32 +111,33 @@ impl WebProviderKind {
 
     pub fn parse(s: &str) -> Option<Self> {
         let lower = s.trim().to_ascii_lowercase();
+        if let Some(kind) = Self::from_model_alias(&lower) {
+            return Some(kind);
+        }
         match lower.as_str() {
-            "chatgpt_web"
-            | "chat_gpt_web"
-            | "chatgpt-web"
-            | "chatgpt"
-            | "web/chatgpt-default"
-            | "web/chatgpt" => Some(Self::ChatGptWeb),
-            "claude_web"
-            | "claude-web"
-            | "web/claude-default"
-            | "web/claude" => Some(Self::ClaudeWeb),
-            "gemini_web"
-            | "gemini-web"
-            | "web/gemini-default"
-            | "web/gemini" => Some(Self::GeminiWeb),
+            "chatgpt_web" | "chat_gpt_web" | "chatgpt-web" | "chatgpt" => Some(Self::ChatGptWeb),
+            "claude_web" | "claude-web" => Some(Self::ClaudeWeb),
+            "gemini_web" | "gemini-web" => Some(Self::GeminiWeb),
             _ => None,
         }
     }
 
     pub fn from_model_alias(model: &str) -> Option<Self> {
         let lower = model.trim().to_ascii_lowercase();
-        if lower == WEB_CHATGPT_MODEL_ALIAS || lower.starts_with("web/chatgpt") {
+        if lower == WEB_CHATGPT_MODEL_ALIAS
+            || lower == "web/chatgpt"
+            || lower.starts_with("web/chatgpt/")
+        {
             Some(Self::ChatGptWeb)
-        } else if lower == WEB_CLAUDE_MODEL_ALIAS || lower.starts_with("web/claude") {
+        } else if lower == WEB_CLAUDE_MODEL_ALIAS
+            || lower == "web/claude"
+            || lower.starts_with("web/claude/")
+        {
             Some(Self::ClaudeWeb)
-        } else if lower == WEB_GEMINI_MODEL_ALIAS || lower.starts_with("web/gemini") {
+        } else if lower == WEB_GEMINI_MODEL_ALIAS
+            || lower == "web/gemini"
+            || lower.starts_with("web/gemini/")
+        {
             Some(Self::GeminiWeb)
         } else {
             None
@@ -177,6 +218,20 @@ impl WebAccountInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDiscoveredModel {
+    pub id: String,
+    pub label: String,
+    pub model_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub discovered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebStreamEvent {
     Delta(String),
     Done,
@@ -198,6 +253,21 @@ pub trait WebSessionTransport: Send + Sync {
         prompt: &str,
         is_new_chat: bool,
     ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>>;
+
+    /// Sends a prompt with an optional target model variant (e.g. `"4-neon"`, `"2.5-pro"`,
+    /// `"gpt-5"`, `"opus-4"`). Default implementation delegates to [`Self::send_prompt`] so
+    /// existing mock transports stay source-compatible.
+    async fn send_prompt_with_model(
+        &self,
+        provider: WebProviderKind,
+        request_id: &str,
+        prompt: &str,
+        is_new_chat: bool,
+        _model_variant: Option<&str>,
+    ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+        self.send_prompt(provider, request_id, prompt, is_new_chat)
+            .await
+    }
 
     async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo;
 }
@@ -260,6 +330,45 @@ mod tests {
         assert_eq!(WebProviderKind::ClaudeWeb.model_alias(), "web/claude-default");
         assert_eq!(WebProviderKind::GeminiWeb.model_alias(), "web/gemini-default");
         assert!(!is_web_model_alias("gpt-4o"));
+
+        // Model variant aliases for Gemini, ChatGPT, and Claude Web
+        assert_eq!(
+            WebProviderKind::parse("web/gemini/4-neon"),
+            Some(WebProviderKind::GeminiWeb)
+        );
+        assert_eq!(
+            WebProviderKind::parse("web/gemini/4-hydrogen"),
+            Some(WebProviderKind::GeminiWeb)
+        );
+        assert_eq!(
+            WebProviderKind::parse("web/gemini/4-carbon"),
+            Some(WebProviderKind::GeminiWeb)
+        );
+        assert_eq!(
+            WebProviderKind::parse("web/chatgpt/gpt-5"),
+            Some(WebProviderKind::ChatGptWeb)
+        );
+        assert_eq!(
+            WebProviderKind::parse("web/claude/opus-4"),
+            Some(WebProviderKind::ClaudeWeb)
+        );
+        assert!(is_web_model_alias("web/gemini/4-neon"));
+        assert_eq!(
+            WebProviderKind::extract_model_variant("web/gemini/4-neon").as_deref(),
+            Some("4-neon")
+        );
+        assert_eq!(
+            WebProviderKind::extract_model_variant("web/gemini-default"),
+            None
+        );
+        assert_eq!(
+            WebProviderKind::GeminiWeb.format_model_alias("4-neon"),
+            "web/gemini/4-neon"
+        );
+        assert_eq!(
+            WebProviderKind::GeminiWeb.format_model_alias("default"),
+            "web/gemini-default"
+        );
     }
 
     #[test]

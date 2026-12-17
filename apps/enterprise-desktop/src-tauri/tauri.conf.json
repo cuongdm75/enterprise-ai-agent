@@ -25,6 +25,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "assets/web_adapters.toml",
+      "assets/web_bridge.js"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -33,6 +37,9 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
       "nsis": {
         "installMode": "currentUser"
       }

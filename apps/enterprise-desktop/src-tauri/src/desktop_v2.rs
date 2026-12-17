@@ -10,7 +10,7 @@ use agent_runtime::{
     AgentRuntime, DEFAULT_SUGGESTION_CONFIDENCE_THRESHOLD, EmbedderCompatibility,
     ExportPackOptions, FrictionSignalKind, JobDetailDto, MergeMode, RoutingProposal,
     RoutingProposalStatus, SyncToolsReport, ToolDiffKind, ToolOverrideDiffItem, app_display_name,
-    build_gateway, resolve_provider_api_key,
+    build_gateway_with_web_transport, resolve_provider_api_key,
 };
 use agent_storage::{ChatLogEntry, ExecutionPlan, normalize_absolute_path, secrets};
 use agent_types::{
@@ -1999,7 +1999,8 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
     let state_active_route = state.active_route_id();
     let fallback_routes = cfg.gateway.fallback_routes.clone();
 
-    let mut routes: Vec<GatewayRouteInfoDto> = match build_gateway(&cfg) {
+    let mut routes: Vec<GatewayRouteInfoDto> =
+        match build_gateway_with_web_transport(&cfg, None, rt.web_transport()) {
         Ok(gw) => gw
             .describe_routes()
             .into_iter()
@@ -2113,16 +2114,30 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
             .is_some_and(|st| st == WebProviderStatus::Connected);
         let is_primary = state_active_route
             .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(alias) || a.eq_ignore_ascii_case(web_kind.as_str()))
-            || active_model_lower == alias;
-        let is_fallback = fallback_routes
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case(alias) || f.eq_ignore_ascii_case(web_kind.as_str()));
-
-        if let Some(existing) = routes
-            .iter_mut()
-            .find(|r| r.id.eq_ignore_ascii_case(alias) || r.model.eq_ignore_ascii_case(alias))
+            .is_some_and(|a| {
+                a.eq_ignore_ascii_case(alias)
+                    || a.eq_ignore_ascii_case(web_kind.as_str())
+                    || WebProviderKind::from_model_alias(a) == Some(web_kind)
+            })
+            || WebProviderKind::from_model_alias(&active_model_lower) == Some(web_kind);
+        let is_fallback = fallback_routes.iter().any(|f| {
+            f.eq_ignore_ascii_case(alias)
+                || f.eq_ignore_ascii_case(web_kind.as_str())
+                || WebProviderKind::from_model_alias(f) == Some(web_kind)
+        });
+        let effective_web_model = if WebProviderKind::from_model_alias(&active_model_lower)
+            == Some(web_kind)
         {
+            cfg.llm.model.trim().to_string()
+        } else {
+            alias.to_string()
+        };
+
+        if let Some(existing) = routes.iter_mut().find(|r| {
+            r.id.eq_ignore_ascii_case(alias)
+                || r.model.eq_ignore_ascii_case(alias)
+                || WebProviderKind::from_model_alias(&r.model) == Some(web_kind)
+        }) {
             existing.provider = web_kind.as_str().to_string();
             existing.has_api_key = is_connected;
             existing.is_primary = existing.is_primary || is_primary;
@@ -2131,7 +2146,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
             routes.push(GatewayRouteInfoDto {
                 id: alias.to_string(),
                 provider: web_kind.as_str().to_string(),
-                model: alias.to_string(),
+                model: effective_web_model,
                 base_url: None,
                 is_primary,
                 is_fallback,
@@ -2269,7 +2284,21 @@ pub fn switch_llm_route_impl(
     } else if let Some(web_kind) = WebProviderKind::parse(target) {
         let alias = web_kind.model_alias().to_string();
         let web_provider_str = web_kind.as_str().to_string();
-        let next_model = model_override.unwrap_or_else(|| alias.clone());
+        let next_model = model_override
+            .map(|m| {
+                if WebProviderKind::from_model_alias(&m) == Some(web_kind) {
+                    m
+                } else {
+                    web_kind.format_model_alias(&m)
+                }
+            })
+            .unwrap_or_else(|| {
+                if WebProviderKind::extract_model_variant(target).is_some() {
+                    target.to_string()
+                } else {
+                    alias.clone()
+                }
+            });
         state
             .runtime
             .update_config(|c| {
@@ -2280,6 +2309,7 @@ pub fn switch_llm_route_impl(
                 if let Some(existing) = c.gateway.routes.iter_mut().find(|r| {
                     r.id.eq_ignore_ascii_case(&alias)
                         || r.model.eq_ignore_ascii_case(&alias)
+                        || WebProviderKind::from_model_alias(&r.model) == Some(web_kind)
                         || r.provider.eq_ignore_ascii_case(&web_provider_str)
                 }) {
                     existing.id = alias.clone();

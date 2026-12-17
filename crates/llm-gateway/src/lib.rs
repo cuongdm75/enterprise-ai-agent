@@ -43,6 +43,7 @@ pub use web_tool_polyfill::{
 };
 pub use web_transport::{
     WEB_CHATGPT_MODEL_ALIAS, WEB_CLAUDE_MODEL_ALIAS, WEB_GEMINI_MODEL_ALIAS,
-    WEB_SUBSCRIPTION_COST_LABEL, WebAccountInfo, WebProviderKind, WebProviderStatus,
-    WebSessionTransport, WebStreamEvent, estimate_tokens_local, is_web_model_alias,
+    WEB_SUBSCRIPTION_COST_LABEL, WebAccountInfo, WebDiscoveredModel, WebProviderKind,
+    WebProviderStatus, WebSessionTransport, WebStreamEvent, estimate_tokens_local,
+    is_web_model_alias,
 };

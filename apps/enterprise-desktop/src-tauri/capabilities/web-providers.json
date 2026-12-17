@@ -5,11 +5,15 @@
   "windows": ["web-chatgpt", "web-claude", "web-gemini"],
   "remote": {
     "urls": [
+      "https://chatgpt.com",
       "https://chatgpt.com/*",
       "https://*.chatgpt.com/*",
+      "https://chat.openai.com",
       "https://chat.openai.com/*",
+      "https://claude.ai",
       "https://claude.ai/*",
       "https://*.claude.ai/*",
+      "https://gemini.google.com",
       "https://gemini.google.com/*",
       "https://*.gemini.google.com/*"
     ]

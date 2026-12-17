@@ -306,7 +306,19 @@ export type WebProviderStatus =
 export type WebModelAlias =
   | "web/chatgpt-default"
   | "web/claude-default"
-  | "web/gemini-default";
+  | "web/gemini-default"
+  | `web/chatgpt/${string}`
+  | `web/claude/${string}`
+  | `web/gemini/${string}`;
+
+export interface WebDiscoveredModel {
+  id: string;
+  label: string;
+  modelAlias: string;
+  tier?: string | null;
+  isActive?: boolean;
+  discovered?: boolean;
+}
 
 export interface WebAccountInfo {
   provider: WebProviderId;
@@ -314,6 +326,9 @@ export interface WebAccountInfo {
   displayName: string | null;
   lastVerifiedAt: number | null;
   modelAlias: WebModelAlias;
+  activeModel?: string | null;
+  selectedModel?: string | null;
+  availableModels?: WebDiscoveredModel[];
 }
 
 export interface WebProviderAttentionEvent {
@@ -1686,6 +1701,10 @@ export const api = {
     invoke<WebAccountInfo>("disconnect_web_provider", { provider }),
   getAllWebProvidersStatus: () =>
     invoke<WebAccountInfo[]>("get_all_web_providers_status"),
+  discoverWebProviderModels: (provider: WebProviderId) =>
+    invoke<WebAccountInfo>("discover_web_provider_models", { provider }),
+  selectWebProviderModel: (provider: WebProviderId, model: string) =>
+    invoke<WebAccountInfo>("select_web_provider_model", { provider, model }),
 
   // ---- EAA Desktop Self-Updater Commands ----
   eaaGetUpdateStatus: () => invoke<EaaUpdateEvent>("eaa_get_update_status"),

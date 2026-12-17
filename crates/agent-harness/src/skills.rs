@@ -1023,7 +1023,12 @@ pub fn filter_skills_for_servers(
                 return skill.frontmatter.allowed_tools.iter().any(|tool| {
                     tool.trim()
                         .split_once("__")
-                        .map(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("image"))
+                        .map(|(prefix, _)| {
+                            let p = prefix.trim();
+                            p.eq_ignore_ascii_case("image")
+                                || p.eq_ignore_ascii_case("doc")
+                                || p.eq_ignore_ascii_case("file")
+                        })
                         .unwrap_or(false)
                 });
             }
@@ -1032,7 +1037,10 @@ pub fn filter_skills_for_servers(
                     .split_once("__")
                     .map(|(prefix, _)| {
                         let p = fold_vietnamese_ascii(prefix.trim());
-                        p == "image" || normalized_servers.contains(&p)
+                        p == "image"
+                            || p == "doc"
+                            || p == "file"
+                            || normalized_servers.contains(&p)
                     })
                     .unwrap_or(false)
             })
