@@ -25,6 +25,7 @@ pub struct ResearchProviderRecord {
 pub(crate) fn seed_default_research_providers(conn: &Connection) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     let defaults: &[(&str, i64, Option<&str>, i64, i64)] = &[
+        ("browser", 1, None, 50, 24),
         ("duckduckgo", 1, None, 100, 24),
         ("searxng", 0, None, 40, 24),
         ("tavily", 0, None, 10, 24),
@@ -151,9 +152,18 @@ mod tests {
             let providers = storage
                 .list_research_providers()
                 .expect("list seeded providers");
-            assert_eq!(providers.len(), 5);
+            assert_eq!(providers.len(), 6);
             assert_eq!(providers[0].provider_id, "tavily");
             assert!(!providers[0].enabled);
+
+            let browser = providers
+                .iter()
+                .find(|p| p.provider_id == "browser")
+                .expect("browser seeded");
+            assert!(browser.enabled);
+            assert_eq!(browser.priority, 50);
+            assert_eq!(browser.default_ttl_hours, 24);
+            assert_eq!(browser.endpoint_url, None);
 
             let ddg = providers
                 .iter()

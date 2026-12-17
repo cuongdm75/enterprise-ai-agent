@@ -7,8 +7,8 @@ use tracing::warn;
 
 use crate::error::{ResearchError, Result};
 use crate::search::{
-    BraveSearchProvider, DuckDuckGoLiteProvider, ExaProvider, SearchProvider, SearxngProvider,
-    TavilyProvider,
+    BraveSearchProvider, DuckDuckGoLiteProvider, ExaProvider, HiddenBrowserBackend,
+    HiddenBrowserSearchProvider, SearchProvider, SearxngProvider, TavilyProvider,
 };
 use crate::types::{
     SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResponse, SearchResultItem,
@@ -24,6 +24,8 @@ pub struct SearchRouterBuilder {
     primary_route: Option<String>,
     fallback_routes: Vec<String>,
     domain_filter: DomainFilter,
+    browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
+    browser_fallback: bool,
     ddg_fallback: bool,
 }
 
@@ -62,6 +64,20 @@ impl SearchRouterBuilder {
         self
     }
 
+    /// Injects a custom hidden-browser backend (e.g. EAA's Tauri hidden WebView)
+    /// for any `SearchProviderKind::HiddenBrowser` provider or automatic browser fallback.
+    pub fn with_browser_backend(mut self, backend: Arc<dyn HiddenBrowserBackend>) -> Self {
+        self.browser_backend = Some(backend);
+        self
+    }
+
+    /// Enables automatic fallback to the hidden-browser multi-engine search provider
+    /// if no `HiddenBrowser` provider is explicitly configured.
+    pub fn with_browser_fallback(mut self, enabled: bool) -> Self {
+        self.browser_fallback = enabled;
+        self
+    }
+
     /// Enables automatic fallback to DuckDuckGo Lite HTML search if no DDG
     /// provider is explicitly configured.
     pub fn with_ddg_fallback(mut self, enabled: bool) -> Self {
@@ -71,11 +87,11 @@ impl SearchRouterBuilder {
 
     pub fn build(self) -> Result<SearchRouter> {
         let mut providers: Vec<Arc<dyn SearchProvider>> =
-            Vec::with_capacity(self.configs.len() + self.custom_backends.len() + 1);
+            Vec::with_capacity(self.configs.len() + self.custom_backends.len() + 2);
         let mut startup_warnings = Vec::new();
 
         for cfg in self.configs {
-            match instantiate_provider(&cfg)? {
+            match instantiate_provider(&cfg, self.browser_backend.clone())? {
                 Some(provider) => providers.push(provider),
                 None => {
                     startup_warnings.push(format!(
@@ -95,6 +111,15 @@ impl SearchRouterBuilder {
         );
 
         let mut routes = ordered;
+        if self.browser_fallback
+            && !routes
+                .iter()
+                .any(|p| p.kind() == SearchProviderKind::HiddenBrowser)
+        {
+            routes.push(Arc::new(HiddenBrowserSearchProvider::default_fallback(
+                self.browser_backend.clone(),
+            )?));
+        }
         if self.ddg_fallback
             && !routes
                 .iter()
@@ -285,7 +310,10 @@ enum QueryAttemptOutcome {
     },
 }
 
-fn instantiate_provider(cfg: &SearchProviderConfig) -> Result<Option<Arc<dyn SearchProvider>>> {
+fn instantiate_provider(
+    cfg: &SearchProviderConfig,
+    browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
+) -> Result<Option<Arc<dyn SearchProvider>>> {
     if !cfg.enabled {
         return Ok(None);
     }
@@ -322,6 +350,9 @@ fn instantiate_provider(cfg: &SearchProviderConfig) -> Result<Option<Arc<dyn Sea
             Arc::new(SearxngProvider::new(cfg)?)
         }
         SearchProviderKind::DuckDuckGoLite => Arc::new(DuckDuckGoLiteProvider::new(cfg)?),
+        SearchProviderKind::HiddenBrowser => {
+            Arc::new(HiddenBrowserSearchProvider::new(cfg, browser_backend)?)
+        }
     };
 
     Ok(Some(provider))
@@ -843,5 +874,57 @@ mod tests {
             .await
             .expect_err("challenge-only must error");
         assert!(matches!(solo_err, ResearchError::AllProvidersFailed(ref errs) if errs.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn router_works_without_api_keys_via_hidden_browser_fallback() {
+        struct StubBrowser;
+
+        #[async_trait::async_trait]
+        impl HiddenBrowserBackend for StubBrowser {
+            fn backend_name(&self) -> &'static str {
+                "stub_webview"
+            }
+
+            async fn fetch_rendered_html(
+                &self,
+                url: &str,
+                _timeout_secs: u64,
+            ) -> Result<crate::search::BrowserPageSnapshot> {
+                Ok(crate::search::BrowserPageSnapshot {
+                    url: url.to_string(),
+                    html: r#"
+                    <html><body>
+                      <table>
+                        <tr><td><a href="https://example.org/zero-key-study" class="result-link">Zero-Key Study</a></td></tr>
+                        <tr><td class="result-snippet">Autonomous hidden browser search works out of the box.</td></tr>
+                      </table>
+                    </body></html>
+                    "#
+                    .to_string(),
+                })
+            }
+        }
+
+        // Unconfigured paid providers (missing API keys) are skipped cleanly and
+        // hidden-browser fallback executes autonomously with zero API keys.
+        let router = SearchRouter::builder()
+            .add_provider(SearchProviderConfig::new("tavily", SearchProviderKind::Tavily))
+            .add_provider(SearchProviderConfig::new("brave", SearchProviderKind::Brave))
+            .with_browser_backend(Arc::new(StubBrowser))
+            .with_browser_fallback(true)
+            .build()
+            .expect("zero-key router builds");
+
+        assert_eq!(router.route_order(), vec!["hidden-browser"]);
+
+        let resp = router
+            .search_single(&SearchQuery::new("autonomous research agent"))
+            .await
+            .expect("hidden browser search succeeds");
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].title, "Zero-Key Study");
+        assert_eq!(resp.results[0].provider, SearchProviderKind::HiddenBrowser);
+        assert_eq!(resp.telemetry.provider, SearchProviderKind::HiddenBrowser);
     }
 }

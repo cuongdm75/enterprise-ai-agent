@@ -71,7 +71,7 @@ pub use paths::{default_mcp_servers, resolve_data_dir, resolve_mock_craft_mcp};
 pub use research_service::{
     RESEARCH_APP_NAME, RESEARCH_DOMAIN_SCOPE, ResearchProviderDto, ResearchService,
     SaveResearchProviderInput, WebReadUrlDocumentDto, WebReadUrlErrorDto, WebReadUrlsResultDto,
-    build_search_router, ensure_research_app_registered,
+    build_search_router, build_search_router_with_browser, ensure_research_app_registered,
 };
 pub use role_templates::{KbTemplate, templates_for_role};
 pub use roles::{

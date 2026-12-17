@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod desktop_v2;
+pub mod hidden_browser;
 pub mod kb_commands;
 pub mod research_commands;
 pub mod self_updater;
@@ -34,6 +35,7 @@ use desktop_v2::{
     resume_task_checkpoint, revert_last_improvement, rollback_snapshot, send_message,
     switch_llm_route, sync_mcp_tools,
 };
+use hidden_browser::{TauriHiddenBrowserBackend, on_research_browser_snapshot};
 use kb_commands::{
     kb_add_watch_folder, kb_backup_db, kb_export_workspace, kb_get_indexing_progress,
     kb_hybrid_search, kb_list_workspaces, kb_merge_bundle, kb_purge_expired_research,
@@ -90,6 +92,15 @@ pub fn run() {
                 Arc::clone(&web_transport) as Arc<dyn llm_gateway::WebSessionTransport>;
             runtime.set_web_transport(web_transport_dyn);
             app.manage(Arc::clone(&web_transport));
+
+            let hidden_browser = Arc::new(TauriHiddenBrowserBackend::new(
+                app.handle().clone(),
+                runtime.paths().root.clone(),
+            ));
+            runtime.set_research_browser_backend(
+                Arc::clone(&hidden_browser) as Arc<dyn research_agent::HiddenBrowserBackend>,
+            );
+            app.manage(hidden_browser);
 
             let app_handle = app.handle().clone();
             let rt_poll = Arc::clone(&runtime);
@@ -368,6 +379,7 @@ pub fn run() {
             research_deep_research,
             research_list_providers,
             research_save_provider,
+            on_research_browser_snapshot,
             open_web_login_window,
             complete_web_login_manually,
             disconnect_web_provider,

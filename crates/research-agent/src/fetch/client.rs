@@ -12,6 +12,7 @@ use url::{Host, Url};
 use crate::error::{ResearchError, Result};
 use crate::fetch::extractor::html_to_clean_markdown;
 use crate::fetch::ssrf::{SsrfPolicy, validate_url_and_resolve};
+use crate::search::HiddenBrowserBackend;
 use crate::types::{
     ExtractedDocument, FetchOutcome, FetchPolicy, FetchedPayloadKind, PageMetadata,
 };
@@ -25,6 +26,7 @@ pub struct SafeWebFetcher {
     base_client: Client,
     semaphore: Arc<Semaphore>,
     rate_limiter: Arc<DefaultKeyedRateLimiter<String>>,
+    browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
     #[cfg(test)]
     test_allowed_loopback_port: Option<u16>,
 }
@@ -73,9 +75,20 @@ impl SafeWebFetcher {
             base_client,
             semaphore,
             rate_limiter,
+            browser_backend: None,
             #[cfg(test)]
             test_allowed_loopback_port: None,
         })
+    }
+
+    /// Attaches an optional hidden-browser backend for rendering JS-heavy pages
+    /// after SSRF validation passes.
+    pub fn with_browser_backend(
+        mut self,
+        browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
+    ) -> Self {
+        self.browser_backend = browser_backend;
+        self
     }
 
     /// Returns a reference to the active `FetchPolicy`.
@@ -126,14 +139,34 @@ impl SafeWebFetcher {
             let client = self.client_for_hop(&current_url, &resolved_addrs)?;
             let hop_timeout = Duration::from_secs(self.policy.timeout_secs);
 
-            let outcome = tokio::time::timeout(
+            let outcome = match tokio::time::timeout(
                 hop_timeout,
                 self.execute_hop(&client, &current_url),
             )
             .await
-            .map_err(|_| ResearchError::Timeout {
-                url: current_url.to_string(),
-            })??;
+            {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(ResearchError::HttpStatus { status, .. }))
+                    if matches!(status, 403 | 503) && self.browser_backend.is_some() =>
+                {
+                    if let Some(doc) = self
+                        .try_browser_render_fallback(trimmed, &current_url)
+                        .await
+                    {
+                        return Ok(doc);
+                    }
+                    return Err(ResearchError::HttpStatus {
+                        url: current_url.to_string(),
+                        status,
+                    });
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(ResearchError::Timeout {
+                        url: current_url.to_string(),
+                    });
+                }
+            };
 
             match outcome {
                 HopOutcome::Redirect(next_url) => {
@@ -150,13 +183,27 @@ impl SafeWebFetcher {
                     content_type,
                     body,
                 } => {
-                    return self.build_document(
+                    let doc = self.build_document(
                         trimmed,
                         &current_url,
                         status,
                         content_type,
                         body,
-                    );
+                    )?;
+                    if doc.payload_kind == FetchedPayloadKind::Html
+                        && doc.markdown.trim().len() < 120
+                        && self.browser_backend.is_some()
+                    {
+                        if let Some(rendered_doc) = self
+                            .try_browser_render_fallback(trimmed, &current_url)
+                            .await
+                        {
+                            if rendered_doc.markdown.trim().len() > doc.markdown.trim().len() {
+                                return Ok(rendered_doc);
+                            }
+                        }
+                    }
+                    return Ok(doc);
                 }
             }
         }
@@ -165,6 +212,33 @@ impl SafeWebFetcher {
             "exceeded maximum redirect limit ({}) starting from {trimmed}",
             self.policy.max_redirects
         )))
+    }
+
+    async fn try_browser_render_fallback(
+        &self,
+        original_url: &str,
+        validated_url: &Url,
+    ) -> Option<ExtractedDocument> {
+        let backend = self.browser_backend.as_ref()?;
+        let snapshot = backend
+            .fetch_rendered_html(validated_url.as_str(), self.policy.timeout_secs)
+            .await
+            .ok()?;
+        let bytes = snapshot.html.into_bytes();
+        if bytes.is_empty() || bytes.len() > self.policy.max_body_bytes {
+            return None;
+        }
+        let final_url = Url::parse(&snapshot.url)
+            .ok()
+            .unwrap_or_else(|| validated_url.clone());
+        self.build_document(
+            original_url,
+            &final_url,
+            200,
+            "text/html".to_string(),
+            bytes,
+        )
+        .ok()
     }
 
     async fn validate_hop(&self, url: &Url) -> Result<Vec<std::net::SocketAddr>> {
