@@ -6400,6 +6400,7 @@ fn resolve_tool_overrides_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_model_pool;
     use agent_types::Role;
     use tempfile::TempDir;
 

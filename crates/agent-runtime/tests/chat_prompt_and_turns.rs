@@ -127,8 +127,8 @@ async fn chat_send_poem_to_docx_keeps_system_prompt_compact_and_caps_output_toke
     let sys_t2 = &msgs_t2[0].content;
 
     assert!(
-        sys_t2.len() < 12_000,
-        "Turn 2 WordCraft system prompt (including active docx skill + dynamic subtools + builtins + playbook + user_rules) should stay compact (<12000 chars, down from 15857), got {} chars",
+        sys_t2.len() < 16_500,
+        "Turn 2 WordCraft system prompt (including full active docx skill up to 4000 chars + dynamic subtools + builtins + playbook + user_rules) should stay bounded (<16500 bytes), got {} bytes",
         sys_t2.len()
     );
     assert!(sys_t2.contains("WordCraft (`word__*`)"));
