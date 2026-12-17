@@ -6623,6 +6623,7 @@ mod tests {
         let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
         rt.update_config(|cfg| {
             cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.clear();
         })
         .unwrap();
 

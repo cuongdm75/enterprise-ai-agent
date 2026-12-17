@@ -487,8 +487,18 @@ impl SwarmOrchestrator {
             )
             .await?;
 
-        // Resolve selected skills from plan + candidate skills
+        // Resolve selected skills: honor explicit user skill_hints first, then plan + tasks,
+        // falling back to candidate_skills if nothing matched.
         let mut selected_skill_ids: Vec<String> = Vec::new();
+        for s_id in &merged_hints {
+            let slug = SkillStore::slugify(s_id);
+            if let Some(found) = all_skills.iter().find(|sk| {
+                sk.frontmatter.enabled && (sk.id == *s_id || (!slug.is_empty() && sk.id == slug))
+            }) && !selected_skill_ids.contains(&found.id)
+            {
+                selected_skill_ids.push(found.id.clone());
+            }
+        }
         for s_id in &plan.selected_skills {
             let slug = SkillStore::slugify(s_id);
             if let Some(found) = all_skills
