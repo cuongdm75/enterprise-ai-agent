@@ -9,7 +9,8 @@ use agent_runtime::AgentRuntime;
 use async_trait::async_trait;
 use chrono::Utc;
 use llm_gateway::web_transport::{
-    WebAccountInfo, WebProviderKind, WebProviderStatus, WebSessionTransport, WebStreamEvent,
+    WebAccountInfo, WebDiscoveredModel, WebProviderKind, WebProviderStatus, WebSessionTransport,
+    WebStreamEvent,
 };
 use llm_gateway::{GatewayError, GatewayResult};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,16 @@ pub struct OAuthPopupConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WebKnownModelConfig {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub match_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WebProviderAdapterConfig {
     pub display_name: String,
     pub model_alias: String,
@@ -71,12 +82,28 @@ pub struct WebProviderAdapterConfig {
     pub captcha_selectors: Vec<String>,
     #[serde(default)]
     pub login_dom_selectors: Vec<String>,
+    #[serde(default)]
+    pub model_picker_selectors: Vec<String>,
+    #[serde(default)]
+    pub model_option_selectors: Vec<String>,
+    #[serde(default)]
+    pub current_model_selectors: Vec<String>,
+    #[serde(default)]
+    pub known_models: Vec<WebKnownModelConfig>,
     #[serde(default = "default_max_inline_chars")]
     pub max_inline_chars: usize,
 }
 
 fn default_max_inline_chars() -> usize {
-    15_000
+    32_000
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsKnownModelPayload<'a> {
+    id: &'a str,
+    label: &'a str,
+    match_patterns: &'a [String],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +119,10 @@ struct JsAdapterInjectionPayload<'a> {
     captcha_selectors: &'a [String],
     login_dom_selectors: &'a [String],
     login_url_patterns: &'a [String],
+    model_picker_selectors: &'a [String],
+    model_option_selectors: &'a [String],
+    current_model_selectors: &'a [String],
+    known_models: Vec<JsKnownModelPayload<'a>>,
     max_inline_chars: usize,
 }
 
@@ -103,6 +134,12 @@ pub struct WebAccountInfoDto {
     pub display_name: Option<String>,
     pub last_verified_at: Option<i64>,
     pub model_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<WebDiscoveredModel>,
 }
 
 impl From<WebAccountInfo> for WebAccountInfoDto {
@@ -113,6 +150,9 @@ impl From<WebAccountInfo> for WebAccountInfoDto {
             display_name: info.display_name,
             last_verified_at: info.last_verified_at,
             model_alias: info.provider.model_alias().to_string(),
+            active_model: None,
+            selected_model: None,
+            available_models: Vec::new(),
         }
     }
 }
@@ -186,6 +226,15 @@ fn build_initialization_script(
     provider: WebProviderKind,
     adapter: &WebProviderAdapterConfig,
 ) -> String {
+    let known_models: Vec<JsKnownModelPayload<'_>> = adapter
+        .known_models
+        .iter()
+        .map(|m| JsKnownModelPayload {
+            id: &m.id,
+            label: &m.label,
+            match_patterns: &m.match_patterns,
+        })
+        .collect();
     let payload = JsAdapterInjectionPayload {
         provider: provider.as_str(),
         stream_format: &adapter.stream_format,
@@ -197,6 +246,10 @@ fn build_initialization_script(
         captcha_selectors: &adapter.captcha_selectors,
         login_dom_selectors: &adapter.login_dom_selectors,
         login_url_patterns: &adapter.login_url_patterns,
+        model_picker_selectors: &adapter.model_picker_selectors,
+        model_option_selectors: &adapter.model_option_selectors,
+        current_model_selectors: &adapter.current_model_selectors,
+        known_models,
         max_inline_chars: adapter.max_inline_chars,
     };
     let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
@@ -250,6 +303,30 @@ struct StreamEntry {
     _permit: OwnedSemaphorePermit,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ProviderModelCache {
+    active_model: Option<String>,
+    selected_model: Option<String>,
+    discovered_models: Vec<WebDiscoveredModel>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredModelsEventPayload {
+    active_model: Option<String>,
+    #[serde(default)]
+    models: Vec<DiscoveredModelItemPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredModelItemPayload {
+    id: String,
+    label: String,
+    #[serde(default)]
+    is_active: bool,
+}
+
 #[derive(Clone)]
 pub struct TauriWebSessionTransport {
     app: AppHandle,
@@ -258,6 +335,7 @@ pub struct TauriWebSessionTransport {
     active_requests_by_provider: Arc<Mutex<HashMap<WebProviderKind, String>>>,
     adapters_cache: Arc<OnceLock<WebAdaptersConfig>>,
     account_cache: Arc<[StdMutex<Option<WebAccountInfo>>; 3]>,
+    model_cache: Arc<[StdMutex<ProviderModelCache>; 3]>,
     provider_syncs: Arc<[Arc<ProviderSync>; 3]>,
 }
 
@@ -274,6 +352,11 @@ impl TauriWebSessionTransport {
                 StdMutex::new(None),
                 StdMutex::new(None),
             ]),
+            model_cache: Arc::new([
+                StdMutex::new(ProviderModelCache::default()),
+                StdMutex::new(ProviderModelCache::default()),
+                StdMutex::new(ProviderModelCache::default()),
+            ]),
             provider_syncs: Arc::new([
                 Arc::new(ProviderSync::new()),
                 Arc::new(ProviderSync::new()),
@@ -285,7 +368,7 @@ impl TauriWebSessionTransport {
         // first user turn avoids cold-starting WebView2 and SPA hydration.
         let prewarm = transport.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             prewarm.prewarm_connected_providers().await;
         });
 
@@ -293,6 +376,7 @@ impl TauriWebSessionTransport {
     }
 
     async fn prewarm_connected_providers(&self) {
+        let mut handles = Vec::new();
         for kind in WebProviderKind::ALL {
             if self.read_account_info(kind).status == WebProviderStatus::Connected
                 && self
@@ -301,18 +385,19 @@ impl TauriWebSessionTransport {
                     .is_none()
             {
                 let transport_clone = self.clone();
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    transport_clone.ensure_webview_window(kind, false, false)
-                })
-                .await
-                {
-                    tracing::debug!(
-                        provider = kind.as_str(),
-                        error = %err,
-                        "background WebView pre-warm join failed"
-                    );
-                }
+                handles.push(tokio::task::spawn_blocking(move || {
+                    if let Err(err) = transport_clone.ensure_webview_window(kind, false, false) {
+                        tracing::debug!(
+                            provider = kind.as_str(),
+                            error = %err,
+                            "background WebView pre-warm failed"
+                        );
+                    }
+                }));
             }
+        }
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 
@@ -337,6 +422,9 @@ impl TauriWebSessionTransport {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
+        let label = window_label_for_provider(provider);
+        let mut nudge_count = 0u32;
+
         loop {
             let notified = sync.notify.notified();
             tokio::pin!(notified);
@@ -352,18 +440,39 @@ impl TauriWebSessionTransport {
                     status.as_str()
                 ));
             }
-            match tokio::time::timeout_at(deadline, notified).await {
+
+            // Actively nudge the bridge to re-check DOM state instead of passively waiting 15s
+            if let Some(win) = self.app.get_webview_window(label) {
+                let _ = win.eval(
+                    "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.detectPageState === 'function') { window.__EAA_BRIDGE__.detectPageState(true); }",
+                );
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "WebView {} chưa sẵn sàng sau {}s (chưa nhận được tín hiệu ready từ bridge).",
+                    provider.display_label(),
+                    timeout.as_secs()
+                ));
+            }
+            let step = remaining.min(Duration::from_millis(if nudge_count < 3 { 450 } else { 900 }));
+            nudge_count = nudge_count.saturating_add(1);
+
+            match tokio::time::timeout(step, notified).await {
                 Ok(()) => {
                     if sync.ready.load(Ordering::Acquire) {
                         return Ok(());
                     }
                 }
                 Err(_) => {
-                    return Err(format!(
-                        "WebView {} chưa sẵn sàng sau {}s (chưa nhận được tín hiệu ready từ bridge).",
-                        provider.display_label(),
-                        timeout.as_secs()
-                    ));
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "WebView {} chưa sẵn sàng sau {}s (chưa nhận được tín hiệu ready từ bridge).",
+                            provider.display_label(),
+                            timeout.as_secs()
+                        ));
+                    }
                 }
             }
         }
@@ -426,10 +535,53 @@ impl TauriWebSessionTransport {
         fresh
     }
 
+    fn build_account_dto(&self, info: WebAccountInfo) -> WebAccountInfoDto {
+        let (_, adapter) = self.adapter_for(info.provider);
+        let cache = self.model_cache[provider_index(info.provider)]
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut merged_models: Vec<WebDiscoveredModel> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        // 1. Live-discovered models from the WebView UI come first
+        for m in &cache.discovered_models {
+            let norm = m.id.trim().to_ascii_lowercase();
+            if !norm.is_empty() && seen_ids.insert(norm) {
+                merged_models.push(m.clone());
+            }
+        }
+        // 2. Append preset known_models from web_adapters.toml that weren't already discovered
+        for km in &adapter.known_models {
+            let norm = km.id.trim().to_ascii_lowercase();
+            if !norm.is_empty() && seen_ids.insert(norm) {
+                let is_active = cache
+                    .active_model
+                    .as_deref()
+                    .is_some_and(|act| act.eq_ignore_ascii_case(&km.label));
+                merged_models.push(WebDiscoveredModel {
+                    id: km.id.clone(),
+                    label: km.label.clone(),
+                    model_alias: info.provider.format_model_alias(&km.id),
+                    tier: km.tier.clone(),
+                    is_active,
+                    discovered: false,
+                });
+            }
+        }
+
+        let mut dto = WebAccountInfoDto::from(info);
+        dto.active_model = cache.active_model;
+        dto.selected_model = cache.selected_model;
+        dto.available_models = merged_models;
+        dto
+    }
+
     pub fn list_all_accounts(&self) -> Vec<WebAccountInfoDto> {
         WebProviderKind::ALL
             .iter()
-            .map(|&provider| WebAccountInfoDto::from(self.read_account_info(provider)))
+            .map(|&provider| self.build_account_dto(self.read_account_info(provider)))
             .collect()
     }
 
@@ -470,7 +622,7 @@ impl TauriWebSessionTransport {
         if status != WebProviderStatus::Connected {
             self.set_provider_ready(provider, false);
         }
-        let dto = WebAccountInfoDto::from(info.clone());
+        let dto = self.build_account_dto(info.clone());
         let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
         Ok(info)
     }
@@ -599,6 +751,9 @@ impl TauriWebSessionTransport {
                             display_name: Some(provider.display_label().to_string()),
                             last_verified_at: None,
                             model_alias: provider.model_alias().to_string(),
+                            active_model: None,
+                            selected_model: None,
+                            available_models: Vec::new(),
                         };
                         let _ = app_for_nav.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
                         let _ = app_for_nav.emit(
@@ -694,7 +849,7 @@ impl TauriWebSessionTransport {
         let win = self.ensure_webview_window(provider, true, use_login_url)?;
         let _ = win.show();
         let _ = win.set_focus();
-        Ok(WebAccountInfoDto::from(next_info))
+        Ok(self.build_account_dto(next_info))
     }
 
     pub fn complete_login_manually(
@@ -707,10 +862,25 @@ impl TauriWebSessionTransport {
             .app
             .get_webview_window(window_label_for_provider(provider))
         {
-            let _ = win.hide();
+            // Trigger page-state & model detection BEFORE hiding so WebView2 layout is active.
             let _ = win.eval(
-                "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.detectPageState === 'function') { window.__EAA_BRIDGE__.detectPageState(true); }",
+                "if (window.__EAA_BRIDGE__) { if (typeof window.__EAA_BRIDGE__.detectPageState === 'function') window.__EAA_BRIDGE__.detectPageState(true); if (typeof window.__EAA_BRIDGE__.discoverModels === 'function') window.__EAA_BRIDGE__.discoverModels(false); }",
             );
+            // If the window is already on a non-login ready URL, mark ready immediately so the
+            // first prompt doesn't stall waiting for a hidden-window DOM callback.
+            if let Ok(url) = win.url() {
+                let (_, adapter) = self.adapter_for(provider);
+                let url_str = url.as_str();
+                let on_login = url_matches_any_pattern(url_str, &adapter.login_url_patterns);
+                let on_ready = adapter
+                    .ready_url_prefixes
+                    .iter()
+                    .any(|p| url_str.starts_with(p));
+                if on_ready && !on_login {
+                    self.set_provider_ready(provider, true);
+                }
+            }
+            let _ = win.hide();
         } else {
             let _ = self.ensure_webview_window(provider, false, false);
         }
@@ -720,7 +890,81 @@ impl TauriWebSessionTransport {
         {
             let _ = popup.close();
         }
-        Ok(WebAccountInfoDto::from(info))
+        Ok(self.build_account_dto(info))
+    }
+
+    pub async fn discover_models(
+        &self,
+        provider: WebProviderKind,
+    ) -> Result<WebAccountInfoDto, String> {
+        let account = self.read_account_info(provider);
+        if account.status != WebProviderStatus::Connected {
+            return Ok(self.build_account_dto(account));
+        }
+
+        let label = window_label_for_provider(provider);
+        let win = if let Some(existing) = self.app.get_webview_window(label) {
+            existing
+        } else {
+            let transport_clone = self.clone();
+            tokio::task::spawn_blocking(move || {
+                transport_clone.ensure_webview_window(provider, false, false)
+            })
+            .await
+            .map_err(|e| format!("Lỗi khởi tạo WebView để quét model: {e}"))??
+        };
+
+        let _ = self.wait_until_ready(provider, Duration::from_secs(8)).await;
+        let _ = win.eval(
+            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.discoverModels === 'function') { window.__EAA_BRIDGE__.discoverModels(true); }",
+        );
+        // Wait briefly for the bridge event to populate `model_cache`
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        Ok(self.build_account_dto(self.read_account_info(provider)))
+    }
+
+    pub async fn select_model(
+        &self,
+        provider: WebProviderKind,
+        model_id_or_alias: String,
+    ) -> Result<WebAccountInfoDto, String> {
+        let variant = WebProviderKind::extract_model_variant(&model_id_or_alias).or_else(|| {
+            let trimmed = model_id_or_alias.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case(provider.model_alias())
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+        let selected_alias = variant
+            .as_deref()
+            .map(|v| provider.format_model_alias(v))
+            .unwrap_or_else(|| provider.model_alias().to_string());
+
+        if let Ok(mut guard) = self.model_cache[provider_index(provider)].lock() {
+            guard.selected_model = Some(selected_alias);
+        }
+
+        if let Some(ref target) = variant
+            && let Some(win) = self
+                .app
+                .get_webview_window(window_label_for_provider(provider))
+        {
+            let target_json =
+                serde_json::to_string(target).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = win.eval(&format!(
+                "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.selectModel === 'function') {{ window.__EAA_BRIDGE__.selectModel({target_json}); }}"
+            ));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        let dto = self.build_account_dto(self.read_account_info(provider));
+        let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
+        Ok(dto)
     }
 
     pub async fn disconnect_provider(
@@ -782,7 +1026,10 @@ impl TauriWebSessionTransport {
             last_verified_at: None,
         };
         self.update_account_cache(&info);
-        let dto = WebAccountInfoDto::from(info);
+        if let Ok(mut guard) = self.model_cache[provider_index(provider)].lock() {
+            *guard = ProviderModelCache::default();
+        }
+        let dto = self.build_account_dto(info);
         let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
         Ok(dto)
     }
@@ -903,6 +1150,51 @@ impl TauriWebSessionTransport {
                     self.fail_active_request_auth_required(provider).await;
                 }
             }
+            "models_discovered" => {
+                if let Some(raw_json) = detail.as_deref()
+                    && let Ok(parsed) =
+                        serde_json::from_str::<DiscoveredModelsEventPayload>(raw_json)
+                {
+                    let (_, adapter) = self.adapter_for(provider);
+                    if let Ok(mut guard) = self.model_cache[provider_index(provider)].lock() {
+                        if let Some(act) = parsed
+                            .active_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            guard.active_model = Some(act.to_string());
+                        }
+                        if !parsed.models.is_empty() {
+                            guard.discovered_models = parsed
+                                .models
+                                .into_iter()
+                                .filter(|m| !m.id.trim().is_empty() && !m.label.trim().is_empty())
+                                .map(|m| {
+                                    let tier = adapter
+                                        .known_models
+                                        .iter()
+                                        .find(|km| {
+                                            km.id.eq_ignore_ascii_case(&m.id)
+                                                || km.label.eq_ignore_ascii_case(&m.label)
+                                        })
+                                        .and_then(|km| km.tier.clone());
+                                    WebDiscoveredModel {
+                                        model_alias: provider.format_model_alias(&m.id),
+                                        id: m.id,
+                                        label: m.label,
+                                        tier,
+                                        is_active: m.is_active,
+                                        discovered: true,
+                                    }
+                                })
+                                .collect();
+                        }
+                    }
+                    let dto = self.build_account_dto(self.read_account_info(provider));
+                    let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
+                }
+            }
             _ => {}
         }
     }
@@ -916,6 +1208,18 @@ impl WebSessionTransport for TauriWebSessionTransport {
         request_id: &str,
         prompt: &str,
         is_new_chat: bool,
+    ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+        self.send_prompt_with_model(provider, request_id, prompt, is_new_chat, None)
+            .await
+    }
+
+    async fn send_prompt_with_model(
+        &self,
+        provider: WebProviderKind,
+        request_id: &str,
+        prompt: &str,
+        is_new_chat: bool,
+        model_variant: Option<&str>,
     ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
         let account = self.read_account_info(provider);
         if account.status != WebProviderStatus::Connected {
@@ -1011,10 +1315,27 @@ impl WebSessionTransport for TauriWebSessionTransport {
             }
         });
 
+        let effective_variant: Option<String> = model_variant
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .map(str::to_string)
+            .or_else(|| {
+                self.model_cache[provider_index(provider)]
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.selected_model
+                            .as_deref()
+                            .and_then(WebProviderKind::extract_model_variant)
+                    })
+            });
+
         let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
         let prompt_json = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".to_string());
+        let model_json = serde_json::to_string(&effective_variant)
+            .unwrap_or_else(|_| "null".to_string());
         let eval_script = format!(
-            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}); }} else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{ window.__TAURI_INTERNALS__.invoke('on_web_stream_chunk', {{ requestId: {req_json}, delta: '', isDone: true, error: 'BRIDGE_NOT_READY' }}); }}"
+            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}, {model_json}); }} else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{ window.__TAURI_INTERNALS__.invoke('on_web_stream_chunk', {{ requestId: {req_json}, delta: '', isDone: true, error: 'BRIDGE_NOT_READY' }}); }}"
         );
 
         if let Err(err) = win.eval(&eval_script) {
@@ -1086,6 +1407,25 @@ pub fn get_all_web_providers_status(
 }
 
 #[tauri::command]
+pub async fn discover_web_provider_models(
+    transport: State<'_, SharedWebTransport>,
+    provider: String,
+) -> Result<WebAccountInfoDto, String> {
+    let kind = parse_web_provider(&provider)?;
+    transport.discover_models(kind).await
+}
+
+#[tauri::command]
+pub async fn select_web_provider_model(
+    transport: State<'_, SharedWebTransport>,
+    provider: String,
+    model: String,
+) -> Result<WebAccountInfoDto, String> {
+    let kind = parse_web_provider(&provider)?;
+    transport.select_model(kind, model).await
+}
+
+#[tauri::command]
 pub async fn on_web_stream_chunk(
     transport: State<'_, SharedWebTransport>,
     request_id: String,
@@ -1128,8 +1468,18 @@ mod tests {
             assert!(!p.input_selectors.is_empty());
             assert!(!p.send_button_selectors.is_empty());
             assert!(!p.stream_endpoint_patterns.is_empty());
-            assert_eq!(p.max_inline_chars, 15_000);
+            assert!(!p.model_picker_selectors.is_empty());
+            assert!(!p.known_models.is_empty());
+            assert_eq!(p.max_inline_chars, 32_000);
         }
+        let gemini_models: Vec<&str> = cfg.providers["gemini_web"]
+            .known_models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(gemini_models.contains(&"4-neon"));
+        assert!(gemini_models.contains(&"4-hydrogen"));
+        assert!(gemini_models.contains(&"4-carbon"));
     }
 
     #[test]
@@ -1137,18 +1487,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Default fallback when file does not exist
         let def = load_web_adapters(tmp.path());
-        assert_eq!(def.providers["chatgpt_web"].max_inline_chars, 15_000);
+        assert_eq!(def.providers["chatgpt_web"].max_inline_chars, 32_000);
 
         // Hot-reload valid override
-        let custom_toml = DEFAULT_WEB_ADAPTERS_TOML.replace("max_inline_chars = 15000", "max_inline_chars = 16000");
+        let custom_toml = DEFAULT_WEB_ADAPTERS_TOML
+            .replace("max_inline_chars = 32000", "max_inline_chars = 40000");
         fs::write(tmp.path().join("web_adapters.toml"), custom_toml).expect("write override");
         let loaded = load_web_adapters(tmp.path());
-        assert_eq!(loaded.providers["chatgpt_web"].max_inline_chars, 16_000);
+        assert_eq!(loaded.providers["chatgpt_web"].max_inline_chars, 40_000);
 
         // Fallback on malformed override
         fs::write(tmp.path().join("web_adapters.toml"), "invalid = [toml").expect("write invalid");
         let recovered = load_web_adapters(tmp.path());
-        assert_eq!(recovered.providers["chatgpt_web"].max_inline_chars, 15_000);
+        assert_eq!(recovered.providers["chatgpt_web"].max_inline_chars, 32_000);
     }
 
     #[test]

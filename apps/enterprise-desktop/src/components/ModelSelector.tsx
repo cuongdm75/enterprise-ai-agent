@@ -147,9 +147,20 @@ export default function ModelSelector({
       WEB_PROVIDER_LIST.find((m) => m.provider === gateway?.activeProvider);
     if (webMeta) {
       const acc = normalizedWebAccounts.find((a) => a.provider === webMeta.provider);
+      const activeModelStr = (gateway?.activeModel ?? effectiveActiveId).trim();
+      const matchedVariant = acc?.availableModels?.find(
+        (m) => m.modelAlias.toLowerCase() === activeModelStr.toLowerCase(),
+      );
+      const variantDisplay = matchedVariant
+        ? matchedVariant.label
+        : activeModelStr.toLowerCase().startsWith(`web/${webMeta.provider.replace("_web", "")}/`)
+          ? activeModelStr.split("/").slice(2).join("/")
+          : acc?.activeModel || null;
       return {
-        label: `${webMeta.name} (${webMeta.modelAlias})`,
-        shortLabel: webMeta.name,
+        label: variantDisplay
+          ? `${webMeta.name} • ${variantDisplay} (${activeModelStr})`
+          : `${webMeta.name} (${webMeta.modelAlias})`,
+        shortLabel: variantDisplay ? `${webMeta.name} • ${variantDisplay}` : webMeta.name,
         isWeb: true,
         webStatus: acc?.status ?? "disconnected",
       };
@@ -234,8 +245,13 @@ export default function ModelSelector({
               const isConnected = acc.status === "connected";
               const isSelected =
                 effectiveActiveId.toLowerCase() === acc.modelAlias.toLowerCase() ||
-                effectiveActiveId.toLowerCase() === acc.provider.toLowerCase();
+                effectiveActiveId.toLowerCase() === acc.provider.toLowerCase() ||
+                (gateway?.activeModel ?? "").toLowerCase().startsWith(
+                  `web/${acc.provider.replace("_web", "")}/`,
+                );
               const statusUi = getWebStatusPresentation(acc.status);
+              const activeWebModelLower = (gateway?.activeModel ?? effectiveActiveId).toLowerCase();
+              const variants = acc.availableModels ?? [];
 
               return (
                 <div
@@ -248,7 +264,9 @@ export default function ModelSelector({
                     type="button"
                     className="model-selector-item-btn"
                     disabled={!isConnected}
-                    onClick={() => handleChoose(acc.modelAlias, acc.modelAlias)}
+                    onClick={() =>
+                      handleChoose(acc.modelAlias, acc.selectedModel || acc.modelAlias)
+                    }
                   >
                     <div className="model-selector-item-top">
                       <span className="model-selector-item-title">
@@ -269,10 +287,48 @@ export default function ModelSelector({
                       )}
                     </div>
                     <div className="model-selector-item-sub">
-                      <code>{acc.modelAlias}</code>
+                      <code>{acc.selectedModel || acc.modelAlias}</code>
+                      {acc.activeModel ? ` • UI: ${acc.activeModel}` : ""}
                       {acc.displayName ? ` • ${acc.displayName}` : ""}
                     </div>
                   </button>
+                  {isConnected && variants.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        padding: "0 10px 8px",
+                      }}
+                    >
+                      {variants.map((variant) => {
+                        const isVariantActive =
+                          activeWebModelLower === variant.modelAlias.toLowerCase();
+                        return (
+                          <button
+                            key={variant.modelAlias}
+                            type="button"
+                            className={`badge ${isVariantActive ? "primary" : ""}`}
+                            style={{
+                              cursor: "pointer",
+                              fontSize: 11,
+                              padding: "2px 7px",
+                              border: isVariantActive
+                                ? "1px solid var(--accent)"
+                                : "1px solid var(--border)",
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleChoose(acc.modelAlias, variant.modelAlias);
+                            }}
+                            title={`Chọn ${variant.label} (${variant.modelAlias})`}
+                          >
+                            {variant.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   {!isConnected && (
                     <button
                       type="button"

@@ -7,7 +7,8 @@ use agent_llm::ProviderPingResult;
 use agent_runtime::{
     AgentRuntime, AppStatusDto, AppUpdateSummaryDto, ArtifactDto, ArtifactPreviewDto,
     BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto, RolePack,
-    SaveBusinessMcpInput, SwarmEventSink, VisionStatusDto, ping_llm, resolve_provider_api_key,
+    SaveBusinessMcpInput, SwarmEventSink, VisionStatusDto, ping_llm_with_web_transport,
+    resolve_provider_api_key,
     role_packs,
 };
 use agent_storage::secrets;
@@ -366,7 +367,9 @@ pub async fn complete_setup(
 #[tauri::command]
 pub async fn llm_ping(rt: State<'_, AppRuntime>) -> Result<ProviderPingResult, String> {
     let cfg = rt.config_snapshot();
-    ping_llm(&cfg).await.map_err(err_str)
+    ping_llm_with_web_transport(&cfg, rt.web_transport())
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]

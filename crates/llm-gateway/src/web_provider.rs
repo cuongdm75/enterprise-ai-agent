@@ -30,6 +30,7 @@ struct ConversationSyncState {
     last_assistant_hash: String,
     known_tool_hashes: HashMap<String, String>,
     has_sent_tool_protocol: bool,
+    last_model_variant: Option<String>,
 }
 
 /// Computes a deterministic BLAKE3 hex hash over a slice of conversation messages.
@@ -268,6 +269,14 @@ impl WebAccountProvider {
     /// (`is_new_chat = false`) or requires a fresh chat (`is_new_chat = true`), returning
     /// `(is_new_chat, prompt_text)`.
     pub fn prepare_prompt(&self, req: &ChatRequest) -> (bool, String) {
+        self.prepare_prompt_for_model(req, WebProviderKind::extract_model_variant(&self.model).as_deref())
+    }
+
+    fn prepare_prompt_for_model(
+        &self,
+        req: &ChatRequest,
+        model_variant: Option<&str>,
+    ) -> (bool, String) {
         let state_opt = self
             .sync_state
             .lock()
@@ -275,6 +284,7 @@ impl WebAccountProvider {
             .and_then(|guard| guard.clone());
 
         if let Some(state) = state_opt
+            && state.last_model_variant.as_deref() == model_variant
             && req.messages.len() > state.last_input_len
         {
             let prefix_hash = compute_conversation_hash(&req.messages[..state.last_input_len]);
@@ -319,7 +329,7 @@ impl WebAccountProvider {
     async fn execute_chat(
         &self,
         req: ChatRequest,
-        _opts: &GatewayRequestOptions,
+        opts: &GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<NormalizedChatResponse> {
         let timeout_dur = Duration::from_secs(self.timeout_secs);
@@ -332,14 +342,29 @@ impl WebAccountProvider {
                 timeout_secs: self.timeout_secs,
             })?;
 
-        let (is_new_chat, prompt) = self.prepare_prompt(&req);
+        let effective_model = opts
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.model)
+            .to_string();
+        let model_variant = WebProviderKind::extract_model_variant(&effective_model);
+
+        let (is_new_chat, prompt) =
+            self.prepare_prompt_for_model(&req, model_variant.as_deref());
         let request_id = format!("web_{}", Uuid::new_v4().simple());
         let prompt_tokens = estimate_tokens_local(&prompt);
 
         let mut rx = tokio::time::timeout(
             timeout_dur,
-            self.transport
-                .send_prompt(self.web_kind, &request_id, &prompt, is_new_chat),
+            self.transport.send_prompt_with_model(
+                self.web_kind,
+                &request_id,
+                &prompt,
+                is_new_chat,
+                model_variant.as_deref(),
+            ),
         )
         .await
         .map_err(|_| GatewayError::Timeout {
@@ -484,6 +509,7 @@ impl WebAccountProvider {
             last_assistant_hash: hash_assistant_reply(&full_content, &tool_calls),
             known_tool_hashes,
             has_sent_tool_protocol,
+            last_model_variant: model_variant,
         };
         if let Ok(mut guard) = self.sync_state.lock() {
             *guard = Some(new_state);
@@ -494,7 +520,7 @@ impl WebAccountProvider {
             tool_calls,
             usage,
             finish_reason,
-            model: self.model.clone(),
+            model: effective_model,
         })
     }
 }

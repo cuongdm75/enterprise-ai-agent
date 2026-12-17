@@ -61,10 +61,14 @@ pub use intent::{
     route_chat_servers, route_chat_servers_with_input, should_suggest_swarm,
 };
 pub use llm::{
-    ProviderPurpose, VisionStatusDto, build_gateway, build_gateway_with_override, build_model_pool,
-    build_provider, build_provider_for_model_name, build_provider_for_profile,
-    build_vision_provider, check_vision_status, ping_llm, purpose_for_flow,
-    resolve_ollama_api_key, resolve_provider_api_key,
+    ProviderPurpose, VisionStatusDto, build_gateway, build_gateway_with_override,
+    build_gateway_with_web_transport, build_model_pool, build_model_pool_with_web_transport,
+    build_provider, build_provider_for_model_name,
+    build_provider_for_model_name_with_web_transport, build_provider_for_profile,
+    build_provider_for_profile_with_web_transport, build_vision_provider,
+    build_vision_provider_with_web_transport, check_vision_status, ping_llm,
+    ping_llm_with_web_transport, purpose_for_flow, resolve_ollama_api_key,
+    resolve_provider_api_key,
 };
 pub use mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 pub use paths::{default_mcp_servers, resolve_data_dir, resolve_mock_craft_mcp};

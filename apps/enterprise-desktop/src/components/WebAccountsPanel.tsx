@@ -64,6 +64,15 @@ export function getWebProviderMeta(provider: WebProviderId): WebProviderMeta {
 
 export function getWebProviderByAlias(alias: string): WebProviderMeta | undefined {
   const norm = alias.trim().toLowerCase();
+  if (norm.startsWith("web/chatgpt")) {
+    return WEB_PROVIDER_LIST.find((m) => m.provider === "chatgpt_web");
+  }
+  if (norm.startsWith("web/claude")) {
+    return WEB_PROVIDER_LIST.find((m) => m.provider === "claude_web");
+  }
+  if (norm.startsWith("web/gemini")) {
+    return WEB_PROVIDER_LIST.find((m) => m.provider === "gemini_web");
+  }
   return WEB_PROVIDER_LIST.find((m) => m.modelAlias === norm);
 }
 
@@ -242,6 +251,51 @@ export default function WebAccountsPanel({
     }
   };
 
+  const handleDiscoverModels = async (provider: WebProviderId) => {
+    setBusyProvider(provider);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.discoverWebProviderModels(provider);
+      setAccounts((prev) => {
+        const next = upsertWebAccount(prev, updated);
+        onAccountsChange?.(next);
+        return next;
+      });
+      const meta = getWebProviderMeta(provider);
+      const count = updated.availableModels?.length ?? 0;
+      setNotice(
+        `Đã quét danh sách model cho ${meta.name} (${count} biến thể khả dụng${
+          updated.activeModel ? `, đang chọn: ${updated.activeModel}` : ""
+        }).`,
+      );
+    } catch (e) {
+      setError(`Không thể quét danh sách model: ${String(e)}`);
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
+  const handleSelectModel = async (provider: WebProviderId, modelAlias: string) => {
+    setBusyProvider(provider);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.selectWebProviderModel(provider, modelAlias);
+      setAccounts((prev) => {
+        const next = upsertWebAccount(prev, updated);
+        onAccountsChange?.(next);
+        return next;
+      });
+      const meta = getWebProviderMeta(provider);
+      setNotice(`Đã chọn model ${modelAlias} cho ${meta.name}.`);
+    } catch (e) {
+      setError(`Không thể đổi model: ${String(e)}`);
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
   const connectedCount = accounts.filter((a) => a.status === "connected").length;
 
   return (
@@ -322,14 +376,59 @@ export default function WebAccountsPanel({
                 <span className="web-cost-badge">Gói Web • $0</span>
               </div>
 
-              {(acc.displayName || verifiedLabel) && (
+              {(acc.displayName || verifiedLabel || acc.activeModel) && (
                 <div className="web-account-details">
                   {acc.displayName && (
                     <div>
                       Tài khoản: <strong>{acc.displayName}</strong>
                     </div>
                   )}
+                  {acc.activeModel && (
+                    <div>
+                      Model trên Web UI: <strong>{acc.activeModel}</strong>
+                    </div>
+                  )}
                   {verifiedLabel && <div>Xác minh lúc: {verifiedLabel}</div>}
+                </div>
+              )}
+
+              {acc.status === "connected" && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    marginTop: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <select
+                    aria-label={`Chọn model ${meta.name}`}
+                    disabled={busy}
+                    value={acc.selectedModel || acc.modelAlias}
+                    onChange={(e) => void handleSelectModel(acc.provider, e.target.value)}
+                    style={{ flex: 1, minWidth: 150, fontSize: 12, padding: "4px 6px" }}
+                  >
+                    <option value={acc.modelAlias}>
+                      Mặc định ({acc.activeModel || "Auto"})
+                    </option>
+                    {(acc.availableModels ?? []).map((m) => (
+                      <option key={m.modelAlias} value={m.modelAlias}>
+                        {m.label}
+                        {m.tier ? ` [${m.tier}]` : ""}
+                        {m.discovered ? " • live" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDiscoverModels(acc.provider)}
+                    style={{ fontSize: 11.5, padding: "4px 8px" }}
+                    title="Quét danh sách model trực tiếp từ WebView"
+                  >
+                    ↻ Quét model
+                  </button>
                 </div>
               )}
 
