@@ -48,6 +48,7 @@ $Forks = @(
     @{ App = "vector";         Repo = "vectorcraft";    Upstream = "storytold/vectorcraft";         Tier = "core" },
     @{ App = "fig";            Repo = "figcraft";       Upstream = "storytold/figcraft";            Tier = "core" },
     @{ App = "film";           Repo = "filmcraft";      Upstream = "storytold/filmcraft";           Tier = "core" },
+    @{ App = "zalo";           Repo = "ctdozlite";      Upstream = "ctdoteam1110/ctdozlite";        Tier = "core" },
 
     # Extra 10 ArtCraft Suite Apps
     @{ App = "light";          Repo = "lightcraft";     Upstream = "storytold/lightcraft";          Tier = "extra" },

@@ -4575,7 +4575,11 @@ impl AgentRuntime {
                         .get(&app_name)
                         .filter(|i| i.binary_path.exists())
                     {
-                        if craft_installer::is_newer_version(&inst.version, &resolved.version) {
+                        let missing_gui = craft_installer::expects_gui_sibling(&app_name)
+                            && !installer.is_full_app_installed(&app_name);
+                        if craft_installer::is_newer_version(&inst.version, &resolved.version)
+                            || missing_gui
+                        {
                             available.push(AppUpdateItemDto {
                                 app: app_name.clone(),
                                 display_name,
@@ -4727,10 +4731,13 @@ impl AgentRuntime {
         if let Some(app) = matched_app {
             let installer = CraftInstaller::new(self.paths.apps_dir.clone());
             let cfg = self.config_snapshot();
-            let candidate_bin: Option<PathBuf> = installer
-                .load_registry()
-                .ok()
-                .and_then(|reg| reg.apps.get(app).map(|a| a.binary_path.clone()))
+            let reg = installer.load_registry().ok();
+            let reg_entry = reg.as_ref().and_then(|r| r.apps.get(app));
+            let explicit_gui = reg_entry
+                .and_then(|a| a.gui_binary_path.clone())
+                .filter(|p| p.is_file());
+            let candidate_bin: Option<PathBuf> = reg_entry
+                .map(|a| a.binary_path.clone())
                 .or_else(|| {
                     cfg.mcp
                         .servers
@@ -4740,8 +4747,8 @@ impl AgentRuntime {
                 })
                 .or_else(|| installer.discover_local_binary(app));
 
-            if let Some(bin) = candidate_bin
-                && let Some(gui_bin) = craft_installer::resolve_gui_sibling(&bin)
+            if let Some(gui_bin) = explicit_gui
+                .or_else(|| candidate_bin.and_then(|bin| craft_installer::resolve_gui_sibling(&bin)))
             {
                 Command::new(&gui_bin).arg(file_path).spawn().with_context(|| {
                     format!("Không thể khởi chạy {}", gui_bin.display())
@@ -4778,15 +4785,16 @@ impl AgentRuntime {
         let display_name = resolve_app_display_name(&normalized, entry);
         let installer = CraftInstaller::new(self.paths.apps_dir.clone());
         let cfg = self.config_snapshot();
-        let candidate_bin: Option<PathBuf> = installer
-            .load_registry()
-            .ok()
-            .and_then(|reg| {
-                reg.apps
-                    .get(&normalized)
-                    .filter(|a| a.binary_path.exists())
-                    .map(|a| a.binary_path.clone())
-            })
+        let reg = installer.load_registry().ok();
+        let reg_entry = reg
+            .as_ref()
+            .and_then(|r| r.apps.get(&normalized))
+            .filter(|a| a.binary_path.exists());
+        let explicit_gui = reg_entry
+            .and_then(|a| a.gui_binary_path.clone())
+            .filter(|p| p.is_file());
+        let candidate_bin: Option<PathBuf> = reg_entry
+            .map(|a| a.binary_path.clone())
             .or_else(|| {
                 cfg.mcp
                     .servers
@@ -4803,7 +4811,8 @@ impl AgentRuntime {
             );
         };
 
-        let Some(gui_bin) = craft_installer::resolve_gui_sibling(&bin) else {
+        let Some(gui_bin) = explicit_gui.or_else(|| craft_installer::resolve_gui_sibling(&bin))
+        else {
             anyhow::bail!(
                 "Ứng dụng {display_name} hiện chỉ có bản CLI (chưa có giao diện desktop để mở trực tiếp)."
             );
