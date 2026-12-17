@@ -1050,18 +1050,39 @@ pub fn list_skill_proposals(
 
 #[tauri::command]
 pub fn apply_skill_proposal(
+    app: AppHandle,
     rt: State<'_, AppRuntime>,
     proposal_id: String,
 ) -> Result<SkillDocument, String> {
-    rt.apply_skill_proposal(&proposal_id).map_err(err_str)
+    let doc = rt.apply_skill_proposal(&proposal_id).map_err(err_str)?;
+    let _ = app.emit("skill-proposals-updated", &proposal_id);
+    Ok(doc)
 }
 
 #[tauri::command]
 pub fn dismiss_skill_proposal(
+    app: AppHandle,
     rt: State<'_, AppRuntime>,
     proposal_id: String,
 ) -> Result<(), String> {
-    rt.dismiss_skill_proposal(&proposal_id).map_err(err_str)
+    rt.dismiss_skill_proposal(&proposal_id).map_err(err_str)?;
+    let _ = app.emit("skill-proposals-updated", &proposal_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_skill_proposal(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    proposal_id: String,
+    proposed_content: String,
+    title: Option<String>,
+) -> Result<SkillImprovementProposal, String> {
+    let updated = rt
+        .update_skill_proposal(&proposal_id, &proposed_content, title.as_deref())
+        .map_err(err_str)?;
+    let _ = app.emit("skill-proposals-updated", &proposal_id);
+    Ok(updated)
 }
 
 // ---- Multi-Agent Swarm Orchestration ----

@@ -37,7 +37,7 @@ type InspectorTab = "messages" | "results" | "evaluation" | "skills" | "tokens";
 interface SvgEdge {
   id: string;
   d: string;
-  kind: "flow" | "active" | "done" | "rework" | "observer";
+  kind: "flow" | "active" | "done" | "rework";
   label?: string;
   labelX?: number;
   labelY?: number;
@@ -70,7 +70,6 @@ const WORKFLOW_PHASES: {
   { key: "executing", label: "Thực thi song song", shortDesc: "Chạy các Worker Agent" },
   { key: "reviewing", label: "Rà soát", shortDesc: "Kiểm tra chéo kết quả" },
   { key: "evaluating", label: "Đánh giá", shortDesc: "Chấm điểm & quyết định rework" },
-  { key: "improving_skills", label: "Cải tiến Skill", shortDesc: "Đề xuất nâng cấp .md" },
   { key: "completed", label: "Hoàn tất", shortDesc: "Xuất kết quả cuối cùng" },
 ];
 
@@ -206,11 +205,10 @@ function phaseIndexForStatus(status: SwarmStatus): number {
       return 3;
     case "evaluating":
     case "reworking":
-      return 4;
     case "improving_skills":
-      return 5;
+      return 4;
     case "completed":
-      return 6;
+      return 5;
     case "failed":
     case "cancelled":
       return -1;
@@ -408,10 +406,10 @@ export function SwarmTopologyView({
     return found ? isSwarmActive(found.status) : false;
   }, [detail, runs, selectedSwarmId]);
 
-  // Register swarm-updated listener once on mount
+  // Register swarm-updated & skill-proposals-updated listeners once on mount
   useEffect(() => {
     let active = true;
-    const unlistenPromise = listen("swarm-updated", () => {
+    const unlistenSwarm = listen("swarm-updated", () => {
       if (!active) return;
       loadRuns();
       const curId = selectedSwarmIdRef.current;
@@ -419,9 +417,17 @@ export function SwarmTopologyView({
         loadDetail(curId);
       }
     });
+    const unlistenProposals = listen("skill-proposals-updated", () => {
+      if (!active) return;
+      const curId = selectedSwarmIdRef.current;
+      if (curId) {
+        loadDetail(curId);
+      }
+    });
     return () => {
       active = false;
-      unlistenPromise.then((unlisten) => unlisten());
+      unlistenSwarm.then((unlisten) => unlisten());
+      unlistenProposals.then((unlisten) => unlisten());
     };
   }, [loadRuns, loadDetail]);
 
@@ -435,25 +441,23 @@ export function SwarmTopologyView({
     return () => clearInterval(timer);
   }, [selectedSwarmId, selectedRunIsActive, loadRuns, loadDetail]);
 
-  // Partition agents by role & prune stale nodeRefs
-  const { orchestrators, waves, evaluators, skillImprovers, subagents } = useMemo(() => {
-    const agents = detail?.agents ?? [];
-    const activeKeys = new Set(agents.map((a) => a.agentKey));
+  // Partition visible diagram agents by role (exclude background skill_improver) & prune stale nodeRefs
+  const { orchestrators, waves, evaluators, subagents } = useMemo(() => {
+    const visibleAgents = (detail?.agents ?? []).filter((a) => a.role !== "skill_improver");
+    const activeKeys = new Set(visibleAgents.map((a) => a.agentKey));
     for (const key of Object.keys(nodeRefs.current)) {
       if (!activeKeys.has(key)) {
         delete nodeRefs.current[key];
       }
     }
-    const orch = agents.filter((a) => a.role === "orchestrator");
-    const subs = agents.filter((a) => a.role === "subagent");
-    const evals = agents.filter((a) => a.role === "evaluator");
-    const imps = agents.filter((a) => a.role === "skill_improver");
+    const orch = visibleAgents.filter((a) => a.role === "orchestrator");
+    const subs = visibleAgents.filter((a) => a.role === "subagent");
+    const evals = visibleAgents.filter((a) => a.role === "evaluator");
     return {
       orchestrators: orch,
       subagents: subs,
       waves: computeSubagentWaves(subs),
       evaluators: evals,
-      skillImprovers: imps,
     };
   }, [detail?.agents]);
 
@@ -476,6 +480,7 @@ export function SwarmTopologyView({
     >();
 
     for (const agent of detail.agents) {
+      if (agent.role === "skill_improver") continue;
       const el = nodeRefs.current[agent.agentKey];
       if (!el) continue;
       const r = el.getBoundingClientRect();
@@ -611,46 +616,8 @@ export function SwarmTopologyView({
       }
     }
 
-    // 5. Observer links: Orchestrator & Evaluator -> Skill-Improver
-    const primaryImprover = skillImprovers[0];
-    if (primaryImprover) {
-      const impBox = boxes.get(primaryImprover.agentKey);
-      if (impBox) {
-        if (primaryOrch) {
-          const orchBox = boxes.get(primaryOrch.agentKey);
-          if (orchBox) {
-            const x1 = orchBox.right;
-            const y1 = orchBox.cy;
-            const x2 = impBox.left;
-            const y2 = impBox.cy - 14;
-            const cx = Math.max(40, (x2 - x1) * 0.5);
-            nextEdges.push({
-              id: `obs_${primaryOrch.agentKey}_${primaryImprover.agentKey}`,
-              d: `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2} ${y2}`,
-              kind: "observer",
-            });
-          }
-        }
-        if (primaryEval) {
-          const evalBox = boxes.get(primaryEval.agentKey);
-          if (evalBox) {
-            const x1 = evalBox.right;
-            const y1 = evalBox.cy;
-            const x2 = impBox.left;
-            const y2 = impBox.cy + 14;
-            const cx = Math.max(40, (x2 - x1) * 0.5);
-            nextEdges.push({
-              id: `obs_${primaryEval.agentKey}_${primaryImprover.agentKey}`,
-              d: `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2} ${y2}`,
-              kind: "observer",
-            });
-          }
-        }
-      }
-    }
-
     setEdges(nextEdges);
-  }, [detail, orchestrators, subagents, evaluators, skillImprovers]);
+  }, [detail, orchestrators, subagents, evaluators]);
 
   useLayoutEffect(() => {
     recomputeEdges();
@@ -1465,17 +1432,6 @@ export function SwarmTopologyView({
                       >
                         <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
                       </marker>
-                      <marker
-                        id="swarm-arrow-observer"
-                        viewBox="0 0 10 10"
-                        refX="9"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed" />
-                      </marker>
                     </defs>
 
                     {edges.map((ed) => {
@@ -1501,11 +1457,6 @@ export function SwarmTopologyView({
                         dashArray = "6 4";
                         marker = "url(#swarm-arrow-rework)";
                         animated = true;
-                      } else if (ed.kind === "observer") {
-                        stroke = "#7c3aed";
-                        strokeWidth = 1.8;
-                        dashArray = "5 4";
-                        marker = "url(#swarm-arrow-observer)";
                       }
 
                       return (
@@ -1614,42 +1565,6 @@ export function SwarmTopologyView({
                               : undefined,
                           ),
                         )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Right Column: Skill-Improver Observer Agent */}
-                  <div className="swarm-observer-col">
-                    <span
-                      className="badge"
-                      style={{
-                        background: "#f3e8ff",
-                        color: "#6d28d9",
-                        fontSize: 10,
-                      }}
-                    >
-                      👁️ Observer • Cải tiến Skill
-                    </span>
-                    {skillImprovers.length > 0 ? (
-                      skillImprovers.map((imp) =>
-                        renderNodeCard(
-                          imp,
-                          `${detail?.proposals.length ?? 0} đề xuất (${pendingProposalsCount} chờ)`,
-                        ),
-                      )
-                    ) : (
-                      <div
-                        className="card"
-                        style={{
-                          width: 236,
-                          fontSize: 12,
-                          color: "var(--muted)",
-                          borderStyle: "dashed",
-                          textAlign: "center",
-                        }}
-                      >
-                        ✨ Skill-Improver sẽ quan sát quá trình chạy và đề xuất nâng cấp Skill
-                        (.md)
                       </div>
                     )}
                   </div>
@@ -2087,8 +2002,9 @@ export function SwarmTopologyView({
                         }}
                       >
                         <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                          Đề xuất từ <strong>Skill-Improver Observer Agent</strong> giúp Claude
-                          Skill (<code>SKILL.md</code>) tự hoàn thiện sau mỗi lần chạy.
+                          Đề xuất từ tiến trình nền <strong>Skill-Improver</strong> (chạy ngầm, gửi
+                          thông báo trực tiếp vào Copilot Chat) giúp Skill (<code>SKILL.md</code>) tự
+                          hoàn thiện sau mỗi lần chạy.
                         </div>
                         {onOpenSkillManager && (
                           <button onClick={onOpenSkillManager}>Mở Quản lý Skills</button>

@@ -22,6 +22,9 @@ import {
   RollbackSnapshotResponse,
   SessionHistoryDto,
   SetupStateDto,
+  SwarmDetailDto,
+  SwarmStatus,
+  SwarmUpdatedEvent,
   SyncToolsReport,
   TaskCheckpointDto,
   TaskCheckpointRecord,
@@ -53,6 +56,18 @@ import ExecutionPlanTracker, { LiveToolCallItem } from "../components/ExecutionP
 import HitlApprovalModal from "../components/HitlApprovalModal";
 import ResearchSourceCards, { ResearchProgressBanner } from "../components/ResearchSourceCards";
 import RightInspectorPane, { LiveTokenSnapshot } from "../components/RightInspectorPane";
+import SkillImproverChatCard from "../components/SkillImproverChatCard";
+import SwarmChatInlinePanel from "../components/SwarmChatInlinePanel";
+
+const ACTIVE_SWARM_STATUSES = new Set<SwarmStatus>([
+  "analyzing",
+  "planning",
+  "executing",
+  "reviewing",
+  "evaluating",
+  "reworking",
+  "improving_skills",
+]);
 
 interface Props {
   activeConversationId: string | null;
@@ -258,6 +273,9 @@ export default function CopilotChat({
   const [attachedInputPath, setAttachedInputPath] = useState<string | null>(null);
   const [swarmMode, setSwarmMode] = useState(false);
   const [lastSwarmId, setLastSwarmId] = useState<string | null>(null);
+  const [activeSwarmDetail, setActiveSwarmDetail] = useState<SwarmDetailDto | null>(null);
+  const [swarmCancelling, setSwarmCancelling] = useState(false);
+  const [skillProposalBusyId, setSkillProposalBusyId] = useState<string | null>(null);
 
   const [sessionHistory, setSessionHistory] = useState<SessionHistoryDto | null>(null);
   const [detail, setDetail] = useState<JobDetailDto | null>(null);
@@ -313,6 +331,7 @@ export default function CopilotChat({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const activeConvRef = useRef<string | null>(activeConversationId);
+  const activeSwarmIdRef = useRef<string | null>(null);
   const justCreatedConvRef = useRef<string | null>(null);
   const prevMsgCountRef = useRef<number>(0);
   const dismissedApprovalIdRef = useRef<string | null>(null);
@@ -440,7 +459,42 @@ export default function CopilotChat({
     [loadCheckpoints, loadConversations, loadSession],
   );
 
-  // Register listeners for agent://stream, job-updated, and tools-synced once on mount
+  const loadSwarmById = useCallback(async (swarmId: string) => {
+    try {
+      const sw = await api.getSwarmDetail(swarmId);
+      if (activeConvRef.current && sw.run.jobId !== activeConvRef.current) {
+        return;
+      }
+      activeSwarmIdRef.current = sw.run.id;
+      setLastSwarmId(sw.run.id);
+      setActiveSwarmDetail(sw);
+    } catch {
+      // Ignore if swarm run no longer exists
+    }
+  }, []);
+
+  const loadSwarmForJob = useCallback(
+    async (jobId: string) => {
+      try {
+        const run = await api.getSwarmByJob(jobId);
+        if (activeConvRef.current !== jobId) return;
+        if (!run) {
+          activeSwarmIdRef.current = null;
+          setActiveSwarmDetail(null);
+          return;
+        }
+        await loadSwarmById(run.id);
+      } catch {
+        if (activeConvRef.current === jobId) {
+          activeSwarmIdRef.current = null;
+          setActiveSwarmDetail(null);
+        }
+      }
+    },
+    [loadSwarmById],
+  );
+
+  // Register listeners for agent://stream, job-updated, swarm-updated, and tools-synced once on mount
   useEffect(() => {
     void loadConversations();
     void loadCheckpoints();
@@ -526,6 +580,36 @@ export default function CopilotChat({
 
     const unlistenJobPromise = listen<JobUpdatedEvent>("job-updated", (ev) => {
       refreshAfterJobUpdate(ev.payload?.jobId, ev.payload?.status, true);
+    });
+
+    const unlistenSwarmPromise = listen<SwarmUpdatedEvent>("swarm-updated", (ev) => {
+      const payload = ev.payload;
+      if (!payload) return;
+      const curId = activeConvRef.current;
+      const curSwarmId = activeSwarmIdRef.current;
+      if (
+        (curId && payload.jobId === curId) ||
+        (curSwarmId && payload.swarmId === curSwarmId)
+      ) {
+        void loadSwarmById(payload.swarmId);
+        if (
+          payload.status === "completed" ||
+          payload.status === "failed" ||
+          payload.status === "cancelled"
+        ) {
+          if (payload.jobId) {
+            void loadSession(payload.jobId);
+          }
+          void loadConversations();
+        }
+      }
+    });
+
+    const unlistenSkillProposalsPromise = listen<string>("skill-proposals-updated", () => {
+      const curSwarmId = activeSwarmIdRef.current;
+      if (curSwarmId) {
+        void loadSwarmById(curSwarmId);
+      }
     });
 
     const unlistenToolsPromise = listen<SyncToolsReport>("tools-synced", (ev) => {
@@ -777,6 +861,8 @@ export default function CopilotChat({
 
     return () => {
       void unlistenJobPromise.then((u) => u());
+      void unlistenSwarmPromise.then((u) => u());
+      void unlistenSkillProposalsPromise.then((u) => u());
       void unlistenToolsPromise.then((u) => u());
       void unlistenToolsIndexPromise.then((u) => u());
       void unlistenSettingsPromise.then((u) => u());
@@ -786,7 +872,7 @@ export default function CopilotChat({
       void unlistenWebStatusPromise.then((u) => u());
       void unlistenWebAttentionPromise.then((u) => u());
     };
-  }, [loadCheckpoints, loadConversations, loadSession, refreshAfterJobUpdate]);
+  }, [loadCheckpoints, loadConversations, loadSession, loadSwarmById, refreshAfterJobUpdate]);
 
   const isRunning = Boolean(
     detail && detail.job.id === activeConversationId && RUNNING_STATUSES.has(detail.job.status),
@@ -819,6 +905,8 @@ export default function CopilotChat({
     );
 
     if (!activeConversationId) {
+      activeSwarmIdRef.current = null;
+      setActiveSwarmDetail(null);
       setSessionHistory(null);
       setDetail(null);
       setLiveTokens({ tokenIn: 0, tokenOut: 0, totalTokens: 0, costUsd: 0 });
@@ -828,10 +916,25 @@ export default function CopilotChat({
     void loadSession(activeConversationId).catch((e) => {
       if (!cancelled) setError(String(e));
     });
+    void loadSwarmForJob(activeConversationId);
     return () => {
       cancelled = true;
     };
-  }, [activeConversationId, loadSession]);
+  }, [activeConversationId, loadSession, loadSwarmForJob]);
+
+  const isSwarmActive = Boolean(
+    activeSwarmDetail && ACTIVE_SWARM_STATUSES.has(activeSwarmDetail.run.status),
+  );
+
+  // Live fallback poll while an inline Swarm run is active
+  useEffect(() => {
+    if (!activeSwarmDetail || !isSwarmActive) return;
+    const swarmId = activeSwarmDetail.run.id;
+    const timer = setInterval(() => {
+      void loadSwarmById(swarmId);
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [activeSwarmDetail, isSwarmActive, loadSwarmById]);
 
   // Light fallback poll while running; suppressed while live thoughtDelta chunks are flowing
   useEffect(() => {
@@ -944,8 +1047,10 @@ export default function CopilotChat({
   const handleNewConversation = () => {
     justCreatedConvRef.current = null;
     activeConvRef.current = null;
+    activeSwarmIdRef.current = null;
     approvedApprovalIdRef.current = null;
     onSelectConversation(null);
+    setActiveSwarmDetail(null);
     setSessionHistory(null);
     setDetail(null);
     setAttachedInputPath(null);
@@ -1007,9 +1112,20 @@ export default function CopilotChat({
         setInput("");
         setAttachedInputPath(null);
         setLastSwarmId(run.id);
-        await loadConversations();
-        setInfoMsg(`Đã khởi chạy Swarm "${run.goal || text}" (${run.id}).`);
-        onOpenSwarm?.(run.id);
+        activeSwarmIdRef.current = run.id;
+        if (activeConvRef.current !== run.jobId) {
+          justCreatedConvRef.current = run.jobId;
+        }
+        activeConvRef.current = run.jobId;
+        onSelectConversation(run.jobId);
+        await Promise.all([
+          loadSession(run.jobId),
+          loadSwarmById(run.id),
+          loadConversations(),
+        ]);
+        setInfoMsg(
+          `Đã khởi chạy Swarm "${run.goal || text}" — kết quả từng Agent đang được trả trực tiếp vào khung chat.`,
+        );
         return;
       }
 
@@ -1053,6 +1169,87 @@ export default function CopilotChat({
       setError(String(e));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleCancelActiveSwarm = async (swarmId: string) => {
+    setSwarmCancelling(true);
+    setError(null);
+    try {
+      await api.cancelSwarm(swarmId);
+      await loadSwarmById(swarmId);
+      if (activeConvRef.current) {
+        await loadSession(activeConvRef.current);
+      }
+      await loadConversations();
+      setInfoMsg("Đã dừng phiên Swarm.");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSwarmCancelling(false);
+    }
+  };
+
+  const handleApproveSkillProposal = async (proposalId: string) => {
+    setSkillProposalBusyId(proposalId);
+    setError(null);
+    try {
+      const updatedSkill = await api.applySkillProposal(proposalId);
+      if (activeSwarmIdRef.current) {
+        await loadSwarmById(activeSwarmIdRef.current);
+      }
+      setInfoMsg(
+        `Đã đồng ý và áp dụng cải tiến cho Skill "${updatedSkill.frontmatter.name || updatedSkill.id}".`,
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSkillProposalBusyId(null);
+    }
+  };
+
+  const handleRejectSkillProposal = async (proposalId: string) => {
+    setSkillProposalBusyId(proposalId);
+    setError(null);
+    try {
+      await api.dismissSkillProposal(proposalId);
+      if (activeSwarmIdRef.current) {
+        await loadSwarmById(activeSwarmIdRef.current);
+      }
+      setInfoMsg("Đã từ chối đề xuất cải tiến Skill.");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSkillProposalBusyId(null);
+    }
+  };
+
+  const handleSaveEditSkillProposal = async (
+    proposalId: string,
+    proposedContent: string,
+    title?: string,
+    andApprove = false,
+  ) => {
+    setSkillProposalBusyId(proposalId);
+    setError(null);
+    try {
+      const updatedProposal = await api.updateSkillProposal(proposalId, proposedContent, title);
+      if (andApprove) {
+        const updatedSkill = await api.applySkillProposal(proposalId);
+        setInfoMsg(
+          `Đã lưu chỉnh sửa và áp dụng cải tiến cho Skill "${updatedSkill.frontmatter.name || updatedSkill.id}".`,
+        );
+      } else {
+        setInfoMsg(`Đã lưu chỉnh sửa cho đề xuất "${updatedProposal.title}".`);
+      }
+      if (activeSwarmIdRef.current) {
+        await loadSwarmById(activeSwarmIdRef.current);
+      }
+    } catch (e) {
+      setError(String(e));
+      throw e;
+    } finally {
+      setSkillProposalBusyId(null);
     }
   };
 
@@ -1973,7 +2170,9 @@ export default function CopilotChat({
         )}
 
         <div ref={messagesBoxRef} className="chat-messages">
-          {chatLogMessages.length === 0 && visibleStreamingThoughts.length === 0 ? (
+          {chatLogMessages.length === 0 &&
+          visibleStreamingThoughts.length === 0 &&
+          !activeSwarmDetail ? (
             <div className="chat-empty-state">
               {showWebOnboardingCard && (
                 <div className="web-onboarding-card">
@@ -2033,17 +2232,60 @@ export default function CopilotChat({
             </div>
           ) : (
             <>
-              {chatLogMessages.map((m) => (
-                <div key={m.id} className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}>
-                  {m.content}
-                </div>
-              ))}
+              {activeSwarmDetail ? (
+                <>
+                  {chatLogMessages
+                    .filter((m) => m.role === "user")
+                    .map((m) => (
+                      <div key={m.id} className="msg-bubble user">
+                        {m.content}
+                      </div>
+                    ))}
+                  <SwarmChatInlinePanel
+                    detail={activeSwarmDetail}
+                    hasFinalMessageInChat={chatLogMessages.some((m) => m.role === "assistant")}
+                    onOpenSwarmDashboard={onOpenSwarm}
+                    onCancelSwarm={(sid) => void handleCancelActiveSwarm(sid)}
+                    cancelling={swarmCancelling}
+                  />
+                  {chatLogMessages
+                    .filter((m) => m.role === "assistant")
+                    .map((m) => (
+                      <div key={m.id} className="msg-bubble assistant">
+                        {m.content}
+                      </div>
+                    ))}
+                </>
+              ) : (
+                chatLogMessages.map((m) => (
+                  <div
+                    key={m.id}
+                    className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+                  >
+                    {m.content}
+                  </div>
+                ))
+              )}
               {visibleStreamingThoughts.map((th) => (
                 <div key={th.key} className="msg-bubble assistant streaming-thought">
                   <div className="streaming-thought-tag">Đang phản hồi…</div>
                   {th.content}
                 </div>
               ))}
+              {activeSwarmDetail && activeSwarmDetail.proposals.length > 0 && (
+                <div className="skill-improver-chat-stack">
+                  {activeSwarmDetail.proposals.map((prop) => (
+                    <SkillImproverChatCard
+                      key={prop.id}
+                      proposal={prop}
+                      busy={skillProposalBusyId === prop.id}
+                      onApprove={handleApproveSkillProposal}
+                      onReject={handleRejectSkillProposal}
+                      onSaveEdit={handleSaveEditSkillProposal}
+                    />
+                  ))}
+                </div>
+              )}
             </>
           )}
 
@@ -2312,7 +2554,7 @@ export default function CopilotChat({
               </div>
               <label
                 className={`swarm-mode-toggle ${swarmMode ? "active" : ""}`}
-                title="Kích hoạt điều phối nhiều AI Agent chạy song song (Orchestrator → Worker Waves → Evaluator → Skill-Improver)"
+                title="Kích hoạt điều phối nhiều AI Agent chạy song song (Orchestrator → Worker Waves → Evaluator) và trả kết quả trực tiếp vào khung chat"
               >
                 <input
                   type="checkbox"

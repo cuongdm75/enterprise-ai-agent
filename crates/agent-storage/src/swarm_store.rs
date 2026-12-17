@@ -378,6 +378,34 @@ impl Storage {
         })
     }
 
+    pub fn update_skill_proposal_content(
+        &self,
+        proposal_id: &str,
+        proposed_content: &str,
+        title: Option<&str>,
+    ) -> Result<SkillImprovementProposal> {
+        self.with_conn(|conn| {
+            let affected = if let Some(new_title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+                conn.execute(
+                    "UPDATE skill_proposals SET proposed_content = ?2, title = ?3 WHERE id = ?1",
+                    params![proposal_id, proposed_content, new_title],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE skill_proposals SET proposed_content = ?2 WHERE id = ?1",
+                    params![proposal_id, proposed_content],
+                )?
+            };
+            if affected == 0 {
+                return Err(StorageError::ProposalNotFound(proposal_id.to_string()));
+            }
+            let sql = format!("SELECT {SKILL_PROPOSAL_COLS} FROM skill_proposals WHERE id = ?1");
+            conn.query_row(&sql, params![proposal_id], row_to_skill_proposal)
+                .optional()?
+                .ok_or_else(|| StorageError::ProposalNotFound(proposal_id.to_string()))
+        })
+    }
+
     pub fn get_swarm_detail(&self, swarm_id: &str) -> Result<SwarmDetailDto> {
         self.with_conn(|conn| {
             let run = query_swarm_run(conn, swarm_id)?;
@@ -858,5 +886,47 @@ mod tests {
         storage.upsert_swarm_agent(&agent).unwrap();
         let cleared = storage.list_swarm_agents("sw-mod").unwrap();
         assert_eq!(cleared[0].model, None);
+    }
+
+    #[test]
+    fn update_skill_proposal_content_persists_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let snaps = tmp.path().join("snaps");
+        let storage = Storage::open(&db_path, &snaps).unwrap();
+
+        storage
+            .create_swarm_run(&test_swarm_run("sw-prop", "job-prop"))
+            .unwrap();
+
+        let proposal = SkillImprovementProposal {
+            id: "prop-1".to_string(),
+            swarm_id: "sw-prop".to_string(),
+            skill_name: "report-writer".to_string(),
+            is_new_skill: false,
+            title: "Original title".to_string(),
+            rationale: "Improve formatting".to_string(),
+            diff_summary: "Add executive summary".to_string(),
+            proposed_content: "# Original\nContent".to_string(),
+            status: "pending".to_string(),
+            created_at: Utc::now(),
+            decided_at: None,
+        };
+        storage.create_skill_proposal(&proposal).unwrap();
+
+        let updated = storage
+            .update_skill_proposal_content(
+                "prop-1",
+                "# Edited\nBetter content",
+                Some("Updated title"),
+            )
+            .unwrap();
+        assert_eq!(updated.proposed_content, "# Edited\nBetter content");
+        assert_eq!(updated.title, "Updated title");
+        assert_eq!(updated.status, "pending");
+
+        let reloaded = storage.get_skill_proposal("prop-1").unwrap();
+        assert_eq!(reloaded.proposed_content, "# Edited\nBetter content");
+        assert_eq!(reloaded.title, "Updated title");
     }
 }
