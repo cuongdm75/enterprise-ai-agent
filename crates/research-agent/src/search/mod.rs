@@ -1,4 +1,5 @@
 pub mod brave;
+pub mod browser;
 pub mod ddg;
 pub mod exa;
 pub mod router;
@@ -6,6 +7,11 @@ pub mod searxng;
 pub mod tavily;
 
 pub use brave::BraveSearchProvider;
+pub use browser::{
+    BrowserPageSnapshot, BrowserSearchEngine, HeadlessBrowserBackend, HiddenBrowserBackend,
+    HiddenBrowserSearchProvider, discover_headless_browser_binary, parse_bing_serp_html,
+    parse_ddg_browser_html, parse_google_serp_html,
+};
 pub use ddg::DuckDuckGoLiteProvider;
 pub use exa::ExaProvider;
 pub use router::{SearchRouter, SearchRouterBuilder};

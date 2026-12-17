@@ -594,6 +594,16 @@ impl AgentRuntime {
         Arc::clone(&self.research_service)
     }
 
+    /// Injects a hidden-browser backend (e.g. EAA's Tauri hidden WebView) into
+    /// `ResearchService` so web search and page fetching work out of the box
+    /// without requiring external search API keys.
+    pub fn set_research_browser_backend(
+        &self,
+        backend: Arc<dyn research_agent::HiddenBrowserBackend>,
+    ) {
+        self.research_service.set_browser_backend(backend);
+    }
+
     /// Injects the platform-specific `WebSessionTransport` (e.g. `TauriWebSessionTransport`)
     /// so `web/*` model aliases route through the active WebView sessions.
     pub fn set_web_transport(&self, transport: Arc<dyn llm_gateway::WebSessionTransport>) {

@@ -19,9 +19,10 @@ use chrono::Utc;
 use mcp_router::{ActionGroup, ExecutionMode};
 use research_agent::{
     DeepResearchOrchestrator, DeepResearchReport, DeepResearchRequest, DomainFilter, FetchPolicy,
-    FetchedPayloadKind, PdfExtractor, ReportExporter, ResearchDepth, ResearchError,
-    ResearchProgressCallback, ResearchSourceCard, SafeWebFetcher, SearchProviderConfig,
-    SearchProviderKind, SearchQuery, SearchResponse, SearchRouter, SearchRouterBuilder,
+    FetchedPayloadKind, HiddenBrowserBackend, PdfExtractor, ReportExporter, ResearchDepth,
+    ResearchError, ResearchProgressCallback, ResearchSourceCard, SafeWebFetcher,
+    SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResponse, SearchRouter,
+    SearchRouterBuilder,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -223,7 +224,7 @@ pub fn save_research_provider(
     }
     if !matches!(
         provider_id.as_str(),
-        "tavily" | "exa" | "brave" | "searxng" | "duckduckgo" | "duckduckgo_lite"
+        "tavily" | "exa" | "brave" | "searxng" | "duckduckgo" | "duckduckgo_lite" | "browser" | "hidden_browser"
     ) {
         anyhow::bail!("unsupported research provider `{provider_id}`");
     }
@@ -304,6 +305,16 @@ pub fn build_search_router(
     storage: &Storage,
     secret_resolver: &dyn SecretResolver,
 ) -> Result<SearchRouter> {
+    build_search_router_with_browser(storage, secret_resolver, None)
+}
+
+/// Builds a [`SearchRouter`] ordered by SQLite `research_providers` priority,
+/// hydrated with Keychain API keys and an optional EAA hidden-browser backend.
+pub fn build_search_router_with_browser(
+    storage: &Storage,
+    secret_resolver: &dyn SecretResolver,
+    browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
+) -> Result<SearchRouter> {
     let mut rows = storage
         .list_research_providers()
         .context("failed to load research_providers")?;
@@ -315,9 +326,18 @@ pub fn build_search_router(
             "duckduckgo" | "duckduckgo_lite"
         ) && !r.enabled
     });
+    let browser_explicitly_disabled = rows.iter().any(|r| {
+        matches!(
+            r.provider_id.trim().to_ascii_lowercase().as_str(),
+            "browser" | "hidden_browser"
+        ) && !r.enabled
+    });
 
     let mut builder = SearchRouterBuilder::new()
         .domain_filter(DomainFilter::with_default_junk_domains());
+    if let Some(backend) = browser_backend {
+        builder = builder.with_browser_backend(backend);
+    }
 
     let mut ordered_ids: Vec<String> = Vec::new();
     for row in rows {
@@ -330,6 +350,7 @@ pub fn build_search_router(
             "brave" => SearchProviderKind::Brave,
             "searxng" => SearchProviderKind::Searxng,
             "duckduckgo" | "duckduckgo_lite" => SearchProviderKind::DuckDuckGoLite,
+            "browser" | "hidden_browser" => SearchProviderKind::HiddenBrowser,
             other => {
                 warn!(provider = %other, "ignoring unknown research provider id");
                 continue;
@@ -378,9 +399,12 @@ pub fn build_search_router(
         }
     }
 
-    // Always retain DuckDuckGo Lite as a zero-config fallback when no other usable
-    // provider is configured, or whenever DuckDuckGo has not been explicitly disabled.
-    builder = builder.with_ddg_fallback(!ddg_explicitly_disabled || ordered_ids.is_empty());
+    // Always retain the zero-config hidden-browser search provider when no external
+    // API key provider is configured (or whenever browser search has not been
+    // explicitly disabled), plus DuckDuckGo Lite as a secondary zero-config fallback.
+    builder = builder
+        .with_browser_fallback(!browser_explicitly_disabled || ordered_ids.is_empty())
+        .with_ddg_fallback(!ddg_explicitly_disabled || ordered_ids.is_empty());
 
     builder
         .build()
@@ -600,6 +624,7 @@ pub struct ResearchService {
     cli_executor: Arc<CliExecutor>,
     hierarchical_router: Arc<HierarchicalRouter>,
     config: Arc<RwLock<AppConfig>>,
+    browser_backend: Arc<RwLock<Option<Arc<dyn HiddenBrowserBackend>>>>,
 }
 
 impl ResearchService {
@@ -620,7 +645,23 @@ impl ResearchService {
             cli_executor,
             hierarchical_router,
             config: Arc::new(RwLock::new(initial_config)),
+            browser_backend: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attaches a hidden-browser backend (e.g. EAA's Tauri hidden WebView) for
+    /// zero-config search and JS-rendered page fetching without external API keys.
+    pub fn set_browser_backend(&self, backend: Arc<dyn HiddenBrowserBackend>) {
+        if let Ok(mut guard) = self.browser_backend.write() {
+            *guard = Some(backend);
+        }
+    }
+
+    fn browser_backend_snapshot(&self) -> Option<Arc<dyn HiddenBrowserBackend>> {
+        self.browser_backend
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn sync_config(&self, cfg: AppConfig) {
@@ -650,7 +691,11 @@ impl ResearchService {
         max_results: u8,
     ) -> Result<SearchResponse> {
         let started = Instant::now();
-        let router = build_search_router(&self.storage, self.secret_resolver.as_ref())?;
+        let router = build_search_router_with_browser(
+            &self.storage,
+            self.secret_resolver.as_ref(),
+            self.browser_backend_snapshot(),
+        )?;
         let search_queries: Vec<SearchQuery> = queries
             .into_iter()
             .map(|q| SearchQuery::new(q).with_max_results(max_results.clamp(1, 20)))
@@ -681,7 +726,8 @@ impl ResearchService {
     ) -> Result<WebReadUrlsResultDto> {
         let started = Instant::now();
         let fetcher = SafeWebFetcher::new(FetchPolicy::default())
-            .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?
+            .with_browser_backend(self.browser_backend_snapshot());
         let outcomes = fetcher.fetch_many(&urls).await;
 
         let target_ws = if save_to_workspace {
@@ -817,9 +863,11 @@ impl ResearchService {
         on_progress: Option<ResearchProgressCallback>,
     ) -> Result<DeepResearchReport> {
         let started = Instant::now();
-        let router = Arc::new(build_search_router(
+        let browser_backend = self.browser_backend_snapshot();
+        let router = Arc::new(build_search_router_with_browser(
             &self.storage,
             self.secret_resolver.as_ref(),
+            browser_backend.clone(),
         )?);
         let fetch_policy = FetchPolicy {
             allow_pdf_handoff: request.allow_pdf_handoff,
@@ -827,7 +875,8 @@ impl ResearchService {
         };
         let fetcher = Arc::new(
             SafeWebFetcher::new(fetch_policy)
-                .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?,
+                .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?
+                .with_browser_backend(browser_backend),
         );
 
         let pdf_extractor = Arc::new(RuntimePdfExtractor::new(
@@ -1067,7 +1116,26 @@ mod tests {
         assert!(!ddg_ok.has_api_key);
 
         let router_no_ddg = build_search_router(&storage, &resolver).expect("build router");
-        assert_eq!(router_no_ddg.route_order(), vec!["tavily"]);
+        assert_eq!(router_no_ddg.route_order(), vec!["tavily", "browser"]);
+
+        // Disabling browser as well leaves only the explicitly configured Tavily route.
+        let browser_off = save_research_provider(
+            &storage,
+            &resolver,
+            |_, _| {},
+            SaveResearchProviderInput {
+                provider_id: "browser".to_string(),
+                enabled: false,
+                endpoint_url: None,
+                priority: Some(50),
+                default_ttl_hours: Some(24),
+                api_key: Some(String::new()),
+            },
+        )
+        .expect("disable browser ok");
+        assert!(!browser_off.enabled);
+        let router_tavily_only = build_search_router(&storage, &resolver).expect("build router");
+        assert_eq!(router_tavily_only.route_order(), vec!["tavily"]);
 
         let ddg_err = save_research_provider(
             &storage,
@@ -1154,5 +1222,90 @@ mod tests {
             .expect("search");
         assert!(!hits.is_empty());
         assert_eq!(hits[0].source_url.as_deref(), Some("https://example.com/guide"));
+    }
+
+    #[tokio::test]
+    async fn fresh_install_without_api_keys_uses_hidden_browser_search_autonomously() {
+        struct MockHiddenWebView;
+
+        #[async_trait]
+        impl HiddenBrowserBackend for MockHiddenWebView {
+            fn backend_name(&self) -> &'static str {
+                "mock_eaa_hidden_webview"
+            }
+
+            async fn fetch_rendered_html(
+                &self,
+                url: &str,
+                _timeout_secs: u64,
+            ) -> research_agent::Result<research_agent::BrowserPageSnapshot> {
+                Ok(research_agent::BrowserPageSnapshot {
+                    url: url.to_string(),
+                    html: r#"
+                    <html><body>
+                      <table>
+                        <tr><td><a href="https://example.org/verified-report" class="result-link">Verified Report</a></td></tr>
+                        <tr><td class="result-snippet">Fresh install search succeeded with zero API keys.</td></tr>
+                      </table>
+                    </body></html>
+                    "#
+                    .to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_root(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).expect("storage");
+        let knowledge = Arc::new(
+            KnowledgeStore::open(&paths.knowledge_db_path).expect("knowledge"),
+        );
+        let resolver = Arc::new(MapSecretResolver(RwLock::new(HashMap::new())));
+        let handoff = Arc::new(agent_mcp::FileLockHandoff::new());
+        let cli_executor = Arc::new(CliExecutor::new(paths.scratch_dir.clone(), handoff));
+        let discovery = Arc::new(AppDiscoveryWatcher::with_config(
+            paths.clone(),
+            storage.clone(),
+            AppDiscoveryConfig {
+                include_system_dirs: false,
+                probe_version_flag: false,
+                debounce: Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        let hierarchical_router = Arc::new(HierarchicalRouter::new(storage.clone(), discovery));
+
+        // Zero API keys configured in storage or secret resolver.
+        let router = build_search_router_with_browser(
+            &storage,
+            resolver.as_ref(),
+            Some(Arc::new(MockHiddenWebView)),
+        )
+        .expect("fresh install router builds");
+        assert_eq!(router.route_order(), vec!["browser", "duckduckgo"]);
+
+        let svc = ResearchService::new(
+            paths,
+            storage,
+            knowledge,
+            resolver,
+            cli_executor,
+            hierarchical_router,
+            AppConfig::default(),
+        );
+        svc.set_browser_backend(Arc::new(MockHiddenWebView));
+
+        let resp = svc
+            .web_search(vec!["verify fresh install search".to_string()], 5)
+            .await
+            .expect("zero-key hidden browser search succeeds");
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].title, "Verified Report");
+        assert_eq!(
+            resp.telemetry.provider,
+            SearchProviderKind::HiddenBrowser
+        );
+        assert_eq!(resp.telemetry.provider_id, "browser");
     }
 }

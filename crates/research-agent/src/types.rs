@@ -14,6 +14,7 @@ pub enum SearchProviderKind {
     Brave,
     Searxng,
     DuckDuckGoLite,
+    HiddenBrowser,
 }
 
 impl SearchProviderKind {
@@ -24,6 +25,7 @@ impl SearchProviderKind {
             Self::Brave => "brave",
             Self::Searxng => "searxng",
             Self::DuckDuckGoLite => "duckduckgo_lite",
+            Self::HiddenBrowser => "hidden_browser",
         }
     }
 }

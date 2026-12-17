@@ -487,25 +487,93 @@ fn is_web_research_query(lower: &str) -> bool {
         return true;
     }
     let folded = fold_vietnamese_ascii(lower);
+
+    const LOCAL_SCOPE_GUARDS: &[&str] = &[
+        "trong file",
+        "trong tep",
+        "trong tai lieu",
+        "trong workspace",
+        "trong thu muc",
+        "trong ma nguon",
+        "trong codebase",
+        "trong bang tinh",
+        "trong excel",
+        "trong word",
+        "trong slide",
+        "in codebase",
+        "in the file",
+        "in workspace",
+        "in excel",
+        "in word",
+        "in the document",
+    ];
+    if LOCAL_SCOPE_GUARDS
+        .iter()
+        .any(|g| lower.contains(g) || folded.contains(g))
+    {
+        return false;
+    }
+
     const RESEARCH_HINTS: &[&str] = &[
         "tim kiem web",
+        "tim kiem tren web",
         "tim kiem tren mang",
         "tim tren mang",
         "tim kiem internet",
+        "tim tren internet",
+        "tim kiem truc tuyen",
+        "tim kiem thong tin",
+        "tim thong tin",
         "tra cuu mang",
         "tra cuu online",
         "tra cuu internet",
+        "tra cuu truc tuyen",
+        "tra cuu thong tin",
+        "truy cap internet",
         "nghien cuu sau",
+        "nghien cuu ve",
+        "tim hieu tren mang",
+        "tim hieu ve",
+        "tong hop thong tin",
+        "tong hop tin tuc",
+        "tong hop nghien cuu",
+        "tong hop ket qua nghien cuu",
+        "kiem chung thong tin",
+        "kiem chung",
+        "xac minh thong tin",
+        "doi chieu thong tin",
+        "kiem tra thong tin",
         "deep research",
+        "web research",
         "web search",
         "search online",
         "search the web",
         "search internet",
+        "search the internet",
+        "search for information",
+        "find information",
         "google search",
         "look up online",
+        "look up information",
+        "research online",
+        "research about",
+        "browse the web",
+        "fact check",
+        "fact-check",
+        "verify claim",
+        "verify claims",
+        "verify this claim",
+        "verify the claim",
+        "verify facts",
+        "cross-verify",
+        "cross verify",
+        "cross-check",
+        "synthesize findings",
         "so sanh thi truong",
+        "cap nhat thi truong",
+        "dien bien thi truong",
         "tin tuc moi nhat",
-        "tim hieu tren mang",
+        "thong tin moi nhat",
         "gia vang",
         "ty gia",
         "thoi tiet",
@@ -513,9 +581,66 @@ fn is_web_research_query(lower: &str) -> bool {
         "latest news",
         "current price",
     ];
-    RESEARCH_HINTS
+    if RESEARCH_HINTS
         .iter()
         .any(|h| lower.contains(h) || folded.contains(h))
+    {
+        return true;
+    }
+
+    const SEARCH_OR_VERIFY_VERBS: &[&str] = &[
+        "tim kiem",
+        "tra cuu",
+        "nghien cuu",
+        "tim hieu",
+        "tong hop",
+        "xac minh",
+        "kiem tra",
+        "cap nhat",
+        "search",
+        "research",
+        "look up",
+        "find",
+        "verify",
+        "investigate",
+        "synthesize",
+    ];
+    const EXTERNAL_TARGETS: &[&str] = &[
+        "internet",
+        "online",
+        "truc tuyen",
+        "the gioi",
+        "hom nay",
+        "hien nay",
+        "moi nhat",
+        "gan nhat",
+        "tin tuc",
+        "thi truong",
+        "thong tin",
+        "so lieu",
+        "nguon",
+        "dung hay sai",
+        "chinh xac",
+        "latest",
+        "news",
+        "today",
+        "current",
+        "information",
+        "findings",
+        "claims",
+        "claim",
+        "facts",
+        "sources",
+        "web",
+    ];
+
+    let has_verb = SEARCH_OR_VERIFY_VERBS
+        .iter()
+        .any(|v| contains_whole_word(&folded, v) || folded.contains(v));
+    let has_target = EXTERNAL_TARGETS
+        .iter()
+        .any(|t| contains_whole_word(&folded, t) || folded.contains(t));
+    has_verb && has_target
 }
 
 fn is_suite_query(lower: &str) -> bool {
@@ -2281,5 +2406,34 @@ mod tests {
             web_then_word.required_servers,
             vec!["research".to_string(), "word".to_string()]
         );
+
+        // 8. Natural search / synthesis / claim-verification prompts route to `research`
+        // even with zero configured MCP servers or search API keys.
+        for research_prompt in [
+            "Search for information about Rust async runtimes, synthesize findings, and verify claims",
+            "Tìm kiếm thông tin về thị trường bán dẫn và kiểm chứng số liệu",
+            "Fact-check whether global renewable capacity doubled since 2020",
+            "Tổng hợp thông tin và xác minh nguồn về giá dầu thế giới",
+        ] {
+            let p = decompose_user_request(research_prompt, None, &empty);
+            assert_ne!(
+                p.mode,
+                RequestMode::DirectText,
+                "expected research routing for `{research_prompt}`"
+            );
+            assert!(
+                p.required_servers.contains(&"research".to_string()),
+                "expected `research` in required_servers for `{research_prompt}`, got {:?}",
+                p.required_servers
+            );
+        }
+
+        // Local codebase/file searches must NOT route to web research.
+        let local_search = decompose_user_request(
+            "Tìm kiếm thông tin hàm main trong codebase",
+            None,
+            &empty,
+        );
+        assert!(!local_search.required_servers.contains(&"research".to_string()));
     }
 }

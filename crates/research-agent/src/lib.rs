@@ -16,8 +16,11 @@ pub use orchestrator::{
     ResearchProgressUpdate, ResearchSourceCard, ResearchStage,
 };
 pub use search::{
-    BraveSearchProvider, DuckDuckGoLiteProvider, ExaProvider, SearchProvider, SearchRouter,
-    SearchRouterBuilder, SearxngProvider, TavilyProvider,
+    BraveSearchProvider, BrowserPageSnapshot, BrowserSearchEngine, DuckDuckGoLiteProvider,
+    ExaProvider, HeadlessBrowserBackend, HiddenBrowserBackend, HiddenBrowserSearchProvider,
+    SearchProvider, SearchRouter, SearchRouterBuilder, SearxngProvider, TavilyProvider,
+    discover_headless_browser_binary, parse_bing_serp_html, parse_ddg_browser_html,
+    parse_google_serp_html,
 };
 pub use types::*;
 pub use url_utils::{
