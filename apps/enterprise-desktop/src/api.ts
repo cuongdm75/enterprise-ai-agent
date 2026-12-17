@@ -1491,6 +1491,12 @@ export const api = {
     invoke<SkillDocument>("apply_skill_proposal", { proposalId }),
   dismissSkillProposal: (proposalId: string) =>
     invoke<void>("dismiss_skill_proposal", { proposalId }),
+  updateSkillProposal: (proposalId: string, proposedContent: string, title?: string) =>
+    invoke<SkillImprovementProposal>("update_skill_proposal", {
+      proposalId,
+      proposedContent,
+      title,
+    }),
   startSwarm: (input: StartSwarmInput) => invoke<SwarmRun>("start_swarm", { input }),
   listSwarmRuns: () => invoke<SwarmRun[]>("list_swarm_runs"),
   getSwarmDetail: (swarmId: string) =>

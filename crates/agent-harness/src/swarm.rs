@@ -1053,10 +1053,20 @@ impl SwarmOrchestrator {
 
         self.sync_run_tokens(&mut run)?;
         run.status = SwarmStatus::Completed;
-        run.final_output = Some(final_output);
+        run.final_output = Some(final_output.clone());
         self.storage.update_swarm_run(&run)?;
 
         self.sync_job_tokens(&mut job)?;
+        let mut job_messages: Vec<Message> =
+            serde_json::from_str(&job.messages_json).unwrap_or_default();
+        if !job_messages.iter().any(|m| {
+            m.role == agent_types::MessageRole::Assistant && m.content == final_output
+        }) {
+            job_messages.push(Message::assistant(&final_output, Vec::new()));
+            if let Ok(serialized) = serde_json::to_string(&job_messages) {
+                job.messages_json = serialized;
+            }
+        }
         job.status = JobStatus::Completed;
         self.storage.update_job(&job)?;
 

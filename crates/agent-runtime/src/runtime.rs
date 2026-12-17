@@ -2190,6 +2190,17 @@ impl AgentRuntime {
         Ok(())
     }
 
+    pub fn update_skill_proposal(
+        &self,
+        proposal_id: &str,
+        proposed_content: &str,
+        title: Option<&str>,
+    ) -> Result<SkillImprovementProposal> {
+        Ok(self
+            .storage
+            .update_skill_proposal_content(proposal_id, proposed_content, title)?)
+    }
+
     // ---- Self-Tuning Routing Optimization ----
 
     pub fn self_tuning_engine(&self) -> SelfTuningEngine {
