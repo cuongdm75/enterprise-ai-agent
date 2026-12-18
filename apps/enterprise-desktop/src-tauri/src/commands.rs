@@ -427,21 +427,18 @@ pub async fn update_all_apps(
 pub async fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
     let runtime = Arc::clone(rt.inner());
     tokio::task::spawn_blocking(move || {
-        let jobs = runtime.list_jobs().map_err(err_str)?;
-        let mut out = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            let tasks = runtime.storage().list_tasks(&job.id).map_err(err_str)?;
-            let assigned_task_count = tasks.iter().filter(|t| t.status == "assigned").count();
-            let pending_approval_summary = runtime
-                .storage()
-                .get_pending_approval(&job.id)
-                .map_err(err_str)?
-                .map(|a| a.summary);
+        let summaries = runtime.storage().list_job_summaries().map_err(err_str)?;
+        let mut out = Vec::with_capacity(summaries.len());
+        for mut summary in summaries {
+            let task_count = summary.task_count;
+            let assigned_task_count = summary.assigned_task_count;
+            let pending_approval_summary = summary.pending_approval_summary.take();
+            let job = summary.into_job_shell();
             let artifacts = runtime.list_job_artifacts(&job.id).unwrap_or_default();
             let total_tokens = job.token_in + job.token_out;
             let agent_tokens = runtime.job_agent_tokens(&job.id, &job);
             out.push(JobCardDto {
-                task_count: tasks.len(),
+                task_count,
                 assigned_task_count,
                 pending_approval_summary,
                 artifacts,
