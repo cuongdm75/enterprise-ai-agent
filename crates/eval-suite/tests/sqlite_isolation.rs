@@ -137,7 +137,7 @@ fn chat_logs_and_documents_rag_operate_without_tools_index_and_sqlite_has_zero_t
     assert!(!sqlite_dir.path().join("subtools_index.bin").exists());
     assert!(!sqlite_dir.path().join("routing_cache.bin").exists());
 
-    // Inspect sqlite_master: personal RAG + chat_logs + task_checkpoints exist, ZERO tool-index tables/indexes.
+    // Inspect sqlite_master on `eaa_system.db`: system tables exist, personal RAG tables are isolated in `eaa_knowledge.db`.
     let master_objects: Vec<(String, String)> = storage
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -165,27 +165,17 @@ fn chat_logs_and_documents_rag_operate_without_tools_index_and_sqlite_has_zero_t
     assert!(
         master_objects
             .iter()
-            .any(|(t, n)| t == "table" && n == "knowledge_chunks")
+            .any(|(t, n)| t == "table" && n == "checkpoints")
     );
     assert!(
         master_objects
             .iter()
-            .any(|(t, n)| t == "table" && n == "knowledge_fts")
+            .any(|(t, n)| t == "index" && n == "idx_checkpoints_task")
     );
     assert!(
         master_objects
             .iter()
-            .any(|(t, n)| t == "table" && n == "knowledge_embeddings")
-    );
-    assert!(
-        master_objects
-            .iter()
-            .any(|(t, n)| t == "table" && n == "task_checkpoints")
-    );
-    assert!(
-        master_objects
-            .iter()
-            .any(|(t, n)| t == "index" && n == "idx_task_checkpoints_task")
+            .any(|(t, n)| t == "view" && n == "task_checkpoints")
     );
     assert!(
         master_objects
@@ -202,9 +192,44 @@ fn chat_logs_and_documents_rag_operate_without_tools_index_and_sqlite_has_zero_t
             .iter()
             .any(|(t, n)| t == "index" && n == "idx_routing_proposals_job")
     );
+    assert!(
+        master_objects
+            .iter()
+            .any(|(t, n)| t == "table" && n == "mcp_tools")
+    );
+    assert!(
+        master_objects
+            .iter()
+            .any(|(t, n)| t == "table" && n == "tool_embeddings")
+    );
+    // Dual-DB isolation: personal RAG tables live in `eaa_knowledge.db`, not `eaa_system.db`.
+    for legacy_rag in [
+        "knowledge_chunks",
+        "knowledge_fts",
+        "knowledge_embeddings",
+        "document_chunks",
+        "chunks_fts",
+        "chunks_vec",
+    ] {
+        assert!(
+            !master_objects
+                .iter()
+                .any(|(t, n)| t == "table" && n == legacy_rag),
+            "personal RAG table `{legacy_rag}` must be isolated in eaa_knowledge.db, not eaa_system.db"
+        );
+    }
 
     for (obj_type, name) in &master_objects {
         let lower = name.to_ascii_lowercase();
+        if lower == "mcp_tools"
+            || lower.starts_with("idx_mcp_tools_")
+            || lower.starts_with("sqlite_autoindex_mcp_tools_")
+            || lower == "tool_embeddings"
+            || lower.starts_with("idx_tool_embeddings_")
+            || lower.starts_with("sqlite_autoindex_tool_embeddings_")
+        {
+            continue;
+        }
         assert!(
             !lower.contains("tool"),
             "unexpected tool-index {obj_type} `{name}` found in sqlite_master"

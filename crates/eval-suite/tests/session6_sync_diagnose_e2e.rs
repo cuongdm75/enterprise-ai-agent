@@ -145,7 +145,7 @@ tags = ["ngan_sach", "doanh_thu", "bang_tinh", "vung_o_excel"]
     assert!(grid_entry.tags.iter().any(|t| t == "ngan_sach"));
     assert!(grid_entry.tags.iter().any(|t| t == "vung_o_excel"));
 
-    // Verify zero "tool" tables/views/indexes exist in SQLite sqlite_master.
+    // Verify only expected system catalog tables (`mcp_tools`, `tool_embeddings`) exist in SQLite sqlite_master.
     let master_objects: Vec<(String, String)> = rt
         .storage()
         .with_conn(|conn| {
@@ -163,8 +163,18 @@ tags = ["ngan_sach", "doanh_thu", "bang_tinh", "vung_o_excel"]
         .expect("query sqlite_master");
     assert!(!master_objects.is_empty());
     for (obj_type, name) in &master_objects {
+        let lower = name.to_ascii_lowercase();
+        if lower == "mcp_tools"
+            || lower.starts_with("idx_mcp_tools_")
+            || lower.starts_with("sqlite_autoindex_mcp_tools_")
+            || lower == "tool_embeddings"
+            || lower.starts_with("idx_tool_embeddings_")
+            || lower.starts_with("sqlite_autoindex_tool_embeddings_")
+        {
+            continue;
+        }
         assert!(
-            !name.to_ascii_lowercase().contains("tool"),
+            !lower.contains("tool"),
             "unexpected tool object ({obj_type} `{name}`) in sqlite_master"
         );
     }

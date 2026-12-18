@@ -334,7 +334,7 @@ async fn session7_gateway_anthropic_fallback_to_openai_with_harness_and_router_e
     assert_eq!(snap.by_provider["anthropic-primary"].failed_calls, 2);
     assert_eq!(snap.by_provider["openai-fallback"].successful_calls, 2);
 
-    // Verify zero "tool" tables/views/indexes exist in SQLite sqlite_master.
+    // Verify only expected system catalog tables (`mcp_tools`, `tool_embeddings`) exist in SQLite sqlite_master.
     let master_objects: Vec<(String, String)> = storage
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -351,8 +351,18 @@ async fn session7_gateway_anthropic_fallback_to_openai_with_harness_and_router_e
         .expect("query sqlite_master");
     assert!(!master_objects.is_empty());
     for (obj_type, name) in &master_objects {
+        let lower = name.to_ascii_lowercase();
+        if lower == "mcp_tools"
+            || lower.starts_with("idx_mcp_tools_")
+            || lower.starts_with("sqlite_autoindex_mcp_tools_")
+            || lower == "tool_embeddings"
+            || lower.starts_with("idx_tool_embeddings_")
+            || lower.starts_with("sqlite_autoindex_tool_embeddings_")
+        {
+            continue;
+        }
         assert!(
-            !name.to_ascii_lowercase().contains("tool"),
+            !lower.contains("tool"),
             "unexpected tool object ({obj_type} `{name}`) in sqlite_master"
         );
     }

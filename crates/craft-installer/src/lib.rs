@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{Cursor, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_types::McpServerConfig;
@@ -20,7 +21,24 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const SIDECAR_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum total uncompressed bytes permitted when extracting a single archive (1 GiB zip-bomb cap).
+pub const MAX_EXTRACTED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTRY_LOCK_STALE: Duration = Duration::from_secs(30);
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+static REGISTRY_MUTEX: Mutex<()> = Mutex::new(());
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+    let _ = HTTP_CLIENT.set(client);
+    Ok(HTTP_CLIENT.get().expect("HTTP_CLIENT initialized"))
+}
 
 #[derive(Debug, Error)]
 pub enum InstallerError {
@@ -59,9 +77,9 @@ pub type Result<T> = std::result::Result<T, InstallerError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChecksumPolicy {
     /// Require a valid SHA-256 from the manifest entry or a sidecar `.sha256` / `SHA256SUMS`.
+    #[default]
     RequireSha256,
     /// Verify SHA-256 whenever provided by manifest or sidecar; allow install if none is published.
-    #[default]
     AllowUnverified,
 }
 
@@ -221,11 +239,44 @@ impl CraftInstaller {
         Ok(serde_json::from_str(&raw)?)
     }
 
-    pub fn save_registry(&self, reg: &InstalledRegistry) -> Result<()> {
+    fn save_registry_unlocked(&self, reg: &InstalledRegistry) -> Result<()> {
         fs::create_dir_all(&self.apps_dir)?;
         let raw = serde_json::to_string_pretty(reg)?;
-        fs::write(self.registry_path(), raw)?;
+        let seq = STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp_path = self
+            .apps_dir
+            .join(format!(".installed.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(raw.as_bytes())?;
+            file.flush()?;
+            let _ = file.sync_all();
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, self.registry_path()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
+    }
+
+    pub fn save_registry(&self, reg: &InstalledRegistry) -> Result<()> {
+        let _guard = acquire_registry_lock(&self.apps_dir)?;
+        self.save_registry_unlocked(reg)
+    }
+
+    fn update_registry<F>(&self, f: F) -> Result<()>
+    where
+        F: FnOnce(&mut InstalledRegistry),
+    {
+        let _guard = acquire_registry_lock(&self.apps_dir)?;
+        let mut reg = self.load_registry()?;
+        f(&mut reg);
+        self.save_registry_unlocked(&reg)
     }
 
     pub async fn install_from_manifest(
@@ -233,7 +284,13 @@ impl CraftInstaller {
         manifest: &AppManifest,
         app_name: &str,
     ) -> Result<InstalledApp> {
-        self.install_from_manifest_with_policy(manifest, app_name, ChecksumPolicy::AllowUnverified)
+        let policy = manifest
+            .find_entry(app_name)
+            .and_then(|e| e.targets.get(current_os_key()))
+            .filter(|a| !a.sha256.trim().is_empty())
+            .map(|_| ChecksumPolicy::RequireSha256)
+            .unwrap_or(ChecksumPolicy::AllowUnverified);
+        self.install_from_manifest_with_policy(manifest, app_name, policy)
             .await
     }
 
@@ -308,13 +365,23 @@ impl CraftInstaller {
         resolved: &ResolvedRelease,
         checksum_policy: ChecksumPolicy,
     ) -> Result<InstalledApp> {
-        let (bytes, actual_sha) =
-            download_and_verify_release(entry, resolved, checksum_policy).await?;
-
         let app_dir = self.apps_dir.join(&entry.app);
         fs::create_dir_all(&app_dir)?;
+        let (download_guard, actual_sha) =
+            download_to_temp_and_verify(entry, resolved, checksum_policy, &app_dir).await?;
+
         let mut final_staging = StagingDirGuard::new_in(&app_dir)?;
-        extract_release_to_staging(resolved, &bytes, final_staging.path())?;
+        {
+            let resolved_clone = resolved.clone();
+            let download_path = download_guard.path().to_path_buf();
+            let staging_path = final_staging.path().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                extract_release_file_to_staging(&resolved_clone, &download_path, &staging_path)
+            })
+            .await
+            .map_err(|e| InstallerError::Archive(format!("extract task join error: {e}")))??;
+        }
+        drop(download_guard);
 
         let mut rel_bin_path = find_installed_binary_rel(
             final_staging.path(),
@@ -340,10 +407,28 @@ impl CraftInstaller {
             && expects_gui_sibling(&entry.app)
             && let Some(companion) = resolve_companion_full_app_release(entry, resolved).await
         {
-            match download_and_verify_release(entry, &companion, checksum_policy).await {
-                Ok((comp_bytes, _comp_sha)) => {
+            match download_to_temp_and_verify(entry, &companion, checksum_policy, &app_dir).await {
+                Ok((comp_download, _comp_sha)) => {
                     let comp_staging = StagingDirGuard::new_in(&app_dir)?;
-                    extract_release_to_staging(&companion, &comp_bytes, comp_staging.path())?;
+                    {
+                        let comp_clone = companion.clone();
+                        let comp_dl_path = comp_download.path().to_path_buf();
+                        let comp_st_path = comp_staging.path().to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            extract_release_file_to_staging(
+                                &comp_clone,
+                                &comp_dl_path,
+                                &comp_st_path,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            InstallerError::Archive(format!(
+                                "companion extract task join error: {e}"
+                            ))
+                        })??;
+                    }
+                    drop(comp_download);
                     if find_gui_binary_rel(comp_staging.path(), &entry.app, &rel_bin_path).is_some()
                     {
                         copy_dir_overlay(final_staging.path(), comp_staging.path())?;
@@ -398,9 +483,9 @@ impl CraftInstaller {
             companion_version,
         };
 
-        let mut reg = self.load_registry()?;
-        reg.apps.insert(entry.app.clone(), installed.clone());
-        self.save_registry(&reg)?;
+        self.update_registry(|reg| {
+            reg.apps.insert(entry.app.clone(), installed.clone());
+        })?;
 
         self.cleanup_old_versions(&entry.app, &resolved.version);
 
@@ -589,9 +674,9 @@ impl CraftInstaller {
     }
 
     pub fn uninstall(&self, app_name: &str) -> Result<()> {
-        let mut reg = self.load_registry()?;
-        reg.apps.remove(app_name);
-        self.save_registry(&reg)?;
+        self.update_registry(|reg| {
+            reg.apps.remove(app_name);
+        })?;
         let app_dir = self.apps_dir.join(app_name);
         if app_dir.exists() {
             let _ = fs::remove_dir_all(&app_dir);
@@ -1470,15 +1555,12 @@ pub async fn resolve_latest_release(entry: &AppManifestEntry) -> Result<Resolved
         }
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(RESOLVE_TIMEOUT)
-        .timeout(RESOLVE_TIMEOUT)
-        .build()?;
+    let client = shared_http_client()?;
 
     let mut errors: Vec<String> = Vec::new();
 
     for (repo, source_kind) in repos {
-        match resolve_repo_quota_free(&client, repo, source_kind, entry, &stem, os_key, arch_key, &binary_name, true).await {
+        match resolve_repo_quota_free(client, repo, source_kind, entry, &stem, os_key, arch_key, &binary_name, true).await {
             Ok(Some(resolved)) => return Ok(resolved),
             Ok(None) => {
                 // Fork/upstream has no releases at all (skip API call to preserve quota)
@@ -1486,7 +1568,7 @@ pub async fn resolve_latest_release(entry: &AppManifestEntry) -> Result<Resolved
             }
             Err(err) => {
                 errors.push(format!("{repo} primary: {err}"));
-                match resolve_repo_github_api(&client, repo, source_kind, entry, &stem, os_key, arch_key, &binary_name, true).await {
+                match resolve_repo_github_api(client, repo, source_kind, entry, &stem, os_key, arch_key, &binary_name, true).await {
                     Ok(Some(resolved)) => return Ok(resolved),
                     Ok(None) => {}
                     Err(api_err) => errors.push(format!("{repo} api: {api_err}")),
@@ -1548,6 +1630,7 @@ async fn resolve_repo_quota_free(
     let latest_url = format!("https://github.com/{repo}/releases/latest");
     let resp = client
         .get(&latest_url)
+        .timeout(RESOLVE_TIMEOUT)
         .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
         .send()
         .await
@@ -1573,6 +1656,7 @@ async fn resolve_repo_quota_free(
     let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt");
     let sums_resp = client
         .get(&sums_url)
+        .timeout(RESOLVE_TIMEOUT)
         .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
         .send()
         .await
@@ -1646,6 +1730,7 @@ async fn resolve_repo_github_api(
     let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
     let mut req = client
         .get(&api_url)
+        .timeout(RESOLVE_TIMEOUT)
         .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json");
     if let Ok(token) = std::env::var("GITHUB_TOKEN")
@@ -1716,13 +1801,161 @@ async fn resolve_repo_github_api(
     Ok(None)
 }
 
-async fn download_and_verify_release(
+struct RegistryLockGuard {
+    _process_guard: std::sync::MutexGuard<'static, ()>,
+    lock_path: PathBuf,
+}
+
+impl Drop for RegistryLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn acquire_registry_lock(apps_dir: &Path) -> Result<RegistryLockGuard> {
+    fs::create_dir_all(apps_dir)?;
+    let process_guard = REGISTRY_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = apps_dir.join("installed.json.lock");
+    let deadline = Instant::now() + REGISTRY_LOCK_TIMEOUT;
+    loop {
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(RegistryLockGuard {
+                    _process_guard: process_guard,
+                    lock_path,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().unwrap_or_default() > REGISTRY_LOCK_STALE
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(InstallerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out waiting for registry lock {}", lock_path.display()),
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+struct TempDownloadGuard {
+    path: PathBuf,
+}
+
+impl TempDownloadGuard {
+    fn new_in(parent: &Path) -> Result<Self> {
+        fs::create_dir_all(parent)?;
+        let seq = STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = parent.join(format!(".download-{}-{ts}-{seq}.tmp", std::process::id()));
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDownloadGuard {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn resolve_file_url_path(url: &str) -> Result<PathBuf> {
+    let rest = url
+        .strip_prefix("file://")
+        .ok_or_else(|| InstallerError::InvalidFileUrl(url.to_string()))?;
+    let decoded = percent_decode(rest);
+    let path_str = if cfg!(windows) {
+        let trimmed = decoded.trim_start_matches('/');
+        if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+            trimmed.to_string()
+        } else {
+            decoded
+        }
+    } else {
+        decoded
+    };
+    let p = PathBuf::from(path_str);
+    if !p.exists() {
+        return Err(InstallerError::InvalidFileUrl(url.to_string()));
+    }
+    Ok(p)
+}
+
+async fn stream_url_to_file_and_hash(url: &str, dest_path: &Path, timeout: Duration) -> Result<String> {
+    if url.starts_with("file://") {
+        let src_path = resolve_file_url_path(url)?;
+        let dest = dest_path.to_path_buf();
+        return tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut src = BufReader::with_capacity(64 * 1024, fs::File::open(&src_path)?);
+            let mut dst = BufWriter::with_capacity(64 * 1024, fs::File::create(&dest)?);
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                dst.write_all(&buf[..n])?;
+            }
+            dst.flush()?;
+            let digest = hasher.finalize();
+            Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+        })
+        .await
+        .map_err(|e| InstallerError::Archive(format!("file stream join error: {e}")))?;
+    }
+
+    let client = shared_http_client()?;
+    let mut resp = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut out = BufWriter::with_capacity(64 * 1024, fs::File::create(dest_path)?);
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = resp.chunk().await? {
+        hasher.update(&chunk);
+        out.write_all(&chunk)?;
+    }
+    out.flush()?;
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+async fn download_to_temp_and_verify(
     entry: &AppManifestEntry,
     resolved: &ResolvedRelease,
     checksum_policy: ChecksumPolicy,
-) -> Result<(Vec<u8>, String)> {
-    let bytes = fetch_bytes(&resolved.download_url).await?;
-    let actual_sha = sha256_hex(&bytes);
+    parent_dir: &Path,
+) -> Result<(TempDownloadGuard, String)> {
+    let guard = TempDownloadGuard::new_in(parent_dir)?;
+    let actual_sha =
+        stream_url_to_file_and_hash(&resolved.download_url, guard.path(), DOWNLOAD_TIMEOUT).await?;
     let expected_sha = match resolved
         .sha256
         .as_deref()
@@ -1758,23 +1991,34 @@ async fn download_and_verify_release(
         }
     }
 
-    Ok((bytes, actual_sha))
+    Ok((guard, actual_sha))
 }
 
-fn extract_release_to_staging(
+fn extract_release_file_to_staging(
     resolved: &ResolvedRelease,
-    bytes: &[u8],
+    archive_path: &Path,
     staging_dir: &Path,
 ) -> Result<()> {
-    match detect_archive_kind(&resolved.asset_name, &resolved.download_url, bytes) {
-        ArchiveKind::Zip => extract_zip_to_dir(bytes, staging_dir)?,
-        ArchiveKind::TarGz => extract_tar_gz_to_dir(bytes, staging_dir)?,
+    let mut file = fs::File::open(archive_path)?;
+    let mut magic = [0u8; 8];
+    let n = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    match detect_archive_kind(&resolved.asset_name, &resolved.download_url, &magic[..n]) {
+        ArchiveKind::Zip => {
+            extract_zip_reader_to_dir(file, staging_dir, MAX_EXTRACTED_ARCHIVE_BYTES)?
+        }
+        ArchiveKind::TarGz => extract_tar_gz_reader_to_dir(
+            BufReader::new(file),
+            staging_dir,
+            MAX_EXTRACTED_ARCHIVE_BYTES,
+        )?,
         ArchiveKind::RawBinary => {
             let raw_bin = staging_dir.join(&resolved.binary_name);
             if let Some(parent) = raw_bin.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&raw_bin, bytes)?;
+            drop(file);
+            fs::copy(archive_path, &raw_bin)?;
         }
     }
     flatten_single_top_dir(staging_dir)?;
@@ -1811,13 +2055,10 @@ async fn resolve_companion_full_app_release(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != primary.repo)
-        && let Ok(client) = reqwest::Client::builder()
-            .connect_timeout(RESOLVE_TIMEOUT)
-            .timeout(RESOLVE_TIMEOUT)
-            .build()
+        && let Ok(client) = shared_http_client()
     {
         match resolve_repo_quota_free(
-            &client,
+            client,
             upstream,
             "upstream",
             entry,
@@ -2089,9 +2330,37 @@ fn validate_link_target(entry_rel: &Path, target_raw: &str, from_archive_root: b
     Ok(())
 }
 
+fn copy_with_total_limit<R: Read>(
+    reader: &mut R,
+    out_file: &mut fs::File,
+    total_extracted: &mut u64,
+    max_bytes: u64,
+) -> Result<()> {
+    let remaining = max_bytes.saturating_sub(*total_extracted);
+    let mut limited = reader.take(remaining.saturating_add(1));
+    let copied = std::io::copy(&mut limited, out_file)?;
+    *total_extracted = total_extracted.saturating_add(copied);
+    if *total_extracted > max_bytes {
+        return Err(InstallerError::Archive(format!(
+            "archive exceeds maximum extracted size limit ({max_bytes} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_zip_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
+    extract_zip_reader_to_dir(Cursor::new(bytes), dest, MAX_EXTRACTED_ARCHIVE_BYTES)
+}
+
+fn extract_zip_reader_to_dir<R: Read + Seek>(
+    reader: R,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<()> {
+    let mut archive = ZipArchive::new(reader)
         .map_err(|e| InstallerError::Archive(format!("invalid zip archive: {e}")))?;
+    let mut total_extracted: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -2127,7 +2396,7 @@ fn extract_zip_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let mut out_file = fs::File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        copy_with_total_limit(&mut entry, &mut out_file, &mut total_extracted, max_bytes)?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode()
             && (mode & 0o111) != 0
@@ -2141,12 +2410,18 @@ fn extract_zip_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_tar_gz_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
-    let gz = GzDecoder::new(Cursor::new(bytes));
+    extract_tar_gz_reader_to_dir(Cursor::new(bytes), dest, MAX_EXTRACTED_ARCHIVE_BYTES)
+}
+
+fn extract_tar_gz_reader_to_dir<R: Read>(reader: R, dest: &Path, max_bytes: u64) -> Result<()> {
+    let gz = GzDecoder::new(reader);
     let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
         .map_err(|e| InstallerError::Archive(format!("invalid tar.gz archive: {e}")))?;
+    let mut total_extracted: u64 = 0;
     for entry_res in entries {
         let mut entry = entry_res
             .map_err(|e| InstallerError::Archive(format!("tar entry error: {e}")))?;
@@ -2204,7 +2479,7 @@ fn extract_tar_gz_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
                 fs::create_dir_all(parent)?;
             }
             let mut out_file = fs::File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut out_file)?;
+            copy_with_total_limit(&mut entry, &mut out_file, &mut total_extracted, max_bytes)?;
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode()
                 && (mode & 0o111) != 0
@@ -2410,31 +2685,18 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
 }
 
 async fn fetch_bytes_with_timeout(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    if let Some(rest) = url.strip_prefix("file://") {
-        let decoded = percent_decode(rest);
-        let path_str = if cfg!(windows) {
-            // Handle file:///C:/... or file://C:/...
-            let trimmed = decoded.trim_start_matches('/');
-            if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-                trimmed.to_string()
-            } else {
-                decoded
-            }
-        } else {
-            decoded
-        };
-        let p = PathBuf::from(path_str);
-        if !p.exists() {
-            return Err(InstallerError::InvalidFileUrl(url.to_string()));
-        }
+    if url.starts_with("file://") {
+        let p = resolve_file_url_path(url)?;
         return Ok(fs::read(p)?);
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
+    let client = shared_http_client()?;
+    let resp = client
+        .get(url)
         .timeout(timeout)
-        .build()?;
-    let resp = client.get(url).send().await?.error_for_status()?;
+        .send()
+        .await?
+        .error_for_status()?;
     Ok(resp.bytes().await?.to_vec())
 }
 

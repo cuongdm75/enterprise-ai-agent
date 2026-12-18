@@ -13,7 +13,8 @@ pub use chunker::{
     chunk_pdf_pages, chunk_word_inspect_json, compute_chunk_content_hash,
 };
 pub use hybrid_search::{
-    DEFAULT_CANDIDATE_MULTIPLIER, DEFAULT_RRF_K, HybridCitationHit, HybridSearchEngine,
+    DEFAULT_CANDIDATE_MULTIPLIER, DEFAULT_MIN_RRF_SCORE, DEFAULT_MIN_VEC_SIM_FALLBACK,
+    DEFAULT_MIN_VEC_SIM_SEMANTIC, DEFAULT_RRF_K, HybridCitationHit, HybridSearchEngine,
     HybridSearchOptions, build_hybrid_fts_query,
 };
 pub use ingestor::{
@@ -54,6 +55,7 @@ const MAX_KNOWLEDGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CHUNK_CHARS: usize = 2_400;
 const CHUNK_OVERLAP_CHARS: usize = 200;
 const DEFAULT_RAG_MAX_CHARS: usize = 5_600;
+const DEFAULT_MAX_CHUNKS_PER_DOC: usize = 3;
 
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
@@ -767,7 +769,7 @@ impl KnowledgeStore {
             if let Some(blob) = encoded_blobs.get(idx) {
                 tx.execute(
                     "INSERT INTO chunks_vec (chunk_id, workspace_id, embedding) VALUES (?1, ?2, ?3)",
-                    params![chunk_rowid, DEFAULT_WORKSPACE_ID, blob],
+                    params![chunk_rowid, workspace_id, blob],
                 )?;
             }
         }
@@ -1417,7 +1419,8 @@ impl KnowledgeStore {
                 {
                     let fh = fold_vi_ascii(&chunk_heading);
                     let fc = fold_vi_ascii(&chunk_body);
-                    let content_hash = blake3::hash(chunk_body.as_bytes()).to_hex().to_string();
+                    let content_hash =
+                        compute_chunk_content_hash(&structural_path, &chunk_heading, &chunk_body);
                     let char_count = chunk_body.chars().count() as i64;
                     let token_estimate = (char_count / 4).max(1);
                     let emb = embed_text_dim(
@@ -1593,6 +1596,8 @@ impl KnowledgeStore {
     }
 
     /// Search with an explicit character budget for prompt-safe RAG injection.
+    /// Enforces a per-document chunk cap (`DEFAULT_MAX_CHUNKS_PER_DOC`) and trims
+    /// overlapping boundary text between chunks from the same document.
     pub fn search_with_budget(
         &self,
         query: &str,
@@ -1600,23 +1605,53 @@ impl KnowledgeStore {
         limit: usize,
         max_chars: usize,
     ) -> Result<Vec<KnowledgeHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let budget = if max_chars == 0 {
             DEFAULT_RAG_MAX_CHARS
         } else {
             max_chars
         };
-        let hits = self.search_with_tag(query, tag_filter, limit)?;
-        let mut selected = Vec::with_capacity(hits.len());
+        let fetch_limit = limit.saturating_mul(2).max(limit);
+        let hits = self.search_with_tag(query, tag_filter, fetch_limit)?;
+        let mut selected: Vec<KnowledgeHit> = Vec::with_capacity(limit.min(hits.len()));
+        let mut per_doc_counts: HashMap<String, usize> = HashMap::new();
         let mut used = 0usize;
 
         for mut hit in hits {
+            if selected.len() >= limit {
+                break;
+            }
+            let doc_count = per_doc_counts.get(&hit.file_path).copied().unwrap_or(0);
+            if doc_count >= DEFAULT_MAX_CHUNKS_PER_DOC {
+                continue;
+            }
+
+            // Trim overlapping boundary text against already-selected chunks from the same doc.
+            if doc_count > 0 {
+                let mut trimmed = hit.content.clone();
+                for prev in selected.iter().filter(|p| p.file_path == hit.file_path) {
+                    trimmed = trim_chunk_overlap(&prev.content, &trimmed);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                hit.content = trimmed;
+            }
+
             let cost = hit.heading.chars().count() + hit.content.chars().count() + 48;
             if used + cost <= budget {
                 used += cost;
+                *per_doc_counts.entry(hit.file_path.clone()).or_insert(0) += 1;
                 selected.push(hit);
             } else if selected.is_empty() {
                 let keep = budget.saturating_sub(hit.heading.chars().count() + 64);
                 hit.content = truncate_chars_clean(&hit.content, keep.max(120));
+                *per_doc_counts.entry(hit.file_path.clone()).or_insert(0) += 1;
                 selected.push(hit);
                 break;
             } else {
@@ -2374,6 +2409,44 @@ pub(crate) fn file_stamp(path: &Path) -> (i64, i64) {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     (mtime, meta.len() as i64)
+}
+
+/// Trims overlapping boundary text (up to `CHUNK_OVERLAP_CHARS * 2` chars) between two chunks
+/// from the same document so adjacent chunks do not repeat overlap text in prompt budgets.
+fn trim_chunk_overlap(existing: &str, candidate: &str) -> String {
+    const MIN_OVERLAP_CHARS: usize = 24;
+    const MAX_OVERLAP_CHARS: usize = CHUNK_OVERLAP_CHARS * 2;
+
+    let cand_trimmed = candidate.trim();
+    if cand_trimmed.is_empty() || existing.contains(cand_trimmed) {
+        return String::new();
+    }
+
+    let existing_chars: Vec<char> = existing.chars().collect();
+    let cand_chars: Vec<char> = cand_trimmed.chars().collect();
+    let max_len = existing_chars
+        .len()
+        .min(cand_chars.len())
+        .min(MAX_OVERLAP_CHARS);
+
+    if max_len >= MIN_OVERLAP_CHARS {
+        // 1. Suffix of `existing` == Prefix of `candidate`
+        for len in (MIN_OVERLAP_CHARS..=max_len).rev() {
+            if existing_chars[existing_chars.len() - len..] == cand_chars[..len] {
+                let remainder: String = cand_chars[len..].iter().collect();
+                return remainder.trim_start().to_string();
+            }
+        }
+        // 2. Suffix of `candidate` == Prefix of `existing`
+        for len in (MIN_OVERLAP_CHARS..=max_len).rev() {
+            if cand_chars[cand_chars.len() - len..] == existing_chars[..len] {
+                let remainder: String = cand_chars[..cand_chars.len() - len].iter().collect();
+                return remainder.trim_end().to_string();
+            }
+        }
+    }
+
+    candidate.to_string()
 }
 
 fn truncate_chars_clean(text: &str, max_chars: usize) -> String {

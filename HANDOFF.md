@@ -1,4 +1,25 @@
-# Enterprise AI Agent (EAA) — Dynamic MCP Routing, Semantic Caching, Checkpoint Recovery & Multi-Model Gateway Handoff
+# Enterprise AI Agent (EAA) — Architecture & Hardening Handoff
+
+## [Current Architecture — Dual-DB, Web LLM, Research Agent & P0–P3 Hardening]
+
+Beyond Sessions 1–10, EAA has evolved into a 16-crate Rust workspace + Tauri v2 desktop application with the following core subsystems:
+
+- **Dual-DB SQLite Architecture (`agent-storage` + `agent-knowledge`)**:
+  - **`<root>/eaa_system.db`** (`agent-storage::Storage`): WAL-mode system database storing `jobs` (indexed via `idx_jobs_created_at` and `idx_jobs_source_updated`), `job_steps`, `approvals`, `snapshots`, `tasks`, `chat_sessions`, `chat_logs` (transactional `append_chat_log`), `task_checkpoints`, `routing_proposals`, `swarm_runs`, `swarm_agents`, `swarm_messages`, `skill_proposals`, `installed_apps`, `mcp_tools`, and `tool_embeddings`. Exposes lightweight `Storage::list_job_summaries()` (excluding `messages_json` and batching task/approval counts in one query) and atomic temp-file + rename rollback (`restore_job` / `restore_job_best_effort`).
+  - **`<root>/eaa_knowledge.db`** (`agent-knowledge::KnowledgeStore`): Isolated WAL-mode personal & ephemeral research RAG database powered by `sqlite-vec` (`chunks_vec`) + FTS5 (`chunks_fts`) + `workspaces` / `documents` / `document_chunks` / `indexing_queue`, completely separated from `eaa_system.db`.
+  - **Hybrid Search & Ingestion Hardening (`agent-knowledge`)**:
+    - `ingest_web_document` binds the target `workspace_id` into `chunks_vec` (preventing cross-workspace leakage).
+    - `CraftDocumentIngestor` executes Craft CLIs (`wordcraft-cli`, `gridcraft-cli`, `deckcraft-cli`, `pdfcraft-cli`) with concurrent stdout/stderr draining, a 120s wall-clock timeout, and Windows `CREATE_NO_WINDOW` (`0x0800_0000`).
+    - `HybridSearchEngine` supports configurable `min_vec_sim` (`0.25` default for semantic embedders, `0.08` for hash fallback) and `min_rrf_score` cutoffs, tightened top-N `build_hybrid_fts_query`, unlocked `score_workspace_topk` (releasing the DB mutex before cosine scans), and single-query `WHERE c.id IN (...)` batch metadata hydration.
+    - `search_with_budget` enforces a 3-chunks-per-document cap and trims boundary overlap between same-document chunks; `index_dir_in_workspace` shares `compute_chunk_content_hash` with `chunker.rs`.
+- **Multi-Model & Web Account LLM Gateway (`llm-gateway`)**:
+  - Supports OpenAI-compatible, Anthropic Messages, Google Gemini, `LocalBridgeProvider`, and `WebAccountProvider` (bridged via Tauri WebView in `apps/enterprise-desktop`).
+- **Autonomous Deep Research (`research-agent` + `agent-runtime::research_service`)**:
+  - Web search & synthesis via hidden WebView2 / headless browser backends, indexing ephemeral sources into `ephemeral_research` workspace in `eaa_knowledge.db` with TTL expiry and promotion to permanent workspaces.
+- **Craft App Installer (`craft-installer`)**:
+  - Atomic, file-locked `installed.json` updates (`save_registry` / `update_registry`), `ChecksumPolicy::RequireSha256` default (enforced when manifest provides hashes), `MAX_EXTRACTED_ARCHIVE_BYTES` (1 GiB) zip-bomb cap via `Read::take`, streaming downloads to temp files with `tokio::task::spawn_blocking` extraction, and a shared static `OnceLock<reqwest::Client>`.
+- **Swarm & Desktop UI (`agent-harness`, `apps/enterprise-desktop`)**:
+  - Multi-agent Swarm orchestration with inline chat UI, HITL approval/rollback, 1-click self-tuning (`routing_proposals` + `overrides_history/`), and `.eaa-opt` Optimization Packs.
 
 ## [Completed Sessions]
 
@@ -227,11 +248,12 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
   - 3-Pane Desktop Frontend (`src/api.ts`, `src/pages/CopilotChat.tsx`, `src/styles.css`, `src/components/HitlApprovalModal.tsx`, `src/components/ExecutionPlanTracker.tsx`, `src/components/RightInspectorPane.tsx`): responsive 260px left Sessions/Checkpoints pane (with one-click `resumeTaskCheckpoint`), `1fr` center streaming chat + `ExecutionPlanTracker` + inline non-coder 1-click self-tuning optimization cards (`"Đề xuất tự tối ưu 1 chạm"`) + inline/modal `HitlApprovalModal` (approve/reject & snapshot rollback) + `ArtifactPreviewPanel`, and 310px `RightInspectorPane` (MCP Apps & `tools_index.bin`/`routing_cache.bin` + `diagnoseToolRouting` + LLM Gateway route switcher & live token/cost telemetry + `"Learned Optimizations"` card with Approve/Dismiss, **Undo Last Optimization**, **Export Pack**, and **Import Pack** opening non-coder Export & Preview/Import modals).
 
 ### Binary & Database Artifact Paths (`DataPaths::from_root(<root>)`)
-- `<root>/tools_index.bin` — Bincode MCP tool index (`EAATIDX\0`, zero SQLite)
-- `<root>/routing_cache.bin` — Bincode semantic routing cache (`EAARTC\0\0`, zero SQLite)
+- `<root>/tools_index.bin` — Bincode MCP tool index (`EAATIDX\0`)
+- `<root>/routing_cache.bin` — Bincode semantic routing cache (`EAARTC\0\0`)
 - `<root>/tool_overrides.toml` — Optional default per-tool metadata override file auto-detected by `AgentRuntime::sync_tools_with_options` when `--overrides` and `apps.toml` `overrides` are omitted
 - `<root>/overrides_history/<epoch_ms_16>_<seq_06>/` — Chronological self-tuning rollback snapshots (`snapshot_meta.json` + prior `tool_overrides.toml`, `routing_cache.bin`, `tools_index.bin`) managed by `SelfTuningEngine`
-- `<root>/state.db` — SQLite WAL database (`jobs`, `job_steps`, `chat_logs`, `task_checkpoints`, `routing_proposals`, `knowledge_chunks`/`knowledge_fts`/`knowledge_embeddings`, etc.; zero tool-index tables/indexes)
+- `<root>/eaa_system.db` — SQLite WAL system database (`jobs`, `job_steps`, `approvals`, `snapshots`, `tasks`, `chat_sessions`, `chat_logs`, `task_checkpoints`, `routing_proposals`, `swarm_*`, `installed_apps`, `mcp_tools`, `tool_embeddings`; legacy `state.db` is auto-migrated with `.pre_split.bak` backup)
+- `<root>/eaa_knowledge.db` — SQLite WAL + `sqlite-vec` + FTS5 knowledge database (`workspaces`, `documents`, `document_chunks`, `chunks_fts`, `chunks_vec`, `indexing_queue`)
 - `<root>/scratch/<job_id>/` — Offloaded large tool payloads (`step_<n>.txt`) and context handoff checkpoints (`handoff_<n>.json`)
 - `<user-chosen>.eaa-opt` — Shareable deflate ZIP Optimization Pack (`manifest.json`, `tool_overrides.toml`, `routing_hints.json`) with SHA-256 payload digests and `embedder_fingerprint` metadata
 
@@ -243,25 +265,16 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
    - `agent_storage::normalize_absolute_path` uses `dunce::canonicalize` to avoid Windows `\\?\` verbatim path mismatches when validating scratch and workspace sandbox paths (`read_temp_slice` / `scratch__read_chunk` / `file__*`). Any new path checks on Windows must continue using `normalize_absolute_path` rather than raw `std::fs::canonicalize`.
 3. **Checkpoint Scope vs Dynamic `ToolRegistry` Filtering**:
    - `Harness::run_job` restores `active_session_tools_json` from `task_checkpoints` into `StickyToolTracker` only for tool names still present in the loaded `ToolRegistry` (`reg.index_of(t).is_some()`). If a tool is removed or renamed before `sync-tools`, stale names are skipped on resume rather than failing recovery.
-4. **Desktop UI (`apps/enterprise-desktop`) Integration & Headless WebView Coverage (Sessions 8–10)**:
-   - `apps/enterprise-desktop` now wires `AppState`, `"agent://stream"` (including `optimizationSuggested`), all 19 Session 8–10 Tauri v2 commands (`send_message`, `get_session_history`, `approve_destructive_action`, `rollback_snapshot`, `list_synced_tools`, `diagnose_tool_routing`, `inspect_mcp_processes`, `sync_mcp_tools`, `get_llm_gateway_status`, `switch_llm_route`, `list_task_checkpoints`, `resume_task_checkpoint`, `list_improvement_proposals`, `approve_improvement_proposal`, `reject_improvement_proposal`, `revert_last_improvement`, `export_optimization_pack`, `preview_optimization_pack`, `import_optimization_pack`), and the 3-pane React UI (`CopilotChat`, `HitlApprovalModal`, `ExecutionPlanTracker`, `RightInspectorPane` including Export/Import `.eaa-opt` modals). Note: live Tauri WebView runtime click-through was not launched in headless verification; coverage rests on `desktop_state_commands` integration tests + `tsc --noEmit && vite build`.
-5. **Debug vs `--release` Benchmark Timing (`eval-suite`)**:
-   - `routing_benchmarks::load_bincode_126_tools_under_5ms_after_warmup` exceeds its 5.0ms budget in unoptimized debug builds (measured `11.928ms` in Session 10 debug run), while passing cleanly in `--release` (`5/5` passed in `0.06s`).
-6. **Override Precedence, Relative Command Paths & Windows TOML Escaping**:
+4. **Debug vs `--release` Benchmark Timing (`eval-suite`)**:
+   - `routing_benchmarks::load_bincode_126_tools_under_5ms_after_warmup` can exceed its 5.0ms budget in unoptimized debug builds while passing cleanly in `--release`.
+5. **Override Precedence, Relative Command Paths & Windows TOML Escaping**:
    - `AgentRuntime::sync_tools_with_options` resolves overrides in precedence order: explicit `--overrides` (`overrides_path`) > `apps.toml` `overrides` field > `<data_dir>/tool_overrides.toml` (only if the file exists). When `servers_filter` is set with `apps_config_path = None` (partial-server merge), existing `append_description` suffixes are stripped before re-applying overrides to prevent duplicate concatenation.
    - `AppsSyncConfig::load_from_path` resolves relative `command` paths against `path.parent()` only when `command` contains `/`, `\`, or starts with `.` (leaving bare binary names like `mock-craft-mcp` on `PATH` untouched). On Windows, absolute paths inside TOML basic strings must be escaped (e.g. via `serde_json::to_string`) or use forward slashes.
-7. **Uncommitted Git Working Tree**:
-   - The workspace currently contains extensive uncommitted modifications and untracked files across Sessions 1–10 relative to `HEAD` (`700fc17`). Review and commit cleanly before starting new feature branches.
 
 ## [Next Session Prompt]
 
 ```text
-All Sessions 1–10 in D:\enterprise-ai-agent are complete and verified. For follow-up hardening or release prep:
-
-1. Read D:\enterprise-ai-agent\HANDOFF.md first.
-2. Review and commit the Sessions 1–10 changes cleanly from the working tree.
-3. Optional next steps:
-   - Run an interactive `npm run tauri dev` smoke pass to manually exercise the 3-pane UI, 1-click self-tuning cards, and `.eaa-opt` Export/Preview/Import dialogs inside a live WebView.
-   - Optionally package/verify `--features onnx-fastembed` builds and cross-embedder `.eaa-opt` pack imports (`CompatibleReembedRequired` re-embedding path in live desktop runtime).
-4. Keep zero `.unwrap()`/`.expect()` in Rust non-test code, zero `"tool"` substring in SQLite `sqlite_master`, and `LocalHashEmbedder` 384-dim defaults.
+Read D:\enterprise-ai-agent\HANDOFF.md first.
+Verify `cargo test --workspace` passes (with `$env:OLLAMA_API_KEY=""` for offline runs) and `npm run build` in `apps/enterprise-desktop` succeeds before making changes.
+Maintain Dual-DB isolation (`eaa_system.db` vs `eaa_knowledge.db`), zero `.unwrap()`/`.expect()` in non-test Rust code, atomic file writes/rollbacks, and `LocalHashEmbedder` 384-dim defaults.
 ```
