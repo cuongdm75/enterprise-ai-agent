@@ -33,6 +33,9 @@ impl ProviderKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
+        if crate::web_transport::WebProviderKind::parse(s).is_some() {
+            return Some(Self::WebAccount);
+        }
         match s.trim().to_ascii_lowercase().as_str() {
             "openai"
             | "openai_compatible"
@@ -46,17 +49,7 @@ impl ProviderKind {
             "ollama" => Some(Self::Ollama),
             "web_account"
             | "web-account"
-            | "web"
-            | "chatgpt_web"
-            | "chat_gpt_web"
-            | "chatgpt-web"
-            | "claude_web"
-            | "claude-web"
-            | "gemini_web"
-            | "gemini-web"
-            | "web/chatgpt-default"
-            | "web/claude-default"
-            | "web/gemini-default" => Some(Self::WebAccount),
+            | "web" => Some(Self::WebAccount),
             _ => None,
         }
     }
@@ -365,6 +358,15 @@ mod tests {
             ("local-bridge", ProviderKind::LocalBridge),
             ("bridge", ProviderKind::LocalBridge),
             ("ollama", ProviderKind::Ollama),
+            ("web_account", ProviderKind::WebAccount),
+            ("gemini_web", ProviderKind::WebAccount),
+            ("chatgpt_web", ProviderKind::WebAccount),
+            ("claude_web", ProviderKind::WebAccount),
+            ("web/gemini-default", ProviderKind::WebAccount),
+            ("web/gemini/4-neon", ProviderKind::WebAccount),
+            ("web/gemini/pro", ProviderKind::WebAccount),
+            ("web/chatgpt/gpt-5", ProviderKind::WebAccount),
+            ("web/claude/opus-4", ProviderKind::WebAccount),
         ];
         for (alias, expected) in cases {
             assert_eq!(ProviderKind::parse(alias), Some(expected), "alias={alias}");

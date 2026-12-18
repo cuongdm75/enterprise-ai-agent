@@ -1024,8 +1024,34 @@ impl TauriWebSessionTransport {
             .unwrap_or_else(|| provider.model_alias().to_string());
 
         if let Ok(mut guard) = self.model_cache[provider_index(provider)].lock() {
-            guard.selected_model = Some(selected_alias);
+            guard.selected_model = Some(selected_alias.clone());
         }
+
+        // Persist the selected variant to runtime config so gateway routing & subsequent
+        // restarts honor the chosen web model variant for this provider.
+        let _ = self.runtime.update_config(|c| {
+            let alias = provider.model_alias();
+            let provider_str = provider.as_str();
+            let is_primary_provider = c
+                .gateway
+                .primary_route
+                .as_deref()
+                .is_some_and(|p| WebProviderKind::parse(p) == Some(provider))
+                || WebProviderKind::parse(&c.llm.provider) == Some(provider)
+                || WebProviderKind::from_model_alias(&c.llm.model) == Some(provider);
+            if is_primary_provider {
+                c.llm.provider = provider_str.to_string();
+                c.llm.model = selected_alias.clone();
+            }
+            if let Some(route) = c.gateway.routes.iter_mut().find(|r| {
+                r.id.eq_ignore_ascii_case(alias)
+                    || WebProviderKind::parse(&r.provider) == Some(provider)
+                    || WebProviderKind::from_model_alias(&r.model) == Some(provider)
+            }) {
+                route.provider = provider_str.to_string();
+                route.model = selected_alias.clone();
+            }
+        });
 
         if let Some(ref target) = variant
             && let Some(win) = self
