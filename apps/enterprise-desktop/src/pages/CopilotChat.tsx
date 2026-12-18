@@ -300,6 +300,50 @@ export default function CopilotChat({
 
   // Live agent://stream state for the active session
   const [streamingThoughts, setStreamingThoughts] = useState<StreamingThought[]>([]);
+  const pendingThoughtDeltasRef = useRef<
+    Map<string, { messageIndex: number; role: string; delta: string; timestamp: string }>
+  >(new Map());
+  const thoughtRafRef = useRef<number | null>(null);
+
+  const clearPendingThoughtDeltas = useCallback(() => {
+    if (thoughtRafRef.current !== null) {
+      cancelAnimationFrame(thoughtRafRef.current);
+      thoughtRafRef.current = null;
+    }
+    pendingThoughtDeltasRef.current.clear();
+  }, []);
+
+  const flushPendingThoughtDeltas = useCallback(() => {
+    thoughtRafRef.current = null;
+    const pending = pendingThoughtDeltasRef.current;
+    if (pending.size === 0) return;
+    const batch = Array.from(pending.entries());
+    pending.clear();
+    setStreamingThoughts((prev) => {
+      let next = prev;
+      for (const [key, entry] of batch) {
+        const idx = next.findIndex((t) => t.key === key);
+        if (idx >= 0) {
+          if (next === prev) next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            content: next[idx].content + entry.delta,
+            timestamp: entry.timestamp,
+          };
+        } else {
+          if (next === prev) next = [...prev];
+          next.push({
+            key,
+            messageIndex: entry.messageIndex,
+            role: entry.role,
+            content: entry.delta,
+            timestamp: entry.timestamp,
+          });
+        }
+      }
+      return next;
+    });
+  }, []);
   const [streamPlan, setStreamPlan] = useState<ExecutionPlan | null>(null);
   const [streamStepIndex, setStreamStepIndex] = useState<number>(0);
   const [streamActiveTools, setStreamActiveTools] = useState<string[]>([]);
@@ -699,28 +743,21 @@ export default function CopilotChat({
           }
           lastStreamDeltaAtRef.current = Date.now();
           const key = `${payload.messageIndex}:${payload.role}`;
-          setStreamingThoughts((prev) => {
-            const idx = prev.findIndex((t) => t.key === key);
-            if (idx >= 0) {
-              const copy = [...prev];
-              copy[idx] = {
-                ...copy[idx],
-                content: copy[idx].content + payload.delta,
-                timestamp: payload.timestamp,
-              };
-              return copy;
-            }
-            return [
-              ...prev,
-              {
-                key,
-                messageIndex: payload.messageIndex,
-                role: payload.role,
-                content: payload.delta,
-                timestamp: payload.timestamp,
-              },
-            ];
-          });
+          const existing = pendingThoughtDeltasRef.current.get(key);
+          if (existing) {
+            existing.delta += payload.delta;
+            existing.timestamp = payload.timestamp;
+          } else {
+            pendingThoughtDeltasRef.current.set(key, {
+              messageIndex: payload.messageIndex,
+              role: payload.role,
+              delta: payload.delta,
+              timestamp: payload.timestamp,
+            });
+          }
+          if (thoughtRafRef.current === null) {
+            thoughtRafRef.current = requestAnimationFrame(flushPendingThoughtDeltas);
+          }
           break;
         }
         case "thought": {
@@ -728,6 +765,7 @@ export default function CopilotChat({
             break;
           }
           const key = `${payload.messageIndex}:${payload.role}`;
+          pendingThoughtDeltasRef.current.delete(key);
           setStreamingThoughts((prev) => {
             const idx = prev.findIndex((t) => t.key === key);
             const item: StreamingThought = {
@@ -850,6 +888,7 @@ export default function CopilotChat({
               : prev,
           );
           if (!RUNNING_STATUSES.has(payload.status)) {
+            clearPendingThoughtDeltas();
             setStreamingThoughts([]);
             lastStreamDeltaAtRef.current = 0;
           }
@@ -860,6 +899,7 @@ export default function CopilotChat({
     });
 
     return () => {
+      clearPendingThoughtDeltas();
       void unlistenJobPromise.then((u) => u());
       void unlistenSwarmPromise.then((u) => u());
       void unlistenSkillProposalsPromise.then((u) => u());
@@ -872,7 +912,15 @@ export default function CopilotChat({
       void unlistenWebStatusPromise.then((u) => u());
       void unlistenWebAttentionPromise.then((u) => u());
     };
-  }, [loadCheckpoints, loadConversations, loadSession, loadSwarmById, refreshAfterJobUpdate]);
+  }, [
+    clearPendingThoughtDeltas,
+    flushPendingThoughtDeltas,
+    loadCheckpoints,
+    loadConversations,
+    loadSession,
+    loadSwarmById,
+    refreshAfterJobUpdate,
+  ]);
 
   const isRunning = Boolean(
     detail && detail.job.id === activeConversationId && RUNNING_STATUSES.has(detail.job.status),
@@ -886,6 +934,7 @@ export default function CopilotChat({
     }
     setError(null);
     setStreamError(null);
+    clearPendingThoughtDeltas();
     setStreamingThoughts([]);
     lastStreamDeltaAtRef.current = 0;
     setLiveToolCalls([]);

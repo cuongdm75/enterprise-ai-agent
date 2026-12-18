@@ -31,6 +31,7 @@
     sendButtonSelectors: ["button[data-testid='send-button']", "button[aria-label*='Send']"],
     newChatSelectors: ["a[data-testid='create-new-chat-button']", "a[href='/']"],
     fileInputSelectors: ["input[type='file']"],
+    supportsFileUpload: true,
     captchaSelectors: ["iframe[src*='challenges.cloudflare.com']", "#cf-turnstile", ".cf-turnstile"],
     loginDomSelectors: [],
     loginUrlPatterns: ["/login", "accounts.google.com"],
@@ -61,7 +62,9 @@
 
   const state = {
     activeRequestId: null,
-    lastCumulativeText: "",
+    streamBoundRequestId: null,
+    activeReader: null,
+    activeReaderRequestId: null,
     lastReportedStatus: null,
     streamCompletedForRequest: false,
     hasSentMessageInTab: false,
@@ -71,6 +74,33 @@
     flushTimer: null,
     ipcChain: Promise.resolve(),
   };
+
+  function abortRequest(requestId) {
+    const reqId = requestId ? String(requestId) : null;
+    if (reqId && state.activeRequestId && state.activeRequestId !== reqId) {
+      return false;
+    }
+    if (state.flushTimer) {
+      clearTimeout(state.flushTimer);
+      state.flushTimer = null;
+    }
+    state.pendingDelta = "";
+    if (state.activeReader && (!reqId || state.activeReaderRequestId === reqId)) {
+      const readerToCancel = state.activeReader;
+      state.activeReader = null;
+      state.activeReaderRequestId = null;
+      try {
+        readerToCancel.cancel().catch(() => {});
+      } catch (_) {}
+    }
+    if (!reqId || state.activeRequestId === reqId) {
+      state.activeRequestId = null;
+    }
+    if (!reqId || state.streamBoundRequestId === reqId) {
+      state.streamBoundRequestId = null;
+    }
+    return true;
+  }
 
   function enqueueInvokeChunk(requestId, delta, isDone, error) {
     const payload = {
@@ -98,6 +128,10 @@
   function emitChunk(requestId, delta, isDone, error) {
     if (!requestId) return;
     const reqId = String(requestId);
+    // Ignore stale chunks from an already-superseded or aborted request
+    if (state.activeRequestId !== reqId && !isDone && !error) {
+      return;
+    }
     if (delta) {
       state.pendingDelta += delta;
     }
@@ -106,19 +140,29 @@
       if (state.activeRequestId === reqId) {
         state.activeRequestId = null;
       }
+      if (state.streamBoundRequestId === reqId) {
+        state.streamBoundRequestId = null;
+      }
       return;
     }
-    // Flush the first non-empty token immediately for minimum TTFT
+    // Adaptive batching: flush first non-empty token immediately for minimum TTFT,
+    // then flush when >= 256 chars accumulate or after a 40ms tick.
     if (!state.hasEmittedFirstDelta && state.pendingDelta) {
       state.hasEmittedFirstDelta = true;
+      flushChunkBuffer(reqId, false, null);
+      return;
+    }
+    if (state.pendingDelta.length >= 256) {
       flushChunkBuffer(reqId, false, null);
       return;
     }
     if (!state.flushTimer) {
       state.flushTimer = setTimeout(() => {
         state.flushTimer = null;
-        flushChunkBuffer(reqId, false, null);
-      }, 16);
+        if (state.activeRequestId === reqId) {
+          flushChunkBuffer(reqId, false, null);
+        }
+      }, 40);
     }
   }
 
@@ -141,12 +185,12 @@
     return patterns.some((p) => p && urlStr.includes(p));
   }
 
-  function computeCumulativeDelta(fullText) {
+  function computeCumulativeDelta(fullText, streamCtx) {
     if (typeof fullText !== "string" || !fullText) return "";
-    const prev = state.lastCumulativeText || "";
+    const prev = (streamCtx && streamCtx.lastCumulativeText) || "";
     if (fullText === prev) return "";
     if (!prev) {
-      state.lastCumulativeText = fullText;
+      if (streamCtx) streamCtx.lastCumulativeText = fullText;
       return fullText;
     }
     if (fullText.length < prev.length && prev.startsWith(fullText)) {
@@ -154,7 +198,7 @@
     }
     if (fullText.startsWith(prev)) {
       const delta = fullText.slice(prev.length);
-      state.lastCumulativeText = fullText;
+      if (streamCtx) streamCtx.lastCumulativeText = fullText;
       return delta;
     }
     // Find longest common prefix in case of minor formatting normalization
@@ -164,26 +208,58 @@
       i++;
     }
     const delta = fullText.slice(i);
-    state.lastCumulativeText = fullText;
+    if (streamCtx) streamCtx.lastCumulativeText = fullText;
     return delta;
   }
 
-  function parseChatGptPayload(rawJson) {
+  function isChatGptContentPointer(pointer) {
+    if (typeof pointer !== "string" || !pointer) return true;
+    return pointer === "/message/content/parts/0" || /^\/message\/content\/parts\/\d+$/.test(pointer);
+  }
+
+  function parseChatGptPayload(rawJson, streamCtx) {
     try {
       const data = JSON.parse(rawJson);
-      // Newer ChatGPT delta patch format: { o: "append", v: "text" } or { v: "text" }
+      if (typeof data.p === "string" && streamCtx) {
+        streamCtx.lastChatGptPointer = data.p;
+      }
+      const effectivePointer =
+        typeof data.p === "string"
+          ? data.p
+          : streamCtx
+            ? streamCtx.lastChatGptPointer
+            : "";
+
+      // Newer ChatGPT delta patch format: { o: "append", p: "/message/content/parts/0", v: "text" } or { v: "text" }
       if (typeof data.v === "string" && (!data.o || data.o === "append")) {
-        return { delta: data.v, done: false };
+        if (effectivePointer === "/message/status" && data.v === "finished_successfully") {
+          return { delta: "", done: true };
+        }
+        if (isChatGptContentPointer(effectivePointer)) {
+          return { delta: data.v, done: false };
+        }
+        return { delta: "", done: false };
       }
       if (Array.isArray(data.v)) {
         let combined = "";
+        let done = false;
         for (const patch of data.v) {
-          if (patch && typeof patch.v === "string" && (!patch.o || patch.o === "append")) {
+          if (!patch) continue;
+          const patchPtr = typeof patch.p === "string" ? patch.p : effectivePointer;
+          if (patchPtr === "/message/status" && patch.v === "finished_successfully") {
+            done = true;
+            continue;
+          }
+          if (
+            typeof patch.v === "string" &&
+            (!patch.o || patch.o === "append") &&
+            isChatGptContentPointer(patchPtr)
+          ) {
             combined += patch.v;
           }
         }
-        if (combined) {
-          return { delta: combined, done: false };
+        if (combined || done) {
+          return { delta: combined, done };
         }
       }
       // Classic ChatGPT SSE format: { message: { author: { role: "assistant" }, content: { parts: [...] }, status: "..." } }
@@ -191,7 +267,7 @@
       if (msg && msg.author && msg.author.role === "assistant") {
         const parts = msg.content && Array.isArray(msg.content.parts) ? msg.content.parts : null;
         if (parts && parts.length > 0 && typeof parts[0] === "string") {
-          const delta = computeCumulativeDelta(parts[0]);
+          const delta = computeCumulativeDelta(parts[0], streamCtx);
           const done = msg.status === "finished_successfully";
           return { delta, done };
         }
@@ -256,6 +332,10 @@
   async function consumeClonedStream(response, requestId) {
     const adapter = getAdapter();
     const status = response.status;
+    const streamCtx = {
+      lastCumulativeText: "",
+      lastChatGptPointer: "",
+    };
 
     if (status === 429) {
       emitChunk(requestId, "", true, "RATE_LIMITED: HTTP 429");
@@ -272,76 +352,114 @@
     }
 
     const reader = response.body.getReader();
+    state.activeReader = reader;
+    state.activeReaderRequestId = requestId;
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let finished = false;
 
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+
+      if (adapter.streamFormat === "gemini_batch") {
+        if (line === ")]}'" || /^\d+$/.test(line)) return;
+        const fullText = extractGeminiTextFromEnvelope(line);
+        if (fullText !== null) {
+          const delta = computeCumulativeDelta(fullText, streamCtx);
+          if (delta) {
+            emitChunk(requestId, delta, false, null);
+          }
+        }
+        return;
+      }
+
+      // SSE formats (ChatGPT & Claude)
+      if (!line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (!payload) return;
+
+      if (payload === "[DONE]") {
+        finished = true;
+        emitChunk(requestId, "", true, null);
+        return;
+      }
+
+      const parsed =
+        adapter.streamFormat === "claude_sse"
+          ? parseClaudePayload(payload)
+          : parseChatGptPayload(payload, streamCtx);
+
+      if (parsed.error) {
+        finished = true;
+        emitChunk(requestId, "", true, parsed.error);
+        return;
+      }
+      if (parsed.delta) {
+        emitChunk(requestId, parsed.delta, false, null);
+      }
+      if (parsed.done) {
+        finished = true;
+        emitChunk(requestId, "", true, null);
+      }
+    };
+
     try {
       while (true) {
+        if (state.activeRequestId !== requestId) {
+          finished = true;
+          try {
+            await reader.cancel();
+          } catch (_) {}
+          break;
+        }
         const { value, done } = await reader.read();
         if (done) break;
+        if (state.activeRequestId !== requestId) {
+          finished = true;
+          try {
+            await reader.cancel();
+          } catch (_) {}
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
 
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || "";
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line) continue;
-
-          if (adapter.streamFormat === "gemini_batch") {
-            if (line === ")]}'" || /^\d+$/.test(line)) continue;
-            const fullText = extractGeminiTextFromEnvelope(line);
-            if (fullText !== null) {
-              const delta = computeCumulativeDelta(fullText);
-              if (delta) {
-                emitChunk(requestId, delta, false, null);
-              }
-            }
-            continue;
-          }
-
-          // SSE formats (ChatGPT & Claude)
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (!payload) continue;
-
-          if (payload === "[DONE]") {
-            finished = true;
-            emitChunk(requestId, "", true, null);
-            break;
-          }
-
-          const parsed =
-            adapter.streamFormat === "claude_sse"
-              ? parseClaudePayload(payload)
-              : parseChatGptPayload(payload);
-
-          if (parsed.error) {
-            finished = true;
-            emitChunk(requestId, "", true, parsed.error);
-            break;
-          }
-          if (parsed.delta) {
-            emitChunk(requestId, parsed.delta, false, null);
-          }
-          if (parsed.done) {
-            finished = true;
-            emitChunk(requestId, "", true, null);
-            break;
-          }
+          processLine(rawLine);
+          if (finished) break;
         }
         if (finished) break;
       }
 
-      if (!finished) {
+      // Flush remaining UTF-8 bytes and any trailing line lacking a final newline
+      if (!finished && state.activeRequestId === requestId) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rawLine of buffer.split(/\r?\n/)) {
+            processLine(rawLine);
+            if (finished) break;
+          }
+        }
+      }
+
+      if (!finished && state.activeRequestId === requestId) {
         emitChunk(requestId, "", true, null);
       }
     } catch (err) {
-      if (!finished) {
+      if (!finished && state.activeRequestId === requestId) {
         emitChunk(requestId, "", true, "STREAM_ERROR: " + (err && err.message ? err.message : String(err)));
       }
     } finally {
+      if (state.activeReader === reader) {
+        state.activeReader = null;
+        state.activeReaderRequestId = null;
+      }
+      if (state.streamBoundRequestId === requestId) {
+        state.streamBoundRequestId = null;
+      }
       state.streamCompletedForRequest = true;
     }
   }
@@ -358,19 +476,38 @@
       } catch (_) {}
 
       const reqId = state.activeRequestId;
-      if (!reqId || !matchesStreamUrl(urlStr)) {
+      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr)) {
         return originalFetch(input, init);
       }
+      state.streamBoundRequestId = reqId;
 
-      return originalFetch(input, init).then((response) => {
-        try {
-          const cloned = response.clone();
-          consumeClonedStream(cloned, reqId);
-        } catch (err) {
-          emitChunk(reqId, "", true, "CLONE_ERROR: " + String(err));
-        }
-        return response;
-      });
+      return originalFetch(input, init)
+        .then((response) => {
+          try {
+            const cloned = response.clone();
+            consumeClonedStream(cloned, reqId);
+          } catch (err) {
+            if (state.streamBoundRequestId === reqId) {
+              state.streamBoundRequestId = null;
+            }
+            emitChunk(reqId, "", true, "CLONE_ERROR: " + String(err));
+          }
+          return response;
+        })
+        .catch((err) => {
+          if (state.streamBoundRequestId === reqId) {
+            state.streamBoundRequestId = null;
+          }
+          if (state.activeRequestId === reqId) {
+            emitChunk(
+              reqId,
+              "",
+              true,
+              "FETCH_ERROR: " + (err && err.message ? err.message : String(err))
+            );
+          }
+          throw err;
+        });
     };
   }
 
@@ -551,21 +688,36 @@
   }
 
   async function selectModel(targetModel) {
+    const adapter = getAdapter();
+    const emitSelected = (activeLabel, models) => {
+      emitBridgeEvent(
+        "model_selected",
+        JSON.stringify({
+          activeModel: activeLabel || readCurrentModelLabel(adapter),
+          models: Array.isArray(models) ? models : [],
+        })
+      );
+    };
     const raw = String(targetModel || "").trim();
     if (!raw || raw.toLowerCase() === "default") {
+      emitSelected(null, []);
       return true;
     }
-    const adapter = getAdapter();
     const patterns = patternsForTargetModel(raw, adapter);
-    if (patterns.length === 0) return true;
+    if (patterns.length === 0) {
+      emitSelected(null, []);
+      return true;
+    }
 
     const currentLabel = readCurrentModelLabel(adapter);
     if (currentLabel && scoreModelCandidate(currentLabel, patterns) >= 70) {
+      emitSelected(currentLabel, []);
       return true;
     }
 
     const picker = queryFirst(adapter.modelPickerSelectors);
     if (!picker || !isVisible(picker)) {
+      emitSelected(currentLabel, []);
       return false;
     }
 
@@ -583,6 +735,7 @@
         document.dispatchEvent(
           new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
         );
+        emitSelected(currentLabel, []);
         return false;
       }
 
@@ -608,16 +761,13 @@
         );
         const afterLabel = readCurrentModelLabel(adapter) || bestOpt.label;
         state.lastDiscoveredActiveModel = afterLabel;
-        emitBridgeEvent(
-          "models_discovered",
-          JSON.stringify({
-            activeModel: afterLabel,
-            models: options.map((o) => ({
-              id: slugifyModelLabel(o.label),
-              label: o.label,
-              isActive: o === bestOpt,
-            })),
-          })
+        emitSelected(
+          afterLabel,
+          options.map((o) => ({
+            id: slugifyModelLabel(o.label),
+            label: o.label,
+            isActive: o === bestOpt,
+          }))
         );
         return true;
       }
@@ -625,8 +775,10 @@
       document.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
       );
+      emitSelected(currentLabel, []);
       return false;
     } catch (_) {
+      emitSelected(currentLabel, []);
       return false;
     }
   }
@@ -696,18 +848,39 @@
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     } else {
-      // ContentEditable (ProseMirror / Quill / ChatGPT div#prompt-textarea)
+      // ContentEditable (ProseMirror / Quill / ChatGPT div#prompt-textarea):
+      // Prefer a single atomic ClipboardEvent("paste") with DataTransfer to avoid
+      // O(N^2) layout/undo overhead of execCommand("insertText") on large prompts.
       el.textContent = "";
+      let inserted = false;
       try {
-        document.execCommand("selectAll", false, null);
-        document.execCommand("insertText", false, text);
-      } catch (_) {
-        el.textContent = text;
+        const dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        const pasteEvent = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        el.dispatchEvent(pasteEvent);
+        if (el.textContent && el.textContent.trim().length > 0) {
+          inserted = true;
+        }
+      } catch (_) {}
+
+      if (!inserted) {
+        try {
+          document.execCommand("selectAll", false, null);
+          document.execCommand("insertText", false, text);
+          if (el.textContent && el.textContent.trim().length > 0) {
+            inserted = true;
+          }
+        } catch (_) {}
       }
-      if (!el.textContent || el.textContent.trim().length === 0) {
+
+      if (!inserted) {
         el.textContent = text;
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
       }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
     }
   }
 
@@ -716,33 +889,34 @@
     const dt = new DataTransfer();
     dt.items.add(file);
 
-    // Try dedicated file input first
+    // Dispatch ONLY a single primary upload mechanism to avoid duplicate attachments:
+    // dedicated file input if present, otherwise a single paste event onto the editor.
+    let dispatched = false;
     const fileInput = queryFirst(adapter.fileInputSelectors);
     if (fileInput) {
       try {
         fileInput.files = dt.files;
         fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        dispatched = true;
       } catch (_) {}
     }
 
-    // Also dispatch paste and drop events onto the chat input for editors that listen to Clipboard/DnD
-    try {
-      const pasteEvent = new ClipboardEvent("paste", {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt,
-      });
-      inputEl.dispatchEvent(pasteEvent);
-    } catch (_) {}
+    if (!dispatched) {
+      try {
+        const pasteEvent = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        inputEl.dispatchEvent(pasteEvent);
+        dispatched = true;
+      } catch (_) {}
+    }
 
-    try {
-      const dropEvent = new DragEvent("drop", {
-        bubbles: true,
-        cancelable: true,
-        dataTransfer: dt,
-      });
-      inputEl.dispatchEvent(dropEvent);
-    } catch (_) {}
+    if (!dispatched) {
+      setInputText(inputEl, promptText);
+      return;
+    }
 
     const attached = await waitForCondition(
       () => {
@@ -773,7 +947,7 @@
         "Please read the attached context.txt file and respond strictly following all instructions inside it."
       );
     } else {
-      // Fallback: if the web UI did not accept programmatic file upload (common on Gemini Web),
+      // Fallback: if the web UI did not accept programmatic file upload,
       // inject the full prompt inline so skill & tool instructions are never silently dropped.
       setInputText(inputEl, promptText);
     }
@@ -781,13 +955,11 @@
 
   async function sendPrompt(requestId, promptText, isNewChat, targetModel) {
     const adapter = getAdapter();
-    if (state.flushTimer) {
-      clearTimeout(state.flushTimer);
-      state.flushTimer = null;
-    }
+    // Abort any stale reader from a previous request before starting a new one
+    abortRequest(null);
     state.pendingDelta = "";
     state.activeRequestId = String(requestId);
-    state.lastCumulativeText = "";
+    state.streamBoundRequestId = null;
     state.streamCompletedForRequest = false;
     state.hasEmittedFirstDelta = false;
 
@@ -840,7 +1012,10 @@
       }
 
       const maxInline = Number(adapter.maxInlineChars || 32000);
-      if (typeof promptText === "string" && promptText.length > maxInline) {
+      const supportsUpload =
+        adapter.supportsFileUpload !== false &&
+        adapter.provider !== "gemini_web";
+      if (supportsUpload && typeof promptText === "string" && promptText.length > maxInline) {
         await attachContextFile(inputEl, promptText, adapter);
       } else {
         setInputText(inputEl, String(promptText || ""));
@@ -984,11 +1159,12 @@
 
   window.__EAA_BRIDGE__ = {
     sendPrompt,
+    abortRequest,
     detectPageState,
     discoverModels,
     selectModel,
     getActiveModel: () => readCurrentModelLabel(getAdapter()),
-    version: "1.1.0",
+    version: "1.2.0",
   };
   } catch (err) {
     console.warn("[EAA Bridge] initialization error:", err);

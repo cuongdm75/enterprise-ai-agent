@@ -2872,39 +2872,54 @@ pub async fn approve_destructive_action(
 }
 
 #[tauri::command]
-pub fn rollback_snapshot(
+pub async fn rollback_snapshot(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     job_id: String,
     reject_pending: Option<bool>,
     note: Option<String>,
 ) -> Result<RollbackSnapshotResponse, String> {
-    rollback_snapshot_impl(
-        state.inner().as_ref(),
-        Some(&app),
-        job_id,
-        reject_pending,
-        note,
-    )
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        rollback_snapshot_impl(
+            state_arc.as_ref(),
+            Some(&app),
+            job_id,
+            reject_pending,
+            note,
+        )
+    })
+    .await
+    .map_err(|e| format!("rollback_snapshot join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_synced_tools(
+pub async fn list_synced_tools(
     state: State<'_, SharedAppState>,
     domain_filter: Option<String>,
     query: Option<String>,
 ) -> Result<SyncedToolsInventoryDto, String> {
-    list_synced_tools_impl(state.inner().as_ref(), domain_filter, query)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        list_synced_tools_impl(state_arc.as_ref(), domain_filter, query)
+    })
+    .await
+    .map_err(|e| format!("list_synced_tools join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn diagnose_tool_routing(
+pub async fn diagnose_tool_routing(
     state: State<'_, SharedAppState>,
     prompt: String,
     top_k: Option<usize>,
     domain: Option<String>,
 ) -> Result<RoutingDiagnosticDto, String> {
-    diagnose_tool_routing_impl(state.inner().as_ref(), prompt, top_k, domain)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        diagnose_tool_routing_impl(state_arc.as_ref(), prompt, top_k, domain)
+    })
+    .await
+    .map_err(|e| format!("diagnose_tool_routing join error: {e}"))?
 }
 
 #[tauri::command]
@@ -2933,27 +2948,38 @@ pub async fn sync_mcp_tools(
 }
 
 #[tauri::command]
-pub fn get_llm_gateway_status(
+pub async fn get_llm_gateway_status(
     state: State<'_, SharedAppState>,
 ) -> Result<LlmGatewayStatusDto, String> {
-    get_llm_gateway_status_impl(state.inner().as_ref())
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || get_llm_gateway_status_impl(state_arc.as_ref()))
+        .await
+        .map_err(|e| format!("get_llm_gateway_status join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn switch_llm_route(
+pub async fn switch_llm_route(
     state: State<'_, SharedAppState>,
     route_id_or_provider: String,
     model: Option<String>,
 ) -> Result<LlmGatewayStatusDto, String> {
-    switch_llm_route_impl(state.inner().as_ref(), route_id_or_provider, model)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        switch_llm_route_impl(state_arc.as_ref(), route_id_or_provider, model)
+    })
+    .await
+    .map_err(|e| format!("switch_llm_route join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_task_checkpoints(
+pub async fn list_task_checkpoints(
     state: State<'_, SharedAppState>,
     task_id: Option<String>,
 ) -> Result<Vec<TaskCheckpointDto>, String> {
-    list_task_checkpoints_impl(state.inner().as_ref(), task_id)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || list_task_checkpoints_impl(state_arc.as_ref(), task_id))
+        .await
+        .map_err(|e| format!("list_task_checkpoints join error: {e}"))?
 }
 
 #[tauri::command]
@@ -2966,40 +2992,58 @@ pub async fn resume_task_checkpoint(
 }
 
 #[tauri::command]
-pub fn list_improvement_proposals(
+pub async fn list_improvement_proposals(
     state: State<'_, SharedAppState>,
     status: Option<String>,
 ) -> Result<ImprovementProposalsListDto, String> {
-    list_improvement_proposals_impl(state.inner().as_ref(), status)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || list_improvement_proposals_impl(state_arc.as_ref(), status))
+        .await
+        .map_err(|e| format!("list_improvement_proposals join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn approve_improvement_proposal(
+pub async fn approve_improvement_proposal(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     proposal_id: String,
 ) -> Result<ApplyImprovementReportDto, String> {
-    approve_improvement_proposal_impl(state.inner().as_ref(), Some(&app), proposal_id)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        approve_improvement_proposal_impl(state_arc.as_ref(), Some(&app), proposal_id)
+    })
+    .await
+    .map_err(|e| format!("approve_improvement_proposal join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn reject_improvement_proposal(
+pub async fn reject_improvement_proposal(
     state: State<'_, SharedAppState>,
     proposal_id: String,
 ) -> Result<ImprovementProposalDto, String> {
-    reject_improvement_proposal_impl(state.inner().as_ref(), proposal_id)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        reject_improvement_proposal_impl(state_arc.as_ref(), proposal_id)
+    })
+    .await
+    .map_err(|e| format!("reject_improvement_proposal join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn revert_last_improvement(
+pub async fn revert_last_improvement(
     app: AppHandle,
     state: State<'_, SharedAppState>,
 ) -> Result<RevertImprovementReportDto, String> {
-    revert_last_improvement_impl(state.inner().as_ref(), Some(&app))
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        revert_last_improvement_impl(state_arc.as_ref(), Some(&app))
+    })
+    .await
+    .map_err(|e| format!("revert_last_improvement join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn export_optimization_pack(
+pub async fn export_optimization_pack(
     state: State<'_, SharedAppState>,
     output_path: String,
     name: Option<String>,
@@ -3007,33 +3051,48 @@ pub fn export_optimization_pack(
     author: Option<String>,
     include_routing_hints: Option<bool>,
 ) -> Result<ExportOptimizationPackDto, String> {
-    export_optimization_pack_impl(
-        state.inner().as_ref(),
-        output_path,
-        name,
-        description,
-        author,
-        include_routing_hints,
-    )
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        export_optimization_pack_impl(
+            state_arc.as_ref(),
+            output_path,
+            name,
+            description,
+            author,
+            include_routing_hints,
+        )
+    })
+    .await
+    .map_err(|e| format!("export_optimization_pack join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn preview_optimization_pack(
+pub async fn preview_optimization_pack(
     state: State<'_, SharedAppState>,
     pack_path: String,
     merge_mode: Option<String>,
 ) -> Result<PreviewOptimizationPackDto, String> {
-    preview_optimization_pack_impl(state.inner().as_ref(), pack_path, merge_mode)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        preview_optimization_pack_impl(state_arc.as_ref(), pack_path, merge_mode)
+    })
+    .await
+    .map_err(|e| format!("preview_optimization_pack join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn import_optimization_pack(
+pub async fn import_optimization_pack(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     pack_path: String,
     merge_mode: Option<String>,
 ) -> Result<ImportOptimizationPackDto, String> {
-    import_optimization_pack_impl(state.inner().as_ref(), Some(&app), pack_path, merge_mode)
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        import_optimization_pack_impl(state_arc.as_ref(), Some(&app), pack_path, merge_mode)
+    })
+    .await
+    .map_err(|e| format!("import_optimization_pack join error: {e}"))?
 }
 
 #[cfg(test)]

@@ -321,17 +321,25 @@ pub async fn research_deep_research(
 
 /// Lists configured web search providers without returning plaintext API keys.
 #[tauri::command]
-pub fn research_list_providers(rt: State<'_, AppRuntime>) -> Result<Vec<ResearchProviderDto>, String> {
-    rt.list_research_providers().map_err(err_str)
+pub async fn research_list_providers(
+    rt: State<'_, AppRuntime>,
+) -> Result<Vec<ResearchProviderDto>, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.list_research_providers().map_err(err_str))
+        .await
+        .map_err(|e| format!("research_list_providers join error: {e}"))?
 }
 
 /// Updates a web search provider configuration and optional Keychain API key.
 #[tauri::command]
-pub fn research_save_provider(
+pub async fn research_save_provider(
     rt: State<'_, AppRuntime>,
     input: SaveResearchProviderInput,
 ) -> Result<ResearchProviderDto, String> {
-    rt.save_research_provider(input).map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.save_research_provider(input).map_err(err_str))
+        .await
+        .map_err(|e| format!("research_save_provider join error: {e}"))?
 }
 
 #[cfg(test)]

@@ -248,9 +248,8 @@ new_chat_selectors = [
   "a[aria-label*='New chat']",
   "a[href='/app']",
 ]
-file_input_selectors = [
-  "input[type='file']",
-]
+file_input_selectors = []
+supports_file_upload = false
 captcha_selectors = [
   "iframe[src*='recaptcha']",
   "#captcha-form",
