@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 
 use crate::embedding::{DEFAULT_EMBEDDING_BATCH_SIZE, l2_normalize};
 use crate::normalize::{
-    MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size, compact_json_schema,
+    MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size_bytes, compact_json_schema,
     detect_image_media_type, extract_inline_tool_calls, is_local_url, normalize_tool_arguments,
     uses_max_completion_tokens,
 };
 use crate::providers::{
     DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
     emit_normalized_fallback_events, resolve_effective_max_output_tokens, resolve_effective_model,
-    send_request_with_retry, shared_http_client_for_url,
+    send_request_with_retry, shared_http_client_for_url, streaming_request_timeout,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
@@ -152,7 +152,7 @@ impl GatewayBackend for OpenAiGatewayProvider {
             opts.temperature,
             false,
         );
-        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let resp = send_request_with_retry(
             self.client,
@@ -160,7 +160,7 @@ impl GatewayBackend for OpenAiGatewayProvider {
             &url,
             &headers,
             &body_bytes,
-            self.timeout,
+            Some(self.timeout),
             &self.retry,
         )
         .await?;
@@ -181,7 +181,7 @@ impl GatewayBackend for OpenAiGatewayProvider {
             opts,
             model,
         ));
-        let payload = build_openai_payload(
+        let mut payload = build_openai_payload(
             model,
             &req.messages,
             &req.tools,
@@ -189,18 +189,51 @@ impl GatewayBackend for OpenAiGatewayProvider {
             opts.temperature,
             true,
         );
-        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let sent_stream_options = supports_stream_options(&self.base_url);
+        if !sent_stream_options
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.remove("stream_options");
+        }
+        let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
-        let resp = send_request_with_retry(
+        let stream_timeout = streaming_request_timeout(self.timeout);
+        let resp = match send_request_with_retry(
             self.client,
             &self.id,
             &url,
             &headers,
             &body_bytes,
-            self.timeout,
+            stream_timeout,
             &self.retry,
         )
-        .await?;
+        .await
+        {
+            Ok(r) => r,
+            Err(GatewayError::Api {
+                status: 400,
+                ref body,
+                ..
+            }) if sent_stream_options
+                && body.to_ascii_lowercase().contains("stream_options") =>
+            {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("stream_options");
+                }
+                let retry_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                send_request_with_retry(
+                    self.client,
+                    &self.id,
+                    &url,
+                    &headers,
+                    &retry_bytes,
+                    stream_timeout,
+                    &self.retry,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
         consume_openai_stream_response(resp, model, on_event).await
     }
 
@@ -241,14 +274,14 @@ impl GatewayBackend for OpenAiGatewayProvider {
                 let model_owned = Arc::clone(&model_owned);
                 async move {
                     let payload = build_openai_embeddings_payload(&model_owned, &chunk, dimensions);
-                    let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                    let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                     let resp = send_request_with_retry(
                         client,
                         &provider_id,
                         &url,
                         &headers,
                         &body_bytes,
-                        timeout,
+                        Some(timeout),
                         &retry,
                     )
                     .await?;
@@ -401,6 +434,69 @@ pub(crate) async fn consume_openai_stream_response(
     Ok(state.finalize(on_event.as_ref()))
 }
 
+pub(crate) fn supports_stream_options(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "api.openai.com"
+            | "openrouter.ai"
+            | "api.deepseek.com"
+            | "api.groq.com"
+            | "api.together.xyz"
+            | "api.fireworks.ai"
+            | "api.x.ai"
+            | "api.mistral.ai"
+            | "api.perplexity.ai"
+            | "generativelanguage.googleapis.com"
+            | "localhost"
+            | "127.0.0.1"
+            | "::1"
+            | "[::1]"
+    ) || h.ends_with(".openai.com")
+}
+
+fn compute_openai_prompt_cache_key(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> Option<String> {
+    let has_system = messages
+        .iter()
+        .any(|m| m.role == MessageRole::System && !m.content.trim().is_empty());
+    if !has_system && tools.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(model.trim().as_bytes());
+    hasher.update(b"\x1f");
+    for m in messages {
+        if m.role == MessageRole::System && !m.content.trim().is_empty() {
+            hasher.update(m.content.as_bytes());
+            hasher.update(b"\x1e");
+        }
+    }
+    hasher.update(b"\x1d");
+    for t in tools {
+        hasher.update(t.name.as_bytes());
+        hasher.update(b"\x1e");
+        hasher.update(t.description.as_bytes());
+        hasher.update(b"\x1e");
+        if !t.input_schema.is_null() {
+            let s = t.input_schema.to_string();
+            hasher.update(s.as_bytes());
+        }
+        hasher.update(b"\x1f");
+    }
+    let hex = hasher.finalize().to_hex();
+    Some(format!("eaa-{}", &hex.as_str()[..24]))
+}
+
 pub fn build_openai_payload(
     model: &str,
     messages: &[Message],
@@ -543,15 +639,21 @@ pub fn build_openai_payload(
     if !openai_tools.is_empty() {
         body["tools"] = Value::Array(openai_tools);
     }
+    let is_reasoning_cap = uses_max_completion_tokens(model);
     if let Some(max_tokens) = max_output_tokens.filter(|&n| n > 0) {
-        if uses_max_completion_tokens(model) {
+        if is_reasoning_cap {
             body["max_completion_tokens"] = json!(max_tokens);
         } else {
             body["max_tokens"] = json!(max_tokens);
         }
     }
-    if let Some(temp) = temperature {
+    if let Some(temp) = temperature
+        && !is_reasoning_cap
+    {
         body["temperature"] = json!(temp);
+    }
+    if let Some(cache_key) = compute_openai_prompt_cache_key(model, messages, tools) {
+        body["prompt_cache_key"] = Value::String(cache_key);
     }
     body
 }
@@ -827,7 +929,26 @@ impl OpenAiStreamState {
                     self.reasoning.push_str(&r);
                 }
                 for tc in delta.tool_calls {
-                    let index = tc.index.unwrap_or(0);
+                    let index = match tc.index {
+                        Some(idx) => idx,
+                        None => {
+                            if let Some(ref incoming_id) = tc.id
+                                && !incoming_id.is_empty()
+                            {
+                                self.tool_calls
+                                    .iter()
+                                    .find_map(|(&k, acc)| {
+                                        (acc.id.as_deref() == Some(incoming_id.as_str()))
+                                            .then_some(k)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        self.tool_calls.keys().next_back().map_or(0, |&k| k + 1)
+                                    })
+                            } else {
+                                self.tool_calls.keys().next_back().copied().unwrap_or(0)
+                            }
+                        }
+                    };
                     let entry = self.tool_calls.entry(index).or_default();
                     if let Some(ref id) = tc.id
                         && !id.is_empty()
@@ -948,6 +1069,16 @@ mod tests {
         let payload = build_openai_payload("o3-mini", &msgs, &tools, Some(2048), Some(0.2), true);
         assert_eq!(payload["max_completion_tokens"], 2048);
         assert!(payload.get("max_tokens").is_none());
+        assert!(
+            payload.get("temperature").is_none(),
+            "reasoning models must omit temperature"
+        );
+        assert!(
+            payload["prompt_cache_key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("eaa-")),
+            "deterministic prompt_cache_key must be present"
+        );
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["stream_options"]["include_usage"], true);
         assert_eq!(
@@ -955,6 +1086,31 @@ mod tests {
             "data:image/png;base64,iVBORw0KGgo"
         );
         assert!(payload["tools"][0]["function"]["parameters"].get("$schema").is_none());
+    }
+
+    #[test]
+    fn openai_stream_handles_omitted_tool_call_index_and_stream_options_compat() {
+        assert!(supports_stream_options("https://api.openai.com/v1"));
+        assert!(supports_stream_options("https://openrouter.ai/api/v1"));
+        assert!(!supports_stream_options("https://internal-vllm.corp.local/v1"));
+
+        let mut state = OpenAiStreamState::new("gpt-4o");
+        state
+            .process_sse_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"tool_a","arguments":"{\"x\":1}"}}]}}]}"#,
+                None,
+            )
+            .unwrap();
+        state
+            .process_sse_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"tool_b","arguments":"{\"y\":2}"}}]},"finish_reason":"tool_calls"}]}"#,
+                None,
+            )
+            .unwrap();
+        let res = state.finalize(None);
+        assert_eq!(res.tool_calls.len(), 2);
+        assert_eq!(res.tool_calls[0].name, "tool_a");
+        assert_eq!(res.tool_calls[1].name, "tool_b");
     }
 
     #[tokio::test]

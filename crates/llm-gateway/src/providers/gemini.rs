@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use agent_llm::ChatRequest;
@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 
 use crate::embedding::{DEFAULT_EMBEDDING_BATCH_SIZE, estimate_prompt_tokens, l2_normalize};
 use crate::normalize::{
-    DEFAULT_MAX_OUTPUT_TOKENS, MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size,
+    DEFAULT_MAX_OUTPUT_TOKENS, MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size_bytes,
     compact_json_schema, detect_image_media_type, extract_inline_tool_calls, is_local_url,
     normalize_tool_arguments,
 };
 use crate::providers::{
     DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
-    resolve_effective_max_output_tokens, resolve_effective_model, send_request_with_retry,
-    shared_http_client_for_url,
+    emit_normalized_fallback_events, resolve_effective_max_output_tokens, resolve_effective_model,
+    send_request_with_retry, shared_http_client_for_url, streaming_request_timeout,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
@@ -150,7 +150,7 @@ impl GatewayBackend for GeminiProvider {
         ));
         let payload =
             build_gemini_payload(&req.messages, &req.tools, max_tokens, opts.temperature);
-        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url(effective_model, false);
         let resp = send_request_with_retry(
             self.client,
@@ -158,7 +158,7 @@ impl GatewayBackend for GeminiProvider {
             &url,
             &headers,
             &body_bytes,
-            self.timeout,
+            Some(self.timeout),
             &self.retry,
         )
         .await?;
@@ -181,7 +181,7 @@ impl GatewayBackend for GeminiProvider {
         ));
         let payload =
             build_gemini_payload(&req.messages, &req.tools, max_tokens, opts.temperature);
-        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url(effective_model, true);
         let mut resp = send_request_with_retry(
             self.client,
@@ -189,10 +189,25 @@ impl GatewayBackend for GeminiProvider {
             &url,
             &headers,
             &body_bytes,
-            self.timeout,
+            streaming_request_timeout(self.timeout),
             &self.retry,
         )
         .await?;
+
+        let is_plain_json = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let lower = ct.to_ascii_lowercase();
+                lower.contains("application/json") && !lower.contains("text/event-stream")
+            });
+        if is_plain_json {
+            let raw = resp.text().await?;
+            let normalized = parse_gemini_response(&raw, effective_model)?;
+            emit_normalized_fallback_events(&normalized, on_event.as_ref());
+            return Ok(normalized);
+        }
 
         let mut parser = SseParser::new();
         let mut acc = GeminiStreamAccumulator::new(effective_model);
@@ -246,14 +261,14 @@ impl GatewayBackend for GeminiProvider {
                 let model_owned = Arc::clone(&model_owned);
                 async move {
                     let payload = build_gemini_batch_embed_payload(&model_owned, &chunk, dimensions);
-                    let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                    let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                     let resp = send_request_with_retry(
                         client,
                         &provider_id,
                         &url,
                         &headers,
                         &body_bytes,
-                        timeout,
+                        Some(timeout),
                         &retry,
                     )
                     .await?;
@@ -369,14 +384,121 @@ pub fn parse_gemini_batch_embed_response(
     })
 }
 
-pub fn sanitize_gemini_schema(value: &Value) -> Value {
-    let compacted = compact_json_schema(value);
-    strip_gemini_rejected_keys(&compacted)
+const MAX_THOUGHT_SIGNATURES: usize = 512;
+
+static THOUGHT_SIGNATURE_CACHE: OnceLock<StdMutex<VecDeque<(String, String)>>> = OnceLock::new();
+
+fn thought_sig_cache() -> &'static StdMutex<VecDeque<(String, String)>> {
+    THOUGHT_SIGNATURE_CACHE.get_or_init(|| StdMutex::new(VecDeque::new()))
 }
 
-fn strip_gemini_rejected_keys(value: &Value) -> Value {
+fn record_thought_signature(call_id: &str, fn_name: &str, signature: &str) {
+    let sig = signature.trim();
+    if sig.is_empty() {
+        return;
+    }
+    let key = format!("{call_id}\x1f{fn_name}");
+    if let Ok(mut guard) = thought_sig_cache().lock() {
+        if guard.len() >= MAX_THOUGHT_SIGNATURES {
+            guard.pop_front();
+        }
+        guard.push_back((key, sig.to_string()));
+    }
+}
+
+fn lookup_thought_signature(call_id: Option<&str>, fn_name: &str) -> Option<String> {
+    let id = call_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = format!("{id}\x1f{fn_name}");
+    let guard = thought_sig_cache().lock().ok()?;
+    guard
+        .iter()
+        .rev()
+        .find_map(|(k, v)| (k == &key).then(|| v.clone()))
+}
+
+fn guess_image_mime_from_url(url: &str) -> &'static str {
+    let path = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else if path.ends_with(".gif") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+pub fn sanitize_gemini_schema(value: &Value) -> Value {
+    let compacted = compact_json_schema(value);
+    let mut defs = HashMap::new();
+    if let Value::Object(map) = &compacted {
+        for def_key in ["$defs", "definitions"] {
+            if let Some(Value::Object(def_map)) = map.get(def_key) {
+                for (name, schema) in def_map {
+                    defs.insert(name.clone(), schema.clone());
+                }
+            }
+        }
+    }
+    strip_gemini_rejected_keys(&compacted, &defs, 0)
+}
+
+fn strip_gemini_rejected_keys(
+    value: &Value,
+    defs: &HashMap<String, Value>,
+    depth: usize,
+) -> Value {
     match value {
         Value::Object(map) => {
+            // Resolve local $ref against $defs / definitions when depth allows.
+            if depth < 8
+                && let Some(ref_str) = map.get("$ref").and_then(Value::as_str)
+            {
+                let def_name = ref_str
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| ref_str.strip_prefix("#/definitions/"));
+                if let Some(name) = def_name
+                    && let Some(target) = defs.get(name)
+                {
+                    return strip_gemini_rejected_keys(target, defs, depth + 1);
+                }
+            }
+
+            // Unwrap nullable anyOf / oneOf: [T, {"type": "null"}] -> T + nullable: true.
+            for union_key in ["anyOf", "oneOf"] {
+                if let Some(Value::Array(variants)) = map.get(union_key)
+                    && variants.len() == 2
+                {
+                    let is_null_branch = |v: &Value| {
+                        v.get("type").and_then(Value::as_str) == Some("null")
+                    };
+                    let non_null = if is_null_branch(&variants[0]) {
+                        Some(&variants[1])
+                    } else if is_null_branch(&variants[1]) {
+                        Some(&variants[0])
+                    } else {
+                        None
+                    };
+                    if let Some(branch) = non_null {
+                        let mut resolved = strip_gemini_rejected_keys(branch, defs, depth + 1);
+                        if let Some(obj) = resolved.as_object_mut() {
+                            obj.insert("nullable".to_string(), Value::Bool(true));
+                            if let Some(desc) = map.get("description")
+                                && !obj.contains_key("description")
+                            {
+                                obj.insert("description".to_string(), desc.clone());
+                            }
+                        }
+                        return resolved;
+                    }
+                }
+            }
+
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 if matches!(
@@ -384,10 +506,60 @@ fn strip_gemini_rejected_keys(value: &Value) -> Value {
                     "$schema"
                         | "$id"
                         | "$comment"
+                        | "$defs"
+                        | "definitions"
+                        | "$ref"
                         | "examples"
                         | "title"
                         | "additionalProperties"
+                        | "default"
+                        | "patternProperties"
+                        | "exclusiveMinimum"
+                        | "exclusiveMaximum"
+                        | "propertyNames"
+                        | "unevaluatedProperties"
+                        | "minProperties"
+                        | "maxProperties"
+                        | "dependentRequired"
+                        | "dependentSchemas"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "not"
+                        | "contentEncoding"
+                        | "contentMediaType"
+                        | "readOnly"
+                        | "writeOnly"
+                        | "deprecated"
                 ) {
+                    continue;
+                }
+                if k == "const" {
+                    if !map.contains_key("enum") {
+                        out.insert("enum".to_string(), Value::Array(vec![v.clone()]));
+                    }
+                    continue;
+                }
+                if k == "type"
+                    && let Value::Array(types) = v
+                {
+                    let mut nullable = false;
+                    let mut primary: Option<&str> = None;
+                    for t in types {
+                        if let Some(s) = t.as_str() {
+                            if s == "null" {
+                                nullable = true;
+                            } else if primary.is_none() {
+                                primary = Some(s);
+                            }
+                        }
+                    }
+                    if let Some(p) = primary {
+                        out.insert("type".to_string(), Value::String(p.to_string()));
+                    }
+                    if nullable {
+                        out.insert("nullable".to_string(), Value::Bool(true));
+                    }
                     continue;
                 }
                 if k == "properties"
@@ -395,17 +567,23 @@ fn strip_gemini_rejected_keys(value: &Value) -> Value {
                 {
                     let mut cleaned_props = serde_json::Map::with_capacity(props.len());
                     for (prop_name, prop_schema) in props {
-                        cleaned_props
-                            .insert(prop_name.clone(), strip_gemini_rejected_keys(prop_schema));
+                        cleaned_props.insert(
+                            prop_name.clone(),
+                            strip_gemini_rejected_keys(prop_schema, defs, depth + 1),
+                        );
                     }
                     out.insert(k.clone(), Value::Object(cleaned_props));
                     continue;
                 }
-                out.insert(k.clone(), strip_gemini_rejected_keys(v));
+                out.insert(k.clone(), strip_gemini_rejected_keys(v, defs, depth + 1));
             }
             Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(strip_gemini_rejected_keys).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| strip_gemini_rejected_keys(item, defs, depth + 1))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -450,13 +628,23 @@ pub fn build_gemini_payload(
                     parts.push(json!({ "text": m.content }));
                 }
                 for img in &m.images {
-                    let (mime_type, data) = detect_image_media_type(img);
-                    parts.push(json!({
-                        "inlineData": {
-                            "mimeType": mime_type,
-                            "data": data,
-                        }
-                    }));
+                    let trimmed = img.trim();
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        parts.push(json!({
+                            "fileData": {
+                                "mimeType": guess_image_mime_from_url(trimmed),
+                                "fileUri": trimmed,
+                            }
+                        }));
+                    } else {
+                        let (mime_type, data) = detect_image_media_type(trimmed);
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": mime_type,
+                                "data": data,
+                            }
+                        }));
+                    }
                 }
                 push_gemini_role_parts(&mut contents, "user", parts);
             }
@@ -470,12 +658,16 @@ pub fn build_gemini_payload(
                         call_id_to_name.insert(id.clone(), tc.name.clone());
                     }
                     let args = normalize_tool_arguments(tc.arguments.clone());
-                    parts.push(json!({
+                    let mut part = json!({
                         "functionCall": {
                             "name": tc.name,
                             "args": args,
                         }
-                    }));
+                    });
+                    if let Some(sig) = lookup_thought_signature(tc.id.as_deref(), &tc.name) {
+                        part["thoughtSignature"] = Value::String(sig);
+                    }
+                    parts.push(part);
                 }
                 if parts.is_empty() {
                     parts.push(json!({ "text": "" }));
@@ -578,6 +770,10 @@ struct GeminiRawPart {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default)]
+    thought_signature: Option<String>,
+    #[serde(default)]
     function_call: Option<GeminiRawFunctionCall>,
 }
 
@@ -596,6 +792,8 @@ struct GeminiRawUsageMetadata {
     #[serde(default)]
     candidates_token_count: u64,
     #[serde(default)]
+    thoughts_token_count: u64,
+    #[serde(default)]
     cached_content_token_count: u64,
 }
 
@@ -603,7 +801,9 @@ impl From<GeminiRawUsageMetadata> for UsageStats {
     fn from(u: GeminiRawUsageMetadata) -> Self {
         Self {
             prompt_tokens: u.prompt_token_count,
-            completion_tokens: u.candidates_token_count,
+            completion_tokens: u
+                .candidates_token_count
+                .saturating_add(u.thoughts_token_count),
             cache_read_tokens: u.cached_content_token_count,
             cache_write_tokens: 0,
         }
@@ -618,23 +818,38 @@ pub fn parse_gemini_response(
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut finish_reason = None;
+    let mut pending_thought_sig: Option<String> = None;
 
     if let Some(candidate) = parsed.candidates.into_iter().next() {
         finish_reason = candidate.finish_reason;
         if let Some(content) = candidate.content {
             for part in content.parts {
-                if let Some(t) = part.text {
+                let is_thought = part.thought.unwrap_or(false);
+                if let Some(t) = part.text
+                    && !is_thought
+                {
                     text_parts.push(t);
                 }
                 if let Some(fc) = part.function_call
                     && !fc.name.trim().is_empty()
                 {
                     let idx = tool_calls.len();
+                    let id = format!("gemini_tc_{idx}");
+                    if let Some(sig) = part
+                        .thought_signature
+                        .as_deref()
+                        .or(pending_thought_sig.as_deref())
+                    {
+                        record_thought_signature(&id, &fc.name, sig);
+                    }
+                    pending_thought_sig = None;
                     tool_calls.push(ToolCall {
-                        id: Some(format!("gemini_tc_{idx}")),
+                        id: Some(id),
                         name: fc.name,
                         arguments: normalize_tool_arguments(fc.args),
                     });
+                } else if let Some(sig) = part.thought_signature {
+                    pending_thought_sig = Some(sig);
                 }
             }
         }
@@ -675,6 +890,7 @@ struct GeminiStreamAccumulator {
     usage: UsageStats,
     finish_reason: Option<String>,
     saw_usage: bool,
+    pending_thought_sig: Option<String>,
 }
 
 impl GeminiStreamAccumulator {
@@ -686,6 +902,7 @@ impl GeminiStreamAccumulator {
             usage: UsageStats::default(),
             finish_reason: None,
             saw_usage: false,
+            pending_thought_sig: None,
         }
     }
 
@@ -717,7 +934,9 @@ impl GeminiStreamAccumulator {
             }
             if let Some(content) = candidate.content {
                 for part in content.parts {
+                    let is_thought = part.thought.unwrap_or(false);
                     if let Some(t) = part.text
+                        && !is_thought
                         && !t.is_empty()
                     {
                         self.content.push_str(&t);
@@ -730,6 +949,14 @@ impl GeminiStreamAccumulator {
                     {
                         let idx = self.tool_calls.len();
                         let id = format!("gemini_tc_{idx}");
+                        if let Some(sig) = part
+                            .thought_signature
+                            .as_deref()
+                            .or(self.pending_thought_sig.as_deref())
+                        {
+                            record_thought_signature(&id, &fc.name, sig);
+                        }
+                        self.pending_thought_sig = None;
                         let args = normalize_tool_arguments(fc.args);
                         let args_delta = args.to_string();
                         if let Some(callback) = on_event {
@@ -745,6 +972,8 @@ impl GeminiStreamAccumulator {
                             name: fc.name,
                             arguments: args,
                         });
+                    } else if let Some(sig) = part.thought_signature {
+                        self.pending_thought_sig = Some(sig);
                     }
                 }
             }
@@ -1037,5 +1266,75 @@ mod tests {
         assert!((parsed.embeddings[0][1] - 0.8).abs() < 1e-5);
         assert!((parsed.embeddings[1][1] - 1.0).abs() < 1e-5);
         assert!(parsed.usage.prompt_tokens > 0);
+    }
+
+    #[test]
+    fn gemini_filters_thoughts_preserves_signature_and_sanitizes_complex_schema() {
+        let raw = r#"{
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Internal secret reasoning...", "thought": true },
+                        { "text": "Calling tool now." },
+                        {
+                            "functionCall": { "name": "calc", "args": { "x": 42 } },
+                            "thoughtSignature": "sig_abc_123"
+                        }
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 300
+            }
+        }"#;
+        let parsed = parse_gemini_response(raw, "gemini-2.5-pro").unwrap();
+        assert_eq!(parsed.content, "Calling tool now.");
+        assert_eq!(parsed.usage.completion_tokens, 320);
+        assert_eq!(parsed.tool_calls.len(), 1);
+
+        let msgs = vec![
+            Message::user_with_images("Check", vec!["https://example.com/pic.jpg".into()]),
+            Message::assistant(&parsed.content, parsed.tool_calls.clone()),
+            Message::tool_result("calc", parsed.tool_calls[0].id.clone(), "84"),
+        ];
+        let payload = build_gemini_payload(&msgs, &[], None, None);
+        assert_eq!(
+            payload["contents"][0]["parts"][1]["fileData"]["fileUri"],
+            "https://example.com/pic.jpg"
+        );
+        assert_eq!(
+            payload["contents"][0]["parts"][1]["fileData"]["mimeType"],
+            "image/jpeg"
+        );
+        assert_eq!(
+            payload["contents"][1]["parts"][1]["thoughtSignature"],
+            "sig_abc_123"
+        );
+
+        let complex = json!({
+            "$defs": {
+                "Tag": { "type": "string", "default": "v1" }
+            },
+            "type": "object",
+            "properties": {
+                "tag": { "$ref": "#/$defs/Tag" },
+                "mode": { "const": "fast" },
+                "limit": { "type": ["integer", "null"], "exclusiveMinimum": 0 }
+            }
+        });
+        let sanitized = sanitize_gemini_schema(&complex);
+        assert!(sanitized.get("$defs").is_none());
+        assert_eq!(sanitized["properties"]["tag"]["type"], "string");
+        assert!(sanitized["properties"]["tag"].get("default").is_none());
+        assert_eq!(sanitized["properties"]["mode"]["enum"], json!(["fast"]));
+        assert!(sanitized["properties"]["mode"].get("const").is_none());
+        assert_eq!(sanitized["properties"]["limit"]["type"], "integer");
+        assert_eq!(sanitized["properties"]["limit"]["nullable"], true);
+        assert!(sanitized["properties"]["limit"].get("exclusiveMinimum").is_none());
     }
 }

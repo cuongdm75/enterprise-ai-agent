@@ -95,19 +95,23 @@ pub fn is_thinking_saturated_with_reason(
     }) {
         return true;
     }
+    let tokens = resp.usage.completion_tokens;
+    if tokens >= 4096 && tokens.is_power_of_two() {
+        return true;
+    }
     let Some(cap) = max_output_tokens.filter(|&n| n > 0) else {
         return false;
     };
-    let tokens = resp.usage.completion_tokens;
-    tokens >= cap || (tokens >= 4096 && tokens.is_power_of_two())
+    tokens >= cap
 }
 
 fn uses_max_completion_tokens(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-        || lower.starts_with("gpt-5")
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("gpt-5")
 }
 
 #[derive(Debug, Error)]
@@ -188,12 +192,26 @@ pub trait LlmProvider: Send + Sync {
 }
 
 fn is_local_url(base_url: &str) -> bool {
-    let lower = base_url.to_ascii_lowercase();
-    lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    match parsed.host_str() {
+        Some(host) => {
+            let h = host.to_ascii_lowercase();
+            h == "localhost"
+                || h == "127.0.0.1"
+                || h == "::1"
+                || h == "[::1]"
+                || h.ends_with(".localhost")
+        }
+        None => false,
+    }
 }
 
 static REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static LOCAL_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+pub const DEFAULT_HTTP_READ_TIMEOUT_SECS: u64 = 45;
 
 fn build_pooled_http_client(is_local: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
@@ -203,7 +221,8 @@ fn build_pooled_http_client(is_local: bool) -> reqwest::Client {
         .tcp_nodelay(true)
         .http2_keep_alive_interval(Duration::from_secs(30))
         .http2_keep_alive_while_idle(true)
-        .connect_timeout(Duration::from_secs(10));
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(DEFAULT_HTTP_READ_TIMEOUT_SECS));
     if is_local {
         builder = builder.no_proxy();
     }
@@ -264,7 +283,7 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn check_payload_size(payload: &Value) -> Result<Vec<u8>> {
+fn check_payload_size(payload: &Value) -> Result<bytes::Bytes> {
     let bytes = serde_json::to_vec(payload)?;
     if bytes.len() > MAX_REQUEST_PAYLOAD_BYTES {
         return Err(LlmError::PayloadTooLarge {
@@ -272,25 +291,28 @@ fn check_payload_size(payload: &Value) -> Result<Vec<u8>> {
             max_bytes: MAX_REQUEST_PAYLOAD_BYTES,
         });
     }
-    Ok(bytes)
+    Ok(bytes::Bytes::from(bytes))
 }
 
 async fn send_response_with_retry(
     client: &reqwest::Client,
     url: &str,
     api_key: Option<&str>,
-    body_bytes: &[u8],
-    timeout: Duration,
+    body_bytes: &bytes::Bytes,
+    timeout: Option<Duration>,
     max_retries: usize,
     retry_base_ms: u64,
 ) -> Result<reqwest::Response> {
+    let retry_timeout_ref = timeout.unwrap_or(Duration::from_secs(DEFAULT_HTTP_READ_TIMEOUT_SECS));
     let mut attempt = 0usize;
     loop {
         let mut builder = client
             .post(url)
-            .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_bytes.to_vec());
+            .body(body_bytes.clone());
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
         if let Some(key) = api_key {
             builder = builder.bearer_auth(key);
         }
@@ -320,7 +342,7 @@ async fn send_response_with_retry(
                 return Err(LlmError::Api { status: code, body });
             }
             Err(err) => {
-                if attempt < max_retries && is_retryable_reqwest(&err, timeout) {
+                if attempt < max_retries && is_retryable_reqwest(&err, retry_timeout_ref) {
                     let delay = retry_delay(attempt, retry_base_ms, None);
                     tracing::warn!(
                         url = %url,
@@ -372,7 +394,7 @@ async fn send_json_with_retry(
     client: &reqwest::Client,
     url: &str,
     api_key: Option<&str>,
-    body_bytes: &[u8],
+    body_bytes: &bytes::Bytes,
     timeout: Duration,
     max_retries: usize,
     retry_base_ms: u64,
@@ -382,7 +404,7 @@ async fn send_json_with_retry(
         url,
         api_key,
         body_bytes,
-        timeout,
+        Some(timeout),
         max_retries,
         retry_base_ms,
     )
@@ -509,7 +531,7 @@ impl LlmProvider for OllamaProvider {
             &url,
             self.api_key.as_deref(),
             &body_bytes,
-            self.timeout,
+            None,
             self.max_retries,
             self.retry_base_ms,
         )
@@ -1154,7 +1176,26 @@ impl OpenAiStreamAccumulator {
                     self.reasoning.push_str(&r);
                 }
                 for tc in delta.tool_calls {
-                    let index = tc.index.unwrap_or(0);
+                    let index = match tc.index {
+                        Some(idx) => idx,
+                        None => {
+                            if let Some(ref incoming_id) = tc.id
+                                && !incoming_id.is_empty()
+                            {
+                                self.tool_calls
+                                    .iter()
+                                    .find_map(|(&k, acc)| {
+                                        (acc.id.as_deref() == Some(incoming_id.as_str()))
+                                            .then_some(k)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        self.tool_calls.keys().next_back().map_or(0, |&k| k + 1)
+                                    })
+                            } else {
+                                self.tool_calls.keys().next_back().copied().unwrap_or(0)
+                            }
+                        }
+                    };
                     let entry = self.tool_calls.entry(index).or_default();
                     if let Some(id) = tc.id
                         && !id.is_empty()
@@ -1350,7 +1391,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             &url,
             self.api_key.as_deref(),
             &body_bytes,
-            self.timeout,
+            None,
             self.max_retries,
             self.retry_base_ms,
         )
@@ -1416,10 +1457,25 @@ pub fn build_openai_payload_with_options(
                 parts.push(json!({ "type": "text", "text": m.content }));
             }
             for img in &m.images {
-                let url = if img.starts_with("data:") {
-                    img.clone()
+                let trimmed = img.trim();
+                let url = if trimmed.starts_with("data:")
+                    || trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                {
+                    trimmed.to_string()
                 } else {
-                    format!("data:image/png;base64,{img}")
+                    let mime = if trimmed.starts_with("/9j/") {
+                        "image/jpeg"
+                    } else if trimmed.starts_with("iVBOR") {
+                        "image/png"
+                    } else if trimmed.starts_with("R0lGOD") {
+                        "image/gif"
+                    } else if trimmed.starts_with("UklGR") {
+                        "image/webp"
+                    } else {
+                        "image/png"
+                    };
+                    format!("data:{mime};base64,{trimmed}")
                 };
                 parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
             }
@@ -2930,7 +2986,10 @@ mod tests {
             &empty_saturated,
             provider.max_output_tokens()
         ));
-        assert!(!is_thinking_saturated(&empty_saturated, None));
+        // Power-of-two >= 4096 completion tokens must still detect thinking saturation
+        // even when max_output_tokens is None or Some(0).
+        assert!(is_thinking_saturated(&empty_saturated, None));
+        assert!(is_thinking_saturated(&empty_saturated, Some(0)));
 
         let empty_below_cap = ChatResponse {
             content: String::new(),
@@ -2940,10 +2999,20 @@ mod tests {
                 completion_tokens: 120,
             },
         };
+        assert!(!is_thinking_saturated(&empty_below_cap, None));
         assert!(!is_thinking_saturated(
             &empty_below_cap,
             provider.max_output_tokens()
         ));
+
+        // Verify prefix-matched reasoning cap models and strict host-based local URL check.
+        assert!(uses_max_completion_tokens("openai/o3-mini"));
+        assert!(uses_max_completion_tokens("openai/gpt-5"));
+        assert!(!is_local_url("https://evil.com/localhost"));
+        assert!(!is_local_url("https://localhost.evil.com/v1"));
+        assert!(is_local_url("http://localhost:11434"));
+        assert!(is_local_url("http://127.0.0.1:8080/v1"));
+        assert!(is_local_url("http://[::1]:8080/v1"));
 
         let non_empty_content = ChatResponse {
             content: "Final answer".to_string(),

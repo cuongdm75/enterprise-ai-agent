@@ -9,12 +9,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::normalize::{
-    MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size, compact_json_schema,
+    MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size_bytes, compact_json_schema,
     detect_image_media_type, extract_inline_tool_calls, is_local_url, normalize_tool_arguments,
 };
 use crate::providers::{
-    GatewayBackend, apply_extra_headers, resolve_effective_max_output_tokens,
-    resolve_effective_model, send_request_with_retry, shared_http_client_for_url,
+    GatewayBackend, apply_extra_headers, emit_normalized_fallback_events,
+    resolve_effective_max_output_tokens, resolve_effective_model, send_request_with_retry,
+    shared_http_client_for_url, streaming_request_timeout,
 };
 use crate::types::{
     GatewayError, GatewayProviderConfig, GatewayRequestOptions, GatewayResult,
@@ -138,7 +139,7 @@ impl GatewayBackend for AnthropicProvider {
             opts.temperature,
             false,
         );
-        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let resp = send_request_with_retry(
             self.client,
@@ -146,7 +147,7 @@ impl GatewayBackend for AnthropicProvider {
             &url,
             &headers,
             &body_bytes,
-            self.timeout,
+            Some(self.timeout),
             &self.retry,
         )
         .await?;
@@ -175,7 +176,7 @@ impl GatewayBackend for AnthropicProvider {
             opts.temperature,
             true,
         );
-        let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+        let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let url = self.endpoint_url();
         let mut resp = send_request_with_retry(
             self.client,
@@ -183,10 +184,25 @@ impl GatewayBackend for AnthropicProvider {
             &url,
             &headers,
             &body_bytes,
-            self.timeout,
+            streaming_request_timeout(self.timeout),
             &self.retry,
         )
         .await?;
+
+        let is_plain_json = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let lower = ct.to_ascii_lowercase();
+                lower.contains("application/json") && !lower.contains("text/event-stream")
+            });
+        if is_plain_json {
+            let raw = resp.text().await?;
+            let normalized = parse_anthropic_response(&raw, effective_model)?;
+            emit_normalized_fallback_events(&normalized, on_event.as_ref());
+            return Ok(normalized);
+        }
 
         let mut parser = SseParser::new();
         let mut acc = AnthropicStreamAccumulator::new(effective_model);
@@ -246,23 +262,35 @@ pub fn build_anthropic_payload(
             }
             MessageRole::User => {
                 let mut blocks = Vec::with_capacity(m.images.len() + 1);
-                if !m.content.is_empty() || m.images.is_empty() {
+                if !m.content.is_empty() {
                     blocks.push(json!({
                         "type": "text",
                         "text": m.content,
                     }));
                 }
                 for img in &m.images {
-                    let (media_type, data) = detect_image_media_type(img);
-                    blocks.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": media_type,
-                            "data": data,
-                        }
-                    }));
+                    let trimmed = img.trim();
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "url",
+                                "url": trimmed,
+                            }
+                        }));
+                    } else {
+                        let (media_type, data) = detect_image_media_type(trimmed);
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data,
+                            }
+                        }));
+                    }
                 }
+                // Anthropic rejects empty text blocks with 400; omit empty user turns.
                 push_anthropic_role_blocks(&mut anthropic_messages, "user", blocks);
             }
             MessageRole::Assistant => {
@@ -291,12 +319,7 @@ pub fn build_anthropic_payload(
                         "input": input,
                     }));
                 }
-                if blocks.is_empty() {
-                    blocks.push(json!({
-                        "type": "text",
-                        "text": "",
-                    }));
-                }
+                // Anthropic rejects empty text blocks with 400; omit empty assistant turns.
                 push_anthropic_role_blocks(&mut anthropic_messages, "assistant", blocks);
             }
             MessageRole::Tool => {
@@ -337,6 +360,22 @@ pub fn build_anthropic_payload(
         }
     }
 
+    // Attach a rolling prompt-cache breakpoint on the second-to-last message turn
+    // (the stable prefix right before the latest turn).
+    if anthropic_messages.len() >= 2 {
+        let bp_idx = anthropic_messages.len() - 2;
+        if let Some(content_arr) = anthropic_messages[bp_idx]
+            .get_mut("content")
+            .and_then(|c| c.as_array_mut())
+            && let Some(last_block) = content_arr.last_mut().and_then(|b| b.as_object_mut())
+        {
+            last_block.insert(
+                "cache_control".to_string(),
+                json!({ "type": "ephemeral" }),
+            );
+        }
+    }
+
     let max_tokens = max_output_tokens
         .filter(|&n| n > 0)
         .unwrap_or_else(|| agent_llm::effective_max_output_tokens(model) as u64);
@@ -348,20 +387,41 @@ pub fn build_anthropic_payload(
     });
 
     if !system_parts.is_empty() {
-        body["system"] = Value::String(system_parts.join("\n\n"));
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_parts.join("\n\n"),
+            "cache_control": { "type": "ephemeral" },
+        }]);
     }
 
     if !tools.is_empty() {
-        let anthropic_tools: Vec<Value> = tools
+        let mut anthropic_tools: Vec<Value> = tools
             .iter()
             .map(|t| {
+                let schema = if t.input_schema.is_object() {
+                    let mut compacted = compact_json_schema(&t.input_schema);
+                    if let Some(obj) = compacted.as_object_mut()
+                        && !obj.contains_key("type")
+                    {
+                        obj.insert("type".to_string(), Value::String("object".to_string()));
+                    }
+                    compacted
+                } else {
+                    json!({ "type": "object", "properties": {} })
+                };
                 json!({
                     "name": t.name,
                     "description": t.description,
-                    "input_schema": compact_json_schema(&t.input_schema),
+                    "input_schema": schema,
                 })
             })
             .collect();
+        if let Some(last_tool) = anthropic_tools.last_mut().and_then(|t| t.as_object_mut()) {
+            last_tool.insert(
+                "cache_control".to_string(),
+                json!({ "type": "ephemeral" }),
+            );
+        }
         body["tools"] = Value::Array(anthropic_tools);
     }
 
@@ -667,9 +727,23 @@ impl AnthropicStreamAccumulator {
                 self.done_emitted = true;
             }
             "error" => {
+                let err_type = v
+                    .get("error")
+                    .and_then(|e| e.get("type"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let status = match err_type {
+                    "rate_limit_error" => 429,
+                    "overloaded_error" => 529,
+                    "authentication_error" => 401,
+                    "permission_error" => 403,
+                    "not_found_error" => 404,
+                    "invalid_request_error" => 400,
+                    _ => 500,
+                };
                 return Err(GatewayError::Api {
                     provider: provider_id.to_string(),
-                    status: 500,
+                    status,
                     body: trimmed.to_string(),
                 });
             }
@@ -680,18 +754,25 @@ impl AnthropicStreamAccumulator {
     }
 
     fn merge_usage(&mut self, u: &Value) {
-        if let Some(v) = u.get("input_tokens").and_then(|x| x.as_u64()) {
+        if let Some(v) = u.get("input_tokens").and_then(|x| x.as_u64())
+            && v > 0
+        {
             self.usage.prompt_tokens = v;
         }
-        if let Some(v) = u.get("output_tokens").and_then(|x| x.as_u64()) {
+        if let Some(v) = u.get("output_tokens").and_then(|x| x.as_u64())
+            && v > 0
+        {
             self.usage.completion_tokens = v;
         }
-        if let Some(v) = u.get("cache_read_input_tokens").and_then(|x| x.as_u64()) {
+        if let Some(v) = u.get("cache_read_input_tokens").and_then(|x| x.as_u64())
+            && v > 0
+        {
             self.usage.cache_read_tokens = v;
         }
         if let Some(v) = u
             .get("cache_creation_input_tokens")
             .and_then(|x| x.as_u64())
+            && v > 0
         {
             self.usage.cache_write_tokens = v;
         }
@@ -809,7 +890,12 @@ mod tests {
 
         assert_eq!(payload["model"], "claude-sonnet-4");
         assert_eq!(payload["max_tokens"], 16_384);
-        assert_eq!(payload["system"], "You are concise.\n\nFollow tool schemas.");
+        assert_eq!(
+            payload["system"][0]["text"],
+            "You are concise.\n\nFollow tool schemas."
+        );
+        assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
         assert!((payload["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
 
         let msgs = payload["messages"].as_array().unwrap();
@@ -1040,5 +1126,65 @@ mod tests {
         assert_eq!(turn2_res_0, turn2_use_0);
         assert_ne!(turn1_use_0, turn1_use_1);
         assert_ne!(turn1_use_0, turn2_use_0);
+    }
+
+    #[test]
+    fn anthropic_handles_image_urls_null_schema_empty_turns_and_sse_error_mapping() {
+        let msgs = vec![
+            Message::system("Be helpful"),
+            Message::user_with_images(
+                "Look at this",
+                vec!["https://example.com/photo.png".to_string()],
+            ),
+            Message::assistant("", vec![]),
+            Message::user("Follow up"),
+        ];
+        let tools = vec![ToolSpec {
+            name: "ping".into(),
+            description: "Ping".into(),
+            input_schema: Value::Null,
+        }];
+        let payload = build_anthropic_payload("claude-sonnet-4", &msgs, &tools, None, None, false);
+        assert_eq!(payload["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
+
+        let serialized_msgs = payload["messages"].as_array().unwrap();
+        // Empty assistant turn is omitted; consecutive user messages merge.
+        assert_eq!(serialized_msgs[0]["content"][1]["source"]["type"], "url");
+        assert_eq!(
+            serialized_msgs[0]["content"][1]["source"]["url"],
+            "https://example.com/photo.png"
+        );
+
+        // SSE error mapping and merge_usage guard against input_tokens: 0 overwrite.
+        let mut acc = AnthropicStreamAccumulator::new("claude-sonnet-4");
+        acc.process_event(
+            "ant",
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"model":"claude-sonnet-4","usage":{"input_tokens":150,"output_tokens":0}}}"#,
+            None,
+        )
+        .unwrap();
+        acc.process_event(
+            "ant",
+            Some("message_delta"),
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":42}}"#,
+            None,
+        )
+        .unwrap();
+        let res = acc.finalize(None);
+        assert_eq!(res.usage.prompt_tokens, 150);
+        assert_eq!(res.usage.completion_tokens, 42);
+
+        let mut err_acc = AnthropicStreamAccumulator::new("claude-sonnet-4");
+        let err = err_acc
+            .process_event(
+                "ant",
+                Some("error"),
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"too fast"}}"#,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::Api { status: 429, .. }));
     }
 }

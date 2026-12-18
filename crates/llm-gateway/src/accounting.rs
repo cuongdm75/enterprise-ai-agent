@@ -32,29 +32,87 @@ impl ModelPricing {
         Self::new(0.0, 0.0)
     }
 
+    /// Default cache-write rate per 1M tokens (Anthropic 5-minute ephemeral cache write = 1.25x input rate).
+    pub fn cache_write_per_million_usd(&self) -> f64 {
+        self.input_per_million_usd * 1.25
+    }
+
+    /// Computes cost assuming `usage.prompt_tokens` already excludes `cache_read_tokens`
+    /// (Anthropic semantics). Prefer [`Self::compute_cost_for_provider`] when the provider
+    /// kind is known so OpenAI/Gemini cached tokens are not double-counted.
     pub fn compute_cost(&self, usage: &UsageStats) -> f64 {
-        let input_cost = (usage.prompt_tokens as f64 / 1_000_000.0) * self.input_per_million_usd;
+        self.compute_cost_with_rates(usage, false, None)
+    }
+
+    /// Computes cost taking provider-specific token accounting into account:
+    /// - OpenAI & Gemini include `cache_read_tokens` inside `prompt_tokens`, so uncached
+    ///   input tokens are `prompt_tokens.saturating_sub(cache_read_tokens)`.
+    /// - Anthropic reports `prompt_tokens` as uncached input only, and charges
+    ///   `cache_write_tokens` at `cache_write_per_million_usd` (default 1.25x input rate).
+    pub fn compute_cost_for_provider(&self, provider_kind: ProviderKind, usage: &UsageStats) -> f64 {
+        self.compute_cost_for_provider_with_cache_write(provider_kind, usage, None)
+    }
+
+    pub fn compute_cost_for_provider_with_cache_write(
+        &self,
+        provider_kind: ProviderKind,
+        usage: &UsageStats,
+        cache_write_rate_override: Option<f64>,
+    ) -> f64 {
+        let prompt_includes_cache_read = matches!(
+            provider_kind,
+            ProviderKind::OpenAiCompatible
+                | ProviderKind::Gemini
+                | ProviderKind::LocalBridge
+                | ProviderKind::Ollama
+        );
+        self.compute_cost_with_rates(usage, prompt_includes_cache_read, cache_write_rate_override)
+    }
+
+    fn compute_cost_with_rates(
+        &self,
+        usage: &UsageStats,
+        prompt_includes_cache_read: bool,
+        cache_write_rate_override: Option<f64>,
+    ) -> f64 {
+        let uncached_prompt_tokens = if prompt_includes_cache_read {
+            usage.prompt_tokens.saturating_sub(usage.cache_read_tokens)
+        } else {
+            usage.prompt_tokens
+        };
+        let input_cost =
+            (uncached_prompt_tokens as f64 / 1_000_000.0) * self.input_per_million_usd;
         let output_cost =
             (usage.completion_tokens as f64 / 1_000_000.0) * self.output_per_million_usd;
-        let cache_cost = match self.cache_read_per_million_usd {
-            Some(rate) if usage.cache_read_tokens > 0 => {
-                (usage.cache_read_tokens as f64 / 1_000_000.0) * rate
-            }
-            _ => 0.0,
+        let cache_read_cost = if usage.cache_read_tokens > 0 {
+            let rate = self
+                .cache_read_per_million_usd
+                .unwrap_or(self.input_per_million_usd);
+            (usage.cache_read_tokens as f64 / 1_000_000.0) * rate
+        } else {
+            0.0
         };
-        input_cost + output_cost + cache_cost
+        let cache_write_cost = if usage.cache_write_tokens > 0 {
+            let rate = cache_write_rate_override.unwrap_or_else(|| self.cache_write_per_million_usd());
+            (usage.cache_write_tokens as f64 / 1_000_000.0) * rate
+        } else {
+            0.0
+        };
+        input_cost + output_cost + cache_read_cost + cache_write_cost
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct PricingCatalog {
     entries: BTreeMap<String, ModelPricing>,
+    cache_write_rates: BTreeMap<String, f64>,
 }
 
 impl Default for PricingCatalog {
     fn default() -> Self {
         let mut catalog = Self {
             entries: BTreeMap::new(),
+            cache_write_rates: BTreeMap::new(),
         };
         // OpenAI rates (USD per 1M tokens)
         catalog.insert_builtin("gpt-4o", ModelPricing::new(2.50, 10.00).with_cache_read(1.25));
@@ -76,22 +134,27 @@ impl Default for PricingCatalog {
             "claude-opus-4",
             ModelPricing::new(15.00, 75.00).with_cache_read(1.50),
         );
+        catalog.set_cache_write_override("claude-opus-4", 18.75);
         catalog.insert_builtin(
             "claude-sonnet-4",
             ModelPricing::new(3.00, 15.00).with_cache_read(0.30),
         );
+        catalog.set_cache_write_override("claude-sonnet-4", 3.75);
         catalog.insert_builtin(
             "claude-3-7-sonnet",
             ModelPricing::new(3.00, 15.00).with_cache_read(0.30),
         );
+        catalog.set_cache_write_override("claude-3-7-sonnet", 3.75);
         catalog.insert_builtin(
             "claude-3-5-sonnet",
             ModelPricing::new(3.00, 15.00).with_cache_read(0.30),
         );
+        catalog.set_cache_write_override("claude-3-5-sonnet", 3.75);
         catalog.insert_builtin(
             "claude-3-5-haiku",
             ModelPricing::new(0.80, 4.00).with_cache_read(0.08),
         );
+        catalog.set_cache_write_override("claude-3-5-haiku", 1.00);
 
         // Gemini rates (USD per 1M tokens)
         catalog.insert_builtin(
@@ -154,6 +217,38 @@ impl PricingCatalog {
         }
     }
 
+    pub fn set_cache_write_override(
+        &mut self,
+        model: impl AsRef<str>,
+        cache_write_per_million_usd: f64,
+    ) {
+        let key = model.as_ref().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.cache_write_rates
+                .insert(key, cache_write_per_million_usd);
+        }
+    }
+
+    pub fn lookup_cache_write_per_million_usd(&self, model: &str) -> Option<f64> {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(&exact) = self.cache_write_rates.get(&lower) {
+            return Some(exact);
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (pattern, &rate) in &self.cache_write_rates {
+            if lower.starts_with(pattern.as_str()) {
+                let len = pattern.len();
+                if best.is_none_or(|(best_len, _)| len > best_len) {
+                    best = Some((len, rate));
+                }
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
     pub fn lookup(&self, model: &str) -> ModelPricing {
         let lower = model.trim().to_ascii_lowercase();
         if lower.is_empty() {
@@ -176,6 +271,22 @@ impl PricingCatalog {
 
     pub fn estimate_cost_usd(&self, model: &str, usage: &UsageStats) -> f64 {
         self.lookup(model).compute_cost(usage)
+    }
+
+    pub fn estimate_cost_for_provider_usd(
+        &self,
+        provider_kind: ProviderKind,
+        model: &str,
+        pricing_override: Option<ModelPricing>,
+        usage: &UsageStats,
+    ) -> f64 {
+        let pricing = pricing_override.unwrap_or_else(|| self.lookup(model));
+        let cw_override = if pricing_override.is_some() {
+            None
+        } else {
+            self.lookup_cache_write_per_million_usd(model)
+        };
+        pricing.compute_cost_for_provider_with_cache_write(provider_kind, usage, cw_override)
     }
 }
 
@@ -431,5 +542,61 @@ mod tests {
         assert_eq!(snap.recent_records.len(), 2);
         assert_eq!(snap.recent_records[0].latency_ms, 3);
         assert_eq!(snap.recent_records[1].latency_ms, 4);
+    }
+
+    #[test]
+    fn provider_aware_cost_avoids_double_counting_cached_tokens_and_charges_cache_writes() {
+        let catalog = PricingCatalog::default();
+
+        // OpenAI: prompt_tokens (1_000_000) INCLUDES cache_read_tokens (600_000).
+        // gpt-4o: input $2.50/M, output $10.00/M, cache_read $1.25/M.
+        // Expected: 400k uncached * $2.50/M ($1.00) + 600k cached * $1.25/M ($0.75) + 100k out * $10/M ($1.00) = $2.75.
+        let openai_usage = UsageStats {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 100_000,
+            cache_read_tokens: 600_000,
+            cache_write_tokens: 0,
+        };
+        let oa_cost = catalog.estimate_cost_for_provider_usd(
+            ProviderKind::OpenAiCompatible,
+            "gpt-4o",
+            None,
+            &openai_usage,
+        );
+        assert!((oa_cost - 2.75).abs() < 1e-9, "got {oa_cost}");
+
+        // Gemini: prompt_tokens (1_000_000) INCLUDES cache_read_tokens (500_000).
+        // gemini-2.5-pro: input $1.25/M, output $10.00/M, cache_read $0.31/M.
+        // Expected: 500k * $1.25/M ($0.625) + 500k * $0.31/M ($0.155) = $0.78.
+        let gemini_usage = UsageStats {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            cache_read_tokens: 500_000,
+            cache_write_tokens: 0,
+        };
+        let gem_cost = catalog.estimate_cost_for_provider_usd(
+            ProviderKind::Gemini,
+            "gemini-2.5-pro",
+            None,
+            &gemini_usage,
+        );
+        assert!((gem_cost - 0.78).abs() < 1e-9, "got {gem_cost}");
+
+        // Anthropic: prompt_tokens excludes cache_read and cache_write.
+        // claude-sonnet-4: input $3.00/M, output $15.00/M, cache_read $0.30/M, cache_write $3.75/M.
+        // Expected: 100k * $3 ($0.30) + 500k * $0.30 ($0.15) + 200k * $3.75 ($0.75) = $1.20.
+        let anthropic_usage = UsageStats {
+            prompt_tokens: 100_000,
+            completion_tokens: 0,
+            cache_read_tokens: 500_000,
+            cache_write_tokens: 200_000,
+        };
+        let ant_cost = catalog.estimate_cost_for_provider_usd(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            None,
+            &anthropic_usage,
+        );
+        assert!((ant_cost - 1.20).abs() < 1e-9, "got {ant_cost}");
     }
 }

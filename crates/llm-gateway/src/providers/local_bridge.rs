@@ -2,10 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_llm::{
-    ChatRequest, LlmProvider, StreamChunkCallback, build_ollama_payload_with_options,
-    parse_ollama_response,
-};
+use agent_llm::{ChatRequest, LlmProvider, StreamChunkCallback, build_ollama_payload_with_options};
 use agent_types::ToolCall;
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -14,17 +11,17 @@ use serde_json::{Value, json};
 
 use crate::embedding::{DEFAULT_EMBEDDING_BATCH_SIZE, estimate_prompt_tokens, l2_normalize};
 use crate::normalize::{
-    MAX_REQUEST_PAYLOAD_BYTES, NdjsonParser, check_payload_size, extract_inline_tool_calls,
+    MAX_REQUEST_PAYLOAD_BYTES, NdjsonParser, check_payload_size_bytes, extract_inline_tool_calls,
     is_local_url, normalize_tool_arguments,
 };
 use crate::providers::openai::{
     build_openai_embeddings_payload, build_openai_payload, consume_openai_stream_response,
-    parse_openai_embeddings_response, parse_openai_response,
+    parse_openai_embeddings_response, parse_openai_response, supports_stream_options,
 };
 use crate::providers::{
     DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
     emit_normalized_fallback_events, resolve_effective_max_output_tokens, resolve_effective_model,
-    send_request_with_retry, shared_http_client_for_url,
+    send_request_with_retry, shared_http_client_for_url, streaming_request_timeout,
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
@@ -226,7 +223,7 @@ impl GatewayBackend for LocalBridgeProvider {
 
         match &self.protocol {
             LocalBridgeProtocol::WrappedProvider(inner) => {
-                let resp = inner.chat(req).await?;
+                let (resp, finish_reason) = inner.chat_with_meta(req).await?;
                 Ok(NormalizedChatResponse {
                     content: resp.content,
                     tool_calls: resp.tool_calls,
@@ -236,7 +233,7 @@ impl GatewayBackend for LocalBridgeProvider {
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                     },
-                    finish_reason: Some("stop".to_string()),
+                    finish_reason: finish_reason.or_else(|| Some("stop".to_string())),
                     model: model.to_string(),
                 })
             }
@@ -250,7 +247,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     opts.temperature,
                     false,
                 );
-                let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.openai_endpoint_url();
                 let resp = send_request_with_retry(
                     self.client,
@@ -258,7 +255,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     &url,
                     &headers,
                     &body_bytes,
-                    self.timeout,
+                    Some(self.timeout),
                     &self.retry,
                 )
                 .await?;
@@ -270,7 +267,7 @@ impl GatewayBackend for LocalBridgeProvider {
                 let mut payload =
                     build_ollama_payload_with_options(model, &req.messages, &req.tools, max_tokens);
                 apply_ollama_temperature(&mut payload, opts.temperature);
-                let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.ollama_endpoint_url();
                 let resp = send_request_with_retry(
                     self.client,
@@ -278,7 +275,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     &url,
                     &headers,
                     &body_bytes,
-                    self.timeout,
+                    Some(self.timeout),
                     &self.retry,
                 )
                 .await?;
@@ -309,7 +306,7 @@ impl GatewayBackend for LocalBridgeProvider {
                         cb(StreamEvent::TextDelta(chunk.to_string()));
                     }) as StreamChunkCallback
                 });
-                let resp = inner.chat_stream(req, text_cb).await?;
+                let (resp, finish_reason) = inner.chat_stream_with_meta(req, text_cb).await?;
                 let norm = NormalizedChatResponse {
                     content: resp.content,
                     tool_calls: resp.tool_calls,
@@ -319,7 +316,7 @@ impl GatewayBackend for LocalBridgeProvider {
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                     },
-                    finish_reason: Some("stop".to_string()),
+                    finish_reason: finish_reason.or_else(|| Some("stop".to_string())),
                     model: model.to_string(),
                 };
                 if let Some(ref cb) = on_event {
@@ -340,7 +337,7 @@ impl GatewayBackend for LocalBridgeProvider {
             }
             LocalBridgeProtocol::OpenAiCompatible => {
                 let headers = self.build_headers()?;
-                let payload = build_openai_payload(
+                let mut payload = build_openai_payload(
                     model,
                     &req.messages,
                     &req.tools,
@@ -348,7 +345,12 @@ impl GatewayBackend for LocalBridgeProvider {
                     opts.temperature,
                     true,
                 );
-                let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                if !supports_stream_options(&self.base_url)
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.remove("stream_options");
+                }
+                let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.openai_endpoint_url();
                 let resp = send_request_with_retry(
                     self.client,
@@ -356,7 +358,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     &url,
                     &headers,
                     &body_bytes,
-                    self.timeout,
+                    streaming_request_timeout(self.timeout),
                     &self.retry,
                 )
                 .await?;
@@ -368,7 +370,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     build_ollama_payload_with_options(model, &req.messages, &req.tools, max_tokens);
                 payload["stream"] = Value::Bool(true);
                 apply_ollama_temperature(&mut payload, opts.temperature);
-                let body_bytes = check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let url = self.ollama_endpoint_url();
                 let mut resp = send_request_with_retry(
                     self.client,
@@ -376,7 +378,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     &url,
                     &headers,
                     &body_bytes,
-                    self.timeout,
+                    streaming_request_timeout(self.timeout),
                     &self.retry,
                 )
                 .await?;
@@ -466,14 +468,14 @@ impl GatewayBackend for LocalBridgeProvider {
                                 })
                             };
                             let body_bytes =
-                                check_payload_size(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
+                                check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                             let resp = send_request_with_retry(
                                 client,
                                 &provider_id,
                                 &url,
                                 &headers,
                                 &body_bytes,
-                                timeout,
+                                Some(timeout),
                                 &retry,
                             )
                             .await?;
@@ -607,20 +609,54 @@ struct OllamaNdjsonFunction {
 }
 
 fn parse_ollama_normalized(raw: &str, fallback_model: &str) -> GatewayResult<NormalizedChatResponse> {
-    let parsed = parse_ollama_response(raw)?;
-    let meta = serde_json::from_str::<OllamaNdjsonChunk>(raw).ok();
-    let model = meta
-        .as_ref()
-        .and_then(|m| m.model.clone())
+    // Single-pass JSON parse instead of deserializing the response twice.
+    let parsed: OllamaNdjsonChunk = serde_json::from_str(raw)?;
+    let model = parsed
+        .model
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| fallback_model.to_string());
-    let finish_reason = meta.and_then(|m| m.done_reason);
+    let finish_reason = parsed.done_reason.filter(|s| !s.is_empty());
+
+    let mut tool_calls: Vec<ToolCall> = parsed
+        .message
+        .tool_calls
+        .into_iter()
+        .map(|tc| ToolCall {
+            id: tc.id,
+            name: tc.function.name,
+            arguments: normalize_tool_arguments(tc.function.arguments),
+        })
+        .collect();
+
+    let mut content = parsed.message.content;
+    if tool_calls.is_empty() {
+        let (stripped, inline_tcs) = extract_inline_tool_calls(&content);
+        if !inline_tcs.is_empty() {
+            content = stripped;
+            tool_calls = inline_tcs;
+        }
+    }
+
+    let mut secondary_reasoning = parsed.message.reasoning;
+    if !parsed.message.reasoning_content.is_empty() {
+        if !secondary_reasoning.is_empty() {
+            secondary_reasoning.push('\n');
+        }
+        secondary_reasoning.push_str(&parsed.message.reasoning_content);
+    }
+    agent_llm::recover_tool_calls_from_reasoning(
+        &mut tool_calls,
+        &content,
+        &parsed.message.thinking,
+        &secondary_reasoning,
+    );
+
     Ok(NormalizedChatResponse {
-        content: parsed.content,
-        tool_calls: parsed.tool_calls,
+        content,
+        tool_calls,
         usage: UsageStats {
-            prompt_tokens: parsed.usage.prompt_tokens,
-            completion_tokens: parsed.usage.completion_tokens,
+            prompt_tokens: parsed.prompt_eval_count.unwrap_or(0),
+            completion_tokens: parsed.eval_count.unwrap_or(0),
             cache_read_tokens: 0,
             cache_write_tokens: 0,
         },

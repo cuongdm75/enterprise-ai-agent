@@ -459,7 +459,8 @@ async fn anthropic_headers_tool_use_and_sse_streaming() {
         Some("trace-42")
     );
     let body0: Value = serde_json::from_str(&reqs[0].body).unwrap();
-    assert_eq!(body0["system"], "System prompt");
+    assert_eq!(body0["system"][0]["text"], "System prompt");
+    assert_eq!(body0["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body0["max_tokens"], 16_384);
 }
 

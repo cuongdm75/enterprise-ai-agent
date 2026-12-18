@@ -1,6 +1,7 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider, StreamChunkCallback, is_context_length_error};
 use async_trait::async_trait;
@@ -34,14 +35,112 @@ pub struct RouteSummary {
     pub cache_read_per_million_usd: Option<f64>,
 }
 
+pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
+pub const DEFAULT_CIRCUIT_COOLDOWN_SECS: u64 = 90;
+
+#[derive(Debug, Default)]
+struct CircuitBreakerState {
+    consecutive_failures: u32,
+    opened_at: Option<Instant>,
+    half_open_in_flight: bool,
+}
+
+impl CircuitBreakerState {
+    fn allow_request(&mut self, cooldown: Duration) -> bool {
+        let Some(opened_at) = self.opened_at else {
+            return true;
+        };
+        if opened_at.elapsed() < cooldown {
+            return false;
+        }
+        if self.half_open_in_flight {
+            return false;
+        }
+        self.half_open_in_flight = true;
+        true
+    }
+
+    fn is_open(&self, cooldown: Duration) -> bool {
+        self.opened_at.is_some_and(|t| t.elapsed() < cooldown)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.opened_at = None;
+        self.half_open_in_flight = false;
+    }
+
+    fn record_failure(&mut self, threshold: u32) -> bool {
+        let was_half_open = self.half_open_in_flight;
+        self.half_open_in_flight = false;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if was_half_open || (threshold > 0 && self.consecutive_failures >= threshold) {
+            self.opened_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct RouteEntry {
     backend: Arc<dyn GatewayBackend>,
     pricing_override: Option<ModelPricing>,
     enabled: bool,
     in_active_chain: bool,
+    circuit: Mutex<CircuitBreakerState>,
 }
 
-#[derive(Default)]
+impl RouteEntry {
+    fn new(
+        backend: Arc<dyn GatewayBackend>,
+        pricing_override: Option<ModelPricing>,
+        enabled: bool,
+        in_active_chain: bool,
+    ) -> Self {
+        Self {
+            backend,
+            pricing_override,
+            enabled,
+            in_active_chain,
+            circuit: Mutex::new(CircuitBreakerState::default()),
+        }
+    }
+
+    fn allow_request(&self, cooldown: Duration) -> bool {
+        self.circuit
+            .lock()
+            .map(|mut g| g.allow_request(cooldown))
+            .unwrap_or(true)
+    }
+
+    fn is_circuit_open(&self, cooldown: Duration) -> bool {
+        self.circuit
+            .lock()
+            .map(|g| g.is_open(cooldown))
+            .unwrap_or(false)
+    }
+
+    fn record_success(&self) {
+        if let Ok(mut g) = self.circuit.lock() {
+            g.record_success();
+        }
+    }
+
+    fn record_failure(&self, threshold: u32, cooldown: Duration) {
+        if let Ok(mut g) = self.circuit.lock()
+            && g.record_failure(threshold)
+        {
+            tracing::warn!(
+                provider = %self.backend.id(),
+                consecutive_failures = g.consecutive_failures,
+                cooldown_secs = cooldown.as_secs(),
+                "circuit breaker opened for gateway route"
+            );
+        }
+    }
+}
+
 pub struct LlmGatewayBuilder {
     configs: Vec<GatewayProviderConfig>,
     custom_backends: Vec<(Arc<dyn GatewayBackend>, Option<ModelPricing>, bool)>,
@@ -52,6 +151,26 @@ pub struct LlmGatewayBuilder {
     fallback_policy: FallbackPolicy,
     pricing: PricingCatalog,
     ledger: Option<UsageLedger>,
+    circuit_failure_threshold: u32,
+    circuit_cooldown: Duration,
+}
+
+impl Default for LlmGatewayBuilder {
+    fn default() -> Self {
+        Self {
+            configs: Vec::new(),
+            custom_backends: Vec::new(),
+            web_transport: None,
+            primary_route: None,
+            fallback_routes: Vec::new(),
+            retry_policy: RetryPolicy::default(),
+            fallback_policy: FallbackPolicy::default(),
+            pricing: PricingCatalog::default(),
+            ledger: None,
+            circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+            circuit_cooldown: Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
+        }
+    }
 }
 
 impl LlmGatewayBuilder {
@@ -138,26 +257,22 @@ impl LlmGatewayBuilder {
         self
     }
 
+    pub fn circuit_breaker(mut self, failure_threshold: u32, cooldown: Duration) -> Self {
+        self.circuit_failure_threshold = failure_threshold;
+        self.circuit_cooldown = cooldown;
+        self
+    }
+
     pub fn build(self) -> GatewayResult<LlmGateway> {
         let mut entries = Vec::with_capacity(self.configs.len() + self.custom_backends.len());
         for cfg in self.configs {
             let enabled = cfg.enabled;
             let pricing_override = cfg.pricing;
             let backend = instantiate_backend(cfg, self.retry_policy, self.web_transport.as_ref())?;
-            entries.push(RouteEntry {
-                backend,
-                pricing_override,
-                enabled,
-                in_active_chain: true,
-            });
+            entries.push(RouteEntry::new(backend, pricing_override, enabled, true));
         }
         for (backend, pricing_override, enabled) in self.custom_backends {
-            entries.push(RouteEntry {
-                backend,
-                pricing_override,
-                enabled,
-                in_active_chain: true,
-            });
+            entries.push(RouteEntry::new(backend, pricing_override, enabled, true));
         }
 
         assemble_gateway(
@@ -168,6 +283,8 @@ impl LlmGatewayBuilder {
             self.fallback_policy,
             self.pricing,
             self.ledger.unwrap_or_default(),
+            self.circuit_failure_threshold,
+            self.circuit_cooldown,
         )
     }
 }
@@ -178,6 +295,9 @@ pub struct LlmGateway {
     fallback_policy: FallbackPolicy,
     pricing: PricingCatalog,
     ledger: UsageLedger,
+    circuit_failure_threshold: u32,
+    circuit_cooldown: Duration,
+    last_served_max_output_tokens: AtomicU64,
 }
 
 impl LlmGateway {
@@ -198,12 +318,7 @@ impl LlmGateway {
             let enabled = cfg.enabled;
             let pricing_override = cfg.pricing;
             let backend = instantiate_backend(cfg, retry, None)?;
-            entries.push(RouteEntry {
-                backend,
-                pricing_override,
-                enabled,
-                in_active_chain: true,
-            });
+            entries.push(RouteEntry::new(backend, pricing_override, enabled, true));
         }
 
         assemble_gateway(
@@ -214,7 +329,21 @@ impl LlmGateway {
             fallback,
             pricing,
             UsageLedger::new(),
+            DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+            Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
         )
+    }
+
+    pub fn last_served_max_output_tokens(&self) -> Option<u64> {
+        let v = self.last_served_max_output_tokens.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    pub fn is_route_circuit_open(&self, route_id: &str) -> bool {
+        self.routes
+            .iter()
+            .find(|r| r.backend.id() == route_id)
+            .is_some_and(|r| r.is_circuit_open(self.circuit_cooldown))
     }
 
     pub fn ledger(&self) -> &UsageLedger {
@@ -324,10 +453,13 @@ impl LlmGateway {
 
             match result {
                 Ok(resp) => {
-                    let pricing = route
-                        .pricing_override
-                        .unwrap_or_else(|| self.pricing.lookup(&resp.model));
-                    let cost_usd = pricing.compute_cost(&resp.usage);
+                    route.record_success();
+                    let cost_usd = self.pricing.estimate_cost_for_provider_usd(
+                        route.backend.kind(),
+                        &resp.model,
+                        route.pricing_override,
+                        &resp.usage,
+                    );
 
                     self.ledger.record(CallRecord {
                         timestamp: Utc::now(),
@@ -375,6 +507,10 @@ impl LlmGateway {
 
                     attempt_errors.push(format!("{}: {}", route.backend.id(), err_msg));
 
+                    if self.should_fallback(&err) {
+                        route.record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
+                    }
+
                     if !has_more || !self.should_fallback(&err) {
                         if attempts <= 1 {
                             return Err(err);
@@ -421,12 +557,14 @@ impl LlmGateway {
                 } else {
                     None
                 };
+            let emitted_content_or_tool = Arc::new(AtomicBool::new(false));
 
             let result = scope_healthy_fallback(has_more, async {
                 match (&on_event, &deferred_terminal_events) {
                     (Some(cb), Some(deferred)) => {
                         let cb_inner = Arc::clone(cb);
                         let deferred_inner = Arc::clone(deferred);
+                        let emitted_flag = Arc::clone(&emitted_content_or_tool);
                         let wrapped: StreamEventCallback = Arc::new(move |ev: StreamEvent| {
                             match ev {
                                 StreamEvent::Usage(_) | StreamEvent::Done { .. } => {
@@ -434,7 +572,16 @@ impl LlmGateway {
                                         guard.push(ev);
                                     }
                                 }
-                                other => cb_inner(other),
+                                StreamEvent::TextDelta(ref s) => {
+                                    if !s.is_empty() {
+                                        emitted_flag.store(true, Ordering::SeqCst);
+                                    }
+                                    cb_inner(ev);
+                                }
+                                StreamEvent::ToolCallDelta { .. } => {
+                                    emitted_flag.store(true, Ordering::SeqCst);
+                                    cb_inner(ev);
+                                }
                             }
                         });
                         route
@@ -454,17 +601,20 @@ impl LlmGateway {
             .await;
 
             let latency_ms = started.elapsed().as_millis() as u64;
+            let already_streamed = emitted_content_or_tool.load(Ordering::SeqCst);
 
             match result {
                 Ok(norm) => {
                     let is_web_account = route.backend.kind() == ProviderKind::WebAccount;
-                    let pricing = route
-                        .pricing_override
-                        .unwrap_or_else(|| self.pricing.lookup(&norm.model));
                     let cost_usd = if is_web_account {
                         0.0
                     } else {
-                        pricing.compute_cost(&norm.usage)
+                        self.pricing.estimate_cost_for_provider_usd(
+                            route.backend.kind(),
+                            &norm.model,
+                            route.pricing_override,
+                            &norm.usage,
+                        )
                     };
                     let cost_label = if is_web_account {
                         Some(WEB_SUBSCRIPTION_COST_LABEL.to_string())
@@ -474,7 +624,8 @@ impl LlmGateway {
                     let is_empty_reply =
                         norm.content.trim().is_empty() && norm.tool_calls.is_empty();
 
-                    if is_empty_reply && has_more {
+                    if is_empty_reply && has_more && !already_streamed {
+                        route.record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
                         let empty_err =
                             "empty assistant reply (no content and no tool calls)".to_string();
                         self.ledger.record(CallRecord {
@@ -502,6 +653,12 @@ impl LlmGateway {
                         );
                         continue;
                     }
+
+                    route.record_success();
+                    self.last_served_max_output_tokens.store(
+                        route.backend.effective_max_output_tokens().unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
 
                     if let (Some(cb), Some(deferred)) = (&on_event, &deferred_terminal_events)
                         && let Ok(mut guard) = deferred.lock()
@@ -575,6 +732,24 @@ impl LlmGateway {
 
                     attempt_errors.push(format!("{}: {}", route.backend.id(), err_msg));
 
+                    if self.should_fallback(&err) {
+                        route.record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
+                    }
+
+                    if already_streamed {
+                        tracing::warn!(
+                            provider = %route.backend.id(),
+                            error = %err_msg,
+                            "streaming route failed after emitting deltas; aborting fallback to avoid stream corruption"
+                        );
+                        if attempts <= 1 {
+                            return Err(err);
+                        }
+                        return Err(GatewayError::NoHealthyProvider {
+                            attempts: attempt_errors,
+                        });
+                    }
+
                     if !has_more || !self.should_fallback(&err) {
                         if attempts <= 1 {
                             return Err(err);
@@ -618,7 +793,19 @@ impl LlmGateway {
                 attempts: vec!["no enabled providers configured".to_string()],
             });
         }
-        Ok(enabled)
+        if enabled.len() == 1 {
+            return Ok(enabled);
+        }
+
+        let available: Vec<&RouteEntry> = enabled
+            .iter()
+            .copied()
+            .filter(|r| r.allow_request(self.circuit_cooldown))
+            .collect();
+        if available.is_empty() {
+            return Ok(enabled);
+        }
+        Ok(available)
     }
 
     fn should_fallback(&self, err: &GatewayError) -> bool {
@@ -635,6 +822,7 @@ impl LlmGateway {
             GatewayError::Upstream(llm_err) => match llm_err {
                 LlmError::Api { status, body } => self.should_fallback_status(*status, body),
                 LlmError::PayloadTooLarge { .. } => self.fallback_policy.fallback_on_context_length,
+                LlmError::Json(_) => self.fallback_policy.fallback_on_server_error,
                 LlmError::Http(req_err) => {
                     if req_err.is_timeout() {
                         self.fallback_policy.fallback_on_timeout
@@ -649,9 +837,9 @@ impl LlmGateway {
                 self.fallback_policy.fallback_on_auth_required
             }
             GatewayError::Timeout { .. } => self.fallback_policy.fallback_on_timeout,
+            GatewayError::Json(_) => self.fallback_policy.fallback_on_server_error,
             GatewayError::UnsupportedOperation { .. } => true,
             GatewayError::MissingApiKey { .. }
-            | GatewayError::Json(_)
             | GatewayError::NoHealthyProvider { .. }
             | GatewayError::ProviderNotFound(_)
             | GatewayError::InvalidConfig(_) => false,
@@ -660,6 +848,11 @@ impl LlmGateway {
 
     fn should_fallback_status(&self, status: u16, body: &str) -> bool {
         match status {
+            401 | 403 => self.fallback_policy.fallback_on_auth_required,
+            402 | 404 => {
+                self.fallback_policy.fallback_on_server_error
+                    || self.fallback_policy.fallback_on_auth_required
+            }
             429 => self.fallback_policy.fallback_on_rate_limit,
             408 => self.fallback_policy.fallback_on_timeout,
             504 => self.fallback_policy.fallback_on_timeout || self.fallback_policy.fallback_on_server_error,
@@ -692,6 +885,10 @@ impl LlmProvider for LlmGateway {
     }
 
     fn max_output_tokens(&self) -> Option<u64> {
+        let last = self.last_served_max_output_tokens.load(Ordering::Relaxed);
+        if last > 0 {
+            return Some(last);
+        }
         self.routes
             .iter()
             .find(|r| r.enabled && r.in_active_chain)
@@ -796,6 +993,7 @@ fn instantiate_backend(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_gateway(
     entries: Vec<RouteEntry>,
     primary_id: Option<&str>,
@@ -804,6 +1002,8 @@ fn assemble_gateway(
     fallback_policy: FallbackPolicy,
     pricing: PricingCatalog,
     ledger: UsageLedger,
+    circuit_failure_threshold: u32,
+    circuit_cooldown: Duration,
 ) -> GatewayResult<LlmGateway> {
     if entries.is_empty() {
         return Err(GatewayError::InvalidConfig(
@@ -892,6 +1092,9 @@ fn assemble_gateway(
         fallback_policy,
         pricing,
         ledger,
+        circuit_failure_threshold,
+        circuit_cooldown,
+        last_served_max_output_tokens: AtomicU64::new(0),
     })
 }
 
@@ -1564,5 +1767,177 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "expected fast failover without retry backoff, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_opens_after_two_failures_skips_cooldown_and_recovers_half_open() {
+        let primary = FakeBackend::new(
+            "web-primary",
+            ProviderKind::WebAccount,
+            "web/gemini-default",
+            vec![
+                Err(GatewayError::Timeout {
+                    provider: "web-primary".into(),
+                    timeout_secs: 15,
+                }),
+                Err(GatewayError::Timeout {
+                    provider: "web-primary".into(),
+                    timeout_secs: 15,
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "primary recovered".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "web/gemini-default".into(),
+                }),
+            ],
+        );
+        let fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "qwen3:8b",
+            vec![
+                Ok(NormalizedChatResponse {
+                    content: "fb1".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "qwen3:8b".into(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "fb2".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "qwen3:8b".into(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "fb3".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "qwen3:8b".into(),
+                }),
+            ],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary.clone(), None)
+            .add_backend(fallback.clone(), None)
+            .primary_route("web-primary")
+            .fallback_routes(vec!["ollama-fallback".into()])
+            .circuit_breaker(2, Duration::from_millis(80))
+            .build()
+            .unwrap();
+
+        let make_req = || ChatRequest {
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+        };
+
+        // Failure 1 -> falls back, circuit still closed.
+        let r1 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.provider_id, "ollama-fallback");
+        assert!(!gw.is_route_circuit_open("web-primary"));
+
+        // Failure 2 -> falls back, circuit OPENS for web-primary.
+        let r2 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.provider_id, "ollama-fallback");
+        assert!(gw.is_route_circuit_open("web-primary"));
+
+        // Call 3 during cooldown -> skips web-primary completely (1 attempt)!
+        let r3 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r3.provider_id, "ollama-fallback");
+        assert_eq!(r3.attempts, 1);
+
+        // Wait for cooldown to elapse -> half-open probe succeeds and closes circuit!
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r4 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r4.provider_id, "web-primary");
+        assert!(!gw.is_route_circuit_open("web-primary"));
+    }
+
+    #[tokio::test]
+    async fn gateway_max_output_tokens_tracks_actual_serving_fallback_route_and_fallback_statuses() {
+        let primary = FakeBackend::new(
+            "primary",
+            ProviderKind::OpenAiCompatible,
+            "gpt-4o",
+            vec![Err(GatewayError::Api {
+                provider: "primary".into(),
+                status: 401,
+                body: "invalid api key".into(),
+            })],
+        );
+        let fallback = FakeBackend::new(
+            "reasoning-fallback",
+            ProviderKind::Ollama,
+            "qwen3:8b",
+            vec![Ok(NormalizedChatResponse {
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                finish_reason: Some("stop".into()),
+                model: "qwen3:8b".into(),
+            })],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(fallback, None)
+            .primary_route("primary")
+            .fallback_routes(vec!["reasoning-fallback".into()])
+            .build()
+            .unwrap();
+
+        // Before serving, returns primary cap (16384 for gpt-4o).
+        assert_eq!(gw.max_output_tokens(), Some(16_384));
+
+        // 401 should fall back to reasoning-fallback (qwen3:8b, cap 32768).
+        let resp = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.provider_id, "reasoning-fallback");
+        assert_eq!(gw.last_served_max_output_tokens(), Some(32_768));
+        assert_eq!(gw.max_output_tokens(), Some(32_768));
+
+        // Verify should_fallback covers 401/402/403/404 and Json errors.
+        assert!(gw.should_fallback(&GatewayError::Api {
+            provider: "p".into(),
+            status: 403,
+            body: "forbidden".into(),
+        }));
+        assert!(gw.should_fallback(&GatewayError::Api {
+            provider: "p".into(),
+            status: 402,
+            body: "payment required".into(),
+        }));
+        assert!(gw.should_fallback(&GatewayError::Api {
+            provider: "p".into(),
+            status: 404,
+            body: "model not found".into(),
+        }));
+        let json_err = serde_json::from_str::<serde_json::Value>("<html>502</html>").unwrap_err();
+        assert!(gw.should_fallback(&GatewayError::Json(json_err)));
     }
 }

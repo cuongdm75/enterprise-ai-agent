@@ -181,16 +181,29 @@ fn retry_delay(attempt: usize, retry: &RetryPolicy, retry_after_secs: Option<u64
     Duration::from_millis((exp + jitter).min(max_ms))
 }
 
+pub(crate) fn streaming_request_timeout(configured: Duration) -> Option<Duration> {
+    // Allow short explicit test timeouts (< read_timeout) to still enforce a total cap,
+    // while removing the total cap for normal streaming calls so long reasoning/32k-token
+    // streams rely on reqwest::Client's 45s per-chunk read_timeout instead.
+    if configured < Duration::from_secs(agent_llm::DEFAULT_HTTP_READ_TIMEOUT_SECS) {
+        Some(configured)
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn send_request_with_retry(
     client: &reqwest::Client,
     provider_id: &str,
     url: &str,
     headers: &HeaderMap,
-    body_bytes: &[u8],
-    timeout: Duration,
+    body_bytes: &bytes::Bytes,
+    timeout: Option<Duration>,
     retry: &RetryPolicy,
 ) -> GatewayResult<reqwest::Response> {
     let fast_failover = has_healthy_fallback();
+    let retry_timeout_ref =
+        timeout.unwrap_or(Duration::from_secs(agent_llm::DEFAULT_HTTP_READ_TIMEOUT_SECS));
     let mut attempt = 0usize;
     loop {
         let mut req_headers = headers.clone();
@@ -198,11 +211,13 @@ pub(crate) async fn send_request_with_retry(
             req_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
 
-        let builder = client
+        let mut builder = client
             .post(url)
-            .timeout(timeout)
             .headers(req_headers)
-            .body(body_bytes.to_vec());
+            .body(body_bytes.clone());
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
 
         match builder.send().await {
             Ok(resp) => {
@@ -242,7 +257,10 @@ pub(crate) async fn send_request_with_retry(
                 });
             }
             Err(err) => {
-                if !fast_failover && attempt < retry.max_retries && is_retryable_reqwest(&err, timeout) {
+                if !fast_failover
+                    && attempt < retry.max_retries
+                    && is_retryable_reqwest(&err, retry_timeout_ref)
+                {
                     let delay = retry_delay(attempt, retry, None);
                     tracing::warn!(
                         provider = %provider_id,

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_llm::ChatRequest;
 use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
@@ -14,18 +14,20 @@ use crate::types::{
     StreamEvent, StreamEventCallback, UsageStats,
 };
 use crate::web_tool_polyfill::{
-    StreamXmlToolParser, XmlParserEvent, build_incremental_tools_prompt,
-    build_tool_polyfill_system_prompt, format_tool_result_message,
+    StreamXmlToolParser, TOOL_RESULT_CONTINUATION_HINT, XmlParserEvent,
+    build_incremental_tools_prompt, build_tool_polyfill_system_prompt, format_tool_result_block,
 };
 use crate::web_transport::{
     WebProviderKind, WebSessionTransport, WebStreamEvent, estimate_tokens_local,
 };
 
 pub const DEFAULT_WEB_PROVIDER_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS: u64 = 45;
 
 #[derive(Debug, Clone)]
 struct ConversationSyncState {
-    last_input_hash: String,
+    last_system_hash: String,
+    last_conversation_hash: String,
     last_input_len: usize,
     last_assistant_hash: String,
     known_tool_hashes: HashMap<String, String>,
@@ -41,6 +43,30 @@ pub fn compute_conversation_hash(messages: &[Message]) -> String {
         hash_message(&mut hasher, msg);
     }
     hasher.finalize().to_hex().to_string()
+}
+
+/// Computes separate BLAKE3 hashes for leading system messages vs non-system conversation
+/// messages so dynamic per-turn system prompt updates do not force a full new web chat.
+fn compute_split_hashes(messages: &[Message]) -> (String, String) {
+    let mut sys_hasher = blake3::Hasher::new();
+    let mut conv_hasher = blake3::Hasher::new();
+    let mut sys_count = 0u64;
+    let mut conv_count = 0u64;
+    for msg in messages {
+        if msg.role == MessageRole::System {
+            sys_count += 1;
+            hash_message(&mut sys_hasher, msg);
+        } else {
+            conv_count += 1;
+            hash_message(&mut conv_hasher, msg);
+        }
+    }
+    sys_hasher.update(&sys_count.to_le_bytes());
+    conv_hasher.update(&conv_count.to_le_bytes());
+    (
+        sys_hasher.finalize().to_hex().to_string(),
+        conv_hasher.finalize().to_hex().to_string(),
+    )
 }
 
 fn hash_message(hasher: &mut blake3::Hasher, msg: &Message) {
@@ -127,6 +153,9 @@ pub fn compose_full_context_prompt(messages: &[Message], tools: &[ToolSpec]) -> 
             sections.push(rendered);
         }
     }
+    if messages.last().is_some_and(|m| m.role == MessageRole::Tool) {
+        sections.push(TOOL_RESULT_CONTINUATION_HINT.to_string());
+    }
 
     sections.join("\n\n")
 }
@@ -160,13 +189,17 @@ fn compose_incremental_prompt_with_delta(
         }
     }
 
+    let mut saw_tool_result = false;
     for msg in new_messages {
         let rendered = match msg.role {
-            MessageRole::Tool => format_tool_result_message(
-                msg.tool_name.as_deref(),
-                msg.tool_call_id.as_deref(),
-                &msg.content,
-            ),
+            MessageRole::Tool => {
+                saw_tool_result = true;
+                format_tool_result_block(
+                    msg.tool_name.as_deref(),
+                    msg.tool_call_id.as_deref(),
+                    &msg.content,
+                )
+            }
             MessageRole::User => msg.content.clone(),
             MessageRole::System => format!("[System Update]\n{}", msg.content),
             MessageRole::Assistant => render_single_message(msg),
@@ -174,6 +207,9 @@ fn compose_incremental_prompt_with_delta(
         if !rendered.trim().is_empty() {
             sections.push(rendered);
         }
+    }
+    if saw_tool_result {
+        sections.push(TOOL_RESULT_CONTINUATION_HINT.to_string());
     }
 
     sections.join("\n\n")
@@ -203,7 +239,7 @@ fn render_single_message(msg: &Message) -> String {
             }
             out
         }
-        MessageRole::Tool => format_tool_result_message(
+        MessageRole::Tool => format_tool_result_block(
             msg.tool_name.as_deref(),
             msg.tool_call_id.as_deref(),
             &msg.content,
@@ -287,8 +323,15 @@ impl WebAccountProvider {
             && state.last_model_variant.as_deref() == model_variant
             && req.messages.len() > state.last_input_len
         {
-            let prefix_hash = compute_conversation_hash(&req.messages[..state.last_input_len]);
-            if prefix_hash == state.last_input_hash {
+            let (prefix_sys_hash, prefix_conv_hash) =
+                compute_split_hashes(&req.messages[..state.last_input_len]);
+            if prefix_conv_hash == state.last_conversation_hash {
+                if prefix_sys_hash != state.last_system_hash {
+                    tracing::debug!(
+                        provider = %self.id,
+                        "system prompt drifted but conversation prefix matched; keeping incremental web session"
+                    );
+                }
                 // Check if the message right after the previous input is the assistant reply
                 // we returned (normal orchestrator loop: [..., Assistant(ours), Tool/User...]).
                 let next_msg = &req.messages[state.last_input_len];
@@ -333,6 +376,9 @@ impl WebAccountProvider {
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<NormalizedChatResponse> {
         let timeout_dur = Duration::from_secs(self.timeout_secs);
+        let overall_deadline = Instant::now() + timeout_dur;
+        let idle_timeout_dur =
+            Duration::from_secs(DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS).min(timeout_dur);
 
         // Serialize requests per WebView tab with timeout.
         let _guard = tokio::time::timeout(timeout_dur, self.request_lock.lock())
@@ -356,8 +402,15 @@ impl WebAccountProvider {
         let request_id = format!("web_{}", Uuid::new_v4().simple());
         let prompt_tokens = estimate_tokens_local(&prompt);
 
-        let mut rx = tokio::time::timeout(
-            timeout_dur,
+        let remaining_for_send = overall_deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| GatewayError::Timeout {
+                provider: self.id.clone(),
+                timeout_secs: self.timeout_secs,
+            })?;
+
+        let send_res = tokio::time::timeout(
+            remaining_for_send,
             self.transport.send_prompt_with_model(
                 self.web_kind,
                 &request_id,
@@ -370,7 +423,18 @@ impl WebAccountProvider {
         .map_err(|_| GatewayError::Timeout {
             provider: self.id.clone(),
             timeout_secs: self.timeout_secs,
-        })??;
+        });
+        let mut rx = match send_res {
+            Ok(Ok(rx)) => rx,
+            Ok(Err(err)) => {
+                self.reset_conversation_state();
+                return Err(err);
+            }
+            Err(err) => {
+                self.reset_conversation_state();
+                return Err(err);
+            }
+        };
 
         let mut parser = StreamXmlToolParser::new();
         let mut full_content = String::new();
@@ -379,11 +443,18 @@ impl WebAccountProvider {
 
         let stream_result: GatewayResult<()> = async {
             loop {
-                let next_event = tokio::time::timeout(timeout_dur, rx.recv())
+                let remaining = overall_deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| GatewayError::Timeout {
+                        provider: self.id.clone(),
+                        timeout_secs: self.timeout_secs,
+                    })?;
+                let step_timeout = remaining.min(idle_timeout_dur);
+                let next_event = tokio::time::timeout(step_timeout, rx.recv())
                     .await
                     .map_err(|_| GatewayError::Timeout {
                         provider: self.id.clone(),
-                        timeout_secs: self.timeout_secs,
+                        timeout_secs: step_timeout.as_secs().max(1),
                     })?;
 
                 let Some(event) = next_event else {
@@ -455,9 +526,9 @@ impl WebAccountProvider {
         .await;
 
         if let Err(err) = stream_result {
-            if is_new_chat {
-                self.reset_conversation_state();
-            }
+            // Reset sync_state on any failure (both new chat and incremental turn) so the
+            // next turn does not assume the web tab DOM stayed in sync.
+            self.reset_conversation_state();
             return Err(err);
         }
 
@@ -503,8 +574,10 @@ impl WebAccountProvider {
         known_tool_hashes.extend(collect_tool_hashes(&req.tools));
         let has_sent_tool_protocol = prev_has_sent_protocol || !req.tools.is_empty();
 
+        let (last_system_hash, last_conversation_hash) = compute_split_hashes(&req.messages);
         let new_state = ConversationSyncState {
-            last_input_hash: compute_conversation_hash(&req.messages),
+            last_system_hash,
+            last_conversation_hash,
             last_input_len: req.messages.len(),
             last_assistant_hash: hash_assistant_reply(&full_content, &tool_calls),
             known_tool_hashes,
@@ -900,5 +973,87 @@ mod tests {
         assert!(!calls[2].2);
         assert!(!calls[2].1.contains("[Additional Tools]"));
         assert!(!calls[2].1.contains("## Tools (EAA XML Protocol)"));
+    }
+
+    #[tokio::test]
+    async fn system_prompt_drift_keeps_incremental_session_and_hint_emitted_once_per_batch() {
+        let transport = Arc::new(RecordingMockTransport::new(vec![
+            vec![WebStreamEvent::Delta("turn1 ok".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Delta("turn2 ok".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Error("tab crashed".into())],
+            vec![WebStreamEvent::Delta("turn4 fresh".into()), WebStreamEvent::Done],
+        ]));
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, transport.clone());
+
+        let m1 = vec![Message::system("sys v1"), Message::user("hello")];
+        let r1 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m1.clone(),
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // Turn 2: system prompt changed to "sys v2" + two parallel tool results appended.
+        // Because conversation hash is separated from system hash, it must stay incremental (is_new_chat=false)
+        // and emit TOOL_RESULT_CONTINUATION_HINT only ONCE for the batch of 2 tool results!
+        let m2 = vec![
+            Message::system("sys v2 (dynamic tool hint changed)"),
+            Message::user("hello"),
+            Message::assistant(r1.content, r1.tool_calls),
+            Message::tool_result("tool_a", Some("id_1".into()), "res_a"),
+            Message::tool_result("tool_b", Some("id_2".into()), "res_b"),
+        ];
+        let r2 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m2.clone(),
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // Turn 3: incremental turn fails -> sync_state must be reset!
+        let mut m3 = m2.clone();
+        m3.push(Message::assistant(r2.content, r2.tool_calls));
+        m3.push(Message::user("next"));
+        let err = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m3.clone(),
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await;
+        assert!(err.is_err());
+
+        // Turn 4: after incremental failure, must start a fresh chat (is_new_chat=true).
+        provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m3,
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let calls = transport.recorded_calls();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0].2, "turn 1 new chat");
+        assert!(!calls[1].2, "turn 2 must stay incremental despite system drift");
+        assert_eq!(
+            calls[1].1.matches(TOOL_RESULT_CONTINUATION_HINT).count(),
+            1,
+            "continuation hint must be emitted once per batch, not repeated per tool result"
+        );
+        assert!(calls[3].2, "turn 4 must be fresh chat after turn 3 incremental failure");
     }
 }

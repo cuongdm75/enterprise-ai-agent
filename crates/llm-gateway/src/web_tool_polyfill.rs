@@ -204,23 +204,33 @@ fn format_schema_type(schema: &Value, depth: usize) -> String {
     }
 }
 
-/// Formats a tool execution result (`role: "tool"`) for injection into a follow-up web chat turn.
-pub fn format_tool_result_message(
+pub const TOOL_RESULT_CONTINUATION_HINT: &str =
+    "Use this result to continue; emit `<eaa_tool>...</eaa_tool>` if more tools are needed.";
+
+/// Formats a single `<eaa_tool_result>` XML block without repeating the continuation hint.
+pub fn format_tool_result_block(
     tool_name: Option<&str>,
     tool_call_id: Option<&str>,
     content: &str,
 ) -> String {
     let name = tool_name.unwrap_or("tool");
     match tool_call_id.filter(|s| !s.trim().is_empty()) {
-        Some(id) => format!(
-            "<eaa_tool_result name=\"{name}\" id=\"{id}\">\n{content}\n</eaa_tool_result>\n\
-Use this result to continue; emit `<eaa_tool>...</eaa_tool>` if more tools are needed."
-        ),
-        None => format!(
-            "<eaa_tool_result name=\"{name}\">\n{content}\n</eaa_tool_result>\n\
-Use this result to continue; emit `<eaa_tool>...</eaa_tool>` if more tools are needed."
-        ),
+        Some(id) => format!("<eaa_tool_result name=\"{name}\" id=\"{id}\">\n{content}\n</eaa_tool_result>"),
+        None => format!("<eaa_tool_result name=\"{name}\">\n{content}\n</eaa_tool_result>"),
     }
+}
+
+/// Formats a tool execution result (`role: "tool"`) for injection into a follow-up web chat turn.
+pub fn format_tool_result_message(
+    tool_name: Option<&str>,
+    tool_call_id: Option<&str>,
+    content: &str,
+) -> String {
+    format!(
+        "{}\n{}",
+        format_tool_result_block(tool_name, tool_call_id, content),
+        TOOL_RESULT_CONTINUATION_HINT
+    )
 }
 
 #[derive(Debug, Clone)]

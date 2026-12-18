@@ -336,17 +336,34 @@ pub fn check_payload_size(payload: &Value, max_bytes: usize) -> GatewayResult<Ve
     Ok(bytes)
 }
 
+pub fn check_payload_size_bytes(payload: &Value, max_bytes: usize) -> GatewayResult<bytes::Bytes> {
+    check_payload_size(payload, max_bytes).map(bytes::Bytes::from)
+}
+
 pub fn is_local_url(base_url: &str) -> bool {
-    let lower = base_url.to_ascii_lowercase();
-    lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    match parsed.host_str() {
+        Some(host) => {
+            let h = host.to_ascii_lowercase();
+            h == "localhost"
+                || h == "127.0.0.1"
+                || h == "::1"
+                || h == "[::1]"
+                || h.ends_with(".localhost")
+        }
+        None => false,
+    }
 }
 
 pub fn uses_max_completion_tokens(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
-    lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-        || lower.starts_with("gpt-5")
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("gpt-5")
 }
 
 pub fn detect_image_media_type(raw: &str) -> (&'static str, &str) {
@@ -483,9 +500,14 @@ mod tests {
         );
         assert!(is_local_url("http://127.0.0.1:11434"));
         assert!(is_local_url("http://localhost:8080/v1"));
+        assert!(is_local_url("http://[::1]:8080/v1"));
         assert!(!is_local_url("https://api.openai.com"));
+        assert!(!is_local_url("https://evil.com/localhost"));
+        assert!(!is_local_url("https://localhost.evil.com/v1"));
         assert!(uses_max_completion_tokens("o3-mini"));
+        assert!(uses_max_completion_tokens("openai/o3-mini"));
         assert!(uses_max_completion_tokens("gpt-5"));
+        assert!(uses_max_completion_tokens("openai/gpt-5"));
         assert!(!uses_max_completion_tokens("gpt-4o-mini"));
     }
 }
