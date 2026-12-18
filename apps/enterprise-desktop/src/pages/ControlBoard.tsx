@@ -34,6 +34,8 @@ export interface ControlBoardProps {
   ) => Promise<void>;
 }
 
+const ACTIVE_JOB_STATUSES = new Set(["queued", "planning", "executing", "verifying"]);
+
 const ACTIVE_SWARM_STATUSES = new Set<SwarmStatus>([
   "analyzing",
   "planning",
@@ -186,10 +188,16 @@ export default function ControlBoard({
     }
   }, []);
 
-  // Register event listeners once on mount
+  const hasActiveWork = useMemo(
+    () =>
+      cards.some((c) => ACTIVE_JOB_STATUSES.has(c.job.status)) ||
+      swarmRuns.some((r) => ACTIVE_SWARM_STATUSES.has(r.status)),
+    [cards, swarmRuns],
+  );
+
+  // Register event listeners once on mount; rely on `job-updated` / `swarm-updated` when idle
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 2500);
     const unlistenJobPromise = listen<JobUpdatedEvent>("job-updated", (ev) => {
       refresh();
       const curSelected = selectedIdRef.current;
@@ -201,11 +209,17 @@ export default function ControlBoard({
       refresh();
     });
     return () => {
-      clearInterval(timer);
       unlistenJobPromise.then((u) => u());
       unlistenSwarmPromise.then((u) => u());
     };
   }, [refresh, loadDetail]);
+
+  // Only poll every 2.5s while at least one job or swarm run is actively executing
+  useEffect(() => {
+    if (!hasActiveWork) return;
+    const timer = setInterval(refresh, 2500);
+    return () => clearInterval(timer);
+  }, [hasActiveWork, refresh]);
 
   useEffect(() => {
     if (selectedId) {

@@ -394,8 +394,11 @@ pub async fn install_app(
 }
 
 #[tauri::command]
-pub fn uninstall_app(rt: State<'_, AppRuntime>, app: String) -> Result<(), String> {
-    rt.uninstall_app(&app).map_err(err_str)
+pub async fn uninstall_app(rt: State<'_, AppRuntime>, app: String) -> Result<(), String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.uninstall_app(&app).map_err(err_str))
+        .await
+        .map_err(|e| format!("uninstall_app join error: {e}"))?
 }
 
 #[tauri::command]
@@ -421,31 +424,36 @@ pub async fn update_all_apps(
 }
 
 #[tauri::command]
-pub fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
-    let jobs = rt.list_jobs().map_err(err_str)?;
-    let mut out = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        let tasks = rt.storage().list_tasks(&job.id).map_err(err_str)?;
-        let assigned_task_count = tasks.iter().filter(|t| t.status == "assigned").count();
-        let pending_approval_summary = rt
-            .storage()
-            .get_pending_approval(&job.id)
-            .map_err(err_str)?
-            .map(|a| a.summary);
-        let artifacts = rt.list_job_artifacts(&job.id).unwrap_or_default();
-        let total_tokens = job.token_in + job.token_out;
-        let agent_tokens = rt.job_agent_tokens(&job.id, &job);
-        out.push(JobCardDto {
-            task_count: tasks.len(),
-            assigned_task_count,
-            pending_approval_summary,
-            artifacts,
-            total_tokens,
-            agent_tokens,
-            job,
-        });
-    }
-    Ok(out)
+pub async fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        let jobs = runtime.list_jobs().map_err(err_str)?;
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let tasks = runtime.storage().list_tasks(&job.id).map_err(err_str)?;
+            let assigned_task_count = tasks.iter().filter(|t| t.status == "assigned").count();
+            let pending_approval_summary = runtime
+                .storage()
+                .get_pending_approval(&job.id)
+                .map_err(err_str)?
+                .map(|a| a.summary);
+            let artifacts = runtime.list_job_artifacts(&job.id).unwrap_or_default();
+            let total_tokens = job.token_in + job.token_out;
+            let agent_tokens = runtime.job_agent_tokens(&job.id, &job);
+            out.push(JobCardDto {
+                task_count: tasks.len(),
+                assigned_task_count,
+                pending_approval_summary,
+                artifacts,
+                total_tokens,
+                agent_tokens,
+                job,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("list_jobs join error: {e}"))?
 }
 
 #[tauri::command]
@@ -566,12 +574,16 @@ pub fn reject_job(
 }
 
 #[tauri::command]
-pub fn rollback_job(
+pub async fn rollback_job(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
     job_id: String,
 ) -> Result<Vec<String>, String> {
-    let restored = rt.rollback(&job_id).map_err(err_str)?;
+    let runtime = Arc::clone(rt.inner());
+    let job_id_clone = job_id.clone();
+    let restored = tokio::task::spawn_blocking(move || runtime.rollback(&job_id_clone).map_err(err_str))
+        .await
+        .map_err(|e| format!("rollback_job join error: {e}"))??;
     emit_job_updated(&app, &job_id, "rolled_back", None);
     Ok(restored)
 }
@@ -586,53 +598,74 @@ pub fn assign_task(
 }
 
 #[tauri::command]
-pub fn knowledge_index(rt: State<'_, AppRuntime>, dir: String) -> Result<usize, String> {
-    let count = rt
-        .knowledge_index(PathBuf::from(&dir).as_path())
-        .map_err(err_str)?;
-    rt.update_config(|cfg| {
-        if !cfg.setup.knowledge_dirs.contains(&dir) {
-            cfg.setup.knowledge_dirs.push(dir);
-        }
+pub async fn knowledge_index(rt: State<'_, AppRuntime>, dir: String) -> Result<usize, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        let count = runtime
+            .knowledge_index(PathBuf::from(&dir).as_path())
+            .map_err(err_str)?;
+        runtime
+            .update_config(|cfg| {
+                if !cfg.setup.knowledge_dirs.contains(&dir) {
+                    cfg.setup.knowledge_dirs.push(dir);
+                }
+            })
+            .map_err(err_str)?;
+        Ok(count)
     })
-    .map_err(err_str)?;
-    Ok(count)
+    .await
+    .map_err(|e| format!("knowledge_index join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn knowledge_search(
+pub async fn knowledge_search(
     rt: State<'_, AppRuntime>,
     query: String,
 ) -> Result<Vec<KnowledgeHit>, String> {
-    rt.knowledge_search(&query, 5).map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.knowledge_search(&query, 5).map_err(err_str))
+        .await
+        .map_err(|e| format!("knowledge_search join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn knowledge_index_tagged(
+pub async fn knowledge_index_tagged(
     rt: State<'_, AppRuntime>,
     dir: String,
     tag: String,
 ) -> Result<usize, String> {
-    let count = rt
-        .knowledge_index_tagged(PathBuf::from(&dir).as_path(), &tag)
-        .map_err(err_str)?;
-    rt.update_config(|cfg| {
-        if !cfg.setup.knowledge_dirs.contains(&dir) {
-            cfg.setup.knowledge_dirs.push(dir);
-        }
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        let count = runtime
+            .knowledge_index_tagged(PathBuf::from(&dir).as_path(), &tag)
+            .map_err(err_str)?;
+        runtime
+            .update_config(|cfg| {
+                if !cfg.setup.knowledge_dirs.contains(&dir) {
+                    cfg.setup.knowledge_dirs.push(dir);
+                }
+            })
+            .map_err(err_str)?;
+        Ok(count)
     })
-    .map_err(err_str)?;
-    Ok(count)
+    .await
+    .map_err(|e| format!("knowledge_index_tagged join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn knowledge_search_tagged(
+pub async fn knowledge_search_tagged(
     rt: State<'_, AppRuntime>,
     query: String,
     tag: Option<String>,
 ) -> Result<Vec<KnowledgeHit>, String> {
-    rt.knowledge_search_tagged(&query, tag.as_deref(), 5)
-        .map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .knowledge_search_tagged(&query, tag.as_deref(), 5)
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("knowledge_search_tagged join error: {e}"))?
 }
 
 // ---- Job Live Controls (M3) ----

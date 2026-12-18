@@ -78,6 +78,8 @@ pub struct WebProviderAdapterConfig {
     pub new_chat_selectors: Vec<String>,
     #[serde(default)]
     pub file_input_selectors: Vec<String>,
+    #[serde(default = "default_supports_file_upload")]
+    pub supports_file_upload: bool,
     #[serde(default)]
     pub captcha_selectors: Vec<String>,
     #[serde(default)]
@@ -98,6 +100,10 @@ fn default_max_inline_chars() -> usize {
     32_000
 }
 
+fn default_supports_file_upload() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsKnownModelPayload<'a> {
@@ -116,6 +122,7 @@ struct JsAdapterInjectionPayload<'a> {
     send_button_selectors: &'a [String],
     new_chat_selectors: &'a [String],
     file_input_selectors: &'a [String],
+    supports_file_upload: bool,
     captcha_selectors: &'a [String],
     login_dom_selectors: &'a [String],
     login_url_patterns: &'a [String],
@@ -243,6 +250,7 @@ fn build_initialization_script(
         send_button_selectors: &adapter.send_button_selectors,
         new_chat_selectors: &adapter.new_chat_selectors,
         file_input_selectors: &adapter.file_input_selectors,
+        supports_file_upload: adapter.supports_file_upload,
         captcha_selectors: &adapter.captcha_selectors,
         login_dom_selectors: &adapter.login_dom_selectors,
         login_url_patterns: &adapter.login_url_patterns,
@@ -267,6 +275,28 @@ fn is_allowed_oauth_host(url: &Url, allowed_hosts: &[String]) -> bool {
     })
 }
 
+fn decide_oauth_popup_response<R: tauri::Runtime>(
+    provider: WebProviderKind,
+    url: &Url,
+    allowed_hosts: &[String],
+) -> NewWindowResponse<R> {
+    if is_allowed_oauth_host(url, allowed_hosts) {
+        tracing::info!(
+            provider = provider.as_str(),
+            url = %url,
+            "allowing OAuth popup in shared isolated WebView profile"
+        );
+        NewWindowResponse::Allow
+    } else {
+        tracing::warn!(
+            provider = provider.as_str(),
+            url = %url,
+            "denying non-allowlisted popup window"
+        );
+        NewWindowResponse::Deny
+    }
+}
+
 fn url_matches_any_pattern(url_str: &str, patterns: &[String]) -> bool {
     let lower = url_str.to_ascii_lowercase();
     patterns
@@ -285,6 +315,8 @@ fn provider_index(provider: WebProviderKind) -> usize {
 struct ProviderSync {
     ready: AtomicBool,
     notify: Notify,
+    models_notify: Notify,
+    last_unready_error: StdMutex<Option<String>>,
     tab_sem: Arc<Semaphore>,
 }
 
@@ -293,6 +325,8 @@ impl ProviderSync {
         Self {
             ready: AtomicBool::new(false),
             notify: Notify::new(),
+            models_notify: Notify::new(),
+            last_unready_error: StdMutex::new(None),
             tab_sem: Arc::new(Semaphore::new(1)),
         }
     }
@@ -408,7 +442,39 @@ impl TauriWebSessionTransport {
     fn set_provider_ready(&self, provider: WebProviderKind, is_ready: bool) {
         let sync = self.provider_sync(provider);
         sync.ready.store(is_ready, Ordering::Release);
+        if is_ready && let Ok(mut guard) = sync.last_unready_error.lock() {
+            *guard = None;
+        }
         sync.notify.notify_waiters();
+    }
+
+    fn set_provider_unready_error(&self, provider: WebProviderKind, reason: String) {
+        let sync = self.provider_sync(provider);
+        sync.ready.store(false, Ordering::Release);
+        if let Ok(mut guard) = sync.last_unready_error.lock() {
+            *guard = Some(reason);
+        }
+        sync.notify.notify_waiters();
+    }
+
+    fn configured_ready_timeout(&self, provider: WebProviderKind) -> Duration {
+        let cfg = self.runtime.config_snapshot();
+        let route_timeout = cfg
+            .gateway
+            .routes
+            .iter()
+            .find(|r| {
+                r.enabled
+                    && (WebProviderKind::parse(&r.provider) == Some(provider)
+                        || WebProviderKind::from_model_alias(&r.model) == Some(provider)
+                        || r.id.eq_ignore_ascii_case(provider.route_id()))
+            })
+            .and_then(|r| r.timeout_secs)
+            .filter(|&secs| secs > 0);
+        let secs = route_timeout
+            .or_else(|| (cfg.llm.timeout_secs > 0).then_some(cfg.llm.timeout_secs))
+            .unwrap_or(60);
+        Duration::from_secs(secs)
     }
 
     async fn wait_until_ready(
@@ -440,13 +506,24 @@ impl TauriWebSessionTransport {
                     status.as_str()
                 ));
             }
-
-            // Actively nudge the bridge to re-check DOM state instead of passively waiting 15s
-            if let Some(win) = self.app.get_webview_window(label) {
-                let _ = win.eval(
-                    "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.detectPageState === 'function') { window.__EAA_BRIDGE__.detectPageState(true); }",
-                );
+            if let Ok(guard) = sync.last_unready_error.lock()
+                && let Some(ref err_msg) = *guard
+            {
+                return Err(err_msg.clone());
             }
+
+            let Some(win) = self.app.get_webview_window(label) else {
+                return Err(format!(
+                    "Cửa sổ WebView {} không tồn tại hoặc đã bị đóng.",
+                    provider.display_label()
+                ));
+            };
+
+            // Event-driven readiness with an initial bridge check and gentle fallback nudges
+            // so ready/auth signals wake this future immediately via `Notify`.
+            let _ = win.eval(
+                "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.detectPageState === 'function') { window.__EAA_BRIDGE__.detectPageState(true); }",
+            );
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -456,7 +533,12 @@ impl TauriWebSessionTransport {
                     timeout.as_secs()
                 ));
             }
-            let step = remaining.min(Duration::from_millis(if nudge_count < 3 { 450 } else { 900 }));
+            let backoff_ms = match nudge_count {
+                0 => 1_000,
+                1 => 2_000,
+                _ => 4_000,
+            };
+            let step = remaining.min(Duration::from_millis(backoff_ms));
             nudge_count = nudge_count.saturating_add(1);
 
             match tokio::time::timeout(step, notified).await {
@@ -464,6 +546,7 @@ impl TauriWebSessionTransport {
                     if sync.ready.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    // Woken by an auth/unready state transition — re-check immediately on next loop iteration.
                 }
                 Err(_) => {
                     if tokio::time::Instant::now() >= deadline {
@@ -790,18 +873,10 @@ impl TauriWebSessionTransport {
                 true
             })
             .on_new_window(move |url, _features| {
-                // Allow OAuth and SSO popups natively via WebView2/WKWebView so they
-                // automatically share the same isolated `data_directory` cookies/session,
-                // preserve `window.opener` for OAuth postMessage callbacks, auto-close
-                // when auth finishes, and never deadlock WebView2 COM STA callbacks.
-                if is_allowed_oauth_host(&url, &allowed_oauth_hosts) {
-                    tracing::info!(
-                        provider = provider.as_str(),
-                        url = %url,
-                        "allowing OAuth popup in shared isolated WebView profile"
-                    );
-                }
-                NewWindowResponse::Allow
+                // Allow ONLY allowlisted OAuth/SSO popups natively via WebView2/WKWebView
+                // so they share the isolated `data_directory` cookies/session and preserve
+                // `window.opener` for OAuth postMessage callbacks. Deny all other popups.
+                decide_oauth_popup_response(provider, &url, &allowed_oauth_hosts)
             })
             .build()
             .map_err(|e| format!("Không thể khởi tạo cửa sổ WebView `{label}`: {e}"))?;
@@ -915,11 +990,14 @@ impl TauriWebSessionTransport {
         };
 
         let _ = self.wait_until_ready(provider, Duration::from_secs(8)).await;
+        let notified = self.provider_sync(provider).models_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let _ = win.eval(
             "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.discoverModels === 'function') { window.__EAA_BRIDGE__.discoverModels(true); }",
         );
-        // Wait briefly for the bridge event to populate `model_cache`
-        tokio::time::sleep(Duration::from_millis(650)).await;
+        // Wait for the bridge `models_discovered` event instead of a fixed sleep.
+        let _ = tokio::time::timeout(Duration::from_millis(2_500), notified).await;
         Ok(self.build_account_dto(self.read_account_info(provider)))
     }
 
@@ -954,12 +1032,15 @@ impl TauriWebSessionTransport {
                 .app
                 .get_webview_window(window_label_for_provider(provider))
         {
+            let notified = self.provider_sync(provider).models_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let target_json =
                 serde_json::to_string(target).unwrap_or_else(|_| "\"\"".to_string());
             let _ = win.eval(&format!(
                 "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.selectModel === 'function') {{ window.__EAA_BRIDGE__.selectModel({target_json}); }}"
             ));
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(1_500), notified).await;
         }
 
         let dto = self.build_account_dto(self.read_account_info(provider));
@@ -989,28 +1070,38 @@ impl TauriWebSessionTransport {
             let _ = win.destroy();
         }
 
-        // Delete isolated profile directory (retry briefly on Windows while WebView2 releases locks)
+        // Delete isolated profile directory off the async runtime thread
+        // (retry briefly on Windows while WebView2 releases locks).
         let profile_dir = profile_dir_for_provider(&self.app_data_dir(), provider);
-        if profile_dir.exists() {
-            for attempt in 0..5 {
-                match fs::remove_dir_all(&profile_dir) {
-                    Ok(()) => break,
-                    Err(err) if attempt < 4 => {
-                        tracing::debug!(
-                            path = %profile_dir.display(),
-                            attempt,
-                            error = %err,
-                            "retrying removal of web profile directory"
-                        );
-                        tokio::time::sleep(Duration::from_millis(180)).await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %profile_dir.display(),
-                            error = %err,
-                            "could not fully remove web profile directory immediately"
-                        );
-                    }
+        for attempt in 0..5 {
+            let dir_clone = profile_dir.clone();
+            let remove_res = tokio::task::spawn_blocking(move || {
+                if !dir_clone.exists() {
+                    Ok(())
+                } else {
+                    fs::remove_dir_all(&dir_clone)
+                }
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|res| res);
+            match remove_res {
+                Ok(()) => break,
+                Err(err) if attempt < 4 => {
+                    tracing::debug!(
+                        path = %profile_dir.display(),
+                        attempt,
+                        error = %err,
+                        "retrying removal of web profile directory"
+                    );
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %profile_dir.display(),
+                        error = %err,
+                        "could not fully remove web profile directory immediately"
+                    );
                 }
             }
         }
@@ -1116,7 +1207,13 @@ impl TauriWebSessionTransport {
                 self.set_provider_ready(provider, true);
             }
             "attention_needed" | "login_required" => {
-                self.set_provider_ready(provider, false);
+                let err_detail = detail.clone().unwrap_or_else(|| {
+                    format!(
+                        "Phiên {} cần xác minh lại để tiếp tục.",
+                        provider.display_label()
+                    )
+                });
+                self.set_provider_unready_error(provider, err_detail.clone());
                 let current = self.read_account_info(provider);
                 let has_active_request = {
                     let active = self.active_requests_by_provider.lock().await;
@@ -1140,17 +1237,11 @@ impl TauriWebSessionTransport {
                     } else {
                         "session_expired"
                     };
-                    let msg = detail.unwrap_or_else(|| {
-                        format!(
-                            "Phiên {} cần xác minh lại để tiếp tục.",
-                            provider.display_label()
-                        )
-                    });
-                    self.emit_attention_needed(provider, reason, &msg);
+                    self.emit_attention_needed(provider, reason, &err_detail);
                     self.fail_active_request_auth_required(provider).await;
                 }
             }
-            "models_discovered" => {
+            "models_discovered" | "model_selected" => {
                 if let Some(raw_json) = detail.as_deref()
                     && let Ok(parsed) =
                         serde_json::from_str::<DiscoveredModelsEventPayload>(raw_json)
@@ -1194,6 +1285,7 @@ impl TauriWebSessionTransport {
                     let dto = self.build_account_dto(self.read_account_info(provider));
                     let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
                 }
+                self.provider_sync(provider).models_notify.notify_waiters();
             }
             _ => {}
         }
@@ -1269,10 +1361,17 @@ impl WebSessionTransport for TauriWebSessionTransport {
         };
 
         // Ensure the WebView bridge has loaded and signaled ready before evaluating JS,
-        // avoiding silent no-op win.eval calls that otherwise stall for 120s.
-        if let Err(msg) = self.wait_until_ready(provider, Duration::from_secs(15)).await {
+        // honoring the configured route/LLM timeout and fast-failing on auth/unready errors.
+        let ready_timeout = self.configured_ready_timeout(provider);
+        if let Err(msg) = self.wait_until_ready(provider, ready_timeout).await {
             let status = self.read_account_info(provider).status;
-            return Err(if status != WebProviderStatus::Connected {
+            let has_unready_err = self
+                .provider_sync(provider)
+                .last_unready_error
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            return Err(if status != WebProviderStatus::Connected || has_unready_err {
                 GatewayError::AuthenticationRequired {
                     provider: provider.as_str().to_string(),
                     message: msg,
@@ -1280,7 +1379,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
             } else {
                 GatewayError::Timeout {
                     provider: provider.as_str().to_string(),
-                    timeout_secs: 15,
+                    timeout_secs: ready_timeout.as_secs(),
                 }
             });
         }
@@ -1302,16 +1401,31 @@ impl WebSessionTransport for TauriWebSessionTransport {
             active.insert(provider, request_id.to_string());
         }
 
-        // Release tab permit automatically if the consumer drops `rx` (e.g. on timeout/cancel).
+        // Release tab permit automatically and abort the in-flight JS stream if the consumer
+        // drops `rx` (e.g. on timeout/cancel).
         let streams_for_drop = Arc::clone(&self.streams);
         let active_for_drop = Arc::clone(&self.active_requests_by_provider);
+        let app_for_drop = self.app.clone();
+        let label_for_drop = label.to_string();
         let req_id_for_drop = request_id.to_string();
         tauri::async_runtime::spawn(async move {
             tx_drop_watch.closed().await;
-            let mut streams = streams_for_drop.lock().await;
-            if streams.remove(&req_id_for_drop).is_some() {
-                let mut active = active_for_drop.lock().await;
-                active.retain(|_, rid| rid != &req_id_for_drop);
+            let removed = {
+                let mut streams = streams_for_drop.lock().await;
+                streams.remove(&req_id_for_drop).is_some()
+            };
+            if removed {
+                {
+                    let mut active = active_for_drop.lock().await;
+                    active.retain(|_, rid| rid != &req_id_for_drop);
+                }
+                if let Some(win) = app_for_drop.get_webview_window(&label_for_drop) {
+                    let req_json = serde_json::to_string(&req_id_for_drop)
+                        .unwrap_or_else(|_| "\"\"".to_string());
+                    let _ = win.eval(&format!(
+                        "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.abortRequest === 'function') {{ window.__EAA_BRIDGE__.abortRequest({req_json}); }}"
+                    ));
+                }
             }
         });
 
@@ -1400,10 +1514,13 @@ pub async fn disconnect_web_provider(
 }
 
 #[tauri::command]
-pub fn get_all_web_providers_status(
+pub async fn get_all_web_providers_status(
     transport: State<'_, SharedWebTransport>,
 ) -> Result<Vec<WebAccountInfoDto>, String> {
-    Ok(transport.list_all_accounts())
+    let transport_arc = Arc::clone(transport.inner());
+    tokio::task::spawn_blocking(move || transport_arc.list_all_accounts())
+        .await
+        .map_err(|e| format!("Lỗi đọc trạng thái tài khoản Web: {e}"))
 }
 
 #[tauri::command]
@@ -1517,5 +1634,30 @@ mod tests {
             &Url::parse("https://evil-accounts.google.com.attacker.test/").unwrap(),
             &allowed
         ));
+        assert!(matches!(
+            decide_oauth_popup_response::<tauri::Wry>(
+                WebProviderKind::GeminiWeb,
+                &Url::parse("https://accounts.google.com/o/oauth2/auth").unwrap(),
+                &allowed
+            ),
+            NewWindowResponse::Allow
+        ));
+        assert!(matches!(
+            decide_oauth_popup_response::<tauri::Wry>(
+                WebProviderKind::GeminiWeb,
+                &Url::parse("https://evil.example.com/phish").unwrap(),
+                &allowed
+            ),
+            NewWindowResponse::Deny
+        ));
+    }
+
+    #[test]
+    fn bundled_gemini_disables_file_upload_while_others_enable() {
+        let cfg = toml::from_str::<WebAdaptersConfig>(DEFAULT_WEB_ADAPTERS_TOML)
+            .expect("bundled web_adapters.toml must parse");
+        assert!(!cfg.providers["gemini_web"].supports_file_upload);
+        assert!(cfg.providers["chatgpt_web"].supports_file_upload);
+        assert!(cfg.providers["claude_web"].supports_file_upload);
     }
 }
