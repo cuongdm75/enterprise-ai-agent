@@ -309,11 +309,11 @@ impl Storage {
         })
     }
 
-    /// Lists all `chat_logs` entries for `session_id` ordered by `(turn_no ASC, id ASC)`.
+    /// Lists all `chat_logs` entries for `session_id` in strict chronological insertion order (`id ASC`).
     pub fn list_chat_logs(&self, session_id: &str) -> Result<Vec<ChatLogEntry>> {
         let conn = self.lock_conn()?;
         let sql = format!(
-            "SELECT {CHAT_LOG_COLS} FROM chat_logs WHERE session_id = ?1 ORDER BY turn_no ASC, id ASC"
+            "SELECT {CHAT_LOG_COLS} FROM chat_logs WHERE session_id = ?1 ORDER BY id ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![session_id], row_to_chat_log)?;
@@ -324,13 +324,13 @@ impl Storage {
         Ok(out)
     }
 
-    /// Lists only tool-call audit entries (`tool_name IS NOT NULL`) for `session_id` ordered by `(turn_no ASC, id ASC)`.
+    /// Lists only tool-call audit entries (`tool_name IS NOT NULL`) for `session_id` in strict chronological insertion order (`id ASC`).
     pub fn list_tool_audit_logs(&self, session_id: &str) -> Result<Vec<ChatLogEntry>> {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {CHAT_LOG_COLS} FROM chat_logs \
              WHERE session_id = ?1 AND tool_name IS NOT NULL \
-             ORDER BY turn_no ASC, id ASC"
+             ORDER BY id ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![session_id], row_to_chat_log)?;
@@ -559,6 +559,50 @@ mod tests {
         assert!(storage.delete_chat_session("sess-ws").unwrap());
         assert_eq!(storage.get_chat_session("sess-ws").unwrap(), None);
         assert!(storage.list_chat_logs("sess-ws").unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_chat_logs_preserves_chronological_insertion_order_when_turn_no_resets() {
+        let tmp = TempDir::new().unwrap();
+        let storage = Storage::open(
+            &tmp.path().join("chat_order.db"),
+            &tmp.path().join("snaps"),
+        )
+        .unwrap();
+
+        // Simulate Turn 1 with retries/multi-step pushing turn_no up to 3.
+        let m1 = storage
+            .append_chat_log(&NewChatLogEntry::message("sess-order", 1, "user", "First question"))
+            .unwrap();
+        let m2 = storage
+            .append_chat_log(&NewChatLogEntry::message("sess-order", 3, "assistant", "First answer"))
+            .unwrap();
+        // Simulate Turn 2 after context compaction or retry where turn_no resets to 1 or 2.
+        let m3 = storage
+            .append_chat_log(&NewChatLogEntry::message("sess-order", 2, "user", "Second question"))
+            .unwrap();
+        let m4 = storage
+            .append_chat_log(&NewChatLogEntry::message("sess-order", 2, "assistant", "Second answer"))
+            .unwrap();
+        let m5 = storage
+            .append_chat_log(&NewChatLogEntry::message("sess-order", 1, "user", "Third question"))
+            .unwrap();
+
+        let logs = storage.list_chat_logs("sess-order").unwrap();
+        assert_eq!(
+            logs.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![m1.id, m2.id, m3.id, m4.id, m5.id]
+        );
+        assert_eq!(
+            logs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            vec![
+                "First question",
+                "First answer",
+                "Second question",
+                "Second answer",
+                "Third question",
+            ]
+        );
     }
 
     #[test]
