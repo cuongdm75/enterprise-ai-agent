@@ -115,6 +115,31 @@ function isSyntheticRetryPrompt(content: string): boolean {
   );
 }
 
+function isInternalToolCallLog(content: string): boolean {
+  const trimmed = content.trim();
+  return /^\[tool_calls:\s*[\s\S]*\]$/.test(trimmed);
+}
+
+function normalizeMessageForDedupe(content: string): string {
+  return content
+    .replace(/<request_plan>[\s\S]*?<\/request_plan>/g, "")
+    .replace(/<workspace_files>[\s\S]*?<\/workspace_files>/g, "")
+    .trim();
+}
+
+function assistantTextMatches(persisted: string, streaming: string): boolean {
+  const p = persisted.trim();
+  const s = streaming.trim();
+  if (!p || !s) return false;
+  if (p === s) return true;
+  // agent-harness truncates persisted chat_logs assistant entries at 2000 chars.
+  const prefixLen = Math.min(p.length, 1800);
+  if (prefixLen >= 120 && s.startsWith(p.slice(0, prefixLen))) {
+    return true;
+  }
+  return false;
+}
+
 function parseJsonObjectFromToolResult(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -370,6 +395,10 @@ export default function CopilotChat({
   const [liveResearchSources, setLiveResearchSources] = useState<ResearchSourceCardDto[]>([]);
   const [savedResearchDocIds, setSavedResearchDocIds] = useState<Record<string, boolean>>({});
   const [kbWorkspaces, setKbWorkspaces] = useState<KbWorkspaceProgressDto[]>([]);
+  const [optimisticUserMsg, setOptimisticUserMsg] = useState<{
+    conversationId: string | null;
+    content: string;
+  } | null>(null);
 
   const messagesBoxRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -378,6 +407,8 @@ export default function CopilotChat({
   const activeSwarmIdRef = useRef<string | null>(null);
   const justCreatedConvRef = useRef<string | null>(null);
   const prevMsgCountRef = useRef<number>(0);
+  const isNearBottomRef = useRef<boolean>(true);
+  const forceScrollBottomRef = useRef<boolean>(false);
   const dismissedApprovalIdRef = useRef<string | null>(null);
   const approvedApprovalIdRef = useRef<string | null>(null);
   const lastStreamDeltaAtRef = useRef<number>(0);
@@ -936,6 +967,10 @@ export default function CopilotChat({
     setStreamError(null);
     clearPendingThoughtDeltas();
     setStreamingThoughts([]);
+    setOptimisticUserMsg(null);
+    prevMsgCountRef.current = 0;
+    isNearBottomRef.current = true;
+    forceScrollBottomRef.current = true;
     lastStreamDeltaAtRef.current = 0;
     setLiveToolCalls([]);
     setStreamPlan(null);
@@ -1031,67 +1066,155 @@ export default function CopilotChat({
   }, [activeConversationId, optimizationsVersion]);
 
   const chatLogMessages = useMemo(() => {
+    const parsedJsonMessages: Array<{
+      id: string;
+      role: "user" | "assistant";
+      content: string;
+      toolName: string | null;
+    }> = [];
+    if (detail?.job.messages_json) {
+      try {
+        const parsed = JSON.parse(detail.job.messages_json) as ChatMessageItem[];
+        parsed.forEach((m, idx) => {
+          if (
+            (m.role === "user" || m.role === "assistant") &&
+            m.content.trim().length > 0 &&
+            !(m.role === "user" && isSyntheticRetryPrompt(m.content))
+          ) {
+            parsedJsonMessages.push({
+              id: `msg-${idx}`,
+              role: m.role as "user" | "assistant",
+              content: m.content,
+              toolName: m.tool_name ?? null,
+            });
+          }
+        });
+      } catch {
+        // ignore malformed messages_json
+      }
+    }
+
     const logs: ChatLogEntry[] = sessionHistory?.chatLogs ?? [];
+    let items: Array<{
+      id: string;
+      role: "user" | "assistant";
+      content: string;
+      toolName: string | null;
+    }>;
+
     if (logs.length > 0) {
-      return logs
-        .filter((l) => (l.role === "user" || l.role === "assistant") && l.content.trim().length > 0)
+      // Strictly sort by monotonic auto-increment id so older messages always stay on top
+      // and newer messages always append at the bottom even if turn_no resets after compaction/retry.
+      items = [...logs]
+        .sort((a, b) => a.id - b.id)
+        .filter(
+          (l) =>
+            (l.role === "user" || l.role === "assistant") &&
+            l.content.trim().length > 0 &&
+            !(l.role === "user" && isSyntheticRetryPrompt(l.content)) &&
+            !(l.role === "assistant" && isInternalToolCallLog(l.content)),
+        )
         .map((l) => ({
           id: `log-${l.id}`,
           role: l.role as "user" | "assistant",
           content: l.content,
           toolName: l.tool_name,
         }));
+
+      // If the user just sent a follow-up message, messages_json already has it before
+      // agent-harness asynchronously appends it to chat_logs; append it at the bottom now
+      // so the streaming assistant response never appears above or without the user turn.
+      const lastJsonMsg = parsedJsonMessages[parsedJsonMessages.length - 1];
+      if (lastJsonMsg && lastJsonMsg.role === "user") {
+        const lastLogItem = items[items.length - 1];
+        const lastJsonNorm = normalizeMessageForDedupe(lastJsonMsg.content);
+        const alreadyTrailing =
+          lastLogItem?.role === "user" &&
+          normalizeMessageForDedupe(lastLogItem.content) === lastJsonNorm;
+        if (!alreadyTrailing && lastJsonNorm.length > 0) {
+          items.push({
+            id: `pending-${lastJsonMsg.id}`,
+            role: "user",
+            content: lastJsonMsg.content,
+            toolName: null,
+          });
+        }
+      }
+    } else {
+      items = [...parsedJsonMessages];
     }
-    if (detail?.job.messages_json) {
-      try {
-        const parsed = JSON.parse(detail.job.messages_json) as ChatMessageItem[];
-        return parsed
-          .filter(
-            (m) =>
-              (m.role === "user" || m.role === "assistant") &&
-              m.content.trim().length > 0 &&
-              !(m.role === "user" && isSyntheticRetryPrompt(m.content)),
-          )
-          .map((m, idx) => ({
-            id: `msg-${idx}`,
-            role: m.role as "user" | "assistant",
-            content: m.content,
-            toolName: m.tool_name ?? null,
-          }));
-      } catch {
-        return [];
+
+    if (
+      optimisticUserMsg &&
+      optimisticUserMsg.conversationId === activeConversationId &&
+      optimisticUserMsg.content.trim().length > 0
+    ) {
+      const optNorm = normalizeMessageForDedupe(optimisticUserMsg.content);
+      const lastItem = items[items.length - 1];
+      const alreadyAtEnd =
+        lastItem?.role === "user" &&
+        normalizeMessageForDedupe(lastItem.content) === optNorm;
+      if (!alreadyAtEnd) {
+        items.push({
+          id: "optimistic-user-msg",
+          role: "user",
+          content: optimisticUserMsg.content,
+          toolName: null,
+        });
       }
     }
-    return [];
-  }, [sessionHistory?.chatLogs, detail?.job.messages_json]);
+
+    return items;
+  }, [sessionHistory?.chatLogs, detail?.job.messages_json, optimisticUserMsg, activeConversationId]);
 
   const visibleStreamingThoughts = useMemo(() => {
     if (streamingThoughts.length === 0) return [];
-    const existingAssistantTexts = new Set(
-      chatLogMessages
-        .filter((m) => m.role === "assistant")
-        .map((m) => m.content.trim()),
-    );
-    return streamingThoughts.filter((th) => {
-      if (th.role !== "assistant") return false;
-      const trimmed = th.content.trim();
-      if (!trimmed || isSyntheticRetryPrompt(trimmed)) return false;
-      return !existingAssistantTexts.has(trimmed);
-    });
+    const existingAssistantTexts = chatLogMessages
+      .filter((m) => m.role === "assistant")
+      .map((m) => m.content);
+    return [...streamingThoughts]
+      .sort(
+        (a, b) =>
+          a.messageIndex - b.messageIndex || a.timestamp.localeCompare(b.timestamp),
+      )
+      .filter((th) => {
+        if (th.role !== "assistant") return false;
+        const trimmed = th.content.trim();
+        if (!trimmed || isSyntheticRetryPrompt(trimmed)) return false;
+        return !existingAssistantTexts.some((persisted) =>
+          assistantTextMatches(persisted, trimmed),
+        );
+      });
   }, [streamingThoughts, chatLogMessages]);
 
-  // Auto-scroll when message count or streaming thought count grows near bottom
+  const streamingContentLen = useMemo(
+    () => visibleStreamingThoughts.reduce((sum, th) => sum + th.content.length, 0),
+    [visibleStreamingThoughts],
+  );
+
+  // Auto-scroll when messages arrive or streaming response grows while near bottom
   useEffect(() => {
     const totalCount = chatLogMessages.length + visibleStreamingThoughts.length;
     const box = messagesBoxRef.current;
-    const nearBottom = box
-      ? box.scrollHeight - box.scrollTop - box.clientHeight < 140
-      : true;
-    if (totalCount !== prevMsgCountRef.current || nearBottom) {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    const countIncreased = totalCount > prevMsgCountRef.current;
+    if (box && (forceScrollBottomRef.current || countIncreased || isNearBottomRef.current)) {
+      const isStreamingDeltaGrowth =
+        streamingContentLen > 0 && !countIncreased && !forceScrollBottomRef.current;
+      if (isStreamingDeltaGrowth) {
+        box.scrollTop = box.scrollHeight;
+      } else {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }
+      forceScrollBottomRef.current = false;
     }
     prevMsgCountRef.current = totalCount;
-  }, [chatLogMessages.length, visibleStreamingThoughts.length, detail?.job.status]);
+  }, [
+    chatLogMessages.length,
+    visibleStreamingThoughts.length,
+    streamingContentLen,
+    detail?.job.status,
+    activeConversationId,
+  ]);
 
   const handleNewConversation = () => {
     justCreatedConvRef.current = null;
@@ -1106,7 +1229,12 @@ export default function CopilotChat({
     setInfoMsg(null);
     setError(null);
     setStreamError(null);
+    clearPendingThoughtDeltas();
     setStreamingThoughts([]);
+    setOptimisticUserMsg(null);
+    prevMsgCountRef.current = 0;
+    isNearBottomRef.current = true;
+    forceScrollBottomRef.current = true;
     lastStreamDeltaAtRef.current = 0;
     setLiveToolCalls([]);
     setInlineOptimizations([]);
@@ -1178,8 +1306,13 @@ export default function CopilotChat({
         return;
       }
 
+      clearPendingThoughtDeltas();
+      setStreamingThoughts([]);
+      setOptimisticUserMsg({ conversationId: activeConversationId, content: text });
+      isNearBottomRef.current = true;
+      forceScrollBottomRef.current = true;
+
       if (!activeConversationId) {
-        setStreamingThoughts([]);
         setLiveToolCalls([]);
         setStreamPlan(null);
         setStreamStepIndex(0);
@@ -1203,6 +1336,7 @@ export default function CopilotChat({
       );
       setInput("");
       setAttachedInputPath(null);
+      setOptimisticUserMsg({ conversationId: resp.jobId, content: text });
       if (activeConvRef.current !== resp.jobId) {
         justCreatedConvRef.current = resp.jobId;
       }
@@ -1214,7 +1348,9 @@ export default function CopilotChat({
         loadConversations(),
         loadCheckpoints(),
       ]);
+      setOptimisticUserMsg(null);
     } catch (e) {
+      setOptimisticUserMsg(null);
       setError(String(e));
     } finally {
       setSending(false);
@@ -2218,7 +2354,14 @@ export default function CopilotChat({
           </div>
         )}
 
-        <div ref={messagesBoxRef} className="chat-messages">
+        <div
+          ref={messagesBoxRef}
+          className="chat-messages"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+          }}
+        >
           {chatLogMessages.length === 0 &&
           visibleStreamingThoughts.length === 0 &&
           !activeSwarmDetail ? (
@@ -2282,29 +2425,45 @@ export default function CopilotChat({
           ) : (
             <>
               {activeSwarmDetail ? (
-                <>
-                  {chatLogMessages
-                    .filter((m) => m.role === "user")
-                    .map((m) => (
-                      <div key={m.id} className="msg-bubble user">
+                (() => {
+                  const firstUserIdx = chatLogMessages.findIndex((m) => m.role === "user");
+                  const swarmPanel = (
+                    <SwarmChatInlinePanel
+                      key={`swarm-panel-${activeSwarmDetail.run.id}`}
+                      detail={activeSwarmDetail}
+                      hasFinalMessageInChat={chatLogMessages.some((m) => m.role === "assistant")}
+                      onOpenSwarmDashboard={onOpenSwarm}
+                      onCancelSwarm={(sid) => void handleCancelActiveSwarm(sid)}
+                      cancelling={swarmCancelling}
+                    />
+                  );
+                  if (firstUserIdx < 0) {
+                    return (
+                      <>
+                        {swarmPanel}
+                        {chatLogMessages.map((m) => (
+                          <div
+                            key={m.id}
+                            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+                          >
+                            {m.content}
+                          </div>
+                        ))}
+                      </>
+                    );
+                  }
+                  return chatLogMessages.flatMap((m, idx) => {
+                    const bubble = (
+                      <div
+                        key={m.id}
+                        className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+                      >
                         {m.content}
                       </div>
-                    ))}
-                  <SwarmChatInlinePanel
-                    detail={activeSwarmDetail}
-                    hasFinalMessageInChat={chatLogMessages.some((m) => m.role === "assistant")}
-                    onOpenSwarmDashboard={onOpenSwarm}
-                    onCancelSwarm={(sid) => void handleCancelActiveSwarm(sid)}
-                    cancelling={swarmCancelling}
-                  />
-                  {chatLogMessages
-                    .filter((m) => m.role === "assistant")
-                    .map((m) => (
-                      <div key={m.id} className="msg-bubble assistant">
-                        {m.content}
-                      </div>
-                    ))}
-                </>
+                    );
+                    return idx === firstUserIdx ? [bubble, swarmPanel] : [bubble];
+                  });
+                })()
               ) : (
                 chatLogMessages.map((m) => (
                   <div
