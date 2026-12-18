@@ -318,6 +318,9 @@ pub struct Harness {
     active_skills: Vec<SkillDocument>,
     tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
     subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
+    tool_registry_arc: Option<Arc<RwLock<Arc<mcp_router::ToolRegistry>>>>,
+    subtool_index_arc: Option<Arc<RwLock<Arc<mcp_router::SubtoolIndex>>>>,
+    cached_retriever: Option<Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>>,
     embedder: Option<Arc<dyn mcp_router::Embedder>>,
     hybrid_executor: hybrid_dispatch::HybridExecutor,
     research_executor: Option<Arc<dyn research_tools::ResearchToolExecutor>>,
@@ -364,6 +367,9 @@ impl Harness {
             active_skills: Vec::new(),
             tool_registry: None,
             subtool_index: None,
+            tool_registry_arc: None,
+            subtool_index_arc: None,
+            cached_retriever: None,
             embedder: None,
             hybrid_executor: hybrid_dispatch::HybridExecutor::default(),
             research_executor: None,
@@ -422,6 +428,30 @@ impl Harness {
         index: Arc<RwLock<mcp_router::SubtoolIndex>>,
     ) -> Self {
         self.subtool_index = Some(index);
+        self
+    }
+
+    pub fn with_shared_tool_registry(
+        mut self,
+        registry: Arc<RwLock<Arc<mcp_router::ToolRegistry>>>,
+    ) -> Self {
+        self.tool_registry_arc = Some(registry);
+        self
+    }
+
+    pub fn with_shared_subtool_index(
+        mut self,
+        index: Arc<RwLock<Arc<mcp_router::SubtoolIndex>>>,
+    ) -> Self {
+        self.subtool_index_arc = Some(index);
+        self
+    }
+
+    pub fn with_shared_retriever(
+        mut self,
+        retriever: Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>,
+    ) -> Self {
+        self.cached_retriever = Some(retriever);
         self
     }
 
@@ -615,33 +645,63 @@ impl Harness {
 
         let dynamic_snapshot: Option<Arc<mcp_router::ToolRegistry>> =
             if self.config.dynamic_routing_enabled && !mcp_servers.is_empty() {
-                self.tool_registry.as_ref().and_then(|lock| match lock.read() {
-                    Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
-                    Ok(_) => None,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "tool_registry lock poisoned; falling back to legacy tool loading"
-                        );
-                        None
-                    }
-                })
+                self.tool_registry_arc
+                    .as_ref()
+                    .and_then(|lock| match lock.read() {
+                        Ok(guard) if !guard.is_empty() => Some(Arc::clone(&guard)),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "shared tool_registry lock poisoned; falling back"
+                            );
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        self.tool_registry.as_ref().and_then(|lock| match lock.read() {
+                            Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+                            Ok(_) => None,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "tool_registry lock poisoned; falling back to legacy tool loading"
+                                );
+                                None
+                            }
+                        })
+                    })
             } else {
                 None
             };
         let dynamic_subtool_snapshot: Option<Arc<mcp_router::SubtoolIndex>> =
             if dynamic_snapshot.is_some() {
-                self.subtool_index.as_ref().and_then(|lock| match lock.read() {
-                    Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
-                    Ok(_) => None,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "subtool_index lock poisoned; skipping Tier-2 subtool retrieval"
-                        );
-                        None
-                    }
-                })
+                self.subtool_index_arc
+                    .as_ref()
+                    .and_then(|lock| match lock.read() {
+                        Ok(guard) if !guard.is_empty() => Some(Arc::clone(&guard)),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "shared subtool_index lock poisoned; falling back"
+                            );
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        self.subtool_index.as_ref().and_then(|lock| match lock.read() {
+                            Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+                            Ok(_) => None,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "subtool_index lock poisoned; skipping Tier-2 subtool retrieval"
+                                );
+                                None
+                            }
+                        })
+                    })
             } else {
                 None
             };
@@ -653,7 +713,7 @@ impl Harness {
             policy,
             mut tools,
             schema_map,
-            unavailable_servers,
+            unavailable_servers: _,
             mut dynamic_router,
             dynamic_embedder,
         } = if let Some(reg) = dynamic_snapshot {
@@ -672,12 +732,32 @@ impl Harness {
                 .embedder
                 .clone()
                 .unwrap_or_else(mcp_router::default_embedder);
-            let retriever = mcp_router::HybridRetriever::new(Arc::clone(&reg), Arc::clone(&embedder));
+            let retriever: Arc<mcp_router::HybridRetriever> = self
+                .cached_retriever
+                .as_ref()
+                .and_then(|lock| lock.read().ok().and_then(|g| g.as_ref().cloned()))
+                .filter(|r| r.registry().len() == reg.len())
+                .unwrap_or_else(|| {
+                    Arc::new(mcp_router::HybridRetriever::new(
+                        Arc::clone(&reg),
+                        Arc::clone(&embedder),
+                    ))
+                });
             let mut sticky =
                 mcp_router::StickyToolTracker::new(self.config.sticky_turn_window.max(1));
             seed_sticky_from_messages(&messages, &reg, &mut sticky);
 
             if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                // Keep messages[0] immutable across turns for LLM KV/prompt caching:
+                // write static rules, skills, capabilities, playbooks & server instructions once at job start.
+                refresh_active_tools_block_compact(
+                    &mut sys.content,
+                    &[],
+                    &[],
+                    &[],
+                    &server_instrs,
+                    &servers,
+                );
                 refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
                 refresh_active_skills_block(&mut sys.content, &self.active_skills);
                 refresh_cached_mcp_capabilities_block(&mut sys.content, &cached_cap_digest);
@@ -893,7 +973,7 @@ impl Harness {
             )?;
 
             if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
-                refresh_active_tools_block_with_dropped(
+                refresh_active_tools_block_compact(
                     &mut sys.content,
                     &tools,
                     &selection.dropped,
@@ -904,6 +984,10 @@ impl Harness {
                 refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
                 refresh_active_skills_block(&mut sys.content, &self.active_skills);
                 refresh_cached_mcp_capabilities_block(&mut sys.content, &cached_cap_digest);
+            }
+
+            if self.config.enable_schema_minification {
+                tools = mcp_router::minify_tool_specs(&tools);
             }
 
             JobToolsetSetup {
@@ -1264,20 +1348,22 @@ impl Harness {
                     let selected_names: Vec<String> =
                         selected.iter().map(|t| t.name.clone()).collect();
                     tools = if self.config.enable_schema_minification || routing_plan.cli_preferred {
-                        hybrid_dispatch::compress_turn_tools(selected, true)
+                        let compressed = hybrid_dispatch::compress_turn_tools(selected, true);
+                        if self.config.enable_schema_minification {
+                            mcp_router::minify_tool_specs(&compressed)
+                        } else {
+                            compressed
+                        }
                     } else {
                         toolset::prune_tool_schemas(selected)
                     };
-                    if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
-                        refresh_active_tools_block_with_dropped(
-                            &mut sys.content,
-                            &tools,
-                            &[],
-                            &unavailable_servers,
-                            &server_instrs,
-                            &servers,
-                        );
-                        refresh_relevant_subtools_block(&mut sys.content, &subtools_block);
+                    // Keep messages[0] immutable across turns to preserve LLM KV/prompt cache.
+                    // Attach per-turn dynamic <relevant_subtools> as an ephemeral trailing note.
+                    messages.retain(|m| !is_ephemeral_turn_context(m));
+                    if !subtools_block.is_empty() {
+                        messages.push(Message::user(format!(
+                            "[Turn Context]\n{subtools_block}"
+                        )));
                     }
                     append_trace(
                         &self.paths.traces_dir,
@@ -1378,12 +1464,7 @@ impl Harness {
 
                 const MAX_CONTEXT_OVERFLOW_RETRIES: u8 = 2;
                 let mut overflow_attempt: u8 = 0;
-                let (resp, vision_warning, finish_reason, sent_tools) = loop {
-                    let tools_for_llm: Vec<ToolSpec> = if self.config.enable_schema_minification {
-                        mcp_router::minify_tool_specs(&tools)
-                    } else {
-                        tools.clone()
-                    };
+                let (resp, vision_warning, finish_reason) = loop {
                     let stream_ctx = self
                         .stream_callback
                         .as_ref()
@@ -1392,13 +1473,13 @@ impl Harness {
                         effective_llm.as_ref(),
                         effective_vision_llm,
                         &mut messages,
-                        &tools_for_llm,
+                        &tools,
                         Path::new(&job.workspace),
                         stream_ctx,
                     )
                     .await
                     {
-                        Ok((resp, warn, fr)) => break (resp, warn, fr, tools_for_llm),
+                        Ok((resp, warn, fr)) => break (resp, warn, fr),
                         Err(err)
                             if agent_llm::is_context_length_error(&err)
                                 && overflow_attempt < MAX_CONTEXT_OVERFLOW_RETRIES =>
@@ -1412,6 +1493,9 @@ impl Harness {
                             );
                             if dynamic_router.is_none() {
                                 ensure_scratch_tool_present(&mut tools);
+                            }
+                            if self.config.enable_schema_minification {
+                                tools = mcp_router::minify_tool_specs(&tools);
                             }
                             append_trace(
                                 &self.paths.traces_dir,
@@ -1445,13 +1529,10 @@ impl Harness {
                     )?;
                 }
 
-                let (d_in, d_out) = context::resolve_token_usage(
-                    &ChatRequest {
-                        messages: messages.clone(),
-                        tools: sent_tools,
-                    },
-                    &resp,
-                );
+                let (d_in, d_out) =
+                    context::resolve_token_usage_slices(&messages, &tools, &resp);
+                // Strip ephemeral per-turn context note once the turn response is received.
+                messages.retain(|m| !is_ephemeral_turn_context(m));
                 job.token_in += d_in;
                 job.token_out += d_out;
                 self.storage.add_job_tokens(&job.id, d_in, d_out)?;
@@ -1811,7 +1892,77 @@ impl Harness {
             };
 
             let mut turn_used_reg_tools: Vec<String> = Vec::new();
-            for tc in &tool_calls_to_run {
+            let mut prefetched_ro_results: HashMap<usize, (agent_mcp::Result<agent_mcp::McpCallResult>, i64)> =
+                HashMap::new();
+            for (tc_idx, tc) in tool_calls_to_run.iter().enumerate() {
+                // Concurrently execute maximal runs of >=2 consecutive read-only, non-approval,
+                // non-state-mutating tool calls starting at tc_idx (preserving causality & order).
+                if !is_direct_text
+                    && !prefetched_ro_results.contains_key(&tc_idx)
+                    && tool_calls_to_run.len() > tc_idx + 1
+                {
+                    let mut batch: Vec<(usize, String, Value)> = Vec::new();
+                    for (j, cand) in tool_calls_to_run.iter().enumerate().skip(tc_idx) {
+                        if mcp_router::is_meta_tool(&cand.name)
+                            || cand.name.starts_with("board__")
+                            || cand.name.starts_with("checkpoint__")
+                        {
+                            break;
+                        }
+                        let Ok((PolicyDecision::Allow, norm_args)) = policy.evaluate(
+                            &cand.name,
+                            &cand.arguments,
+                            Path::new(&job.workspace),
+                            job.input_path.as_deref().map(Path::new),
+                            job.tainted,
+                        ) else {
+                            break;
+                        };
+                        if policy.classify_with_args(&cand.name, &norm_args)
+                            != PermissionTier::ReadOnly
+                        {
+                            break;
+                        }
+                        if is_memoizable_readonly_tool(&cand.name) {
+                            let canon = canonicalize_json_value(&norm_args);
+                            if ro_memo_cache.get(&cand.name, &canon).is_some() {
+                                break;
+                            }
+                        }
+                        batch.push((j, cand.name.clone(), norm_args));
+                    }
+                    if batch.len() >= 2 {
+                        let storage_ref = &self.storage;
+                        let mcp_ref = &self.mcp;
+                        let hybrid_ref = &self.hybrid_executor;
+                        let research_ref = self.research_executor.as_deref();
+                        let scratch_ref = &self.paths.scratch_dir;
+                        let ws_path = Path::new(&job.workspace);
+                        let job_id_ref = job.id.as_str();
+                        let max_chunk = self.config.max_file_chunk_bytes;
+                        let futs = batch.into_iter().map(|(idx, name, args)| async move {
+                            let t0 = Instant::now();
+                            let res = dispatch_tool_call(
+                                storage_ref,
+                                mcp_ref,
+                                hybrid_ref,
+                                research_ref,
+                                scratch_ref,
+                                Some(ws_path),
+                                job_id_ref,
+                                max_chunk,
+                                &name,
+                                &args,
+                                true,
+                            )
+                            .await;
+                            (idx, res, t0.elapsed().as_millis() as i64)
+                        });
+                        for (idx, res, ms) in futures::future::join_all(futs).await {
+                            prefetched_ro_results.insert(idx, (res, ms));
+                        }
+                    }
+                }
                 let live = self.storage.get_job(&job.id)?;
                 if matches!(live.status, JobStatus::Paused | JobStatus::Cancelled) {
                     job.status = live.status;
@@ -2721,21 +2872,25 @@ impl Harness {
                     continue;
                 }
 
-                let call_res = dispatch_tool_call(
-                    &self.storage,
-                    &self.mcp,
-                    &self.hybrid_executor,
-                    self.research_executor.as_deref(),
-                    &self.paths.scratch_dir,
-                    Some(Path::new(&job.workspace)),
-                    &job.id,
-                    self.config.max_file_chunk_bytes,
-                    &tc.name,
-                    &normalized_args,
-                    is_read_only_call,
-                )
-                .await;
-                let latency = started.elapsed().as_millis() as i64;
+                let (call_res, latency) = if let Some(prefetched) = prefetched_ro_results.remove(&tc_idx) {
+                    prefetched
+                } else {
+                    let res = dispatch_tool_call(
+                        &self.storage,
+                        &self.mcp,
+                        &self.hybrid_executor,
+                        self.research_executor.as_deref(),
+                        &self.paths.scratch_dir,
+                        Some(Path::new(&job.workspace)),
+                        &job.id,
+                        self.config.max_file_chunk_bytes,
+                        &tc.name,
+                        &normalized_args,
+                        is_read_only_call,
+                    )
+                    .await;
+                    (res, started.elapsed().as_millis() as i64)
+                };
 
                 match call_res {
                     Ok(mut res) => {
@@ -3128,12 +3283,7 @@ impl Harness {
                     }
                 }
             }
-            if routing_cache_dirty
-                && let Some(ref cache) = routing_cache
-            {
-                persist_routing_cache_best_effort(cache, &routing_cache_path);
-                routing_cache_dirty = false;
-            }
+            // Defer routing_cache.bin flush until job completion/pause/error (not every turn).
 
             if !progress_nudge_sent
                 && !turn_saved_output
@@ -3658,7 +3808,7 @@ struct CheckpointState {
 fn active_tools_from_router(
     dynamic_router: &Option<(
         Arc<mcp_router::ToolRegistry>,
-        mcp_router::HybridRetriever,
+        Arc<mcp_router::HybridRetriever>,
         mcp_router::StickyToolTracker,
     )>,
 ) -> Vec<String> {
@@ -3847,6 +3997,10 @@ fn inject_dynamic_builtins(
     }
 }
 
+fn is_ephemeral_turn_context(msg: &Message) -> bool {
+    msg.role == MessageRole::User && msg.content.trim_start().starts_with("[Turn Context]")
+}
+
 fn is_ephemeral_harness_nudge(msg: &Message) -> bool {
     if msg.role != MessageRole::User {
         return false;
@@ -3855,6 +4009,7 @@ fn is_ephemeral_harness_nudge(msg: &Message) -> bool {
     trimmed.starts_with("Your previous response was empty")
         || trimmed.starts_with("Thinking budget exhausted before producing output")
         || trimmed.starts_with("[System Deliverable Check]")
+        || trimmed.starts_with("[Turn Context]")
 }
 
 fn strip_ephemeral_nudges(messages: &[Message]) -> Vec<Message> {
@@ -4932,6 +5087,47 @@ pub fn refresh_active_tools_block_with_dropped(
     server_instructions: &[(String, String)],
     active_servers: &[String],
 ) {
+    refresh_active_tools_block_impl(
+        system_content,
+        tools,
+        dropped,
+        unavailable_servers,
+        server_instructions,
+        active_servers,
+        true,
+    );
+}
+
+/// Compact variant for native tool-calling turns: omits duplicate per-tool required/optional
+/// parameter lists (already present in `ChatRequest.tools` JSON schemas).
+pub fn refresh_active_tools_block_compact(
+    system_content: &mut String,
+    tools: &[ToolSpec],
+    dropped: &[String],
+    unavailable_servers: &[(String, String)],
+    server_instructions: &[(String, String)],
+    active_servers: &[String],
+) {
+    refresh_active_tools_block_impl(
+        system_content,
+        tools,
+        dropped,
+        unavailable_servers,
+        server_instructions,
+        active_servers,
+        false,
+    );
+}
+
+fn refresh_active_tools_block_impl(
+    system_content: &mut String,
+    tools: &[ToolSpec],
+    dropped: &[String],
+    unavailable_servers: &[(String, String)],
+    server_instructions: &[(String, String)],
+    active_servers: &[String],
+    include_param_lists: bool,
+) {
     const START_TAG: &str = "\n<active_tools>\n";
     const END_TAG: &str = "\n</active_tools>";
     if let Some(start_idx) = system_content.find(START_TAG) {
@@ -4981,6 +5177,10 @@ pub fn refresh_active_tools_block_with_dropped(
             }
             block.push_str(&format!("\n### [{srv}]\n"));
             for t in matching {
+                if !include_param_lists {
+                    block.push_str(&format!("- `{}`\n", t.name));
+                    continue;
+                }
                 let req_vec: Vec<String> = t
                     .input_schema
                     .get("required")
@@ -5308,7 +5508,7 @@ pub(crate) async fn route_tool_images(
 
 pub(crate) type DynamicRouterState = (
     Arc<mcp_router::ToolRegistry>,
-    mcp_router::HybridRetriever,
+    Arc<mcp_router::HybridRetriever>,
     mcp_router::StickyToolTracker,
 );
 
@@ -5316,6 +5516,7 @@ struct JobToolsetSetup {
     policy: PolicyEngine,
     tools: Vec<ToolSpec>,
     schema_map: HashMap<String, Value>,
+    #[allow(dead_code)]
     unavailable_servers: Vec<(String, String)>,
     dynamic_router: Option<DynamicRouterState>,
     dynamic_embedder: Option<Arc<dyn mcp_router::Embedder>>,
@@ -8058,21 +8259,35 @@ mod tests {
         let reqs = llm.reqs.lock().unwrap();
         assert_eq!(reqs.len(), 2);
 
-        // Turn 1: <relevant_subtools> injected into system prompt, bounded <= 1200 chars, scoped to photo
+        // Turn 1: <relevant_subtools> injected via ephemeral trailing note (keeping messages[0] immutable for KV cache)
         let sys1 = reqs[0]
             .messages
             .iter()
             .find(|m| m.role == MessageRole::System)
             .map(|m| m.content.as_str())
             .unwrap();
-        let start = sys1
+        let sys2 = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .unwrap();
+        assert_eq!(sys1, sys2, "system prompt must remain immutable across turns for KV cache");
+        let turn1_ctx = reqs[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.content.contains("<relevant_subtools>"))
+            .map(|m| m.content.as_str())
+            .expect("expected <relevant_subtools> in Turn 1 ephemeral turn context");
+        let start = turn1_ctx
             .find("<relevant_subtools>")
-            .expect("expected <relevant_subtools> in Turn 1 system prompt");
-        let end = sys1[start..]
+            .expect("expected <relevant_subtools> in Turn 1 context");
+        let end = turn1_ctx[start..]
             .find("</relevant_subtools>")
             .map(|rel| start + rel + "</relevant_subtools>".len())
             .expect("expected closing </relevant_subtools> tag");
-        let block = &sys1[start..end];
+        let block = &turn1_ctx[start..end];
         assert!(block.chars().count() <= 1200, "block too long: {}", block.len());
         assert!(
             block.contains("[photo]") && block.contains("photo__command_run"),
@@ -8591,18 +8806,19 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert!(reqs[0].tools.len() <= 12);
 
-        let sys1 = reqs[0]
+        let turn1_ctx = reqs[0]
             .messages
             .iter()
-            .find(|m| m.role == MessageRole::System)
+            .rev()
+            .find(|m| m.content.contains("<relevant_subtools>"))
             .map(|m| m.content.as_str())
-            .unwrap();
-        let start = sys1.find("<relevant_subtools>").unwrap();
-        let end = sys1[start..]
+            .expect("expected <relevant_subtools> in Turn 1 ephemeral turn context");
+        let start = turn1_ctx.find("<relevant_subtools>").unwrap();
+        let end = turn1_ctx[start..]
             .find("</relevant_subtools>")
             .map(|rel| start + rel + "</relevant_subtools>".len())
             .unwrap();
-        let block = &sys1[start..end];
+        let block = &turn1_ctx[start..end];
         assert!(block.chars().count() <= 1200);
         assert!(
             block.contains("[word]") || block.contains("[grid]"),

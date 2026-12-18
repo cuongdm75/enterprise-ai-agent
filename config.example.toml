@@ -45,6 +45,9 @@ enable_visual_verifier = true
 # Optional dedicated multimodal vision model for reading PDF/CAD page images and visual verification.
 # Verified Ollama Cloud Vision models: "gemma4:31b" (recommended), "kimi-k3", "glm-5.4", "mistral-large-4", "deepseek-v4.1-flash"
 vision_model = "gemma4:31b"
+# Dynamic semantic/hybrid tool routing (reduces per-turn tool schema tokens):
+dynamic_routing_enabled = true
+dynamic_tool_limit = 16
 # Context window, auto-compaction, tool/file chunking, and optional token budgets:
 context_window_tokens = 32768
 compact_trigger_ratio = 0.72
@@ -74,7 +77,48 @@ allowed_read_dirs = []
 
 # Default tiers by tool name pattern, overridden per-tool below or per-flow.
 [policy.tool_tiers]
+"mail__send_message" = "ExternalSideEffect"
 "mail__send" = "ExternalSideEffect"
+
+# Optional multi-provider LLM Gateway with retry, fallback routes, and cost accounting.
+[gateway]
+enabled = false
+# primary_route = "openai-primary"
+# fallback_routes = ["ollama-fallback"]
+# fallback_on_context_length = true
+#
+# [gateway.retry]
+# max_retries = 2
+# base_delay_ms = 300
+# max_delay_ms = 5000
+#
+# [[gateway.routes]]
+# id = "openai-primary"
+# provider = "openai"            # openai | anthropic | gemini | ollama | openai_compatible | web_account
+# model = "gpt-4.1"
+# api_key_env = "OPENAI_API_KEY"
+# timeout_secs = 120
+# enabled = true
+#
+# [[gateway.routes]]
+# id = "ollama-fallback"
+# provider = "ollama"
+# base_url = "https://ollama.com"
+# model = "gpt-oss:120b"
+# api_key_env = "OLLAMA_API_KEY"
+# timeout_secs = 120
+# enabled = true
+#
+# Per-model USD pricing overrides (per 1M tokens) used by cost accounting:
+# [gateway.pricing."gpt-4.1"]
+# input_per_million_usd = 2.0
+# output_per_million_usd = 8.0
+# cache_read_per_million_usd = 0.5
+#
+# [gateway.pricing."claude-sonnet-4-20250514"]
+# input_per_million_usd = 3.0
+# output_per_million_usd = 15.0
+# cache_read_per_million_usd = 0.3
 
 [craft]
 # Optional custom manifest URL (TOML/JSON) overriding the built-in ArtCraft/Craft App manifest.

@@ -5,18 +5,26 @@ tainted_input = false
 servers = ["note", "board", "word"]
 
 [tool_tiers]
-"note__list_notes" = "ReadOnly"
-"note__read_note" = "ReadOnly"
-"note__write_note" = "DraftWrite"
+# Real NoteCraft MCP tool names
+"note__tree" = "ReadOnly"
+"note__search" = "ReadOnly"
+"note__read_page" = "ReadOnly"
+"note__write_page" = "DraftWrite"
+"note__new_notebook" = "DraftWrite"
+"note__new_node" = "DraftWrite"
 "board__create_task" = "DraftWrite"
 "word__new_document" = "DraftWrite"
 "word__type_text" = "DraftWrite"
 "word__insert_table" = "DraftWrite"
 "word__save_document" = "DraftWrite"
+# Legacy / mock-craft-mcp compatibility aliases
+"note__list_notes" = "ReadOnly"
+"note__read_note" = "ReadOnly"
+"note__write_note" = "DraftWrite"
 
 [[steps]]
 id = "note_save"
-description = "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_note`."
+description = "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_page` (hoặc `note__write_note` trên mock)."
 server = "note"
 expected_output = "meeting_notes.md"
 

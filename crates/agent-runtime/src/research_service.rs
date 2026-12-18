@@ -900,7 +900,21 @@ impl ResearchService {
             orchestrator = orchestrator.with_gateway(gateway);
         }
 
-        let res = orchestrator.run(request, on_progress).await;
+        let outer_deadline = std::time::Duration::from_secs(match request.depth {
+            research_agent::ResearchDepth::Quick => 95,
+            research_agent::ResearchDepth::Deep => 185,
+        });
+        let res = match tokio::time::timeout(
+            outer_deadline,
+            orchestrator.run(request, on_progress),
+        )
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err(research_agent::ResearchError::Timeout {
+                url: format!("deep_research exceeded {}s outer deadline", outer_deadline.as_secs()),
+            }),
+        };
         let latency_ms = started.elapsed().as_millis() as i64;
         self.record_research_telemetry(
             RoutingTier::Tier2IntentComplexity,

@@ -109,6 +109,10 @@ struct WorkerExecContext {
     server_locks: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
     subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
+    tool_registry_arc: Option<Arc<RwLock<Arc<mcp_router::ToolRegistry>>>>,
+    subtool_index_arc: Option<Arc<RwLock<Arc<mcp_router::SubtoolIndex>>>>,
+    cached_retriever: Option<Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>>,
+    embedder: Option<Arc<dyn mcp_router::Embedder>>,
     research_executor: Option<Arc<dyn crate::research_tools::ResearchToolExecutor>>,
     hybrid_executor: Arc<crate::hybrid_dispatch::HybridExecutor>,
 }
@@ -133,6 +137,10 @@ pub struct SwarmOrchestrator {
     event_sink: Arc<dyn SwarmEventSink>,
     tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
     subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
+    tool_registry_arc: Option<Arc<RwLock<Arc<mcp_router::ToolRegistry>>>>,
+    subtool_index_arc: Option<Arc<RwLock<Arc<mcp_router::SubtoolIndex>>>>,
+    cached_retriever: Option<Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>>,
+    embedder: Option<Arc<dyn mcp_router::Embedder>>,
     research_executor: Option<Arc<dyn crate::research_tools::ResearchToolExecutor>>,
     hybrid_executor: Arc<crate::hybrid_dispatch::HybridExecutor>,
 }
@@ -159,6 +167,10 @@ impl SwarmOrchestrator {
             event_sink: Arc::new(NoopEventSink),
             tool_registry: None,
             subtool_index: None,
+            tool_registry_arc: None,
+            subtool_index_arc: None,
+            cached_retriever: None,
+            embedder: None,
             research_executor: None,
             hybrid_executor: Arc::new(crate::hybrid_dispatch::HybridExecutor::default()),
         }
@@ -204,6 +216,35 @@ impl SwarmOrchestrator {
         index: Arc<RwLock<mcp_router::SubtoolIndex>>,
     ) -> Self {
         self.subtool_index = Some(index);
+        self
+    }
+
+    pub fn with_shared_tool_registry(
+        mut self,
+        registry: Arc<RwLock<Arc<mcp_router::ToolRegistry>>>,
+    ) -> Self {
+        self.tool_registry_arc = Some(registry);
+        self
+    }
+
+    pub fn with_shared_subtool_index(
+        mut self,
+        index: Arc<RwLock<Arc<mcp_router::SubtoolIndex>>>,
+    ) -> Self {
+        self.subtool_index_arc = Some(index);
+        self
+    }
+
+    pub fn with_shared_retriever(
+        mut self,
+        retriever: Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>,
+    ) -> Self {
+        self.cached_retriever = Some(retriever);
+        self
+    }
+
+    pub fn with_embedder(mut self, embedder: Arc<dyn mcp_router::Embedder>) -> Self {
+        self.embedder = Some(embedder);
         self
     }
 
@@ -661,6 +702,10 @@ impl SwarmOrchestrator {
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             tool_registry: self.tool_registry.clone(),
             subtool_index: self.subtool_index.clone(),
+            tool_registry_arc: self.tool_registry_arc.clone(),
+            subtool_index_arc: self.subtool_index_arc.clone(),
+            cached_retriever: self.cached_retriever.clone(),
+            embedder: self.embedder.clone(),
             research_executor: self.research_executor.clone(),
             hybrid_executor: Arc::clone(&self.hybrid_executor),
         };
@@ -725,18 +770,28 @@ impl SwarmOrchestrator {
                 }
             }
 
+            // Drain all wave tasks before returning an error so sibling workers never get
+            // aborted mid-write or left stuck in `Running` status in SQLite.
+            let mut wave_first_err: Option<HarnessError> = None;
             while let Some(joined) = join_set.join_next().await {
                 match joined {
                     Ok(Ok(_res)) => {}
                     Ok(Err(err)) => {
-                        return Err(err);
+                        if wave_first_err.is_none() {
+                            wave_first_err = Some(err);
+                        }
                     }
                     Err(join_err) => {
-                        return Err(HarnessError::Io(std::io::Error::other(format!(
-                            "Worker task join failed: {join_err}"
-                        ))));
+                        if wave_first_err.is_none() {
+                            wave_first_err = Some(HarnessError::Io(std::io::Error::other(format!(
+                                "Worker task join failed: {join_err}"
+                            ))));
+                        }
                     }
                 }
+            }
+            if let Some(err) = wave_first_err {
+                return Err(err);
             }
         }
 
@@ -947,16 +1002,27 @@ impl SwarmOrchestrator {
                     self.event_sink
                         .on_update(&run.id, &run.job_id, run.status.as_str());
 
+                    let mut rework_first_err: Option<HarnessError> = None;
                     while let Some(joined) = join_set.join_next().await {
                         match joined {
                             Ok(Ok(_res)) => {}
-                            Ok(Err(err)) => return Err(err),
+                            Ok(Err(err)) => {
+                                if rework_first_err.is_none() {
+                                    rework_first_err = Some(err);
+                                }
+                            }
                             Err(join_err) => {
-                                return Err(HarnessError::Io(std::io::Error::other(format!(
-                                    "Rework worker join failed: {join_err}"
-                                ))));
+                                if rework_first_err.is_none() {
+                                    rework_first_err =
+                                        Some(HarnessError::Io(std::io::Error::other(format!(
+                                            "Rework worker join failed: {join_err}"
+                                        ))));
+                                }
                             }
                         }
+                    }
+                    if let Some(err) = rework_first_err {
+                        return Err(err);
                     }
                 }
                 continue;
@@ -982,40 +1048,55 @@ impl SwarmOrchestrator {
             return Ok(self.storage.get_swarm_detail(swarm_id)?);
         }
 
-        self.sync_run_tokens(&mut run)?;
-        run.status = SwarmStatus::ImprovingSkills;
-        self.storage.update_swarm_run(&run)?;
-        self.update_system_node(
-            swarm_id,
-            "skill-improver",
-            SwarmAgentStatus::Running,
-            None,
-            None,
-            false,
-            false,
-        )?;
-        self.event_sink
-            .on_update(&run.id, &run.job_id, run.status.as_str());
+        let skip_skill_improver = !auto_apply_skill_improvements
+            && final_approved
+            && run.rework_round == 0
+            && run.evaluation_score.unwrap_or(0) >= 90
+            && !self.default_llm().model_name().starts_with("scripted");
 
-        let messages_so_far = self.storage.list_swarm_messages(swarm_id)?;
-        let (proposals, _imp_in, _imp_out) = self
-            .generate_skill_proposals(
-                &run,
-                &selected_skill_docs,
-                &messages_so_far,
-                auto_apply_skill_improvements,
-                &skill_store,
+        let (proposals, proposal_summary) = if skip_skill_improver {
+            (
+                Vec::new(),
+                "Bỏ qua phân tích cải tiến skill (đạt >= 90 điểm và không bật auto-apply)."
+                    .to_string(),
             )
-            .await?;
-
-        let proposal_summary = if proposals.is_empty() {
-            "Không có đề xuất cải tiến skill mới.".to_string()
         } else {
-            proposals
-                .iter()
-                .map(|p| format!("{} ({}, {})", p.title, p.skill_name, p.status))
-                .collect::<Vec<_>>()
-                .join("; ")
+            self.sync_run_tokens(&mut run)?;
+            run.status = SwarmStatus::ImprovingSkills;
+            self.storage.update_swarm_run(&run)?;
+            self.update_system_node(
+                swarm_id,
+                "skill-improver",
+                SwarmAgentStatus::Running,
+                None,
+                None,
+                false,
+                false,
+            )?;
+            self.event_sink
+                .on_update(&run.id, &run.job_id, run.status.as_str());
+
+            let messages_so_far = self.storage.list_swarm_messages(swarm_id)?;
+            let (proposals, _imp_in, _imp_out) = self
+                .generate_skill_proposals(
+                    &run,
+                    &selected_skill_docs,
+                    &messages_so_far,
+                    auto_apply_skill_improvements,
+                    &skill_store,
+                )
+                .await?;
+
+            let summary = if proposals.is_empty() {
+                "Không có đề xuất cải tiến skill mới.".to_string()
+            } else {
+                proposals
+                    .iter()
+                    .map(|p| format!("{} ({}, {})", p.title, p.skill_name, p.status))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            (proposals, summary)
         };
         self.update_system_node(
             swarm_id,
@@ -2124,31 +2205,61 @@ async fn execute_worker_body(
 
     let dynamic_snapshot: Option<Arc<mcp_router::ToolRegistry>> =
         if ctx.app_config.harness.dynamic_routing_enabled && !mcp_servers.is_empty() {
-            ctx.tool_registry.as_ref().and_then(|lock| match lock.read() {
+            ctx.tool_registry_arc
+                .as_ref()
+                .and_then(|lock| match lock.read() {
+                    Ok(guard) if !guard.is_empty() => Some(Arc::clone(&guard)),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "shared tool_registry lock poisoned; falling back"
+                        );
+                        None
+                    }
+                })
+                .or_else(|| {
+                    ctx.tool_registry.as_ref().and_then(|lock| match lock.read() {
+                        Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "tool_registry lock poisoned; swarm worker falling back to legacy toolset"
+                            );
+                            None
+                        }
+                    })
+                })
+        } else {
+            None
+        };
+    let dynamic_subtool_snapshot: Option<Arc<mcp_router::SubtoolIndex>> = ctx
+        .subtool_index_arc
+        .as_ref()
+        .and_then(|lock| match lock.read() {
+            Ok(guard) if !guard.is_empty() => Some(Arc::clone(&guard)),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "shared subtool_index lock poisoned; falling back"
+                );
+                None
+            }
+        })
+        .or_else(|| {
+            ctx.subtool_index.as_ref().and_then(|lock| match lock.read() {
                 Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
                 Ok(_) => None,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        "tool_registry lock poisoned; swarm worker falling back to legacy toolset"
+                        "subtool_index lock poisoned; skipping Tier-2 subtool retrieval in swarm worker"
                     );
                     None
                 }
             })
-        } else {
-            None
-        };
-    let dynamic_subtool_snapshot: Option<Arc<mcp_router::SubtoolIndex>> =
-        ctx.subtool_index.as_ref().and_then(|lock| match lock.read() {
-            Ok(guard) if !guard.is_empty() => Some(Arc::new(guard.clone())),
-            Ok(_) => None,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "subtool_index lock poisoned; skipping Tier-2 subtool retrieval in swarm worker"
-                );
-                None
-            }
         });
 
     let server_instrs = ctx.mcp.server_instructions(&mcp_servers).await;
@@ -2178,8 +2289,21 @@ async fn execute_worker_body(
         .with_tool_annotations(reg_annotations)
         .with_destructive_tools(reg_destructive);
 
-        let embedder = mcp_router::default_embedder();
-        let retriever = mcp_router::HybridRetriever::new(Arc::clone(&reg), embedder);
+        let embedder = ctx
+            .embedder
+            .clone()
+            .unwrap_or_else(mcp_router::default_embedder);
+        let retriever: Arc<mcp_router::HybridRetriever> = ctx
+            .cached_retriever
+            .as_ref()
+            .and_then(|lock| lock.read().ok().and_then(|g| g.as_ref().cloned()))
+            .filter(|r| r.registry().len() == reg.len())
+            .unwrap_or_else(|| {
+                Arc::new(mcp_router::HybridRetriever::new(
+                    Arc::clone(&reg),
+                    embedder,
+                ))
+            });
         let sticky =
             mcp_router::StickyToolTracker::new(ctx.app_config.harness.sticky_turn_window.max(1));
 
@@ -2277,15 +2401,18 @@ async fn execute_worker_body(
             .collect::<Vec<_>>(),
         &effective_worker_servers,
     );
-    if dynamic_router.is_none() {
-        crate::refresh_active_tools_block_with_dropped(
-            &mut system_prompt,
-            &tools,
-            &[],
-            &unavailable_servers,
-            &server_instrs,
-            &worker.servers,
-        );
+    // Keep messages[0] immutable across turns for KV/prompt caching: write compact
+    // static active_tools / playbooks / server instructions once before the loop.
+    crate::refresh_active_tools_block_compact(
+        &mut system_prompt,
+        if dynamic_router.is_none() { &tools } else { &[] },
+        &[],
+        &unavailable_servers,
+        &server_instrs,
+        &effective_worker_servers,
+    );
+    if dynamic_router.is_none() && ctx.app_config.harness.enable_schema_minification {
+        tools = mcp_router::minify_tool_specs(&tools);
     }
     crate::refresh_user_rules_block(&mut system_prompt, &ctx.user_rules, &worker.servers);
     crate::refresh_active_skills_block(&mut system_prompt, worker_skills);
@@ -2460,16 +2587,13 @@ async fn execute_worker_body(
                 toolset::prune_tool_schemas(selected)
             };
 
-            if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
-                crate::refresh_active_tools_block_with_dropped(
-                    &mut sys.content,
-                    &tools,
-                    &[],
-                    &unavailable_servers,
-                    &server_instrs,
-                    &effective_worker_servers,
-                );
-                crate::refresh_relevant_subtools_block(&mut sys.content, &subtools_block);
+            // Keep messages[0] immutable across turns for KV/prompt caching.
+            // Attach per-turn <relevant_subtools> as an ephemeral trailing context note.
+            messages.retain(|m| !crate::is_ephemeral_turn_context(m));
+            if !subtools_block.is_empty() {
+                messages.push(Message::user(format!(
+                    "[Turn Context]\n{subtools_block}"
+                )));
             }
         }
 
@@ -2538,15 +2662,9 @@ async fn execute_worker_body(
             );
         }
 
-        let (d_in, d_out) = record_worker_tokens(
-            ctx,
-            &worker.agent_key,
-            &ChatRequest {
-                messages: messages.clone(),
-                tools: tools.clone(),
-            },
-            &resp,
-        )?;
+        let (d_in, d_out) =
+            record_worker_tokens_slices(ctx, &worker.agent_key, &messages, &tools, &resp)?;
+        messages.retain(|m| !crate::is_ephemeral_turn_context(m));
         tok_in += d_in;
         tok_out += d_out;
 
@@ -3279,7 +3397,17 @@ fn record_worker_tokens(
     req: &ChatRequest,
     resp: &agent_llm::ChatResponse,
 ) -> Result<(i64, i64)> {
-    let (d_in, d_out) = context::resolve_token_usage(req, resp);
+    record_worker_tokens_slices(ctx, agent_key, &req.messages, &req.tools, resp)
+}
+
+fn record_worker_tokens_slices(
+    ctx: &WorkerExecContext,
+    agent_key: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    resp: &agent_llm::ChatResponse,
+) -> Result<(i64, i64)> {
+    let (d_in, d_out) = context::resolve_token_usage_slices(messages, tools, resp);
     ctx.storage
         .add_swarm_agent_tokens(&ctx.swarm_id, agent_key, d_in, d_out)?;
     ctx.storage
@@ -6210,6 +6338,10 @@ mod tests {
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             tool_registry: None,
             subtool_index: None,
+            tool_registry_arc: None,
+            subtool_index_arc: None,
+            cached_retriever: None,
+            embedder: None,
             research_executor: None,
             hybrid_executor: Arc::new(crate::hybrid_dispatch::HybridExecutor::default()),
         };
@@ -6499,7 +6631,7 @@ mod tests {
             assert!(reqs[0].tools.iter().any(|t| t.name == "board__create_task"));
             assert!(!reqs[0].tools.iter().any(|t| t.name.starts_with("word__")));
 
-            // Turn 1 system prompt contains <relevant_subtools> <= 1200 chars scoped to [photo]
+            // Turn 1 keeps messages[0] immutable across turns and injects <relevant_subtools> via ephemeral turn context
             let sys1 = reqs[0]
                 .messages
                 .iter()
@@ -6507,12 +6639,28 @@ mod tests {
                 .unwrap()
                 .content
                 .as_str();
-            let st_start = sys1.find("<relevant_subtools>").unwrap();
-            let st_end = sys1[st_start..]
+            let sys2 = reqs[1]
+                .messages
+                .iter()
+                .find(|m| m.role == MessageRole::System)
+                .unwrap()
+                .content
+                .as_str();
+            assert_eq!(sys1, sys2, "worker system prompt must stay immutable across turns");
+            let turn1_ctx = reqs[0]
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.content.contains("<relevant_subtools>"))
+                .expect("expected <relevant_subtools> in Turn 1 ephemeral context")
+                .content
+                .as_str();
+            let st_start = turn1_ctx.find("<relevant_subtools>").unwrap();
+            let st_end = turn1_ctx[st_start..]
                 .find("</relevant_subtools>")
                 .map(|r| st_start + r + "</relevant_subtools>".len())
                 .unwrap();
-            let st_block = &sys1[st_start..st_end];
+            let st_block = &turn1_ctx[st_start..st_end];
             assert!(st_block.chars().count() <= 1200);
             assert!(st_block.contains("[photo]"));
             assert!(!st_block.contains("[word]"));

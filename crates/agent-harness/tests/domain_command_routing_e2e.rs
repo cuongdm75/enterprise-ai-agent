@@ -578,7 +578,10 @@ async fn swarm_orchestrator_scoped_routing_and_empty_registry_fallback_e2e() {
                 {
                     self.saw_meta_tools.store(true, Ordering::SeqCst);
                 }
-                if sys.contains("<relevant_subtools>") && sys.contains("[photo]") && !sys.contains("[word]") {
+                if usr_all.contains("<relevant_subtools>")
+                    && usr_all.contains("[photo]")
+                    && !usr_all.contains("[word]")
+                {
                     self.saw_scoped_subtools.store(true, Ordering::SeqCst);
                 }
                 for m in req.messages.iter().filter(|m| m.role == MessageRole::Tool) {
