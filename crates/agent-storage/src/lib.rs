@@ -365,6 +365,7 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_job ON tasks(job_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_source_updated ON jobs(source, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
 
             CREATE TABLE IF NOT EXISTS mail_seen (
                 message_id TEXT PRIMARY KEY,
@@ -815,6 +816,30 @@ impl Storage {
         Ok(jobs)
     }
 
+    /// Lightweight job listing excluding `messages_json` and batching task/approval metadata
+    /// in a single indexed SQL query (avoids loading multi-MB transcripts on UI list refreshes).
+    pub fn list_job_summaries(&self) -> Result<Vec<JobSummary>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT j.id, j.title, j.source, j.flow_id, j.workspace, j.input_path, j.status, j.tainted,
+                   j.active_servers_json, j.step_count, j.verify_attempts,
+                   j.token_in, j.token_out, j.cost_usd, j.last_error, j.created_at, j.updated_at,
+                   (SELECT COUNT(*) FROM tasks t WHERE t.job_id = j.id) AS task_count,
+                   (SELECT COUNT(*) FROM tasks t WHERE t.job_id = j.id AND t.status = 'assigned') AS assigned_task_count,
+                   (SELECT a.summary FROM approvals a WHERE a.job_id = j.id AND a.decision = 'pending' ORDER BY a.created_at ASC LIMIT 1) AS pending_approval_summary
+            FROM jobs j
+            ORDER BY j.created_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_job_summary)?;
+        let mut summaries = Vec::new();
+        for row in rows {
+            summaries.push(row?);
+        }
+        Ok(summaries)
+    }
+
     pub fn list_chat_jobs(&self) -> Result<Vec<Job>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -1227,7 +1252,8 @@ impl Storage {
     }
 
     /// Restore all files touched by `job_id` in reverse order of snapshot creation,
-    /// returning each file to its original byte state (or deleting newly created files).
+    /// returning each file to its original byte state (or deleting newly created files)
+    /// using atomic temp-file decode + rename per file.
     /// Restores all eligible files even if an oversized (>64 MiB) snapshot lacks a blob.
     pub fn restore_job(&self, job_id: &str) -> Result<Vec<String>> {
         let _ = self.get_job(job_id)?;
@@ -1263,15 +1289,7 @@ impl Storage {
                     }
                     continue;
                 }
-                let blob_file = fs::File::open(&blob_path)?;
-                let mut reader = BufReader::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, blob_file);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let out_file = fs::File::create(&target)?;
-                let mut writer = BufWriter::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, out_file);
-                zstd::stream::copy_decode(&mut reader, &mut writer)?;
-                writer.flush()?;
+                decode_snapshot_blob_atomic(&blob_path, &target)?;
             } else if target.exists() {
                 fs::remove_file(&target)?;
             }
@@ -1320,15 +1338,7 @@ impl Storage {
                     ));
                     continue;
                 }
-                let blob_file = fs::File::open(&blob_path)?;
-                let mut reader = BufReader::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, blob_file);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let out_file = fs::File::create(&target)?;
-                let mut writer = BufWriter::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, out_file);
-                zstd::stream::copy_decode(&mut reader, &mut writer)?;
-                writer.flush()?;
+                decode_snapshot_blob_atomic(&blob_path, &target)?;
             } else if target.exists() {
                 fs::remove_file(&target)?;
             }
@@ -1346,6 +1356,42 @@ impl Storage {
         )?;
         Ok((restored, warnings))
     }
+}
+
+/// Decodes a zstd-compressed snapshot blob into a sibling temporary file in the target's
+/// directory and atomically renames it over `target`, preventing mid-stream corruption.
+fn decode_snapshot_blob_atomic(blob_path: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("restored");
+    let tmp_path = parent.join(format!(".{file_name}.restore.{}.tmp", Uuid::new_v4()));
+
+    let decode_res = (|| -> Result<()> {
+        let blob_file = fs::File::open(blob_path)?;
+        let mut reader = BufReader::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, blob_file);
+        let out_file = fs::File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(SNAPSHOT_STREAM_BUF_BYTES, out_file);
+        zstd::stream::copy_decode(&mut reader, &mut writer)?;
+        writer.flush()?;
+        if let Ok(inner) = writer.into_inner() {
+            let _ = inner.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = decode_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn encode_snapshot_blob_atomic(
@@ -1438,6 +1484,93 @@ pub(crate) fn parse_dt(s: &str) -> DateTime<Utc> {
             Utc::now()
         }
     }
+}
+
+/// Lightweight projection of a `jobs` row excluding the potentially multi-MB `messages_json`,
+/// with batched task counts and pending approval summary for fast UI list rendering.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub flow_id: Option<String>,
+    pub workspace: String,
+    pub input_path: Option<String>,
+    pub status: JobStatus,
+    pub tainted: bool,
+    pub active_servers_json: String,
+    pub step_count: i64,
+    pub verify_attempts: i64,
+    pub token_in: i64,
+    pub token_out: i64,
+    pub cost_usd: f64,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub task_count: usize,
+    pub assigned_task_count: usize,
+    pub pending_approval_summary: Option<String>,
+}
+
+impl JobSummary {
+    /// Converts this summary into a lightweight `Job` shell with an empty `messages_json` (`"[]"`).
+    pub fn into_job_shell(self) -> Job {
+        Job {
+            id: self.id,
+            title: self.title,
+            source: self.source,
+            flow_id: self.flow_id,
+            workspace: self.workspace,
+            input_path: self.input_path,
+            status: self.status,
+            tainted: self.tainted,
+            messages_json: "[]".to_string(),
+            active_servers_json: self.active_servers_json,
+            step_count: self.step_count,
+            verify_attempts: self.verify_attempts,
+            token_in: self.token_in,
+            token_out: self.token_out,
+            cost_usd: self.cost_usd,
+            last_error: self.last_error,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+fn row_to_job_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobSummary> {
+    let status_str: String = r.get(6)?;
+    let tainted_int: i64 = r.get(7)?;
+    let created_str: String = r.get(15)?;
+    let updated_str: String = r.get(16)?;
+    let task_count: i64 = r.get(17)?;
+    let assigned_task_count: i64 = r.get(18)?;
+    let status = JobStatus::parse(&status_str).unwrap_or_else(|| {
+        tracing::warn!(status = %status_str, "unknown job status in DB; defaulting to Failed");
+        JobStatus::Failed
+    });
+    Ok(JobSummary {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        source: r.get(2)?,
+        flow_id: r.get(3)?,
+        workspace: r.get(4)?,
+        input_path: r.get(5)?,
+        status,
+        tainted: tainted_int != 0,
+        active_servers_json: r.get(8)?,
+        step_count: r.get(9)?,
+        verify_attempts: r.get(10)?,
+        token_in: r.get(11)?,
+        token_out: r.get(12)?,
+        cost_usd: r.get(13)?,
+        last_error: r.get(14)?,
+        created_at: parse_dt(&created_str),
+        updated_at: parse_dt(&updated_str),
+        task_count: task_count.max(0) as usize,
+        assigned_task_count: assigned_task_count.max(0) as usize,
+        pending_approval_summary: r.get(19)?,
+    })
 }
 
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use llm_gateway::{EmbeddingService, LocalFallbackEmbedder};
+use llm_gateway::{EmbeddingMode, EmbeddingService, LocalFallbackEmbedder};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,14 @@ use crate::{KnowledgeError, KnowledgeStore, Result, fold_vi_ascii, normalize_vec
 
 pub const DEFAULT_RRF_K: f64 = 60.0;
 pub const DEFAULT_CANDIDATE_MULTIPLIER: usize = 4;
+/// Default minimum cosine similarity threshold for semantic (API/neural) embedders.
+pub const DEFAULT_MIN_VEC_SIM_SEMANTIC: f32 = 0.25;
+/// Default minimum cosine similarity threshold for local hash-n-gram fallback embedders.
+pub const DEFAULT_MIN_VEC_SIM_FALLBACK: f32 = 0.02;
+/// Default minimum RRF score cutoff (scales safely when `min_rrf_score` is `None`).
+pub const DEFAULT_MIN_RRF_SCORE: f64 = 0.008;
+/// Maximum number of primary high-signal terms emitted by `build_hybrid_fts_query`.
+pub const MAX_HYBRID_FTS_TERMS: usize = 10;
 
 /// Top-K hybrid search result with full document & structural citation metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +70,14 @@ pub struct HybridSearchOptions {
     pub top_k: usize,
     pub rrf_k: f64,
     pub candidate_multiplier: usize,
+    /// Optional minimum cosine similarity cutoff for vector KNN candidates.
+    /// When `None`, defaults to `DEFAULT_MIN_VEC_SIM_SEMANTIC` (0.25) for semantic embedders
+    /// and `DEFAULT_MIN_VEC_SIM_FALLBACK` (0.08) for local hash fallback embedders.
+    #[serde(default)]
+    pub min_vec_sim: Option<f32>,
+    /// Optional minimum RRF score cutoff. When `None`, uses a small adaptive cutoff based on `rrf_k`.
+    #[serde(default)]
+    pub min_rrf_score: Option<f64>,
 }
 
 impl Default for HybridSearchOptions {
@@ -72,6 +88,8 @@ impl Default for HybridSearchOptions {
             top_k: 10,
             rrf_k: DEFAULT_RRF_K,
             candidate_multiplier: DEFAULT_CANDIDATE_MULTIPLIER,
+            min_vec_sim: None,
+            min_rrf_score: None,
         }
     }
 }
@@ -91,6 +109,16 @@ impl HybridSearchOptions {
 
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag_filter = Some(tag.into());
+        self
+    }
+
+    pub fn with_min_vec_sim(mut self, min_vec_sim: f32) -> Self {
+        self.min_vec_sim = Some(min_vec_sim);
+        self
+    }
+
+    pub fn with_min_rrf_score(mut self, min_rrf_score: f64) -> Self {
+        self.min_rrf_score = Some(min_rrf_score);
         self
     }
 }
@@ -150,7 +178,11 @@ impl HybridSearchEngine {
             .await
             .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
         normalize_vec_nonzero(&mut q_vec, self.store.embedder_dim());
-        self.search_with_vector(query, &q_vec, options)
+        let default_min_sim = match embedder.mode() {
+            EmbeddingMode::LocalOnly => DEFAULT_MIN_VEC_SIM_FALLBACK,
+            EmbeddingMode::ApiOnly | EmbeddingMode::ApiWithFallback => DEFAULT_MIN_VEC_SIM_SEMANTIC,
+        };
+        self.search_with_vector_inner(query, &q_vec, options, default_min_sim)
     }
 
     /// Executes Hybrid RRF search synchronously using `llm_gateway::LocalFallbackEmbedder`
@@ -166,7 +198,7 @@ impl HybridSearchEngine {
         let local = LocalFallbackEmbedder::with_dim(self.store.embedder_dim());
         let mut q_vec = local.embed_one(query);
         normalize_vec_nonzero(&mut q_vec, self.store.embedder_dim());
-        self.search_with_vector(query, &q_vec, options)
+        self.search_with_vector_inner(query, &q_vec, options, DEFAULT_MIN_VEC_SIM_FALLBACK)
     }
 
     /// Executes Hybrid RRF search with a pre-computed query vector (ideal for low-latency
@@ -176,6 +208,16 @@ impl HybridSearchEngine {
         query: &str,
         query_vec: &[f32],
         options: &HybridSearchOptions,
+    ) -> Result<Vec<HybridCitationHit>> {
+        self.search_with_vector_inner(query, query_vec, options, DEFAULT_MIN_VEC_SIM_FALLBACK)
+    }
+
+    fn search_with_vector_inner(
+        &self,
+        query: &str,
+        query_vec: &[f32],
+        options: &HybridSearchOptions,
+        default_min_vec_sim: f32,
     ) -> Result<Vec<HybridCitationHit>> {
         if query.trim().is_empty() || options.top_k == 0 {
             return Ok(Vec::new());
@@ -204,114 +246,224 @@ impl HybridSearchEngine {
         } else {
             DEFAULT_RRF_K
         };
+        let min_vec_sim = options
+            .min_vec_sim
+            .filter(|v| v.is_finite())
+            .unwrap_or(default_min_vec_sim);
+        let min_rrf_score = options
+            .min_rrf_score
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| DEFAULT_MIN_RRF_SCORE.min(1.0 / (rrf_k + candidate_k as f64)));
 
         let now = chrono::Utc::now().to_rfc3339();
+        let dim = self.store.embedder_dim();
 
-        self.store.with_conn(|conn| {
-            // 1. FTS5 BM25 candidates (1-based ranks)
+        // Phase 1 (short DB lock): fetch FTS5 candidates and cached/hydrated workspace vector snapshots.
+        let (fts_ranks, snapshots) = self.store.with_conn(|conn| {
             let mut fts_ranks: HashMap<i64, usize> = HashMap::with_capacity(candidate_k);
             if !fts_query.is_empty() {
-                run_fts_candidates(conn, &fts_query, ws_opt, tag_opt, &now, candidate_k, &mut fts_ranks)?;
+                run_fts_candidates(
+                    conn,
+                    &fts_query,
+                    ws_opt,
+                    tag_opt,
+                    &now,
+                    candidate_k,
+                    &mut fts_ranks,
+                )?;
             }
 
-            // 2. Cosine KNN candidates from `chunks_vec` partitioned by `workspace_id` (1-based ranks)
-            let mut vec_ranks: HashMap<i64, usize> = HashMap::with_capacity(candidate_k);
-            self.run_vec_candidates(
-                conn,
+            let target_workspaces: Vec<String> = if let Some(ws) = ws_opt {
+                vec![ws.to_string()]
+            } else {
+                let mut ws_stmt = conn.prepare_cached("SELECT id FROM workspaces")?;
+                ws_stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
+
+            let mut snapshots = Vec::with_capacity(target_workspaces.len());
+            for ws in &target_workspaces {
+                let snapshot = self.get_or_load_workspace_vectors(conn, ws, dim)?;
+                if !snapshot.chunk_ids.is_empty() {
+                    snapshots.push(snapshot);
+                }
+            }
+            Ok((fts_ranks, snapshots))
+        })?;
+
+        // Phase 2 (DB lock released): brute-force cosine top-K scan + RRF fusion + relevance cutoffs.
+        let mut all_scored: Vec<(i64, f32)> =
+            Vec::with_capacity(candidate_k * snapshots.len().max(1));
+        for snapshot in &snapshots {
+            score_workspace_topk(
+                snapshot,
                 &normalized_q,
-                ws_opt,
                 tag_opt,
                 &now,
                 candidate_k,
-                &mut vec_ranks,
-            )?;
+                min_vec_sim,
+                &mut all_scored,
+            );
+        }
 
-            if fts_ranks.is_empty() && vec_ranks.is_empty() {
-                return Ok(Vec::new());
-            }
+        all_scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        all_scored.truncate(candidate_k);
 
-            // 3. Collect unique candidate chunk IDs and compute RRF scores
-            let mut candidate_ids: Vec<i64> = Vec::with_capacity(fts_ranks.len() + vec_ranks.len());
-            for &id in fts_ranks.keys() {
+        let mut vec_ranks: HashMap<i64, usize> = HashMap::with_capacity(all_scored.len());
+        for (idx, (chunk_id, _)) in all_scored.into_iter().enumerate() {
+            vec_ranks.entry(chunk_id).or_insert(idx + 1);
+        }
+
+        if fts_ranks.is_empty() && vec_ranks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut candidate_ids: Vec<i64> = Vec::with_capacity(fts_ranks.len() + vec_ranks.len());
+        for &id in fts_ranks.keys() {
+            candidate_ids.push(id);
+        }
+        for &id in vec_ranks.keys() {
+            if !fts_ranks.contains_key(&id) {
                 candidate_ids.push(id);
             }
-            for &id in vec_ranks.keys() {
-                if !fts_ranks.contains_key(&id) {
-                    candidate_ids.push(id);
-                }
-            }
+        }
 
-            let mut scored: Vec<(i64, f64, Option<usize>, Option<usize>)> =
-                Vec::with_capacity(candidate_ids.len());
-            for chunk_id in candidate_ids {
-                let f_rank = fts_ranks.get(&chunk_id).copied();
-                let v_rank = vec_ranks.get(&chunk_id).copied();
-                let score = f_rank.map(|r| 1.0 / (rrf_k + r as f64)).unwrap_or(0.0)
-                    + v_rank.map(|r| 1.0 / (rrf_k + r as f64)).unwrap_or(0.0);
+        let mut scored: Vec<(i64, f64, Option<usize>, Option<usize>)> =
+            Vec::with_capacity(candidate_ids.len());
+        for chunk_id in candidate_ids {
+            let f_rank = fts_ranks.get(&chunk_id).copied();
+            let v_rank = vec_ranks.get(&chunk_id).copied();
+            let score = f_rank.map(|r| 1.0 / (rrf_k + r as f64)).unwrap_or(0.0)
+                + v_rank.map(|r| 1.0 / (rrf_k + r as f64)).unwrap_or(0.0);
+            if score >= min_rrf_score {
                 scored.push((chunk_id, score, f_rank, v_rank));
             }
+        }
 
-            // Sort by RRF score descending (tie-break by chunk_id ascending for determinism)
-            scored.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+        if scored.is_empty() {
+            return Ok(Vec::new());
+        }
 
-            // Over-fetch slightly to account for tag filtering or expired ephemeral web docs.
-            let hydrate_limit = scored.len().min((options.top_k * 3).max(32));
+        // Sort by RRF score descending (tie-break by chunk_id ascending for determinism)
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
-            let mut meta_stmt = conn.prepare_cached(
+        // Over-fetch slightly to account for tag filtering or expired ephemeral web docs.
+        let hydrate_limit = scored.len().min((options.top_k * 3).max(32));
+        scored.truncate(hydrate_limit);
+
+        // Phase 3 (short DB lock): single batch-hydration query using `WHERE c.id IN (...)`.
+        let hydrated_map = self.store.with_conn(|conn| {
+            let placeholders = (0..scored.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
                 r#"
-                SELECT c.chunk_uid, c.doc_id, c.workspace_id, d.file_path, d.file_name,
+                SELECT c.id, c.chunk_uid, c.doc_id, c.workspace_id, d.file_path, d.file_name,
                        d.app_source, c.structural_path, c.heading, c.content, d.tag,
                        d.source_type, d.source_url, d.domain
                 FROM document_chunks c
                 JOIN documents d ON d.id = c.doc_id
-                WHERE c.id = ?1
-                  AND (d.expires_at IS NULL OR d.expires_at > ?2)
-                "#,
-            )?;
-
-            let mut hits = Vec::with_capacity(options.top_k);
-            for (chunk_id, rrf_score, fts_rank, vec_rank) in scored.into_iter().take(hydrate_limit) {
-                let mut rows = meta_stmt.query(params![chunk_id, &now])?;
-                if let Some(r) = rows.next()? {
-                    let tag: String = r.get(9)?;
-                    if let Some(required_tag) = tag_opt
-                        && tag != required_tag
-                    {
-                        continue;
-                    }
-                    let source_type: Option<String> = r.get(10)?;
-                    hits.push(HybridCitationHit {
-                        chunk_id,
-                        chunk_uid: r.get(0)?,
-                        doc_id: r.get(1)?,
-                        workspace_id: r.get(2)?,
-                        file_path: r.get(3)?,
-                        file_name: r.get(4)?,
-                        app_source: r.get(5)?,
-                        structural_path: r.get(6)?,
-                        heading: r.get(7)?,
-                        content: r.get(8)?,
-                        tag,
-                        rrf_score,
-                        fts_rank,
-                        vec_rank,
-                        source_type: source_type.unwrap_or_else(crate::default_source_type),
-                        source_url: r.get(11)?,
-                        domain: r.get(12)?,
-                    });
-                    if hits.len() >= options.top_k {
-                        break;
-                    }
-                }
+                WHERE c.id IN ({placeholders})
+                  AND (d.expires_at IS NULL OR d.expires_at > ?1)
+                "#
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(scored.len() + 1);
+            sql_params.push(rusqlite::types::Value::Text(now.clone()));
+            for (chunk_id, _, _, _) in &scored {
+                sql_params.push(rusqlite::types::Value::Integer(*chunk_id));
             }
+            let mut rows = stmt.query(rusqlite::params_from_iter(sql_params.iter()))?;
+            let mut by_id: HashMap<i64, HydratedChunkMeta> = HashMap::with_capacity(scored.len());
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let source_type: Option<String> = r.get(11)?;
+                by_id.insert(
+                    id,
+                    HydratedChunkMeta {
+                        chunk_uid: r.get(1)?,
+                        doc_id: r.get(2)?,
+                        workspace_id: r.get(3)?,
+                        file_path: r.get(4)?,
+                        file_name: r.get(5)?,
+                        app_source: r.get(6)?,
+                        structural_path: r.get(7)?,
+                        heading: r.get(8)?,
+                        content: r.get(9)?,
+                        tag: r.get(10)?,
+                        source_type: source_type.unwrap_or_else(crate::default_source_type),
+                        source_url: r.get(12)?,
+                        domain: r.get(13)?,
+                    },
+                );
+            }
+            Ok(by_id)
+        })?;
 
-            Ok(hits)
-        })
+        let mut hits = Vec::with_capacity(options.top_k);
+        let mut hydrated_map = hydrated_map;
+        for (chunk_id, rrf_score, fts_rank, vec_rank) in scored {
+            let Some(meta) = hydrated_map.remove(&chunk_id) else {
+                continue;
+            };
+            if let Some(required_tag) = tag_opt
+                && meta.tag != required_tag
+            {
+                continue;
+            }
+            hits.push(HybridCitationHit {
+                chunk_id,
+                chunk_uid: meta.chunk_uid,
+                doc_id: meta.doc_id,
+                workspace_id: meta.workspace_id,
+                file_path: meta.file_path,
+                file_name: meta.file_name,
+                app_source: meta.app_source,
+                structural_path: meta.structural_path,
+                heading: meta.heading,
+                content: meta.content,
+                tag: meta.tag,
+                rrf_score,
+                fts_rank,
+                vec_rank,
+                source_type: meta.source_type,
+                source_url: meta.source_url,
+                domain: meta.domain,
+            });
+            if hits.len() >= options.top_k {
+                break;
+            }
+        }
+
+        Ok(hits)
     }
+}
+
+struct HydratedChunkMeta {
+    chunk_uid: String,
+    doc_id: String,
+    workspace_id: String,
+    file_path: String,
+    file_name: String,
+    app_source: String,
+    structural_path: String,
+    heading: String,
+    content: String,
+    tag: String,
+    source_type: String,
+    source_url: Option<String>,
+    domain: Option<String>,
 }
 
 fn run_fts_candidates(
@@ -422,53 +574,6 @@ fn run_fts_candidates(
 }
 
 impl HybridSearchEngine {
-    #[allow(clippy::too_many_arguments)]
-    fn run_vec_candidates(
-        &self,
-        conn: &Connection,
-        query_vec: &[f32],
-        ws_opt: Option<&str>,
-        tag_opt: Option<&str>,
-        now: &str,
-        candidate_k: usize,
-        out_ranks: &mut HashMap<i64, usize>,
-    ) -> Result<()> {
-        let target_workspaces: Vec<String> = if let Some(ws) = ws_opt {
-            vec![ws.to_string()]
-        } else {
-            let mut ws_stmt = conn.prepare_cached("SELECT id FROM workspaces")?;
-            ws_stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect()
-        };
-
-        let dim = self.store.embedder_dim();
-        let mut all_scored: Vec<(i64, f32)> =
-            Vec::with_capacity(candidate_k * target_workspaces.len().max(1));
-
-        for ws in &target_workspaces {
-            let snapshot = self.get_or_load_workspace_vectors(conn, ws, dim)?;
-            if snapshot.chunk_ids.is_empty() {
-                continue;
-            }
-            score_workspace_topk(&snapshot, query_vec, tag_opt, now, candidate_k, &mut all_scored);
-        }
-
-        all_scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        all_scored.truncate(candidate_k);
-
-        for (idx, (chunk_id, _)) in all_scored.into_iter().enumerate() {
-            out_ranks.entry(chunk_id).or_insert(idx + 1);
-        }
-
-        Ok(())
-    }
-
     fn get_or_load_workspace_vectors(
         &self,
         conn: &Connection,
@@ -602,6 +707,7 @@ fn score_workspace_topk(
     tag_opt: Option<&str>,
     now: &str,
     k: usize,
+    min_vec_sim: f32,
     out: &mut Vec<(i64, f32)>,
 ) {
     let dim = snapshot.dim;
@@ -625,7 +731,7 @@ fn score_workspace_topk(
         }
         let base = idx * dim;
         let sim = dot_product_fast(&snapshot.flat_embeddings[base..base + dim], query_vec);
-        if !sim.is_finite() {
+        if !sim.is_finite() || sim < min_vec_sim {
             continue;
         }
         if top.len() < k {
@@ -659,19 +765,24 @@ fn find_min_entry(items: &[(i64, f32)]) -> (usize, f32) {
     (min_idx, min_val)
 }
 
-/// Builds an FTS5 MATCH query that preserves exact codes, form IDs, and numbers (e.g. `BM-04/KT`,
-/// `ISO-9001`, `2026`) alongside Vietnamese diacritic-folded AND raw tokens.
+/// Builds a tightened FTS5 MATCH query that preserves exact codes, form IDs, and numbers
+/// (e.g. `BM-04/KT`, `ISO-9001`, `2026`) alongside top-N highest-signal Vietnamese
+/// diacritic-folded and raw tokens, avoiding unbounded `OR` explosion on long prompts.
 pub fn build_hybrid_fts_query(raw: &str) -> String {
     const STOP_WORDS: &[&str] = &[
         "the", "and", "for", "with", "from", "into", "this", "that", "your", "have", "will",
-        "are", "was", "cua", "cho", "voi", "cac", "trong", "mot", "nhung", "duoc", "theo", "hay",
-        "lam", "tao", "tu", "va", "de", "la", "co", "den", "ve", "nguoi", "nay", "khi", "sau",
+        "are", "was", "were", "what", "when", "where", "which", "about", "please", "could",
+        "would", "should", "there", "their", "them", "they", "been", "being", "also", "just",
+        "cua", "cho", "voi", "cac", "trong", "mot", "nhung", "duoc", "theo", "hay", "lam", "tao",
+        "tu", "va", "de", "la", "co", "den", "ve", "nguoi", "nay", "khi", "sau", "khong", "nhu",
+        "tai", "tren", "duoi", "giua", "bang", "cac", "nhieu", "hon", "nhat", "phan", "muc",
     ];
 
-    let mut terms: Vec<String> = Vec::new();
+    let mut primary_terms: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // 1. Preserve raw tokens (including exact codes with digits/diacritics, e.g., "BM-04/KT" -> phrase "BM-04/KT" + parts)
+    // 1. Highest-signal: exact codes, form IDs, and numeric tokens (e.g. "BM-04/KT", "ISO-9001", "2026")
+    let mut code_subparts: std::collections::HashSet<String> = std::collections::HashSet::new();
     for word in raw.split_whitespace() {
         let cleaned = word
             .trim_matches(|c: char| !c.is_alphanumeric())
@@ -684,52 +795,87 @@ pub fn build_hybrid_fts_query(raw: &str) -> String {
         if (has_code_punct || has_digit) && cleaned.chars().count() >= 2 {
             let quoted = format!("\"{cleaned}\"");
             if seen.insert(quoted.to_ascii_lowercase()) {
-                terms.push(quoted);
+                primary_terms.push(quoted);
+                if has_code_punct {
+                    for part in fold_vi_ascii(&cleaned)
+                        .to_ascii_lowercase()
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .filter(|p| p.chars().count() >= 2)
+                    {
+                        code_subparts.insert(part.to_string());
+                    }
+                }
+                if primary_terms.len() >= MAX_HYBRID_FTS_TERMS {
+                    break;
+                }
             }
         }
     }
 
-    // 2. Add folded alphanumeric tokens (matches `folded_heading` / `folded_content`)
-    let folded = fold_vi_ascii(raw).to_ascii_lowercase();
-    let folded_tokens: Vec<String> = folded
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| t.chars().count() >= 2)
-        .map(|t| t.replace('"', ""))
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    let non_stop: Vec<&String> = folded_tokens
-        .iter()
-        .filter(|t| !STOP_WORDS.contains(&t.as_str()))
-        .collect();
-
-    let chosen: Vec<&String> = if !non_stop.is_empty() {
-        non_stop
-    } else {
-        folded_tokens.iter().collect()
-    };
-
-    for tok in chosen {
-        let quoted = format!("\"{tok}\"");
-        if seen.insert(quoted.to_ascii_lowercase()) {
-            terms.push(quoted);
-        }
-    }
-
-    // 3. Also include raw lowercase Vietnamese tokens with diacritics (when different from folded)
-    for tok in raw
+    // 2. Collect folded tokens and prioritize highest-signal non-stop terms (longer & numeric-bearing first).
+    let mut folded_candidates: Vec<(usize, String, Option<String>)> = Vec::new();
+    let mut seen_folded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (pos, raw_tok) in raw
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| t.chars().count() >= 2)
+        .enumerate()
     {
-        let clean = tok.replace('"', "");
-        if !clean.is_empty() && clean != fold_vi_ascii(&clean).to_ascii_lowercase() {
-            let quoted = format!("\"{clean}\"");
-            if seen.insert(quoted.to_lowercase()) {
-                terms.push(quoted);
+        let clean_raw = raw_tok.replace('"', "");
+        if clean_raw.chars().count() < 2 {
+            continue;
+        }
+        let folded_tok = fold_vi_ascii(&clean_raw).to_ascii_lowercase();
+        if folded_tok.chars().count() < 2
+            || code_subparts.contains(&folded_tok)
+            || !seen_folded.insert(folded_tok.clone())
+        {
+            continue;
+        }
+        let diacritic_variant = (clean_raw != folded_tok).then_some(clean_raw);
+        folded_candidates.push((pos, folded_tok, diacritic_variant));
+    }
+
+    let non_stop: Vec<&(usize, String, Option<String>)> = folded_candidates
+        .iter()
+        .filter(|(_, tok, _)| !STOP_WORDS.contains(&tok.as_str()))
+        .collect();
+
+    let mut ranked: Vec<&(usize, String, Option<String>)> = if !non_stop.is_empty() {
+        non_stop
+    } else {
+        folded_candidates.iter().collect()
+    };
+
+    // Rank by signal: tokens with digits/underscores first, then longer tokens, then earlier position.
+    ranked.sort_by(|a, b| {
+        let sig_a = (
+            a.1.chars().any(|c| c.is_ascii_digit() || c == '_'),
+            a.1.chars().count(),
+        );
+        let sig_b = (
+            b.1.chars().any(|c| c.is_ascii_digit() || c == '_'),
+            b.1.chars().count(),
+        );
+        sig_b.cmp(&sig_a).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let remaining_budget = MAX_HYBRID_FTS_TERMS.saturating_sub(primary_terms.len());
+    let mut diacritic_extras: Vec<String> = Vec::new();
+    for (_, tok, raw_variant) in ranked.into_iter().take(remaining_budget) {
+        let quoted = format!("\"{tok}\"");
+        if seen.insert(quoted.to_ascii_lowercase()) {
+            primary_terms.push(quoted);
+            if let Some(raw_v) = raw_variant {
+                let raw_q = format!("\"{raw_v}\"");
+                if seen.insert(raw_q.to_lowercase()) {
+                    diacritic_extras.push(raw_q);
+                }
             }
         }
     }
 
-    terms.join(" OR ")
+    // Cap diacritic extras to keep total FTS clause count tightly bounded.
+    diacritic_extras.truncate(4);
+    primary_terms.extend(diacritic_extras);
+    primary_terms.join(" OR ")
 }

@@ -254,12 +254,13 @@ impl Storage {
     }
 
     /// Appends a conversation or tool-call audit entry to `chat_logs` and returns the stored row.
-    /// Automatically ensures a parent `chat_sessions` row exists for `entry.session_id`.
+    /// Automatically ensures a parent `chat_sessions` row exists for `entry.session_id` inside a single transaction.
     pub fn append_chat_log(&self, entry: &NewChatLogEntry) -> Result<ChatLogEntry> {
         let created_at = Utc::now();
         let created_str = created_at.to_rfc3339();
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             r#"
             INSERT OR IGNORE INTO chat_sessions (
                 id, title, status, created_at, updated_at
@@ -267,11 +268,11 @@ impl Storage {
             "#,
             params![entry.session_id, created_str],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE chat_sessions SET updated_at = ?2 WHERE id = ?1",
             params![entry.session_id, created_str],
         )?;
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO chat_logs (
                 session_id, turn_no, role, content, tool_name,
@@ -291,7 +292,8 @@ impl Storage {
                 created_str,
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         Ok(ChatLogEntry {
             id,
             session_id: entry.session_id.clone(),

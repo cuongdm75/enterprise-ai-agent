@@ -5,10 +5,11 @@
 //! `deckcraft-cli`) verified through [`ActiveCliLookup`].
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agent_storage::{InstalledAppStatus, Storage};
 use chrono::Utc;
@@ -908,17 +909,82 @@ fn extract_structured_chunks(
     }
 }
 
+/// Default timeout for a single Craft CLI extraction command (seconds).
+pub const DEFAULT_CRAFT_CLI_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Executes a Craft CLI command with Windows `CREATE_NO_WINDOW` (`0x0800_0000`),
+/// concurrent stdout/stderr pipe draining (preventing pipe-buffer deadlocks on large outputs),
+/// and a hard wall-clock timeout.
+fn run_cli_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(KnowledgeError::CliExecution(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Word (`wordcraft-cli`): `wordcraft-cli inspect <file>` with `WORDCRAFT_REGION=en-US`.
 fn extract_word_via_cli(
     cli_bin: &Path,
     file_path: &Path,
     config: &ChunkerConfig,
 ) -> Result<Vec<StructuredChunk>> {
-    let output = Command::new(cli_bin)
-        .env("WORDCRAFT_REGION", "en-US")
+    let mut cmd = Command::new(cli_bin);
+    cmd.env("WORDCRAFT_REGION", "en-US")
         .arg("inspect")
-        .arg(file_path)
-        .output()?;
+        .arg(file_path);
+    let output = run_cli_with_timeout(&mut cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "wordcraft-cli inspect")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -938,11 +1004,10 @@ fn extract_grid_via_cli(
     file_path: &Path,
     config: &ChunkerConfig,
 ) -> Result<Vec<StructuredChunk>> {
-    let info_out = Command::new(cli_bin)
-        .arg("info")
-        .arg(file_path)
-        .arg("--json")
-        .output()?;
+    let mut info_cmd = Command::new(cli_bin);
+    info_cmd.arg("info").arg(file_path).arg("--json");
+    let info_out =
+        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "gridcraft-cli info")?;
     if !info_out.status.success() {
         let stderr = String::from_utf8_lossy(&info_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -962,7 +1027,11 @@ fn extract_grid_via_cli(
             .arg("--sheet")
             .arg(&sheet.name)
             .arg("--csv");
-        let cat_out = cmd.output()?;
+        let cat_out = run_cli_with_timeout(
+            &mut cmd,
+            DEFAULT_CRAFT_CLI_TIMEOUT,
+            &format!("gridcraft-cli cat --sheet {}", sheet.name),
+        )?;
         if !cat_out.status.success() {
             let stderr = String::from_utf8_lossy(&cat_out.stderr);
             return Err(KnowledgeError::CliExecution(format!(
@@ -988,10 +1057,10 @@ fn extract_grid_via_cli(
 /// `deckcraft-cli run --in <file> --print --cmd-file <cmds.txt>` with `slide.inspect={"index":i}`.
 /// NEVER uses `convert .md`.
 fn extract_deck_via_cli(cli_bin: &Path, file_path: &Path) -> Result<Vec<StructuredChunk>> {
-    let info_out = Command::new(cli_bin)
-        .arg("info")
-        .arg(file_path)
-        .output()?;
+    let mut info_cmd = Command::new(cli_bin);
+    info_cmd.arg("info").arg(file_path);
+    let info_out =
+        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "deckcraft-cli info")?;
     if !info_out.status.success() {
         let stderr = String::from_utf8_lossy(&info_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -1012,14 +1081,19 @@ fn extract_deck_via_cli(cli_bin: &Path, file_path: &Path) -> Result<Vec<Structur
     }
     cmd_file.flush()?;
 
-    let batch_out = Command::new(cli_bin)
+    let mut batch_cmd = Command::new(cli_bin);
+    batch_cmd
         .arg("run")
         .arg("--in")
         .arg(file_path)
         .arg("--print")
         .arg("--cmd-file")
-        .arg(cmd_file.path())
-        .output()?;
+        .arg(cmd_file.path());
+    let batch_out = run_cli_with_timeout(
+        &mut batch_cmd,
+        DEFAULT_CRAFT_CLI_TIMEOUT,
+        "deckcraft-cli run --cmd-file",
+    )?;
     if !batch_out.status.success() {
         let stderr = String::from_utf8_lossy(&batch_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -1042,10 +1116,10 @@ fn extract_pdf_via_cli(
     config: &ChunkerConfig,
 ) -> Result<Vec<StructuredChunk>> {
     // 1. Inspect page count via `pdfcraft-cli info <file>`
-    let info_out = Command::new(cli_bin)
-        .arg("info")
-        .arg(file_path)
-        .output()?;
+    let mut info_cmd = Command::new(cli_bin);
+    info_cmd.arg("info").arg(file_path);
+    let info_out =
+        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "pdfcraft-cli info")?;
     let page_count: Option<usize> = if info_out.status.success() {
         let info_str = String::from_utf8_lossy(&info_out.stdout);
         serde_json::from_str::<serde_json::Value>(&info_str)
@@ -1083,12 +1157,17 @@ fn extract_pdf_via_cli(
     serde_json::to_writer(&mut script_file, &steps)?;
     script_file.flush()?;
 
-    let script_out = Command::new(cli_bin)
+    let mut script_cmd = Command::new(cli_bin);
+    script_cmd
         .arg("run")
         .arg("--script")
         .arg(script_file.path())
-        .arg("--report")
-        .output()?;
+        .arg("--report");
+    let script_out = run_cli_with_timeout(
+        &mut script_cmd,
+        DEFAULT_CRAFT_CLI_TIMEOUT,
+        "pdfcraft-cli run --script",
+    )?;
 
     let mut bookmarks = Vec::new();
     if script_out.status.success() {
@@ -1102,10 +1181,10 @@ fn extract_pdf_via_cli(
     }
 
     // 3. Fallback to `pdfcraft-cli text <file>` split on `\f`
-    let text_out = Command::new(cli_bin)
-        .arg("text")
-        .arg(file_path)
-        .output()?;
+    let mut text_cmd = Command::new(cli_bin);
+    text_cmd.arg("text").arg(file_path);
+    let text_out =
+        run_cli_with_timeout(&mut text_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "pdfcraft-cli text")?;
     if !text_out.status.success() {
         let stderr = String::from_utf8_lossy(&text_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(

@@ -53,6 +53,9 @@ fn assert_sqlite_has_zero_tool_tables(rt: &AgentRuntime) {
         if lower == "mcp_tools"
             || lower.starts_with("idx_mcp_tools_")
             || lower.starts_with("sqlite_autoindex_mcp_tools_")
+            || lower == "tool_embeddings"
+            || lower.starts_with("idx_tool_embeddings_")
+            || lower.starts_with("sqlite_autoindex_tool_embeddings_")
         {
             continue;
         }
@@ -68,7 +71,18 @@ fn assert_no_extra_sqlite_in_data_dir(data_dir: &Path) {
     for file in &files {
         let lower = file.to_string_lossy().to_ascii_lowercase();
         let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(file_name, "state.db" | "state.db-wal" | "state.db-shm") {
+        if matches!(
+            file_name,
+            "state.db"
+                | "state.db-wal"
+                | "state.db-shm"
+                | "eaa_system.db"
+                | "eaa_system.db-wal"
+                | "eaa_system.db-shm"
+                | "eaa_knowledge.db"
+                | "eaa_knowledge.db-wal"
+                | "eaa_knowledge.db-shm"
+        ) {
             continue;
         }
         assert!(
