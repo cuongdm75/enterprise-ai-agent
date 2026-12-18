@@ -13,10 +13,11 @@ use agent_runtime::{
 };
 use agent_storage::secrets;
 use agent_types::{
-    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, HitlLevel, Job, LlmConfig,
-    LlmModelProfile, PermissionTier, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal,
-    StartSwarmInput, SwarmDetailDto, SwarmRun,
+    AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, GatewayRouteConfig,
+    HitlLevel, Job, LlmConfig, LlmModelProfile, PermissionTier, Role, SaveSkillInput,
+    SkillDocument, SkillImprovementProposal, StartSwarmInput, SwarmDetailDto, SwarmRun,
 };
+use llm_gateway::{ProviderKind, WebProviderKind, is_web_model_alias};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -233,7 +234,51 @@ fn sync_gateway_routes_from_llm(
         return None;
     }
 
+    if let Some(wk) = WebProviderKind::parse(&cfg.llm.provider)
+        .or_else(|| WebProviderKind::parse(&cfg.llm.model))
+    {
+        let alias = wk.model_alias().to_string();
+        let web_provider = wk.as_str().to_string();
+        let effective_model = if WebProviderKind::from_model_alias(&cfg.llm.model) == Some(wk) {
+            cfg.llm.model.trim().to_string()
+        } else {
+            alias.clone()
+        };
+        cfg.llm.provider = web_provider.clone();
+        cfg.llm.model = effective_model.clone();
+        if cfg.gateway.enabled || !cfg.gateway.routes.is_empty() {
+            cfg.gateway.enabled = true;
+            if let Some(existing) = cfg.gateway.routes.iter_mut().find(|r| {
+                r.id.eq_ignore_ascii_case(&alias)
+                    || WebProviderKind::parse(&r.provider) == Some(wk)
+                    || WebProviderKind::from_model_alias(&r.model) == Some(wk)
+            }) {
+                existing.id = alias.clone();
+                existing.provider = web_provider;
+                existing.model = effective_model;
+                existing.enabled = true;
+            } else {
+                cfg.gateway.routes.push(GatewayRouteConfig {
+                    id: alias.clone(),
+                    provider: web_provider,
+                    base_url: None,
+                    model: effective_model,
+                    timeout_secs: Some(cfg.llm.timeout_secs.max(120)),
+                    enabled: true,
+                    ..Default::default()
+                });
+            }
+            cfg.gateway.primary_route = Some(alias.clone());
+        }
+        return Some(alias);
+    }
+
     if cfg.gateway.enabled {
+        let is_non_web_route = |r: &GatewayRouteConfig| {
+            ProviderKind::parse(&r.provider) != Some(ProviderKind::WebAccount)
+                && !is_web_model_alias(&r.id)
+                && !is_web_model_alias(&r.model)
+        };
         let target_idx = preferred_route_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -241,18 +286,23 @@ fn sync_gateway_routes_from_llm(
                 cfg.gateway
                     .routes
                     .iter()
-                    .position(|r| r.id.eq_ignore_ascii_case(rid))
+                    .position(|r| r.id.eq_ignore_ascii_case(rid) && is_non_web_route(r))
             })
             .or_else(|| {
                 cfg.gateway.primary_route.as_deref().and_then(|pid| {
                     cfg.gateway
                         .routes
                         .iter()
-                        .position(|r| r.id.eq_ignore_ascii_case(pid))
+                        .position(|r| r.id.eq_ignore_ascii_case(pid) && is_non_web_route(r))
                 })
             })
-            .or_else(|| cfg.gateway.routes.iter().position(|r| r.enabled))
-            .or_else(|| (!cfg.gateway.routes.is_empty()).then_some(0));
+            .or_else(|| {
+                cfg.gateway
+                    .routes
+                    .iter()
+                    .position(|r| r.enabled && is_non_web_route(r))
+            })
+            .or_else(|| cfg.gateway.routes.iter().position(is_non_web_route));
 
         if let Some(idx) = target_idx {
             let route = &mut cfg.gateway.routes[idx];
@@ -937,7 +987,12 @@ async fn save_settings_inner(
                 .map(str::to_string);
             if let Some(raw_models) = input.models {
                 let normalized = LlmConfig::normalize_profiles(raw_models);
-                if let Some(first) = normalized.first() {
+                let is_active_web =
+                    ProviderKind::parse(&cfg.llm.provider) == Some(ProviderKind::WebAccount)
+                        || is_web_model_alias(&cfg.llm.model);
+                if !is_active_web
+                    && let Some(first) = normalized.first()
+                {
                     cfg.llm.model = first.model.clone();
                 }
                 let synced_vision = normalized

@@ -368,9 +368,9 @@ fn synthesize_single_gateway_route(
                     cfg.llm.model
                 )
             })?;
-        let effective_model = if is_web_model_alias(mode) {
+        let effective_model = if WebProviderKind::from_model_alias(mode) == Some(web_kind) {
             mode.trim().to_string()
-        } else if is_web_model_alias(&cfg.llm.model) {
+        } else if WebProviderKind::from_model_alias(&cfg.llm.model) == Some(web_kind) {
             cfg.llm.model.trim().to_string()
         } else {
             web_kind.model_alias().to_string()
@@ -465,7 +465,26 @@ fn build_gateway_uncached(
         let base_url = effective_base_url_for_mode(route.base_url.as_deref().unwrap_or(""), kind);
         let model = {
             let trimmed = route.model.trim();
-            if trimmed.is_empty() {
+            if kind == ProviderKind::WebAccount {
+                let route_web_kind = WebProviderKind::parse(&route.provider)
+                    .or_else(|| WebProviderKind::parse(trimmed))
+                    .or_else(|| WebProviderKind::parse(&id));
+                match route_web_kind {
+                    Some(wk) => {
+                        if WebProviderKind::from_model_alias(trimmed) == Some(wk) {
+                            trimmed.to_string()
+                        } else if trimmed.is_empty()
+                            || WebProviderKind::from_model_alias(trimmed).is_some()
+                        {
+                            wk.model_alias().to_string()
+                        } else {
+                            wk.format_model_alias(trimmed)
+                        }
+                    }
+                    None if !trimmed.is_empty() => trimmed.to_string(),
+                    None => cfg.llm.model.trim().to_string(),
+                }
+            } else if trimmed.is_empty() {
                 cfg.llm.model.trim().to_string()
             } else {
                 trimmed.to_string()
@@ -519,13 +538,76 @@ fn build_gateway_uncached(
     } else if let Some(ov) = override_str
         && !ov.eq_ignore_ascii_case("gateway")
     {
+        let route_web_kind = |c: &GatewayProviderConfig| {
+            WebProviderKind::parse(&c.model).or_else(|| WebProviderKind::parse(&c.id))
+        };
+
         if let Some(matched) = route_configs
             .iter()
             .find(|c| c.enabled && c.id.eq_ignore_ascii_case(ov))
         {
             primary_route = Some(matched.id.clone());
+        } else if let Some(ov_web_kind) = WebProviderKind::parse(ov) {
+            if let Some(matched) = route_configs.iter_mut().find(|c| {
+                c.enabled
+                    && c.kind == ProviderKind::WebAccount
+                    && route_web_kind(c) == Some(ov_web_kind)
+            }) {
+                if WebProviderKind::from_model_alias(ov) == Some(ov_web_kind) {
+                    matched.model = ov.to_string();
+                }
+                primary_route = Some(matched.id.clone());
+            } else {
+                let single = synthesize_single_gateway_route(cfg, ov, ProviderKind::WebAccount)?;
+                primary_route = Some(single.id.clone());
+                fallback_routes.clear();
+                route_configs = vec![single];
+            }
         } else if let Some(ov_kind) = ProviderKind::parse(ov) {
-            if let Some(matched) = route_configs
+            if ov_kind == ProviderKind::WebAccount {
+                let keep_existing_primary = primary_route.as_deref().and_then(|pid| {
+                    route_configs.iter().find(|c| {
+                        c.enabled
+                            && c.kind == ProviderKind::WebAccount
+                            && c.id.eq_ignore_ascii_case(pid)
+                    })
+                });
+                if let Some(existing) = keep_existing_primary {
+                    primary_route = Some(existing.id.clone());
+                } else if let Some(cfg_web_kind) = WebProviderKind::parse(&cfg.llm.model)
+                    .or_else(|| WebProviderKind::parse(&cfg.llm.provider))
+                {
+                    if let Some(matched) = route_configs.iter_mut().find(|c| {
+                        c.enabled
+                            && c.kind == ProviderKind::WebAccount
+                            && route_web_kind(c) == Some(cfg_web_kind)
+                    }) {
+                        if WebProviderKind::from_model_alias(&cfg.llm.model) == Some(cfg_web_kind) {
+                            matched.model = cfg.llm.model.trim().to_string();
+                        }
+                        primary_route = Some(matched.id.clone());
+                    } else {
+                        let single = synthesize_single_gateway_route(
+                            cfg,
+                            cfg_web_kind.as_str(),
+                            ProviderKind::WebAccount,
+                        )?;
+                        primary_route = Some(single.id.clone());
+                        fallback_routes.clear();
+                        route_configs = vec![single];
+                    }
+                } else if let Some(matched) = route_configs
+                    .iter()
+                    .find(|c| c.enabled && c.kind == ProviderKind::WebAccount)
+                {
+                    primary_route = Some(matched.id.clone());
+                } else {
+                    let single = synthesize_single_gateway_route(cfg, ov, ov_kind)?;
+                    primary_route = Some(single.id.clone());
+                    fallback_routes.clear();
+                    route_configs = vec![single];
+                }
+            } else if let Some(matched) = route_configs
                 .iter()
                 .find(|c| c.enabled && c.kind == ov_kind)
             {
@@ -621,9 +703,14 @@ pub fn build_provider_with_web_transport(
         || is_web_model_alias(&cfg.llm.model)
         || gateway_flags_active(cfg)
     {
-        let effective_override = if provider_override.is_none() && is_web_model_alias(&cfg.llm.model)
-        {
-            Some(cfg.llm.model.as_str())
+        let effective_override = if provider_override.is_none() {
+            if is_web_model_alias(&cfg.llm.model) {
+                Some(cfg.llm.model.as_str())
+            } else if WebProviderKind::parse(&cfg.llm.provider).is_some() {
+                Some(cfg.llm.provider.as_str())
+            } else {
+                None
+            }
         } else {
             provider_override
         };
@@ -829,7 +916,21 @@ pub fn build_provider_for_model_name_with_web_transport(
             None
         };
         if !model_cfg.gateway.routes.is_empty() {
-            if let Some(matched) = model_cfg
+            if let Some(wk) = WebProviderKind::from_model_alias(trimmed) {
+                if let Some(matched) = model_cfg.gateway.routes.iter_mut().find(|r| {
+                    r.enabled
+                        && (WebProviderKind::parse(&r.provider) == Some(wk)
+                            || WebProviderKind::parse(&r.model) == Some(wk)
+                            || WebProviderKind::parse(&r.id) == Some(wk))
+                }) {
+                    matched.model = trimmed.to_string();
+                    model_cfg.gateway.primary_route = Some(matched.id.clone());
+                } else {
+                    model_cfg.gateway.routes.clear();
+                    model_cfg.gateway.primary_route = None;
+                    model_cfg.gateway.fallback_routes.clear();
+                }
+            } else if let Some(matched) = model_cfg
                 .gateway
                 .routes
                 .iter()
@@ -838,7 +939,7 @@ pub fn build_provider_for_model_name_with_web_transport(
                 model_cfg.gateway.primary_route = Some(matched.id.clone());
             } else {
                 for r in &mut model_cfg.gateway.routes {
-                    if r.enabled {
+                    if r.enabled && ProviderKind::parse(&r.provider) != Some(ProviderKind::WebAccount) {
                         r.model = trimmed.to_string();
                         break;
                     }
@@ -1658,5 +1759,175 @@ mod tests {
         let dto2 = check_vision_status(&cfg).await;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(dto2.effective_vision_ready, dto1.effective_vision_ready);
+    }
+
+    #[tokio::test]
+    async fn web_account_gemini_routing_never_falls_back_to_chatgpt() {
+        use llm_gateway::web_transport::{
+            WebAccountInfo, WebProviderStatus, WebStreamEvent,
+        };
+        use std::sync::Mutex as StdMutex;
+        use tokio::sync::mpsc;
+
+        struct RecordingWebTransport {
+            calls: StdMutex<Vec<(WebProviderKind, Option<String>)>>,
+        }
+
+        impl RecordingWebTransport {
+            fn new() -> Self {
+                Self {
+                    calls: StdMutex::new(Vec::new()),
+                }
+            }
+
+            fn take_calls(&self) -> Vec<(WebProviderKind, Option<String>)> {
+                std::mem::take(&mut *self.calls.lock().unwrap())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl WebSessionTransport for RecordingWebTransport {
+            async fn send_prompt(
+                &self,
+                provider: WebProviderKind,
+                request_id: &str,
+                prompt: &str,
+                is_new_chat: bool,
+            ) -> llm_gateway::GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                self.send_prompt_with_model(provider, request_id, prompt, is_new_chat, None)
+                    .await
+            }
+
+            async fn send_prompt_with_model(
+                &self,
+                provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+                model_variant: Option<&str>,
+            ) -> llm_gateway::GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((provider, model_variant.map(str::to_string)));
+                let (tx, rx) = mpsc::channel(4);
+                let reply = format!("hello from {}", provider.display_label());
+                tokio::spawn(async move {
+                    let _ = tx.send(WebStreamEvent::Delta(reply)).await;
+                    let _ = tx.send(WebStreamEvent::Done).await;
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some(provider.display_label().to_string()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        let transport = Arc::new(RecordingWebTransport::new());
+        let transport_dyn: Arc<dyn WebSessionTransport> = transport.clone();
+
+        // Multi-route config where ChatGPT Web is listed BEFORE Gemini Web.
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "gemini_web".to_string();
+        cfg.llm.model = "web/gemini-default".to_string();
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "web/chatgpt-default".to_string(),
+                provider: "chatgpt_web".to_string(),
+                model: "web/chatgpt-default".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "web/gemini-default".to_string(),
+                provider: "gemini_web".to_string(),
+                model: "web/gemini-default".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let req = || ChatRequest {
+            messages: vec![Message::user("Who are you?")],
+            tools: Vec::new(),
+        };
+
+        // 1. Override "gemini_web" must route to GeminiWeb, NOT the first WebAccount (ChatGptWeb).
+        let p1 = build_provider_with_web_transport(
+            &cfg,
+            ProviderPurpose::Chat { prompt: "hi".into() },
+            Some("gemini_web"),
+            Some(Arc::clone(&transport_dyn)),
+        )
+        .expect("build gemini_web override");
+        let r1 = p1.chat(req()).await.expect("chat gemini_web");
+        assert!(r1.content.contains("Gemini"), "unexpected reply: {}", r1.content);
+        assert_eq!(transport.take_calls(), vec![(WebProviderKind::GeminiWeb, None)]);
+
+        // 2. Override "web/gemini/4-neon" must route to GeminiWeb with variant "4-neon".
+        let p2 = build_provider_with_web_transport(
+            &cfg,
+            ProviderPurpose::Chat { prompt: "hi".into() },
+            Some("web/gemini/4-neon"),
+            Some(Arc::clone(&transport_dyn)),
+        )
+        .expect("build gemini variant override");
+        let r2 = p2.chat(req()).await.expect("chat gemini variant");
+        assert!(r2.content.contains("Gemini"), "unexpected reply: {}", r2.content);
+        assert_eq!(
+            transport.take_calls(),
+            vec![(WebProviderKind::GeminiWeb, Some("4-neon".to_string()))]
+        );
+
+        // 3. Generic "web_account" override must preserve primary_route = web/gemini-default.
+        let p3 = build_provider_with_web_transport(
+            &cfg,
+            ProviderPurpose::Chat { prompt: "hi".into() },
+            Some("web_account"),
+            Some(Arc::clone(&transport_dyn)),
+        )
+        .expect("build web_account override");
+        let r3 = p3.chat(req()).await.expect("chat web_account");
+        assert!(r3.content.contains("Gemini"), "unexpected reply: {}", r3.content);
+        assert_eq!(transport.take_calls(), vec![(WebProviderKind::GeminiWeb, None)]);
+
+        // 4. Model-name lookup for "web/gemini/pro" must route to GeminiWeb, not mutate ChatGPT route.
+        let p4 = build_provider_for_model_name_with_web_transport(
+            &cfg,
+            "web/gemini/pro",
+            Some(Arc::clone(&transport_dyn)),
+        )
+        .expect("build provider for web/gemini/pro");
+        let r4 = p4.chat(req()).await.expect("chat web/gemini/pro");
+        assert!(r4.content.contains("Gemini"), "unexpected reply: {}", r4.content);
+        assert_eq!(
+            transport.take_calls(),
+            vec![(WebProviderKind::GeminiWeb, Some("pro".to_string()))]
+        );
+
+        // 5. Empty gateway.routes + stale cfg.llm.model = "web/chatgpt-default" + override "gemini_web"
+        // must synthesize GeminiWeb (NOT inherit ChatGPT model alias!).
+        let mut stale_cfg = AppConfig::default();
+        stale_cfg.llm.provider = "chatgpt_web".to_string();
+        stale_cfg.llm.model = "web/chatgpt-default".to_string();
+        stale_cfg.gateway.routes.clear();
+        let p5 = build_provider_with_web_transport(
+            &stale_cfg,
+            ProviderPurpose::Chat { prompt: "hi".into() },
+            Some("gemini_web"),
+            Some(Arc::clone(&transport_dyn)),
+        )
+        .expect("synthesize gemini_web despite stale chatgpt model");
+        let r5 = p5.chat(req()).await.expect("chat synthesized gemini_web");
+        assert!(r5.content.contains("Gemini"), "unexpected reply: {}", r5.content);
+        assert_eq!(transport.take_calls(), vec![(WebProviderKind::GeminiWeb, None)]);
     }
 }

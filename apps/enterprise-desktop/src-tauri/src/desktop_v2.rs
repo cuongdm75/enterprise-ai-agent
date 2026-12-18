@@ -2133,12 +2133,18 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
             alias.to_string()
         };
 
+        if is_primary {
+            for r in &mut routes {
+                r.is_primary = false;
+            }
+        }
         if let Some(existing) = routes.iter_mut().find(|r| {
             r.id.eq_ignore_ascii_case(alias)
                 || r.model.eq_ignore_ascii_case(alias)
                 || WebProviderKind::from_model_alias(&r.model) == Some(web_kind)
         }) {
             existing.provider = web_kind.as_str().to_string();
+            existing.model = effective_web_model;
             existing.has_api_key = is_connected;
             existing.is_primary = existing.is_primary || is_primary;
             existing.is_fallback = existing.is_fallback || is_fallback;
@@ -2259,13 +2265,37 @@ pub fn switch_llm_route_impl(
 
     if let Some(route) = matched_route {
         let route_id = route.id.clone();
-        let next_model = model_override.unwrap_or_else(|| route.model.clone());
+        let matched_web_kind = WebProviderKind::parse(&route.provider)
+            .or_else(|| WebProviderKind::parse(&route.id))
+            .or_else(|| WebProviderKind::parse(&route.model));
+        let next_provider = matched_web_kind
+            .map(|wk| wk.as_str().to_string())
+            .unwrap_or_else(|| route.provider.clone());
+        let next_model = if let Some(web_kind) = matched_web_kind {
+            model_override
+                .map(|m| {
+                    if WebProviderKind::from_model_alias(&m) == Some(web_kind) {
+                        m
+                    } else {
+                        web_kind.format_model_alias(&m)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if WebProviderKind::from_model_alias(&route.model) == Some(web_kind) {
+                        route.model.clone()
+                    } else {
+                        web_kind.model_alias().to_string()
+                    }
+                })
+        } else {
+            model_override.unwrap_or_else(|| route.model.clone())
+        };
         state
             .runtime
             .update_config(|c| {
                 c.gateway.enabled = true;
                 c.gateway.primary_route = Some(route_id.clone());
-                c.llm.provider = route.provider.clone();
+                c.llm.provider = next_provider.clone();
                 if !next_model.trim().is_empty() {
                     c.llm.model = next_model.clone();
                 }
@@ -2273,6 +2303,7 @@ pub fn switch_llm_route_impl(
                     c.llm.base_url = url.clone();
                 }
                 if let Some(gr) = c.gateway.routes.iter_mut().find(|r| r.id == route_id) {
+                    gr.provider = next_provider.clone();
                     gr.enabled = true;
                     if !next_model.trim().is_empty() {
                         gr.model = next_model.clone();
@@ -2304,7 +2335,7 @@ pub fn switch_llm_route_impl(
             .update_config(|c| {
                 c.gateway.enabled = true;
                 c.gateway.primary_route = Some(alias.clone());
-                c.llm.provider = ProviderKind::WebAccount.as_str().to_string();
+                c.llm.provider = web_provider_str.clone();
                 c.llm.model = next_model.clone();
                 if let Some(existing) = c.gateway.routes.iter_mut().find(|r| {
                     r.id.eq_ignore_ascii_case(&alias)
@@ -3177,5 +3208,85 @@ mod tests {
         let val = serde_json::to_value(&dto).expect("serialize dto");
         assert!(val["hybridReport"].is_object());
         assert_eq!(val["hybridReport"]["total_cli_calls"], 1);
+    }
+
+    #[tokio::test]
+    async fn switching_to_gemini_web_and_saving_settings_preserves_gemini_route() {
+        use crate::commands::{SaveSettingsInput, save_settings_with_state_impl};
+        use agent_types::LlmModelProfile;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).expect("open AgentRuntime");
+        let state = AppState::new(Arc::clone(&rt));
+
+        // First switch to ChatGPT Web so web/chatgpt-default is listed first in gateway.routes.
+        let _ = switch_llm_route_impl(&state, "web/chatgpt-default".to_string(), None)
+            .expect("switch to chatgpt web");
+
+        // Now switch to Gemini Web with a specific variant.
+        let status = switch_llm_route_impl(
+            &state,
+            "web/gemini-default".to_string(),
+            Some("web/gemini/4-neon".to_string()),
+        )
+        .expect("switch to gemini web");
+
+        assert_eq!(status.active_provider, "gemini_web");
+        assert_eq!(status.active_model, "web/gemini/4-neon");
+        assert_eq!(status.active_route_id.as_deref(), Some("web/gemini-default"));
+        let primary_routes: Vec<_> = status.routes.iter().filter(|r| r.is_primary).collect();
+        assert_eq!(primary_routes.len(), 1, "expected exactly one primary route");
+        assert_eq!(primary_routes[0].id, "web/gemini-default");
+
+        let cfg_after_switch = rt.config_snapshot();
+        assert_eq!(cfg_after_switch.llm.provider, "gemini_web");
+        assert_eq!(cfg_after_switch.llm.model, "web/gemini/4-neon");
+        assert_eq!(
+            cfg_after_switch.gateway.primary_route.as_deref(),
+            Some("web/gemini-default")
+        );
+
+        // Saving unrelated settings (e.g. fallbackRoutes / models catalog containing gpt-oss:120b)
+        // must NOT overwrite cfg.llm.model to gpt-oss:120b or switch away from Gemini Web.
+        let _ = save_settings_with_state_impl(
+            &state,
+            None,
+            SaveSettingsInput {
+                provider: cfg_after_switch.llm.provider.clone(),
+                base_url: cfg_after_switch.llm.base_url.clone(),
+                model: cfg_after_switch.llm.model.clone(),
+                vision_model: None,
+                models: Some(vec![LlmModelProfile {
+                    id: "primary".to_string(),
+                    label: "Primary".to_string(),
+                    model: "gpt-oss:120b".to_string(),
+                    provider: None,
+                    base_url: None,
+                    role: "reasoning".to_string(),
+                    strengths: String::new(),
+                    supports_vision: false,
+                }]),
+                poll_secs: 60,
+                api_key: None,
+                roles: None,
+                allow_external_read: None,
+                allowed_read_dirs: None,
+                manifest_url: None,
+                workspaces_dir: None,
+                auto_update_on_startup: None,
+                hitl_level: None,
+                fallback_routes: Some(vec![]),
+            },
+        )
+        .await
+        .expect("save settings while gemini web active");
+
+        let cfg_after_save = rt.config_snapshot();
+        assert_eq!(cfg_after_save.llm.provider, "gemini_web");
+        assert_eq!(cfg_after_save.llm.model, "web/gemini/4-neon");
+        assert_eq!(
+            cfg_after_save.gateway.primary_route.as_deref(),
+            Some("web/gemini-default")
+        );
     }
 }
