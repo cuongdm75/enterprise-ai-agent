@@ -15,6 +15,7 @@ async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+futures.workspace = true
 llm-gateway.workspace = true
 mcp-router.workspace = true
 png.workspace = true

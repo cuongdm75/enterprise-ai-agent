@@ -22,7 +22,7 @@ use llm_gateway::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const MAX_CACHED_GATEWAYS: usize = 64;
+const MAX_CACHED_GATEWAYS: usize = 32;
 const MAX_CACHED_MODEL_POOLS: usize = 32;
 const MAX_CACHED_VISION_CAPABILITIES: usize = 128;
 const VISION_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -53,9 +53,55 @@ fn config_fingerprint(
     web_transport: Option<&Arc<dyn WebSessionTransport>>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
-    if let Ok(bytes) = serde_json::to_vec(&(&cfg.llm, &cfg.gateway, &cfg.harness.vision_model)) {
-        bytes.hash(&mut hasher);
+
+    // Direct zero-allocation field hashing (replaces serde_json::to_vec per gateway lookup).
+    cfg.llm.provider.hash(&mut hasher);
+    cfg.llm.base_url.hash(&mut hasher);
+    cfg.llm.model.hash(&mut hasher);
+    cfg.llm.timeout_secs.hash(&mut hasher);
+    cfg.llm.fast_model.hash(&mut hasher);
+    cfg.llm.models.len().hash(&mut hasher);
+    for m in &cfg.llm.models {
+        m.id.hash(&mut hasher);
+        m.label.hash(&mut hasher);
+        m.model.hash(&mut hasher);
+        m.provider.hash(&mut hasher);
+        m.base_url.hash(&mut hasher);
+        m.role.hash(&mut hasher);
+        m.strengths.hash(&mut hasher);
+        m.supports_vision.hash(&mut hasher);
     }
+
+    cfg.gateway.enabled.hash(&mut hasher);
+    cfg.gateway.primary_route.hash(&mut hasher);
+    cfg.gateway.fallback_routes.hash(&mut hasher);
+    cfg.gateway.fallback_on_context_length.hash(&mut hasher);
+    cfg.gateway.retry.max_retries.hash(&mut hasher);
+    cfg.gateway.retry.base_delay_ms.hash(&mut hasher);
+    cfg.gateway.retry.max_delay_ms.hash(&mut hasher);
+    cfg.gateway.routes.len().hash(&mut hasher);
+    for r in &cfg.gateway.routes {
+        r.id.hash(&mut hasher);
+        r.provider.hash(&mut hasher);
+        r.base_url.hash(&mut hasher);
+        r.model.hash(&mut hasher);
+        r.api_key_env.hash(&mut hasher);
+        r.timeout_secs.hash(&mut hasher);
+        r.max_output_tokens.hash(&mut hasher);
+        r.extra_headers.hash(&mut hasher);
+        r.enabled.hash(&mut hasher);
+    }
+    cfg.gateway.pricing.len().hash(&mut hasher);
+    for (k, p) in &cfg.gateway.pricing {
+        k.hash(&mut hasher);
+        p.input_per_million_usd.to_bits().hash(&mut hasher);
+        p.output_per_million_usd.to_bits().hash(&mut hasher);
+        p.cache_read_per_million_usd
+            .map(f64::to_bits)
+            .hash(&mut hasher);
+    }
+    cfg.harness.vision_model.hash(&mut hasher);
+
     provider_override
         .map(str::trim)
         .filter(|s| !s.is_empty())

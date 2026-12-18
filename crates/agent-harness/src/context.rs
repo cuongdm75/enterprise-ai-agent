@@ -6,7 +6,7 @@ use agent_types::{HarnessConfig, Message, MessageRole, ToolSpec};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const STAGE1_TOOL_PRUNE_BYTES: usize = 1200;
+const STAGE1_TOOL_PRUNE_BYTES: usize = 600;
 const STAGE3_MSG_TRIM_BYTES: usize = 1200;
 const STALE_EPHEMERAL_PRUNE_BYTES: usize = 400;
 const STALE_EPHEMERAL_KEEP_RECENT: usize = 4;
@@ -756,10 +756,19 @@ pub fn estimate_tools_tokens(tools: &[ToolSpec]) -> usize {
 }
 
 pub fn resolve_token_usage(req: &ChatRequest, resp: &ChatResponse) -> (i64, i64) {
+    resolve_token_usage_slices(&req.messages, &req.tools, resp)
+}
+
+/// Zero-clone token usage resolver operating directly on borrowed message and tool slices.
+pub fn resolve_token_usage_slices(
+    messages: &[Message],
+    tools: &[ToolSpec],
+    resp: &ChatResponse,
+) -> (i64, i64) {
     let in_tokens = if resp.usage.prompt_tokens > 0 {
         resp.usage.prompt_tokens as i64
     } else {
-        (estimate_messages_tokens(&req.messages) + estimate_tools_tokens(&req.tools)) as i64
+        (estimate_messages_tokens(messages) + estimate_tools_tokens(tools)) as i64
     };
 
     let out_tokens = if resp.usage.completion_tokens > 0 {
@@ -969,9 +978,12 @@ impl<'a> ContextManager<'a> {
         tools: &[ToolSpec],
         allow_scratch_offload: bool,
     ) -> CompactionReport {
-        let trigger_budget = (self.config.context_window_tokens as f64
-            * self.config.compact_trigger_ratio.clamp(0.4, 0.92))
-            as usize;
+        let trigger_ratio = self.config.compact_trigger_ratio.clamp(0.4, 0.92);
+        let trigger_budget = (self.config.context_window_tokens as f64 * trigger_ratio) as usize;
+        // Hysteresis target: once compaction triggers (e.g. 72%), compact down to <= 55%
+        // so subsequent turns don't stay pinned at the trigger threshold.
+        let target_ratio = (trigger_ratio - 0.17).clamp(0.35, 0.55);
+        let target_budget = (self.config.context_window_tokens as f64 * target_ratio) as usize;
         let hard_budget = (self.config.context_window_tokens as f64 * 0.90) as usize;
         let before_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
 
@@ -989,13 +1001,18 @@ impl<'a> ContextManager<'a> {
             &scope_clean,
             allow_scratch_offload,
         );
+        let after_stale = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
         if stale_pruned > 0 {
             report.pruned_tool_messages += stale_pruned;
-            report.compacted = true;
-            report.stage_reached = report.stage_reached.max(1);
+            let saved = before_tokens.saturating_sub(after_stale);
+            let meaningful_savings =
+                saved >= 500 || (before_tokens > 0 && saved.saturating_mul(100) / before_tokens >= 10);
+            if meaningful_savings {
+                report.compacted = true;
+                report.stage_reached = report.stage_reached.max(1);
+            }
         }
 
-        let after_stale = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
         if after_stale <= trigger_budget {
             report.after_tokens = after_stale;
             return report;
@@ -1048,7 +1065,7 @@ impl<'a> ContextManager<'a> {
         }
 
         let after_stage1 = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
-        if after_stage1 <= trigger_budget {
+        if after_stage1 <= target_budget {
             report.after_tokens = after_stage1;
             return report;
         }
@@ -1077,7 +1094,7 @@ impl<'a> ContextManager<'a> {
 
         for tier_keep in keep_tiers {
             let current_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
-            if current_tokens <= trigger_budget {
+            if current_tokens <= target_budget {
                 break;
             }
 

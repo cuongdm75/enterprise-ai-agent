@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_knowledge::{
     ChunkerConfig, DEFAULT_WORKSPACE_ID, EPHEMERAL_RESEARCH_WORKSPACE_ID, HybridCitationHit,
@@ -9,7 +10,12 @@ use agent_llm::ChatRequest;
 use agent_types::Message;
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use llm_gateway::{EmbeddingRequest, EmbeddingService, GatewayRequestOptions, LlmGateway};
+
+const QUICK_RESEARCH_DEADLINE: Duration = Duration::from_secs(90);
+const DEEP_RESEARCH_DEADLINE: Duration = Duration::from_secs(180);
+const RESEARCH_CONCURRENT_PREP: usize = 4;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
@@ -169,6 +175,7 @@ pub struct DeepResearchOrchestrator {
     embedder: Option<Arc<EmbeddingService>>,
     pdf_extractor: Option<Arc<dyn PdfExtractor>>,
     report_exporter: Option<Arc<dyn ReportExporter>>,
+    overall_timeout: Option<Duration>,
 }
 
 impl DeepResearchOrchestrator {
@@ -185,7 +192,13 @@ impl DeepResearchOrchestrator {
             embedder: None,
             pdf_extractor: None,
             report_exporter: None,
+            overall_timeout: None,
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.overall_timeout = Some(timeout);
+        self
     }
 
     pub fn with_gateway(mut self, gateway: Arc<LlmGateway>) -> Self {
@@ -209,6 +222,34 @@ impl DeepResearchOrchestrator {
     }
 
     pub async fn run(
+        &self,
+        request: DeepResearchRequest,
+        on_progress: Option<ResearchProgressCallback>,
+    ) -> Result<DeepResearchReport> {
+        let deadline = self.overall_timeout.unwrap_or(match request.depth {
+            ResearchDepth::Quick => QUICK_RESEARCH_DEADLINE,
+            ResearchDepth::Deep => DEEP_RESEARCH_DEADLINE,
+        });
+        let topic_label = request.topic.trim().to_string();
+        match tokio::time::timeout(deadline, self.run_inner(request, on_progress)).await {
+            Ok(res) => res,
+            Err(_) => {
+                warn!(
+                    topic = %topic_label,
+                    timeout_secs = deadline.as_secs(),
+                    "deep research exceeded overall deadline"
+                );
+                Err(ResearchError::Timeout {
+                    url: format!(
+                        "deep_research({topic_label}) exceeded {}s deadline",
+                        deadline.as_secs()
+                    ),
+                })
+            }
+        }
+    }
+
+    async fn run_inner(
         &self,
         request: DeepResearchRequest,
         on_progress: Option<ResearchProgressCallback>,
@@ -261,7 +302,11 @@ impl DeepResearchOrchestrator {
             },
         );
 
-        let queries = self.decompose_queries(&topic, target_query_count).await;
+        let queries = if request.depth == ResearchDepth::Quick {
+            decompose_topic_deterministically(&topic, target_query_count)
+        } else {
+            self.decompose_queries(&topic, target_query_count).await
+        };
 
         emit_progress(
             &on_progress,
@@ -326,26 +371,28 @@ impl DeepResearchOrchestrator {
 
         let outcomes = self.fetcher.fetch_many(&candidate_urls).await;
 
-        let mut prepared_docs: Vec<PreparedSource> = Vec::new();
-        for outcome in outcomes {
-            match outcome.result {
-                Ok(doc) => {
-                    if let Some(prepared) = self
-                        .prepare_fetched_source(
-                            doc,
-                            &search_by_canonical,
-                            request.allow_pdf_handoff,
-                        )
-                        .await
-                    {
-                        prepared_docs.push(prepared);
-                    }
-                }
+        let ok_docs: Vec<ExtractedDocument> = outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome.result {
+                Ok(doc) => Some(doc),
                 Err(err) => {
                     warn!(url = %outcome.url, "fetch failed during deep research: {err}");
+                    None
                 }
-            }
-        }
+            })
+            .collect();
+
+        let search_ref = &search_by_canonical;
+        let allow_pdf = request.allow_pdf_handoff;
+        let mut prepared_docs: Vec<PreparedSource> = stream::iter(ok_docs)
+            .map(|doc| async move {
+                self.prepare_fetched_source(doc, search_ref, allow_pdf)
+                    .await
+            })
+            .buffered(RESEARCH_CONCURRENT_PREP)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
 
         // Graceful fallback: if every fetch failed (e.g. offline/blocked targets) but search
         // yielded snippets, index those snippets instead of failing empty-handed.
@@ -391,10 +438,24 @@ impl DeepResearchOrchestrator {
             warn!("opportunistic expired web document purge failed: {err}");
         }
 
-        let mut sources: Vec<ResearchSourceCard> = Vec::with_capacity(prepared_docs.len());
+        let docs_to_index: Vec<PreparedSource> =
+            prepared_docs.into_iter().take(max_sources).collect();
+
+        // Compute chunk embeddings concurrently before writing to SQLite KnowledgeStore.
+        let docs_with_embeddings: Vec<(PreparedSource, Option<Vec<Vec<f32>>>)> =
+            stream::iter(docs_to_index)
+                .map(|prepared| async move {
+                    let computed = self.compute_chunk_embeddings(&prepared.markdown).await;
+                    (prepared, computed)
+                })
+                .buffered(RESEARCH_CONCURRENT_PREP)
+                .collect()
+                .await;
+
+        let mut sources: Vec<ResearchSourceCard> = Vec::with_capacity(docs_with_embeddings.len());
         let mut total_chunks_indexed: usize = 0;
 
-        for (idx, prepared) in prepared_docs.into_iter().take(max_sources).enumerate() {
+        for (idx, (prepared, computed_embeddings)) in docs_with_embeddings.into_iter().enumerate() {
             let web_input = WebDocumentInput {
                 workspace_id: workspace_id.clone(),
                 url: prepared.url.clone(),
@@ -407,7 +468,6 @@ impl DeepResearchOrchestrator {
                 tag: Some("WebResearch".to_string()),
             };
 
-            let computed_embeddings = self.compute_chunk_embeddings(&prepared.markdown).await;
             let (doc_id, chunk_count) = self.knowledge_store.ingest_web_document(
                 &web_input,
                 computed_embeddings.as_deref(),

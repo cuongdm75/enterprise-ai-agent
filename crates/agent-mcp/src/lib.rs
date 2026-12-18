@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_types::{McpServerConfig, McpTransportKind, ToolSpec};
 use async_trait::async_trait;
 use auth::{NoopSecretResolver, SecretResolver};
+use futures::stream::{self, StreamExt};
 use http::HttpMcpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +35,21 @@ pub const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CRASH_RESTARTS: usize = 2;
+const MCP_CONCURRENT_PROBES: usize = 6;
+
+fn is_non_transient_spawn_error(err: &McpError) -> bool {
+    match err {
+        McpError::UnknownServer(_)
+        | McpError::ServerDisabled(_)
+        | McpError::InvalidToolName(_)
+        | McpError::Auth(_) => true,
+        McpError::Spawn { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ),
+        _ => false,
+    }
+}
 
 pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -1453,18 +1469,20 @@ impl McpSupervisor {
         servers: &[String],
         per_server_timeout: Duration,
     ) -> Vec<(String, std::result::Result<usize, String>)> {
-        let mut results = Vec::with_capacity(servers.len());
-        for server in servers {
-            let res = match self
-                .warm_server_capabilities(server, per_server_timeout)
-                .await
-            {
-                Ok(caps) => Ok(caps.tools.len()),
-                Err(err) => Err(err.to_string()),
-            };
-            results.push((server.clone(), res));
-        }
-        results
+        stream::iter(servers.iter().cloned())
+            .map(|server| async move {
+                let res = match self
+                    .warm_server_capabilities(&server, per_server_timeout)
+                    .await
+                {
+                    Ok(caps) => Ok(caps.tools.len()),
+                    Err(err) => Err(err.to_string()),
+                };
+                (server, res)
+            })
+            .buffered(MCP_CONCURRENT_PROBES)
+            .collect()
+            .await
     }
 
     pub fn cached_capability_digest(
@@ -1523,22 +1541,30 @@ impl McpSupervisor {
         &self,
         servers: &[String],
     ) -> BTreeMap<String, McpToolAnnotations> {
+        let per_server: Vec<(String, Vec<McpToolInfo>)> = stream::iter(servers.iter().cloned())
+            .map(|server| async move {
+                let cached = {
+                    let guard = self.clients.lock().await;
+                    guard.get(&server).and_then(|c| c.tools_cache.clone())
+                };
+                let tools = match cached {
+                    Some(t) => t,
+                    None => match self.list_tools_cached(&server).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::debug!(server = %server, "failed fetching tool annotations: {e}");
+                            Vec::new()
+                        }
+                    },
+                };
+                (server, tools)
+            })
+            .buffer_unordered(MCP_CONCURRENT_PROBES)
+            .collect()
+            .await;
+
         let mut out = BTreeMap::new();
-        for server in servers {
-            let cached = {
-                let guard = self.clients.lock().await;
-                guard.get(server).and_then(|c| c.tools_cache.clone())
-            };
-            let tools = match cached {
-                Some(t) => t,
-                None => match self.list_tools_cached(server).await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::debug!(server = %server, "failed fetching tool annotations: {e}");
-                        continue;
-                    }
-                },
-            };
+        for (server, tools) in per_server {
             for t in tools {
                 if let Some(ann) = t.annotations {
                     out.insert(format!("{server}__{}", t.name), ann);
@@ -1581,10 +1607,19 @@ impl McpSupervisor {
     }
 
     pub async fn list_all_tools(&self, servers: &[String]) -> Result<Vec<ToolSpec>> {
-        let mut specs = Vec::new();
-        for server in servers {
-            let tools = self.list_tools_cached(server).await?;
+        let fetched: Vec<(String, Result<Vec<McpToolInfo>>)> =
+            stream::iter(servers.iter().cloned())
+                .map(|server| async move {
+                    let res = self.list_tools_cached(&server).await;
+                    (server, res)
+                })
+                .buffered(MCP_CONCURRENT_PROBES)
+                .collect()
+                .await;
 
+        let mut specs = Vec::new();
+        for (server, res) in fetched {
+            let tools = res?;
             for t in tools {
                 specs.push(ToolSpec {
                     name: format!("{server}__{}", t.name),
@@ -1600,10 +1635,20 @@ impl McpSupervisor {
         &self,
         servers: &[String],
     ) -> (Vec<ToolSpec>, Vec<(String, String)>) {
+        let fetched: Vec<(String, Result<Vec<McpToolInfo>>)> =
+            stream::iter(servers.iter().cloned())
+                .map(|server| async move {
+                    let res = self.list_tools_cached(&server).await;
+                    (server, res)
+                })
+                .buffered(MCP_CONCURRENT_PROBES)
+                .collect()
+                .await;
+
         let mut specs = Vec::new();
         let mut unavailable = Vec::new();
-        for server in servers {
-            match self.list_tools_cached(server).await {
+        for (server, res) in fetched {
+            match res {
                 Ok(tools) => {
                     for t in tools {
                         specs.push(ToolSpec {
@@ -1613,18 +1658,28 @@ impl McpSupervisor {
                         });
                     }
                 }
-                Err(e) => unavailable.push((server.clone(), e.to_string())),
+                Err(e) => unavailable.push((server, e.to_string())),
             }
         }
         (specs, unavailable)
     }
 
     pub async fn list_active_tools(&self, servers: &[String]) -> Result<Vec<ToolSpec>> {
+        let fetched: Vec<(String, Result<Vec<McpToolInfo>>)> =
+            stream::iter(servers.iter().cloned())
+                .map(|server| async move {
+                    let res = self.list_tools_cached(&server).await;
+                    (server, res)
+                })
+                .buffered(MCP_CONCURRENT_PROBES)
+                .collect()
+                .await;
+
         let mut queues: Vec<std::collections::VecDeque<ToolSpec>> =
             Vec::with_capacity(servers.len());
         let mut total = 0usize;
-        for server in servers {
-            let tools = self.list_tools_cached(server).await?;
+        for (server, res) in fetched {
+            let tools = res?;
             total += tools.len();
             let q = tools
                 .into_iter()
@@ -1741,6 +1796,9 @@ impl McpSupervisor {
             let client = match self.get_or_spawn(server).await {
                 Ok(c) => c,
                 Err(e) => {
+                    if is_non_transient_spawn_error(&e) {
+                        return Err(e);
+                    }
                     last_err = Some(e);
                     continue;
                 }
@@ -1865,13 +1923,13 @@ impl McpSupervisor {
     }
 
     pub async fn health_check_all(&self) -> Vec<ServerHealth> {
-        let mut results = Vec::with_capacity(self.configs.len());
-        for server in self.configs.keys() {
-            if let Ok(health) = self.health_check(server).await {
-                results.push(health);
-            }
-        }
-        results
+        let server_names: Vec<String> = self.configs.keys().cloned().collect();
+        stream::iter(server_names)
+            .map(|server| async move { self.health_check(&server).await.ok() })
+            .buffer_unordered(MCP_CONCURRENT_PROBES)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await
     }
 
     pub fn start_idle_reaper(

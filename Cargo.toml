@@ -36,11 +36,12 @@ directories = "5.0"
 dunce = "1.0"
 fastembed = { version = "4", default-features = false, features = ["hf-hub-rustls-tls", "ort-load-dynamic"] }
 flate2 = "1.1"
+futures = "0.3"
 jsonschema = "0.29"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 notify = "6"
 png = "0.18"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "gzip"] }
 resvg = "0.51"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 schemars = "0.8"

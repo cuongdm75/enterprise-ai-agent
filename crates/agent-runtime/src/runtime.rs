@@ -43,6 +43,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use craft_installer::{AppManifest, AppManifestEntry, ChecksumPolicy, CraftInstaller, ResolvedRelease};
+use futures::stream::StreamExt;
 use mcp_router::{
     AppDomain, Embedder, FastToolResolver, MergeMode, SubtoolDomainShard, SubtoolEntry,
     SubtoolIndex, SubtoolKind, SubtoolSeed, ToolIndexEntry, ToolIndexer, ToolOverrides,
@@ -334,6 +335,9 @@ pub struct AgentRuntime {
     mcp: RwLock<Arc<McpSupervisor>>,
     tool_registry: Arc<RwLock<ToolRegistry>>,
     subtool_index: Arc<RwLock<SubtoolIndex>>,
+    tool_registry_arc: Arc<RwLock<Arc<ToolRegistry>>>,
+    subtool_index_arc: Arc<RwLock<Arc<SubtoolIndex>>>,
+    cached_retriever: Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>,
     embedder: Arc<dyn Embedder>,
     file_lock_handoff: Arc<FileLockHandoff>,
     cli_executor: Arc<CliExecutor>,
@@ -449,13 +453,25 @@ impl AgentRuntime {
             has_persisted_config,
             embedder.as_ref(),
         )?;
+        let initial_reg_arc = Arc::new(initial_registry.clone());
+        let initial_retriever = if initial_reg_arc.is_empty() {
+            None
+        } else {
+            Some(Arc::new(mcp_router::HybridRetriever::new(
+                Arc::clone(&initial_reg_arc),
+                Arc::clone(&embedder),
+            )))
+        };
         let tool_registry = Arc::new(RwLock::new(initial_registry));
+        let tool_registry_arc = Arc::new(RwLock::new(initial_reg_arc));
+        let cached_retriever = Arc::new(RwLock::new(initial_retriever));
         let initial_subtool_index = load_or_seed_subtool_index(
             &paths.subtools_index_path(),
             &paths.subtools_dir(),
             &cfg.mcp.servers,
             has_persisted_config,
         )?;
+        let subtool_index_arc = Arc::new(RwLock::new(Arc::new(initial_subtool_index.clone())));
         let subtool_index = Arc::new(RwLock::new(initial_subtool_index));
         let idle_secs = cfg.harness.mcp_idle_shutdown_secs;
         let file_lock_handoff = Arc::new(FileLockHandoff::new());
@@ -494,6 +510,9 @@ impl AgentRuntime {
             mcp: RwLock::new(mcp),
             tool_registry,
             subtool_index,
+            tool_registry_arc,
+            subtool_index_arc,
+            cached_retriever,
             embedder,
             file_lock_handoff,
             cli_executor,
@@ -960,20 +979,32 @@ impl AgentRuntime {
             let sync_res = sync_res_result.map_err(|e| anyhow::anyhow!("tool sync failed: {e}"))?;
             let probe_targets =
                 servers_needing_live_command_probe(&sync_res.registry, &sync_res.server_counts)?;
+            let probe_results: Vec<(String, Option<BTreeMap<String, String>>)> =
+                futures::stream::iter(probe_targets)
+                    .map(|srv| {
+                        let pool_ref = &temp_pool;
+                        async move {
+                            match pool_ref.warm_server_capabilities(&srv, probe_timeout).await {
+                                Ok(caps) if !caps.commands.is_empty() => (srv, Some(caps.commands)),
+                                Ok(_) => (srv, None),
+                                Err(err) => {
+                                    tracing::debug!(
+                                        server = %srv,
+                                        error = %err,
+                                        "sync_tools: live command probe skipped/failed"
+                                    );
+                                    (srv, None)
+                                }
+                            }
+                        }
+                    })
+                    .buffer_unordered(6)
+                    .collect()
+                    .await;
             let mut probed_commands = BTreeMap::new();
-            for srv in probe_targets {
-                match temp_pool.warm_server_capabilities(&srv, probe_timeout).await {
-                    Ok(caps) if !caps.commands.is_empty() => {
-                        probed_commands.insert(srv, caps.commands);
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::debug!(
-                            server = %srv,
-                            error = %err,
-                            "sync_tools: live command probe skipped/failed"
-                        );
-                    }
+            for (srv, cmds_opt) in probe_results {
+                if let Some(cmds) = cmds_opt {
+                    probed_commands.insert(srv, cmds);
                 }
             }
             temp_pool.shutdown_all().await;
@@ -1100,6 +1131,7 @@ impl AgentRuntime {
             None
         };
 
+        let mut probe_candidates: Vec<String> = Vec::new();
         for server_id in &synced_server_ids {
             if bundled_counts.contains_key(server_id) {
                 continue;
@@ -1108,22 +1140,40 @@ impl AgentRuntime {
                 preserved_partial_servers.push(server_id.clone());
                 continue;
             }
-            let commands = if let Some(cmds) = temp_pool_commands.get(server_id) {
-                cmds.clone()
-            } else {
-                self.resolve_or_probe_server_commands(
-                    server_id,
-                    effective_server_configs.get(server_id),
-                    &final_registry,
-                    &sync_res.server_counts,
-                    mcp_for_probe.as_ref(),
-                    probe_timeout,
-                )
-                .await
-            };
+            probe_candidates.push(server_id.clone());
+        }
+        let probed_entries: Vec<(String, BTreeMap<String, String>)> =
+            futures::stream::iter(probe_candidates)
+            .map(|server_id| {
+                let pre_cmds = temp_pool_commands.get(&server_id).cloned();
+                let srv_cfg = effective_server_configs.get(&server_id);
+                let reg_ref = &final_registry;
+                let counts_ref = &sync_res.server_counts;
+                let mcp_ref = mcp_for_probe.as_ref();
+                async move {
+                    let commands = if let Some(cmds) = pre_cmds {
+                        cmds
+                    } else {
+                        self.resolve_or_probe_server_commands(
+                            &server_id,
+                            srv_cfg,
+                            reg_ref,
+                            counts_ref,
+                            mcp_ref,
+                            probe_timeout,
+                        )
+                        .await
+                    };
+                    (server_id, commands)
+                }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        for (server_id, commands) in probed_entries {
             if !commands.is_empty() {
                 live_seeds.extend(subtool_seeds_from_commands(
-                    server_id,
+                    &server_id,
                     &commands,
                     &final_registry,
                 ));
@@ -1233,13 +1283,62 @@ impl AgentRuntime {
             }
         }
 
+        // Persist L2-normalized tool embeddings into SQLite `tool_embeddings` for synced apps.
+        let now_utc = Utc::now();
+        let synced_app_domains: HashMap<String, String> = changed_apps_for_cache
+            .iter()
+            .cloned()
+            .collect();
+        for entry in &final_registry.entries {
+            if entry.embedding.is_empty() {
+                continue;
+            }
+            let Some(domain_scope) = synced_app_domains.get(&entry.server_id) else {
+                continue;
+            };
+            let text_hash = blake3::hash(entry.search_text.as_bytes()).to_hex().to_string();
+            let row = agent_storage::ToolEmbedding {
+                tool_key: entry.full_name.clone(),
+                source_kind: agent_storage::ToolEmbeddingSourceKind::McpTool,
+                app_name: entry.server_id.clone(),
+                domain_scope: domain_scope.clone(),
+                embedder_id: final_registry.embedder_id.clone(),
+                dim: i64::try_from(entry.embedding.len()).unwrap_or(0),
+                vec: entry.embedding.clone(),
+                text_hash,
+                updated_at: now_utc,
+            };
+            if let Err(err) = self.storage.upsert_tool_embedding(&row) {
+                tracing::debug!(
+                    tool = %entry.full_name,
+                    error = %err,
+                    "sync_tools: upsert_tool_embedding skipped"
+                );
+            }
+        }
+
         let total_tools = final_registry.len();
         let embedder_id = final_registry.embedder_id.clone();
         let embedding_dim = final_registry.embedder_dim;
 
         if target_index_path == self.paths.tools_index_path {
+            let new_reg_arc = Arc::new(final_registry.clone());
+            let new_retriever = if new_reg_arc.is_empty() {
+                None
+            } else {
+                Some(Arc::new(mcp_router::HybridRetriever::new(
+                    Arc::clone(&new_reg_arc),
+                    Arc::clone(&self.embedder),
+                )))
+            };
             if let Ok(mut guard) = self.tool_registry.write() {
                 *guard = final_registry;
+            }
+            if let Ok(mut guard) = self.tool_registry_arc.write() {
+                *guard = new_reg_arc;
+            }
+            if let Ok(mut guard) = self.cached_retriever.write() {
+                *guard = new_retriever;
             }
             if !changed_apps_for_cache.is_empty() {
                 let _ = invalidate_routing_cache_for_apps(
@@ -1253,10 +1352,14 @@ impl AgentRuntime {
                 }
             }
         }
-        if target_subtools_path == self.paths.subtools_index_path()
-            && let Ok(mut guard) = self.subtool_index.write()
-        {
-            *guard = final_subtool_index;
+        if target_subtools_path == self.paths.subtools_index_path() {
+            let new_sub_arc = Arc::new(final_subtool_index.clone());
+            if let Ok(mut guard) = self.subtool_index.write() {
+                *guard = final_subtool_index;
+            }
+            if let Ok(mut guard) = self.subtool_index_arc.write() {
+                *guard = new_sub_arc;
+            }
         }
 
         let index_size_bytes = fs::metadata(&target_index_path)
@@ -1553,7 +1656,22 @@ impl AgentRuntime {
             );
             match reconciled {
                 Ok((updated, _changed)) => {
+                    let new_arc = Arc::new(updated.clone());
+                    let new_ret = if new_arc.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(mcp_router::HybridRetriever::new(
+                            Arc::clone(&new_arc),
+                            Arc::clone(&self.embedder),
+                        )))
+                    };
                     *reg_guard = updated;
+                    if let Ok(mut g) = self.tool_registry_arc.write() {
+                        *g = new_arc;
+                    }
+                    if let Ok(mut g) = self.cached_retriever.write() {
+                        *g = new_ret;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1572,7 +1690,11 @@ impl AgentRuntime {
                 &cfg.mcp.servers,
             ) {
                 Ok((updated, _changed)) => {
+                    let new_arc = Arc::new(updated.clone());
                     *sub_guard = updated;
+                    if let Ok(mut g) = self.subtool_index_arc.write() {
+                        *g = new_arc;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -1667,6 +1789,9 @@ impl AgentRuntime {
         .with_user_rules(rules)
         .with_tool_registry(Arc::clone(&self.tool_registry))
         .with_subtool_index(Arc::clone(&self.subtool_index))
+        .with_shared_tool_registry(Arc::clone(&self.tool_registry_arc))
+        .with_shared_subtool_index(Arc::clone(&self.subtool_index_arc))
+        .with_shared_retriever(Arc::clone(&self.cached_retriever))
         .with_embedder(Arc::clone(&self.embedder))
         .with_stream_callback(stream_cb)
         .with_research_executor(Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>))
@@ -2339,6 +2464,10 @@ impl AgentRuntime {
             .with_event_sink(event_sink)
             .with_tool_registry(Arc::clone(&self.tool_registry))
             .with_subtool_index(Arc::clone(&self.subtool_index))
+            .with_shared_tool_registry(Arc::clone(&self.tool_registry_arc))
+            .with_shared_subtool_index(Arc::clone(&self.subtool_index_arc))
+            .with_shared_retriever(Arc::clone(&self.cached_retriever))
+            .with_embedder(Arc::clone(&self.embedder))
             .with_research_executor(Some(
                 Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>
             )),
@@ -2608,6 +2737,9 @@ impl AgentRuntime {
             .job_locks
             .lock()
             .map_err(|_| anyhow::anyhow!("job_locks mutex poisoned"))?;
+        if map.len() > 64 {
+            map.retain(|k, v| k == job_id || Arc::strong_count(v) > 1);
+        }
         Ok(Arc::clone(
             map.entry(job_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),

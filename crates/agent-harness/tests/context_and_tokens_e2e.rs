@@ -618,8 +618,9 @@ async fn swarm_worker_offload_compaction_and_exact_agent_tokens_e2e() {
         let sum_in: i64 = detail.agents.iter().map(|a| a.token_in).sum();
         let sum_out: i64 = detail.agents.iter().map(|a| a.token_out).sum();
 
-        let expected_in = 110 + (200 + 250 + 180) + 150 + 130 + 140;
-        let expected_out = 40 + (70 + 50 + 30) + 45 + 35 + 60;
+        // Skill-improver LLM call (140 in / 60 out) is skipped on first-pass score >= 90 when auto_apply == false.
+        let expected_in = 110 + (200 + 250 + 180) + 150 + 130;
+        let expected_out = 40 + (70 + 50 + 30) + 45 + 35;
         assert_eq!(sum_in, expected_in);
         assert_eq!(sum_out, expected_out);
         assert_eq!(detail.run.token_in, expected_in);
@@ -835,10 +836,10 @@ async fn planner_progressive_disclosure_and_no_duplicate_skill_bodies_e2e() {
         workspace: ws.to_string_lossy().to_string(),
         max_rework_rounds: 0,
         skill_hints: vec!["quote-budget-report".to_string()],
-        auto_apply_skill_improvements: false,
+        auto_apply_skill_improvements: true,
     };
     let run = orch.create_run(req.clone()).unwrap();
-    let detail = orch.execute_run(&run.id, &req.skill_hints, false).await.unwrap();
+    let detail = orch.execute_run(&run.id, &req.skill_hints, true).await.unwrap();
     assert_eq!(detail.run.status, SwarmStatus::Completed);
 
     let calls = llm.captured.lock().unwrap().clone();

@@ -5,9 +5,18 @@ tainted_input = true
 servers = ["mail", "board"]
 
 [tool_tiers]
+# Real MailCraft MCP tool names
+"mail__list_messages" = "ReadOnly"
+"mail__read_message" = "ReadOnly"
+"mail__open_mailbox" = "ReadOnly"
+"mail__inspect_mailbox" = "ReadOnly"
+"mail__list_folders" = "ReadOnly"
+"board__create_task" = "DraftWrite"
+"mail__save_mailbox" = "DraftWrite"
+"mail__send_message" = "ExternalSideEffect"
+# Legacy / mock-craft-mcp compatibility aliases
 "mail__read_inbox" = "ReadOnly"
 "mail__get_message" = "ReadOnly"
-"board__create_task" = "DraftWrite"
 "mail__save_draft" = "DraftWrite"
 "mail__send" = "ExternalSideEffect"
 

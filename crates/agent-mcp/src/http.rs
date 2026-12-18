@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{SecretResolver, apply_auth_headers};
-use crate::{McpCallResult, McpError, McpToolInfo, McpTransport, Result, parse_call_tool_result};
+use crate::{
+    MAX_MCP_MESSAGE_BYTES, McpCallResult, McpError, McpToolInfo, McpTransport, Result,
+    parse_call_tool_result,
+};
 
 type HttpPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
@@ -51,7 +54,8 @@ pub struct HttpMcpClient {
     client: reqwest::Client,
     secret_resolver: Arc<dyn SecretResolver>,
     next_id: AtomicU64,
-    alive: AtomicBool,
+    alive: Arc<AtomicBool>,
+    sse_stream_open: Arc<AtomicBool>,
     instructions: Option<String>,
     pending: HttpPendingMap,
     sse_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -80,6 +84,8 @@ impl HttpMcpClient {
             .map_err(|e| McpError::Http(format!("failed to build HTTP client: {e}")))?;
 
         let pending: HttpPendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let sse_stream_open = Arc::new(AtomicBool::new(false));
         let mut sse_handle: Option<tokio::task::JoinHandle<()>> = None;
         let post_url = if cfg.transport == McpTransportKind::Sse {
             let (resolved, handle) = start_sse_listener(
@@ -88,6 +94,8 @@ impl HttpMcpClient {
                 cfg,
                 secret_resolver.as_ref(),
                 Arc::clone(&pending),
+                Arc::clone(&alive),
+                Arc::clone(&sse_stream_open),
             )
             .await?;
             sse_handle = handle;
@@ -104,7 +112,8 @@ impl HttpMcpClient {
             client,
             secret_resolver,
             next_id: AtomicU64::new(1),
-            alive: AtomicBool::new(true),
+            alive,
+            sse_stream_open,
             instructions: None,
             pending,
             sse_task: Mutex::new(sse_handle),
@@ -266,6 +275,10 @@ impl HttpMcpClient {
         if (status.as_u16() == 202 || text.trim().is_empty())
             && self.cfg.transport == McpTransportKind::Sse
         {
+            if !self.sse_stream_open.load(Ordering::SeqCst) {
+                self.alive.store(false, Ordering::SeqCst);
+                return Err(McpError::TransportClosed);
+            }
             let val = rx.await.map_err(|_| McpError::TransportClosed)??;
             guard.disarm();
             return Ok(val);
@@ -309,6 +322,8 @@ async fn start_sse_listener(
     cfg: &McpServerConfig,
     resolver: &dyn SecretResolver,
     pending: HttpPendingMap,
+    alive: Arc<AtomicBool>,
+    sse_stream_open: Arc<AtomicBool>,
 ) -> Result<(String, Option<tokio::task::JoinHandle<()>>)> {
     // Use a separate client without an overall request timeout for the long-lived SSE stream.
     let sse_client = reqwest::Client::builder()
@@ -334,7 +349,7 @@ async fn start_sse_listener(
         return Ok((base_url.to_string(), None));
     }
 
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut resolved_endpoint: Option<String> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
@@ -343,37 +358,110 @@ async fn start_sse_listener(
         else {
             break;
         };
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        if let Some(endpoint) = extract_sse_endpoint(&buffer, base_url) {
-            resolved_endpoint = Some(endpoint);
-            break;
+        if buffer.len().saturating_add(chunk.len()) > MAX_MCP_MESSAGE_BYTES {
+            return Err(McpError::PayloadTooLarge {
+                server: server_name.to_string(),
+                max_bytes: MAX_MCP_MESSAGE_BYTES,
+            });
+        }
+        buffer.extend_from_slice(&chunk);
+        // Only inspect complete newline-terminated lines so multi-byte UTF-8 is never split.
+        if let Some(last_nl) = buffer.iter().rposition(|&b| b == b'\n') {
+            let prefix = String::from_utf8_lossy(&buffer[..=last_nl]);
+            if let Some(endpoint) = extract_sse_endpoint(&prefix, base_url) {
+                resolved_endpoint = Some(endpoint);
+                break;
+            }
         }
     }
 
     let post_url = resolved_endpoint.unwrap_or_else(|| base_url.to_string());
-    let base_owned = base_url.to_string();
+    // If the GET response had a finite Content-Length (one-shot endpoint discovery, e.g.
+    // stateless Streamable HTTP/SSE servers that return inline 200 responses on POST),
+    // there is no persistent SSE stream to monitor.
+    if resp.content_length().is_some() {
+        return Ok((post_url, None));
+    }
+
+    let server_owned = server_name.to_string();
+    sse_stream_open.store(true, Ordering::SeqCst);
     let handle = tokio::spawn(async move {
         let mut stream_buf = buffer;
         dispatch_complete_sse_events(&mut stream_buf, &pending).await;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            stream_buf.push_str(&String::from_utf8_lossy(&chunk));
-            dispatch_complete_sse_events(&mut stream_buf, &pending).await;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if stream_buf.len().saturating_add(chunk.len()) > MAX_MCP_MESSAGE_BYTES {
+                        tracing::warn!(
+                            server = %server_owned,
+                            max_bytes = MAX_MCP_MESSAGE_BYTES,
+                            "HTTP/SSE MCP stream exceeded MAX_MCP_MESSAGE_BYTES; closing transport"
+                        );
+                        break;
+                    }
+                    stream_buf.extend_from_slice(&chunk);
+                    dispatch_complete_sse_events(&mut stream_buf, &pending).await;
+                }
+                Ok(None) => {
+                    tracing::debug!(
+                        server = %server_owned,
+                        "HTTP/SSE MCP stream ended (EOF)"
+                    );
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server = %server_owned,
+                        "HTTP/SSE MCP stream read error: {err}"
+                    );
+                    break;
+                }
+            }
         }
-        let _ = base_owned;
+        sse_stream_open.store(false, Ordering::SeqCst);
+        alive.store(false, Ordering::SeqCst);
+        let mut map = pending.lock().await;
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(McpError::TransportClosed));
+        }
     });
 
     Ok((post_url, Some(handle)))
 }
 
-async fn dispatch_complete_sse_events(buf: &mut String, pending: &HttpPendingMap) {
-    let normalized = buf.replace("\r\n", "\n");
-    let mut consumed = 0usize;
-    while let Some(rel_sep) = normalized[consumed..].find("\n\n") {
-        let event_block = &normalized[consumed..consumed + rel_sep];
-        consumed += rel_sep + 2;
+/// Find the earliest SSE event separator (`\n\n` or `\r\n\r\n`) in raw bytes.
+/// Returns `(event_end_idx, next_event_start_idx)`.
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, i + 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, i + 4));
+        }
+        i += 1;
+    }
+    None
+}
 
+async fn dispatch_complete_sse_events(buf: &mut Vec<u8>, pending: &HttpPendingMap) -> usize {
+    let mut consumed = 0usize;
+    let mut delivered = 0usize;
+    while let Some((event_end, next_start)) = find_sse_event_boundary(&buf[consumed..]) {
+        let raw_event = &buf[consumed..consumed + event_end];
+        consumed += next_start;
+
+        // Slicing at ASCII `\n\n` / `\r\n\r\n` never splits a multi-byte UTF-8 sequence.
+        let event_block = String::from_utf8_lossy(raw_event);
         let mut data_lines = Vec::new();
         for line in event_block.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(data) = line.strip_prefix("data:") {
                 data_lines.push(data.trim());
             }
@@ -389,6 +477,7 @@ async fn dispatch_complete_sse_events(buf: &mut String, pending: &HttpPendingMap
             continue;
         };
         if let Some(tx) = pending.lock().await.remove(&id) {
+            delivered += 1;
             if let Some(err) = val.get("error") {
                 let code = err.get("code").and_then(|c| c.as_i64());
                 let raw_msg = err
@@ -410,8 +499,9 @@ async fn dispatch_complete_sse_events(buf: &mut String, pending: &HttpPendingMap
         }
     }
     if consumed > 0 {
-        *buf = normalized[consumed..].to_string();
+        buf.drain(..consumed);
     }
+    delivered
 }
 
 fn extract_sse_endpoint(raw: &str, base_url: &str) -> Option<String> {

@@ -8,11 +8,21 @@ servers = ["vector", "photo", "film", "deck", "mail"]
 "vector__read_svg" = "ReadOnly"
 "vector__check_brand_palette" = "ReadOnly"
 "vector__create_banner" = "DraftWrite"
-"photo__get_image_info" = "ReadOnly"
-"photo__check_brand_colors" = "ReadOnly"
-"photo__resize_image" = "DraftWrite"
-"film__add_subtitles" = "DraftWrite"
-"film__generate_storyboard" = "DraftWrite"
+# Real PhotoCraft / FilmCraft / DeckCraft / MailCraft MCP tool names
+"photo__doc_inspect" = "ReadOnly"
+"photo__render_preview" = "ReadOnly"
+"photo__doc_open" = "DraftWrite"
+"photo__doc_save" = "DraftWrite"
+"photo__doc_export" = "DraftWrite"
+"photo__command_run" = "DraftWrite"
+"photo__command_batch" = "DraftWrite"
+"film__project_inspect" = "ReadOnly"
+"film__sequence_inspect" = "ReadOnly"
+"film__doc_inspect" = "ReadOnly"
+"film__render_preview" = "ReadOnly"
+"film__media_import" = "DraftWrite"
+"film__command_run" = "DraftWrite"
+"film__command_batch" = "DraftWrite"
 "deck__new_presentation" = "DraftWrite"
 "deck__add_slide" = "DraftWrite"
 "deck__add_text_box" = "DraftWrite"
@@ -21,9 +31,16 @@ servers = ["vector", "photo", "film", "deck", "mail"]
 "deck__render_slide" = "ReadOnly"
 "deck__save_presentation" = "DraftWrite"
 "deck__export" = "DraftWrite"
+"mail__save_mailbox" = "DraftWrite"
+"mail__send_message" = "ExternalSideEffect"
+# Legacy / mock-craft-mcp compatibility aliases
+"photo__get_image_info" = "ReadOnly"
+"photo__check_brand_colors" = "ReadOnly"
+"photo__resize_image" = "DraftWrite"
+"film__add_subtitles" = "DraftWrite"
+"film__generate_storyboard" = "DraftWrite"
 "mail__save_draft" = "DraftWrite"
 "mail__send" = "ExternalSideEffect"
-# Mock-craft-mcp compatibility
 "deck__create_deck" = "DraftWrite"
 
 [[steps]]
@@ -34,18 +51,18 @@ expected_output = "banner_1080x1080.svg"
 
 [[steps]]
 id = "photo_resize"
-description = "Resize banner into 1200x628 and 1080x1920 variants via `photo__resize_image`."
+description = "Resize banner into 1200x628 and 1080x1920 variants via `photo__doc_open` + `photo__command_run` + `photo__doc_export` (or `photo__resize_image` on mock)."
 server = "photo"
 
 [[steps]]
 id = "film_srt"
-description = "Generate 15s teaser subtitles (<= 42 chars/line) via `film__add_subtitles`."
+description = "Generate 15s teaser subtitles (<= 42 chars/line) via `film__command_run` / `film__command_batch` (or `film__add_subtitles` on mock)."
 server = "film"
 expected_output = "teaser_15s.srt"
 
 [[steps]]
 id = "film_story"
-description = "Generate storyboard via `film__generate_storyboard`."
+description = "Generate storyboard via `film__project_inspect` / `film__command_run` (or `film__generate_storyboard` on mock)."
 server = "film"
 expected_output = "storyboard.md"
 
@@ -57,5 +74,5 @@ expected_output = "review_deck.md"
 
 [[steps]]
 id = "gate_media"
-description = "Save reply draft via `mail__save_draft` and propose sending campaign package to client via `mail__send` (requires Human Approval)."
+description = "Save reply draft via `mail__save_mailbox` (or `mail__save_draft` on mock) and propose sending campaign package to client via `mail__send_message` / `mail__send` (requires Human Approval)."
 server = "mail"
