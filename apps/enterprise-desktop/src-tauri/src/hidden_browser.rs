@@ -30,15 +30,44 @@ fn is_webview_ipc_host(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host_str().is_some_and(|h| {
             let lower = h.to_ascii_lowercase();
-            ALLOWED_WEBVIEW_IPC_HOSTS.iter().any(|allowed| lower == *allowed)
+            ALLOWED_WEBVIEW_IPC_HOSTS
+                .iter()
+                .any(|allowed| lower == *allowed)
+                || host_search_family(&lower).is_some()
         })
 }
 
-const BUILD_WEBVIEW_TIMEOUT_SECS: u64 = 10;
+fn host_search_family(host: &str) -> Option<&'static str> {
+    let lower = host.to_ascii_lowercase();
+    if lower == "duckduckgo.com" || lower.ends_with(".duckduckgo.com") {
+        Some("duckduckgo")
+    } else if lower == "bing.com" || lower.ends_with(".bing.com") {
+        Some("bing")
+    } else if lower == "google.com"
+        || lower.ends_with(".google.com")
+        || lower == "google.com.vn"
+        || lower.ends_with(".google.com.vn")
+    {
+        Some("google")
+    } else {
+        None
+    }
+}
+
+fn extract_normalized_query_param(url: &Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("q"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+const BUILD_WEBVIEW_TIMEOUT_SECS: u64 = 6;
+const MAX_WEBVIEW_FETCH_TIMEOUT_SECS: u64 = 12;
 
 struct PendingSnapshot {
     request_id: String,
     expected_host: Option<String>,
+    expected_query: Option<String>,
     tx: oneshot::Sender<BrowserPageSnapshot>,
 }
 
@@ -87,20 +116,37 @@ impl TauriHiddenBrowserBackend {
             }
         }
 
-        let delivered_host = Url::parse(&url)
-            .ok()
+        let delivered_url = Url::parse(&url).ok();
+        let delivered_host = delivered_url
+            .as_ref()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+        let delivered_query = delivered_url
+            .as_ref()
+            .and_then(extract_normalized_query_param);
         let active_tx = self.active_snapshot.lock().ok().and_then(|mut slot| {
             let matches = slot.as_ref().is_some_and(|pending| {
                 if !request_id.is_empty() && pending.request_id != request_id {
                     return false;
                 }
-                match (&pending.expected_host, &delivered_host) {
+                let host_ok = match (&pending.expected_host, &delivered_host) {
                     (Some(exp), Some(got)) => {
-                        got == exp || got.ends_with(&format!(".{exp}")) || exp.ends_with(&format!(".{got}"))
+                        got == exp
+                            || got.ends_with(&format!(".{exp}"))
+                            || exp.ends_with(&format!(".{got}"))
+                            || (host_search_family(exp).is_some()
+                                && host_search_family(exp) == host_search_family(got))
                     }
                     _ => true,
+                };
+                if !host_ok {
+                    return false;
                 }
+                if let (Some(exp_q), Some(got_q)) = (&pending.expected_query, &delivered_query)
+                    && exp_q != got_q
+                {
+                    return false;
+                }
+                true
             });
             if matches {
                 slot.take().map(|p| p.tx)
@@ -118,7 +164,7 @@ impl TauriHiddenBrowserBackend {
         parsed_url: Url,
         timeout_secs: u64,
     ) -> research_agent::Result<BrowserPageSnapshot> {
-        let total_timeout = Duration::from_secs(timeout_secs.clamp(5, 25));
+        let total_timeout = Duration::from_secs(timeout_secs.clamp(5, MAX_WEBVIEW_FETCH_TIMEOUT_SECS));
         let deadline = tokio::time::Instant::now() + total_timeout;
 
         let _guard = tokio::time::timeout(total_timeout, self.serial_lock.lock())
@@ -129,11 +175,13 @@ impl TauriHiddenBrowserBackend {
 
         let request_id = Uuid::new_v4().to_string();
         let expected_host = parsed_url.host_str().map(|h| h.to_ascii_lowercase());
+        let expected_query = extract_normalized_query_param(&parsed_url);
         let (tx, rx) = oneshot::channel::<BrowserPageSnapshot>();
         if let Ok(mut slot) = self.active_snapshot.lock() {
             *slot = Some(PendingSnapshot {
                 request_id: request_id.clone(),
                 expected_host,
+                expected_query,
                 tx,
             });
         }
@@ -288,7 +336,8 @@ impl HiddenBrowserBackend for TauriHiddenBrowserBackend {
         }
 
         if let Some(ref fallback) = self.fallback {
-            return fallback.fetch_rendered_html(url, timeout_secs).await;
+            let fallback_timeout = timeout_secs.clamp(4, 10);
+            return fallback.fetch_rendered_html(url, fallback_timeout).await;
         }
 
         Err(ResearchError::ProviderFailed {
@@ -330,15 +379,32 @@ fn build_snapshot_init_script() -> String {
     } catch (_err) {}
   }
 
+  function hasSerpResults() {
+    try {
+      return Boolean(
+        document.querySelector(
+          "a.result-link, a.result__a, article[data-testid='result'], li.b_algo, div.g h3, div.MjjYud h3, .anomaly-modal, #captcha-form"
+        )
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   function waitForDomStability() {
     if (sent) return;
-    if (document.readyState === "complete") {
+    if (document.readyState === "complete" && hasSerpResults()) {
       queueMicrotask(invokeSnapshot);
       return;
     }
+    const maxTimer = setTimeout(invokeSnapshot, 1200);
     const armQuietTimer = () => {
       if (quietTimer) clearTimeout(quietTimer);
-      quietTimer = setTimeout(invokeSnapshot, 120);
+      const delay = hasSerpResults() ? 150 : 500;
+      quietTimer = setTimeout(() => {
+        clearTimeout(maxTimer);
+        invokeSnapshot();
+      }, delay);
     };
     try {
       const root = document.body || document.documentElement;

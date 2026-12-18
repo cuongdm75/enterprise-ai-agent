@@ -32,7 +32,8 @@ use uuid::Uuid;
 use crate::cli_executor::{CliExecutionRequest, CliExecutor, CliPayloadStrategy, CliPoolKind};
 use crate::hierarchical_router::{HierarchicalRouter, RoutingDecision, RoutingTier, TaskComplexity};
 use crate::introspection::BatchTransport;
-use crate::llm::build_gateway;
+use crate::llm::build_gateway_with_web_transport;
+use llm_gateway::{LlmGateway, WebSessionTransport, is_web_model_alias};
 
 pub const RESEARCH_APP_NAME: &str = "research";
 pub const RESEARCH_DOMAIN_SCOPE: &str = "research.web";
@@ -625,6 +626,7 @@ pub struct ResearchService {
     hierarchical_router: Arc<HierarchicalRouter>,
     config: Arc<RwLock<AppConfig>>,
     browser_backend: Arc<RwLock<Option<Arc<dyn HiddenBrowserBackend>>>>,
+    web_transport: Arc<RwLock<Option<Arc<dyn WebSessionTransport>>>>,
 }
 
 impl ResearchService {
@@ -646,6 +648,7 @@ impl ResearchService {
             hierarchical_router,
             config: Arc::new(RwLock::new(initial_config)),
             browser_backend: Arc::new(RwLock::new(None)),
+            web_transport: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -662,6 +665,38 @@ impl ResearchService {
             .read()
             .ok()
             .and_then(|g| g.clone())
+    }
+
+    /// Attaches the platform `WebSessionTransport` (e.g. `TauriWebSessionTransport`)
+    /// so `deep_research` can synthesize and decompose queries through Web LLM
+    /// accounts (`web/chatgpt-default`, `web/claude-default`, `web/gemini-default`).
+    pub fn set_web_transport(&self, transport: Arc<dyn WebSessionTransport>) {
+        if let Ok(mut guard) = self.web_transport.write() {
+            *guard = Some(transport);
+        }
+    }
+
+    fn web_transport_snapshot(&self) -> Option<Arc<dyn WebSessionTransport>> {
+        self.web_transport
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn build_research_gateway(
+        &self,
+        cfg: &AppConfig,
+        provider_override: Option<&str>,
+    ) -> Result<Arc<LlmGateway>> {
+        let cleaned_override = provider_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_override = if cleaned_override.is_none() && is_web_model_alias(&cfg.llm.model) {
+            Some(cfg.llm.model.as_str())
+        } else {
+            cleaned_override
+        };
+        build_gateway_with_web_transport(cfg, effective_override, self.web_transport_snapshot())
     }
 
     pub fn sync_config(&self, cfg: AppConfig) {
@@ -862,6 +897,16 @@ impl ResearchService {
         request: DeepResearchRequest,
         on_progress: Option<ResearchProgressCallback>,
     ) -> Result<DeepResearchReport> {
+        self.deep_research_with_override(request, on_progress, None)
+            .await
+    }
+
+    pub async fn deep_research_with_override(
+        &self,
+        request: DeepResearchRequest,
+        on_progress: Option<ResearchProgressCallback>,
+        provider_override: Option<&str>,
+    ) -> Result<DeepResearchReport> {
         let started = Instant::now();
         let browser_backend = self.browser_backend_snapshot();
         let router = Arc::new(build_search_router_with_browser(
@@ -896,8 +941,19 @@ impl ResearchService {
                 .with_report_exporter(exporter);
 
         let cfg = self.config_snapshot();
-        if let Ok(gateway) = build_gateway(&cfg) {
-            orchestrator = orchestrator.with_gateway(gateway);
+        match self.build_research_gateway(&cfg, provider_override) {
+            Ok(gateway) => {
+                orchestrator = orchestrator.with_gateway(gateway);
+            }
+            Err(err) => {
+                warn!(
+                    provider = %cfg.llm.provider,
+                    model = %cfg.llm.model,
+                    override_route = ?provider_override,
+                    error = %err,
+                    "deep_research could not build LlmGateway; continuing with deterministic synthesis fallback"
+                );
+            }
         }
 
         let outer_deadline = std::time::Duration::from_secs(match request.depth {
@@ -1321,5 +1377,269 @@ mod tests {
             SearchProviderKind::HiddenBrowser
         );
         assert_eq!(resp.telemetry.provider_id, "browser");
+    }
+
+    #[tokio::test]
+    async fn deep_research_uses_web_transport_for_web_llm_model_alias() {
+        use llm_gateway::{
+            GatewayResult, WebAccountInfo, WebProviderKind, WebProviderStatus, WebStreamEvent,
+        };
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+
+        struct MockHiddenWebView;
+
+        #[async_trait]
+        impl HiddenBrowserBackend for MockHiddenWebView {
+            fn backend_name(&self) -> &'static str {
+                "mock_hidden_webview"
+            }
+
+            async fn fetch_rendered_html(
+                &self,
+                url: &str,
+                _timeout_secs: u64,
+            ) -> research_agent::Result<research_agent::BrowserPageSnapshot> {
+                Ok(research_agent::BrowserPageSnapshot {
+                    url: url.to_string(),
+                    html: r#"
+                    <html><body>
+                      <table>
+                        <tr><td><a href="https://example.org/rust-2026" class="result-link">Rust Async 2026</a></td></tr>
+                        <tr><td class="result-snippet">Tokio and async Rust adoption grew 45% in 2026.</td></tr>
+                      </table>
+                    </body></html>
+                    "#
+                    .to_string(),
+                })
+            }
+        }
+
+        struct RecordingWebTransport {
+            providers_seen: Mutex<Vec<WebProviderKind>>,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for RecordingWebTransport {
+            async fn send_prompt(
+                &self,
+                provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                self.providers_seen.lock().expect("lock").push(provider);
+                let (tx, rx) = mpsc::channel(8);
+                let payload = json!({
+                    "markdown_report": "# Web LLM Synthesized Report\n\nAsync Rust adoption grew 45% in 2026 [1].",
+                    "contradictions": []
+                })
+                .to_string();
+                let _ = tx.send(WebStreamEvent::Delta(payload)).await;
+                let _ = tx.send(WebStreamEvent::Done).await;
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    display_name: Some(provider.display_label().to_string()),
+                    status: WebProviderStatus::Connected,
+                    last_verified_at: Some(Utc::now().timestamp()),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_root(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).expect("storage");
+        let knowledge = Arc::new(
+            KnowledgeStore::open(&paths.knowledge_db_path).expect("knowledge"),
+        );
+        let resolver = Arc::new(MapSecretResolver(RwLock::new(HashMap::new())));
+        let handoff = Arc::new(agent_mcp::FileLockHandoff::new());
+        let cli_executor = Arc::new(CliExecutor::new(paths.scratch_dir.clone(), handoff));
+        let discovery = Arc::new(AppDiscoveryWatcher::with_config(
+            paths.clone(),
+            storage.clone(),
+            AppDiscoveryConfig {
+                include_system_dirs: false,
+                probe_version_flag: false,
+                debounce: Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        let hierarchical_router = Arc::new(HierarchicalRouter::new(storage.clone(), discovery));
+
+        // Simulate desktop state where llm.provider is default ("ollama") while user picked a Web LLM model alias.
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "ollama".to_string();
+        cfg.llm.model = "web/gemini-default".to_string();
+
+        let svc = ResearchService::new(
+            paths,
+            storage,
+            knowledge,
+            resolver,
+            cli_executor,
+            hierarchical_router,
+            cfg,
+        );
+        svc.set_browser_backend(Arc::new(MockHiddenWebView));
+        let transport = Arc::new(RecordingWebTransport {
+            providers_seen: Mutex::new(Vec::new()),
+        });
+        svc.set_web_transport(Arc::clone(&transport) as Arc<dyn WebSessionTransport>);
+
+        let report = svc
+            .deep_research(DeepResearchRequest::new("Rust async 2026"), None)
+            .await
+            .expect("deep research via Web LLM succeeds");
+
+        assert!(
+            report
+                .markdown_report
+                .contains("Web LLM Synthesized Report"),
+            "expected synthesis from WebSessionTransport, got: {}",
+            report.markdown_report
+        );
+        assert!(report.markdown_report.contains("## Sources"));
+        let seen = transport.providers_seen.lock().expect("lock");
+        assert!(
+            seen.contains(&WebProviderKind::GeminiWeb),
+            "expected WebProviderKind::GeminiWeb call, got: {:?}",
+            *seen
+        );
+    }
+
+    #[tokio::test]
+    async fn deep_research_uses_api_llm_gateway_when_api_provider_is_configured() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct MockHiddenWebView;
+
+        #[async_trait]
+        impl HiddenBrowserBackend for MockHiddenWebView {
+            fn backend_name(&self) -> &'static str {
+                "mock_hidden_webview"
+            }
+
+            async fn fetch_rendered_html(
+                &self,
+                url: &str,
+                _timeout_secs: u64,
+            ) -> research_agent::Result<research_agent::BrowserPageSnapshot> {
+                Ok(research_agent::BrowserPageSnapshot {
+                    url: url.to_string(),
+                    html: r#"
+                    <html><body>
+                      <table>
+                        <tr><td><a href="https://example.org/ev-2026" class="result-link">Global EV Market 2026</a></td></tr>
+                        <tr><td class="result-snippet">Global EV battery costs dropped 18% in 2026.</td></tr>
+                      </table>
+                    </body></html>
+                    "#
+                    .to_string(),
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock api");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "markdown_report": "# API LLM Synthesized Report\n\nEV battery costs dropped 18% in 2026 [1].",
+                                "contradictions": []
+                            }).to_string()
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 40,
+                        "total_tokens": 160
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_root(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).expect("storage");
+        let knowledge = Arc::new(
+            KnowledgeStore::open(&paths.knowledge_db_path).expect("knowledge"),
+        );
+        let resolver = Arc::new(MapSecretResolver(RwLock::new(HashMap::new())));
+        let handoff = Arc::new(agent_mcp::FileLockHandoff::new());
+        let cli_executor = Arc::new(CliExecutor::new(paths.scratch_dir.clone(), handoff));
+        let discovery = Arc::new(AppDiscoveryWatcher::with_config(
+            paths.clone(),
+            storage.clone(),
+            AppDiscoveryConfig {
+                include_system_dirs: false,
+                probe_version_flag: false,
+                debounce: Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        let hierarchical_router = Arc::new(HierarchicalRouter::new(storage.clone(), discovery));
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "openai".to_string();
+        cfg.llm.base_url = format!("http://{addr}");
+        cfg.llm.model = "gpt-4o-mini".to_string();
+
+        let svc = ResearchService::new(
+            paths,
+            storage,
+            knowledge,
+            resolver,
+            cli_executor,
+            hierarchical_router,
+            cfg,
+        );
+        svc.set_browser_backend(Arc::new(MockHiddenWebView));
+
+        let report = svc
+            .deep_research(DeepResearchRequest::new("Global EV Market 2026"), None)
+            .await
+            .expect("deep research via API LLM succeeds");
+
+        let _ = server.await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "expected mock API LLM to be called once");
+        assert!(
+            report
+                .markdown_report
+                .contains("API LLM Synthesized Report"),
+            "expected synthesis from API LLM gateway, got: {}",
+            report.markdown_report
+        );
+        assert!(report.markdown_report.contains("## Sources"));
     }
 }

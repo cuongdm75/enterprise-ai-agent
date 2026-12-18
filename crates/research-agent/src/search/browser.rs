@@ -127,6 +127,22 @@ impl HeadlessBrowserBackend {
         url: &str,
         timeout_secs: u64,
     ) -> Result<BrowserPageSnapshot> {
+        // Use an isolated temporary user-data-dir so headless Edge/Chrome never
+        // collides with or hands off to an already-running desktop browser profile.
+        let temp_profile = std::env::temp_dir().join(format!(
+            "eaa_research_headless_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&temp_profile);
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _profile_guard = TempDirGuard(temp_profile.clone());
+        let user_data_arg = format!("--user-data-dir={}", temp_profile.display());
+
         let mut cmd = Command::new(bin);
         cmd.args([
             "--headless=new",
@@ -139,6 +155,7 @@ impl HeadlessBrowserBackend {
             "--mute-audio",
             "--window-size=1280,900",
             "--virtual-time-budget=4500",
+            &user_data_arg,
             "--dump-dom",
             url,
         ])
@@ -248,8 +265,10 @@ impl HiddenBrowserBackend for HeadlessBrowserBackend {
         url: &str,
         timeout_secs: u64,
     ) -> Result<BrowserPageSnapshot> {
+        let budget = timeout_secs.clamp(4, 25);
         if let Some(ref bin) = self.browser_bin {
-            match Self::fetch_via_headless_cli(bin, url, timeout_secs).await {
+            let cli_timeout = budget.min(10).max(4);
+            match Self::fetch_via_headless_cli(bin, url, cli_timeout).await {
                 Ok(snap) => return Ok(snap),
                 Err(err) => {
                     debug!(
@@ -261,7 +280,8 @@ impl HiddenBrowserBackend for HeadlessBrowserBackend {
                 }
             }
         }
-        self.fetch_via_browser_http(url, timeout_secs).await
+        let http_timeout = budget.min(10).max(4);
+        self.fetch_via_browser_http(url, http_timeout).await
     }
 }
 

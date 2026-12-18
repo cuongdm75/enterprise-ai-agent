@@ -62,6 +62,14 @@ pub fn should_activate_research_tools(
         "research online",
         "research about",
         "research on",
+        "research về",
+        "research ve",
+        "run research",
+        "do research",
+        "tìm kiếm về",
+        "tim kiem ve",
+        "tra cứu về",
+        "tra cuu ve",
         "search the web",
         "search the internet",
         "search internet",
@@ -179,6 +187,13 @@ pub fn should_activate_research_tools(
     ];
     if LOCAL_SCOPE_GUARDS.iter().any(|g| lower.contains(g)) {
         return false;
+    }
+
+    if contains_ascii_word(&lower, "research")
+        || lower.contains("nghiên cứu")
+        || lower.contains("nghien cuu")
+    {
+        return true;
     }
 
     const SEARCH_VERBS: &[&str] = &[
@@ -339,7 +354,7 @@ pub async fn execute_research_tool(
 
     match canonical {
         "web_search" => {
-            let queries = parse_string_list(args, "queries")?;
+            let queries = parse_string_list_aliases(args, &["queries", "query"])?;
             let max_results = args
                 .get("max_results")
                 .and_then(|v| v.as_u64())
@@ -348,7 +363,7 @@ pub async fn execute_research_tool(
             executor.web_search(queries, max_results).await
         }
         "web_read_urls" => {
-            let urls = parse_string_list(args, "urls")?;
+            let urls = parse_string_list_aliases(args, &["urls", "url"])?;
             let save_to_workspace = args
                 .get("save_to_workspace")
                 .and_then(|v| v.as_bool())
@@ -358,6 +373,7 @@ pub async fn execute_research_tool(
         "deep_research" => {
             let topic = args
                 .get("topic")
+                .or_else(|| args.get("query"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -387,26 +403,58 @@ pub async fn execute_research_tool(
     }
 }
 
-fn parse_string_list(args: &Value, field: &str) -> Result<Vec<String>, String> {
-    let arr = args
-        .get(field)
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("ERROR: `{field}` must be a non-empty array of strings"))?;
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let after_idx = abs + word.len();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + word.len();
+    }
+    false
+}
 
-    let mut items = Vec::with_capacity(arr.len());
-    for entry in arr {
-        if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            items.push(s.to_string());
+fn parse_string_list_aliases(args: &Value, fields: &[&str]) -> Result<Vec<String>, String> {
+    let primary = fields.first().copied().unwrap_or("queries");
+    for &field in fields {
+        let Some(val) = args.get(field) else {
+            continue;
+        };
+        if let Some(arr) = val.as_array() {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|e| e.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect();
+            if !items.is_empty() {
+                return Ok(items);
+            }
+            return Err(format!(
+                "ERROR: `{primary}` must contain at least one non-empty string"
+            ));
+        }
+        if let Some(single) = val.as_str().map(str::trim) {
+            if !single.is_empty() {
+                return Ok(vec![single.to_string()]);
+            }
+            return Err(format!(
+                "ERROR: `{primary}` must contain at least one non-empty string"
+            ));
         }
     }
-
-    if items.is_empty() {
-        return Err(format!(
-            "ERROR: `{field}` must contain at least one non-empty string"
-        ));
-    }
-
-    Ok(items)
+    Err(format!(
+        "ERROR: `{primary}` must be a non-empty array of strings"
+    ))
 }
 
 #[cfg(test)]
@@ -504,6 +552,16 @@ mod tests {
             &empty,
             "Fact-check this claim about global EV sales"
         ));
+        assert!(should_activate_research_tools(
+            &empty,
+            &empty,
+            "Research Rust async runtimes"
+        ));
+        assert!(should_activate_research_tools(
+            &empty,
+            &empty,
+            "Nghiên cứu AI agent"
+        ));
         assert!(!should_activate_research_tools(
             &empty,
             &empty,
@@ -554,5 +612,33 @@ mod tests {
         )
         .await;
         assert!(bad.is_err());
+
+        // Singular/string aliases used by smaller API or Web LLMs should still succeed.
+        let singular_search = execute_research_tool(
+            &exec,
+            "research__web_search",
+            &json!({ "query": "rust 2026" }),
+        )
+        .await
+        .expect("singular query alias ok");
+        assert!(singular_search.contains("rust 2026"));
+
+        let string_urls = execute_research_tool(
+            &exec,
+            "research__web_read_urls",
+            &json!({ "url": "https://example.org/doc" }),
+        )
+        .await
+        .expect("singular url alias ok");
+        assert!(string_urls.contains("https://example.org/doc"));
+
+        let query_deep = execute_research_tool(
+            &exec,
+            "research__deep_research",
+            &json!({ "query": "EV battery supply chain" }),
+        )
+        .await
+        .expect("query alias for deep_research ok");
+        assert!(query_deep.contains("EV battery supply chain"));
     }
 }

@@ -532,6 +532,8 @@ fn is_web_research_query(lower: &str) -> bool {
         "truy cap internet",
         "nghien cuu sau",
         "nghien cuu ve",
+        "tim kiem ve",
+        "tra cuu ve",
         "tim hieu tren mang",
         "tim hieu ve",
         "tong hop thong tin",
@@ -557,6 +559,10 @@ fn is_web_research_query(lower: &str) -> bool {
         "look up information",
         "research online",
         "research about",
+        "research on",
+        "research ve",
+        "run research",
+        "do research",
         "browse the web",
         "fact check",
         "fact-check",
@@ -585,6 +591,12 @@ fn is_web_research_query(lower: &str) -> bool {
         .iter()
         .any(|h| lower.contains(h) || folded.contains(h))
     {
+        return true;
+    }
+
+    // Explicit standalone research intent (already past LOCAL_SCOPE_GUARDS above),
+    // e.g. "Research Rust async runtimes" or "Nghiên cứu AI agent".
+    if contains_whole_word(&folded, "research") || folded.contains("nghien cuu") {
         return true;
     }
 
@@ -2411,6 +2423,9 @@ mod tests {
         // even with zero configured MCP servers or search API keys.
         for research_prompt in [
             "Search for information about Rust async runtimes, synthesize findings, and verify claims",
+            "Research Rust async runtimes",
+            "Nghiên cứu AI agent",
+            "Run research on quantum computing",
             "Tìm kiếm thông tin về thị trường bán dẫn và kiểm chứng số liệu",
             "Fact-check whether global renewable capacity doubled since 2020",
             "Tổng hợp thông tin và xác minh nguồn về giá dầu thế giới",

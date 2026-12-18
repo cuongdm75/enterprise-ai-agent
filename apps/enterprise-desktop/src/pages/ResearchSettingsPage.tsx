@@ -38,6 +38,12 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
     supportsEndpoint: true,
     defaultEndpoint: "http://127.0.0.1:8080/search",
   },
+  browser: {
+    title: "Hidden Browser Search (Mặc định không cần API Key)",
+    description: "Tự động tìm kiếm qua trình duyệt ẩn tích hợp (DuckDuckGo / Bing / Google) không cần API key.",
+    needsApiKey: false,
+    supportsEndpoint: false,
+  },
   duckduckgo: {
     title: "DuckDuckGo Lite (Mặc định miễn phí)",
     description: "Tìm kiếm không cần API key; có thể bị rate-limit nếu gửi nhiều truy vấn liên tiếp.",

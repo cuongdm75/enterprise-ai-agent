@@ -8,10 +8,15 @@
       "https://html.duckduckgo.com/*",
       "https://duckduckgo.com/*",
       "https://lite.duckduckgo.com/*",
+      "https://*.duckduckgo.com/*",
       "https://www.bing.com/*",
       "https://bing.com/*",
+      "https://*.bing.com/*",
       "https://www.google.com/*",
-      "https://google.com/*"
+      "https://google.com/*",
+      "https://*.google.com/*",
+      "https://www.google.com.vn/*",
+      "https://*.google.com.vn/*"
     ]
   },
   "permissions": [

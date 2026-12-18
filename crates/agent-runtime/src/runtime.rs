@@ -626,6 +626,8 @@ impl AgentRuntime {
     /// Injects the platform-specific `WebSessionTransport` (e.g. `TauriWebSessionTransport`)
     /// so `web/*` model aliases route through the active WebView sessions.
     pub fn set_web_transport(&self, transport: Arc<dyn llm_gateway::WebSessionTransport>) {
+        self.research_service
+            .set_web_transport(Arc::clone(&transport));
         if let Ok(mut guard) = self.web_transport.write() {
             *guard = Some(transport);
         }
@@ -675,10 +677,20 @@ impl AgentRuntime {
         request: research_agent::DeepResearchRequest,
         on_progress: Option<research_agent::ResearchProgressCallback>,
     ) -> Result<research_agent::DeepResearchReport> {
+        self.deep_research_with_override(request, on_progress, None)
+            .await
+    }
+
+    pub async fn deep_research_with_override(
+        &self,
+        request: research_agent::DeepResearchRequest,
+        on_progress: Option<research_agent::ResearchProgressCallback>,
+        provider_override: Option<&str>,
+    ) -> Result<research_agent::DeepResearchReport> {
         self.research_service
             .sync_config(self.config_snapshot());
         self.research_service
-            .deep_research(request, on_progress)
+            .deep_research_with_override(request, on_progress, provider_override)
             .await
     }
 

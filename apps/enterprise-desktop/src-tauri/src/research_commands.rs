@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::{AppRuntime, err_str};
+use crate::desktop_v2::SharedAppState;
 use crate::state::{RESEARCH_PROGRESS_EVENT, ResearchProgressDto, ResearchSourceCardDto};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,6 +257,7 @@ pub async fn research_web_read_urls(
 pub async fn research_deep_research(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     topic: String,
     depth: Option<String>,
     max_sources: Option<usize>,
@@ -300,8 +302,9 @@ pub async fn research_deep_research(
         let _ = app_handle.emit(RESEARCH_PROGRESS_EVENT, &dto);
     });
 
+    let active_route = state.active_route_id();
     let report = rt
-        .deep_research(request, Some(on_progress))
+        .deep_research_with_override(request, Some(on_progress), active_route.as_deref())
         .await
         .map_err(err_str)?;
 
