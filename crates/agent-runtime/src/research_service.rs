@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use agent_harness::ResearchToolExecutor;
 use agent_knowledge::{
@@ -625,7 +625,9 @@ pub struct ResearchService {
     cli_executor: Arc<CliExecutor>,
     hierarchical_router: Arc<HierarchicalRouter>,
     config: Arc<RwLock<AppConfig>>,
+    config_file_meta: Arc<RwLock<Option<(Option<SystemTime>, u64)>>>,
     browser_backend: Arc<RwLock<Option<Arc<dyn HiddenBrowserBackend>>>>,
+    cached_fetcher: Arc<RwLock<Option<(usize, Arc<SafeWebFetcher>)>>>,
     web_transport: Arc<RwLock<Option<Arc<dyn WebSessionTransport>>>>,
 }
 
@@ -639,6 +641,9 @@ impl ResearchService {
         hierarchical_router: Arc<HierarchicalRouter>,
         initial_config: AppConfig,
     ) -> Self {
+        let initial_meta = fs::metadata(&paths.config_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
         Self {
             paths,
             storage,
@@ -647,7 +652,9 @@ impl ResearchService {
             cli_executor,
             hierarchical_router,
             config: Arc::new(RwLock::new(initial_config)),
+            config_file_meta: Arc::new(RwLock::new(initial_meta)),
             browser_backend: Arc::new(RwLock::new(None)),
+            cached_fetcher: Arc::new(RwLock::new(None)),
             web_transport: Arc::new(RwLock::new(None)),
         }
     }
@@ -703,14 +710,34 @@ impl ResearchService {
         if let Ok(mut guard) = self.config.write() {
             *guard = cfg;
         }
+        let meta = fs::metadata(&self.paths.config_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let Ok(mut guard) = self.config_file_meta.write() {
+            *guard = meta;
+        }
     }
 
     fn config_snapshot(&self) -> AppConfig {
-        if self.paths.config_path.is_file()
+        let current_meta = fs::metadata(&self.paths.config_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        let needs_reload = match current_meta {
+            Some(meta) => self
+                .config_file_meta
+                .read()
+                .ok()
+                .is_none_or(|cached| *cached != Some(meta)),
+            None => false,
+        };
+        if needs_reload
             && let Ok(fresh) = crate::config::load_config(&self.paths)
         {
             if let Ok(mut guard) = self.config.write() {
                 *guard = fresh.clone();
+            }
+            if let Ok(mut guard) = self.config_file_meta.write() {
+                *guard = current_meta;
             }
             return fresh;
         }
@@ -718,6 +745,29 @@ impl ResearchService {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    fn web_fetcher(&self) -> Result<Arc<SafeWebFetcher>> {
+        let backend = self.browser_backend_snapshot();
+        let backend_ptr = backend
+            .as_ref()
+            .map(|b| Arc::as_ptr(b) as *const () as usize)
+            .unwrap_or(0);
+        if let Ok(guard) = self.cached_fetcher.read()
+            && let Some((cached_ptr, ref fetcher)) = *guard
+            && cached_ptr == backend_ptr
+        {
+            return Ok(Arc::clone(fetcher));
+        }
+        let fetcher = Arc::new(
+            SafeWebFetcher::new(FetchPolicy::default())
+                .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?
+                .with_browser_backend(backend),
+        );
+        if let Ok(mut guard) = self.cached_fetcher.write() {
+            *guard = Some((backend_ptr, Arc::clone(&fetcher)));
+        }
+        Ok(fetcher)
     }
 
     pub async fn web_search(
@@ -760,9 +810,7 @@ impl ResearchService {
         workspace_id: Option<&str>,
     ) -> Result<WebReadUrlsResultDto> {
         let started = Instant::now();
-        let fetcher = SafeWebFetcher::new(FetchPolicy::default())
-            .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?
-            .with_browser_backend(self.browser_backend_snapshot());
+        let fetcher = self.web_fetcher()?;
         let outcomes = fetcher.fetch_many(&urls).await;
 
         let target_ws = if save_to_workspace {

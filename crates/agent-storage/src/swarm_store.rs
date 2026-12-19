@@ -120,7 +120,8 @@ impl Storage {
             let sql = format!(
                 "SELECT {SWARM_RUN_COLS} FROM swarm_runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
             );
-            conn.query_row(&sql, params![job_id], row_to_swarm_run)
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.query_row(params![job_id], row_to_swarm_run)
                 .optional()
                 .map_err(StorageError::from)
         })
@@ -475,7 +476,7 @@ fn query_swarm_run(conn: &Connection, swarm_id: &str) -> Result<SwarmRun> {
 fn query_swarm_agents(conn: &Connection, swarm_id: &str) -> Result<Vec<SwarmAgentNode>> {
     let sql =
         format!("SELECT {SWARM_AGENT_COLS} FROM swarm_agents WHERE swarm_id = ?1 ORDER BY rowid ASC");
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![swarm_id], row_to_swarm_agent)?;
     let mut out = Vec::new();
     for row in rows {
@@ -484,11 +485,27 @@ fn query_swarm_agents(conn: &Connection, swarm_id: &str) -> Result<Vec<SwarmAgen
     Ok(out)
 }
 
+pub(crate) fn query_swarm_agents_by_job(
+    conn: &Connection,
+    job_id: &str,
+) -> Result<Vec<SwarmAgentNode>> {
+    let mut run_stmt = conn.prepare_cached(
+        "SELECT id FROM swarm_runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )?;
+    let swarm_id: Option<String> = run_stmt
+        .query_row(params![job_id], |r| r.get(0))
+        .optional()?;
+    match swarm_id {
+        Some(sid) => query_swarm_agents(conn, &sid),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn query_swarm_messages(conn: &Connection, swarm_id: &str) -> Result<Vec<SwarmMessage>> {
     let sql = format!(
         "SELECT {SWARM_MESSAGE_COLS} FROM swarm_messages WHERE swarm_id = ?1 ORDER BY id ASC"
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![swarm_id], row_to_swarm_message)?;
     let mut out = Vec::new();
     for row in rows {
