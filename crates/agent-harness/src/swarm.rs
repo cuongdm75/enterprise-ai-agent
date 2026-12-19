@@ -467,9 +467,13 @@ impl SwarmOrchestrator {
             .on_update(&run.id, &run.job_id, run.status.as_str());
 
         let skill_store = SkillStore::new(self.paths.skills_dir.clone());
-        let all_skills = skill_store
-            .list_skills()
-            .map_err(|e| HarnessError::Io(std::io::Error::other(e.to_string())))?;
+        let all_skills = {
+            let store_bg = skill_store.clone();
+            tokio::task::spawn_blocking(move || store_bg.list_skills())
+                .await
+                .map_err(|e| HarnessError::Io(std::io::Error::other(e.to_string())))?
+                .map_err(|e| HarnessError::Io(std::io::Error::other(e.to_string())))?
+        };
 
         let mut merged_hints = Vec::new();
         for h in skill_hints.iter().chain(run.selected_skills.iter()) {
@@ -712,6 +716,7 @@ impl SwarmOrchestrator {
         if let Some(ref pool) = self.model_pool {
             worker_ctx = worker_ctx.with_model_pool(Arc::clone(pool));
         }
+        let worker_ctx = Arc::new(worker_ctx);
 
         let workers_initial: Vec<SwarmAgentNode> = self
             .storage
@@ -763,7 +768,7 @@ impl SwarmOrchestrator {
                     }
                     let upstream_outputs =
                         collect_upstream_outputs(&current_agents, &worker.depends_on);
-                    let ctx = worker_ctx.clone();
+                    let ctx = Arc::clone(&worker_ctx);
                     join_set.spawn(async move {
                         run_worker_task(ctx, worker, upstream_outputs, None).await
                     });
@@ -993,7 +998,7 @@ impl SwarmOrchestrator {
 
                         let upstream_outputs =
                             collect_upstream_outputs(&current_agents, &worker.depends_on);
-                        let ctx = worker_ctx.clone();
+                        let ctx = Arc::clone(&worker_ctx);
                         join_set.spawn(async move {
                             run_worker_task(ctx, worker, upstream_outputs, Some(feedback)).await
                         });
@@ -1989,7 +1994,7 @@ fn resolve_model_for(
 }
 
 async fn run_worker_task(
-    ctx: WorkerExecContext,
+    ctx: Arc<WorkerExecContext>,
     mut worker: SwarmAgentNode,
     upstream_outputs: Vec<(String, String, Vec<String>)>,
     rework_feedback: Option<String>,
@@ -2733,7 +2738,95 @@ async fn execute_worker_body(
             resp.tool_calls.clone(),
         ));
 
+        let mut prefetched_ro_results: HashMap<
+            usize,
+            agent_mcp::Result<agent_mcp::McpCallResult>,
+        > = HashMap::new();
         for (call_idx, tc) in resp.tool_calls.iter().enumerate() {
+            // Concurrently execute maximal runs of >=2 consecutive read-only, non-discovery,
+            // non-state-mutating tool calls starting at call_idx (preserving causality & order).
+            if !prefetched_ro_results.contains_key(&call_idx)
+                && resp.tool_calls.len() > call_idx + 1
+            {
+                let mut batch: Vec<(usize, String, Value)> = Vec::new();
+                for (j, cand) in resp.tool_calls.iter().enumerate().skip(call_idx) {
+                    if mcp_router::is_meta_tool(&cand.name)
+                        || cand.name.starts_with("board__")
+                        || cand.name.starts_with("checkpoint__")
+                        || context::unwrap_discovery_tool_call(&cand.name, &cand.arguments)
+                            .is_some()
+                    {
+                        break;
+                    }
+                    if ctx.app_config.harness.enable_preflight_validation {
+                        let cand_schema = crate::resolve_tool_schema(
+                            &cand.name,
+                            dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                            &HashMap::new(),
+                            &tools,
+                        )
+                        .or_else(|| {
+                            ctx.tool_registry
+                                .as_ref()
+                                .and_then(|l| l.read().ok())
+                                .and_then(|g| g.parse_input_schema(&cand.name).ok())
+                        });
+                        if let Some(ref schema) = cand_schema
+                            && !matches!(
+                                preflight.validate(&cand.name, schema, &cand.arguments),
+                                Ok(mcp_router::ValidationOutcome::Valid)
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    let Ok((PolicyDecision::Allow, norm_args)) = policy.evaluate(
+                        &cand.name,
+                        &cand.arguments,
+                        Path::new(&ctx.workspace),
+                        ctx.input_path.as_deref().map(Path::new),
+                        worker_tainted,
+                    ) else {
+                        break;
+                    };
+                    if policy.classify_with_args(&cand.name, &norm_args)
+                        != PermissionTier::ReadOnly
+                    {
+                        break;
+                    }
+                    batch.push((j, cand.name.clone(), norm_args));
+                }
+                if batch.len() >= 2 {
+                    let storage_ref = &ctx.storage;
+                    let mcp_ref = &ctx.mcp;
+                    let hybrid_ref = &ctx.hybrid_executor;
+                    let research_ref = ctx.research_executor.as_deref();
+                    let scratch_ref = &ctx.paths.scratch_dir;
+                    let ws_path = Path::new(&ctx.workspace);
+                    let job_id_ref = ctx.job_id.as_str();
+                    let max_chunk = ctx.app_config.harness.max_file_chunk_bytes;
+                    let futs = batch.into_iter().map(|(idx, name, args)| async move {
+                        let res = dispatch_tool_call(
+                            storage_ref,
+                            mcp_ref,
+                            hybrid_ref,
+                            research_ref,
+                            scratch_ref,
+                            Some(ws_path),
+                            job_id_ref,
+                            max_chunk,
+                            &name,
+                            &args,
+                            true,
+                        )
+                        .await;
+                        (idx, res)
+                    });
+                    for (idx, res) in futures::future::join_all(futs).await {
+                        prefetched_ro_results.insert(idx, res);
+                    }
+                }
+            }
             if mcp_router::is_meta_tool(&tc.name) {
                 let tool_schema = crate::resolve_tool_schema(
                     &tc.name,
@@ -2928,20 +3021,24 @@ async fn execute_worker_body(
 
             let swarm_is_read_only =
                 policy.classify_with_args(&tc.name, &normalized_args) == PermissionTier::ReadOnly;
-            let call_res = dispatch_tool_call(
-                &ctx.storage,
-                &ctx.mcp,
-                &ctx.hybrid_executor,
-                ctx.research_executor.as_deref(),
-                &ctx.paths.scratch_dir,
-                Some(Path::new(&ctx.workspace)),
-                &ctx.job_id,
-                ctx.app_config.harness.max_file_chunk_bytes,
-                &tc.name,
-                &normalized_args,
-                swarm_is_read_only,
-            )
-            .await;
+            let call_res = if let Some(prefetched) = prefetched_ro_results.remove(&call_idx) {
+                prefetched
+            } else {
+                dispatch_tool_call(
+                    &ctx.storage,
+                    &ctx.mcp,
+                    &ctx.hybrid_executor,
+                    ctx.research_executor.as_deref(),
+                    &ctx.paths.scratch_dir,
+                    Some(Path::new(&ctx.workspace)),
+                    &ctx.job_id,
+                    ctx.app_config.harness.max_file_chunk_bytes,
+                    &tc.name,
+                    &normalized_args,
+                    swarm_is_read_only,
+                )
+                .await
+            };
 
             let args_preview = context::truncate_for_prompt(&normalized_args.to_string(), 512);
             let _ = ctx.storage.append_swarm_message(
