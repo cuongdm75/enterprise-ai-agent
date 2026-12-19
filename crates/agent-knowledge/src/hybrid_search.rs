@@ -132,8 +132,12 @@ struct WorkspaceVecFingerprint {
     max_doc_updated_at: String,
 }
 
-struct WorkspaceVecSnapshot {
+struct CachedWorkspaceVec {
     fingerprint: WorkspaceVecFingerprint,
+    snapshot: Arc<WorkspaceVecSnapshot>,
+}
+
+struct WorkspaceVecSnapshot {
     dim: usize,
     chunk_ids: Vec<i64>,
     tags: Vec<String>,
@@ -148,7 +152,7 @@ pub struct HybridSearchEngine {
     store: KnowledgeStore,
     /// Coherency-checked per-workspace vector cache hydrated directly from `chunks_vec`
     /// (invalidated automatically via SQLite `data_version`, chunk count/max-id, and doc timestamp).
-    vec_cache: Arc<RwLock<HashMap<String, Arc<WorkspaceVecSnapshot>>>>,
+    vec_cache: Arc<RwLock<HashMap<String, CachedWorkspaceVec>>>,
 }
 
 impl HybridSearchEngine {
@@ -182,7 +186,14 @@ impl HybridSearchEngine {
             EmbeddingMode::LocalOnly => DEFAULT_MIN_VEC_SIM_FALLBACK,
             EmbeddingMode::ApiOnly | EmbeddingMode::ApiWithFallback => DEFAULT_MIN_VEC_SIM_SEMANTIC,
         };
-        self.search_with_vector_inner(query, &q_vec, options, default_min_sim)
+        let engine = self.clone();
+        let query_owned = query.to_string();
+        let options_owned = options.clone();
+        tokio::task::spawn_blocking(move || {
+            engine.search_with_vector_inner(&query_owned, &q_vec, &options_owned, default_min_sim)
+        })
+        .await
+        .map_err(|e| KnowledgeError::Embedding(format!("hybrid search task join failed: {e}")))?
     }
 
     /// Executes Hybrid RRF search synchronously using `llm_gateway::LocalFallbackEmbedder`
@@ -283,9 +294,17 @@ impl HybridSearchEngine {
                     .collect()
             };
 
+            let mutation_epoch = self.store.mutation_epoch();
+            let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
             let mut snapshots = Vec::with_capacity(target_workspaces.len());
             for ws in &target_workspaces {
-                let snapshot = self.get_or_load_workspace_vectors(conn, ws, dim)?;
+                let snapshot = self.get_or_load_workspace_vectors(
+                    conn,
+                    ws,
+                    dim,
+                    mutation_epoch,
+                    data_version,
+                )?;
                 if !snapshot.chunk_ids.is_empty() {
                     snapshots.push(snapshot);
                 }
@@ -579,15 +598,46 @@ impl HybridSearchEngine {
         conn: &Connection,
         workspace_id: &str,
         dim: usize,
+        mutation_epoch: u64,
+        data_version: i64,
     ) -> Result<Arc<WorkspaceVecSnapshot>> {
-        let fp = read_workspace_fingerprint(conn, workspace_id, self.store.mutation_epoch())?;
-
+        // O(1) fast-path: if neither in-process mutations nor external DB writes occurred
+        // since this workspace snapshot was cached, skip all SQLite aggregate scans.
         if let Ok(guard) = self.vec_cache.read()
             && let Some(cached) = guard.get(workspace_id)
-            && cached.fingerprint == fp
-            && cached.dim == dim
+            && cached.fingerprint.mutation_epoch == mutation_epoch
+            && cached.fingerprint.data_version == data_version
+            && cached.snapshot.dim == dim
         {
-            return Ok(Arc::clone(cached));
+            return Ok(Arc::clone(&cached.snapshot));
+        }
+
+        let fp = read_workspace_fingerprint(conn, workspace_id, mutation_epoch, data_version)?;
+
+        // Secondary fast-path: another workspace mutated, but this workspace's content fingerprint
+        // is unchanged — refresh its (mutation_epoch, data_version) without reloading blobs.
+        let unchanged_snapshot = if let Ok(guard) = self.vec_cache.read()
+            && let Some(cached) = guard.get(workspace_id)
+            && cached.fingerprint.chunk_count == fp.chunk_count
+            && cached.fingerprint.max_chunk_id == fp.max_chunk_id
+            && cached.fingerprint.max_doc_updated_at == fp.max_doc_updated_at
+            && cached.snapshot.dim == dim
+        {
+            Some(Arc::clone(&cached.snapshot))
+        } else {
+            None
+        };
+        if let Some(snapshot) = unchanged_snapshot {
+            if let Ok(mut guard) = self.vec_cache.write() {
+                guard.insert(
+                    workspace_id.to_string(),
+                    CachedWorkspaceVec {
+                        fingerprint: fp,
+                        snapshot: Arc::clone(&snapshot),
+                    },
+                );
+            }
+            return Ok(snapshot);
         }
 
         // Hydrate contiguous L2-normalized vectors + doc tag/TTL metadata from `chunks_vec`
@@ -637,7 +687,6 @@ impl HybridSearchEngine {
         }
 
         let snapshot = Arc::new(WorkspaceVecSnapshot {
-            fingerprint: fp,
             dim,
             chunk_ids,
             tags,
@@ -646,7 +695,13 @@ impl HybridSearchEngine {
         });
 
         if let Ok(mut guard) = self.vec_cache.write() {
-            guard.insert(workspace_id.to_string(), Arc::clone(&snapshot));
+            guard.insert(
+                workspace_id.to_string(),
+                CachedWorkspaceVec {
+                    fingerprint: fp,
+                    snapshot: Arc::clone(&snapshot),
+                },
+            );
         }
 
         Ok(snapshot)
@@ -657,18 +712,17 @@ fn read_workspace_fingerprint(
     conn: &Connection,
     workspace_id: &str,
     mutation_epoch: u64,
+    data_version: i64,
 ) -> Result<WorkspaceVecFingerprint> {
-    let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-    let (chunk_count, max_chunk_id): (i64, i64) = conn.query_row(
+    let mut chunk_stmt = conn.prepare_cached(
         "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM document_chunks WHERE workspace_id = ?1",
-        params![workspace_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let max_doc_updated_at: String = conn.query_row(
+    let (chunk_count, max_chunk_id): (i64, i64) =
+        chunk_stmt.query_row(params![workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut doc_stmt = conn.prepare_cached(
         "SELECT COALESCE(MAX(updated_at), '') FROM documents WHERE workspace_id = ?1",
-        params![workspace_id],
-        |r| r.get(0),
     )?;
+    let max_doc_updated_at: String = doc_stmt.query_row(params![workspace_id], |r| r.get(0))?;
     Ok(WorkspaceVecFingerprint {
         mutation_epoch,
         data_version,

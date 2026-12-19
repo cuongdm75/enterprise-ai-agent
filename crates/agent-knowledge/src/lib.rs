@@ -2011,6 +2011,7 @@ pub(crate) fn apply_knowledge_schema(
             UNIQUE(workspace_id, file_path)
         );
         CREATE INDEX IF NOT EXISTS idx_documents_workspace_status ON documents(workspace_id, index_status);
+        CREATE INDEX IF NOT EXISTS idx_documents_workspace_updated ON documents(workspace_id, updated_at);
         CREATE INDEX IF NOT EXISTS idx_documents_blake3 ON documents(workspace_id, blake3_hash);
         CREATE INDEX IF NOT EXISTS idx_documents_required_app ON documents(required_app) WHERE index_status = 'pending_cli';
 

@@ -31,7 +31,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_types::{Approval, ApprovalDecision, Job, JobStatus, SnapshotRecord, Step, TaskRecord};
+use agent_types::{
+    Approval, ApprovalDecision, Job, JobStatus, SnapshotRecord, Step, SwarmAgentNode, TaskRecord,
+};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, backup::Backup, params};
 use thiserror::Error;
@@ -67,6 +69,17 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const SNAPSHOT_STREAM_BUF_BYTES: usize = 64 * 1024;
+
+/// Batched records fetched in a single SQLite connection lock for `job_detail`.
+#[derive(Debug, Clone)]
+pub struct JobDetailRecords {
+    pub job: Job,
+    pub steps: Vec<Step>,
+    pub approvals: Vec<Approval>,
+    pub tasks: Vec<TaskRecord>,
+    pub snapshots: Vec<SnapshotRecord>,
+    pub swarm_agents: Vec<SwarmAgentNode>,
+}
 
 /// Summary returned by [`Storage::migrate_legacy_state_db`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +352,7 @@ impl Storage {
                 decided_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_approvals_job ON approvals(job_id);
+            CREATE INDEX IF NOT EXISTS idx_approvals_job_decision ON approvals(job_id, decision, created_at);
 
             CREATE TABLE IF NOT EXISTS snapshots (
                 id TEXT PRIMARY KEY,
@@ -364,6 +378,7 @@ impl Storage {
                 created_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_job ON tasks(job_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_job_status ON tasks(job_id, status);
             CREATE INDEX IF NOT EXISTS idx_jobs_source_updated ON jobs(source, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
 
@@ -707,7 +722,7 @@ impl Storage {
 
     pub fn create_job(&self, job: &Job) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             r#"
             INSERT INTO jobs (
                 id, title, source, flow_id, workspace, input_path, status, tainted,
@@ -715,33 +730,33 @@ impl Storage {
                 token_in, token_out, cost_usd, last_error, created_at, updated_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             "#,
-            params![
-                job.id,
-                job.title,
-                job.source,
-                job.flow_id,
-                job.workspace,
-                job.input_path,
-                job.status.as_str(),
-                if job.tainted { 1 } else { 0 },
-                job.messages_json,
-                job.active_servers_json,
-                job.step_count,
-                job.verify_attempts,
-                job.token_in,
-                job.token_out,
-                job.cost_usd,
-                job.last_error,
-                job.created_at.to_rfc3339(),
-                job.updated_at.to_rfc3339(),
-            ],
         )?;
+        stmt.execute(params![
+            job.id,
+            job.title,
+            job.source,
+            job.flow_id,
+            job.workspace,
+            job.input_path,
+            job.status.as_str(),
+            if job.tainted { 1 } else { 0 },
+            job.messages_json,
+            job.active_servers_json,
+            job.step_count,
+            job.verify_attempts,
+            job.token_in,
+            job.token_out,
+            job.cost_usd,
+            job.last_error,
+            job.created_at.to_rfc3339(),
+            job.updated_at.to_rfc3339(),
+        ])?;
         Ok(())
     }
 
     pub fn update_job(&self, job: &Job) -> Result<()> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute(
+        let mut stmt = conn.prepare_cached(
             r#"
             UPDATE jobs SET
                 title = ?2,
@@ -759,23 +774,23 @@ impl Storage {
                 input_path = ?14
             WHERE id = ?1
             "#,
-            params![
-                job.id,
-                job.title,
-                job.status.as_str(),
-                if job.tainted { 1 } else { 0 },
-                job.messages_json,
-                job.active_servers_json,
-                job.step_count,
-                job.verify_attempts,
-                job.token_in,
-                job.token_out,
-                job.cost_usd,
-                job.last_error,
-                Utc::now().to_rfc3339(),
-                job.input_path,
-            ],
         )?;
+        let affected = stmt.execute(params![
+            job.id,
+            job.title,
+            job.status.as_str(),
+            if job.tainted { 1 } else { 0 },
+            job.messages_json,
+            job.active_servers_json,
+            job.step_count,
+            job.verify_attempts,
+            job.token_in,
+            job.token_out,
+            job.cost_usd,
+            job.last_error,
+            Utc::now().to_rfc3339(),
+            job.input_path,
+        ])?;
         if affected == 0 {
             return Err(StorageError::JobNotFound(job.id.clone()));
         }
@@ -784,23 +799,32 @@ impl Storage {
 
     pub fn get_job(&self, job_id: &str) -> Result<Job> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            r#"
-            SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
-                   messages_json, active_servers_json, step_count, verify_attempts,
-                   token_in, token_out, cost_usd, last_error, created_at, updated_at
-            FROM jobs WHERE id = ?1
-            "#,
-            params![job_id],
-            row_to_job,
-        )
-        .optional()?
-        .ok_or_else(|| StorageError::JobNotFound(job_id.to_string()))
+        query_job_conn(&conn, job_id)
+    }
+
+    /// Fetches all records needed for `AgentRuntime::job_detail` in a single SQLite
+    /// connection lock using cached prepared statements.
+    pub fn get_job_detail_records(&self, job_id: &str) -> Result<JobDetailRecords> {
+        let conn = self.lock_conn()?;
+        let job = query_job_conn(&conn, job_id)?;
+        let steps = query_steps_conn(&conn, job_id)?;
+        let approvals = query_approvals_conn(&conn, job_id)?;
+        let tasks = query_tasks_conn(&conn, job_id)?;
+        let snapshots = query_snapshots_conn(&conn, job_id)?;
+        let swarm_agents = swarm_store::query_swarm_agents_by_job(&conn, job_id).unwrap_or_default();
+        Ok(JobDetailRecords {
+            job,
+            steps,
+            approvals,
+            tasks,
+            snapshots,
+            swarm_agents,
+        })
     }
 
     pub fn list_jobs(&self) -> Result<Vec<Job>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             r#"
             SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
                    messages_json, active_servers_json, step_count, verify_attempts,
@@ -820,7 +844,7 @@ impl Storage {
     /// in a single indexed SQL query (avoids loading multi-MB transcripts on UI list refreshes).
     pub fn list_job_summaries(&self) -> Result<Vec<JobSummary>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             r#"
             SELECT j.id, j.title, j.source, j.flow_id, j.workspace, j.input_path, j.status, j.tainted,
                    j.active_servers_json, j.step_count, j.verify_attempts,
@@ -842,7 +866,7 @@ impl Storage {
 
     pub fn list_chat_jobs(&self) -> Result<Vec<Job>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             r#"
             SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
                    messages_json, active_servers_json, step_count, verify_attempts,
@@ -860,10 +884,9 @@ impl Storage {
 
     pub fn rename_job(&self, job_id: &str, title: &str) -> Result<()> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute(
-            "UPDATE jobs SET title = ?2, updated_at = ?3 WHERE id = ?1",
-            params![job_id, title, Utc::now().to_rfc3339()],
-        )?;
+        let mut stmt =
+            conn.prepare_cached("UPDATE jobs SET title = ?2, updated_at = ?3 WHERE id = ?1")?;
+        let affected = stmt.execute(params![job_id, title, Utc::now().to_rfc3339()])?;
         if affected == 0 {
             return Err(StorageError::JobNotFound(job_id.to_string()));
         }
@@ -872,10 +895,10 @@ impl Storage {
 
     pub fn add_job_tokens(&self, job_id: &str, delta_in: i64, delta_out: i64) -> Result<()> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute(
+        let mut stmt = conn.prepare_cached(
             "UPDATE jobs SET token_in = token_in + ?2, token_out = token_out + ?3, updated_at = ?4 WHERE id = ?1",
-            params![job_id, delta_in, delta_out, Utc::now().to_rfc3339()],
         )?;
+        let affected = stmt.execute(params![job_id, delta_in, delta_out, Utc::now().to_rfc3339()])?;
         if affected == 0 {
             return Err(StorageError::JobNotFound(job_id.to_string()));
         }
@@ -884,10 +907,10 @@ impl Storage {
 
     pub fn add_job_cost(&self, job_id: &str, delta_cost_usd: f64) -> Result<()> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute(
+        let mut stmt = conn.prepare_cached(
             "UPDATE jobs SET cost_usd = cost_usd + ?2, updated_at = ?3 WHERE id = ?1",
-            params![job_id, delta_cost_usd, Utc::now().to_rfc3339()],
         )?;
+        let affected = stmt.execute(params![job_id, delta_cost_usd, Utc::now().to_rfc3339()])?;
         if affected == 0 {
             return Err(StorageError::JobNotFound(job_id.to_string()));
         }
@@ -920,111 +943,74 @@ impl Storage {
 
     pub fn insert_step(&self, step: &Step) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             r#"
             INSERT INTO job_steps (
                 id, job_id, step_no, phase, tool_name, args_json, result_ref, status, latency_ms, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
-            params![
-                step.id,
-                step.job_id,
-                step.step_no,
-                step.phase,
-                step.tool_name,
-                step.args_json,
-                step.result_ref,
-                step.status,
-                step.latency_ms,
-                step.created_at.to_rfc3339(),
-            ],
         )?;
+        stmt.execute(params![
+            step.id,
+            step.job_id,
+            step.step_no,
+            step.phase,
+            step.tool_name,
+            step.args_json,
+            step.result_ref,
+            step.status,
+            step.latency_ms,
+            step.created_at.to_rfc3339(),
+        ])?;
         Ok(())
     }
 
     pub fn list_steps(&self, job_id: &str) -> Result<Vec<Step>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, job_id, step_no, phase, tool_name, args_json, result_ref, status, latency_ms, created_at
-            FROM job_steps WHERE job_id = ?1 ORDER BY step_no ASC, rowid ASC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![job_id], |r| {
-            let created_str: String = r.get(9)?;
-            Ok(Step {
-                id: r.get(0)?,
-                job_id: r.get(1)?,
-                step_no: r.get(2)?,
-                phase: r.get(3)?,
-                tool_name: r.get(4)?,
-                args_json: r.get(5)?,
-                result_ref: r.get(6)?,
-                status: r.get(7)?,
-                latency_ms: r.get(8)?,
-                created_at: parse_dt(&created_str),
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        query_steps_conn(&conn, job_id)
     }
 
     pub fn create_approval(&self, approval: &Approval) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             r#"
             INSERT INTO approvals (
                 id, job_id, step_id, tool_name, args_json, summary, decision, reviewer_note, created_at, decided_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
-            params![
-                approval.id,
-                approval.job_id,
-                approval.step_id,
-                approval.tool_name,
-                approval.args_json,
-                approval.summary,
-                approval.decision.as_str(),
-                approval.reviewer_note,
-                approval.created_at.to_rfc3339(),
-                approval.decided_at.map(|d| d.to_rfc3339()),
-            ],
         )?;
+        stmt.execute(params![
+            approval.id,
+            approval.job_id,
+            approval.step_id,
+            approval.tool_name,
+            approval.args_json,
+            approval.summary,
+            approval.decision.as_str(),
+            approval.reviewer_note,
+            approval.created_at.to_rfc3339(),
+            approval.decided_at.map(|d| d.to_rfc3339()),
+        ])?;
         Ok(())
     }
 
     pub fn get_pending_approval(&self, job_id: &str) -> Result<Option<Approval>> {
         let conn = self.lock_conn()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             r#"
             SELECT id, job_id, step_id, tool_name, args_json, summary, decision, reviewer_note, created_at, decided_at
             FROM approvals WHERE job_id = ?1 AND decision = 'pending'
             ORDER BY created_at DESC LIMIT 1
             "#,
-            params![job_id],
-            row_to_approval,
-        )
-        .optional()
-        .map_err(StorageError::from)
+        )?;
+        stmt.query_row(params![job_id], row_to_approval)
+            .optional()
+            .map_err(StorageError::from)
     }
 
     pub fn list_approvals(&self, job_id: &str) -> Result<Vec<Approval>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, job_id, step_id, tool_name, args_json, summary, decision, reviewer_note, created_at, decided_at
-            FROM approvals WHERE job_id = ?1 ORDER BY created_at ASC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![job_id], row_to_approval)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        query_approvals_conn(&conn, job_id)
     }
 
     pub fn decide_approval(
@@ -1076,23 +1062,12 @@ impl Storage {
 
     pub fn list_tasks(&self, job_id: &str) -> Result<Vec<TaskRecord>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
-            FROM tasks WHERE job_id = ?1 ORDER BY rowid ASC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![job_id], row_to_task)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        query_tasks_conn(&conn, job_id)
     }
 
     pub fn list_all_tasks(&self) -> Result<Vec<TaskRecord>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             r#"
             SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
             FROM tasks ORDER BY COALESCE(created_at, '') DESC, rowid DESC
@@ -1225,30 +1200,7 @@ impl Storage {
 
     pub fn list_snapshots(&self, job_id: &str) -> Result<Vec<SnapshotRecord>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, job_id, file_path, existed, blake3_hash, compressed_size, created_at
-            FROM snapshots WHERE job_id = ?1 ORDER BY rowid DESC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![job_id], |r| {
-            let existed_int: i64 = r.get(3)?;
-            let created_str: String = r.get(6)?;
-            Ok(SnapshotRecord {
-                id: r.get(0)?,
-                job_id: r.get(1)?,
-                file_path: r.get(2)?,
-                existed: existed_int != 0,
-                blake3_hash: r.get(4)?,
-                compressed_size: r.get(5)?,
-                created_at: parse_dt(&created_str),
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        query_snapshots_conn(&conn, job_id)
     }
 
     /// Restore all files touched by `job_id` in reverse order of snapshot creation,
@@ -1424,6 +1376,106 @@ fn encode_snapshot_blob_atomic(
         let _ = fs::remove_file(&tmp_path);
     }
     res
+}
+
+fn query_job_conn(conn: &Connection, job_id: &str) -> Result<Job> {
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
+               messages_json, active_servers_json, step_count, verify_attempts,
+               token_in, token_out, cost_usd, last_error, created_at, updated_at
+        FROM jobs WHERE id = ?1
+        "#,
+    )?;
+    stmt.query_row(params![job_id], row_to_job)
+        .optional()?
+        .ok_or_else(|| StorageError::JobNotFound(job_id.to_string()))
+}
+
+fn query_steps_conn(conn: &Connection, job_id: &str) -> Result<Vec<Step>> {
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT id, job_id, step_no, phase, tool_name, args_json, result_ref, status, latency_ms, created_at
+        FROM job_steps WHERE job_id = ?1 ORDER BY step_no ASC, rowid ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![job_id], |r| {
+        let created_str: String = r.get(9)?;
+        Ok(Step {
+            id: r.get(0)?,
+            job_id: r.get(1)?,
+            step_no: r.get(2)?,
+            phase: r.get(3)?,
+            tool_name: r.get(4)?,
+            args_json: r.get(5)?,
+            result_ref: r.get(6)?,
+            status: r.get(7)?,
+            latency_ms: r.get(8)?,
+            created_at: parse_dt(&created_str),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn query_approvals_conn(conn: &Connection, job_id: &str) -> Result<Vec<Approval>> {
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT id, job_id, step_id, tool_name, args_json, summary, decision, reviewer_note, created_at, decided_at
+        FROM approvals WHERE job_id = ?1 ORDER BY created_at ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![job_id], row_to_approval)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn query_tasks_conn(conn: &Connection, job_id: &str) -> Result<Vec<TaskRecord>> {
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT id, job_id, assignee, title, attachment_paths_json, status, due_at, priority, summary, created_at
+        FROM tasks WHERE job_id = ?1 ORDER BY rowid ASC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![job_id], row_to_task)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn query_snapshots_conn(conn: &Connection, job_id: &str) -> Result<Vec<SnapshotRecord>> {
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT id, job_id, file_path, existed, blake3_hash, compressed_size, created_at
+        FROM snapshots WHERE job_id = ?1 ORDER BY rowid DESC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![job_id], |r| {
+        let existed_int: i64 = r.get(3)?;
+        let created_str: String = r.get(6)?;
+        Ok(SnapshotRecord {
+            id: r.get(0)?,
+            job_id: r.get(1)?,
+            file_path: r.get(2)?,
+            existed: existed_int != 0,
+            blake3_hash: r.get(4)?,
+            compressed_size: r.get(5)?,
+            created_at: parse_dt(&created_str),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 pub fn normalize_absolute_path(path: &Path) -> std::io::Result<PathBuf> {

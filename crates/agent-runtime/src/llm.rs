@@ -23,11 +23,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_CACHED_GATEWAYS: usize = 32;
+const MAX_CACHED_DIRECT_PROVIDERS: usize = 64;
 const MAX_CACHED_MODEL_POOLS: usize = 32;
 const MAX_CACHED_VISION_CAPABILITIES: usize = 128;
 const VISION_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(300);
 
 static GATEWAY_CACHE: OnceLock<RwLock<HashMap<u64, Arc<LlmGateway>>>> = OnceLock::new();
+static DIRECT_PROVIDER_CACHE: OnceLock<RwLock<HashMap<u64, Arc<dyn LlmProvider>>>> =
+    OnceLock::new();
 static MODEL_POOL_CACHE: OnceLock<RwLock<HashMap<u64, (Vec<ModelPoolEntry>, ModelFactory)>>> =
     OnceLock::new();
 static VISION_CAPABILITY_CACHE: OnceLock<
@@ -36,6 +39,45 @@ static VISION_CAPABILITY_CACHE: OnceLock<
 
 fn gateway_cache() -> &'static RwLock<HashMap<u64, Arc<LlmGateway>>> {
     GATEWAY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn direct_provider_cache() -> &'static RwLock<HashMap<u64, Arc<dyn LlmProvider>>> {
+    DIRECT_PROVIDER_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cached_direct_provider(
+    effective_cfg: &agent_types::LlmConfig,
+    api_key: Option<String>,
+    is_openai_compat: bool,
+) -> Result<Arc<dyn LlmProvider>> {
+    let mut hasher = DefaultHasher::new();
+    is_openai_compat.hash(&mut hasher);
+    effective_cfg.provider.to_ascii_lowercase().hash(&mut hasher);
+    effective_cfg.base_url.hash(&mut hasher);
+    effective_cfg.model.hash(&mut hasher);
+    effective_cfg.timeout_secs.hash(&mut hasher);
+    api_key.hash(&mut hasher);
+    let key = hasher.finish();
+
+    if let Ok(guard) = direct_provider_cache().read()
+        && let Some(cached) = guard.get(&key)
+    {
+        return Ok(Arc::clone(cached));
+    }
+
+    let built: Arc<dyn LlmProvider> = if is_openai_compat {
+        Arc::new(OpenAiCompatibleProvider::from_config(effective_cfg, api_key)?)
+    } else {
+        Arc::new(OllamaProvider::from_config(effective_cfg, api_key)?)
+    };
+
+    if let Ok(mut guard) = direct_provider_cache().write() {
+        if guard.len() >= MAX_CACHED_DIRECT_PROVIDERS {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    Ok(built)
 }
 
 fn model_pool_cache() -> &'static RwLock<HashMap<u64, (Vec<ModelPoolEntry>, ModelFactory)>> {
@@ -724,13 +766,11 @@ pub fn build_provider_with_web_transport(
         effective_cfg.provider = mode.to_string();
         effective_cfg.base_url =
             effective_base_url_for_mode(&cfg.llm.base_url, ProviderKind::OpenAiCompatible);
-        let provider = OpenAiCompatibleProvider::from_config(&effective_cfg, api_key)?;
-        return Ok(Arc::new(provider));
+        return cached_direct_provider(&effective_cfg, api_key, true);
     }
     let mut effective_cfg = cfg.llm.clone();
     effective_cfg.base_url = effective_base_url_for_mode(&cfg.llm.base_url, ProviderKind::Ollama);
-    let provider = OllamaProvider::from_config(&effective_cfg, api_key)?;
-    Ok(Arc::new(provider))
+    cached_direct_provider(&effective_cfg, api_key, false)
 }
 
 pub async fn ping_llm(cfg: &AppConfig) -> Result<ProviderPingResult> {
@@ -870,17 +910,11 @@ pub fn build_provider_for_profile_with_web_transport(
     if is_openai_compatible_mode(mode) {
         profile_cfg.base_url =
             effective_base_url_for_mode(&profile_cfg.base_url, ProviderKind::OpenAiCompatible);
-        Ok(Arc::new(OpenAiCompatibleProvider::from_config(
-            &profile_cfg,
-            api_key,
-        )?))
+        cached_direct_provider(&profile_cfg, api_key, true)
     } else {
         profile_cfg.base_url =
             effective_base_url_for_mode(&profile_cfg.base_url, ProviderKind::Ollama);
-        Ok(Arc::new(OllamaProvider::from_config(
-            &profile_cfg,
-            api_key,
-        )?))
+        cached_direct_provider(&profile_cfg, api_key, false)
     }
 }
 
@@ -957,15 +991,11 @@ pub fn build_provider_for_model_name_with_web_transport(
     if is_openai_compatible_mode(&model_cfg.provider) {
         model_cfg.base_url =
             effective_base_url_for_mode(&model_cfg.base_url, ProviderKind::OpenAiCompatible);
-        OpenAiCompatibleProvider::from_config(&model_cfg, api_key)
-            .ok()
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+        cached_direct_provider(&model_cfg, api_key, true).ok()
     } else {
         model_cfg.base_url =
             effective_base_url_for_mode(&model_cfg.base_url, ProviderKind::Ollama);
-        OllamaProvider::from_config(&model_cfg, api_key)
-            .ok()
-            .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+        cached_direct_provider(&model_cfg, api_key, false).ok()
     }
 }
 
@@ -1929,5 +1959,46 @@ mod tests {
         let r5 = p5.chat(req()).await.expect("chat synthesized gemini_web");
         assert!(r5.content.contains("Gemini"), "unexpected reply: {}", r5.content);
         assert_eq!(transport.take_calls(), vec![(WebProviderKind::GeminiWeb, None)]);
+    }
+
+    #[test]
+    fn direct_provider_cache_reuses_identical_configs_and_invalidates_on_change() {
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "ollama".to_string();
+        cfg.llm.base_url = "http://127.0.0.1:11434".to_string();
+        cfg.llm.model = "qwen3:8b".to_string();
+        cfg.gateway.enabled = false;
+        cfg.gateway.routes.clear();
+        cfg.gateway.fallback_routes.clear();
+
+        let p1 = build_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "a".to_string(),
+            },
+            None,
+        )
+        .expect("ollama p1");
+        let p2 = build_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "b".to_string(),
+            },
+            None,
+        )
+        .expect("ollama p2");
+        assert!(Arc::ptr_eq(&p1, &p2));
+
+        let mut changed = cfg.clone();
+        changed.llm.model = "qwen3:14b".to_string();
+        let p3 = build_provider(
+            &changed,
+            ProviderPurpose::Chat {
+                prompt: "c".to_string(),
+            },
+            None,
+        )
+        .expect("ollama p3");
+        assert!(!Arc::ptr_eq(&p1, &p3));
     }
 }

@@ -359,9 +359,10 @@ pub struct AgentRuntime {
     trace_summary_cache: Mutex<HashMap<String, (Option<SystemTime>, u64, TraceSummary)>>,
     conv_summary_cache: Mutex<HashMap<String, (String, i64, usize, String)>>,
     rules_cache: RwLock<Option<(Option<SystemTime>, u64, Vec<AgentRule>)>>,
+    skills_cache: RwLock<Option<(u64, Vec<SkillDocument>)>>,
     dirs_ensured: AtomicBool,
     startup_warmup_abort: Mutex<Option<tokio::task::AbortHandle>>,
-    startup_warmup_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    startup_warmup_cancel: Mutex<Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     stream_delta_tx: tokio::sync::broadcast::Sender<RuntimeStreamDelta>,
 }
 
@@ -533,6 +534,7 @@ impl AgentRuntime {
             trace_summary_cache: Mutex::new(HashMap::new()),
             conv_summary_cache: Mutex::new(HashMap::new()),
             rules_cache: RwLock::new(None),
+            skills_cache: RwLock::new(None),
             dirs_ensured: AtomicBool::new(true),
             startup_warmup_abort: Mutex::new(None),
             startup_warmup_cancel: Mutex::new(None),
@@ -1423,9 +1425,10 @@ impl AgentRuntime {
             handle.abort();
         }
         if let Ok(mut guard) = self.startup_warmup_cancel.lock()
-            && let Some(flag) = guard.take()
+            && let Some((flag, notify)) = guard.take()
         {
             flag.store(true, Ordering::Release);
+            notify.notify_waiters();
         }
     }
 
@@ -1438,8 +1441,9 @@ impl AgentRuntime {
         }
         self.cancel_background_warmup();
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
         if let Ok(mut guard) = self.startup_warmup_cancel.lock() {
-            *guard = Some(Arc::clone(&cancel));
+            *guard = Some((Arc::clone(&cancel), Arc::clone(&cancel_notify)));
         }
         let mcp = self.mcp_arc();
         let timeout = Duration::from_secs(MCP_WARMUP_PER_SERVER_TIMEOUT_SECS);
@@ -1481,7 +1485,7 @@ impl AgentRuntime {
                             tokio::select! {
                                 _ = async {
                                     while !cancel.load(Ordering::Acquire) {
-                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                        cancel_notify.notified().await;
                                     }
                                 } => {}
                                 _ = task => {}
@@ -2134,7 +2138,7 @@ impl AgentRuntime {
             return Vec::new();
         }
 
-        let all_skills = match self.skill_store().list_skills() {
+        let all_skills = match self.list_skills_cached() {
             Ok(skills) => skills,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to list skills; proceeding without active skills");
@@ -2280,8 +2284,51 @@ impl AgentRuntime {
 
     // ---- Claude-Compatible Skills & Improvement Proposals ----
 
+    fn invalidate_skills_cache(&self) {
+        if let Ok(mut guard) = self.skills_cache.write() {
+            *guard = None;
+        }
+    }
+
+    fn skills_dir_signature(&self) -> Option<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let entries = fs::read_dir(&self.paths.skills_dir).ok()?;
+        let mut items: Vec<(String, Option<SystemTime>, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            items.push((name, mtime, len));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut hasher = DefaultHasher::new();
+        items.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    fn list_skills_cached(&self) -> Result<Vec<SkillDocument>> {
+        let sig = self.skills_dir_signature();
+        if let Some(cur_sig) = sig
+            && let Ok(guard) = self.skills_cache.read()
+            && let Some((cached_sig, ref cached_skills)) = *guard
+            && cached_sig == cur_sig
+        {
+            return Ok(cached_skills.clone());
+        }
+        let loaded = self.skill_store().list_skills()?;
+        let post_sig = self.skills_dir_signature();
+        if let Some(cur_sig) = post_sig
+            && let Ok(mut guard) = self.skills_cache.write()
+        {
+            *guard = Some((cur_sig, loaded.clone()));
+        }
+        Ok(loaded)
+    }
+
     pub fn list_skills(&self) -> Result<Vec<SkillDocument>> {
-        self.skill_store().list_skills()
+        self.list_skills_cached()
     }
 
     pub fn get_skill(&self, id: &str) -> Result<SkillDocument> {
@@ -2289,19 +2336,27 @@ impl AgentRuntime {
     }
 
     pub fn save_skill(&self, input: SaveSkillInput) -> Result<SkillDocument> {
-        self.skill_store().save_skill(input)
+        let res = self.skill_store().save_skill(input)?;
+        self.invalidate_skills_cache();
+        Ok(res)
     }
 
     pub fn delete_skill(&self, id: &str) -> Result<()> {
-        self.skill_store().delete_skill(id)
+        self.skill_store().delete_skill(id)?;
+        self.invalidate_skills_cache();
+        Ok(())
     }
 
     pub fn import_skill_file(&self, path: &Path) -> Result<SkillDocument> {
-        self.skill_store().import_from_path(path)
+        let res = self.skill_store().import_from_path(path)?;
+        self.invalidate_skills_cache();
+        Ok(res)
     }
 
     pub fn reset_default_skills(&self) -> Result<Vec<SkillDocument>> {
-        self.skill_store().reset_defaults()
+        let res = self.skill_store().reset_defaults()?;
+        self.invalidate_skills_cache();
+        Ok(res)
     }
 
     pub fn list_skill_proposals(
@@ -2316,6 +2371,7 @@ impl AgentRuntime {
         let updated = self
             .skill_store()
             .apply_proposal_markdown(&proposal.skill_name, &proposal.proposed_content)?;
+        self.invalidate_skills_cache();
         self.storage
             .update_skill_proposal_status(proposal_id, "applied")?;
         Ok(updated)
@@ -3686,25 +3742,41 @@ impl AgentRuntime {
     }
 
     pub fn job_detail(&self, job_id: &str) -> Result<JobDetailDto> {
-        let job = self.storage.get_job(job_id)?;
-        let steps = self.storage.list_steps(job_id)?;
-        let approvals = self.storage.list_approvals(job_id)?;
-        let tasks = self.storage.list_tasks(job_id)?;
-        let snapshots = self.storage.list_snapshots(job_id)?;
+        let records = self.storage.get_job_detail_records(job_id)?;
+        let job = records.job;
+        let steps = records.steps;
+        let approvals = records.approvals;
+        let tasks = records.tasks;
+        let snapshots = records.snapshots;
+        let swarm_agents = records.swarm_agents;
         let trace_summary = self.read_trace_summary_cached(job_id);
         let citations = trace_summary.citations;
         let citation_hits = self.retrieve_rag_citations_for_job(&job, &citations);
         let previews = trace_summary.previews;
-        let swarm_agents = self
-            .storage
-            .get_swarm_run_by_job(job_id)
-            .ok()
-            .flatten()
-            .and_then(|run| self.storage.list_swarm_agents(&run.id).ok())
-            .unwrap_or_default();
         let artifacts = collect_job_artifacts(&job, &snapshots, &previews, &swarm_agents);
         let total_tokens = job.token_in + job.token_out;
-        let agent_tokens = self.job_agent_tokens(job_id, &job);
+        let agent_tokens = if !swarm_agents.is_empty() {
+            swarm_agents
+                .into_iter()
+                .map(|a| AgentTokenUsage {
+                    agent_key: a.agent_key,
+                    name: a.name,
+                    role: a.role.as_str().to_string(),
+                    token_in: a.token_in,
+                    token_out: a.token_out,
+                    total_tokens: a.token_in + a.token_out,
+                })
+                .collect()
+        } else {
+            vec![AgentTokenUsage {
+                agent_key: "primary-agent".to_string(),
+                name: "Primary Agent".to_string(),
+                role: "agent".to_string(),
+                token_in: job.token_in,
+                token_out: job.token_out,
+                total_tokens: job.token_in + job.token_out,
+            }]
+        };
         let compaction_count = trace_summary.compaction_count;
         Ok(JobDetailDto {
             job,
@@ -3934,6 +4006,31 @@ impl AgentRuntime {
         job: &Job,
         trace_citations: &[String],
     ) -> Vec<HybridCitationHit> {
+        // Skip synchronous Hybrid RAG search (and messages_json parsing) during active streaming
+        // when there are no trace citations yet; final citations are computed once the turn settles.
+        if trace_citations.is_empty()
+            && matches!(
+                job.status,
+                JobStatus::Queued | JobStatus::Planning | JobStatus::Executing | JobStatus::Verifying
+            )
+        {
+            return Vec::new();
+        }
+        // Check cache before deserializing multi-MB `job.messages_json`.
+        let cache_sig = format!(
+            "{}:{}:{}\0{}",
+            job.updated_at.timestamp_nanos_opt().unwrap_or_default(),
+            job.messages_json.len(),
+            job.title.len(),
+            trace_citations.join("\x1f")
+        );
+        if let Ok(guard) = self.rag_citation_cache.lock()
+            && let Some((sig, cached)) = guard.get(&job.id)
+            && *sig == cache_sig
+        {
+            return cached.clone();
+        }
+
         let messages: Vec<Message> =
             serde_json::from_str(&job.messages_json).unwrap_or_default();
         let query = messages
@@ -3952,23 +4049,6 @@ impl AgentRuntime {
         let Some(query) = query else {
             return Vec::new();
         };
-        let cache_sig = format!("{query}\0{}", trace_citations.join("\x1f"));
-        if let Ok(guard) = self.rag_citation_cache.lock()
-            && let Some((sig, cached)) = guard.get(&job.id)
-            && *sig == cache_sig
-        {
-            return cached.clone();
-        }
-        // Skip synchronous Hybrid RAG search during active streaming when there are no
-        // trace citations yet; final citations are computed once the turn settles.
-        if trace_citations.is_empty()
-            && matches!(
-                job.status,
-                JobStatus::Queued | JobStatus::Planning | JobStatus::Executing | JobStatus::Verifying
-            )
-        {
-            return Vec::new();
-        }
 
         let result: Vec<HybridCitationHit> = match self.retrieve_rag_citations(&query, None, 6) {
             Ok(hits) if !hits.is_empty() => {
@@ -5383,6 +5463,7 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
     };
     let reader = BufReader::new(file);
     let mut summary = TraceSummary::default();
+    let mut preview_batches: Vec<Vec<(String, String)>> = Vec::new();
     for line in reader.lines() {
         let Ok(line) = line else {
             continue;
@@ -5418,7 +5499,7 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
                     .and_then(|d| d.get("previews"))
                     .and_then(|p| p.as_array())
                 {
-                    let mut batch = Vec::new();
+                    let mut batch_refs = Vec::new();
                     for item in arr {
                         let Some(src) = item.get("sourcePath").and_then(|s| s.as_str()) else {
                             continue;
@@ -5426,21 +5507,31 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
                         let Some(png_p) = item.get("pngPath").and_then(|s| s.as_str()) else {
                             continue;
                         };
-                        if let Some(bytes) = read_bounded_preview_png(Path::new(png_p)) {
-                            let b64 = BASE64.encode(bytes);
-                            batch.push(PreviewImageDto {
-                                file_path: src.to_string(),
-                                png_path: png_p.to_string(),
-                                data_url: format!("data:image/png;base64,{b64}"),
-                            });
-                        }
+                        batch_refs.push((src.to_string(), png_p.to_string()));
                     }
-                    if !batch.is_empty() {
-                        summary.previews = batch;
+                    if !batch_refs.is_empty() {
+                        preview_batches.push(batch_refs);
                     }
                 }
             }
             _ => {}
+        }
+    }
+    for batch_refs in preview_batches.into_iter().rev() {
+        let mut batch = Vec::with_capacity(batch_refs.len());
+        for (src, png_p) in batch_refs {
+            if let Some(bytes) = read_bounded_preview_png(Path::new(&png_p)) {
+                let b64 = BASE64.encode(bytes);
+                batch.push(PreviewImageDto {
+                    file_path: src,
+                    png_path: png_p,
+                    data_url: format!("data:image/png;base64,{b64}"),
+                });
+            }
+        }
+        if !batch.is_empty() {
+            summary.previews = batch;
+            break;
         }
     }
     summary
