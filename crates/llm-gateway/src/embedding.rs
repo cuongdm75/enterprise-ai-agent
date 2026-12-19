@@ -119,10 +119,11 @@ pub(crate) fn estimate_prompt_tokens(inputs: &[String]) -> u64 {
         .sum()
 }
 
-fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001b3;
-    let mut hash = FNV_OFFSET ^ seed;
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x00000100000001b3;
+
+#[inline]
+fn fnv1a_64_step(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV_PRIME);
@@ -130,14 +131,24 @@ fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+#[inline]
+fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
+    fnv1a_64_step(FNV_OFFSET ^ seed, bytes)
+}
+
+#[inline]
+fn add_hashed_feature_hash(vec: &mut [f32], h: u64, weight: f32) {
+    let idx = (h as usize) % vec.len();
+    let sign = if ((h >> 32) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+    vec[idx] += sign * weight;
+}
+
+#[inline]
 fn add_hashed_feature(vec: &mut [f32], seed: u64, feature: &[u8], weight: f32) {
     if vec.is_empty() || feature.is_empty() {
         return;
     }
-    let h = fnv1a_64(seed, feature);
-    let idx = (h as usize) % vec.len();
-    let sign = if ((h >> 32) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-    vec[idx] += sign * weight;
+    add_hashed_feature_hash(vec, fnv1a_64(seed, feature), weight);
 }
 
 /// Deterministic, zero-network 384-dim feature-hash/n-gram embedder with
@@ -208,23 +219,22 @@ impl LocalFallbackEmbedder {
             // 2. Character trigrams on folded tokens for morphological & typo resilience
             let bytes = token.as_bytes();
             if bytes.len() >= 2 {
-                let mut padded = Vec::with_capacity(bytes.len() + 2);
-                padded.push(b'^');
-                padded.extend_from_slice(bytes);
-                padded.push(b'$');
-                for trigram in padded.windows(3) {
+                let first = [b'^', bytes[0], bytes[1]];
+                add_hashed_feature(&mut vec, 0x22, &first, 0.55);
+                for trigram in bytes.windows(3) {
                     add_hashed_feature(&mut vec, 0x22, trigram, 0.55);
                 }
+                let last = [bytes[bytes.len() - 2], bytes[bytes.len() - 1], b'$'];
+                add_hashed_feature(&mut vec, 0x22, &last, 0.55);
             }
         }
 
-        // 3. Folded word bigrams (phrase order signal)
+        // 3. Folded word bigrams (phrase order signal) — streamed FNV-1a with zero heap alloc
         for pair in tokens.windows(2) {
-            let mut bigram = Vec::with_capacity(pair[0].len() + pair[1].len() + 1);
-            bigram.extend_from_slice(pair[0].as_bytes());
-            bigram.push(b' ');
-            bigram.extend_from_slice(pair[1].as_bytes());
-            add_hashed_feature(&mut vec, 0x33, &bigram, 1.5);
+            let mut h = fnv1a_64_step(FNV_OFFSET ^ 0x33, pair[0].as_bytes());
+            h = fnv1a_64_step(h, b" ");
+            h = fnv1a_64_step(h, pair[1].as_bytes());
+            add_hashed_feature_hash(&mut vec, h, 1.5);
         }
 
         // 4. Lightweight original lowercase UTF-8 token signal to preserve slight diacritic nuance
@@ -399,7 +409,7 @@ impl EmbeddingService {
         }
 
         match self.mode {
-            EmbeddingMode::LocalOnly => self.run_local(req, false),
+            EmbeddingMode::LocalOnly => self.run_local(req, false).await,
             EmbeddingMode::ApiOnly => {
                 let gw = self.gateway.as_ref().ok_or_else(|| {
                     GatewayError::InvalidConfig(
@@ -422,7 +432,7 @@ impl EmbeddingService {
                         }
                     }
                 }
-                self.run_local(req, true)
+                self.run_local(req, true).await
             }
         }
     }
@@ -443,13 +453,23 @@ impl EmbeddingService {
         })
     }
 
-    fn run_local(
+    async fn run_local(
         &self,
         req: EmbeddingRequest,
         fallback_used: bool,
     ) -> GatewayResult<EmbeddingResponse> {
         let started = Instant::now();
-        let resp = self.local.embed_batch(req)?;
+        let total_bytes: usize = req.inputs.iter().map(String::len).sum();
+        let resp = if req.inputs.len() > 4 || total_bytes > 4_096 {
+            let local = self.local.clone();
+            tokio::task::spawn_blocking(move || local.embed_batch(req))
+                .await
+                .map_err(|e| {
+                    GatewayError::InvalidConfig(format!("local embedding worker failed: {e}"))
+                })??
+        } else {
+            self.local.embed_batch(req)?
+        };
         let latency_ms = started.elapsed().as_millis() as u64;
 
         if let Some(ledger) = &self.ledger {

@@ -31,7 +31,9 @@ pub struct OpenAiGatewayProvider {
     kind: ProviderKind,
     client: &'static reqwest::Client,
     timeout: Duration,
-    base_url: String,
+    chat_url: String,
+    embeddings_url: String,
+    supports_stream_options: bool,
     model: String,
     max_output_tokens: Option<u64>,
     base_headers: HeaderMap,
@@ -70,13 +72,27 @@ impl OpenAiGatewayProvider {
         }
         apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
 
+        let (chat_url, embeddings_url) = if base_url.ends_with("/v1") {
+            (
+                format!("{base_url}/chat/completions"),
+                format!("{base_url}/embeddings"),
+            )
+        } else {
+            (
+                format!("{base_url}/v1/chat/completions"),
+                format!("{base_url}/v1/embeddings"),
+            )
+        };
+        let supports_stream_opts = supports_stream_options(&base_url);
         let client = shared_http_client_for_url(&base_url);
         Ok(Self {
             id: cfg.id,
             kind: cfg.kind,
             client,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
-            base_url,
+            chat_url,
+            embeddings_url,
+            supports_stream_options: supports_stream_opts,
             model,
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
             base_headers,
@@ -85,29 +101,17 @@ impl OpenAiGatewayProvider {
         })
     }
 
-    fn endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/v1") {
-            format!("{}/chat/completions", self.base_url)
-        } else {
-            format!("{}/v1/chat/completions", self.base_url)
-        }
-    }
-
     pub fn embeddings_endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/v1") {
-            format!("{}/embeddings", self.base_url)
-        } else {
-            format!("{}/v1/embeddings", self.base_url)
-        }
+        self.embeddings_url.clone()
     }
 
-    fn build_headers(&self) -> GatewayResult<HeaderMap> {
+    fn headers(&self) -> GatewayResult<&HeaderMap> {
         if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-        Ok(self.base_headers.clone())
+        Ok(&self.base_headers)
     }
 }
 
@@ -137,7 +141,7 @@ impl GatewayBackend for OpenAiGatewayProvider {
         req: ChatRequest,
         opts: &GatewayRequestOptions,
     ) -> GatewayResult<NormalizedChatResponse> {
-        let headers = self.build_headers()?;
+        let headers = self.headers()?;
         let model = resolve_effective_model(&self.model, opts);
         let max_tokens = Some(resolve_effective_max_output_tokens(
             self.max_output_tokens,
@@ -153,12 +157,11 @@ impl GatewayBackend for OpenAiGatewayProvider {
             false,
         );
         let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-        let url = self.endpoint_url();
         let resp = send_request_with_retry(
             self.client,
             &self.id,
-            &url,
-            &headers,
+            &self.chat_url,
+            headers,
             &body_bytes,
             Some(self.timeout),
             &self.retry,
@@ -174,7 +177,7 @@ impl GatewayBackend for OpenAiGatewayProvider {
         opts: &GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<NormalizedChatResponse> {
-        let headers = self.build_headers()?;
+        let headers = self.headers()?;
         let model = resolve_effective_model(&self.model, opts);
         let max_tokens = Some(resolve_effective_max_output_tokens(
             self.max_output_tokens,
@@ -189,20 +192,19 @@ impl GatewayBackend for OpenAiGatewayProvider {
             opts.temperature,
             true,
         );
-        let sent_stream_options = supports_stream_options(&self.base_url);
+        let sent_stream_options = self.supports_stream_options;
         if !sent_stream_options
             && let Some(obj) = payload.as_object_mut()
         {
             obj.remove("stream_options");
         }
         let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-        let url = self.endpoint_url();
         let stream_timeout = streaming_request_timeout(self.timeout);
         let resp = match send_request_with_retry(
             self.client,
             &self.id,
-            &url,
-            &headers,
+            &self.chat_url,
+            headers,
             &body_bytes,
             stream_timeout,
             &self.retry,
@@ -224,8 +226,8 @@ impl GatewayBackend for OpenAiGatewayProvider {
                 send_request_with_retry(
                     self.client,
                     &self.id,
-                    &url,
-                    &headers,
+                    &self.chat_url,
+                    headers,
                     &retry_bytes,
                     stream_timeout,
                     &self.retry,
@@ -252,8 +254,8 @@ impl GatewayBackend for OpenAiGatewayProvider {
             });
         }
 
-        let headers = Arc::new(self.build_headers()?);
-        let url: Arc<str> = Arc::from(self.embeddings_endpoint_url());
+        let headers = Arc::new(self.headers()?.clone());
+        let url: Arc<str> = Arc::from(self.embeddings_url.as_str());
         let provider_id: Arc<str> = Arc::from(self.id.as_str());
         let model_owned: Arc<str> = Arc::from(model);
         let client = self.client;
@@ -423,13 +425,11 @@ pub(crate) async fn consume_openai_stream_response(
     let mut state = OpenAiStreamState::new(fallback_model);
 
     while let Some(chunk) = resp.chunk().await? {
-        for event in parser.push_bytes(&chunk) {
-            state.process_sse_data(&event.data, on_event.as_ref())?;
-        }
+        parser.push_bytes_with(&chunk, |event| {
+            state.process_sse_data(&event.data, on_event.as_ref())
+        })?;
     }
-    for event in parser.finish() {
-        state.process_sse_data(&event.data, on_event.as_ref())?;
-    }
+    parser.finish_with(|event| state.process_sse_data(&event.data, on_event.as_ref()))?;
 
     Ok(state.finalize(on_event.as_ref()))
 }
@@ -488,8 +488,7 @@ fn compute_openai_prompt_cache_key(
         hasher.update(t.description.as_bytes());
         hasher.update(b"\x1e");
         if !t.input_schema.is_null() {
-            let s = t.input_schema.to_string();
-            hasher.update(s.as_bytes());
+            let _ = serde_json::to_writer(&mut hasher, &t.input_schema);
         }
         hasher.update(b"\x1f");
     }

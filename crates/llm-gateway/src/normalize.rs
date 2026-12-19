@@ -51,12 +51,9 @@ pub fn strip_code_fences(raw: &str) -> &str {
 
 pub fn strip_trailing_commas(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
     let mut in_str = false;
     let mut escape = false;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
+    for (byte_idx, c) in input.char_indices() {
         if in_str {
             out.push(c);
             if escape {
@@ -66,27 +63,20 @@ pub fn strip_trailing_commas(input: &str) -> String {
             } else if c == '"' {
                 in_str = false;
             }
-            i += 1;
             continue;
         }
         if c == '"' {
             in_str = true;
             out.push(c);
-            i += 1;
             continue;
         }
         if c == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < chars.len() && matches!(chars[j], '}' | ']') {
-                i += 1;
+            let rest = input[byte_idx + 1..].trim_start();
+            if matches!(rest.as_bytes().first(), Some(b'}' | b']')) {
                 continue;
             }
         }
         out.push(c);
-        i += 1;
     }
     out
 }
@@ -143,9 +133,11 @@ pub fn extract_inline_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
             break;
         };
         let inner = strip_code_fences(content[inner_start..inner_start + rel_end].trim());
-        let repaired = strip_trailing_commas(inner);
         let parsed_opt = serde_json::from_str::<Value>(inner)
-            .or_else(|_| serde_json::from_str::<Value>(&repaired))
+            .or_else(|_| {
+                let repaired = strip_trailing_commas(inner);
+                serde_json::from_str::<Value>(&repaired)
+            })
             .ok();
         if let Some(v) = parsed_opt {
             let fn_obj = v.get("function").unwrap_or(&v);
@@ -194,8 +186,20 @@ impl SseParser {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
+        let _ = self.push_bytes_with(bytes, |ev| {
+            events.push(ev);
+            Ok::<(), std::convert::Infallible>(())
+        });
+        events
+    }
+
+    pub fn push_bytes_with<E>(
+        &mut self,
+        bytes: &[u8],
+        mut on_event: impl FnMut(SseEvent) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.buffer.extend_from_slice(bytes);
         let mut consumed = 0usize;
 
         while let Some(rel_nl) = self.buffer[consumed..].iter().position(|&b| b == b'\n') {
@@ -203,50 +207,73 @@ impl SseParser {
             let raw_line = &self.buffer[consumed..line_end];
             let line_no_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             let line = String::from_utf8_lossy(line_no_cr);
-            Self::process_line_fields(
+            consumed = line_end + 1;
+            if let Some(ev) = Self::process_line_fields(
                 &mut self.current_event,
                 &mut self.data_lines,
                 &line,
-                &mut events,
-            );
-            consumed = line_end + 1;
+            ) && let Err(err) = on_event(ev)
+            {
+                if consumed == self.buffer.len() {
+                    self.buffer.clear();
+                } else {
+                    self.buffer.drain(..consumed);
+                }
+                return Err(err);
+            }
         }
 
         if consumed > 0 {
-            self.buffer.drain(..consumed);
+            if consumed == self.buffer.len() {
+                self.buffer.clear();
+            } else {
+                self.buffer.drain(..consumed);
+            }
         }
-        events
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
+        let _ = self.finish_with(|ev| {
+            events.push(ev);
+            Ok::<(), std::convert::Infallible>(())
+        });
+        events
+    }
+
+    pub fn finish_with<E>(
+        &mut self,
+        mut on_event: impl FnMut(SseEvent) -> Result<(), E>,
+    ) -> Result<(), E> {
         if !self.buffer.is_empty() {
             let raw = std::mem::take(&mut self.buffer);
             let line_no_cr = raw.strip_suffix(b"\r").unwrap_or(&raw);
             let line = String::from_utf8_lossy(line_no_cr);
-            Self::process_line_fields(
+            if let Some(ev) = Self::process_line_fields(
                 &mut self.current_event,
                 &mut self.data_lines,
                 &line,
-                &mut events,
-            );
+            ) {
+                on_event(ev)?;
+            }
         }
-        Self::flush_event_fields(&mut self.current_event, &mut self.data_lines, &mut events);
-        events
+        if let Some(ev) = Self::flush_event_fields(&mut self.current_event, &mut self.data_lines) {
+            on_event(ev)?;
+        }
+        Ok(())
     }
 
     fn process_line_fields(
         current_event: &mut Option<String>,
         data_lines: &mut Vec<String>,
         line: &str,
-        events: &mut Vec<SseEvent>,
-    ) {
+    ) -> Option<SseEvent> {
         if line.is_empty() {
-            Self::flush_event_fields(current_event, data_lines, events);
-            return;
+            return Self::flush_event_fields(current_event, data_lines);
         }
         if line.starts_with(':') {
-            return;
+            return None;
         }
         let (field, value) = match line.split_once(':') {
             Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
@@ -261,20 +288,26 @@ impl SseParser {
             }
             _ => {}
         }
+        None
     }
 
     fn flush_event_fields(
         current_event: &mut Option<String>,
         data_lines: &mut Vec<String>,
-        events: &mut Vec<SseEvent>,
-    ) {
+    ) -> Option<SseEvent> {
         if data_lines.is_empty() {
             *current_event = None;
-            return;
+            return None;
         }
-        let data = std::mem::take(data_lines).join("\n");
+        let data = if data_lines.len() == 1 {
+            data_lines.pop().unwrap_or_default()
+        } else {
+            let joined = data_lines.join("\n");
+            data_lines.clear();
+            joined
+        };
         let event = current_event.take();
-        events.push(SseEvent { event, data });
+        Some(SseEvent { event, data })
     }
 }
 
@@ -289,39 +322,75 @@ impl NdjsonParser {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buffer.extend_from_slice(bytes);
         let mut lines = Vec::new();
+        let _ = self.push_bytes_with(bytes, |line| {
+            lines.push(line.to_string());
+            Ok::<(), std::convert::Infallible>(())
+        });
+        lines
+    }
+
+    pub fn push_bytes_with<E>(
+        &mut self,
+        bytes: &[u8],
+        mut on_line: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.buffer.extend_from_slice(bytes);
         let mut consumed = 0usize;
 
         while let Some(rel_nl) = self.buffer[consumed..].iter().position(|&b| b == b'\n') {
             let line_end = consumed + rel_nl;
             let raw_line = &self.buffer[consumed..line_end];
             let line_no_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            let line = String::from_utf8_lossy(line_no_cr).trim().to_string();
-            if !line.is_empty() {
-                lines.push(line);
-            }
+            let line = String::from_utf8_lossy(line_no_cr);
+            let trimmed = line.trim();
             consumed = line_end + 1;
+            if !trimmed.is_empty()
+                && let Err(err) = on_line(trimmed)
+            {
+                if consumed == self.buffer.len() {
+                    self.buffer.clear();
+                } else {
+                    self.buffer.drain(..consumed);
+                }
+                return Err(err);
+            }
         }
 
         if consumed > 0 {
-            self.buffer.drain(..consumed);
+            if consumed == self.buffer.len() {
+                self.buffer.clear();
+            } else {
+                self.buffer.drain(..consumed);
+            }
         }
-        lines
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let _ = self.finish_with(|line| {
+            lines.push(line.to_string());
+            Ok::<(), std::convert::Infallible>(())
+        });
+        lines
+    }
+
+    pub fn finish_with<E>(
+        &mut self,
+        mut on_line: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.buffer.is_empty() {
-            return Vec::new();
+            return Ok(());
         }
         let raw = std::mem::take(&mut self.buffer);
         let line_no_cr = raw.strip_suffix(b"\r").unwrap_or(&raw);
-        let line = String::from_utf8_lossy(line_no_cr).trim().to_string();
-        if line.is_empty() {
-            Vec::new()
-        } else {
-            vec![line]
+        let line = String::from_utf8_lossy(line_no_cr);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            on_line(trimmed)?;
         }
+        Ok(())
     }
 }
 

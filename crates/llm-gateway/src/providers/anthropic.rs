@@ -30,7 +30,7 @@ pub struct AnthropicProvider {
     client: &'static reqwest::Client,
     timeout: Duration,
     id: String,
-    base_url: String,
+    chat_url: String,
     model: String,
     max_output_tokens: Option<u64>,
     base_headers: HeaderMap,
@@ -42,15 +42,15 @@ impl AnthropicProvider {
     pub fn from_config(cfg: GatewayProviderConfig, retry: RetryPolicy) -> GatewayResult<Self> {
         let trimmed_base = cfg.base_url.trim().trim_end_matches('/');
         let base_url = if trimmed_base.is_empty() {
-            DEFAULT_ANTHROPIC_BASE_URL.to_string()
+            DEFAULT_ANTHROPIC_BASE_URL
         } else {
-            trimmed_base.to_string()
+            trimmed_base
         };
         let api_key = cfg
             .api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
-        let requires_api_key = !is_local_url(&base_url) && api_key.is_none();
+        let requires_api_key = !is_local_url(base_url) && api_key.is_none();
 
         let mut base_headers = HeaderMap::new();
         base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -66,12 +66,17 @@ impl AnthropicProvider {
         }
         apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
 
-        let client = shared_http_client_for_url(&base_url);
+        let chat_url = if base_url.ends_with("/v1") {
+            format!("{base_url}/messages")
+        } else {
+            format!("{base_url}/v1/messages")
+        };
+        let client = shared_http_client_for_url(base_url);
         Ok(Self {
             client,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             id: cfg.id,
-            base_url,
+            chat_url,
             model: cfg.model,
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
             base_headers,
@@ -81,20 +86,16 @@ impl AnthropicProvider {
     }
 
     pub fn endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/v1") {
-            format!("{}/messages", self.base_url)
-        } else {
-            format!("{}/v1/messages", self.base_url)
-        }
+        self.chat_url.clone()
     }
 
-    fn build_headers(&self) -> GatewayResult<HeaderMap> {
+    fn headers(&self) -> GatewayResult<&HeaderMap> {
         if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-        Ok(self.base_headers.clone())
+        Ok(&self.base_headers)
     }
 }
 
@@ -124,7 +125,7 @@ impl GatewayBackend for AnthropicProvider {
         req: ChatRequest,
         opts: &GatewayRequestOptions,
     ) -> GatewayResult<NormalizedChatResponse> {
-        let headers = self.build_headers()?;
+        let headers = self.headers()?;
         let effective_model = resolve_effective_model(&self.model, opts);
         let max_tokens = Some(resolve_effective_max_output_tokens(
             self.max_output_tokens,
@@ -140,12 +141,11 @@ impl GatewayBackend for AnthropicProvider {
             false,
         );
         let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-        let url = self.endpoint_url();
         let resp = send_request_with_retry(
             self.client,
             &self.id,
-            &url,
-            &headers,
+            &self.chat_url,
+            headers,
             &body_bytes,
             Some(self.timeout),
             &self.retry,
@@ -161,7 +161,7 @@ impl GatewayBackend for AnthropicProvider {
         opts: &GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<NormalizedChatResponse> {
-        let headers = self.build_headers()?;
+        let headers = self.headers()?;
         let effective_model = resolve_effective_model(&self.model, opts);
         let max_tokens = Some(resolve_effective_max_output_tokens(
             self.max_output_tokens,
@@ -177,12 +177,11 @@ impl GatewayBackend for AnthropicProvider {
             true,
         );
         let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-        let url = self.endpoint_url();
         let mut resp = send_request_with_retry(
             self.client,
             &self.id,
-            &url,
-            &headers,
+            &self.chat_url,
+            headers,
             &body_bytes,
             streaming_request_timeout(self.timeout),
             &self.retry,
@@ -208,13 +207,13 @@ impl GatewayBackend for AnthropicProvider {
         let mut acc = AnthropicStreamAccumulator::new(effective_model);
 
         while let Some(chunk) = resp.chunk().await? {
-            for ev in parser.push_bytes(&chunk) {
-                acc.process_event(&self.id, ev.event.as_deref(), &ev.data, on_event.as_ref())?;
-            }
+            parser.push_bytes_with(&chunk, |ev| {
+                acc.process_event(&self.id, ev.event.as_deref(), &ev.data, on_event.as_ref())
+            })?;
         }
-        for ev in parser.finish() {
-            acc.process_event(&self.id, ev.event.as_deref(), &ev.data, on_event.as_ref())?;
-        }
+        parser.finish_with(|ev| {
+            acc.process_event(&self.id, ev.event.as_deref(), &ev.data, on_event.as_ref())
+        })?;
 
         Ok(acc.finalize(on_event.as_ref()))
     }
@@ -540,6 +539,50 @@ pub fn parse_anthropic_response(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamEventRaw {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    message: Option<AnthropicStreamMessageStart>,
+    #[serde(default)]
+    content_block: Option<AnthropicRawBlock>,
+    #[serde(default)]
+    delta: Option<AnthropicStreamDeltaRaw>,
+    #[serde(default)]
+    usage: Option<AnthropicRawUsage>,
+    #[serde(default)]
+    error: Option<AnthropicStreamErrorRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamMessageStart {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    usage: Option<AnthropicRawUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamDeltaRaw {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    partial_json: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamErrorRaw {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
 enum AnthropicStreamBlock {
     Text,
     ToolUse {
@@ -585,55 +628,45 @@ impl AnthropicStreamAccumulator {
             return Ok(());
         }
 
-        let v: Value = serde_json::from_str(trimmed)?;
+        let ev: AnthropicStreamEventRaw = serde_json::from_str(trimmed)?;
         let kind = event_name
             .filter(|s| !s.is_empty())
-            .or_else(|| v.get("type").and_then(|t| t.as_str()))
+            .or(ev.kind.as_deref())
             .unwrap_or("");
 
         match kind {
             "message_start" => {
-                if let Some(msg) = v.get("message") {
-                    if let Some(m) = msg.get("model").and_then(|x| x.as_str())
+                if let Some(msg) = ev.message {
+                    if let Some(m) = msg.model
                         && !m.trim().is_empty()
                     {
-                        self.model = m.to_string();
+                        self.model = m;
                     }
-                    if let Some(u) = msg.get("usage") {
-                        self.merge_usage(u);
+                    if let Some(u) = msg.usage {
+                        self.merge_usage(&u);
                     }
                 }
             }
             "content_block_start" => {
-                let index = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                if let Some(cb) = v.get("content_block") {
-                    let cb_type = cb.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    match cb_type {
+                let index = ev.index.unwrap_or(0);
+                if let Some(cb) = ev.content_block {
+                    match cb.kind.as_str() {
                         "text" => {
                             self.blocks.insert(index, AnthropicStreamBlock::Text);
-                            if let Some(t) = cb.get("text").and_then(|x| x.as_str())
+                            if let Some(t) = cb.text
                                 && !t.is_empty()
                             {
-                                self.content.push_str(t);
+                                self.content.push_str(&t);
                                 if let Some(callback) = on_event {
-                                    callback(StreamEvent::TextDelta(t.to_string()));
+                                    callback(StreamEvent::TextDelta(t));
                                 }
                             }
                         }
                         "tool_use" => {
-                            let id = cb
-                                .get("id")
-                                .and_then(|x| x.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(str::to_string);
-                            let name = cb
-                                .get("name")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or_default()
-                                .to_string();
+                            let id = cb.id.filter(|s| !s.trim().is_empty());
+                            let name = cb.name.unwrap_or_default();
                             let initial_input = cb
-                                .get("input")
-                                .cloned()
+                                .input
                                 .filter(|val| val.as_object().is_some_and(|m| !m.is_empty()));
                             self.blocks.insert(
                                 index,
@@ -658,29 +691,26 @@ impl AnthropicStreamAccumulator {
                 }
             }
             "content_block_delta" => {
-                let index = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                if let Some(delta) = v.get("delta") {
-                    let delta_type = delta.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    match delta_type {
+                let index = ev.index.unwrap_or(0);
+                if let Some(delta) = ev.delta {
+                    match delta.kind.as_str() {
                         "text_delta" => {
-                            if let Some(t) = delta.get("text").and_then(|x| x.as_str())
+                            if let Some(t) = delta.text
                                 && !t.is_empty()
                             {
-                                self.content.push_str(t);
+                                self.content.push_str(&t);
                                 if let Some(callback) = on_event {
-                                    callback(StreamEvent::TextDelta(t.to_string()));
+                                    callback(StreamEvent::TextDelta(t));
                                 }
                             }
                         }
                         "input_json_delta" => {
-                            if let Some(partial) =
-                                delta.get("partial_json").and_then(|x| x.as_str())
-                            {
+                            if let Some(partial) = delta.partial_json {
                                 let block_id = match self.blocks.get_mut(&index) {
                                     Some(AnthropicStreamBlock::ToolUse {
                                         id, input_json, ..
                                     }) => {
-                                        input_json.push_str(partial);
+                                        input_json.push_str(&partial);
                                         id.clone()
                                     }
                                     _ => None,
@@ -690,7 +720,7 @@ impl AnthropicStreamAccumulator {
                                         index,
                                         id: block_id,
                                         name: None,
-                                        arguments_delta: partial.to_string(),
+                                        arguments_delta: partial,
                                     });
                                 }
                             }
@@ -701,13 +731,13 @@ impl AnthropicStreamAccumulator {
             }
             "content_block_stop" => {}
             "message_delta" => {
-                if let Some(delta) = v.get("delta")
-                    && let Some(sr) = delta.get("stop_reason").and_then(|x| x.as_str())
+                if let Some(delta) = ev.delta
+                    && let Some(sr) = delta.stop_reason
                 {
-                    self.finish_reason = Some(sr.to_string());
+                    self.finish_reason = Some(sr);
                 }
-                if let Some(u) = v.get("usage") {
-                    self.merge_usage(u);
+                if let Some(u) = ev.usage {
+                    self.merge_usage(&u);
                 }
                 if let Some(callback) = on_event {
                     callback(StreamEvent::Usage(self.usage));
@@ -727,10 +757,10 @@ impl AnthropicStreamAccumulator {
                 self.done_emitted = true;
             }
             "error" => {
-                let err_type = v
-                    .get("error")
-                    .and_then(|e| e.get("type"))
-                    .and_then(|t| t.as_str())
+                let err_type = ev
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.kind.as_deref())
                     .unwrap_or("");
                 let status = match err_type {
                     "rate_limit_error" => 429,
@@ -753,28 +783,18 @@ impl AnthropicStreamAccumulator {
         Ok(())
     }
 
-    fn merge_usage(&mut self, u: &Value) {
-        if let Some(v) = u.get("input_tokens").and_then(|x| x.as_u64())
-            && v > 0
-        {
-            self.usage.prompt_tokens = v;
+    fn merge_usage(&mut self, u: &AnthropicRawUsage) {
+        if u.input_tokens > 0 {
+            self.usage.prompt_tokens = u.input_tokens;
         }
-        if let Some(v) = u.get("output_tokens").and_then(|x| x.as_u64())
-            && v > 0
-        {
-            self.usage.completion_tokens = v;
+        if u.output_tokens > 0 {
+            self.usage.completion_tokens = u.output_tokens;
         }
-        if let Some(v) = u.get("cache_read_input_tokens").and_then(|x| x.as_u64())
-            && v > 0
-        {
-            self.usage.cache_read_tokens = v;
+        if u.cache_read_input_tokens > 0 {
+            self.usage.cache_read_tokens = u.cache_read_input_tokens;
         }
-        if let Some(v) = u
-            .get("cache_creation_input_tokens")
-            .and_then(|x| x.as_u64())
-            && v > 0
-        {
-            self.usage.cache_write_tokens = v;
+        if u.cache_creation_input_tokens > 0 {
+            self.usage.cache_write_tokens = u.cache_creation_input_tokens;
         }
     }
 

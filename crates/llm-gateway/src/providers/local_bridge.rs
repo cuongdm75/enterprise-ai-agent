@@ -54,7 +54,11 @@ pub struct LocalBridgeProvider {
     kind: ProviderKind,
     client: &'static reqwest::Client,
     timeout: Duration,
-    base_url: String,
+    ollama_chat_url: String,
+    openai_chat_url: String,
+    ollama_embed_url: String,
+    openai_embed_url: String,
+    supports_stream_options: bool,
     model: String,
     max_output_tokens: Option<u64>,
     base_headers: HeaderMap,
@@ -65,7 +69,7 @@ pub struct LocalBridgeProvider {
 
 impl LocalBridgeProvider {
     pub fn from_config(cfg: GatewayProviderConfig, retry: RetryPolicy) -> GatewayResult<Self> {
-        let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+        let base_url = cfg.base_url.trim().trim_end_matches('/');
         if base_url.is_empty() {
             return Err(GatewayError::InvalidConfig(format!(
                 "provider `{}` has empty base_url",
@@ -87,7 +91,7 @@ impl LocalBridgeProvider {
             LocalBridgeProtocol::OllamaNative
         };
         let api_key = cfg.api_key.filter(|k| !k.trim().is_empty());
-        let requires_api_key = !is_local_url(&base_url) && api_key.is_none();
+        let requires_api_key = !is_local_url(base_url) && api_key.is_none();
         let mut base_headers = HeaderMap::new();
         base_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(ref key) = api_key {
@@ -101,13 +105,37 @@ impl LocalBridgeProvider {
         }
         apply_extra_headers(&mut base_headers, &cfg.extra_headers)?;
 
-        let client = shared_http_client_for_url(&base_url);
+        let (ollama_chat_url, ollama_embed_url) = if base_url.ends_with("/api") {
+            (format!("{base_url}/chat"), format!("{base_url}/embed"))
+        } else {
+            (
+                format!("{base_url}/api/chat"),
+                format!("{base_url}/api/embed"),
+            )
+        };
+        let (openai_chat_url, openai_embed_url) = if base_url.ends_with("/v1") {
+            (
+                format!("{base_url}/chat/completions"),
+                format!("{base_url}/embeddings"),
+            )
+        } else {
+            (
+                format!("{base_url}/v1/chat/completions"),
+                format!("{base_url}/v1/embeddings"),
+            )
+        };
+        let supports_stream_opts = supports_stream_options(base_url);
+        let client = shared_http_client_for_url(base_url);
         Ok(Self {
             id: cfg.id,
             kind: cfg.kind,
             client,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
-            base_url,
+            ollama_chat_url,
+            openai_chat_url,
+            ollama_embed_url,
+            openai_embed_url,
+            supports_stream_options: supports_stream_opts,
             model,
             max_output_tokens: cfg.max_output_tokens.filter(|&n| n > 0),
             base_headers,
@@ -126,7 +154,11 @@ impl LocalBridgeProvider {
             kind: ProviderKind::LocalBridge,
             client: shared_http_client_for_url("http://127.0.0.1:0"),
             timeout: Duration::from_secs(120),
-            base_url: "http://127.0.0.1:0".to_string(),
+            ollama_chat_url: "http://127.0.0.1:0/api/chat".to_string(),
+            openai_chat_url: "http://127.0.0.1:0/v1/chat/completions".to_string(),
+            ollama_embed_url: "http://127.0.0.1:0/api/embed".to_string(),
+            openai_embed_url: "http://127.0.0.1:0/v1/embeddings".to_string(),
+            supports_stream_options: true,
             model,
             max_output_tokens: None,
             base_headers,
@@ -141,45 +173,13 @@ impl LocalBridgeProvider {
         self
     }
 
-    fn ollama_endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/api") {
-            format!("{}/chat", self.base_url)
-        } else {
-            format!("{}/api/chat", self.base_url)
-        }
-    }
-
-    fn openai_endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/v1") {
-            format!("{}/chat/completions", self.base_url)
-        } else {
-            format!("{}/v1/chat/completions", self.base_url)
-        }
-    }
-
-    fn ollama_embed_endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/api") {
-            format!("{}/embed", self.base_url)
-        } else {
-            format!("{}/api/embed", self.base_url)
-        }
-    }
-
-    fn openai_embed_endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/v1") {
-            format!("{}/embeddings", self.base_url)
-        } else {
-            format!("{}/v1/embeddings", self.base_url)
-        }
-    }
-
-    fn build_headers(&self) -> GatewayResult<HeaderMap> {
+    fn headers(&self) -> GatewayResult<&HeaderMap> {
         if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-        Ok(self.base_headers.clone())
+        Ok(&self.base_headers)
     }
 }
 
@@ -238,7 +238,7 @@ impl GatewayBackend for LocalBridgeProvider {
                 })
             }
             LocalBridgeProtocol::OpenAiCompatible => {
-                let headers = self.build_headers()?;
+                let headers = self.headers()?;
                 let payload = build_openai_payload(
                     model,
                     &req.messages,
@@ -248,12 +248,11 @@ impl GatewayBackend for LocalBridgeProvider {
                     false,
                 );
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-                let url = self.openai_endpoint_url();
                 let resp = send_request_with_retry(
                     self.client,
                     &self.id,
-                    &url,
-                    &headers,
+                    &self.openai_chat_url,
+                    headers,
                     &body_bytes,
                     Some(self.timeout),
                     &self.retry,
@@ -263,17 +262,16 @@ impl GatewayBackend for LocalBridgeProvider {
                 parse_openai_response(&raw, model)
             }
             LocalBridgeProtocol::OllamaNative => {
-                let headers = self.build_headers()?;
+                let headers = self.headers()?;
                 let mut payload =
                     build_ollama_payload_with_options(model, &req.messages, &req.tools, max_tokens);
                 apply_ollama_temperature(&mut payload, opts.temperature);
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-                let url = self.ollama_endpoint_url();
                 let resp = send_request_with_retry(
                     self.client,
                     &self.id,
-                    &url,
-                    &headers,
+                    &self.ollama_chat_url,
+                    headers,
                     &body_bytes,
                     Some(self.timeout),
                     &self.retry,
@@ -336,7 +334,7 @@ impl GatewayBackend for LocalBridgeProvider {
                 Ok(norm)
             }
             LocalBridgeProtocol::OpenAiCompatible => {
-                let headers = self.build_headers()?;
+                let headers = self.headers()?;
                 let mut payload = build_openai_payload(
                     model,
                     &req.messages,
@@ -345,18 +343,17 @@ impl GatewayBackend for LocalBridgeProvider {
                     opts.temperature,
                     true,
                 );
-                if !supports_stream_options(&self.base_url)
+                if !self.supports_stream_options
                     && let Some(obj) = payload.as_object_mut()
                 {
                     obj.remove("stream_options");
                 }
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-                let url = self.openai_endpoint_url();
                 let resp = send_request_with_retry(
                     self.client,
                     &self.id,
-                    &url,
-                    &headers,
+                    &self.openai_chat_url,
+                    headers,
                     &body_bytes,
                     streaming_request_timeout(self.timeout),
                     &self.retry,
@@ -365,18 +362,17 @@ impl GatewayBackend for LocalBridgeProvider {
                 consume_openai_stream_response(resp, model, on_event).await
             }
             LocalBridgeProtocol::OllamaNative => {
-                let headers = self.build_headers()?;
+                let headers = self.headers()?;
                 let mut payload =
                     build_ollama_payload_with_options(model, &req.messages, &req.tools, max_tokens);
                 payload["stream"] = Value::Bool(true);
                 apply_ollama_temperature(&mut payload, opts.temperature);
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
-                let url = self.ollama_endpoint_url();
                 let mut resp = send_request_with_retry(
                     self.client,
                     &self.id,
-                    &url,
-                    &headers,
+                    &self.ollama_chat_url,
+                    headers,
                     &body_bytes,
                     streaming_request_timeout(self.timeout),
                     &self.retry,
@@ -400,13 +396,11 @@ impl GatewayBackend for LocalBridgeProvider {
                 let mut state = OllamaNdjsonState::new(model);
 
                 while let Some(chunk) = resp.chunk().await? {
-                    for line in parser.push_bytes(&chunk) {
-                        state.process_line(&line, on_event.as_ref())?;
-                    }
+                    parser.push_bytes_with(&chunk, |line| {
+                        state.process_line(line, on_event.as_ref())
+                    })?;
                 }
-                for line in parser.finish() {
-                    state.process_line(&line, on_event.as_ref())?;
-                }
+                parser.finish_with(|line| state.process_line(line, on_event.as_ref()))?;
                 Ok(state.finalize(on_event.as_ref()))
             }
         }
@@ -434,11 +428,11 @@ impl GatewayBackend for LocalBridgeProvider {
             }),
             LocalBridgeProtocol::OpenAiCompatible | LocalBridgeProtocol::OllamaNative => {
                 let is_openai = matches!(self.protocol, LocalBridgeProtocol::OpenAiCompatible);
-                let headers = Arc::new(self.build_headers()?);
+                let headers = Arc::new(self.headers()?.clone());
                 let url: Arc<str> = Arc::from(if is_openai {
-                    self.openai_embed_endpoint_url()
+                    self.openai_embed_url.as_str()
                 } else {
-                    self.ollama_embed_endpoint_url()
+                    self.ollama_embed_url.as_str()
                 });
                 let provider_id: Arc<str> = Arc::from(self.id.as_str());
                 let model_owned: Arc<str> = Arc::from(model);
