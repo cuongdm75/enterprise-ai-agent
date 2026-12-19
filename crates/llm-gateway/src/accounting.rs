@@ -281,7 +281,7 @@ impl PricingCatalog {
         usage: &UsageStats,
     ) -> f64 {
         let pricing = pricing_override.unwrap_or_else(|| self.lookup(model));
-        let cw_override = if pricing_override.is_some() {
+        let cw_override = if pricing_override.is_some() || usage.cache_write_tokens == 0 {
             None
         } else {
             self.lookup_cache_write_per_million_usd(model)

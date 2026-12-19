@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use agent_llm::ChatRequest;
@@ -12,8 +12,7 @@ use serde_json::{Value, json};
 use crate::embedding::{DEFAULT_EMBEDDING_BATCH_SIZE, estimate_prompt_tokens, l2_normalize};
 use crate::normalize::{
     DEFAULT_MAX_OUTPUT_TOKENS, MAX_REQUEST_PAYLOAD_BYTES, SseParser, check_payload_size_bytes,
-    compact_json_schema, detect_image_media_type, extract_inline_tool_calls, is_local_url,
-    normalize_tool_arguments,
+    detect_image_media_type, extract_inline_tool_calls, is_local_url, normalize_tool_arguments,
 };
 use crate::providers::{
     DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
@@ -105,13 +104,13 @@ impl GeminiProvider {
         }
     }
 
-    fn build_headers(&self) -> GatewayResult<HeaderMap> {
+    fn headers(&self) -> GatewayResult<&HeaderMap> {
         if self.requires_api_key {
             return Err(GatewayError::MissingApiKey {
                 provider: self.id.clone(),
             });
         }
-        Ok(self.base_headers.clone())
+        Ok(&self.base_headers)
     }
 }
 
@@ -141,7 +140,7 @@ impl GatewayBackend for GeminiProvider {
         req: ChatRequest,
         opts: &GatewayRequestOptions,
     ) -> GatewayResult<NormalizedChatResponse> {
-        let headers = self.build_headers()?;
+        let headers = self.headers()?;
         let effective_model = resolve_effective_model(&self.model, opts);
         let max_tokens = Some(resolve_effective_max_output_tokens(
             self.max_output_tokens,
@@ -156,7 +155,7 @@ impl GatewayBackend for GeminiProvider {
             self.client,
             &self.id,
             &url,
-            &headers,
+            headers,
             &body_bytes,
             Some(self.timeout),
             &self.retry,
@@ -172,7 +171,7 @@ impl GatewayBackend for GeminiProvider {
         opts: &GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<NormalizedChatResponse> {
-        let headers = self.build_headers()?;
+        let headers = self.headers()?;
         let effective_model = resolve_effective_model(&self.model, opts);
         let max_tokens = Some(resolve_effective_max_output_tokens(
             self.max_output_tokens,
@@ -187,7 +186,7 @@ impl GatewayBackend for GeminiProvider {
             self.client,
             &self.id,
             &url,
-            &headers,
+            headers,
             &body_bytes,
             streaming_request_timeout(self.timeout),
             &self.retry,
@@ -213,13 +212,11 @@ impl GatewayBackend for GeminiProvider {
         let mut acc = GeminiStreamAccumulator::new(effective_model);
 
         while let Some(chunk) = resp.chunk().await? {
-            for ev in parser.push_bytes(&chunk) {
-                acc.process_event(&ev.data, on_event.as_ref())?;
-            }
+            parser.push_bytes_with(&chunk, |ev| {
+                acc.process_event(&ev.data, on_event.as_ref())
+            })?;
         }
-        for ev in parser.finish() {
-            acc.process_event(&ev.data, on_event.as_ref())?;
-        }
+        parser.finish_with(|ev| acc.process_event(&ev.data, on_event.as_ref()))?;
 
         Ok(acc.finalize(on_event.as_ref()))
     }
@@ -239,7 +236,7 @@ impl GatewayBackend for GeminiProvider {
             });
         }
 
-        let headers = Arc::new(self.build_headers()?);
+        let headers = Arc::new(self.headers()?.clone());
         let url: Arc<str> = Arc::from(self.batch_embed_endpoint_url(model));
         let provider_id: Arc<str> = Arc::from(self.id.as_str());
         let model_owned: Arc<str> = Arc::from(model);
@@ -386,10 +383,16 @@ pub fn parse_gemini_batch_embed_response(
 
 const MAX_THOUGHT_SIGNATURES: usize = 512;
 
-static THOUGHT_SIGNATURE_CACHE: OnceLock<StdMutex<VecDeque<(String, String)>>> = OnceLock::new();
+#[derive(Default)]
+struct ThoughtSignatureCache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
 
-fn thought_sig_cache() -> &'static StdMutex<VecDeque<(String, String)>> {
-    THOUGHT_SIGNATURE_CACHE.get_or_init(|| StdMutex::new(VecDeque::new()))
+static THOUGHT_SIGNATURE_CACHE: OnceLock<RwLock<ThoughtSignatureCache>> = OnceLock::new();
+
+fn thought_sig_cache() -> &'static RwLock<ThoughtSignatureCache> {
+    THOUGHT_SIGNATURE_CACHE.get_or_init(|| RwLock::new(ThoughtSignatureCache::default()))
 }
 
 fn record_thought_signature(call_id: &str, fn_name: &str, signature: &str) {
@@ -398,22 +401,30 @@ fn record_thought_signature(call_id: &str, fn_name: &str, signature: &str) {
         return;
     }
     let key = format!("{call_id}\x1f{fn_name}");
-    if let Ok(mut guard) = thought_sig_cache().lock() {
-        if guard.len() >= MAX_THOUGHT_SIGNATURES {
-            guard.pop_front();
+    if let Ok(mut guard) = thought_sig_cache().write() {
+        if let Some(existing) = guard.map.get_mut(&key) {
+            existing.clear();
+            existing.push_str(sig);
+            return;
         }
-        guard.push_back((key, sig.to_string()));
+        if guard.order.len() >= MAX_THOUGHT_SIGNATURES
+            && let Some(oldest) = guard.order.pop_front()
+        {
+            guard.map.remove(&oldest);
+        }
+        guard.order.push_back(key.clone());
+        guard.map.insert(key, sig.to_string());
     }
 }
 
 fn lookup_thought_signature(call_id: Option<&str>, fn_name: &str) -> Option<String> {
     let id = call_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let guard = thought_sig_cache().read().ok()?;
+    if guard.map.is_empty() {
+        return None;
+    }
     let key = format!("{id}\x1f{fn_name}");
-    let guard = thought_sig_cache().lock().ok()?;
-    guard
-        .iter()
-        .rev()
-        .find_map(|(k, v)| (k == &key).then(|| v.clone()))
+    guard.map.get(&key).cloned()
 }
 
 fn guess_image_mime_from_url(url: &str) -> &'static str {
@@ -434,23 +445,24 @@ fn guess_image_mime_from_url(url: &str) -> &'static str {
 }
 
 pub fn sanitize_gemini_schema(value: &Value) -> Value {
-    let compacted = compact_json_schema(value);
-    let mut defs = HashMap::new();
-    if let Value::Object(map) = &compacted {
+    let mut defs: HashMap<&str, &Value> = HashMap::new();
+    if let Value::Object(map) = value {
         for def_key in ["$defs", "definitions"] {
             if let Some(Value::Object(def_map)) = map.get(def_key) {
                 for (name, schema) in def_map {
-                    defs.insert(name.clone(), schema.clone());
+                    if !schema.is_null() {
+                        defs.insert(name.as_str(), schema);
+                    }
                 }
             }
         }
     }
-    strip_gemini_rejected_keys(&compacted, &defs, 0)
+    strip_gemini_rejected_keys(value, &defs, 0)
 }
 
 fn strip_gemini_rejected_keys(
     value: &Value,
-    defs: &HashMap<String, Value>,
+    defs: &HashMap<&str, &Value>,
     depth: usize,
 ) -> Value {
     match value {
@@ -489,6 +501,8 @@ fn strip_gemini_rejected_keys(
                         if let Some(obj) = resolved.as_object_mut() {
                             obj.insert("nullable".to_string(), Value::Bool(true));
                             if let Some(desc) = map.get("description")
+                                && !desc.is_null()
+                                && !desc.as_str().is_some_and(|s| s.trim().is_empty())
                                 && !obj.contains_key("description")
                             {
                                 obj.insert("description".to_string(), desc.clone());
@@ -501,6 +515,9 @@ fn strip_gemini_rejected_keys(
 
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
+                if v.is_null() {
+                    continue;
+                }
                 if matches!(
                     k.as_str(),
                     "$schema"
@@ -532,6 +549,12 @@ fn strip_gemini_rejected_keys(
                         | "writeOnly"
                         | "deprecated"
                 ) {
+                    continue;
+                }
+                if k == "description" && v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                    continue;
+                }
+                if k == "required" && v.as_array().is_some_and(|arr| arr.is_empty()) {
                     continue;
                 }
                 if k == "const" {

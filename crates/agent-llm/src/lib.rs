@@ -379,7 +379,11 @@ async fn stream_response_lines(
             consumed = line_end + 1;
         }
         if consumed > 0 {
-            line_buf.drain(..consumed);
+            if consumed == line_buf.len() {
+                line_buf.clear();
+            } else {
+                line_buf.drain(..consumed);
+            }
         }
     }
     if !line_buf.is_empty() {
@@ -415,7 +419,8 @@ async fn send_json_with_retry(
 pub struct OllamaProvider {
     client: &'static reqwest::Client,
     timeout: Duration,
-    base_url: String,
+    chat_url: String,
+    is_local: bool,
     model: String,
     api_key: Option<String>,
     max_retries: usize,
@@ -425,12 +430,15 @@ pub struct OllamaProvider {
 
 impl OllamaProvider {
     pub fn from_config(cfg: &LlmConfig, api_key: Option<String>) -> Result<Self> {
-        let base_url = cfg.base_url.trim_end_matches('/').to_string();
-        let client = shared_http_client_for_url(&base_url);
+        let base_url = cfg.base_url.trim_end_matches('/');
+        let is_local = is_local_url(base_url);
+        let chat_url = format!("{base_url}/api/chat");
+        let client = shared_http_client(is_local);
         Ok(Self {
             client,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
-            base_url,
+            chat_url,
+            is_local,
             model: cfg.model.clone(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -458,7 +466,7 @@ impl OllamaProvider {
     }
 
     fn requires_api_key(&self) -> bool {
-        !is_local_url(&self.base_url)
+        !self.is_local
     }
 }
 
@@ -477,7 +485,6 @@ impl LlmProvider for OllamaProvider {
             return Err(LlmError::MissingApiKey);
         }
 
-        let url = format!("{}/api/chat", self.base_url);
         let payload = build_ollama_payload_with_options(
             &self.model,
             &req.messages,
@@ -487,7 +494,7 @@ impl LlmProvider for OllamaProvider {
         let body_bytes = check_payload_size(&payload)?;
         let body = send_json_with_retry(
             self.client,
-            &url,
+            &self.chat_url,
             self.api_key.as_deref(),
             &body_bytes,
             self.timeout,
@@ -517,7 +524,6 @@ impl LlmProvider for OllamaProvider {
             return Err(LlmError::MissingApiKey);
         }
 
-        let url = format!("{}/api/chat", self.base_url);
         let mut payload = build_ollama_payload_with_options(
             &self.model,
             &req.messages,
@@ -528,7 +534,7 @@ impl LlmProvider for OllamaProvider {
         let body_bytes = check_payload_size(&payload)?;
         let resp = send_response_with_retry(
             self.client,
-            &url,
+            &self.chat_url,
             self.api_key.as_deref(),
             &body_bytes,
             None,
@@ -761,12 +767,9 @@ fn strip_code_fences(raw: &str) -> &str {
 
 fn strip_trailing_commas(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
     let mut in_str = false;
     let mut escape = false;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
+    for (byte_idx, c) in input.char_indices() {
         if in_str {
             out.push(c);
             if escape {
@@ -776,27 +779,20 @@ fn strip_trailing_commas(input: &str) -> String {
             } else if c == '"' {
                 in_str = false;
             }
-            i += 1;
             continue;
         }
         if c == '"' {
             in_str = true;
             out.push(c);
-            i += 1;
             continue;
         }
         if c == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < chars.len() && matches!(chars[j], '}' | ']') {
-                i += 1;
+            let rest = input[byte_idx + 1..].trim_start();
+            if matches!(rest.as_bytes().first(), Some(b'}' | b']')) {
                 continue;
             }
         }
         out.push(c);
-        i += 1;
     }
     out
 }
@@ -853,9 +849,11 @@ fn extract_inline_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
             break;
         };
         let inner = strip_code_fences(content[inner_start..inner_start + rel_end].trim());
-        let repaired = strip_trailing_commas(inner);
         let parsed_opt = serde_json::from_str::<Value>(inner)
-            .or_else(|_| serde_json::from_str::<Value>(&repaired))
+            .or_else(|_| {
+                let repaired = strip_trailing_commas(inner);
+                serde_json::from_str::<Value>(&repaired)
+            })
             .ok();
         if let Some(v) = parsed_opt {
             let fn_obj = v.get("function").unwrap_or(&v);
@@ -1138,7 +1136,13 @@ impl OpenAiStreamAccumulator {
         if self.data_lines.is_empty() {
             return Ok(());
         }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+        let data = if self.data_lines.len() == 1 {
+            self.data_lines.pop().unwrap_or_default()
+        } else {
+            let joined = self.data_lines.join("\n");
+            self.data_lines.clear();
+            joined
+        };
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -1275,7 +1279,8 @@ impl OpenAiStreamAccumulator {
 pub struct OpenAiCompatibleProvider {
     client: &'static reqwest::Client,
     timeout: Duration,
-    base_url: String,
+    chat_url: String,
+    is_local: bool,
     model: String,
     api_key: Option<String>,
     provider_label: String,
@@ -1286,12 +1291,19 @@ pub struct OpenAiCompatibleProvider {
 
 impl OpenAiCompatibleProvider {
     pub fn from_config(cfg: &LlmConfig, api_key: Option<String>) -> Result<Self> {
-        let base_url = cfg.base_url.trim_end_matches('/').to_string();
-        let client = shared_http_client_for_url(&base_url);
+        let base_url = cfg.base_url.trim_end_matches('/');
+        let is_local = is_local_url(base_url);
+        let chat_url = if base_url.ends_with("/v1") {
+            format!("{base_url}/chat/completions")
+        } else {
+            format!("{base_url}/v1/chat/completions")
+        };
+        let client = shared_http_client(is_local);
         Ok(Self {
             client,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
-            base_url,
+            chat_url,
+            is_local,
             model: cfg.model.clone(),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             provider_label: cfg.provider.clone(),
@@ -1311,14 +1323,6 @@ impl OpenAiCompatibleProvider {
         self.max_output_tokens = max_output_tokens.filter(|&n| n > 0);
         self
     }
-
-    fn endpoint_url(&self) -> String {
-        if self.base_url.ends_with("/v1") {
-            format!("{}/chat/completions", self.base_url)
-        } else {
-            format!("{}/v1/chat/completions", self.base_url)
-        }
-    }
 }
 
 #[async_trait]
@@ -1332,11 +1336,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 
     async fn chat(&self, req: ChatRequest) -> Result<ChatResponse> {
-        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+        if !self.is_local && self.api_key.is_none() {
             return Err(LlmError::MissingProviderApiKey(self.provider_label.clone()));
         }
 
-        let url = self.endpoint_url();
         let payload = build_openai_payload_with_options(
             &self.model,
             &req.messages,
@@ -1346,7 +1349,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let body_bytes = check_payload_size(&payload)?;
         let body = send_json_with_retry(
             self.client,
-            &url,
+            &self.chat_url,
             self.api_key.as_deref(),
             &body_bytes,
             self.timeout,
@@ -1372,11 +1375,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
         req: ChatRequest,
         on_chunk: Option<StreamChunkCallback>,
     ) -> Result<(ChatResponse, Option<String>)> {
-        if !is_local_url(&self.base_url) && self.api_key.is_none() {
+        if !self.is_local && self.api_key.is_none() {
             return Err(LlmError::MissingProviderApiKey(self.provider_label.clone()));
         }
 
-        let url = self.endpoint_url();
         let mut payload = build_openai_payload_with_options(
             &self.model,
             &req.messages,
@@ -1388,7 +1390,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let body_bytes = check_payload_size(&payload)?;
         let resp = send_response_with_retry(
             self.client,
-            &url,
+            &self.chat_url,
             self.api_key.as_deref(),
             &body_bytes,
             None,
@@ -2473,31 +2475,33 @@ pub fn is_image_unsupported_error(err: &LlmError) -> bool {
     }
 }
 
+pub fn is_context_length_status_and_body(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 413 | 422) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    [
+        "prompt too long",
+        "prompt is too long",
+        "exceeded max context",
+        "maximum context length",
+        "context length exceeded",
+        "context_length_exceeded",
+        "exceeds the context",
+        "exceeds the available context",
+        "too many tokens",
+        "token limit",
+        "input is too long",
+        "request too large",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 pub fn is_context_length_error(err: &LlmError) -> bool {
     match err {
         LlmError::PayloadTooLarge { .. } => true,
-        LlmError::Api {
-            status: 400 | 413 | 422,
-            body,
-        } => {
-            let lower = body.to_ascii_lowercase();
-            [
-                "prompt too long",
-                "prompt is too long",
-                "exceeded max context",
-                "maximum context length",
-                "context length exceeded",
-                "context_length_exceeded",
-                "exceeds the context",
-                "exceeds the available context",
-                "too many tokens",
-                "token limit",
-                "input is too long",
-                "request too large",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-        }
+        LlmError::Api { status, body } => is_context_length_status_and_body(*status, body),
         _ => false,
     }
 }

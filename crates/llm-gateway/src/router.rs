@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider, StreamChunkCallback, is_context_length_error};
+use agent_llm::{
+    ChatRequest, ChatResponse, LlmError, LlmProvider, StreamChunkCallback,
+    is_context_length_status_and_body,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -430,23 +433,34 @@ impl LlmGateway {
         let mut attempt_errors = Vec::new();
         let mut attempts = 0usize;
 
+        let mut pending_req = Some(req);
         for (idx, route) in candidates.into_iter().enumerate() {
             attempts += 1;
             let fallback_used = idx > 0;
             let has_more = idx + 1 < total_candidates;
             let started = Instant::now();
 
-            let mut effective_req = req.clone();
+            let mut effective_req = if has_more {
+                pending_req
+                    .as_ref()
+                    .expect("pending_req present while candidates remain")
+                    .clone()
+            } else {
+                pending_req
+                    .take()
+                    .expect("pending_req present on final candidate")
+            };
             if let Some(ref model_override) = opts.model_override {
                 let trimmed = model_override.trim();
                 if !trimmed.is_empty() {
                     effective_req.model = trimmed.to_string();
                 }
             }
+            let effective_model_for_err = effective_req.model.clone();
 
             let result = scope_healthy_fallback(
                 has_more,
-                route.backend.embed_batch(effective_req.clone()),
+                route.backend.embed_batch(effective_req),
             )
             .await;
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -482,10 +496,10 @@ impl LlmGateway {
                 }
                 Err(err) => {
                     let err_msg = err.to_string();
-                    let recorded_model = if effective_req.model.trim().is_empty() {
+                    let recorded_model = if effective_model_for_err.trim().is_empty() {
                         route.backend.model_name().to_string()
                     } else {
-                        effective_req.model.clone()
+                        effective_model_for_err
                     };
 
                     self.ledger.record(CallRecord {
@@ -545,26 +559,40 @@ impl LlmGateway {
         let mut attempt_errors = Vec::new();
         let mut attempts = 0usize;
 
+        let mut pending_req = Some(req);
         for (idx, route) in candidates.into_iter().enumerate() {
             attempts += 1;
             let fallback_used = idx > 0;
             let has_more = idx + 1 < total_candidates;
             let started = Instant::now();
 
-            let deferred_terminal_events: Option<Arc<Mutex<Vec<StreamEvent>>>> =
+            let attempt_req = if has_more {
+                pending_req
+                    .as_ref()
+                    .expect("pending_req present while candidates remain")
+                    .clone()
+            } else {
+                pending_req
+                    .take()
+                    .expect("pending_req present on final candidate")
+            };
+
+            let (deferred_terminal_events, emitted_content_or_tool) =
                 if has_more && on_event.is_some() {
-                    Some(Arc::new(Mutex::new(Vec::new())))
+                    (
+                        Some(Arc::new(Mutex::new(Vec::new()))),
+                        Some(Arc::new(AtomicBool::new(false))),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
-            let emitted_content_or_tool = Arc::new(AtomicBool::new(false));
 
             let result = scope_healthy_fallback(has_more, async {
-                match (&on_event, &deferred_terminal_events) {
-                    (Some(cb), Some(deferred)) => {
+                match (&on_event, &deferred_terminal_events, &emitted_content_or_tool) {
+                    (Some(cb), Some(deferred), Some(emitted)) => {
                         let cb_inner = Arc::clone(cb);
                         let deferred_inner = Arc::clone(deferred);
-                        let emitted_flag = Arc::clone(&emitted_content_or_tool);
+                        let emitted_flag = Arc::clone(emitted);
                         let wrapped: StreamEventCallback = Arc::new(move |ev: StreamEvent| {
                             match ev {
                                 StreamEvent::Usage(_) | StreamEvent::Done { .. } => {
@@ -586,22 +614,24 @@ impl LlmGateway {
                         });
                         route
                             .backend
-                            .chat_stream_normalized(req.clone(), &opts, Some(wrapped))
+                            .chat_stream_normalized(attempt_req, &opts, Some(wrapped))
                             .await
                     }
-                    (Some(cb), None) => {
+                    (Some(cb), _, _) => {
                         route
                             .backend
-                            .chat_stream_normalized(req.clone(), &opts, Some(Arc::clone(cb)))
+                            .chat_stream_normalized(attempt_req, &opts, Some(Arc::clone(cb)))
                             .await
                     }
-                    (None, _) => route.backend.chat_normalized(req.clone(), &opts).await,
+                    (None, _, _) => route.backend.chat_normalized(attempt_req, &opts).await,
                 }
             })
             .await;
 
             let latency_ms = started.elapsed().as_millis() as u64;
-            let already_streamed = emitted_content_or_tool.load(Ordering::SeqCst);
+            let already_streamed = emitted_content_or_tool
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst));
 
             match result {
                 Ok(norm) => {
@@ -858,11 +888,7 @@ impl LlmGateway {
             504 => self.fallback_policy.fallback_on_timeout || self.fallback_policy.fallback_on_server_error,
             500..=599 => self.fallback_policy.fallback_on_server_error,
             400 | 413 | 422 => {
-                let probe = LlmError::Api {
-                    status,
-                    body: body.to_string(),
-                };
-                if is_context_length_error(&probe) {
+                if is_context_length_status_and_body(status, body) {
                     self.fallback_policy.fallback_on_context_length
                 } else {
                     false
