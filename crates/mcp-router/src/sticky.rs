@@ -7,8 +7,7 @@ use agent_types::ToolSpec;
 
 use crate::domain::{ActionGroup, AppDomain};
 use crate::error::Result;
-use crate::meta_tools::meta_tool_specs;
-use crate::minify::{compress_tool_specs_aggressive, minify_tool_specs};
+use crate::meta_tools::{meta_tool_specs, meta_tool_specs_aggressive, meta_tool_specs_minified};
 use crate::registry::ToolRegistry;
 use crate::retriever::HybridRetriever;
 use crate::routing_cache::SemanticRoutingCache;
@@ -283,9 +282,14 @@ pub fn select_turn_tools_with_cache_for_servers(
     let mut selected = Vec::with_capacity(cap);
     let mut seen = HashSet::with_capacity(cap);
 
-    // 1. Pinned discovery meta-tools.
+    // 1. Pinned discovery meta-tools (cached raw or minified).
     let mut meta_tool_count = 0usize;
-    for spec in meta_tool_specs() {
+    let pinned_meta = if minify {
+        meta_tool_specs_minified()
+    } else {
+        meta_tool_specs()
+    };
+    for spec in pinned_meta {
         if selected.len() >= cap {
             break;
         }
@@ -311,7 +315,11 @@ pub fn select_turn_tools_with_cache_for_servers(
             {
                 continue;
             }
-            let spec = registry.to_tool_spec(idx)?;
+            let spec = if minify {
+                registry.to_minified_tool_spec(idx)?
+            } else {
+                registry.to_tool_spec(idx)?
+            };
             seen.insert(spec.name.clone());
             selected.push(spec);
             sticky_count += 1;
@@ -335,21 +343,19 @@ pub fn select_turn_tools_with_cache_for_servers(
                 break;
             }
             if seen.insert(hit.full_name.clone()) {
-                let spec = registry.to_tool_spec(hit.index)?;
+                let spec = if minify {
+                    registry.to_minified_tool_spec(hit.index)?
+                } else {
+                    registry.to_tool_spec(hit.index)?
+                };
                 selected.push(spec);
                 retrieved_count += 1;
             }
         }
     }
 
-    let tools = if minify {
-        minify_tool_specs(&selected)
-    } else {
-        selected
-    };
-
     Ok(TurnToolSelection {
-        tools,
+        tools: selected,
         meta_tool_count,
         sticky_count,
         retrieved_count,
@@ -464,9 +470,14 @@ pub fn select_scoped_turn_tools(
     let mut selected = Vec::with_capacity(cap);
     let mut seen = HashSet::with_capacity(cap);
 
-    // 1. Pinned discovery meta-tools.
+    // 1. Pinned discovery meta-tools (cached minified or aggressive).
     let mut meta_tool_count = 0usize;
-    for spec in meta_tool_specs() {
+    let pinned_meta = if options.aggressive_minify {
+        meta_tool_specs_aggressive()
+    } else {
+        meta_tool_specs_minified()
+    };
+    for spec in pinned_meta {
         if selected.len() >= cap {
             break;
         }
@@ -488,7 +499,11 @@ pub fn select_scoped_turn_tools(
         if let Some(idx) = registry.index_of(&full_name)
             && entry_allowed(idx)
         {
-            let spec = registry.to_tool_spec(idx)?;
+            let spec = if options.aggressive_minify {
+                registry.to_aggressive_tool_spec(idx)?
+            } else {
+                registry.to_minified_tool_spec(idx)?
+            };
             seen.insert(spec.name.clone());
             selected.push(spec);
             sticky_count += 1;
@@ -532,21 +547,19 @@ pub fn select_scoped_turn_tools(
                 break;
             }
             if seen.insert(hit.full_name.clone()) {
-                let spec = registry.to_tool_spec(hit.index)?;
+                let spec = if options.aggressive_minify {
+                    registry.to_aggressive_tool_spec(hit.index)?
+                } else {
+                    registry.to_minified_tool_spec(hit.index)?
+                };
                 selected.push(spec);
                 retrieved_count += 1;
             }
         }
     }
 
-    let tools = if options.aggressive_minify {
-        compress_tool_specs_aggressive(&selected)
-    } else {
-        minify_tool_specs(&selected)
-    };
-
     Ok(TurnToolSelection {
-        tools,
+        tools: selected,
         meta_tool_count,
         sticky_count,
         retrieved_count,

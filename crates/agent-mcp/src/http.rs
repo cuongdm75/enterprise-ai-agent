@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -46,12 +46,37 @@ impl Drop for HttpPendingGuard {
     }
 }
 
+fn shared_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| McpError::Http(format!("failed to build HTTP client: {e}")))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+fn shared_sse_client() -> Result<&'static reqwest::Client> {
+    static SSE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = SSE_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| McpError::Http(format!("failed to build SSE HTTP client: {e}")))?;
+    Ok(SSE_CLIENT.get_or_init(|| built))
+}
+
 pub struct HttpMcpClient {
     server_name: String,
     cfg: McpServerConfig,
     post_url: Mutex<String>,
     session_id: Mutex<Option<String>>,
     client: reqwest::Client,
+    timeout: Duration,
     secret_resolver: Arc<dyn SecretResolver>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
@@ -78,10 +103,7 @@ impl HttpMcpClient {
             })?
             .to_string();
 
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| McpError::Http(format!("failed to build HTTP client: {e}")))?;
+        let client = shared_http_client()?.clone();
 
         let pending: HttpPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -110,6 +132,7 @@ impl HttpMcpClient {
             post_url: Mutex::new(post_url),
             session_id: Mutex::new(None),
             client,
+            timeout,
             secret_resolver,
             next_id: AtomicU64::new(1),
             alive,
@@ -171,6 +194,7 @@ impl HttpMcpClient {
         let mut builder = self
             .client
             .post(&url)
+            .timeout(self.timeout)
             .header("Accept", "application/json, text/event-stream")
             .json(&body);
 
@@ -223,6 +247,7 @@ impl HttpMcpClient {
         let mut builder = self
             .client
             .post(&url)
+            .timeout(self.timeout)
             .header("Accept", "application/json, text/event-stream")
             .json(&body);
 
@@ -325,11 +350,8 @@ async fn start_sse_listener(
     alive: Arc<AtomicBool>,
     sse_stream_open: Arc<AtomicBool>,
 ) -> Result<(String, Option<tokio::task::JoinHandle<()>>)> {
-    // Use a separate client without an overall request timeout for the long-lived SSE stream.
-    let sse_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| McpError::Http(format!("failed to build SSE HTTP client: {e}")))?;
+    // Reuse a shared client without an overall request timeout for the long-lived SSE stream.
+    let sse_client = shared_sse_client()?;
 
     let mut builder = sse_client
         .get(base_url)

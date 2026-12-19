@@ -1233,9 +1233,9 @@ impl McpSupervisor {
 
         let fp = server_fingerprint(cfg);
         if let Some(cache) = &self.capability_cache
-            && let Some(cached) = cache.get_if_fresh(server, &fp)
+            && let Some(tools) = cache.get_tools_if_fresh(server, &fp)
         {
-            return Ok(cached.tools);
+            return Ok(tools);
         }
 
         let client = self.get_or_spawn(server).await?;
@@ -1391,9 +1391,6 @@ impl McpSupervisor {
             }
 
             let instructions = client.server_instructions().await;
-            if let Some(cache) = &self.capability_cache {
-                cache.upsert_tools(server, fp.clone(), tools.clone(), instructions.clone());
-            }
 
             let mut commands = BTreeMap::new();
             for cmd_tool in tools
@@ -1410,9 +1407,6 @@ impl McpSupervisor {
                     Ok(Ok(call_res)) if !call_res.is_error => {
                         let extracted = extract_compact_commands_from_text(&call_res.text);
                         if !extracted.is_empty() {
-                            if let Some(cache) = &self.capability_cache {
-                                cache.merge_commands(server, fp.clone(), extracted.clone());
-                            }
                             commands.extend(extracted);
                         }
                     }
@@ -1441,18 +1435,18 @@ impl McpSupervisor {
                 }
             }
 
-            let caps = self
-                .capability_cache
-                .as_ref()
-                .and_then(|cache| cache.get_any(server))
-                .unwrap_or_else(|| CachedServerCapabilities {
+            let caps = if let Some(cache) = &self.capability_cache {
+                cache.upsert_capabilities(server, fp, tools, commands, instructions)
+            } else {
+                CachedServerCapabilities {
                     server: server.to_string(),
-                    fingerprint: fp.clone(),
+                    fingerprint: fp,
                     cached_at_epoch_secs: 0,
                     tools,
                     commands,
                     server_instructions: instructions,
-                });
+                }
+            };
             Ok(caps)
         }
         .await;
@@ -1499,11 +1493,7 @@ impl McpSupervisor {
                 self.configs
                     .get(server.as_str())
                     .filter(|cfg| cfg.enabled)
-                    .is_some_and(|cfg| {
-                        cache
-                            .get_if_fresh(server, &server_fingerprint(cfg))
-                            .is_some()
-                    })
+                    .is_some_and(|cfg| cache.is_fresh(server, &server_fingerprint(cfg)))
             })
             .cloned()
             .collect();
@@ -1597,8 +1587,7 @@ impl McpSupervisor {
                 out.push((name, instr));
             } else if let (Some(cache), Some(cfg)) = (&self.capability_cache, self.configs.get(&name))
                 && cfg.enabled
-                && let Some(cached) = cache.get_if_fresh(&name, &server_fingerprint(cfg))
-                && let Some(instr) = cached.server_instructions
+                && let Some(instr) = cache.get_instructions_if_fresh(&name, &server_fingerprint(cfg))
             {
                 out.push((name, instr));
             }
@@ -1728,13 +1717,8 @@ impl McpSupervisor {
         };
         if ann.is_none()
             && let (Some(cache), Some(cfg)) = (&self.capability_cache, self.configs.get(server))
-            && let Some(cached) = cache.get_if_fresh(server, &server_fingerprint(cfg))
         {
-            ann = cached
-                .tools
-                .iter()
-                .find(|t| t.name == raw_tool)
-                .and_then(|t| t.annotations.clone());
+            ann = cache.get_tool_annotations_if_fresh(server, &server_fingerprint(cfg), raw_tool);
         }
         if let Some(a) = ann {
             if a.destructive_hint == Some(true) {
@@ -1792,6 +1776,7 @@ impl McpSupervisor {
             .unwrap_or(self.call_timeout);
 
         let mut last_err: Option<McpError> = None;
+        let mut args_opt = Some(arguments);
         for attempt in 0..=MAX_CRASH_RESTARTS {
             let client = match self.get_or_spawn(server).await {
                 Ok(c) => c,
@@ -1804,9 +1789,12 @@ impl McpSupervisor {
                 }
             };
 
-            let safe_retry = self.tool_is_safe_to_retry(server, raw_tool).await;
-            let res =
-                tokio::time::timeout(timeout, client.call_tool(raw_tool, arguments.clone())).await;
+            let call_args = if attempt == MAX_CRASH_RESTARTS {
+                args_opt.take().unwrap_or(Value::Null)
+            } else {
+                args_opt.as_ref().cloned().unwrap_or(Value::Null)
+            };
+            let res = tokio::time::timeout(timeout, client.call_tool(raw_tool, call_args)).await;
 
             match res {
                 Ok(Ok(call_res)) => {
@@ -1837,6 +1825,7 @@ impl McpSupervisor {
                     return Err(McpError::Timeout(timeout));
                 }
                 Ok(Err(McpError::TransportClosed)) => {
+                    let safe_retry = self.tool_is_safe_to_retry(server, raw_tool).await;
                     tracing::warn!(
                         server = %server,
                         tool = %raw_tool,
@@ -2054,8 +2043,14 @@ impl McpSupervisor {
             }
         }
         let count = to_remove.len();
-        for name in to_remove {
-            self.drop_client(&name).await;
+        if count > 0 {
+            stream::iter(to_remove)
+                .map(|name| async move {
+                    self.drop_client(&name).await;
+                })
+                .buffer_unordered(MCP_CONCURRENT_PROBES)
+                .collect::<Vec<()>>()
+                .await;
         }
         count
     }
@@ -2174,25 +2169,24 @@ impl McpSupervisor {
 
     /// Return non-spawning lifecycle diagnostics for all configured servers.
     pub async fn lifecycle_statuses(&self) -> Vec<ServerLifecycleStatus> {
-        let mut out = Vec::with_capacity(self.configs.len());
-        for server_id in self.configs.keys() {
-            out.push(self.build_lifecycle_status(server_id).await);
-        }
-        out
+        let server_ids: Vec<String> = self.configs.keys().cloned().collect();
+        stream::iter(server_ids)
+            .map(|server_id| async move { self.build_lifecycle_status(&server_id).await })
+            .buffered(MCP_CONCURRENT_PROBES)
+            .collect()
+            .await
     }
 
     /// Return lifecycle diagnostics for currently running MCP servers only.
     pub async fn active_server_diagnostics(&self) -> Vec<ServerLifecycleStatus> {
         let mut names: Vec<String> = self.clients.lock().await.keys().cloned().collect();
         names.sort();
-        let mut out = Vec::with_capacity(names.len());
-        for server_id in names {
-            let status = self.build_lifecycle_status(&server_id).await;
-            if status.running {
-                out.push(status);
-            }
-        }
-        out
+        stream::iter(names)
+            .map(|server_id| async move { self.build_lifecycle_status(&server_id).await })
+            .buffered(MCP_CONCURRENT_PROBES)
+            .filter_map(|status| async move { status.running.then_some(status) })
+            .collect()
+            .await
     }
 
     async fn build_lifecycle_status(&self, server_id: &str) -> ServerLifecycleStatus {

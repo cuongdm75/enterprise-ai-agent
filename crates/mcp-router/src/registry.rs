@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -253,6 +253,13 @@ impl ToolIndexEntryV2 {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedToolSpecs {
+    raw: ToolSpec,
+    minified: Option<ToolSpec>,
+    aggressive: Option<ToolSpec>,
+}
+
 /// In-memory and disk-backed index of all MCP tools across configured servers.
 #[derive(Debug, Clone)]
 pub struct ToolRegistry {
@@ -267,6 +274,7 @@ pub struct ToolRegistry {
     /// Cold schema payloads (1-to-1 aligned with `entries`).
     pub payloads: Vec<ToolSchemaPayload>,
     by_full_name: HashMap<String, usize>,
+    spec_cache: Arc<RwLock<HashMap<usize, CachedToolSpecs>>>,
 }
 
 impl ToolRegistry {
@@ -391,6 +399,7 @@ impl ToolRegistry {
             entries,
             payloads,
             by_full_name,
+            spec_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -414,22 +423,95 @@ impl ToolRegistry {
         self.index_of(full_name).and_then(|i| self.entries.get(i))
     }
 
-    /// Lazily parses the cold JSON schema payload at `idx` and produces a [`ToolSpec`].
+    /// Lazily parses the cold JSON schema payload at `idx` and produces a [`ToolSpec`],
+    /// caching the parsed spec in memory so subsequent turns avoid `serde_json::from_str`.
     pub fn to_tool_spec(&self, idx: usize) -> Result<ToolSpec> {
         let entry = self
             .entries
             .get(idx)
             .ok_or_else(|| RouterError::UnknownTool(format!("index {idx}")))?;
+        if let Ok(guard) = self.spec_cache.read()
+            && let Some(cached) = guard.get(&idx)
+            && cached.raw.name == entry.full_name
+            && cached.raw.description == entry.description
+        {
+            return Ok(cached.raw.clone());
+        }
         let payload = self
             .payloads
             .get(idx)
             .ok_or_else(|| RouterError::UnknownTool(entry.full_name.clone()))?;
         let input_schema: Value = serde_json::from_str(&payload.input_schema_json)?;
-        Ok(ToolSpec {
+        let spec = ToolSpec {
             name: entry.full_name.clone(),
             description: entry.description.clone(),
             input_schema,
-        })
+        };
+        if let Ok(mut guard) = self.spec_cache.write() {
+            guard.insert(
+                idx,
+                CachedToolSpecs {
+                    raw: spec.clone(),
+                    minified: None,
+                    aggressive: None,
+                },
+            );
+        }
+        Ok(spec)
+    }
+
+    /// Lazily parses, minifies, and caches the [`ToolSpec`] at `idx`.
+    pub fn to_minified_tool_spec(&self, idx: usize) -> Result<ToolSpec> {
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| RouterError::UnknownTool(format!("index {idx}")))?;
+        if let Ok(guard) = self.spec_cache.read()
+            && let Some(cached) = guard.get(&idx)
+            && cached.raw.name == entry.full_name
+            && cached.raw.description == entry.description
+            && let Some(minified) = &cached.minified
+        {
+            return Ok(minified.clone());
+        }
+        let raw = self.to_tool_spec(idx)?;
+        let minified = crate::minify::minify_tool_spec(&raw);
+        if let Ok(mut guard) = self.spec_cache.write() {
+            let slot = guard.entry(idx).or_insert_with(|| CachedToolSpecs {
+                raw,
+                minified: None,
+                aggressive: None,
+            });
+            slot.minified = Some(minified.clone());
+        }
+        Ok(minified)
+    }
+
+    /// Lazily parses, aggressively compresses, and caches the [`ToolSpec`] at `idx`.
+    pub fn to_aggressive_tool_spec(&self, idx: usize) -> Result<ToolSpec> {
+        let entry = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| RouterError::UnknownTool(format!("index {idx}")))?;
+        if let Ok(guard) = self.spec_cache.read()
+            && let Some(cached) = guard.get(&idx)
+            && cached.raw.name == entry.full_name
+            && cached.raw.description == entry.description
+            && let Some(aggressive) = &cached.aggressive
+        {
+            return Ok(aggressive.clone());
+        }
+        let raw = self.to_tool_spec(idx)?;
+        let aggressive = crate::minify::compress_tool_spec_aggressive(&raw);
+        if let Ok(mut guard) = self.spec_cache.write() {
+            let slot = guard.entry(idx).or_insert_with(|| CachedToolSpecs {
+                raw,
+                minified: None,
+                aggressive: None,
+            });
+            slot.aggressive = Some(aggressive.clone());
+        }
+        Ok(aggressive)
     }
 
     /// Lazily converts a named tool into a [`ToolSpec`].
@@ -463,6 +545,7 @@ impl ToolRegistry {
             entries,
             payloads,
             by_full_name,
+            spec_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -494,6 +577,7 @@ impl ToolRegistry {
             entries,
             payloads,
             by_full_name,
+            spec_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -707,6 +791,7 @@ impl ToolRegistry {
             entries,
             payloads,
             by_full_name,
+            spec_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 }

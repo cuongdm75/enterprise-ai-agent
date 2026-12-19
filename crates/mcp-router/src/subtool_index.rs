@@ -1146,9 +1146,10 @@ impl SubtoolIndex {
                 .collect()
         };
 
-        let mut results = Vec::with_capacity(options.top_k * 4);
+        // Defer cloning SubtoolEntry strings until after top-K selection.
+        let mut candidates: Vec<(usize, usize, u32, f32)> = Vec::with_capacity(options.top_k * 4);
 
-        for &(base_offset, shard) in &selected_shards {
+        for (shard_pos, &(base_offset, shard)) in selected_shards.iter().enumerate() {
             let shard_len = shard.entries.len();
             if shard_len == 0 {
                 continue;
@@ -1331,7 +1332,34 @@ impl SubtoolIndex {
                     }
                 }
 
-                results.push(RetrievedSubtool {
+                candidates.push((shard_pos, base_offset, doc_idx, score));
+            }
+        }
+
+        let cmp_candidate = |a: &(usize, usize, u32, f32), b: &(usize, usize, u32, f32)| {
+            let entry_a = &selected_shards[a.0].1.entries[a.2 as usize];
+            let entry_b = &selected_shards[b.0].1.entries[b.2 as usize];
+            b.3.total_cmp(&a.3)
+                .then_with(|| {
+                    kind_priority(entry_a.kind, has_function_cue)
+                        .cmp(&kind_priority(entry_b.kind, has_function_cue))
+                })
+                .then_with(|| entry_a.subtool_id.cmp(&entry_b.subtool_id))
+                .then_with(|| entry_a.server_id.cmp(&entry_b.server_id))
+        };
+
+        if candidates.len() > options.top_k {
+            candidates.select_nth_unstable_by(options.top_k, cmp_candidate);
+            candidates.truncate(options.top_k);
+        }
+        candidates.sort_by(cmp_candidate);
+
+        candidates
+            .into_iter()
+            .map(|(shard_pos, base_offset, doc_idx, score)| {
+                let idx = doc_idx as usize;
+                let entry = &selected_shards[shard_pos].1.entries[idx];
+                RetrievedSubtool {
                     index: base_offset + idx,
                     server_id: entry.server_id.clone(),
                     domain: entry.domain,
@@ -1347,22 +1375,9 @@ impl SubtoolIndex {
                     invocation_hint: entry.invocation_hint.clone(),
                     score,
                     is_destructive: entry.is_destructive,
-                });
-            }
-        }
-
-        results.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| {
-                    kind_priority(a.kind, has_function_cue)
-                        .cmp(&kind_priority(b.kind, has_function_cue))
-                })
-                .then_with(|| a.subtool_id.cmp(&b.subtool_id))
-                .then_with(|| a.server_id.cmp(&b.server_id))
-        });
-        results.truncate(options.top_k);
-        results
+                }
+            })
+            .collect()
     }
 
     fn fallback_bucket_results(
