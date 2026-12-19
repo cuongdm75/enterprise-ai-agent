@@ -42,8 +42,17 @@
     maxInlineChars: 32000,
   };
 
+  let cachedAdapter = null;
+  let cachedRawAdapter = undefined;
+
   function getAdapter() {
-    return Object.assign({}, DEFAULT_ADAPTER, window.__EAA_WEB_ADAPTER__ || {});
+    const raw = window.__EAA_WEB_ADAPTER__;
+    if (cachedAdapter && cachedRawAdapter === raw) {
+      return cachedAdapter;
+    }
+    cachedRawAdapter = raw;
+    cachedAdapter = Object.assign({}, DEFAULT_ADAPTER, raw || {});
+    return cachedAdapter;
   }
 
   function tauriInvoke(cmd, args) {
@@ -70,6 +79,7 @@
     hasSentMessageInTab: false,
     hasEmittedFirstDelta: false,
     lastDiscoveredActiveModel: null,
+    lastSelectedModelKey: null,
     pendingDelta: "",
     flushTimer: null,
     ipcChain: Promise.resolve(),
@@ -146,13 +156,13 @@
       return;
     }
     // Adaptive batching: flush first non-empty token immediately for minimum TTFT,
-    // then flush when >= 256 chars accumulate or after a 40ms tick.
+    // then flush when >= 128 chars accumulate or after a 16ms (~60fps) tick.
     if (!state.hasEmittedFirstDelta && state.pendingDelta) {
       state.hasEmittedFirstDelta = true;
       flushChunkBuffer(reqId, false, null);
       return;
     }
-    if (state.pendingDelta.length >= 256) {
+    if (state.pendingDelta.length >= 128) {
       flushChunkBuffer(reqId, false, null);
       return;
     }
@@ -162,7 +172,7 @@
         if (state.activeRequestId === reqId) {
           flushChunkBuffer(reqId, false, null);
         }
-      }, 40);
+      }, 16);
     }
   }
 
@@ -212,9 +222,19 @@
     return delta;
   }
 
+  const CHATGPT_PARTS_PREFIX = "/message/content/parts/";
+
   function isChatGptContentPointer(pointer) {
     if (typeof pointer !== "string" || !pointer) return true;
-    return pointer === "/message/content/parts/0" || /^\/message\/content\/parts\/\d+$/.test(pointer);
+    if (pointer === "/message/content/parts/0") return true;
+    if (!pointer.startsWith(CHATGPT_PARTS_PREFIX)) return false;
+    const len = pointer.length;
+    if (len === CHATGPT_PARTS_PREFIX.length) return false;
+    for (let i = CHATGPT_PARTS_PREFIX.length; i < len; i++) {
+      const c = pointer.charCodeAt(i);
+      if (c < 48 || c > 57) return false;
+    }
+    return true;
   }
 
   function parseChatGptPayload(rawJson, streamCtx) {
@@ -424,12 +444,17 @@
         }
         buffer += decoder.decode(value, { stream: true });
 
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || "";
-
-        for (const rawLine of lines) {
-          processLine(rawLine);
-          if (finished) break;
+        let nlIdx = buffer.indexOf("\n");
+        if (nlIdx !== -1) {
+          let start = 0;
+          while (nlIdx !== -1) {
+            const rawLine = buffer.slice(start, nlIdx);
+            processLine(rawLine);
+            if (finished) break;
+            start = nlIdx + 1;
+            nlIdx = buffer.indexOf("\n", start);
+          }
+          buffer = finished ? "" : buffer.slice(start);
         }
         if (finished) break;
       }
@@ -438,9 +463,16 @@
       if (!finished && state.activeRequestId === requestId) {
         buffer += decoder.decode();
         if (buffer.trim()) {
-          for (const rawLine of buffer.split(/\r?\n/)) {
-            processLine(rawLine);
+          let start = 0;
+          let nlIdx = buffer.indexOf("\n");
+          while (nlIdx !== -1) {
+            processLine(buffer.slice(start, nlIdx));
             if (finished) break;
+            start = nlIdx + 1;
+            nlIdx = buffer.indexOf("\n", start);
+          }
+          if (!finished && start < buffer.length) {
+            processLine(buffer.slice(start));
           }
         }
       }
@@ -687,8 +719,9 @@
     return { activeModel, models };
   }
 
-  async function selectModel(targetModel) {
+  async function selectModel(targetModel, opts) {
     const adapter = getAdapter();
+    const silentIfAlreadySelected = Boolean(opts && opts.silentIfAlreadySelected);
     const emitSelected = (activeLabel, models) => {
       emitBridgeEvent(
         "model_selected",
@@ -700,24 +733,26 @@
     };
     const raw = String(targetModel || "").trim();
     if (!raw || raw.toLowerCase() === "default") {
-      emitSelected(null, []);
+      if (!silentIfAlreadySelected) emitSelected(null, []);
       return true;
     }
+    const normRaw = normalizeModelToken(raw);
     const patterns = patternsForTargetModel(raw, adapter);
     if (patterns.length === 0) {
-      emitSelected(null, []);
+      if (!silentIfAlreadySelected) emitSelected(null, []);
       return true;
     }
 
     const currentLabel = readCurrentModelLabel(adapter);
     if (currentLabel && scoreModelCandidate(currentLabel, patterns) >= 70) {
-      emitSelected(currentLabel, []);
+      state.lastSelectedModelKey = normRaw;
+      if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
       return true;
     }
 
     const picker = queryFirst(adapter.modelPickerSelectors);
     if (!picker || !isVisible(picker)) {
-      emitSelected(currentLabel, []);
+      if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
       return false;
     }
 
@@ -735,7 +770,7 @@
         document.dispatchEvent(
           new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
         );
-        emitSelected(currentLabel, []);
+        if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
         return false;
       }
 
@@ -761,6 +796,7 @@
         );
         const afterLabel = readCurrentModelLabel(adapter) || bestOpt.label;
         state.lastDiscoveredActiveModel = afterLabel;
+        state.lastSelectedModelKey = normRaw;
         emitSelected(
           afterLabel,
           options.map((o) => ({
@@ -775,10 +811,10 @@
       document.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
       );
-      emitSelected(currentLabel, []);
+      if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
       return false;
     } catch (_) {
-      emitSelected(currentLabel, []);
+      if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
       return false;
     }
   }
@@ -884,6 +920,14 @@
     }
   }
 
+  const ATTACHMENT_SELECTORS = [
+    "button[aria-label*='Remove']",
+    "[data-testid*='attachment']",
+    ".file-attachment",
+    ".attachment-chip",
+    "[aria-label*='context.txt']",
+  ];
+
   async function attachContextFile(inputEl, promptText, adapter) {
     const file = new File([promptText], "context.txt", { type: "text/plain" });
     const dt = new DataTransfer();
@@ -919,20 +963,7 @@
     }
 
     const attached = await waitForCondition(
-      () => {
-        if (
-          queryFirst([
-            "button[aria-label*='Remove']",
-            "[data-testid*='attachment']",
-            ".file-attachment",
-            ".attachment-chip",
-            "[aria-label*='context.txt']",
-          ])
-        ) {
-          return true;
-        }
-        return false;
-      },
+      () => Boolean(queryFirst(ATTACHMENT_SELECTORS)),
       600,
       {
         childList: true,
@@ -986,8 +1017,14 @@
         }
       }
 
-      if (targetModel && typeof targetModel === "string" && targetModel.trim()) {
-        await selectModel(targetModel.trim());
+      if (targetModel && typeof targetModel === "string") {
+        const trimmedTarget = targetModel.trim();
+        if (trimmedTarget) {
+          const normTarget = normalizeModelToken(trimmedTarget);
+          if (isNewChat || state.lastSelectedModelKey !== normTarget) {
+            await selectModel(trimmedTarget, { silentIfAlreadySelected: true });
+          }
+        }
       }
 
       const inputEl = await waitForCondition(
@@ -1102,18 +1139,27 @@
 
     // Check if chat input box is ready
     const inputEl = queryFirst(adapter.inputSelectors);
-    if (inputEl && isVisible(inputEl)) {
-      if (force || state.lastReportedStatus !== "ready") {
-        state.lastReportedStatus = "ready";
-        emitBridgeEvent("ready", href);
-      }
-      const activeModel = readCurrentModelLabel(adapter);
-      if (activeModel && activeModel !== state.lastDiscoveredActiveModel) {
-        state.lastDiscoveredActiveModel = activeModel;
-        emitBridgeEvent(
-          "models_discovered",
-          JSON.stringify({ activeModel, models: [] })
-        );
+    if (inputEl) {
+      // Avoid forced layout reflows (getComputedStyle/getBoundingClientRect) on periodic
+      // idle checks when already reported ready and the input remains connected.
+      const readyNow =
+        (!force && state.lastReportedStatus === "ready" && inputEl.isConnected) ||
+        isVisible(inputEl);
+      if (readyNow) {
+        if (force || state.lastReportedStatus !== "ready") {
+          state.lastReportedStatus = "ready";
+          emitBridgeEvent("ready", href);
+        }
+        if (force || !state.lastDiscoveredActiveModel) {
+          const activeModel = readCurrentModelLabel(adapter);
+          if (activeModel && activeModel !== state.lastDiscoveredActiveModel) {
+            state.lastDiscoveredActiveModel = activeModel;
+            emitBridgeEvent(
+              "models_discovered",
+              JSON.stringify({ activeModel, models: [] })
+            );
+          }
+        }
       }
     }
   }
@@ -1133,7 +1179,10 @@
       }, 350);
     };
 
-    scheduleDetect();
+    // Run an immediate detection pass on startup to avoid a 350ms cold-start delay.
+    try {
+      detectPageState();
+    } catch (_) {}
     try {
       const observer = new MutationObserver(scheduleDetect);
       if (document.documentElement) {

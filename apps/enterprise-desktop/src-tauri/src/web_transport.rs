@@ -16,7 +16,7 @@ use llm_gateway::{GatewayError, GatewayResult};
 use serde::{Deserialize, Serialize};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use url::Url;
 
 pub const DEFAULT_WEB_ADAPTERS_TOML: &str = include_str!("../assets/web_adapters.toml");
@@ -365,8 +365,8 @@ struct DiscoveredModelItemPayload {
 pub struct TauriWebSessionTransport {
     app: AppHandle,
     runtime: Arc<AgentRuntime>,
-    streams: Arc<Mutex<HashMap<String, StreamEntry>>>,
-    active_requests_by_provider: Arc<Mutex<HashMap<WebProviderKind, String>>>,
+    streams: Arc<StdMutex<HashMap<String, StreamEntry>>>,
+    active_requests_by_provider: Arc<StdMutex<HashMap<WebProviderKind, String>>>,
     adapters_cache: Arc<OnceLock<WebAdaptersConfig>>,
     account_cache: Arc<[StdMutex<Option<WebAccountInfo>>; 3]>,
     model_cache: Arc<[StdMutex<ProviderModelCache>; 3]>,
@@ -378,8 +378,8 @@ impl TauriWebSessionTransport {
         let transport = Self {
             app,
             runtime,
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            active_requests_by_provider: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(StdMutex::new(HashMap::new())),
+            active_requests_by_provider: Arc::new(StdMutex::new(HashMap::new())),
             adapters_cache: Arc::new(OnceLock::new()),
             account_cache: Arc::new([
                 StdMutex::new(None),
@@ -412,7 +412,7 @@ impl TauriWebSessionTransport {
     async fn prewarm_connected_providers(&self) {
         let mut handles = Vec::new();
         for kind in WebProviderKind::ALL {
-            if self.read_account_info(kind).status == WebProviderStatus::Connected
+            if self.read_account_info_async(kind).await.status == WebProviderStatus::Connected
                 && self
                     .app
                     .get_webview_window(window_label_for_provider(kind))
@@ -498,7 +498,7 @@ impl TauriWebSessionTransport {
             if sync.ready.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let status = self.read_account_info(provider).status;
+            let status = self.read_account_info_async(provider).await.status;
             if status != WebProviderStatus::Connected {
                 return Err(format!(
                     "Phiên {} cần xác minh lại hoặc đã ngắt kết nối (trạng thái: {}).",
@@ -534,9 +534,10 @@ impl TauriWebSessionTransport {
                 ));
             }
             let backoff_ms = match nudge_count {
-                0 => 1_000,
-                1 => 2_000,
-                _ => 4_000,
+                0 => 200,
+                1 => 400,
+                2 => 800,
+                _ => 1_500,
             };
             let step = remaining.min(Duration::from_millis(backoff_ms));
             nudge_count = nudge_count.saturating_add(1);
@@ -565,23 +566,52 @@ impl TauriWebSessionTransport {
         self.runtime.paths().root.clone()
     }
 
-    fn adapter_for(&self, provider: WebProviderKind) -> (WebAdaptersConfig, WebProviderAdapterConfig) {
+    fn adapter_for(
+        &self,
+        provider: WebProviderKind,
+    ) -> (&WebAdaptersConfig, &WebProviderAdapterConfig) {
         let cfg = self
             .adapters_cache
-            .get_or_init(|| load_web_adapters(&self.app_data_dir()))
-            .clone();
-        let adapter = cfg
-            .providers
-            .get(provider.as_str())
-            .cloned()
-            .unwrap_or_else(|| {
-                bundled_web_adapters()
-                    .providers
-                    .get(provider.as_str())
-                    .cloned()
-                    .expect("bundled default web_adapters.toml must contain all 3 providers")
-            });
+            .get_or_init(|| load_web_adapters(&self.app_data_dir()));
+        let adapter = cfg.providers.get(provider.as_str()).unwrap_or_else(|| {
+            bundled_web_adapters()
+                .providers
+                .get(provider.as_str())
+                .expect("bundled default web_adapters.toml must contain all 3 providers")
+        });
         (cfg, adapter)
+    }
+
+    async fn read_account_info_async(&self, provider: WebProviderKind) -> WebAccountInfo {
+        let idx = provider_index(provider);
+        if let Ok(guard) = self.account_cache[idx].lock()
+            && let Some(ref cached) = *guard
+        {
+            return cached.clone();
+        }
+        let transport = self.clone();
+        tokio::task::spawn_blocking(move || transport.read_account_info(provider))
+            .await
+            .unwrap_or_else(|_| WebAccountInfo {
+                provider,
+                status: WebProviderStatus::Disconnected,
+                display_name: Some(provider.display_label().to_string()),
+                last_verified_at: None,
+            })
+    }
+
+    async fn persist_status_async(
+        &self,
+        provider: WebProviderKind,
+        status: WebProviderStatus,
+        last_verified_at: Option<i64>,
+    ) -> Result<WebAccountInfo, String> {
+        let transport = self.clone();
+        tokio::task::spawn_blocking(move || {
+            transport.persist_status(provider, status, last_verified_at)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub fn read_account_info(&self, provider: WebProviderKind) -> WebAccountInfo {
@@ -720,15 +750,17 @@ impl TauriWebSessionTransport {
     }
 
     async fn fail_active_request_auth_required(&self, provider: WebProviderKind) {
-        let maybe_req_id = {
-            let mut active = self.active_requests_by_provider.lock().await;
-            active.remove(&provider)
-        };
+        let maybe_req_id = self
+            .active_requests_by_provider
+            .lock()
+            .ok()
+            .and_then(|mut active| active.remove(&provider));
         if let Some(req_id) = maybe_req_id {
-            let entry_opt = {
-                let mut streams = self.streams.lock().await;
-                streams.remove(&req_id)
-            };
+            let entry_opt = self
+                .streams
+                .lock()
+                .ok()
+                .and_then(|mut streams| streams.remove(&req_id));
             if let Some(entry) = entry_opt {
                 let _ = entry.tx.send(WebStreamEvent::AuthRequired).await;
             }
@@ -767,7 +799,7 @@ impl TauriWebSessionTransport {
         };
         let target_url = Url::parse(target_url_str)
             .map_err(|e| format!("URL không hợp lệ `{target_url_str}`: {e}"))?;
-        let init_script = build_initialization_script(provider, &adapter);
+        let init_script = build_initialization_script(provider, adapter);
 
         tracing::info!(
             provider = provider.as_str(),
@@ -810,11 +842,6 @@ impl TauriWebSessionTransport {
                             url = url_str,
                             "hidden web provider redirected to login/CAPTCHA; surfacing window"
                         );
-                        let _ = runtime_for_nav.storage().set_web_provider_status(
-                            provider.as_str(),
-                            WebProviderStatus::RequiresAttention.as_str(),
-                            None,
-                        );
                         if let Ok(mut guard) = account_cache_for_nav[provider_index(provider)].lock() {
                             *guard = Some(WebAccountInfo {
                                 provider,
@@ -851,18 +878,27 @@ impl TauriWebSessionTransport {
                             },
                         );
 
+                        let runtime_clone = Arc::clone(&runtime_for_nav);
                         let streams_clone = Arc::clone(&streams_for_nav);
                         let active_clone = Arc::clone(&active_for_nav);
                         tauri::async_runtime::spawn(async move {
-                            let req_id = {
-                                let mut active = active_clone.lock().await;
-                                active.remove(&provider)
-                            };
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = runtime_clone.storage().set_web_provider_status(
+                                    provider.as_str(),
+                                    WebProviderStatus::RequiresAttention.as_str(),
+                                    None,
+                                );
+                            })
+                            .await;
+                            let req_id = active_clone
+                                .lock()
+                                .ok()
+                                .and_then(|mut active| active.remove(&provider));
                             if let Some(rid) = req_id {
-                                let entry_opt = {
-                                    let mut map = streams_clone.lock().await;
-                                    map.remove(&rid)
-                                };
+                                let entry_opt = streams_clone
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&rid));
                                 if let Some(entry) = entry_opt {
                                     let _ = entry.tx.send(WebStreamEvent::AuthRequired).await;
                                 }
@@ -972,7 +1008,7 @@ impl TauriWebSessionTransport {
         &self,
         provider: WebProviderKind,
     ) -> Result<WebAccountInfoDto, String> {
-        let account = self.read_account_info(provider);
+        let account = self.read_account_info_async(provider).await;
         if account.status != WebProviderStatus::Connected {
             return Ok(self.build_account_dto(account));
         }
@@ -998,7 +1034,7 @@ impl TauriWebSessionTransport {
         );
         // Wait for the bridge `models_discovered` event instead of a fixed sleep.
         let _ = tokio::time::timeout(Duration::from_millis(2_500), notified).await;
-        Ok(self.build_account_dto(self.read_account_info(provider)))
+        Ok(self.build_account_dto(self.read_account_info_async(provider).await))
     }
 
     pub async fn select_model(
@@ -1027,31 +1063,36 @@ impl TauriWebSessionTransport {
             guard.selected_model = Some(selected_alias.clone());
         }
 
-        // Persist the selected variant to runtime config so gateway routing & subsequent
-        // restarts honor the chosen web model variant for this provider.
-        let _ = self.runtime.update_config(|c| {
-            let alias = provider.model_alias();
-            let provider_str = provider.as_str();
-            let is_primary_provider = c
-                .gateway
-                .primary_route
-                .as_deref()
-                .is_some_and(|p| WebProviderKind::parse(p) == Some(provider))
-                || WebProviderKind::parse(&c.llm.provider) == Some(provider)
-                || WebProviderKind::from_model_alias(&c.llm.model) == Some(provider);
-            if is_primary_provider {
-                c.llm.provider = provider_str.to_string();
-                c.llm.model = selected_alias.clone();
-            }
-            if let Some(route) = c.gateway.routes.iter_mut().find(|r| {
-                r.id.eq_ignore_ascii_case(alias)
-                    || WebProviderKind::parse(&r.provider) == Some(provider)
-                    || WebProviderKind::from_model_alias(&r.model) == Some(provider)
-            }) {
-                route.provider = provider_str.to_string();
-                route.model = selected_alias.clone();
-            }
-        });
+        // Persist the selected variant to runtime config off the async worker thread so
+        // gateway routing & subsequent restarts honor the chosen web model variant.
+        let runtime_for_cfg = Arc::clone(&self.runtime);
+        let selected_alias_for_cfg = selected_alias.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = runtime_for_cfg.update_config(|c| {
+                let alias = provider.model_alias();
+                let provider_str = provider.as_str();
+                let is_primary_provider = c
+                    .gateway
+                    .primary_route
+                    .as_deref()
+                    .is_some_and(|p| WebProviderKind::parse(p) == Some(provider))
+                    || WebProviderKind::parse(&c.llm.provider) == Some(provider)
+                    || WebProviderKind::from_model_alias(&c.llm.model) == Some(provider);
+                if is_primary_provider {
+                    c.llm.provider = provider_str.to_string();
+                    c.llm.model = selected_alias_for_cfg.clone();
+                }
+                if let Some(route) = c.gateway.routes.iter_mut().find(|r| {
+                    r.id.eq_ignore_ascii_case(alias)
+                        || WebProviderKind::parse(&r.provider) == Some(provider)
+                        || WebProviderKind::from_model_alias(&r.model) == Some(provider)
+                }) {
+                    route.provider = provider_str.to_string();
+                    route.model = selected_alias_for_cfg.clone();
+                }
+            });
+        })
+        .await;
 
         if let Some(ref target) = variant
             && let Some(win) = self
@@ -1069,7 +1110,7 @@ impl TauriWebSessionTransport {
             let _ = tokio::time::timeout(Duration::from_millis(1_500), notified).await;
         }
 
-        let dto = self.build_account_dto(self.read_account_info(provider));
+        let dto = self.build_account_dto(self.read_account_info_async(provider).await);
         let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
         Ok(dto)
     }
@@ -1132,10 +1173,15 @@ impl TauriWebSessionTransport {
             }
         }
 
-        self.runtime
-            .storage()
-            .reset_web_provider_account(provider.as_str())
-            .map_err(|e| e.to_string())?;
+        let runtime_for_reset = Arc::clone(&self.runtime);
+        tokio::task::spawn_blocking(move || {
+            runtime_for_reset
+                .storage()
+                .reset_web_provider_account(provider.as_str())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let info = WebAccountInfo {
             provider,
             status: WebProviderStatus::Disconnected,
@@ -1158,10 +1204,11 @@ impl TauriWebSessionTransport {
         is_done: bool,
         error: Option<String>,
     ) {
-        let tx_opt = {
-            let streams = self.streams.lock().await;
-            streams.get(&request_id).map(|entry| entry.tx.clone())
-        };
+        let tx_opt = self
+            .streams
+            .lock()
+            .ok()
+            .and_then(|streams| streams.get(&request_id).map(|entry| entry.tx.clone()));
         let Some(tx) = tx_opt else {
             return;
         };
@@ -1194,10 +1241,12 @@ impl TauriWebSessionTransport {
         }
 
         if should_remove {
-            let mut streams = self.streams.lock().await;
-            streams.remove(&request_id);
-            let mut active = self.active_requests_by_provider.lock().await;
-            active.retain(|_, rid| rid != &request_id);
+            if let Ok(mut streams) = self.streams.lock() {
+                streams.remove(&request_id);
+            }
+            if let Ok(mut active) = self.active_requests_by_provider.lock() {
+                active.retain(|_, rid| rid != &request_id);
+            }
         }
     }
 
@@ -1209,11 +1258,12 @@ impl TauriWebSessionTransport {
     ) {
         match event.trim().to_ascii_lowercase().as_str() {
             "ready" => {
-                let current = self.read_account_info(provider);
+                let current = self.read_account_info_async(provider).await;
                 if current.status != WebProviderStatus::Connected {
                     let now = Utc::now().timestamp();
-                    if let Err(err) =
-                        self.persist_status(provider, WebProviderStatus::Connected, Some(now))
+                    if let Err(err) = self
+                        .persist_status_async(provider, WebProviderStatus::Connected, Some(now))
+                        .await
                     {
                         tracing::warn!(provider = provider.as_str(), error = %err, "failed to persist Connected status");
                     }
@@ -1240,17 +1290,16 @@ impl TauriWebSessionTransport {
                     )
                 });
                 self.set_provider_unready_error(provider, err_detail.clone());
-                let current = self.read_account_info(provider);
-                let has_active_request = {
-                    let active = self.active_requests_by_provider.lock().await;
-                    active.contains_key(&provider)
-                };
+                let current = self.read_account_info_async(provider).await;
+                let has_active_request = self
+                    .active_requests_by_provider
+                    .lock()
+                    .ok()
+                    .is_some_and(|active| active.contains_key(&provider));
                 if current.status == WebProviderStatus::Connected || has_active_request {
-                    let _ = self.persist_status(
-                        provider,
-                        WebProviderStatus::RequiresAttention,
-                        None,
-                    );
+                    let _ = self
+                        .persist_status_async(provider, WebProviderStatus::RequiresAttention, None)
+                        .await;
                     if let Some(win) = self
                         .app
                         .get_webview_window(window_label_for_provider(provider))
@@ -1268,6 +1317,7 @@ impl TauriWebSessionTransport {
                 }
             }
             "models_discovered" | "model_selected" => {
+                let mut changed = false;
                 if let Some(raw_json) = detail.as_deref()
                     && let Ok(parsed) =
                         serde_json::from_str::<DiscoveredModelsEventPayload>(raw_json)
@@ -1279,11 +1329,13 @@ impl TauriWebSessionTransport {
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
+                            && guard.active_model.as_deref() != Some(act)
                         {
                             guard.active_model = Some(act.to_string());
+                            changed = true;
                         }
                         if !parsed.models.is_empty() {
-                            guard.discovered_models = parsed
+                            let next_models: Vec<WebDiscoveredModel> = parsed
                                 .models
                                 .into_iter()
                                 .filter(|m| !m.id.trim().is_empty() && !m.label.trim().is_empty())
@@ -1306,10 +1358,17 @@ impl TauriWebSessionTransport {
                                     }
                                 })
                                 .collect();
+                            if guard.discovered_models != next_models {
+                                guard.discovered_models = next_models;
+                                changed = true;
+                            }
                         }
                     }
-                    let dto = self.build_account_dto(self.read_account_info(provider));
-                    let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
+                    if changed {
+                        let dto =
+                            self.build_account_dto(self.read_account_info_async(provider).await);
+                        let _ = self.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
+                    }
                 }
                 self.provider_sync(provider).models_notify.notify_waiters();
             }
@@ -1339,7 +1398,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
         is_new_chat: bool,
         model_variant: Option<&str>,
     ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
-        let account = self.read_account_info(provider);
+        let account = self.read_account_info_async(provider).await;
         if account.status != WebProviderStatus::Connected {
             return Err(GatewayError::AuthenticationRequired {
                 provider: provider.as_str().to_string(),
@@ -1390,7 +1449,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
         // honoring the configured route/LLM timeout and fast-failing on auth/unready errors.
         let ready_timeout = self.configured_ready_timeout(provider);
         if let Err(msg) = self.wait_until_ready(provider, ready_timeout).await {
-            let status = self.read_account_info(provider).status;
+            let status = self.read_account_info_async(provider).await.status;
             let has_unready_err = self
                 .provider_sync(provider)
                 .last_unready_error
@@ -1412,8 +1471,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
 
         let (tx, rx) = mpsc::channel(128);
         let tx_drop_watch = tx.clone();
-        {
-            let mut streams = self.streams.lock().await;
+        if let Ok(mut streams) = self.streams.lock() {
             streams.insert(
                 request_id.to_string(),
                 StreamEntry {
@@ -1422,8 +1480,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
                 },
             );
         }
-        {
-            let mut active = self.active_requests_by_provider.lock().await;
+        if let Ok(mut active) = self.active_requests_by_provider.lock() {
             active.insert(provider, request_id.to_string());
         }
 
@@ -1436,13 +1493,12 @@ impl WebSessionTransport for TauriWebSessionTransport {
         let req_id_for_drop = request_id.to_string();
         tauri::async_runtime::spawn(async move {
             tx_drop_watch.closed().await;
-            let removed = {
-                let mut streams = streams_for_drop.lock().await;
-                streams.remove(&req_id_for_drop).is_some()
-            };
+            let removed = streams_for_drop
+                .lock()
+                .ok()
+                .is_some_and(|mut streams| streams.remove(&req_id_for_drop).is_some());
             if removed {
-                {
-                    let mut active = active_for_drop.lock().await;
+                if let Ok(mut active) = active_for_drop.lock() {
                     active.retain(|_, rid| rid != &req_id_for_drop);
                 }
                 if let Some(win) = app_for_drop.get_webview_window(&label_for_drop) {
@@ -1479,10 +1535,12 @@ impl WebSessionTransport for TauriWebSessionTransport {
         );
 
         if let Err(err) = win.eval(&eval_script) {
-            let mut streams = self.streams.lock().await;
-            streams.remove(request_id);
-            let mut active = self.active_requests_by_provider.lock().await;
-            active.remove(&provider);
+            if let Ok(mut streams) = self.streams.lock() {
+                streams.remove(request_id);
+            }
+            if let Ok(mut active) = self.active_requests_by_provider.lock() {
+                active.remove(&provider);
+            }
             return Err(GatewayError::Api {
                 provider: provider.as_str().to_string(),
                 status: 500,
@@ -1494,7 +1552,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
     }
 
     async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
-        self.read_account_info(provider)
+        self.read_account_info_async(provider).await
     }
 }
 

@@ -277,26 +277,46 @@ pub fn is_web_model_alias(model: &str) -> bool {
     WebProviderKind::from_model_alias(model).is_some()
 }
 
+/// Incremental local token counter matching [`estimate_tokens_local`] without
+/// buffering the entire streamed output in memory.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct LocalTokenCounter {
+    ascii_chars: u64,
+    non_ascii_chars: u64,
+    has_non_whitespace: bool,
+}
+
+impl LocalTokenCounter {
+    pub(crate) fn push_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_whitespace() {
+                self.has_non_whitespace = true;
+            }
+            if ch.is_ascii() {
+                self.ascii_chars += 1;
+            } else {
+                self.non_ascii_chars += 1;
+            }
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        if !self.has_non_whitespace {
+            return 0;
+        }
+        (self.ascii_chars.div_ceil(4) + self.non_ascii_chars.div_ceil(2)).max(1)
+    }
+}
+
 /// Local tokenizer approximation for web-subscription calls where the remote web UI
 /// does not return exact API token counts.
 ///
 /// Uses ~4 chars/token for ASCII/Latin text and ~2 chars/token for non-ASCII (e.g., CJK/Vietnamese
 /// multi-byte scripts), always returning at least 1 for non-empty input.
 pub fn estimate_tokens_local(text: &str) -> u64 {
-    if text.trim().is_empty() {
-        return 0;
-    }
-    let mut ascii_chars = 0u64;
-    let mut non_ascii_chars = 0u64;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii_chars += 1;
-        } else {
-            non_ascii_chars += 1;
-        }
-    }
-    let est = ascii_chars.div_ceil(4) + non_ascii_chars.div_ceil(2);
-    est.max(1)
+    let mut counter = LocalTokenCounter::default();
+    counter.push_str(text);
+    counter.finish()
 }
 
 #[cfg(test)]
@@ -392,5 +412,10 @@ mod tests {
         assert_eq!(estimate_tokens_local("hello world!"), 3);
         let vn = estimate_tokens_local("Xin chào thế giới");
         assert!(vn >= 5);
+
+        let mut streamed = LocalTokenCounter::default();
+        streamed.push_str("Xin chào ");
+        streamed.push_str("thế giới");
+        assert_eq!(streamed.finish(), vn);
     }
 }
