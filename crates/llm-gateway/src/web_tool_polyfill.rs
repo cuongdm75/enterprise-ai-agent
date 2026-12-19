@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_types::{ToolCall, ToolSpec};
@@ -63,20 +64,42 @@ fn append_compact_tool_signatures(out: &mut String, tools: &[ToolSpec]) {
         let sig = format_compact_tool_signature(tool);
         let desc = truncate_inline_text(tool.description.trim(), 160);
         if desc.is_empty() {
-            out.push_str(&format!("- `{sig}`\n"));
+            let _ = writeln!(out, "- `{sig}`");
         } else {
-            out.push_str(&format!("- `{sig}`: {desc}\n"));
+            let _ = writeln!(out, "- `{sig}`: {desc}");
         }
     }
 }
 
 fn truncate_inline_text(text: &str, max_chars: usize) -> String {
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.chars().count() <= max_chars {
-        return normalized;
+    if max_chars == 0 {
+        return String::new();
     }
-    let truncated: String = normalized.chars().take(max_chars.saturating_sub(3)).collect();
-    format!("{truncated}...")
+    let mut out = String::with_capacity(text.len().min(max_chars));
+    let mut char_count = 0usize;
+    let mut first = true;
+    for word in text.split_whitespace() {
+        let word_chars = word.chars().count();
+        let sep_chars = usize::from(!first);
+        if char_count + sep_chars + word_chars <= max_chars {
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(word);
+            char_count += sep_chars + word_chars;
+            first = false;
+        } else {
+            // Exceeds max_chars: rebuild truncated prefix up to max_chars - 3 and append "...".
+            let limit = max_chars.saturating_sub(3);
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(word);
+            let truncated: String = out.chars().take(limit).collect();
+            return format!("{truncated}...");
+        }
+    }
+    out
 }
 
 /// Renders a JSON Schema `ToolSpec` as a compact TypeScript-style signature, e.g.
@@ -256,6 +279,7 @@ enum ParserState {
 pub struct StreamXmlToolParser {
     state: ParserState,
     buffer: String,
+    close_scan_pos: usize,
     tool_calls: Vec<ToolCall>,
 }
 
@@ -270,6 +294,7 @@ impl StreamXmlToolParser {
         Self {
             state: ParserState::Outside,
             buffer: String::new(),
+            close_scan_pos: 0,
             tool_calls: Vec::new(),
         }
     }
@@ -283,6 +308,10 @@ impl StreamXmlToolParser {
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<XmlParserEvent> {
         if chunk.is_empty() {
             return Vec::new();
+        }
+        // Fast path: plain prose chunk with no tag start character and empty carry buffer.
+        if self.state == ParserState::Outside && self.buffer.is_empty() && !chunk.contains('<') {
+            return vec![XmlParserEvent::TextDelta(chunk.to_string())];
         }
         self.buffer.push_str(chunk);
         let mut events = Vec::new();
@@ -300,6 +329,7 @@ impl StreamXmlToolParser {
         }
 
         let remaining = std::mem::take(&mut self.buffer);
+        self.close_scan_pos = 0;
         match self.state {
             ParserState::Outside => {
                 if !remaining.is_empty() {
@@ -340,6 +370,7 @@ impl StreamXmlToolParser {
                         }
                         let after = open_idx + EAA_TOOL_OPEN_TAG.len();
                         self.buffer.drain(..after);
+                        self.close_scan_pos = 0;
                         self.state = ParserState::InsideTool;
                         continue;
                     }
@@ -348,17 +379,25 @@ impl StreamXmlToolParser {
                     let keep_len = longest_tag_prefix_suffix(&self.buffer, EAA_TOOL_OPEN_TAG);
                     let emit_len = self.buffer.len() - keep_len;
                     if emit_len > 0 {
-                        let text = self.buffer[..emit_len].to_string();
-                        self.buffer.drain(..emit_len);
+                        let text = if keep_len == 0 {
+                            std::mem::take(&mut self.buffer)
+                        } else {
+                            let t = self.buffer[..emit_len].to_string();
+                            self.buffer.drain(..emit_len);
+                            t
+                        };
                         events.push(XmlParserEvent::TextDelta(text));
                     }
                     break;
                 }
                 ParserState::InsideTool => {
-                    if let Some(close_idx) = self.buffer.find(EAA_TOOL_CLOSE_TAG) {
+                    let search_start = self.close_scan_pos.min(self.buffer.len());
+                    if let Some(rel_idx) = self.buffer[search_start..].find(EAA_TOOL_CLOSE_TAG) {
+                        let close_idx = search_start + rel_idx;
                         let raw_payload = self.buffer[..close_idx].to_string();
                         let after = close_idx + EAA_TOOL_CLOSE_TAG.len();
                         self.buffer.drain(..after);
+                        self.close_scan_pos = 0;
                         self.state = ParserState::Outside;
 
                         match parse_tool_payload(&raw_payload) {
@@ -377,6 +416,16 @@ impl StreamXmlToolParser {
                         }
                         continue;
                     }
+                    // Advance scan cursor so large streamed JSON payloads are scanned in O(N)
+                    // rather than rescanning from byte 0 on every chunk.
+                    let mut next_pos = self
+                        .buffer
+                        .len()
+                        .saturating_sub(EAA_TOOL_CLOSE_TAG.len().saturating_sub(1));
+                    while next_pos > 0 && !self.buffer.is_char_boundary(next_pos) {
+                        next_pos -= 1;
+                    }
+                    self.close_scan_pos = next_pos;
                     break;
                 }
             }
@@ -624,5 +673,42 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "x < y and <eaa_nope>");
+    }
+
+    #[test]
+    fn parser_incremental_close_scan_handles_large_unicode_tool_payloads() {
+        let mut parser = StreamXmlToolParser::new();
+        let body = "Nội dung báo cáo tài chính Quý 4 — ".repeat(200);
+        let full = format!(
+            "Start <eaa_tool>{{\"name\":\"write_doc\",\"arguments\":{{\"text\":\"{body}\"}}}}</eaa_tool> End"
+        );
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        // Feed in small multi-byte-safe slices to exercise close_scan_pos cursor advances
+        let mut idx = 0;
+        let bytes = full.as_bytes();
+        while idx < bytes.len() {
+            let mut end = (idx + 17).min(bytes.len());
+            while end < bytes.len() && !full.is_char_boundary(end) {
+                end += 1;
+            }
+            for ev in parser.push_chunk(&full[idx..end]) {
+                match ev {
+                    XmlParserEvent::TextDelta(d) => text.push_str(&d),
+                    XmlParserEvent::ToolCall(tc) => calls.push(tc),
+                }
+            }
+            idx = end;
+        }
+        for ev in parser.finish() {
+            match ev {
+                XmlParserEvent::TextDelta(d) => text.push_str(&d),
+                XmlParserEvent::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert_eq!(text, "Start  End");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_doc");
+        assert_eq!(calls[0].arguments["text"].as_str(), Some(body.as_str()));
     }
 }

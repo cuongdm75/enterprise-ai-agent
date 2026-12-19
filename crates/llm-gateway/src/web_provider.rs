@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use agent_llm::ChatRequest;
 use agent_types::{Message, MessageRole, ToolCall, ToolSpec};
 use async_trait::async_trait;
+use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -18,7 +21,7 @@ use crate::web_tool_polyfill::{
     build_incremental_tools_prompt, build_tool_polyfill_system_prompt, format_tool_result_block,
 };
 use crate::web_transport::{
-    WebProviderKind, WebSessionTransport, WebStreamEvent, estimate_tokens_local,
+    LocalTokenCounter, WebProviderKind, WebSessionTransport, WebStreamEvent, estimate_tokens_local,
 };
 
 pub const DEFAULT_WEB_PROVIDER_TIMEOUT_SECS: u64 = 120;
@@ -69,8 +72,28 @@ fn compute_split_hashes(messages: &[Message]) -> (String, String) {
     )
 }
 
-fn hash_message(hasher: &mut blake3::Hasher, msg: &Message) {
-    let role_tag = match msg.role {
+struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+
+impl io::Write for Blake3Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_message_parts(
+    hasher: &mut blake3::Hasher,
+    role: MessageRole,
+    content: &str,
+    tool_name: Option<&str>,
+    tool_call_id: Option<&str>,
+    tool_calls: &[ToolCall],
+) {
+    let role_tag = match role {
         MessageRole::System => b"system" as &[u8],
         MessageRole::User => b"user",
         MessageRole::Assistant => b"assistant",
@@ -78,31 +101,40 @@ fn hash_message(hasher: &mut blake3::Hasher, msg: &Message) {
     };
     hasher.update(role_tag);
     hasher.update(b"\x1f");
-    hasher.update(msg.content.as_bytes());
+    hasher.update(content.as_bytes());
     hasher.update(b"\x1f");
-    if let Some(ref name) = msg.tool_name {
+    if let Some(name) = tool_name {
         hasher.update(name.as_bytes());
     }
     hasher.update(b"\x1f");
-    if let Some(ref id) = msg.tool_call_id {
+    if let Some(id) = tool_call_id {
         hasher.update(id.as_bytes());
     }
     hasher.update(b"\x1f");
-    hasher.update(&(msg.tool_calls.len() as u64).to_le_bytes());
-    for tc in &msg.tool_calls {
+    hasher.update(&(tool_calls.len() as u64).to_le_bytes());
+    for tc in tool_calls {
         hasher.update(tc.name.as_bytes());
         hasher.update(b"\x1e");
-        let args_str = serde_json::to_string(&tc.arguments).unwrap_or_default();
-        hasher.update(args_str.as_bytes());
+        let _ = serde_json::to_writer(Blake3Writer(hasher), &tc.arguments);
         hasher.update(b"\x1e");
     }
     hasher.update(b"\x1d");
 }
 
+fn hash_message(hasher: &mut blake3::Hasher, msg: &Message) {
+    hash_message_parts(
+        hasher,
+        msg.role,
+        &msg.content,
+        msg.tool_name.as_deref(),
+        msg.tool_call_id.as_deref(),
+        &msg.tool_calls,
+    );
+}
+
 fn hash_assistant_reply(content: &str, tool_calls: &[ToolCall]) -> String {
-    let msg = Message::assistant(content.to_string(), tool_calls.to_vec());
     let mut hasher = blake3::Hasher::new();
-    hash_message(&mut hasher, &msg);
+    hash_message_parts(&mut hasher, MessageRole::Assistant, content, None, None, tool_calls);
     hasher.finalize().to_hex().to_string()
 }
 
@@ -112,31 +144,26 @@ fn hash_single_tool(tool: &ToolSpec) -> String {
     hasher.update(b"\x1f");
     hasher.update(tool.description.as_bytes());
     hasher.update(b"\x1f");
-    let schema_str = serde_json::to_string(&tool.input_schema).unwrap_or_default();
-    hasher.update(schema_str.as_bytes());
+    let _ = serde_json::to_writer(Blake3Writer(&mut hasher), &tool.input_schema);
     hasher.finalize().to_hex().to_string()
 }
 
-fn collect_tool_hashes(tools: &[ToolSpec]) -> HashMap<String, String> {
-    let mut map = HashMap::with_capacity(tools.len());
-    for t in tools {
-        map.insert(t.name.clone(), hash_single_tool(t));
-    }
-    map
-}
-
-fn diff_changed_tools<'a>(
-    tools: &'a [ToolSpec],
-    known_tool_hashes: &HashMap<String, String>,
-) -> Vec<ToolSpec> {
+fn compute_tool_hashes_and_diff(
+    tools: &[ToolSpec],
+    known_tool_hashes: Option<&HashMap<String, String>>,
+) -> (Vec<ToolSpec>, Vec<(String, String)>) {
+    let mut all_hashes = Vec::with_capacity(tools.len());
     let mut changed = Vec::new();
     for t in tools {
         let h = hash_single_tool(t);
-        if known_tool_hashes.get(&t.name) != Some(&h) {
+        if let Some(known) = known_tool_hashes
+            && known.get(&t.name) != Some(&h)
+        {
             changed.push(t.clone());
         }
+        all_hashes.push((t.name.clone(), h));
     }
-    changed
+    (changed, all_hashes)
 }
 
 /// Composes a full context prompt for a fresh web chat (`is_new_chat = true`).
@@ -215,6 +242,12 @@ fn compose_incremental_prompt_with_delta(
     sections.join("\n\n")
 }
 
+#[derive(Serialize)]
+struct BorrowedToolCallPayload<'a> {
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+}
+
 fn render_single_message(msg: &Message) -> String {
     match msg.role {
         MessageRole::System => format!("[System]\n{}", msg.content),
@@ -222,20 +255,21 @@ fn render_single_message(msg: &Message) -> String {
         MessageRole::Assistant => {
             let mut out = String::new();
             if !msg.content.trim().is_empty() {
-                out.push_str(&format!("[Assistant]\n{}", msg.content));
+                let _ = write!(out, "[Assistant]\n{}", msg.content);
             }
             for tc in &msg.tool_calls {
-                let payload = serde_json::json!({
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                });
+                let payload = BorrowedToolCallPayload {
+                    name: &tc.name,
+                    arguments: &tc.arguments,
+                };
+                let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&format!(
-                    "[Assistant Tool Call]\n<eaa_tool>\n{}\n</eaa_tool>",
-                    payload
-                ));
+                let _ = write!(
+                    out,
+                    "[Assistant Tool Call]\n<eaa_tool>\n{serialized}\n</eaa_tool>"
+                );
             }
             out
         }
@@ -305,68 +339,76 @@ impl WebAccountProvider {
     /// (`is_new_chat = false`) or requires a fresh chat (`is_new_chat = true`), returning
     /// `(is_new_chat, prompt_text)`.
     pub fn prepare_prompt(&self, req: &ChatRequest) -> (bool, String) {
-        self.prepare_prompt_for_model(req, WebProviderKind::extract_model_variant(&self.model).as_deref())
+        let (is_new_chat, prompt, _) = self.prepare_prompt_for_model(
+            req,
+            WebProviderKind::extract_model_variant(&self.model).as_deref(),
+        );
+        (is_new_chat, prompt)
     }
 
     fn prepare_prompt_for_model(
         &self,
         req: &ChatRequest,
         model_variant: Option<&str>,
-    ) -> (bool, String) {
-        let state_opt = self
-            .sync_state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
-
-        if let Some(state) = state_opt
-            && state.last_model_variant.as_deref() == model_variant
-            && req.messages.len() > state.last_input_len
-        {
-            let (prefix_sys_hash, prefix_conv_hash) =
-                compute_split_hashes(&req.messages[..state.last_input_len]);
-            if prefix_conv_hash == state.last_conversation_hash {
+    ) -> (bool, String, Vec<(String, String)>) {
+        // Inspect sync_state under lock without cloning ConversationSyncState/known_tool_hashes.
+        let incremental_plan = {
+            let guard = self.sync_state.lock().ok();
+            guard.as_deref().and_then(|state_opt| {
+                let state = state_opt.as_ref()?;
+                if state.last_model_variant.as_deref() != model_variant
+                    || req.messages.len() <= state.last_input_len
+                {
+                    return None;
+                }
+                let (prefix_sys_hash, prefix_conv_hash) =
+                    compute_split_hashes(&req.messages[..state.last_input_len]);
+                if prefix_conv_hash != state.last_conversation_hash {
+                    return None;
+                }
                 if prefix_sys_hash != state.last_system_hash {
                     tracing::debug!(
                         provider = %self.id,
                         "system prompt drifted but conversation prefix matched; keeping incremental web session"
                     );
                 }
-                // Check if the message right after the previous input is the assistant reply
-                // we returned (normal orchestrator loop: [..., Assistant(ours), Tool/User...]).
                 let next_msg = &req.messages[state.last_input_len];
-                if next_msg.role == MessageRole::Assistant {
+                let start_idx = if next_msg.role == MessageRole::Assistant {
                     let next_hash =
                         hash_assistant_reply(&next_msg.content, &next_msg.tool_calls);
                     if next_hash == state.last_assistant_hash
                         && req.messages.len() > state.last_input_len + 1
                     {
-                        let new_msgs = &req.messages[state.last_input_len + 1..];
-                        let delta_tools =
-                            diff_changed_tools(&req.tools, &state.known_tool_hashes);
-                        let prompt = compose_incremental_prompt_with_delta(
-                            new_msgs,
-                            &delta_tools,
-                            !state.has_sent_tool_protocol,
-                        );
-                        return (false, prompt);
+                        state.last_input_len + 1
+                    } else {
+                        return None;
                     }
                 } else {
-                    // Caller appended a new message directly without echoing our assistant turn.
-                    let new_msgs = &req.messages[state.last_input_len..];
-                    let delta_tools = diff_changed_tools(&req.tools, &state.known_tool_hashes);
-                    let prompt = compose_incremental_prompt_with_delta(
-                        new_msgs,
-                        &delta_tools,
-                        !state.has_sent_tool_protocol,
-                    );
-                    return (false, prompt);
-                }
-            }
+                    state.last_input_len
+                };
+                let (delta_tools, tool_hashes) =
+                    compute_tool_hashes_and_diff(&req.tools, Some(&state.known_tool_hashes));
+                Some((
+                    start_idx,
+                    delta_tools,
+                    tool_hashes,
+                    !state.has_sent_tool_protocol,
+                ))
+            })
+        };
+
+        if let Some((start_idx, delta_tools, tool_hashes, send_full_protocol)) = incremental_plan {
+            let prompt = compose_incremental_prompt_with_delta(
+                &req.messages[start_idx..],
+                &delta_tools,
+                send_full_protocol,
+            );
+            return (false, prompt, tool_hashes);
         }
 
+        let (_, tool_hashes) = compute_tool_hashes_and_diff(&req.tools, None);
         let prompt = compose_full_context_prompt(&req.messages, &req.tools);
-        (true, prompt)
+        (true, prompt, tool_hashes)
     }
 
     async fn execute_chat(
@@ -397,7 +439,7 @@ impl WebAccountProvider {
             .to_string();
         let model_variant = WebProviderKind::extract_model_variant(&effective_model);
 
-        let (is_new_chat, prompt) =
+        let (is_new_chat, prompt, tool_hashes) =
             self.prepare_prompt_for_model(&req, model_variant.as_deref());
         let request_id = format!("web_{}", Uuid::new_v4().simple());
         let prompt_tokens = estimate_tokens_local(&prompt);
@@ -438,7 +480,7 @@ impl WebAccountProvider {
 
         let mut parser = StreamXmlToolParser::new();
         let mut full_content = String::new();
-        let mut raw_output = String::new();
+        let mut completion_token_counter = LocalTokenCounter::default();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
 
         let stream_result: GatewayResult<()> = async {
@@ -472,7 +514,7 @@ impl WebAccountProvider {
 
                 match event {
                     WebStreamEvent::Delta(chunk) => {
-                        raw_output.push_str(&chunk);
+                        completion_token_counter.push_str(&chunk);
                         for parsed in parser.push_chunk(&chunk) {
                             dispatch_parser_event(
                                 parsed,
@@ -532,7 +574,7 @@ impl WebAccountProvider {
             return Err(err);
         }
 
-        let completion_tokens = estimate_tokens_local(&raw_output);
+        let completion_tokens = completion_token_counter.finish();
         let usage = UsageStats {
             prompt_tokens,
             completion_tokens,
@@ -552,40 +594,28 @@ impl WebAccountProvider {
             });
         }
 
-        // Persist stateful conversation sync snapshot for incremental follow-up turns.
-        let mut known_tool_hashes = if is_new_chat {
-            HashMap::new()
-        } else {
-            self.sync_state
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| s.known_tool_hashes.clone()))
-                .unwrap_or_default()
-        };
-        let prev_has_sent_protocol = if is_new_chat {
-            false
-        } else {
-            self.sync_state
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| s.has_sent_tool_protocol))
-                .unwrap_or(false)
-        };
-        known_tool_hashes.extend(collect_tool_hashes(&req.tools));
-        let has_sent_tool_protocol = prev_has_sent_protocol || !req.tools.is_empty();
-
+        // Persist stateful conversation sync snapshot in-place (single lock, zero HashMap clones).
         let (last_system_hash, last_conversation_hash) = compute_split_hashes(&req.messages);
-        let new_state = ConversationSyncState {
-            last_system_hash,
-            last_conversation_hash,
-            last_input_len: req.messages.len(),
-            last_assistant_hash: hash_assistant_reply(&full_content, &tool_calls),
-            known_tool_hashes,
-            has_sent_tool_protocol,
-            last_model_variant: model_variant,
-        };
+        let last_assistant_hash = hash_assistant_reply(&full_content, &tool_calls);
+        let has_tools = !req.tools.is_empty();
         if let Ok(mut guard) = self.sync_state.lock() {
-            *guard = Some(new_state);
+            let (mut known_tool_hashes, prev_has_sent_protocol) = if is_new_chat {
+                (HashMap::with_capacity(tool_hashes.len()), false)
+            } else if let Some(prev) = guard.take() {
+                (prev.known_tool_hashes, prev.has_sent_tool_protocol)
+            } else {
+                (HashMap::with_capacity(tool_hashes.len()), false)
+            };
+            known_tool_hashes.extend(tool_hashes);
+            *guard = Some(ConversationSyncState {
+                last_system_hash,
+                last_conversation_hash,
+                last_input_len: req.messages.len(),
+                last_assistant_hash,
+                known_tool_hashes,
+                has_sent_tool_protocol: prev_has_sent_protocol || has_tools,
+                last_model_variant: model_variant,
+            });
         }
 
         Ok(NormalizedChatResponse {

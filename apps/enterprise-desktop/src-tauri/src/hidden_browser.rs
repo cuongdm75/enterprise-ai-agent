@@ -54,6 +54,12 @@ fn host_search_family(host: &str) -> Option<&'static str> {
     }
 }
 
+fn is_subdomain_of(host: &str, domain: &str) -> bool {
+    host.len() > domain.len()
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
 fn extract_normalized_query_param(url: &Url) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k.eq_ignore_ascii_case("q"))
@@ -131,8 +137,8 @@ impl TauriHiddenBrowserBackend {
                 let host_ok = match (&pending.expected_host, &delivered_host) {
                     (Some(exp), Some(got)) => {
                         got == exp
-                            || got.ends_with(&format!(".{exp}"))
-                            || exp.ends_with(&format!(".{got}"))
+                            || is_subdomain_of(got, exp)
+                            || is_subdomain_of(exp, got)
                             || (host_search_family(exp).is_some()
                                 && host_search_family(exp) == host_search_family(got))
                     }
@@ -224,7 +230,6 @@ impl TauriHiddenBrowserBackend {
                 )
             })?;
 
-            let init_script = build_snapshot_init_script();
             let _win = WebviewWindowBuilder::new(
                 &app,
                 RESEARCH_HIDDEN_WINDOW_LABEL,
@@ -236,7 +241,7 @@ impl TauriHiddenBrowserBackend {
             .focused(false)
             .skip_taskbar(true)
             .data_directory(profile_dir)
-            .initialization_script(&init_script)
+            .initialization_script(SNAPSHOT_INIT_SCRIPT)
             .build()
             .map_err(|e| format!("failed to build hidden research WebView: {e}"))?;
 
@@ -347,13 +352,14 @@ impl HiddenBrowserBackend for TauriHiddenBrowserBackend {
     }
 }
 
-fn build_snapshot_init_script() -> String {
-    r#"
+const SNAPSHOT_INIT_SCRIPT: &str = r#"
 (function () {
   "use strict";
   let sent = false;
   let observer = null;
   let quietTimer = null;
+  let serpCapTimer = null;
+  let serpDetected = false;
 
   function invokeSnapshot() {
     if (sent) return;
@@ -368,6 +374,10 @@ fn build_snapshot_init_script() -> String {
       clearTimeout(quietTimer);
       quietTimer = null;
     }
+    if (serpCapTimer) {
+      clearTimeout(serpCapTimer);
+      serpCapTimer = null;
+    }
     try {
       const html = document.documentElement ? document.documentElement.outerHTML : "";
       const payload = { requestId: "", url: href, html: html };
@@ -380,12 +390,17 @@ fn build_snapshot_init_script() -> String {
   }
 
   function hasSerpResults() {
+    if (serpDetected) return true;
     try {
-      return Boolean(
+      if (
         document.querySelector(
           "a.result-link, a.result__a, article[data-testid='result'], li.b_algo, div.g h3, div.MjjYud h3, .anomaly-modal, #captcha-form"
         )
-      );
+      ) {
+        serpDetected = true;
+        return true;
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -400,7 +415,15 @@ fn build_snapshot_init_script() -> String {
     const maxTimer = setTimeout(invokeSnapshot, 1200);
     const armQuietTimer = () => {
       if (quietTimer) clearTimeout(quietTimer);
-      const delay = hasSerpResults() ? 150 : 500;
+      const hasSerp = hasSerpResults();
+      if (hasSerp && !serpCapTimer) {
+        // Once SERP results exist, bound remaining settle time even if ads/trackers keep mutating DOM.
+        serpCapTimer = setTimeout(() => {
+          clearTimeout(maxTimer);
+          invokeSnapshot();
+        }, 180);
+      }
+      const delay = hasSerp ? 90 : 450;
       quietTimer = setTimeout(() => {
         clearTimeout(maxTimer);
         invokeSnapshot();
@@ -426,9 +449,7 @@ fn build_snapshot_init_script() -> String {
     window.addEventListener("load", invokeSnapshot, { once: true });
   }
 })();
-"#
-    .to_string()
-}
+"#;
 
 #[tauri::command]
 pub fn on_research_browser_snapshot(
