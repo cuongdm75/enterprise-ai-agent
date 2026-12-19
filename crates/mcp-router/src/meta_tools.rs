@@ -2,6 +2,7 @@
 //! that let the LLM dynamically unlock relevant domain tools on demand.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use agent_types::ToolSpec;
 use schemars::JsonSchema;
@@ -202,43 +203,68 @@ pub fn is_meta_tool(name: &str) -> bool {
 
 /// Returns the [`ToolSpec`] definitions for the two pinned meta-tools, generated
 /// from [`SearchAvailableToolsArgs`] and [`ActivateAppDomainArgs`] via `schemars::schema_for!`.
+///
+/// The generated schemas are cached in a process-wide [`OnceLock`] so per-turn
+/// tool selection never re-runs `schemars::schema_for!` or JSON conversion.
 pub fn meta_tool_specs() -> Vec<ToolSpec> {
-    let mut search_schema = serde_json::to_value(schemars::schema_for!(SearchAvailableToolsArgs))
-        .unwrap_or_else(|_| {
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" }
-                },
-                "required": ["query"]
-            })
-        });
-    patch_domain_schema_with_aliases(&mut search_schema, true);
+    static CACHED: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut search_schema =
+                serde_json::to_value(schemars::schema_for!(SearchAvailableToolsArgs))
+                    .unwrap_or_else(|_| {
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" }
+                            },
+                            "required": ["query"]
+                        })
+                    });
+            patch_domain_schema_with_aliases(&mut search_schema, true);
 
-    let mut activate_schema = serde_json::to_value(schemars::schema_for!(ActivateAppDomainArgs))
-        .unwrap_or_else(|_| {
-            json!({
-                "type": "object",
-                "properties": {
-                    "domain": { "type": "string" }
-                },
-                "required": ["domain"]
-            })
-        });
-    patch_domain_schema_with_aliases(&mut activate_schema, false);
+            let mut activate_schema =
+                serde_json::to_value(schemars::schema_for!(ActivateAppDomainArgs)).unwrap_or_else(
+                    |_| {
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "domain": { "type": "string" }
+                            },
+                            "required": ["domain"]
+                        })
+                    },
+                );
+            patch_domain_schema_with_aliases(&mut activate_schema, false);
 
-    vec![
-        ToolSpec {
-            name: META_TOOL_SEARCH.to_string(),
-            description: "Search across configured Craft & Business MCP servers to discover and unlock specialized tools needed for the current task. Use this whenever a needed tool is not yet in your active tool list.".to_string(),
-            input_schema: search_schema,
-        },
-        ToolSpec {
-            name: META_TOOL_ACTIVATE.to_string(),
-            description: "Activate and unlock core tools for a specific application domain or server ID (word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note) into your active toolset for upcoming turns.".to_string(),
-            input_schema: activate_schema,
-        },
-    ]
+            vec![
+                ToolSpec {
+                    name: META_TOOL_SEARCH.to_string(),
+                    description: "Search across configured Craft & Business MCP servers to discover and unlock specialized tools needed for the current task. Use this whenever a needed tool is not yet in your active tool list.".to_string(),
+                    input_schema: search_schema,
+                },
+                ToolSpec {
+                    name: META_TOOL_ACTIVATE.to_string(),
+                    description: "Activate and unlock core tools for a specific application domain or server ID (word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note) into your active toolset for upcoming turns.".to_string(),
+                    input_schema: activate_schema,
+                },
+            ]
+        })
+        .clone()
+}
+
+pub(crate) fn meta_tool_specs_minified() -> Vec<ToolSpec> {
+    static CACHED: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| crate::minify::minify_tool_specs(&meta_tool_specs()))
+        .clone()
+}
+
+pub(crate) fn meta_tool_specs_aggressive() -> Vec<ToolSpec> {
+    static CACHED: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| crate::minify::compress_tool_specs_aggressive(&meta_tool_specs()))
+        .clone()
 }
 
 /// Executes a pinned meta-tool (`search_available_tools` or `activate_app_domain`),

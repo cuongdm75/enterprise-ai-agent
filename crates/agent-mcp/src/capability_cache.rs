@@ -11,7 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::McpToolInfo;
+use crate::{McpToolAnnotations, McpToolInfo};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_COMPACT_PARAM_CHARS: usize = 160;
@@ -355,6 +355,13 @@ impl McpCapabilityCache {
         &self.path
     }
 
+    pub fn is_fresh(&self, server: &str, fingerprint: &str) -> bool {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(server)
+            .is_some_and(|entry| entry.fingerprint == fingerprint)
+    }
+
     pub fn get_if_fresh(&self, server: &str, fingerprint: &str) -> Option<CachedServerCapabilities> {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard
@@ -363,9 +370,80 @@ impl McpCapabilityCache {
             .cloned()
     }
 
+    pub fn get_tools_if_fresh(&self, server: &str, fingerprint: &str) -> Option<Vec<McpToolInfo>> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(server)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map(|entry| entry.tools.clone())
+    }
+
+    pub fn get_instructions_if_fresh(&self, server: &str, fingerprint: &str) -> Option<String> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(server)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .and_then(|entry| entry.server_instructions.clone())
+    }
+
+    pub fn get_tool_annotations_if_fresh(
+        &self,
+        server: &str,
+        fingerprint: &str,
+        raw_tool: &str,
+    ) -> Option<McpToolAnnotations> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(server)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .and_then(|entry| entry.tools.iter().find(|t| t.name == raw_tool))
+            .and_then(|t| t.annotations.clone())
+    }
+
     pub fn get_any(&self, server: &str) -> Option<CachedServerCapabilities> {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard.get(server).cloned()
+    }
+
+    pub fn upsert_capabilities(
+        &self,
+        server: &str,
+        fingerprint: String,
+        tools: Vec<McpToolInfo>,
+        commands: BTreeMap<String, String>,
+        instructions: Option<String>,
+    ) -> CachedServerCapabilities {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let (mut merged_commands, merged_instructions) = match guard.get(server) {
+                Some(existing) if existing.fingerprint == fingerprint => (
+                    existing.commands.clone(),
+                    instructions.or_else(|| existing.server_instructions.clone()),
+                ),
+                _ => (BTreeMap::new(), instructions),
+            };
+            merged_commands.extend(commands);
+            let updated = CachedServerCapabilities {
+                server: server.to_string(),
+                fingerprint,
+                cached_at_epoch_secs: now_epoch_secs(),
+                tools,
+                commands: merged_commands,
+                server_instructions: merged_instructions,
+            };
+            guard.insert(server.to_string(), updated.clone());
+            updated
+        };
+        if let Err(e) = self.save_locked() {
+            tracing::warn!(
+                path = %self.path.display(),
+                server = %server,
+                error = %e,
+                "failed persisting MCP capability cache after upsert_capabilities"
+            );
+        }
+        entry
     }
 
     pub fn upsert_tools(

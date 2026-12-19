@@ -80,6 +80,8 @@ pub struct HybridRetriever {
     avg_doc_len: f32,
     domain_buckets: HashMap<AppDomain, Vec<usize>>,
     server_buckets: HashMap<String, Vec<usize>>,
+    raw_names_lower: Vec<String>,
+    full_names_lower: Vec<String>,
 }
 
 impl HybridRetriever {
@@ -88,10 +90,14 @@ impl HybridRetriever {
         let n = registry.len();
         let mut postings: HashMap<String, Vec<(usize, f32)>> = HashMap::new();
         let mut doc_lens = Vec::with_capacity(n);
+        let mut raw_names_lower = Vec::with_capacity(n);
+        let mut full_names_lower = Vec::with_capacity(n);
         let mut domain_buckets: HashMap<AppDomain, Vec<usize>> = HashMap::new();
         let mut server_buckets: HashMap<String, Vec<usize>> = HashMap::new();
 
         for (doc_idx, entry) in registry.entries.iter().enumerate() {
+            raw_names_lower.push(entry.raw_name.to_ascii_lowercase());
+            full_names_lower.push(entry.full_name.to_ascii_lowercase());
             server_buckets
                 .entry(entry.server_id.to_ascii_lowercase())
                 .or_default()
@@ -150,6 +156,8 @@ impl HybridRetriever {
             avg_doc_len,
             domain_buckets,
             server_buckets,
+            raw_names_lower,
+            full_names_lower,
         }
     }
 
@@ -651,13 +659,11 @@ impl HybridRetriever {
 
         let boost_and_track = |idx: usize, raw_bm25: &mut [f32], max_bm25: &mut f32| {
             if !lower_query.is_empty()
-                && let Some(entry) = self.registry.entries.get(idx)
+                && idx < self.full_names_lower.len()
             {
-                let raw_lower = entry.raw_name.to_ascii_lowercase();
-                let full_lower = entry.full_name.to_ascii_lowercase();
-                if lower_query.contains(&full_lower) {
+                if lower_query.contains(self.full_names_lower[idx].as_str()) {
                     raw_bm25[idx] += 6.0;
-                } else if lower_query.contains(&raw_lower) {
+                } else if lower_query.contains(self.raw_names_lower[idx].as_str()) {
                     raw_bm25[idx] += 4.0;
                 }
             }
@@ -729,19 +735,7 @@ impl HybridRetriever {
                 }
             }
 
-            scored.push(RetrievedTool {
-                index: idx,
-                full_name: entry.full_name.clone(),
-                server_id: entry.server_id.clone(),
-                raw_name: entry.raw_name.clone(),
-                domain: entry.domain,
-                description: entry.description.clone(),
-                score,
-                cosine_score,
-                bm25_score,
-                is_destructive: entry.is_destructive,
-                is_core: entry.is_core,
-            });
+            scored.push((idx, score, cosine_score, bm25_score));
         };
 
         if let Some(indices) = candidate_indices {
@@ -754,14 +748,40 @@ impl HybridRetriever {
             }
         }
 
-        scored.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.is_core.cmp(&a.is_core))
-                .then_with(|| a.full_name.cmp(&b.full_name))
-        });
-        scored.truncate(options.top_k);
-        Ok(scored)
+        let cmp_scored = |a: &(usize, f32, f32, f32), b: &(usize, f32, f32, f32)| {
+            let entry_a = &self.registry.entries[a.0];
+            let entry_b = &self.registry.entries[b.0];
+            b.1.total_cmp(&a.1)
+                .then_with(|| entry_b.is_core.cmp(&entry_a.is_core))
+                .then_with(|| entry_a.full_name.cmp(&entry_b.full_name))
+        };
+
+        if scored.len() > options.top_k {
+            scored.select_nth_unstable_by(options.top_k, cmp_scored);
+            scored.truncate(options.top_k);
+        }
+        scored.sort_by(cmp_scored);
+
+        let results = scored
+            .into_iter()
+            .map(|(idx, score, cosine_score, bm25_score)| {
+                let entry = &self.registry.entries[idx];
+                RetrievedTool {
+                    index: idx,
+                    full_name: entry.full_name.clone(),
+                    server_id: entry.server_id.clone(),
+                    raw_name: entry.raw_name.clone(),
+                    domain: entry.domain,
+                    description: entry.description.clone(),
+                    score,
+                    cosine_score,
+                    bm25_score,
+                    is_destructive: entry.is_destructive,
+                    is_core: entry.is_core,
+                }
+            })
+            .collect();
+        Ok(results)
     }
 }
 

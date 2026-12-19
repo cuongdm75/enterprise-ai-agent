@@ -266,6 +266,7 @@ pub struct HotToolRegistry {
     by_domain_scope: HashMap<String, Vec<usize>>,
     by_extension: HashMap<String, Vec<usize>>,
     by_keyword: HashMap<String, Vec<usize>>,
+    by_action_group: HashMap<ActionGroup, Vec<usize>>,
 }
 
 impl Default for HotToolRegistry {
@@ -287,6 +288,7 @@ impl HotToolRegistry {
             by_domain_scope: HashMap::new(),
             by_extension: HashMap::new(),
             by_keyword: HashMap::new(),
+            by_action_group: HashMap::new(),
         }
     }
 
@@ -519,6 +521,7 @@ impl HotToolRegistry {
         let mut by_domain_scope: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_extension: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_keyword: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_action_group: HashMap<ActionGroup, Vec<usize>> = HashMap::new();
 
         for (idx, entry) in tools.iter().enumerate() {
             by_key.insert(entry.tool_key.clone(), idx);
@@ -528,6 +531,10 @@ impl HotToolRegistry {
                 .push(idx);
             by_domain_scope
                 .entry(entry.domain_scope.clone())
+                .or_default()
+                .push(idx);
+            by_action_group
+                .entry(entry.action_group)
                 .or_default()
                 .push(idx);
 
@@ -563,6 +570,7 @@ impl HotToolRegistry {
             by_domain_scope,
             by_extension,
             by_keyword,
+            by_action_group,
         }
     }
 
@@ -651,7 +659,9 @@ impl HotToolRegistry {
         let mut has_strong_domain_filter = false;
 
         // 1a. Extract file extensions from attached files and query text.
-        let matched_extensions = extract_file_extensions(request.query, request.attached_files);
+        let query_folded_lower = fold_vietnamese_ascii(request.query).to_ascii_lowercase();
+        let matched_extensions =
+            extract_file_extensions(&query_folded_lower, request.attached_files);
         let mut matched_scopes: Vec<String> = Vec::new();
 
         for ext in &matched_extensions {
@@ -686,7 +696,6 @@ impl HotToolRegistry {
         }
 
         // 1c. Direct active app name mentions in query.
-        let query_folded_lower = fold_vietnamese_ascii(request.query).to_ascii_lowercase();
         for (app_key, indices) in &self.by_app {
             if query_folded_lower.contains(app_key.as_str()) {
                 has_strong_domain_filter = true;
@@ -713,11 +722,11 @@ impl HotToolRegistry {
             }
         }
 
-        if let Some(action) = inferred_action {
-            for (idx, tool) in self.tools.iter().enumerate() {
-                if tool.action_group == action {
-                    stage1_scores[idx] += 0.45;
-                }
+        if let Some(action) = inferred_action
+            && let Some(indices) = self.by_action_group.get(&action)
+        {
+            for &idx in indices {
+                stage1_scores[idx] += 0.45;
             }
         }
 
@@ -810,12 +819,16 @@ impl HotToolRegistry {
             scored.push((idx, stage1_raw, stage2_sim, final_score));
         }
 
-        // Partial sort or full sort descending by final_score, deterministic tie-break on tool_key.
-        scored.sort_by(|a, b| {
+        // Partial sort top-K descending by final_score, deterministic tie-break on tool_key.
+        let cmp_scored = |a: &(usize, f32, f32, f32), b: &(usize, f32, f32, f32)| {
             b.3.total_cmp(&a.3)
                 .then_with(|| self.tools[a.0].tool_key.cmp(&self.tools[b.0].tool_key))
-        });
-        scored.truncate(max_tools);
+        };
+        if scored.len() > max_tools {
+            scored.select_nth_unstable_by(max_tools, cmp_scored);
+            scored.truncate(max_tools);
+        }
+        scored.sort_by(cmp_scored);
 
         let tools = scored
             .into_iter()
@@ -1110,7 +1123,7 @@ fn extensions_for_domain(domain: AppDomain) -> &'static [&'static str] {
     }
 }
 
-fn extract_file_extensions(query: &str, attached_files: &[&str]) -> Vec<String> {
+fn extract_file_extensions(query_folded_lower: &str, attached_files: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_ext = |candidate: &str| {
         let ext = candidate.trim().trim_start_matches('.').to_ascii_lowercase();
@@ -1133,8 +1146,7 @@ fn extract_file_extensions(query: &str, attached_files: &[&str]) -> Vec<String> 
         }
     }
 
-    let lower = fold_vietnamese_ascii(query).to_ascii_lowercase();
-    for raw_tok in lower.split(|c: char| {
+    for raw_tok in query_folded_lower.split(|c: char| {
         c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '`')
     }) {
         let clean = raw_tok.trim_end_matches(['.', ':', '?', '!']);
