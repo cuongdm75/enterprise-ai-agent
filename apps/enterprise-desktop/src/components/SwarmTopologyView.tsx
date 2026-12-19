@@ -310,6 +310,8 @@ export function SwarmTopologyView({
   const selectedSwarmIdRef = useRef<string | null>(selectedSwarmId);
   const detailReqIdRef = useRef(0);
   const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const swarmRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSwarmEventAtRef = useRef<number>(0);
   const mountedRef = useRef(true);
   const [svgSize, setSvgSize] = useState<{ w: number; h: number }>({ w: 800, h: 460 });
   const [edges, setEdges] = useState<SvgEdge[]>([]);
@@ -324,6 +326,10 @@ export function SwarmTopologyView({
       mountedRef.current = false;
       if (busyTimerRef.current) {
         clearTimeout(busyTimerRef.current);
+      }
+      if (swarmRefreshTimerRef.current) {
+        clearTimeout(swarmRefreshTimerRef.current);
+        swarmRefreshTimerRef.current = null;
       }
     };
   }, []);
@@ -409,16 +415,26 @@ export function SwarmTopologyView({
   // Register swarm-updated & skill-proposals-updated listeners once on mount
   useEffect(() => {
     let active = true;
+    const scheduleRefresh = () => {
+      lastSwarmEventAtRef.current = Date.now();
+      if (swarmRefreshTimerRef.current) return;
+      swarmRefreshTimerRef.current = setTimeout(() => {
+        swarmRefreshTimerRef.current = null;
+        if (!active) return;
+        loadRuns();
+        const curId = selectedSwarmIdRef.current;
+        if (curId) {
+          loadDetail(curId);
+        }
+      }, 250);
+    };
     const unlistenSwarm = listen("swarm-updated", () => {
       if (!active) return;
-      loadRuns();
-      const curId = selectedSwarmIdRef.current;
-      if (curId) {
-        loadDetail(curId);
-      }
+      scheduleRefresh();
     });
     const unlistenProposals = listen("skill-proposals-updated", () => {
       if (!active) return;
+      lastSwarmEventAtRef.current = Date.now();
       const curId = selectedSwarmIdRef.current;
       if (curId) {
         loadDetail(curId);
@@ -426,15 +442,22 @@ export function SwarmTopologyView({
     });
     return () => {
       active = false;
+      if (swarmRefreshTimerRef.current) {
+        clearTimeout(swarmRefreshTimerRef.current);
+        swarmRefreshTimerRef.current = null;
+      }
       unlistenSwarm.then((unlisten) => unlisten());
       unlistenProposals.then((unlisten) => unlisten());
     };
   }, [loadRuns, loadDetail]);
 
-  // 1500ms polling only while the selected run is active
+  // 1500ms fallback polling only while the selected run is active and no recent events arrived
   useEffect(() => {
     if (!selectedSwarmId || !selectedRunIsActive) return;
     const timer = setInterval(() => {
+      if (Date.now() - lastSwarmEventAtRef.current < 2500) {
+        return;
+      }
       loadRuns();
       loadDetail(selectedSwarmId);
     }, 1500);
@@ -616,24 +639,49 @@ export function SwarmTopologyView({
       }
     }
 
-    setEdges(nextEdges);
+    setEdges((prev) => {
+      if (
+        prev.length === nextEdges.length &&
+        prev.every(
+          (e, i) =>
+            e.id === nextEdges[i].id &&
+            e.d === nextEdges[i].d &&
+            e.kind === nextEdges[i].kind &&
+            e.label === nextEdges[i].label &&
+            e.labelX === nextEdges[i].labelX &&
+            e.labelY === nextEdges[i].labelY,
+        )
+      ) {
+        return prev;
+      }
+      return nextEdges;
+    });
   }, [detail, orchestrators, subagents, evaluators]);
 
   useLayoutEffect(() => {
     recomputeEdges();
     const container = canvasInnerRef.current;
     if (!container) return;
-    const ro = new ResizeObserver(() => {
-      recomputeEdges();
-    });
+    let rafId: number | null = null;
+    const scheduleRecompute = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        recomputeEdges();
+      });
+    };
+    const ro = new ResizeObserver(scheduleRecompute);
     ro.observe(container);
     for (const el of Object.values(nodeRefs.current)) {
       if (el) ro.observe(el);
     }
-    window.addEventListener("resize", recomputeEdges);
+    window.addEventListener("resize", scheduleRecompute);
     return () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
       ro.disconnect();
-      window.removeEventListener("resize", recomputeEdges);
+      window.removeEventListener("resize", scheduleRecompute);
     };
   }, [recomputeEdges]);
 

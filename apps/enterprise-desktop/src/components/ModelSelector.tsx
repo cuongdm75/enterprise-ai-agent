@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   GatewayRouteInfoDto,
   LlmGatewayStatusDto,
@@ -46,7 +46,7 @@ function isLocalProvider(provider: string, baseUrl: string | null): boolean {
   );
 }
 
-export default function ModelSelector({
+function ModelSelector({
   gateway,
   webAccounts,
   activeRouteId,
@@ -418,3 +418,5 @@ export default function ModelSelector({
     </div>
   );
 }
+
+export default memo(ModelSelector);

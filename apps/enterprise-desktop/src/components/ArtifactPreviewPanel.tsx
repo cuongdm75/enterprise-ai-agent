@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ArtifactDto, ArtifactPreviewDto } from "../api";
 import { badgeClassForKind, openArtifactExternal } from "../utils/artifacts";
 
@@ -228,7 +228,7 @@ function SafeMarkdownView({ content }: { content: string }) {
   return <div className="artifact-md">{blocks}</div>;
 }
 
-export default function ArtifactPreviewPanel({
+function ArtifactPreviewPanel({
   artifacts,
   selectedPath,
   onSelectPath,
@@ -659,3 +659,5 @@ export default function ArtifactPreviewPanel({
 
   return panelContent;
 }
+
+export default memo(ArtifactPreviewPanel);

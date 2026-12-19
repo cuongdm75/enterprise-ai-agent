@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -262,6 +262,87 @@ function parseCheckpointRecord(cp: TaskCheckpointRecord | null | undefined): {
   };
 }
 
+interface ChatDisplayMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  toolName: string | null;
+}
+
+const ChatMessagesList = memo(function ChatMessagesList({
+  messages,
+  activeSwarmDetail,
+  onOpenSwarm,
+  onCancelSwarm,
+  swarmCancelling,
+}: {
+  messages: ChatDisplayMessage[];
+  activeSwarmDetail: SwarmDetailDto | null;
+  onOpenSwarm?: (swarmId: string) => void;
+  onCancelSwarm: (swarmId: string) => void;
+  swarmCancelling: boolean;
+}) {
+  if (!activeSwarmDetail) {
+    return (
+      <>
+        {messages.map((m) => (
+          <div
+            key={m.id}
+            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+          >
+            {m.content}
+          </div>
+        ))}
+      </>
+    );
+  }
+
+  const firstUserIdx = messages.findIndex((m) => m.role === "user");
+  const hasFinalMessageInChat = messages.some((m) => m.role === "assistant");
+  const swarmPanel = (
+    <SwarmChatInlinePanel
+      key={`swarm-panel-${activeSwarmDetail.run.id}`}
+      detail={activeSwarmDetail}
+      hasFinalMessageInChat={hasFinalMessageInChat}
+      onOpenSwarmDashboard={onOpenSwarm}
+      onCancelSwarm={onCancelSwarm}
+      cancelling={swarmCancelling}
+    />
+  );
+
+  if (firstUserIdx < 0) {
+    return (
+      <>
+        {swarmPanel}
+        {messages.map((m) => (
+          <div
+            key={m.id}
+            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+          >
+            {m.content}
+          </div>
+        ))}
+      </>
+    );
+  }
+
+  return (
+    <>
+      {messages.flatMap((m, idx) => {
+        const bubble = (
+          <div
+            key={m.id}
+            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+          >
+            {m.content}
+          </div>
+        );
+        return idx === firstUserIdx ? [bubble, swarmPanel] : [bubble];
+      })}
+    </>
+  );
+});
+
 export default function CopilotChat({
   activeConversationId,
   onSelectConversation,
@@ -412,6 +493,8 @@ export default function CopilotChat({
   const dismissedApprovalIdRef = useRef<string | null>(null);
   const approvedApprovalIdRef = useRef<string | null>(null);
   const lastStreamDeltaAtRef = useRef<number>(0);
+  const lastSwarmEventAtRef = useRef<number>(0);
+  const swarmRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRefreshTriggerRef = useRef<{ sig: string; at: number }>({ sig: "", at: 0 });
 
   useEffect(() => {
@@ -666,16 +749,27 @@ export default function CopilotChat({
         (curId && payload.jobId === curId) ||
         (curSwarmId && payload.swarmId === curSwarmId)
       ) {
-        void loadSwarmById(payload.swarmId);
-        if (
+        lastSwarmEventAtRef.current = Date.now();
+        const isTerminal =
           payload.status === "completed" ||
           payload.status === "failed" ||
-          payload.status === "cancelled"
-        ) {
+          payload.status === "cancelled";
+        if (isTerminal) {
+          if (swarmRefreshTimerRef.current) {
+            clearTimeout(swarmRefreshTimerRef.current);
+            swarmRefreshTimerRef.current = null;
+          }
+          void loadSwarmById(payload.swarmId);
           if (payload.jobId) {
             void loadSession(payload.jobId);
           }
           void loadConversations();
+        } else if (!swarmRefreshTimerRef.current) {
+          const targetSwarmId = payload.swarmId;
+          swarmRefreshTimerRef.current = setTimeout(() => {
+            swarmRefreshTimerRef.current = null;
+            void loadSwarmById(targetSwarmId);
+          }, 250);
         }
       }
     });
@@ -931,6 +1025,10 @@ export default function CopilotChat({
 
     return () => {
       clearPendingThoughtDeltas();
+      if (swarmRefreshTimerRef.current) {
+        clearTimeout(swarmRefreshTimerRef.current);
+        swarmRefreshTimerRef.current = null;
+      }
       void unlistenJobPromise.then((u) => u());
       void unlistenSwarmPromise.then((u) => u());
       void unlistenSkillProposalsPromise.then((u) => u());
@@ -1010,11 +1108,14 @@ export default function CopilotChat({
     activeSwarmDetail && ACTIVE_SWARM_STATUSES.has(activeSwarmDetail.run.status),
   );
 
-  // Live fallback poll while an inline Swarm run is active
+  // Live fallback poll while an inline Swarm run is active; suppressed while events are flowing
   useEffect(() => {
     if (!activeSwarmDetail || !isSwarmActive) return;
     const swarmId = activeSwarmDetail.run.id;
     const timer = setInterval(() => {
+      if (Date.now() - lastSwarmEventAtRef.current < 2500) {
+        return;
+      }
       void loadSwarmById(swarmId);
     }, 1500);
     return () => clearInterval(timer);
@@ -1357,23 +1458,33 @@ export default function CopilotChat({
     }
   };
 
-  const handleCancelActiveSwarm = async (swarmId: string) => {
-    setSwarmCancelling(true);
-    setError(null);
-    try {
-      await api.cancelSwarm(swarmId);
-      await loadSwarmById(swarmId);
-      if (activeConvRef.current) {
-        await loadSession(activeConvRef.current);
+  const handleCancelActiveSwarm = useCallback(
+    async (swarmId: string) => {
+      setSwarmCancelling(true);
+      setError(null);
+      try {
+        await api.cancelSwarm(swarmId);
+        await loadSwarmById(swarmId);
+        if (activeConvRef.current) {
+          await loadSession(activeConvRef.current);
+        }
+        await loadConversations();
+        setInfoMsg("Đã dừng phiên Swarm.");
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setSwarmCancelling(false);
       }
-      await loadConversations();
-      setInfoMsg("Đã dừng phiên Swarm.");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setSwarmCancelling(false);
-    }
-  };
+    },
+    [loadConversations, loadSession, loadSwarmById],
+  );
+
+  const handleCancelActiveSwarmClick = useCallback(
+    (sid: string) => {
+      void handleCancelActiveSwarm(sid);
+    },
+    [handleCancelActiveSwarm],
+  );
 
   const handleApproveSkillProposal = async (proposalId: string) => {
     setSkillProposalBusyId(proposalId);
@@ -1717,37 +1828,42 @@ export default function CopilotChat({
     setBubbleOpen(true);
   };
 
-  const handleCloseArtifactBubble = () => {
+  const handleCloseArtifactBubble = useCallback(() => {
     setManuallyClosedSig(artifactsSig);
     setBubbleOpen(false);
-  };
+  }, [artifactsSig]);
 
-  const handleEditArtifactFromBubble = async (artifact: ArtifactDto, instruction: string) => {
-    setError(null);
-    setStreamError(null);
-    setInfoMsg(null);
-    const jobId = await api.editArtifactWithEaa(
-      artifact.filePath,
-      instruction,
-      activeConversationId ?? undefined,
-    );
-    if (activeConvRef.current !== jobId) {
-      justCreatedConvRef.current = jobId;
-    }
-    activeConvRef.current = jobId;
-    onSelectConversation(jobId);
-    setSelectedArtifactPath(artifact.filePath);
-    setManuallyClosedSig(null);
-    setBubbleOpen(true);
-    await loadSession(jobId);
-    await loadConversations();
-  };
+  const handleEditArtifactFromBubble = useCallback(
+    async (artifact: ArtifactDto, instruction: string) => {
+      setError(null);
+      setStreamError(null);
+      setInfoMsg(null);
+      const jobId = await api.editArtifactWithEaa(
+        artifact.filePath,
+        instruction,
+        activeConversationId ?? undefined,
+      );
+      if (activeConvRef.current !== jobId) {
+        justCreatedConvRef.current = jobId;
+      }
+      activeConvRef.current = jobId;
+      onSelectConversation(jobId);
+      setSelectedArtifactPath(artifact.filePath);
+      setManuallyClosedSig(null);
+      setBubbleOpen(true);
+      await loadSession(jobId);
+      await loadConversations();
+    },
+    [activeConversationId, loadConversations, loadSession, onSelectConversation],
+  );
 
-  const filteredConversations = conversations.filter((c) => {
+  const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return c.title.toLowerCase().includes(q) || c.lastMessage.toLowerCase().includes(q);
-  });
+    if (!q) return conversations;
+    return conversations.filter(
+      (c) => c.title.toLowerCase().includes(q) || c.lastMessage.toLowerCase().includes(q),
+    );
+  }, [conversations, searchQuery]);
 
   const pendingApprovals = useMemo(
     () => (detail?.approvals ?? []).filter((a) => a.decision === "pending"),
@@ -1913,40 +2029,130 @@ export default function CopilotChat({
 
     return Array.from(byKey.values());
   }, [detail?.steps, detail?.citationHits, liveResearchSources, savedResearchDocIds]);
-  const handleQuickSwitchRoute = async (routeIdOrProvider: string, model?: string) => {
-    if (!routeIdOrProvider || switchingModel) return;
-    setSwitchingModel(true);
-    setError(null);
-    try {
-      const updated = await api.switchLlmRoute(routeIdOrProvider, model);
-      setGatewayStatus(updated);
-      setActiveRouteId(updated.activeRouteId ?? updated.activeProvider);
-      setGatewayVersion((v) => v + 1);
-      setInfoMsg(`Đã chuyển mô hình sang ${updated.activeModel || updated.activeProvider}.`);
-    } catch (e) {
-      setError(`Không thể chuyển mô hình: ${String(e)}`);
-    } finally {
-      setSwitchingModel(false);
-    }
-  };
+  const effectiveTempFiles = useMemo(
+    () =>
+      streamTempFiles.length > 0
+        ? streamTempFiles
+        : parsedLatestCheckpoint.tempFiles,
+    [streamTempFiles, parsedLatestCheckpoint.tempFiles],
+  );
 
-  const handleOpenWebLogin = async (provider: WebProviderId) => {
-    if (openingWebProvider) return;
-    setOpeningWebProvider(provider);
-    setError(null);
-    try {
-      const updated = await api.openWebLoginWindow(provider);
-      setWebAccounts((prev) => upsertWebAccount(prev, updated));
-      const meta = getWebProviderMeta(provider);
-      setInfoMsg(
-        `Đã mở cửa sổ đăng nhập ${meta.name}. Hoàn tất đăng nhập hoặc xác nhận CAPTCHA để tiếp tục.`,
+  const handleQuickSwitchRoute = useCallback(
+    async (routeIdOrProvider: string, model?: string) => {
+      if (!routeIdOrProvider || switchingModel) return;
+      setSwitchingModel(true);
+      setError(null);
+      try {
+        const updated = await api.switchLlmRoute(routeIdOrProvider, model);
+        setGatewayStatus(updated);
+        setActiveRouteId(updated.activeRouteId ?? updated.activeProvider);
+        setGatewayVersion((v) => v + 1);
+        setInfoMsg(`Đã chuyển mô hình sang ${updated.activeModel || updated.activeProvider}.`);
+      } catch (e) {
+        setError(`Không thể chuyển mô hình: ${String(e)}`);
+      } finally {
+        setSwitchingModel(false);
+      }
+    },
+    [switchingModel],
+  );
+
+  const handleOpenWebLogin = useCallback(
+    async (provider: WebProviderId) => {
+      if (openingWebProvider) return;
+      setOpeningWebProvider(provider);
+      setError(null);
+      try {
+        const updated = await api.openWebLoginWindow(provider);
+        setWebAccounts((prev) => upsertWebAccount(prev, updated));
+        const meta = getWebProviderMeta(provider);
+        setInfoMsg(
+          `Đã mở cửa sổ đăng nhập ${meta.name}. Hoàn tất đăng nhập hoặc xác nhận CAPTCHA để tiếp tục.`,
+        );
+      } catch (e) {
+        setError(`Không thể mở cửa sổ đăng nhập Web: ${String(e)}`);
+      } finally {
+        setOpeningWebProvider(null);
+      }
+    },
+    [openingWebProvider],
+  );
+
+  const handleSelectRouteProp = useCallback(
+    (routeId: string, model?: string) => {
+      void handleQuickSwitchRoute(routeId, model);
+    },
+    [handleQuickSwitchRoute],
+  );
+
+  const handleRequestWebLoginProp = useCallback(
+    (provider: WebProviderId) => {
+      void handleOpenWebLogin(provider);
+    },
+    [handleOpenWebLogin],
+  );
+
+  const handleInspectorGatewayChanged = useCallback((gw: LlmGatewayStatusDto) => {
+    setGatewayStatus(gw);
+    setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
+    setInfoMsg(`Đã chuyển LLM Route sang ${gw.activeProvider} (${gw.activeModel}).`);
+  }, []);
+
+  const handleInspectorToolsSynced = useCallback((rep: SyncToolsReport) => {
+    setInfoMsg(`Đã sync ${rep.totalTools} tools (${rep.serversSynced.length} servers).`);
+  }, []);
+
+  const handleInspectorOptimizationsChanged = useCallback((msg: string) => {
+    setInfoMsg(msg);
+    setOptimizationsVersion((v) => v + 1);
+    setToolsSyncVersion((v) => v + 1);
+  }, []);
+
+  const handleHitlApproved = useCallback(
+    (job: Job) => {
+      approvedApprovalIdRef.current = effectivePendingApproval?.approval.id ?? null;
+      setHitlModalOpen(false);
+      setLiveApproval(null);
+      setStreamError(null);
+      setDetail((prev) =>
+        prev && prev.job.id === job.id
+          ? {
+              ...prev,
+              job: {
+                ...prev.job,
+                status: job.status,
+              },
+            }
+          : prev,
       );
-    } catch (e) {
-      setError(`Không thể mở cửa sổ đăng nhập Web: ${String(e)}`);
-    } finally {
-      setOpeningWebProvider(null);
+      void loadConversations();
+      void loadCheckpoints();
+    },
+    [effectivePendingApproval?.approval.id, loadCheckpoints, loadConversations],
+  );
+
+  const handleHitlRolledBack = useCallback(
+    (res: RollbackSnapshotResponse) => {
+      setHitlModalOpen(false);
+      setLiveApproval(null);
+      setInfoMsg(
+        res.restoredFiles.length > 0
+          ? `Đã từ chối & rollback ${res.restoredFiles.length} tệp từ snapshot.`
+          : "Đã từ chối thao tác và hoàn tác snapshot.",
+      );
+      void loadSession(res.jobId);
+      void loadConversations();
+      void loadCheckpoints();
+    },
+    [loadCheckpoints, loadConversations, loadSession],
+  );
+
+  const handleHitlDismiss = useCallback(() => {
+    if (effectivePendingApproval) {
+      dismissedApprovalIdRef.current = effectivePendingApproval.approval.id;
     }
-  };
+    setHitlModalOpen(false);
+  }, [effectivePendingApproval]);
 
   const hasConnectedWebAccount = useMemo(
     () => webAccounts.some((a) => a.status === "connected"),
@@ -2247,11 +2453,7 @@ export default function CopilotChat({
           toolCalls={effectiveToolCalls}
           runningToolCalls={activeToolBadges}
           hasHandoff={streamHasHandoff || parsedLatestCheckpoint.hasHandoff}
-          tempFiles={
-            streamTempFiles.length > 0
-              ? streamTempFiles
-              : parsedLatestCheckpoint.tempFiles
-          }
+          tempFiles={effectiveTempFiles}
         />
 
         {infoMsg && (
@@ -2424,56 +2626,13 @@ export default function CopilotChat({
             </div>
           ) : (
             <>
-              {activeSwarmDetail ? (
-                (() => {
-                  const firstUserIdx = chatLogMessages.findIndex((m) => m.role === "user");
-                  const swarmPanel = (
-                    <SwarmChatInlinePanel
-                      key={`swarm-panel-${activeSwarmDetail.run.id}`}
-                      detail={activeSwarmDetail}
-                      hasFinalMessageInChat={chatLogMessages.some((m) => m.role === "assistant")}
-                      onOpenSwarmDashboard={onOpenSwarm}
-                      onCancelSwarm={(sid) => void handleCancelActiveSwarm(sid)}
-                      cancelling={swarmCancelling}
-                    />
-                  );
-                  if (firstUserIdx < 0) {
-                    return (
-                      <>
-                        {swarmPanel}
-                        {chatLogMessages.map((m) => (
-                          <div
-                            key={m.id}
-                            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
-                          >
-                            {m.content}
-                          </div>
-                        ))}
-                      </>
-                    );
-                  }
-                  return chatLogMessages.flatMap((m, idx) => {
-                    const bubble = (
-                      <div
-                        key={m.id}
-                        className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
-                      >
-                        {m.content}
-                      </div>
-                    );
-                    return idx === firstUserIdx ? [bubble, swarmPanel] : [bubble];
-                  });
-                })()
-              ) : (
-                chatLogMessages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
-                  >
-                    {m.content}
-                  </div>
-                ))
-              )}
+              <ChatMessagesList
+                messages={chatLogMessages}
+                activeSwarmDetail={activeSwarmDetail}
+                onOpenSwarm={onOpenSwarm}
+                onCancelSwarm={handleCancelActiveSwarmClick}
+                swarmCancelling={swarmCancelling}
+              />
               {visibleStreamingThoughts.map((th) => (
                 <div key={th.key} className="msg-bubble assistant streaming-thought">
                   <div className="streaming-thought-tag">Đang phản hồi…</div>
@@ -2756,8 +2915,8 @@ export default function CopilotChat({
                   webAccounts={webAccounts}
                   activeRouteId={activeRouteId}
                   disabled={switchingModel}
-                  onSelectRoute={(routeId, model) => void handleQuickSwitchRoute(routeId, model)}
-                  onRequestWebLogin={(provider) => void handleOpenWebLogin(provider)}
+                  onSelectRoute={handleSelectRouteProp}
+                  onRequestWebLogin={handleRequestWebLoginProp}
                 />
               </div>
               <label
@@ -2822,21 +2981,11 @@ export default function CopilotChat({
           sessionCostUsd={detailCostUsd}
           lastTokenEvent={lastTokenEvent}
           webAccounts={webAccounts}
-          onRequestWebLogin={(provider) => void handleOpenWebLogin(provider)}
+          onRequestWebLogin={handleRequestWebLoginProp}
           onOpenWebAccountsSettings={onOpenWebAccountsSettings}
-          onGatewayChanged={(gw: LlmGatewayStatusDto) => {
-            setGatewayStatus(gw);
-            setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
-            setInfoMsg(`Đã chuyển LLM Route sang ${gw.activeProvider} (${gw.activeModel}).`);
-          }}
-          onToolsSynced={(rep: SyncToolsReport) => {
-            setInfoMsg(`Đã sync ${rep.totalTools} tools (${rep.serversSynced.length} servers).`);
-          }}
-          onOptimizationsChanged={(msg: string) => {
-            setInfoMsg(msg);
-            setOptimizationsVersion((v) => v + 1);
-            setToolsSyncVersion((v) => v + 1);
-          }}
+          onGatewayChanged={handleInspectorGatewayChanged}
+          onToolsSynced={handleInspectorToolsSynced}
+          onOptimizationsChanged={handleInspectorOptimizationsChanged}
         />
       )}
 
@@ -2844,7 +2993,7 @@ export default function CopilotChat({
         <ArtifactPreviewPanel
           artifacts={artifacts}
           selectedPath={selectedArtifactPath}
-          onSelectPath={(fp) => setSelectedArtifactPath(fp)}
+          onSelectPath={setSelectedArtifactPath}
           onClose={handleCloseArtifactBubble}
           mode="bubble"
           isEditing={isRunning}
@@ -2856,43 +3005,9 @@ export default function CopilotChat({
       <HitlApprovalModal
         approval={effectivePendingApproval}
         open={hitlModalOpen}
-        onApproved={(job) => {
-          approvedApprovalIdRef.current = effectivePendingApproval?.approval.id ?? null;
-          setHitlModalOpen(false);
-          setLiveApproval(null);
-          setStreamError(null);
-          setDetail((prev) =>
-            prev && prev.job.id === job.id
-              ? {
-                  ...prev,
-                  job: {
-                    ...prev.job,
-                    status: job.status,
-                  },
-                }
-              : prev,
-          );
-          void loadConversations();
-          void loadCheckpoints();
-        }}
-        onRolledBack={(res: RollbackSnapshotResponse) => {
-          setHitlModalOpen(false);
-          setLiveApproval(null);
-          setInfoMsg(
-            res.restoredFiles.length > 0
-              ? `Đã từ chối & rollback ${res.restoredFiles.length} tệp từ snapshot.`
-              : "Đã từ chối thao tác và hoàn tác snapshot.",
-          );
-          void loadSession(res.jobId);
-          void loadConversations();
-          void loadCheckpoints();
-        }}
-        onDismiss={() => {
-          if (effectivePendingApproval) {
-            dismissedApprovalIdRef.current = effectivePendingApproval.approval.id;
-          }
-          setHitlModalOpen(false);
-        }}
+        onApproved={handleHitlApproved}
+        onRolledBack={handleHitlRolledBack}
+        onDismiss={handleHitlDismiss}
       />
     </div>
   );

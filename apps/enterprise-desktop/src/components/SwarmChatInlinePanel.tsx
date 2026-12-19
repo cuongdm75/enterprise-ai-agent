@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   formatTokens,
   SwarmAgentNode,
@@ -138,7 +138,7 @@ function formatStepTime(iso: string): string {
   });
 }
 
-export default function SwarmChatInlinePanel({
+function SwarmChatInlinePanel({
   detail,
   hasFinalMessageInChat,
   onOpenSwarmDashboard,
@@ -430,3 +430,5 @@ export default function SwarmChatInlinePanel({
     </div>
   );
 }
+
+export default memo(SwarmChatInlinePanel);
