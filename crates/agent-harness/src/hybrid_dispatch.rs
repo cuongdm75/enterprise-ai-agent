@@ -160,7 +160,14 @@ impl HybridExecutor {
 
         // Ensure every file-mutating CLI or MCP call snapshots target paths before mutation.
         let pre_states = if is_mutating && !mutated_paths.is_empty() {
-            snapshot_and_capture_pre_state(storage, job_id, &mutated_paths)
+            let storage_bg = storage.clone();
+            let job_id_bg = job_id.to_string();
+            let paths_bg = mutated_paths.clone();
+            tokio::task::spawn_blocking(move || {
+                snapshot_and_capture_pre_state(&storage_bg, &job_id_bg, &paths_bg)
+            })
+            .await
+            .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -175,7 +182,13 @@ impl HybridExecutor {
                     let latency_ms = started.elapsed().as_millis() as i64;
                     let mut final_text = stdout_text;
                     if is_mutating && !pre_states.is_empty() {
-                        let diff = compute_post_exec_diff(&pre_states);
+                        let pre_bg = pre_states.clone();
+                        let diff = tokio::task::spawn_blocking(move || compute_post_exec_diff(&pre_bg))
+                            .await
+                            .unwrap_or_else(|_| PostExecDiffSummary {
+                                files: Vec::new(),
+                                summary_text: String::new(),
+                            });
                         if !diff.summary_text.is_empty() {
                             if !final_text.is_empty() {
                                 final_text.push_str("\n\n");
@@ -225,7 +238,15 @@ impl HybridExecutor {
                     match mcp_res {
                         Ok(mut res) => {
                             if is_mutating && !res.is_error && !pre_states.is_empty() {
-                                let diff = compute_post_exec_diff(&pre_states);
+                                let pre_bg = pre_states.clone();
+                                let diff = tokio::task::spawn_blocking(move || {
+                                    compute_post_exec_diff(&pre_bg)
+                                })
+                                .await
+                                .unwrap_or_else(|_| PostExecDiffSummary {
+                                    files: Vec::new(),
+                                    summary_text: String::new(),
+                                });
                                 if !diff.summary_text.is_empty() {
                                     if !res.text.is_empty() {
                                         res.text.push_str("\n\n");
@@ -303,7 +324,13 @@ impl HybridExecutor {
         match mcp_res {
             Ok(mut res) => {
                 if is_mutating && !res.is_error && !pre_states.is_empty() {
-                    let diff = compute_post_exec_diff(&pre_states);
+                    let pre_bg = pre_states;
+                    let diff = tokio::task::spawn_blocking(move || compute_post_exec_diff(&pre_bg))
+                        .await
+                        .unwrap_or_else(|_| PostExecDiffSummary {
+                            files: Vec::new(),
+                            summary_text: String::new(),
+                        });
                     if !diff.summary_text.is_empty() {
                         if !res.text.is_empty() {
                             res.text.push_str("\n\n");
@@ -1375,9 +1402,11 @@ fn inspect_file_state(path: &Path) -> (bool, u64, Option<String>) {
     }
     let size = meta.len();
     let hash = if size <= MAX_DIFF_HASH_BYTES {
-        fs::read(path)
-            .ok()
-            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+        fs::File::open(path).ok().and_then(|mut f| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(&mut f).ok()?;
+            Some(hasher.finalize().to_hex().to_string())
+        })
     } else {
         None
     };

@@ -381,6 +381,7 @@ fn file_updated_at(path: &Path) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+#[derive(Debug, Clone)]
 pub struct SkillStore {
     skills_dir: PathBuf,
 }

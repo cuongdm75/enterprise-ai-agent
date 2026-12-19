@@ -20,9 +20,15 @@ pub fn append_trace(
     event: &str,
     data: Value,
 ) -> std::io::Result<()> {
-    fs::create_dir_all(traces_dir)?;
     let path = traces_dir.join(format!("{job_id}.jsonl"));
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(traces_dir)?;
+            OpenOptions::new().create(true).append(true).open(&path)?
+        }
+        Err(err) => return Err(err),
+    };
     let entry = TraceEvent {
         ts: Utc::now().to_rfc3339(),
         job_id,

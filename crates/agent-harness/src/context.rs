@@ -726,6 +726,50 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     (est.ceil() as usize).max(1)
 }
 
+/// Zero-allocation writer that counts ASCII and non-ASCII UTF-8 characters directly
+/// from `serde_json::to_writer`, matching `estimate_text_tokens(&val.to_string())` exactly.
+struct TokenCountWriter {
+    ascii_count: usize,
+    non_ascii_count: usize,
+}
+
+impl std::io::Write for TokenCountWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &b in buf {
+            if b < 0x80 {
+                self.ascii_count += 1;
+            } else if (b & 0xC0) == 0xC0 {
+                // UTF-8 leading byte of a multi-byte non-ASCII scalar value.
+                self.non_ascii_count += 1;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Estimates tokens for a `serde_json::Value` without allocating a serialized `String`.
+#[inline]
+pub fn estimate_json_value_tokens(value: &serde_json::Value) -> usize {
+    let mut counter = TokenCountWriter {
+        ascii_count: 0,
+        non_ascii_count: 0,
+    };
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return estimate_text_tokens(&value.to_string());
+    }
+    if counter.ascii_count == 0 && counter.non_ascii_count == 0 {
+        return 0;
+    }
+    let est = (counter.ascii_count as f64 / 4.0) + (counter.non_ascii_count as f64 / 1.5);
+    (est.ceil() as usize).max(1)
+}
+
 pub fn estimate_message_tokens(msg: &Message) -> usize {
     let mut tokens = 4 + estimate_text_tokens(&msg.content);
     if let Some(ref name) = msg.tool_name {
@@ -734,7 +778,7 @@ pub fn estimate_message_tokens(msg: &Message) -> usize {
     for tc in &msg.tool_calls {
         tokens += 8
             + estimate_text_tokens(&tc.name)
-            + estimate_text_tokens(&tc.arguments.to_string());
+            + estimate_json_value_tokens(&tc.arguments);
     }
     tokens += msg.images.len() * 512;
     tokens
@@ -750,7 +794,7 @@ pub fn estimate_tools_tokens(tools: &[ToolSpec]) -> usize {
         .map(|t| {
             12 + estimate_text_tokens(&t.name)
                 + estimate_text_tokens(&t.description)
-                + estimate_text_tokens(&t.input_schema.to_string())
+                + estimate_json_value_tokens(&t.input_schema)
         })
         .sum()
 }
@@ -780,7 +824,7 @@ pub fn resolve_token_usage_slices(
             .iter()
             .map(|tc| {
                 8 + estimate_text_tokens(&tc.name)
-                    + estimate_text_tokens(&tc.arguments.to_string())
+                    + estimate_json_value_tokens(&tc.arguments)
             })
             .sum();
         (content_toks + tc_toks) as i64
@@ -2674,5 +2718,32 @@ mod tests {
         assert_eq!(report.stage_reached, 2);
         assert!(report.archived_messages > 0);
         assert!(report.after_tokens < report.before_tokens);
+    }
+
+    #[test]
+    fn estimate_json_value_tokens_matches_serialized_text_tokens() {
+        let samples = [
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(12345.678),
+            serde_json::json!("Xin chào Việt Nam — Báo cáo tài chính quý 4 🚀"),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Đường dẫn tệp đầu ra (.docx)" },
+                    "items": [1, 2, "ba", { "nested": "giá trị" }]
+                },
+                "required": ["path"]
+            }),
+        ];
+        for val in &samples {
+            assert_eq!(
+                estimate_json_value_tokens(val),
+                estimate_text_tokens(&val.to_string()),
+                "mismatch for {val}"
+            );
+        }
     }
 }

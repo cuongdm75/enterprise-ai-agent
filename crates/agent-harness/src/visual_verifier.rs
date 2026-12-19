@@ -48,124 +48,155 @@ pub async fn verify_visual(
     vision_llm: Option<&dyn LlmProvider>,
     vision_model_enabled: bool,
 ) -> VisualVerifyOutcome {
-    let mut outcome = VisualVerifyOutcome::default();
     let previews_dir = workspace.join(".previews");
-    if let Err(e) = fs::create_dir_all(&previews_dir) {
-        tracing::warn!(error = %e, "failed to create .previews dir");
-        return outcome;
-    }
-
     let mut unique = Vec::new();
     for p in touched_files {
         if !unique.contains(p) {
             unique.push(p.clone());
         }
     }
+    let need_vision = vision_model_enabled && vision_llm.is_some();
 
-    for raw in unique {
-        let path = Path::new(&raw);
-        if !path.exists() || !path.is_file() {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !matches!(
-            ext.as_str(),
-            "md" | "txt" | "csv" | "docx" | "xlsx" | "pptx" | "pdf"
-        ) {
-            continue;
+    // Offload all synchronous filesystem I/O, document validation, PNG rendering, and base64
+    // encoding onto Tokio's blocking pool so async LLM/MCP tasks are never stalled.
+    let (mut outcome, vision_jobs) = match tokio::task::spawn_blocking(move || {
+        let mut outcome = VisualVerifyOutcome::default();
+        let mut vision_jobs: Vec<(String, String, String)> = Vec::new();
+
+        if let Err(e) = fs::create_dir_all(&previews_dir) {
+            tracing::warn!(error = %e, "failed to create .previews dir");
+            return (outcome, vision_jobs);
         }
 
-        let mut is_binary_summary = false;
-        let content = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
-            match validate_binary_office_or_pdf_file(&raw, &ext, path) {
-                Err(issue) => {
-                    outcome.issues.push(issue);
-                    continue;
+        for raw in unique {
+            let path = Path::new(&raw);
+            if !path.exists() || !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(
+                ext.as_str(),
+                "md" | "txt" | "csv" | "docx" | "xlsx" | "pptx" | "pdf"
+            ) {
+                continue;
+            }
+
+            let mut is_binary_summary = false;
+            let content = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
+                match validate_binary_office_or_pdf_file(&raw, &ext, path) {
+                    Err(issue) => {
+                        outcome.issues.push(issue);
+                        continue;
+                    }
+                    Ok(Some(summary)) => {
+                        is_binary_summary = true;
+                        summary
+                    }
+                    Ok(None) => match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
+                        Ok(Some(s)) => s,
+                        _ => continue,
+                    },
                 }
-                Ok(Some(summary)) => {
-                    is_binary_summary = true;
-                    summary
-                }
-                Ok(None) => match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
+            } else {
+                match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
                     Ok(Some(s)) => s,
                     _ => continue,
-                },
-            }
-        } else {
-            match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
-                Ok(Some(s)) => s,
-                _ => continue,
-            }
-        };
+                }
+            };
 
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("preview");
-        let png_path = previews_dir.join(format!("{file_name}.png"));
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("preview");
+            let png_path = previews_dir.join(format!("{file_name}.png"));
 
-        let layout = if is_binary_summary {
-            LayoutAudit {
-                overflow_lines: 0,
-                broken_tables: 0,
-                messages: Vec::new(),
+            let layout = if is_binary_summary {
+                LayoutAudit {
+                    overflow_lines: 0,
+                    broken_tables: 0,
+                    messages: Vec::new(),
+                }
+            } else {
+                inspect_layout(&content, &ext)
+            };
+            if let Err(e) = render_text_to_png(file_name, &content, &png_path) {
+                outcome.issues.push(VerificationIssue {
+                    file_path: raw.clone(),
+                    message: format!("Visual preview render failed: {e}"),
+                });
+                continue;
             }
-        } else {
-            inspect_layout(&content, &ext)
-        };
-        if let Err(e) = render_text_to_png(file_name, &content, &png_path) {
-            outcome.issues.push(VerificationIssue {
-                file_path: raw.clone(),
-                message: format!("Visual preview render failed: {e}"),
-            });
-            continue;
+
+            // Verify the rendered PNG actually decodes cleanly.
+            if let Err(e) = validate_png_file(&png_path) {
+                outcome.issues.push(VerificationIssue {
+                    file_path: raw.clone(),
+                    message: format!("Rendered PNG preview is invalid: {e}"),
+                });
+                continue;
+            }
+
+            for msg in &layout.messages {
+                outcome.issues.push(VerificationIssue {
+                    file_path: raw.clone(),
+                    message: msg.clone(),
+                });
+            }
+
+            let preview = RenderedPreview {
+                source_path: raw.clone(),
+                png_path: png_path.to_string_lossy().to_string(),
+                width: CANVAS_W,
+                height: CANVAS_H,
+                overflow_lines: layout.overflow_lines,
+                broken_tables: layout.broken_tables,
+            };
+
+            if !is_binary_summary
+                && need_vision
+                && let Ok(bytes) = read_bounded_png(&png_path)
+            {
+                let b64 = BASE64.encode(&bytes);
+                let file_name_owned = file_name.to_string();
+                vision_jobs.push((raw, file_name_owned, b64));
+            }
+
+            outcome.previews.push(preview);
         }
 
-        // Verify the rendered PNG actually decodes cleanly.
-        if let Err(e) = validate_png_file(&png_path) {
-            outcome.issues.push(VerificationIssue {
-                file_path: raw.clone(),
-                message: format!("Rendered PNG preview is invalid: {e}"),
-            });
-            continue;
+        (outcome, vision_jobs)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(error = %err, "visual verifier blocking task failed");
+            return VisualVerifyOutcome::default();
         }
+    };
 
-        for msg in &layout.messages {
-            outcome.issues.push(VerificationIssue {
-                file_path: raw.clone(),
-                message: msg.clone(),
-            });
-        }
-
-        let preview = RenderedPreview {
-            source_path: raw.clone(),
-            png_path: png_path.to_string_lossy().to_string(),
-            width: CANVAS_W,
-            height: CANVAS_H,
-            overflow_lines: layout.overflow_lines,
-            broken_tables: layout.broken_tables,
-        };
-
-        if !is_binary_summary
-            && vision_model_enabled
-            && let Some(llm) = vision_llm
-            && let Ok(bytes) = read_bounded_png(&png_path)
-        {
-            let b64 = BASE64.encode(&bytes);
+    // Run Vision LLM checks concurrently across all rendered previews.
+    if !vision_jobs.is_empty()
+        && let Some(llm) = vision_llm
+    {
+        let futs = vision_jobs.into_iter().map(|(raw, file_name, b64)| async move {
             let prompt = format!(
                 "Inspect this rendered document preview PNG (`{file_name}`) for severe layout issues such as broken tables, overlapping text, or blank output. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
             );
-            match llm
+            let res = llm
                 .chat(ChatRequest {
                     messages: vec![Message::user_with_images(prompt, vec![b64])],
                     tools: Vec::new(),
                 })
-                .await
-            {
+                .await;
+            (raw, res)
+        });
+        for (raw, res) in futures::future::join_all(futs).await {
+            match res {
                 Ok(resp) => {
                     if let Some(vision_issues) = parse_vision_issues(&resp.content) {
                         for vi in vision_issues {
@@ -181,8 +212,6 @@ pub async fn verify_visual(
                 }
             }
         }
-
-        outcome.previews.push(preview);
     }
 
     outcome

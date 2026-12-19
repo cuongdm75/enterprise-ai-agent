@@ -625,7 +625,12 @@ impl Harness {
         let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
         messages.retain(|m| !is_ephemeral_harness_nudge(m));
 
-        let initial_workspace_files = snapshot_workspace_files(Path::new(&job.workspace));
+        let initial_workspace_files = {
+            let ws_path = PathBuf::from(&job.workspace);
+            tokio::task::spawn_blocking(move || snapshot_workspace_files(&ws_path))
+                .await
+                .unwrap_or_default()
+        };
         let latest_user_intent = latest_real_user_prompt(&messages, &job);
         let activate_research_tools = self.research_executor.is_some()
             && research_tools::should_activate_research_tools(
@@ -1003,21 +1008,27 @@ impl Harness {
         let routing_cache_path = self.paths.routing_cache_path();
         let mut routing_cache: Option<mcp_router::SemanticRoutingCache> =
             if self.config.enable_semantic_routing_cache && dynamic_router.is_some() {
-                if routing_cache_path.exists() {
-                    match mcp_router::SemanticRoutingCache::load_bincode(&routing_cache_path) {
-                        Ok(c) => Some(c),
-                        Err(err) => {
-                            tracing::warn!(
-                                path = %routing_cache_path.display(),
-                                error = %err,
-                                "failed to load semantic routing cache; starting fresh"
-                            );
-                            Some(mcp_router::SemanticRoutingCache::new())
+                let path_bg = routing_cache_path.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    if path_bg.exists() {
+                        match mcp_router::SemanticRoutingCache::load_bincode(&path_bg) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                tracing::warn!(
+                                    path = %path_bg.display(),
+                                    error = %err,
+                                    "failed to load semantic routing cache; starting fresh"
+                                );
+                                mcp_router::SemanticRoutingCache::new()
+                            }
                         }
+                    } else {
+                        mcp_router::SemanticRoutingCache::new()
                     }
-                } else {
-                    Some(mcp_router::SemanticRoutingCache::new())
-                }
+                })
+                .await
+                .unwrap_or_else(|_| mcp_router::SemanticRoutingCache::new());
+                Some(loaded)
             } else {
                 None
             };
@@ -1047,13 +1058,13 @@ impl Harness {
             if let Some(ref hs_json) = cp.handoff_state_json {
                 checkpoint_state.handoff_state_json = Some(hs_json.clone());
                 if let Ok(mut h_cp) = serde_json::from_str::<handoff::HandoffCheckpoint>(hs_json) {
-                    let mut live_epochs = collect_live_server_epochs(&self.mcp, &mcp_servers).await;
+                    let mut epoch_servers: Vec<String> = mcp_servers.clone();
                     for rec in &h_cp.handle_records {
-                        if !live_epochs.contains_key(&rec.server) {
-                            let ep = self.mcp.live_server_epoch(&rec.server).await.unwrap_or(0);
-                            live_epochs.insert(rec.server.clone(), ep);
+                        if !epoch_servers.iter().any(|s| s == &rec.server) {
+                            epoch_servers.push(rec.server.clone());
                         }
                     }
+                    let live_epochs = collect_live_server_epochs(&self.mcp, &epoch_servers).await;
                     let invalidated = h_cp.invalidate_stale_handles(&live_epochs);
                     if !invalidated.is_empty()
                         && let Ok(updated_json) = serde_json::to_string(&h_cp)
@@ -1388,9 +1399,12 @@ impl Harness {
                     )?;
                 }
                 let compaction = ctx_mgr.prepare_messages(&mut messages, &tools);
+                let mut added_scratch_tool = false;
                 if compaction.compacted {
                     if dynamic_router.is_none() {
+                        let before_len = tools.len();
                         ensure_scratch_tool_present(&mut tools);
+                        added_scratch_tool = tools.len() != before_len;
                     }
                     append_trace(
                         &self.paths.traces_dir,
@@ -1400,8 +1414,12 @@ impl Harness {
                     )?;
                 }
 
-                let post_prune_tokens =
-                    context::estimate_messages_tokens(&messages) + context::estimate_tools_tokens(&tools);
+                let post_prune_tokens = if added_scratch_tool {
+                    context::estimate_messages_tokens(&messages)
+                        + context::estimate_tools_tokens(&tools)
+                } else {
+                    compaction.after_tokens
+                };
                 let window_tokens = self.config.context_window_tokens.max(1);
                 let compact_pct =
                     (self.config.compact_trigger_ratio.clamp(0.4, 0.92) * 100.0) as usize;
@@ -1665,7 +1683,14 @@ impl Harness {
                         })
                         .map(|s| s.file_path)
                         .collect();
-                    let mut issues = verify_files(&touched_files);
+                    let mut issues = if touched_files.is_empty() {
+                        Vec::new()
+                    } else {
+                        let files_bg = touched_files.clone();
+                        tokio::task::spawn_blocking(move || verify_files(&files_bg))
+                            .await
+                            .unwrap_or_default()
+                    };
 
                     // Fail closed if every executed tool call ended in an execution error and no output file exists.
                     let steps = self.storage.list_steps(&job.id)?;
@@ -1721,21 +1746,27 @@ impl Harness {
                     // Zero-file fake completion guard: if user requested creating/saving a file or image
                     // and the model responded with text-only without calling any tool or creating any file,
                     // nudge once (ephemerally) to actually invoke an output tool.
-                    let workspace_changed = workspace_has_new_or_modified_files(
-                        Path::new(&job.workspace),
-                        &initial_workspace_files,
-                    );
-                    if !is_direct_text
+                    let needs_deliverable_check = !is_direct_text
                         && !tools.is_empty()
                         && touched_files.is_empty()
-                        && !workspace_changed
                         && !turn_saved_output
                         && deliverable_nudge_retries < 1
                         && turn_steps < self.config.max_steps
                         && prompt_requires_file_or_image_output(&latest_real_user_prompt(
                             &messages, &job,
-                        ))
-                    {
+                        ));
+                    let workspace_changed = if needs_deliverable_check {
+                        let ws_bg = PathBuf::from(&job.workspace);
+                        let before_bg = initial_workspace_files.clone();
+                        tokio::task::spawn_blocking(move || {
+                            workspace_has_new_or_modified_files(&ws_bg, &before_bg)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if needs_deliverable_check && !workspace_changed {
                         deliverable_nudge_retries += 1;
                         let preferred_tool = if tools.iter().any(|t| t.name == "image__render_svg")
                             && prompt_mentions_image_output(&latest_real_user_prompt(
@@ -4296,22 +4327,29 @@ pub(crate) async fn dispatch_tool_call(
     is_read_only: bool,
 ) -> std::result::Result<McpCallResult, McpError> {
     if matches!(tool_name, "scratch__read_chunk" | "read_temp_slice") {
-        Ok(
-            match builtin::execute_scratch_tool(scratch_dir, job_id, tool_name, normalized_args) {
-                Ok(text) => McpCallResult {
-                    text,
-                    structured: None,
-                    is_error: false,
-                    images: Vec::new(),
-                },
-                Err(msg) => McpCallResult {
-                    text: msg,
-                    structured: None,
-                    is_error: true,
-                    images: Vec::new(),
-                },
+        let scratch_bg = scratch_dir.to_path_buf();
+        let job_id_bg = job_id.to_string();
+        let tool_bg = tool_name.to_string();
+        let args_bg = normalized_args.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            builtin::execute_scratch_tool(&scratch_bg, &job_id_bg, &tool_bg, &args_bg)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("scratch tool task failed: {e}")));
+        Ok(match res {
+            Ok(text) => McpCallResult {
+                text,
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
             },
-        )
+            Err(msg) => McpCallResult {
+                text: msg,
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else if tool_name == "commit_execution_plan" {
         Ok(match builtin::parse_commit_execution_plan(normalized_args) {
             Ok(plan) => McpCallResult {
@@ -4336,61 +4374,78 @@ pub(crate) async fn dispatch_tool_call(
             },
         })
     } else if tool_name.starts_with("file__") {
-        Ok(
-            match builtin::execute_file_tool_with_workspace(
-                workspace,
-                tool_name,
-                normalized_args,
+        let ws_bg = workspace.map(Path::to_path_buf);
+        let tool_bg = tool_name.to_string();
+        let args_bg = normalized_args.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            builtin::execute_file_tool_with_workspace(
+                ws_bg.as_deref(),
+                &tool_bg,
+                &args_bg,
                 max_file_chunk_bytes,
-            ) {
-                Ok(text) => McpCallResult {
-                    text,
-                    structured: None,
-                    is_error: false,
-                    images: Vec::new(),
-                },
-                Err(msg) => McpCallResult {
-                    text: msg,
-                    structured: None,
-                    is_error: true,
-                    images: Vec::new(),
-                },
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("file tool task failed: {e}")));
+        Ok(match res {
+            Ok(text) => McpCallResult {
+                text,
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
             },
-        )
+            Err(msg) => McpCallResult {
+                text: msg,
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else if tool_name.starts_with("image__") {
-        Ok(
-            match builtin::execute_image_tool(workspace, tool_name, normalized_args) {
-                Ok(text) => McpCallResult {
-                    text,
-                    structured: None,
-                    is_error: false,
-                    images: Vec::new(),
-                },
-                Err(msg) => McpCallResult {
-                    text: msg,
-                    structured: None,
-                    is_error: true,
-                    images: Vec::new(),
-                },
+        let ws_bg = workspace.map(Path::to_path_buf);
+        let tool_bg = tool_name.to_string();
+        let args_bg = normalized_args.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            builtin::execute_image_tool(ws_bg.as_deref(), &tool_bg, &args_bg)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("image tool task failed: {e}")));
+        Ok(match res {
+            Ok(text) => McpCallResult {
+                text,
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
             },
-        )
+            Err(msg) => McpCallResult {
+                text: msg,
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else if tool_name.starts_with("doc__") {
-        Ok(
-            match builtin::execute_doc_tool(tool_name, normalized_args, max_file_chunk_bytes) {
-                Ok(text) => McpCallResult {
-                    text,
-                    structured: None,
-                    is_error: false,
-                    images: Vec::new(),
-                },
-                Err(msg) => McpCallResult {
-                    text: msg,
-                    structured: None,
-                    is_error: true,
-                    images: Vec::new(),
-                },
+        let tool_bg = tool_name.to_string();
+        let args_bg = normalized_args.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            builtin::execute_doc_tool(&tool_bg, &args_bg, max_file_chunk_bytes)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("doc tool task failed: {e}")));
+        Ok(match res {
+            Ok(text) => McpCallResult {
+                text,
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
             },
-        )
+            Err(msg) => McpCallResult {
+                text: msg,
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else if tool_name.starts_with("board__") {
         Ok(
             match builtin::execute_board_tool(storage, job_id, tool_name, normalized_args) {
@@ -4622,12 +4677,11 @@ async fn collect_live_server_epochs(
     mcp: &McpSupervisor,
     servers: &[String],
 ) -> BTreeMap<String, u64> {
-    let mut epochs = BTreeMap::new();
-    for srv in servers {
+    let futs = servers.iter().map(|srv| async move {
         let ep = mcp.live_server_epoch(srv).await.unwrap_or(0);
-        epochs.insert(srv.clone(), ep);
-    }
-    epochs
+        (srv.clone(), ep)
+    });
+    futures::future::join_all(futs).await.into_iter().collect()
 }
 
 pub(crate) fn promote_batch_failure_if_needed(
