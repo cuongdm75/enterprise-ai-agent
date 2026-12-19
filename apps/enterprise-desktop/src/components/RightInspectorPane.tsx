@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   api,
@@ -108,7 +108,7 @@ function friendlyPackError(err: unknown): string {
   return raw.replace(/^Error:\s*/i, "");
 }
 
-export default function RightInspectorPane({
+function RightInspectorPane({
   syncVersion,
   gatewayVersion = 0,
   optimizationsVersion = 0,
@@ -1663,3 +1663,5 @@ export default function RightInspectorPane({
     </aside>
   );
 }
+
+export default memo(RightInspectorPane);

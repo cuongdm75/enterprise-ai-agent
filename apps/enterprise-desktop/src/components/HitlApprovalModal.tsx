@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   api,
   ApprovalKind,
@@ -75,7 +75,7 @@ function parseCheckpointArgs(raw: string, fallbackSummary: string): ParsedCheckp
   }
 }
 
-export default function HitlApprovalModal({
+function HitlApprovalModal({
   approval,
   open,
   onApproved,
@@ -406,3 +406,5 @@ export default function HitlApprovalModal({
     </div>
   );
 }
+
+export default memo(HitlApprovalModal);

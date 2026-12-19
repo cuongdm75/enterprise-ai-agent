@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { ExecutionPlan } from "../api";
 
 export interface LiveToolCallItem {
@@ -23,7 +23,7 @@ interface Props {
   tempFiles?: string[];
 }
 
-export default function ExecutionPlanTracker({
+function ExecutionPlanTracker({
   plan,
   stepIndex,
   jobStatus,
@@ -199,3 +199,5 @@ export default function ExecutionPlanTracker({
     </div>
   );
 }
+
+export default memo(ExecutionPlanTracker);

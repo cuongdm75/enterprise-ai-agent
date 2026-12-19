@@ -37,7 +37,7 @@ use crate::state::{
 
 pub type SharedAppState = Arc<AppState>;
 
-const WATCH_POLL_INTERVAL_MS: u64 = 150;
+const WATCH_POLL_INTERVAL_MS: u64 = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1056,9 +1056,9 @@ async fn run_future_with_watcher<F>(
     emitter: &StreamEmitter,
     job_id: &str,
     route_id: Option<&str>,
-    cursor: &mut WatchCursor,
+    cursor: WatchCursor,
     fut: F,
-) -> anyhow::Result<Job>
+) -> (anyhow::Result<Job>, WatchCursor)
 where
     F: Future<Output = anyhow::Result<Job>>,
 {
@@ -1069,18 +1069,54 @@ where
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
 
+    let mut cursor_slot: Option<WatchCursor> = Some(cursor);
+    let mut pending_poll: Option<tokio::task::JoinHandle<WatchCursor>> = None;
+
     let result = loop {
         tokio::select! {
             biased;
             res = &mut fut => break res,
             ev = delta_rx.recv(), if delta_open => {
                 match ev {
-                    Ok(d) if d.job_id == job_id => {
+                    Ok(mut first) if first.job_id == job_id => {
+                        // Drain any immediately buffered deltas for the same stream target
+                        // to avoid per-token IPC serialization overhead with zero added delay.
+                        const MAX_COALESCE_DRAIN: usize = 64;
+                        let mut drained = 0usize;
+                        while drained < MAX_COALESCE_DRAIN {
+                            match delta_rx.try_recv() {
+                                Ok(next) if next.job_id == job_id => {
+                                    drained += 1;
+                                    if next.message_index == first.message_index
+                                        && next.role == first.role
+                                    {
+                                        first.delta.push_str(&next.delta);
+                                    } else {
+                                        emitter.emit_stream(AgentStreamEvent::ThoughtDelta {
+                                            job_id: first.job_id,
+                                            message_index: first.message_index,
+                                            role: first.role,
+                                            delta: first.delta,
+                                            timestamp: now_iso(),
+                                        });
+                                        first = next;
+                                    }
+                                }
+                                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    drained += 1;
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                    delta_open = false;
+                                    break;
+                                }
+                            }
+                        }
                         emitter.emit_stream(AgentStreamEvent::ThoughtDelta {
-                            job_id: d.job_id,
-                            message_index: d.message_index,
-                            role: d.role,
-                            delta: d.delta,
+                            job_id: first.job_id,
+                            message_index: first.message_index,
+                            role: first.role,
+                            delta: first.delta,
                             timestamp: now_iso(),
                         });
                     }
@@ -1090,24 +1126,78 @@ where
                     }
                 }
             }
+            poll_res = async {
+                pending_poll
+                    .as_mut()
+                    .expect("pending_poll guarded by is_some()")
+                    .await
+            }, if pending_poll.is_some() => {
+                pending_poll = None;
+                if let Ok(returned_cursor) = poll_res {
+                    cursor_slot = Some(returned_cursor);
+                }
+            }
             _ = ticker.tick() => {
-                poll_job_stream_once(emitter, job_id, route_id, cursor, false);
+                if let Some(mut c) = cursor_slot.take() {
+                    let poll_emitter = emitter.clone();
+                    let poll_job_id = job_id.to_string();
+                    let poll_route = route_id.map(str::to_string);
+                    pending_poll = Some(tokio::task::spawn_blocking(move || {
+                        poll_job_stream_once(
+                            &poll_emitter,
+                            &poll_job_id,
+                            poll_route.as_deref(),
+                            &mut c,
+                            false,
+                        );
+                        c
+                    }));
+                }
             }
         }
     };
 
-    poll_job_stream_once(emitter, job_id, route_id, cursor, true);
-    result
+    if let Some(handle) = pending_poll.take()
+        && let Ok(returned_cursor) = handle.await
+    {
+        cursor_slot = Some(returned_cursor);
+    }
+
+    let final_cursor = match cursor_slot.take() {
+        Some(mut c) => {
+            let poll_emitter = emitter.clone();
+            let poll_job_id = job_id.to_string();
+            let poll_route = route_id.map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                poll_job_stream_once(
+                    &poll_emitter,
+                    &poll_job_id,
+                    poll_route.as_deref(),
+                    &mut c,
+                    true,
+                );
+                c
+            })
+            .await
+            .unwrap_or_else(|_| WatchCursor::snapshot_existing(&emitter.runtime, job_id, None))
+        }
+        None => WatchCursor::snapshot_existing(&emitter.runtime, job_id, None),
+    };
+
+    (result, final_cursor)
 }
 
-fn ensure_registry_loaded(rt: &AgentRuntime) -> Result<ToolRegistry, String> {
+fn with_registry_loaded<T>(
+    rt: &AgentRuntime,
+    f: impl FnOnce(&ToolRegistry) -> T,
+) -> Result<T, String> {
     let registry_lock = rt.tool_registry();
     {
         let guard = registry_lock
             .read()
             .unwrap_or_else(|e| e.into_inner());
         if !guard.is_empty() {
-            return Ok(guard.clone());
+            return Ok(f(&guard));
         }
     }
 
@@ -1118,15 +1208,19 @@ fn ensure_registry_loaded(rt: &AgentRuntime) -> Result<ToolRegistry, String> {
             let mut write_guard = registry_lock
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            *write_guard = loaded.clone();
-            return Ok(loaded);
+            *write_guard = loaded;
+            return Ok(f(&write_guard));
         }
     }
 
     let guard = registry_lock
         .read()
         .unwrap_or_else(|e| e.into_inner());
-    Ok(guard.clone())
+    Ok(f(&guard))
+}
+
+fn ensure_registry_loaded(rt: &AgentRuntime) -> Result<ToolRegistry, String> {
+    with_registry_loaded(rt, Clone::clone)
 }
 
 fn resolve_route_for_chat(cfg: &AppConfig, explicit: Option<&str>, state_route: Option<&str>) -> Option<String> {
@@ -1149,7 +1243,7 @@ fn spawn_watched_background_job<F>(
     emitter: StreamEmitter,
     job_id: String,
     route_id: Option<String>,
-    mut cursor: WatchCursor,
+    cursor: WatchCursor,
     in_flight_slot: InFlightJobGuard,
     op_label: &'static str,
     fut: F,
@@ -1157,8 +1251,8 @@ fn spawn_watched_background_job<F>(
     F: Future<Output = anyhow::Result<Job>> + Send + 'static,
 {
     let task = async move {
-        let res =
-            run_future_with_watcher(&emitter, &job_id, route_id.as_deref(), &mut cursor, fut).await;
+        let (res, mut cursor) =
+            run_future_with_watcher(&emitter, &job_id, route_id.as_deref(), cursor, fut).await;
         // Release the per-conversation slot immediately once execution finishes so follow-up
         // messages are never blocked behind post-job self-tuning analysis.
         drop(in_flight_slot);
@@ -1510,7 +1604,6 @@ pub fn list_synced_tools_impl(
     query: Option<String>,
 ) -> Result<SyncedToolsInventoryDto, String> {
     let rt = &state.runtime;
-    let registry = ensure_registry_loaded(rt)?;
 
     let index_path = rt.paths().tools_index_path.to_string_lossy().to_string();
     let index_size_bytes = fs::metadata(&rt.paths().tools_index_path)
@@ -1519,15 +1612,6 @@ pub fn list_synced_tools_impl(
     let routing_cache_pb = rt.paths().routing_cache_path();
     let routing_cache_path = routing_cache_pb.to_string_lossy().to_string();
     let routing_cache_exists = routing_cache_pb.exists();
-
-    let mut domains = BTreeMap::new();
-    for entry in &registry.entries {
-        let domain_key = entry
-            .domain
-            .map(|d| d.canonical_name().to_string())
-            .unwrap_or_else(|| entry.server_id.clone());
-        *domains.entry(domain_key).or_insert(0) += 1;
-    }
 
     let domain_trim = domain_filter
         .as_deref()
@@ -1541,57 +1625,70 @@ pub fn list_synced_tools_impl(
         .filter(|s| !s.is_empty())
         .map(|q| fold_vietnamese_ascii(q).to_ascii_lowercase());
 
-    let mut tools = Vec::new();
-    for entry in &registry.entries {
-        if let Some(df) = domain_trim {
-            let domain_matches = parsed_domain.is_some_and(|pd| entry.domain == Some(pd))
-                || entry
-                    .domain
-                    .is_some_and(|d| d.canonical_name().eq_ignore_ascii_case(df))
-                || entry.server_id.eq_ignore_ascii_case(df);
-            if !domain_matches {
-                continue;
-            }
+    let (embedder_id, total_tools, domains, tools) = with_registry_loaded(rt, |registry| {
+        let mut domains = BTreeMap::new();
+        for entry in &registry.entries {
+            let domain_key = entry
+                .domain
+                .map(|d| d.canonical_name().to_string())
+                .unwrap_or_else(|| entry.server_id.clone());
+            *domains.entry(domain_key).or_insert(0) += 1;
         }
 
-        if let Some(ref q) = folded_query {
-            let hay_full = fold_vietnamese_ascii(&entry.full_name).to_ascii_lowercase();
-            let hay_raw = fold_vietnamese_ascii(&entry.raw_name).to_ascii_lowercase();
-            let hay_desc = fold_vietnamese_ascii(&entry.description).to_ascii_lowercase();
-            let hay_server = fold_vietnamese_ascii(&entry.server_id).to_ascii_lowercase();
-            let tag_match = entry.tags.iter().any(|t| {
-                fold_vietnamese_ascii(t)
-                    .to_ascii_lowercase()
-                    .contains(q.as_str())
+        let mut tools = Vec::new();
+        for entry in &registry.entries {
+            if let Some(df) = domain_trim {
+                let domain_matches = parsed_domain.is_some_and(|pd| entry.domain == Some(pd))
+                    || entry
+                        .domain
+                        .is_some_and(|d| d.canonical_name().eq_ignore_ascii_case(df))
+                    || entry.server_id.eq_ignore_ascii_case(df);
+                if !domain_matches {
+                    continue;
+                }
+            }
+
+            if let Some(ref q) = folded_query {
+                let hay_full = fold_vietnamese_ascii(&entry.full_name).to_ascii_lowercase();
+                let hay_raw = fold_vietnamese_ascii(&entry.raw_name).to_ascii_lowercase();
+                let hay_desc = fold_vietnamese_ascii(&entry.description).to_ascii_lowercase();
+                let hay_server = fold_vietnamese_ascii(&entry.server_id).to_ascii_lowercase();
+                let tag_match = entry.tags.iter().any(|t| {
+                    fold_vietnamese_ascii(t)
+                        .to_ascii_lowercase()
+                        .contains(q.as_str())
+                });
+                if !hay_full.contains(q.as_str())
+                    && !hay_raw.contains(q.as_str())
+                    && !hay_desc.contains(q.as_str())
+                    && !hay_server.contains(q.as_str())
+                    && !tag_match
+                {
+                    continue;
+                }
+            }
+
+            tools.push(SyncedToolItemDto {
+                full_name: entry.full_name.clone(),
+                server_id: entry.server_id.clone(),
+                domain: entry.domain.map(|d| d.canonical_name().to_string()),
+                description: entry.description.clone(),
+                is_core: entry.is_core,
+                is_destructive: entry.is_destructive,
+                tags: entry.tags.clone(),
             });
-            if !hay_full.contains(q.as_str())
-                && !hay_raw.contains(q.as_str())
-                && !hay_desc.contains(q.as_str())
-                && !hay_server.contains(q.as_str())
-                && !tag_match
-            {
-                continue;
-            }
         }
 
-        tools.push(SyncedToolItemDto {
-            full_name: entry.full_name.clone(),
-            server_id: entry.server_id.clone(),
-            domain: entry.domain.map(|d| d.canonical_name().to_string()),
-            description: entry.description.clone(),
-            is_core: entry.is_core,
-            is_destructive: entry.is_destructive,
-            tags: entry.tags.clone(),
-        });
-    }
+        (registry.embedder_id.clone(), registry.len(), domains, tools)
+    })?;
 
     Ok(SyncedToolsInventoryDto {
         index_path,
         index_size_bytes,
         routing_cache_path,
         routing_cache_exists,
-        embedder_id: registry.embedder_id.clone(),
-        total_tools: registry.len(),
+        embedder_id,
+        total_tools,
         domains,
         tools,
     })
@@ -1754,30 +1851,48 @@ fn split_csv_row(line: &str) -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn parse_windows_tasklist_memory_kb(stdout: &str, pid: u32) -> Option<u64> {
-    let pid_str = pid.to_string();
+fn parse_windows_tasklist_memory_value_kb(mem_raw: &str) -> Option<u64> {
+    let mem_raw = mem_raw.trim();
+    let digits: String = mem_raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let val = digits.parse::<u64>().ok()?;
+    let upper = mem_raw.to_ascii_uppercase();
+    if upper.ends_with(" M") || upper.ends_with(" MB") {
+        return Some(val.saturating_mul(1024));
+    }
+    Some(val)
+}
+
+#[cfg(target_os = "windows")]
+fn parse_windows_tasklist_memories_kb(stdout: &str, target_pids: &HashSet<u32>) -> HashMap<u32, u64> {
+    let mut map = HashMap::with_capacity(target_pids.len());
+    if target_pids.is_empty() {
+        return map;
+    }
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let fields = split_csv_row(trimmed);
-        if fields.get(1).map(String::as_str) != Some(pid_str.as_str()) {
+        let Some(pid) = fields.get(1).and_then(|s| s.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        if !target_pids.contains(&pid) {
             continue;
         }
-        let mem_raw = fields.get(4)?.trim();
-        let digits: String = mem_raw.chars().filter(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            return None;
+        if let Some(mem_raw) = fields.get(4)
+            && let Some(kb) = parse_windows_tasklist_memory_value_kb(mem_raw)
+        {
+            map.insert(pid, kb);
+            if map.len() == target_pids.len() {
+                break;
+            }
         }
-        let val = digits.parse::<u64>().ok()?;
-        let upper = mem_raw.to_ascii_uppercase();
-        if upper.ends_with(" M") || upper.ends_with(" MB") {
-            return Some(val.saturating_mul(1024));
-        }
-        return Some(val);
     }
-    None
+    map
 }
 
 #[cfg(target_os = "linux")]
@@ -1791,31 +1906,45 @@ fn parse_linux_proc_status_vmrss_kb(contents: &str) -> Option<u64> {
     None
 }
 
-fn query_process_memory_kb(pid: u32) -> Option<u64> {
+fn query_processes_memory_kb(pids: &[u32]) -> HashMap<u32, u64> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        let target_pids: HashSet<u32> = pids.iter().copied().collect();
+        if target_pids.is_empty() {
+            return HashMap::new();
+        }
+        // Run a single tasklist invocation instead of spawning one process per PID.
+        let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .ok()?;
+        else {
+            return HashMap::new();
+        };
         if !output.status.success() {
-            return None;
+            return HashMap::new();
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_windows_tasklist_memory_kb(&stdout, pid)
+        parse_windows_tasklist_memories_kb(&stdout, &target_pids)
     }
     #[cfg(target_os = "linux")]
     {
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        parse_linux_proc_status_vmrss_kb(&status)
+        let mut map = HashMap::with_capacity(pids.len());
+        for &pid in pids {
+            if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status"))
+                && let Some(kb) = parse_linux_proc_status_vmrss_kb(&status)
+            {
+                map.insert(pid, kb);
+            }
+        }
+        map
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = pid;
-        None
+        let _ = pids;
+        HashMap::new()
     }
 }
 
@@ -1831,27 +1960,21 @@ pub async fn inspect_mcp_processes_impl(state: &AppState) -> Result<Vec<McpProce
         .map(|h| (h.server_id.clone(), h))
         .collect();
 
-    let registry = ensure_registry_loaded(rt)?;
-    let mut synced_counts: HashMap<String, usize> = HashMap::new();
-    for entry in &registry.entries {
-        *synced_counts.entry(entry.server_id.clone()).or_insert(0) += 1;
-    }
+    let synced_counts = with_registry_loaded(rt, |registry| {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for entry in &registry.entries {
+            *counts.entry(entry.server_id.clone()).or_insert(0) += 1;
+        }
+        counts
+    })?;
 
     let unique_pids: Vec<u32> = pids.values().copied().collect();
     let memory_by_pid: HashMap<u32, u64> = if unique_pids.is_empty() {
         HashMap::new()
     } else {
-        tokio::task::spawn_blocking(move || {
-            let mut map = HashMap::with_capacity(unique_pids.len());
-            for pid in unique_pids {
-                if let Some(kb) = query_process_memory_kb(pid) {
-                    map.insert(pid, kb);
-                }
-            }
-            map
-        })
-        .await
-        .unwrap_or_default()
+        tokio::task::spawn_blocking(move || query_processes_memory_kb(&unique_pids))
+            .await
+            .unwrap_or_default()
     };
 
     let mut out = Vec::with_capacity(cfg.mcp.servers.len());
@@ -2176,10 +2299,17 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
         .map(|r| r.model.clone())
         .unwrap_or_else(|| cfg.llm.model.clone());
 
-    let jobs = rt.list_jobs().map_err(err_str)?;
-    let jobs_in: i64 = jobs.iter().map(|j| j.token_in).sum();
-    let jobs_out: i64 = jobs.iter().map(|j| j.token_out).sum();
-    let jobs_cost: f64 = jobs.iter().map(|j| j.cost_usd).sum();
+    let (jobs_in, jobs_out, jobs_cost) = rt
+        .storage()
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(SUM(token_in), 0), COALESCE(SUM(token_out), 0), COALESCE(SUM(cost_usd), 0.0) FROM jobs",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, f64>(2)?)),
+            )
+            .map_err(Into::into)
+        })
+        .map_err(err_str)?;
     let ledger = state.usage_ledger.snapshot();
 
     Ok(LlmGatewayStatusDto {
@@ -2870,15 +3000,21 @@ pub async fn send_message(
     input_path: Option<String>,
     route_id: Option<String>,
 ) -> Result<SendMessageResponse, String> {
-    send_message_impl(
-        state.inner().as_ref(),
-        Some(&app),
-        text,
-        conversation_id,
-        input_path,
-        route_id,
-    )
+    let state_arc = Arc::clone(state.inner());
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let _guard = handle.enter();
+        handle.block_on(send_message_impl(
+            state_arc.as_ref(),
+            Some(&app),
+            text,
+            conversation_id,
+            input_path,
+            route_id,
+        ))
+    })
     .await
+    .map_err(|e| format!("send_message join error: {e}"))?
 }
 
 #[tauri::command]
@@ -2899,7 +3035,19 @@ pub async fn approve_destructive_action(
     job_id: String,
     note: Option<String>,
 ) -> Result<Job, String> {
-    approve_destructive_action_impl(state.inner().as_ref(), Some(&app), job_id, note).await
+    let state_arc = Arc::clone(state.inner());
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let _guard = handle.enter();
+        handle.block_on(approve_destructive_action_impl(
+            state_arc.as_ref(),
+            Some(&app),
+            job_id,
+            note,
+        ))
+    })
+    .await
+    .map_err(|e| format!("approve_destructive_action join error: {e}"))?
 }
 
 #[tauri::command]
@@ -3288,5 +3436,47 @@ mod tests {
             cfg_after_save.gateway.primary_route.as_deref(),
             Some("web/gemini-default")
         );
+    }
+
+    #[test]
+    fn get_llm_gateway_status_aggregates_job_tokens_and_cost_via_sql() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).expect("open AgentRuntime");
+        let state = AppState::new(Arc::clone(&rt));
+
+        let j1 = rt.chat_send("Job 1", None, None, None).expect("job 1");
+        let mut job1 = rt.storage().get_job(&j1).expect("get job 1");
+        job1.token_in = 120;
+        job1.token_out = 45;
+        job1.cost_usd = 0.0125;
+        rt.storage().update_job(&job1).expect("update job 1");
+
+        let j2 = rt.chat_send("Job 2", None, None, None).expect("job 2");
+        let mut job2 = rt.storage().get_job(&j2).expect("get job 2");
+        job2.token_in = 380;
+        job2.token_out = 155;
+        job2.cost_usd = 0.0375;
+        rt.storage().update_job(&job2).expect("update job 2");
+
+        let status = get_llm_gateway_status_impl(&state).expect("gateway status");
+        assert_eq!(status.total_input_tokens, 500);
+        assert_eq!(status.total_output_tokens, 200);
+        assert!((status.total_cost_usd - 0.05).abs() < 1e-9);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parse_windows_tasklist_memories_kb_batches_multiple_pids() {
+        let csv = concat!(
+            "\"word-mcp.exe\",\"1001\",\"Console\",\"1\",\"42,500 K\"\n",
+            "\"unrelated.exe\",\"9999\",\"Console\",\"1\",\"10,000 K\"\n",
+            "\"grid-mcp.exe\",\"2002\",\"Console\",\"1\",\"12 MB\"\n"
+        );
+        let targets: HashSet<u32> = [1001, 2002, 3003].into_iter().collect();
+        let parsed = parse_windows_tasklist_memories_kb(csv, &targets);
+        assert_eq!(parsed.get(&1001), Some(&42_500));
+        assert_eq!(parsed.get(&2002), Some(&12_288));
+        assert_eq!(parsed.get(&3003), None);
+        assert_eq!(parsed.get(&9999), None);
     }
 }

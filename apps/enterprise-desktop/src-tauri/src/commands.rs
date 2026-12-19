@@ -557,8 +557,13 @@ pub fn chat_send(
 }
 
 #[tauri::command]
-pub fn list_conversations(rt: State<'_, AppRuntime>) -> Result<Vec<ConversationSummaryDto>, String> {
-    rt.list_conversations().map_err(err_str)
+pub async fn list_conversations(
+    rt: State<'_, AppRuntime>,
+) -> Result<Vec<ConversationSummaryDto>, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.list_conversations().map_err(err_str))
+        .await
+        .map_err(|e| format!("list_conversations join error: {e}"))?
 }
 
 #[tauri::command]
@@ -582,8 +587,14 @@ pub fn delete_conversation_impl(rt: &AgentRuntime, job_id: &str) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn delete_conversation(rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
-    delete_conversation_impl(rt.inner(), &job_id)
+pub async fn delete_conversation(
+    rt: State<'_, AppRuntime>,
+    job_id: String,
+) -> Result<(), String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || delete_conversation_impl(runtime.as_ref(), &job_id))
+        .await
+        .map_err(|e| format!("delete_conversation join error: {e}"))?
 }
 
 #[tauri::command]
@@ -815,26 +826,30 @@ pub fn import_flow(
 }
 
 #[tauri::command]
-pub fn write_flow_export_file(file_path: String, content: String) -> Result<(), String> {
-    let trimmed = file_path.trim();
-    if trimmed.is_empty() {
-        return Err("Đường dẫn tệp xuất không hợp lệ.".to_string());
-    }
-    let path = PathBuf::from(trimmed);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "json" | "yaml" | "yml") {
-        return Err("Chỉ hỗ trợ xuất Flow ra định dạng .json, .yaml hoặc .yml.".to_string());
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(err_str)?;
-    }
-    std::fs::write(&path, content.as_bytes()).map_err(err_str)
+pub async fn write_flow_export_file(file_path: String, content: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            return Err("Đường dẫn tệp xuất không hợp lệ.".to_string());
+        }
+        let path = PathBuf::from(trimmed);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "json" | "yaml" | "yml") {
+            return Err("Chỉ hỗ trợ xuất Flow ra định dạng .json, .yaml hoặc .yml.".to_string());
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(err_str)?;
+        }
+        std::fs::write(&path, content.as_bytes()).map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("write_flow_export_file join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1215,26 +1230,38 @@ pub fn start_swarm(
 }
 
 #[tauri::command]
-pub fn list_swarm_runs(rt: State<'_, AppRuntime>) -> Result<Vec<SwarmRun>, String> {
-    rt.list_swarm_runs().map_err(err_str)
+pub async fn list_swarm_runs(rt: State<'_, AppRuntime>) -> Result<Vec<SwarmRun>, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.list_swarm_runs().map_err(err_str))
+        .await
+        .map_err(|e| format!("list_swarm_runs join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_swarm_detail(
+pub async fn get_swarm_detail(
     rt: State<'_, AppRuntime>,
     swarm_id: String,
 ) -> Result<SwarmDetailDto, String> {
-    rt.get_swarm_detail(&swarm_id).map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.get_swarm_detail(&swarm_id).map_err(err_str))
+        .await
+        .map_err(|e| format!("get_swarm_detail join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_swarm_by_job(
+pub async fn get_swarm_by_job(
     rt: State<'_, AppRuntime>,
     job_id: String,
 ) -> Result<Option<SwarmRun>, String> {
-    rt.get_swarm_by_job(&job_id)
-        .map(|opt| opt.map(|d| d.run))
-        .map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .get_swarm_by_job(&job_id)
+            .map(|opt| opt.map(|d| d.run))
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("get_swarm_by_job join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1260,20 +1287,29 @@ pub fn cancel_swarm(
 // ---- Unified Artifacts & Interactive Preview ----
 
 #[tauri::command]
-pub fn list_job_artifacts(
+pub async fn list_job_artifacts(
     rt: State<'_, AppRuntime>,
     job_id: String,
 ) -> Result<Vec<ArtifactDto>, String> {
-    rt.list_job_artifacts(&job_id).map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.list_job_artifacts(&job_id).map_err(err_str))
+        .await
+        .map_err(|e| format!("list_job_artifacts join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn read_artifact_preview(
+pub async fn read_artifact_preview(
     rt: State<'_, AppRuntime>,
     file_path: String,
 ) -> Result<ArtifactPreviewDto, String> {
-    rt.read_artifact_preview(PathBuf::from(&file_path).as_path())
-        .map_err(err_str)
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .read_artifact_preview(PathBuf::from(&file_path).as_path())
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("read_artifact_preview join error: {e}"))?
 }
 
 #[tauri::command]
