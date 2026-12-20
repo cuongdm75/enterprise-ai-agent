@@ -1,115 +1,217 @@
 # Enterprise AI Agent (EAA)
 
-**Enterprise AI Agent (EAA)** — phiên bản cơ sở **`0.4.0`** (tự động tăng bản vá qua CI/CD; repository: [`cuongdm75/enterprise-ai-agent`](https://github.com/cuongdm75/enterprise-ai-agent)) — là nền tảng điều phối AI doanh nghiệp đa nền tảng được xây dựng bằng **Rust + Tauri v2 + React (TypeScript)**.
+**Enterprise AI Agent (EAA)** — phiên bản cơ sở **`0.4.0`** (tự động tăng bản vá qua CI/CD; repository: [`cuongdm75/enterprise-ai-agent`](https://github.com/cuongdm75/enterprise-ai-agent)) — là nền tảng điều phối AI doanh nghiệp đa nền tảng (Windows, macOS, Linux) được xây dựng bằng **Rust + Tauri v2 + React (TypeScript)**.
 
-EAA được thiết kế để chạy hoàn toàn trong **user-space** (không yêu cầu quyền Administrator/Root). Người dùng cuối chỉ cần cài đặt **duy nhất một phần mềm là EAA** — toàn bộ hệ sinh thái **Craft Apps** (bao gồm cả máy chủ MCP CLI và giao diện GUI đi kèm trong gói phát hành) cùng các **External Business MCPs** được EAA tự động tải bản mới nhất, kiểm chứng SHA-256, cấu hình và cập nhật trực tiếp ngay bên trong ứng dụng.
+EAA chạy hoàn toàn trong **user-space** (không yêu cầu quyền Administrator/Root). Người dùng cuối chỉ cần cài đặt **duy nhất một phần mềm là EAA** — toàn bộ hệ sinh thái **24 ứng dụng Craft Apps / ArtCraft Suite & tiện ích** (cả máy chủ MCP CLI lẫn giao diện GUI) cùng các **External Business MCPs** được EAA tự động tải, kiểm chứng **SHA-256**, cấu hình và cập nhật trực tiếp bên trong ứng dụng.
+
+Bạn có thể kết nối linh hoạt giữa **Tài khoản Web ($0 phí API)** (ChatGPT, Claude, Gemini qua WebView cô lập), **API Key đám mây** (Ollama Cloud, OpenAI, Anthropic, Google Gemini) và **Mô hình Cục bộ** (Ollama Local / Local Bridge) thông qua **LLM Gateway** có retry, fallback chain và circuit breaker.
+
+> 📘 **Tài liệu hướng dẫn chi tiết từng bước:** Xem thêm [`docs/USER_GUIDE_VI.md`](docs/USER_GUIDE_VI.md) để tra cứu toàn diện mọi màn hình, tùy chọn cấu hình và kịch bản nâng cao.
 
 ---
 
 ## Mục lục
 
-1. [Giới thiệu EAA & Kiến trúc hệ thống](#1-giới-thiệu-eaa--kiến-trúc-hệ-thống)
-2. [Cơ chế Manifest, Fork cá nhân & Tự động cập nhật khi khởi động](#2-cơ-chế-manifest-fork-cá-nhân--tự-động-cập-nhật-khi-khởi-động)
-3. [Hệ sinh thái ArtCraft đã Fork & Tích hợp (22 Repositories)](#3-hệ-sinh-thái-artcraft-đã-fork--tích-hợp-22-repositories)
-4. [Toàn bộ tính năng của EAA](#4-toàn-bộ-tính-năng-của-eaa)
-5. [Hướng dẫn cài đặt, build từ mã nguồn & Bảng lệnh CLI `eaa`](#5-hướng-dẫn-cài-đặt-build-từ-mã-nguồn--bảng-lệnh-cli-eaa)
-6. [Đồng bộ Fork với Upstream & Cấu hình `manifest_url` nội bộ](#6-đồng-bộ-fork-với-upstream--cấu-hình-manifest_url-nội-bộ)
-7. [Tự động cập nhật EAA & Quy trình CI/CD Auto-Release](#7-tự-động-cập-nhật-eaa--quy-trình-cicd-auto-release)
-8. [Giấy phép (License)](#8-giấy-phép-license)
+1. [Bắt đầu nhanh & Hướng dẫn cho Người sử dụng](#1-bắt-đầu-nhanh--hướng-dẫn-cho-người-sử-dụng)
+   - [1.1. Cài đặt lần đầu & Setup Wizard 4 bước](#11-cài-đặt-lần-đầu--setup-wizard-4-bước)
+   - [1.2. Tổng quan giao diện & Phím tắt](#12-tổng-quan-giao-diện--phím-tắt)
+   - [1.3. Kết nối AI (3 cách) & Chuỗi dự phòng (Fallback Chain)](#13-kết-nối-ai-3-cách--chuỗi-dự-phòng-fallback-chain)
+   - [1.4. Các tác vụ hằng ngày thường dùng](#14-các-tác-vụ-hằng-ngày-thường-dùng)
+   - [1.5. An toàn dữ liệu: HITL, Snapshot Rollback & Checkpoint Resume](#15-an-toàn-dữ-liệu-hitl-snapshot-rollback--checkpoint-resume)
+   - [1.6. Xử lý sự cố thường gặp (FAQ)](#16-xử-lý-sự-cố-thường-gặp-faq)
+2. [Kiến trúc hệ thống & Cấu trúc Workspace](#2-kiến-trúc-hệ-thống--cấu-trúc-workspace)
+3. [Cơ chế Manifest, Fork cá nhân & Tự động cập nhật](#3-cơ-chế-manifest-fork-cá-nhân--tự-động-cập-nhật)
+4. [Hệ sinh thái Craft Apps & ArtCraft Suite (24 Ứng dụng)](#4-hệ-sinh-thái-craft-apps--artcraft-suite-24-ứng-dụng)
+5. [Tổng hợp tính năng chính của EAA](#5-tổng-hợp-tính-năng-chính-của-eaa)
+6. [Build từ mã nguồn & Bảng lệnh CLI `eaa`](#6-build-từ-mã-nguồn--bảng-lệnh-cli-eaa)
+7. [Đồng bộ Fork & Cấu hình `manifest_url` nội bộ](#7-đồng-bộ-fork--cấu-hình-manifest_url-nội-bộ)
+8. [Tự động cập nhật EAA & Quy trình CI/CD Auto-Release](#8-tự-động-cập-nhật-eaa--quy-trình-cicd-auto-release)
+9. [Giấy phép (License)](#9-giấy-phép-license)
 
 ---
 
-## 1. Giới thiệu EAA & Kiến trúc hệ thống
+## 1. Bắt đầu nhanh & Hướng dẫn cho Người sử dụng
 
-### Triết lý cài đặt 1 chạm trong User-Space
+### 1.1. Cài đặt lần đầu & Setup Wizard 4 bước
 
-- **Không cần quyền Admin / Root:** Trên Windows, bộ cài đặt NSIS đóng gói ở chế độ `currentUser` (`apps/enterprise-desktop/src-tauri/tauri.conf.json`). Toàn bộ dữ liệu cấu hình, cơ sở dữ liệu, snapshot, tri thức và các Craft Apps đều nằm gọn trong thư mục dữ liệu người dùng:
-  - **Windows:** `%LOCALAPPDATA%\EnterpriseAIAgent\data`
-  - **macOS:** `~/Library/Application Support/EnterpriseAIAgent`
-  - **Linux:** `~/.local/share/enterpriseaiagent`
-- **Chỉ cần cài duy nhất EAA:** Người dùng không cần tải thủ công từng ứng dụng văn phòng/kỹ thuật rời rạc. Thông qua **Setup Wizard**, tab **Craft Apps**, lệnh CLI `eaa apps` hoặc cơ chế tự động kiểm tra cập nhật khi khởi động, EAA tự phân giải bản phát hành mới nhất, xác thực chữ ký băm **SHA-256**, giải nén cả **CLI MCP** lẫn **GUI** vào `apps/<app>/<version>/` và tự động gắn vào cấu hình MCP.
+1. **Tải bộ cài đặt mới nhất** từ mục **Releases** của repository:
+   - **Windows (x64):** tệp `*.exe` (NSIS chế độ `currentUser` — cài thẳng vào thư mục người dùng, **không hỏi quyền Admin**; dùng WebView2 có sẵn trên Windows 10/11).
+   - **macOS:** tệp ảnh đĩa `*.dmg` (kéo **Enterprise AI Agent** vào `Applications`).
+   - **Linux (x64):** tệp `*.AppImage` (chạy `chmod +x *.AppImage`; cần `libwebkit2gtk-4.1-0`).
+2. **Hoàn tất Setup Wizard 4 bước** khi mở app lần đầu:
+   - **Bước 1 — Chọn vai trò:** Tích chọn `office` (Văn phòng/Tài chính), `engineer` (CAD/3D), `designer` (Media/Marketing) hoặc `manager` (Quản lý).
+   - **Bước 2 — Craft Apps:** EAA tự động tải và cấu hình các ứng dụng cần thiết theo vai trò (hoặc bấm **Chọn .exe...** nếu đã có sẵn file trên máy).
+   - **Bước 3 — Kết nối AI (LLM):** Chọn **Ollama Cloud** (mặc định `https://ollama.com`, model `gpt-oss:120b`), **Local Ollama** (`http://localhost:11434`), hoặc **Scripted** (chạy thử offline). *(Nếu muốn dùng **Tài khoản Web $0** như ChatGPT/Claude/Gemini, bạn có thể bỏ qua bước nhập API Key rồi đăng nhập ở mục [1.3](#13-kết-nối-ai-3-cách--chuỗi-dự-phòng-fallback-chain).)*
+   - **Bước 4 — Tri thức nội bộ:** Chọn thư mục chứa SOP, quy trình, đơn giá (hoặc để trống và thêm sau trong **Cài đặt → Source of Knowledge**), sau đó bấm **Hoàn tất cài đặt**.
 
-### Cấu trúc Cargo Workspace (Rust + Tauri v2 + React)
+**Thư mục dữ liệu User-Space** (mọi cấu hình, database, phiên WebView cô lập, snapshot và kết quả đầu ra đều nằm gọn tại đây):
+- **Windows:** `%LOCALAPPDATA%\EnterpriseAIAgent\data`
+- **macOS:** `~/Library/Application Support/EnterpriseAIAgent`
+- **Linux:** `~/.local/share/enterpriseaiagent`
+
+---
+
+### 1.2. Tổng quan giao diện & Phím tắt
+
+| Khu vực / Phím tắt | Chức năng |
+|---|---|
+| **`Copilot Chat`** | Giao diện 3 cột: **Sessions & Checkpoints** (trái) — **Khung chat theo trình tự thời gian từ trên xuống dưới, streaming `thoughtDelta` mượt mà, kết quả Swarm inline & Artifact Preview** (giữa) — **RightInspectorPane** (phải: Sync Tools, chẩn đoán routing, telemetry & tối ưu tự học). |
+| **`Control Board`** | Bảng Kanban theo dõi Job/Task theo thời gian thực (**Pause / Resume / Cancel / Retry / Rollback / Phê duyệt Tier 3**) và tab **Sơ đồ Swarm Multi-Agent**. |
+| **Khu vực `Ứng dụng`** | Bấm trực tiếp vào biểu tượng Craft App (`Ready`/`Running`) trên Sidebar để mở GUI ứng dụng. Bấm **`+`** để cài thêm app. |
+| **`Lệnh nhanh`** (`Ctrl+K` / `Ctrl+Space`) | Mở Command Palette ở bất kỳ màn hình nào để gõ lệnh và gửi thẳng vào Copilot Chat. |
+| **Thu/mở Sidebar** (`Ctrl+B`) | Ẩn/hiện thanh điều hướng bên trái. |
+| **`Cài đặt` (`SettingsHub`)** | Gồm **8 tab quản trị**: **`Chung & LLM`**, **`Flow Designer`**, **`Source of Knowledge`**, **`Tìm kiếm Web`**, **`Quy tắc Agent`**, **`Kỹ năng (Skills)`**, **`Business MCPs`**, **`Ứng dụng EAA`**. |
+
+---
+
+### 1.3. Kết nối AI (3 cách) & Chuỗi dự phòng (Fallback Chain)
+
+Vào **Cài đặt → Chung & LLM**, bạn có 3 cách kết nối AI:
+
+1. **Tài khoản Web (`$0` phí API — không cần API Key):**
+   - Mở sub-tab **Tài khoản Web (Không cần API Key)** → bấm **Đăng nhập** trên thẻ **ChatGPT** (`web/chatgpt-default`), **Claude** (`web/claude-default`) hoặc **Gemini** (`web/gemini-default`).
+   - Đăng nhập bình thường (hỗ trợ OAuth/SSO popup như Google, Apple, Microsoft, GitHub) trong cửa sổ WebView cô lập.
+   - Khi vào đến giao diện chat, EAA tự chuyển trạng thái sang **Đã kết nối** và ẩn cửa sổ chạy nền.
+   - Định tuyến chính xác từng provider (`ChatGPT`, `Claude`, `Gemini` không fallback nhầm sang provider khác), streaming ~60fps qua `web_bridge.js` (`16ms/128 ký tự`), và hỗ trợ dùng chung cho cả **Research Agent** (`WebSessionTransport` & route overrides).
+   - *Lưu ý:* Bấm nút **`X`** trên cửa sổ WebView chỉ **ẩn xuống nền** để giữ phiên ấm. Muốn đổi tài khoản khác, bấm **Đăng xuất** ngay trong thẻ tài khoản Web để xóa sạch profile phiên cũ.
+   - Nếu phiên hết hạn hoặc gặp CAPTCHA, EAA hiện **Attention Banner** phía trên Copilot Chat — bấm **Mở cửa sổ xác nhận** để hoàn tất rồi tiếp tục.
+2. **API Keys / Đám mây:**
+   - Chọn **Ollama Cloud**, **OpenAI / Compatible**, **Anthropic (Claude)**, **Google Gemini** hoặc **LLM Gateway** (`[gateway]`).
+   - API Key được lưu bảo mật trong **OS Keychain** (`keyring`), hoặc tự nhận qua biến môi trường (`OLLAMA_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`).
+   - Có thể cấu hình **tối đa 3 model bổ trợ (`[[llm.models]]`)**: Slot 1 `reasoning` (lập kế hoạch chính), Slot 2 `vision` (đọc ảnh/bản vẽ & `VisualVerifier`), Slot 3 `fast` (tóm tắt, phân loại nhanh).
+3. **Mô hình Cục bộ (Local):**
+   - Chọn **Local Ollama** (`http://localhost:11434`), **Local Bridge** (`http://127.0.0.1:11434` — Ollama/vLLM/LM Studio OpenAI-compatible) hoặc **Scripted** (test offline).
+
+**Chuyển đổi nhanh & Chuỗi dự phòng (Fallback Chain):**
+- Chọn model ngay dưới ô nhập liệu của **Copilot Chat** (hoặc trong **RightInspectorPane**) — menu được chia rõ 3 nhóm: `Tài khoản Web`, `API Đám mây`, `Mô hình Cục bộ`.
+- Thiết lập **Fallback Chain** trong **Cài đặt → Chung & LLM** (hoặc ngay trên **RightInspectorPane**) để EAA tự động chuyển sang route kế tiếp khi gặp Rate Limit (`HTTP 429`), hết phiên hoặc lỗi nhà cung cấp.
+
+---
+
+### 1.4. Các tác vụ hằng ngày thường dùng
+
+- **Chat & Tạo tài liệu bằng Craft Apps:**
+  1. Trong **Copilot Chat**, bấm **Đính kèm...** (nếu có file đầu vào) hoặc **Workspace...** (nếu muốn đổi thư mục lưu kết quả).
+  2. Gõ yêu cầu bằng tiếng Việt/Anh (`Enter` để gửi, `Shift+Enter` để xuống dòng). EAA tự định tuyến đúng Craft App và tool tối giản cần thiết.
+  3. Theo dõi tiến độ qua **`ExecutionPlanTracker`**; xem trước kết quả ngay trong **`ArtifactPreviewPanel`** (hoặc bấm `↗` mở bằng ứng dụng ArtCraft).
+  4. Sau khi hoàn tất, bấm **Lưu Flow** để biến chuỗi bước vừa chạy thành quy trình tái sử dụng.
+- **Chạy Multi-Agent Swarm (tác vụ phức tạp):**
+  - Tích chọn **Chế độ Swarm (Đa Agent)** dưới ô chat → nhập mục tiêu → bấm **Chạy Swarm**. Kết quả tổng hợp hiển thị **inline ngay trong Copilot Chat**, đồng thời theo dõi topology trực tiếp tại **Control Board → Sơ đồ Swarm Multi-Agent**.
+  - `Skill-Improver` chạy nền và hiển thị **action card** ngay trong chat (hoặc trong **Cài đặt → Kỹ năng**) để bạn duyệt áp dụng hoặc bỏ qua.
+- **Tìm kiếm Web chuyên sâu (Research Agent):**
+  - Tự động kích hoạt khi câu hỏi cần tra cứu web mới (hoạt động sẵn cả khi không có API Key nhờ **DuckDuckGo Lite** & **hidden-browser search backend**).
+  - Có thể cấu hình ưu tiên/failover **Tavily**, **Exa**, **Brave**, **SearXNG** trong **Cài đặt → Tìm kiếm Web**.
+  - Nguồn web trả về dưới dạng **`ResearchSourceCards`** — bạn có thể lưu thẳng vào Knowledge Base vĩnh viễn.
+- **Nạp tri thức nội bộ (`Source of Knowledge`):**
+  - Vào **Cài đặt → Source of Knowledge** → bấm **+ Thêm Watch Folder** để lập chỉ mục `.md`, `.txt`, `.csv`, `.tsv` (native) và `.pdf`, `.docx`/`.doc`/`.odt`/`.rtf`, `.xlsx`, `.pptx` (trích xuất qua Craft CLI).
+  - Hỗ trợ **Backup DB**, **Export / Merge / Restore `.eaa-kb`** (luôn tự tạo pre-restore snapshot trước khi ghi đè) và **Dọn nguồn web hết hạn**.
+- **Thiết kế & Chạy Visual Flow (`Flow Designer`):**
+  - Vào **Cài đặt → Flow Designer**, chọn một trong **7 flow mẫu** (`pdf-grid-word`, `mail-triage`, `business-jira-triage`, `cad-qto`, `media-brief-review`, `meeting-notes-actions`, `doc-to-deck`) hoặc tạo flow mới, kéo-thả 6 nhóm node và bấm **Chạy Flow**.
+- **Quản lý Kỹ năng, Quy tắc & Business MCPs:**
+  - **Kỹ năng (`SKILL.md`):** Tạo mới, Import hoặc sửa trực tiếp Markdown/YAML frontmatter; hỗ trợ trường `model:` để ghi đè model ưu tiên cho từng kỹ năng.
+  - **Quy tắc Agent:** Đặt quy chuẩn bắt buộc chung (`general`) hoặc riêng từng Craft App (`word`, `grid`, `deck`, `pdf`, `mail`, `note`, `cad`, `solid`, `photo`, `vector`, `fig`, `film`, `zalo`).
+  - **Business MCPs:** Kết nối Jira, ERP, CRM qua `Streamable HTTP`, `SSE` hoặc `stdio` (hỗ trợ `Bearer`, `API Key`, `OAuth 2.0 PKCE` lưu OS Keychain), gạt quyền từng tool (`ReadOnly` / `Duyệt Tier 3` / `Tắt`).
+- **Tối ưu Routing tự học (`.eaa-opt`):**
+  - Mở **`RightInspectorPane`** để **Sync Tools**, chạy **Diagnose Routing**, duyệt đề xuất tự tối ưu (**Approve** / **Undo Last Optimization**) hoặc **Export / Import Pack `.eaa-opt`** chia sẻ giữa các máy.
+
+---
+
+### 1.5. An toàn dữ liệu: HITL, Snapshot Rollback & Checkpoint Resume
+
+Chọn **Cấp độ xác nhận người dùng (HITL)** trong **Cài đặt → Chung & LLM**:
+- **`system_only`:** Chỉ tạm dừng hỏi khi chạy lệnh hệ thống/OS/process/registry, checkpoint trung gian, hoặc thao tác ngoại lai khi dữ liệu bị đánh dấu không tin cậy (`tainted`).
+- **`balanced` *(mặc định khuyên dùng)*:** Các công cụ Craft Apps chạy mượt mà kèm Pre-Execution Snapshot; dừng hỏi khi có lệnh hệ thống, gửi email/tin nhắn/ghi dữ liệu Business MCP (`ExternalSideEffect`), hoặc checkpoint trung gian.
+- **`strict`:** Hỏi phê duyệt cho cả các thao tác xóa/ghi đè/in ấn trong Craft Apps.
+
+Khi dừng chờ duyệt, **`HitlApprovalModal`** hiển thị chi tiết tham số JSON, danh sách snapshot (BLAKE3 + zstd) và cảnh báo **`PROMPT INJECTION RISK`** (nếu có). Bạn có thể **Phê duyệt & Tiếp tục**, **Để sau**, hoặc **Từ chối & Rollback Snapshot**.
+- **Rollback bất kỳ lúc nào:** Bấm **Rollback Snapshots** trong `Copilot Chat` hoặc **Hoàn tác toàn bộ** trên `Control Board`.
+- **Khôi phục phiên gián đoạn:** Mở cột trái `Copilot Chat` → tab **Checkpoints** → bấm **Resume**.
+
+---
+
+### 1.6. Xử lý sự cố thường gặp (FAQ)
+
+| Tình huống | Nguyên nhân & Cách khắc phục |
+|---|---|
+| **Tài khoản Web báo `Cần xác nhận lại` hoặc lỗi CAPTCHA / 401 / 403** | Bấm **Mở cửa sổ xác nhận** trên Attention Banner (hoặc **Xác minh ngay** trong **Cài đặt → Chung & LLM → Tài khoản Web**), giải CAPTCHA / đăng nhập lại. Nếu web đổi giao diện DOM, có thể cập nhật `<data_dir>/web_adapters.toml` mà không cần build lại app (khởi động lại EAA để áp dụng). |
+| **Muốn đổi sang tài khoản ChatGPT / Claude / Gemini khác** | Bấm nút `X` chỉ ẩn cửa sổ WebView. Hãy vào **Cài đặt → Chung & LLM → Tài khoản Web** → bấm **Đăng xuất** để xóa `web_profiles/<provider>/`, rồi bấm **Đăng nhập** lại. |
+| **Tài liệu trong Knowledge Base bị kẹt ở `Pending CLI`** | Craft CLI tương ứng (`wordcraft-cli`, `pdfcraft-cli`, `gridcraft-cli`, `deckcraft-cli`) chưa cài. Vào **Cài đặt → Ứng dụng EAA** và bấm **Cài bản mới nhất** (hoặc **Chọn file .exe**). |
+| **Cảnh báo `Chưa có Vision Model`** | Thêm Slot 2 với vai trò `vision` (vd `gemma4:31b`) và tích **Hỗ trợ Vision / đọc ảnh** trong **Cài đặt → Chung & LLM**, sau đó bấm **Lưu cài đặt**. |
+| **Business MCP báo lỗi xác thực hoặc không thấy tool** | Kiểm tra lại Transport, Endpoint và API Key/Token trong **Cài đặt → Business MCPs**, bấm **Kiểm tra & Quét Tools**, sau đó vào **`RightInspectorPane`** bấm **Sync Tools**. |
+| **Linux AppImage không mở được** | Cài `libwebkit2gtk-4.1-0` (`sudo apt-get install -y libwebkit2gtk-4.1-0`) và cấp quyền thực thi `chmod +x *.AppImage`. |
+
+---
+
+## 2. Kiến trúc hệ thống & Cấu trúc Workspace
+
+EAA sử dụng kiến trúc **Dual-DB** tách biệt hoàn toàn dữ liệu vận hành (`eaa_system.db`) và kho tri thức (`eaa_knowledge.db`), kết hợp chỉ mục công cụ nhị phân zero-SQLite (`tools_index.bin`, `routing_cache.bin`).
 
 | Thành phần | Vai trò |
 |---|---|
 | `crates/agent-types` | Kiểu dữ liệu dùng chung (`Job`, `JobStatus`, `PermissionTier`, `FlowGraph`, `McpServerConfig`, `AppConfig`, `CraftConfig`, `EaaUpdateConfig`, `SkillDocument`, `SwarmRun`). |
-| `crates/agent-llm` | Trait `LlmProvider`, `OllamaProvider` (hỗ trợ **Ollama Cloud** mặc định `gpt-oss:120b` / dự phòng `deepseek-v4.1-flash`, Ollama local, và Vision `images`) cùng `ScriptedProvider` phục vụ kiểm thử offline. |
-| `crates/llm-gateway` | Gateway định tuyến LLM đa nhà cung cấp (API + Web Account providers, streaming `thoughtDelta`, chuẩn hóa & theo dõi quota/token). |
-| `crates/agent-mcp` | `McpTransport` (`StdioMcpClient`, `HttpMcpClient` hỗ trợ Streamable HTTP, SSE, Bearer/API Key và OAuth 2.0 PKCE) và `McpSupervisor` (lazy spawn, timeout theo server, auto-restart, idle shutdown). |
-| `crates/mcp-router` | Bộ định tuyến & tối ưu danh mục MCP tools (`fast_resolver`, `subtool_index`, `optimization_pack`, `diagnostics`). |
-| `crates/research-agent` | Tác nhân tìm kiếm & nghiên cứu web chuyên sâu (`deep_research`, trích xuất nguồn & đọc URL). |
-| `crates/agent-storage` | Lưu trữ bền bỉ SQLite WAL (`jobs`, `job_steps`, `approvals`, `snapshots`, `tasks`, `mail_seen`, `swarms`), `SnapshotStore` dùng hàm băm **BLAKE3 + nén zstd**, và lưu trữ bí mật an toàn trong OS Keychain (`keyring`). |
-| `crates/agent-knowledge` | Hybrid RAG kết hợp SQLite FTS5 BM25 + vector embedding 256 chiều trộn qua Reciprocal Rank Fusion (RRF), lọc theo nhãn và trích dẫn nguồn (`citation`). |
-| `crates/agent-flows` | Trình biên dịch DAG (`validate_graph` kiểm tra chu trình bằng Kahn topological sort, `compile_graph`, `extract_triggers`), `FlowStore` (Export/Import JSON & YAML) và 7 flow mẫu tích hợp sẵn. |
-| `crates/agent-harness` | Vòng chạy bền bỉ `Harness::run_job`, `PolicyEngine`, `LoopDetector`, `ContextManager`, `StructuralVerifier`, `VisualVerifier`, `DomainVerifier`, `Prompt Injection Guard`, `Swarm` orchestrator và trace JSONL. |
-| `crates/craft-installer` | Phân giải bản phát hành không giới hạn GitHub API rate limit (`resolve_latest_release`), kiểm chứng SHA-256, giải nén an toàn `.zip`/`.tar.gz`/`.tgz`/binary rời trong user-space và dọn dẹp phiên bản cũ. |
-| `crates/agent-runtime` | Tầng dịch vụ dùng chung giữa CLI và Desktop App (`AgentRuntime`, Role Packs, Knowledge Templates, Intent Router, MailCraft polling, quản lý Rules/Skills/Flows/Swarm/Cập nhật Craft Apps). |
+| `crates/agent-llm` | Trait `LlmProvider`, `OllamaProvider` (Ollama Cloud mặc định `gpt-oss:120b` / dự phòng `deepseek-v4.1-flash`, Ollama Local, Vision `images`), `OpenAiCompatibleProvider` (tái sử dụng connection pool) và `ScriptedProvider`. |
+| `crates/llm-gateway` | Gateway định tuyến LLM đa nhà cung cấp (`openai`, `anthropic`, `gemini`, `ollama`, `openai_compatible`, `web_account`), retry, fallback routes, circuit breaker, prompt caching, zero-clone single-route dispatch, typed Anthropic SSE & zero-Vec SSE/NDJSON streaming, O(N) `StreamXmlToolParser`, `spawn_blocking` local embedding và theo dõi chi phí/token. |
+| `crates/agent-mcp` | `McpTransport` (`StdioMcpClient`, `HttpMcpClient` dùng chung pool HTTP/SSE hỗ trợ Streamable HTTP, SSE, Bearer/API Key, OAuth 2.0 PKCE), `McpCapabilityCache` (gom lưu warmup, kiểm tra retry lazy) và `McpSupervisor` (lazy spawn, timeout theo server, auto-restart, idle shutdown). |
+| `crates/mcp-router` | Bộ định tuyến & tối ưu danh mục MCP tools (`fast_resolver`, `subtool_index`, `sticky`, `retriever`, `optimization_pack` `.eaa-opt`, `diagnostics`) kèm cache `meta_tools`/`ToolRegistry` specs. |
+| `crates/research-agent` | Research Agent zero-config (Tavily, Exa, Brave, SearXNG, DuckDuckGo Lite & hidden-browser search backend, trích xuất nguồn & đọc URL). |
+| `crates/agent-storage` | Lưu trữ SQLite WAL `eaa_system.db` (`jobs`, `job_steps`, `approvals`, `snapshots`, `tasks`, `mail_seen`, `swarms`, `chat_sessions`, `chat_logs`, `checkpoints`, `web_provider_accounts`, `research_providers`, `routing_proposals`, telemetry) dùng `prepare_cached` & index cho các truy vấn nóng, `SnapshotStore` (**BLAKE3 + zstd**), và OS Keychain (`keyring`). |
+| `crates/agent-knowledge` | Dual-DB Hybrid RAG riêng trong `eaa_knowledge.db`: **SQLite FTS5 BM25 + vector embedding 384 chiều (`sqlite-vec`)** trộn qua RRF, truy vấn `spawn_blocking`, cache O(1) theo `(mutation_epoch, data_version)`, Watch Folders, Craft CLI extraction và gói `.eaa-kb`. |
+| `crates/agent-flows` | Trình biên dịch DAG (`validate_graph` kiểm tra chu trình bằng Kahn topological sort, `compile_graph`, `extract_triggers`), `FlowStore` (Export/Import JSON & YAML) và 7 flow mẫu tích hợp. |
+| `crates/agent-harness` | Vòng chạy bền bỉ `Harness::run_job`, `PolicyEngine` (`hitl_level`), `LoopDetector`, `ContextManager` (auto-compaction, chunking & ước lượng token JSON zero-alloc), `StructuralVerifier`, `VisualVerifier`, `DomainVerifier`, `Prompt Injection Guard`, `Swarm` orchestrator, trace JSONL, `spawn_blocking` cho fs/CPU/BLAKE3/render PNG và thực thi song song tool đọc & Vision LLM (`join_all`). |
+| `crates/craft-installer` | Phân giải bản phát hành không chạm GitHub API rate limit (`resolve_latest_release`), kiểm chứng SHA-256, giải nén an toàn trong user-space và dọn dẹp phiên bản cũ. |
+| `crates/agent-runtime` | Tầng dịch vụ dùng chung giữa CLI và Desktop App (`AgentRuntime`, Role Packs, Knowledge Templates, Intent Router, MailCraft polling, Rules/Skills/Flows/Swarm/Craft Apps). |
+| `crates/eval-suite` | Bộ kiểm thử đánh giá tự động (regression evals). |
 | `crates/mock-craft-mcp` | MCP server giả lập phục vụ kiểm thử & demo (stdio cho Craft Apps và `--http-bind` / `--sse` / `--api-key` cho Jira/ERP demo). |
 | `crates/agent-cli` | Binary dòng lệnh `eaa`. |
-| `apps/enterprise-desktop` | Ứng dụng Desktop **Tauri v2 + React + TypeScript** (`v0.4.0+`) với các phân hệ giao diện, Setup Wizard 4 bước và cơ chế tự kiểm tra/cập nhật EAA (`self_updater.rs`, `EaaUpdateNotice.tsx`). |
+| `apps/enterprise-desktop` | Ứng dụng Desktop **Tauri v2 + React + TypeScript** (`v0.4.0+`), gồm `WebAccountProvider` (`web_adapters.toml`, `web_bridge.js`), `hidden_browser.rs`, `CopilotChat` chronological & memoized, `SwarmTopologyView` throttled, non-blocking Tauri IPC & gom `ThoughtDelta`, `SettingsHub` 8 tab, Setup Wizard 4 bước và tự cập nhật EAA (`self_updater.rs`, `EaaUpdateNotice.tsx`). |
 
 ---
 
-## 2. Cơ chế Manifest, Fork cá nhân & Tự động cập nhật khi khởi động
+## 3. Cơ chế Manifest, Fork cá nhân & Tự động cập nhật
 
-### 2.1. Manifest tích hợp sẵn & Tùy chọn `manifest_url` doanh nghiệp
+### 3.1. Manifest tích hợp sẵn & Tùy chọn `manifest_url` nội bộ
 
-- **Manifest tích hợp sẵn (`crates/craft-installer/craft-manifest.toml`):** Đóng gói trực tiếp trong binary thông qua `AppManifest::bundled()`, định nghĩa đầy đủ:
-  - **12 Craft Apps cốt lõi (`[[apps]]`):** `word`, `grid`, `deck`, `pdf`, `mail`, `note`, `cad`, `solid`, `photo`, `vector`, `fig`, `film`.
-  - **10 ứng dụng ArtCraft Suite mở rộng (`[[extra_apps]]`):** `light`, `effect`, `ani`, `design`, `sound`, `texture`, `material`, `craft-anything`, `stencil`, `loop`.
-  - Mỗi entry gồm `app`, `display_name`, `version`, `repo` (fork cá nhân `cuongdm75/*`), `upstream_repo`, `asset_stem`, `mcp_args = ["mcp"]`, và bảng `targets.{windows,macos,linux}` chứa URL, SHA-256 và `binary_name`.
-- **Tùy chọn `manifest_url` nội bộ:** Doanh nghiệp có thể trỏ `[craft].manifest_url` trong `config.toml` (hoặc nhập trực tiếp trong tab **Cài đặt**) tới tệp manifest TOML/JSON nội bộ để ghi đè nguồn phân phối hoặc kiểm soát phiên bản phê duyệt nội bộ. Khi để trống, EAA tự động dùng `AppManifest::bundled()`.
+- **Manifest tích hợp sẵn (`crates/craft-installer/craft-manifest.toml`):** Đóng gói trực tiếp qua `AppManifest::bundled()`, định nghĩa đầy đủ **14 ứng dụng cốt lõi (`[[apps]]`)** và **10 ứng dụng ArtCraft Suite mở rộng (`[[extra_apps]]`)** = **24 ứng dụng**.
+- **Tùy chọn `manifest_url` doanh nghiệp:** Khai báo `[craft].manifest_url` trong `config.toml` (hoặc nhập trực tiếp trong **Cài đặt → Chung & LLM**) để trỏ tới manifest TOML/JSON nội bộ.
 
-### 2.2. Cơ chế Fork-first -> Fallback Upstream & Tuyến không giới hạn Rate Limit
+### 3.2. Chuỗi ưu tiên Fork-first → Upstream → Manifest tĩnh
 
-Khi cài đặt hoặc kiểm tra cập nhật một Craft App (`resolve_latest_release`), `craft-installer` thực hiện theo chuỗi ưu tiên chặt chẽ:
+Khi cài đặt hoặc kiểm tra cập nhật (`resolve_latest_release`), `craft-installer` thực hiện:
+1. **Ưu tiên Fork cá nhân (`source_kind = "fork"`):** Thử `entry.repo` (`cuongdm75/<repo>`).
+2. **Fallback Upstream chính thức (`source_kind = "upstream"`):** Nếu fork chưa phát hành release, tự chuyển sang `entry.upstream_repo`.
+3. **Fallback Manifest tĩnh (`source_kind = "manifest"`):** Nếu cả hai tuyến mạng không khả dụng, dùng URL và SHA-256 ghim trong `targets.<os>`.
 
-1. **Ưu tiên Fork cá nhân (`source_kind = "fork"`):** Thử phân giải từ `entry.repo` (`cuongdm75/<repo>`).
-2. **Fallback Upstream chính thức (`source_kind = "upstream"`):** Nếu repo fork chưa phát hành release hoặc không tìm thấy bản phát hành, tự động chuyển sang `entry.upstream_repo` (ví dụ `storytold/*`, `UCSLabs/mailcraft`, `AlienTechSoftware/notecraft`, `tangency-labs/solidcraft`).
-3. **Fallback Manifest tĩnh (`source_kind = "manifest"`):** Nếu cả hai tuyến mạng trên đều không khả dụng, sử dụng trực tiếp URL và SHA-256 đã ghim trong `targets.<os>` của manifest.
+**Tuyến tải tối ưu (Quota-free):**
+- Đọc tag mới nhất qua `GET https://github.com/{repo}/releases/latest` (theo redirect `/releases/tag/<tag>`), sau đó tải `SHA256SUMS.txt`. Nếu repo chỉ có prerelease hoặc chưa có `SHA256SUMS.txt`, tự fallback sang GitHub API (`releases?per_page=5`, hỗ trợ `GITHUB_TOKEN`).
+- Chọn gói cài đặt tốt nhất theo OS/CPU (Windows ưu tiên `*-portable.zip` chứa cả CLI MCP và GUI; macOS ưu tiên `*-macos-universal.zip`; Linux ưu tiên `*-linux-{arch}.tar.gz`).
+- Kiểm chứng **SHA-256**, chống **zip-slip / path-traversal**, giải nén vào `apps/<app>/<version>/` theo cơ chế atomic rename.
 
-**Quy trình kiểm tra & tải tối ưu (không chạm giới hạn GitHub API rate limit):**
-- **Tuyến chính (Quota-free):** Gửi yêu cầu `GET https://github.com/{repo}/releases/latest` (timeout `10s`, theo dõi redirect) để lấy tag phát hành mới nhất từ URL `/releases/tag/<tag>`. Sau đó tải `https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt` để lấy danh sách tệp và mã băm SHA-256 chính thức.
-- **Chọn gói cài đặt tối ưu (`select_best_asset`):** Tự động khớp tên gói (không phân biệt hoa/thường cho các trường hợp như `NoteCraft` / `SolidCraft`) theo hệ điều hành và kiến trúc CPU:
-  - **Windows (`x86_64` / `aarch64`):** Ưu tiên `*-windows-x64-portable.zip` (chứa **cả CLI MCP lẫn GUI**), sau đó đến `*-cli-*-windows-x64.zip`, `*windows*x64*.zip`, rồi `*windows*x64*.exe`.
-  - **macOS:** Ưu tiên `*-cli-*-macos-universal.zip`, tiếp đến `*-cli-*-macos-{arch}.zip`.
-  - **Linux:** Ưu tiên `*-linux-{arch}.tar.gz`, tiếp đến `*-cli-*-linux-{arch}.tar.gz` (tự động loại bỏ `.asc`, `.sig`, `.zsync`, `server`, `web`, `symbols`, `pdb`).
-- **Tuyến dự phòng (Secondary route):** Nếu repo chỉ có bản prerelease hoặc chưa xuất `SHA256SUMS.txt`, tự động chuyển sang `https://api.github.com/repos/{repo}/releases?per_page=5` (hỗ trợ `GITHUB_TOKEN` nếu biến môi trường được thiết lập) và đọc trường `digest` (`sha256:...`).
-- **Kiểm chứng SHA-256 & Giải nén an toàn:**
-  - Đối chiếu SHA-256 của tệp tải về với `SHA256SUMS.txt` / sidecar / manifest.
-  - Hỗ trợ giải nén `.zip`, `.tar.gz`/`.tgz` và tệp binary rời với kiểm tra chống **zip-slip / path-traversal** (chặn `..`, đường dẫn gốc, symlink thoát khỏi thư mục đích).
-  - Giải nén vào thư mục staging tạm, làm phẳng thư mục gốc đơn nếu có để **cả binary CLI MCP (`*-cli.exe` / `*-cli`) và tệp thực thi GUI đi kèm (`*.exe`, thư viện/tài nguyên)** nằm gọn trong `apps/<app>/<version>/`, cấp quyền thực thi `0o755` trên Unix và chuyển đổi nguyên tử (atomic rename).
+### 3.3. Tự động kiểm tra và cập nhật khi khởi động (`auto_update_on_startup`)
 
-### 2.3. Tự động kiểm tra và cập nhật khi khởi động (`auto_update_on_startup`)
-
-- Trong `config.toml` mục `[craft]`, tùy chọn `auto_update_on_startup` mặc định là **`true`** (có thể bật/tắt bằng checkbox trong tab **Cài đặt**).
-- Khi EAA Desktop khởi động, một tác vụ nền sẽ kiểm tra đồng thời phiên bản mới nhất của hệ sinh thái Craft Apps (tối đa 6 kết nối song song) và phát sự kiện `apps-update-status` lên giao diện:
-  - Nếu `auto_update_on_startup = true`, EAA tự động tải và nâng cấp các Craft Apps **đã cài đặt** khi có bản mới hơn (`is_newer_version`), đồng bộ lại cấu hình MCP trong `config.toml`, làm mới `McpSupervisor` và dọn dẹp phiên bản cũ (`cleanup_old_versions`).
-  - Nếu `auto_update_on_startup = false`, EAA chỉ kiểm tra và thông báo banner trên giao diện để người dùng chủ động bấm cập nhật trong tab **Craft Apps**.
+Trong `config.toml` mục `[craft]`, `auto_update_on_startup` mặc định là **`true`**. Khi khởi động, EAA kiểm tra đồng thời (tối đa 6 kết nối song song) phiên bản mới nhất của các Craft Apps; nếu bật sẽ tự tải, nâng cấp, làm mới `McpSupervisor` và dọn dẹp phiên bản cũ (`cleanup_old_versions`).
 
 ---
 
-## 3. Hệ sinh thái ArtCraft đã Fork & Tích hợp (22 Repositories)
+## 4. Hệ sinh thái Craft Apps & ArtCraft Suite (24 Ứng dụng)
 
-Toàn bộ 22 kho mã nguồn thuộc hệ sinh thái ArtCraft & Community đã được fork về tài khoản [`cuongdm75`](https://github.com/cuongdm75).
+### 4.1. 14 Ứng dụng cốt lõi (`[[apps]]`)
 
-### 3.1. Bảng 12 Craft Apps cốt lõi (`[[apps]]`)
-
-| Tên App | Mã App | Vai trò trong EAA | Tag mới nhất | Repo Fork (`cuongdm75/*`) | Repo Upstream |
+| Tên App | Mã App | Vai trò trong EAA | Phiên bản Manifest | Repo Fork (`cuongdm75/*`) | Repo Upstream |
 |---|---|---|---|---|---|
-| **WordCraft** | `word` | Soạn thảo văn bản, báo cáo chuyên nghiệp `.docx` / `.md` | `v0.20.1` | [`cuongdm75/wordcraft`](https://github.com/cuongdm75/wordcraft) | [`storytold/wordcraft`](https://github.com/storytold/wordcraft) |
-| **GridCraft** | `grid` | Bảng tính thông minh, công thức Excel & dự toán `.xlsx` / `.csv` | `v0.20.0` | [`cuongdm75/gridcraft`](https://github.com/cuongdm75/gridcraft) | [`storytold/gridcraft`](https://github.com/storytold/gridcraft) |
-| **DeckCraft** | `deck` | Tạo và trình bày slide thuyết trình `.pptx` | `v0.20.0` | [`cuongdm75/deckcraft`](https://github.com/cuongdm75/deckcraft) | [`storytold/deckcraft`](https://github.com/storytold/deckcraft) |
-| **PdfCraft** | `pdf` | Đọc, trích xuất bảng, OCR, render trang & xử lý tệp `.pdf` | `v0.23.2` | [`cuongdm75/pdfcraft`](https://github.com/cuongdm75/pdfcraft) | [`storytold/pdfcraft`](https://github.com/storytold/pdfcraft) |
-| **MailCraft** | `mail` | Đọc hộp thư, phân loại email tự động & soạn/gửi thư (duyệt Tier 3) | `v0.16.0` | [`cuongdm75/mailcraft`](https://github.com/cuongdm75/mailcraft) | [`UCSLabs/mailcraft`](https://github.com/UCSLabs/mailcraft) |
-| **NoteCraft** | `note` | Ghi chú, tổng hợp biên bản họp & quản lý action items | `v0.0.30` | [`cuongdm75/notecraft`](https://github.com/cuongdm75/notecraft) | [`AlienTechSoftware/notecraft`](https://github.com/AlienTechSoftware/notecraft) |
-| **CADCraft** | `cad` | Kiểm tra bản vẽ kỹ thuật 2D, layer, kích thước & bóc tách khối lượng | `v0.21.0` | [`cuongdm75/cadcraft`](https://github.com/cuongdm75/cadcraft) | [`storytold/cadcraft`](https://github.com/storytold/cadcraft) |
-| **SolidCraft** | `solid` | Thiết kế mô hình 3D, kiểm tra va chạm hình học & xuất BOM | `v0.56.0` | [`cuongdm75/solidcraft`](https://github.com/cuongdm75/solidcraft) | [`tangency-labs/solidcraft`](https://github.com/tangency-labs/solidcraft) |
-| **PhotoCraft** | `photo` | Chỉnh sửa ảnh, xử lý tài nguyên media & kiểm tra bảng màu | `v0.24.1` | [`cuongdm75/photocraft`](https://github.com/cuongdm75/photocraft) | [`storytold/photocraft`](https://github.com/storytold/photocraft) |
-| **VectorCraft** | `vector` | Thiết kế đồ họa vector & xuất/kiểm chứng `.svg` | `v0.25.2` | [`cuongdm75/vectorcraft`](https://github.com/cuongdm75/vectorcraft) | [`storytold/vectorcraft`](https://github.com/storytold/vectorcraft) |
-| **FigCraft** | `fig` | Thiết kế giao diện UI/UX, wireframe & prototype | `v0.19.0` | [`cuongdm75/figcraft`](https://github.com/cuongdm75/figcraft) | [`storytold/figcraft`](https://github.com/storytold/figcraft) |
-| **FilmCraft** | `film` | Biên tập video, xử lý media & tạo phụ đề chuẩn `.srt` | `v0.21.0` | [`cuongdm75/filmcraft`](https://github.com/cuongdm75/filmcraft) | [`storytold/filmcraft`](https://github.com/storytold/filmcraft) |
+| **WordCraft** | `word` | Soạn thảo văn bản, báo cáo `.docx` / `.md` | `0.21.0` | [`cuongdm75/wordcraft`](https://github.com/cuongdm75/wordcraft) | [`storytold/wordcraft`](https://github.com/storytold/wordcraft) |
+| **GridCraft** | `grid` | Bảng tính, công thức Excel & dự toán `.xlsx` / `.csv` | `0.20.0` | [`cuongdm75/gridcraft`](https://github.com/cuongdm75/gridcraft) | [`storytold/gridcraft`](https://github.com/storytold/gridcraft) |
+| **DeckCraft** | `deck` | Tạo và trình bày slide thuyết trình `.pptx` | `0.20.0` | [`cuongdm75/deckcraft`](https://github.com/cuongdm75/deckcraft) | [`storytold/deckcraft`](https://github.com/storytold/deckcraft) |
+| **PdfCraft** | `pdf` | Đọc, trích xuất bảng, OCR, render trang & xử lý `.pdf` | `0.23.2` | [`cuongdm75/pdfcraft`](https://github.com/cuongdm75/pdfcraft) | [`storytold/pdfcraft`](https://github.com/storytold/pdfcraft) |
+| **MailCraft** | `mail` | Đọc hộp thư, phân loại email & soạn/gửi thư (Tier 3) | `0.18.0` | [`cuongdm75/mailcraft`](https://github.com/cuongdm75/mailcraft) | [`UCSLabs/mailcraft`](https://github.com/UCSLabs/mailcraft) |
+| **NoteCraft** | `note` | Ghi chú, tổng hợp biên bản họp & action items | `0.0.37` | [`cuongdm75/notecraft`](https://github.com/cuongdm75/notecraft) | [`AlienTechSoftware/notecraft`](https://github.com/AlienTechSoftware/notecraft) |
+| **CADCraft** | `cad` | Kiểm tra bản vẽ kỹ thuật 2D, layer & bóc tách khối lượng | `0.22.1` | [`cuongdm75/cadcraft`](https://github.com/cuongdm75/cadcraft) | [`storytold/cadcraft`](https://github.com/storytold/cadcraft) |
+| **SolidCraft** | `solid` | Mô hình 3D, kiểm tra va chạm hình học & xuất BOM | `0.66.0` | [`cuongdm75/solidcraft`](https://github.com/cuongdm75/solidcraft) | [`tangency-labs/solidcraft`](https://github.com/tangency-labs/solidcraft) |
+| **PhotoCraft** | `photo` | Chỉnh sửa ảnh, xử lý media & kiểm tra bảng màu | `0.24.6` | [`cuongdm75/photocraft`](https://github.com/cuongdm75/photocraft) | [`storytold/photocraft`](https://github.com/storytold/photocraft) |
+| **VectorCraft** | `vector` | Thiết kế đồ họa vector & xuất/kiểm chứng `.svg` | `0.26.0` | [`cuongdm75/vectorcraft`](https://github.com/cuongdm75/vectorcraft) | [`storytold/vectorcraft`](https://github.com/storytold/vectorcraft) |
+| **FigCraft** | `fig` | Thiết kế giao diện UI/UX, wireframe & prototype | `0.21.0` | [`cuongdm75/figcraft`](https://github.com/cuongdm75/figcraft) | [`storytold/figcraft`](https://github.com/storytold/figcraft) |
+| **FilmCraft** | `film` | Biên tập video, xử lý media & phụ đề `.srt` | `0.21.1` | [`cuongdm75/filmcraft`](https://github.com/cuongdm75/filmcraft) | [`storytold/filmcraft`](https://github.com/storytold/filmcraft) |
+| **Skylark** | `skylark` | Tiện ích GUI đi kèm *(không có MCP)* | `0.0.1` | [`cuongdm75/Skylark`](https://github.com/cuongdm75/Skylark) | — |
+| **Zalo Lite** | `zalo` | Nhắn tin / tích hợp Zalo (MCP `--mcp`) | `0.1.8` | [`cuongdm75/ctdozlite`](https://github.com/cuongdm75/ctdozlite) | [`ctdoteam1110/ctdozlite`](https://github.com/ctdoteam1110/ctdozlite) |
 
 > **Phân bổ theo Role Packs (`crates/agent-runtime/src/roles.rs`):**
 > - **Văn phòng / Hành chính / Tài chính (`office`):** `word`, `grid`, `deck`, `pdf`, `mail`, `note`
@@ -117,250 +219,179 @@ Toàn bộ 22 kho mã nguồn thuộc hệ sinh thái ArtCraft & Community đã 
 > - **Designer / Media / Marketing (`designer`):** `photo`, `vector`, `fig`, `film`, `deck`, `mail`
 > - **Quản lý / Điều phối (`manager`):** `mail`, `word`, `grid`, `pdf`
 
-### 3.2. Danh sách 10 ứng dụng ArtCraft Suite mở rộng (`[[extra_apps]]`)
+### 4.2. 10 Ứng dụng ArtCraft Suite mở rộng (`[[extra_apps]]`)
 
-| Tên App | Mã App | Phiên bản trong Manifest | Repo Fork (`cuongdm75/*`) | Repo Upstream |
+| Tên App | Mã App | Phiên bản Manifest | Repo Fork (`cuongdm75/*`) | Repo Upstream |
 |---|---|---|---|---|
-| **LightCraft** | `light` | `0.22.0` | [`cuongdm75/lightcraft`](https://github.com/cuongdm75/lightcraft) | [`storytold/lightcraft`](https://github.com/storytold/lightcraft) |
+| **LightCraft** | `light` | `0.23.0` | [`cuongdm75/lightcraft`](https://github.com/cuongdm75/lightcraft) | [`storytold/lightcraft`](https://github.com/storytold/lightcraft) |
 | **EffectCraft** | `effect` | `0.26.0` | [`cuongdm75/effectcraft`](https://github.com/cuongdm75/effectcraft) | [`storytold/effectcraft`](https://github.com/storytold/effectcraft) |
 | **AniCraft** | `ani` | `0.3.0` | [`cuongdm75/anicraft`](https://github.com/cuongdm75/anicraft) | [`storytold/anicraft`](https://github.com/storytold/anicraft) |
 | **DesignCraft** | `design` | `0.22.0` | [`cuongdm75/designcraft`](https://github.com/cuongdm75/designcraft) | [`storytold/designcraft`](https://github.com/storytold/designcraft) |
 | **SoundCraft** | `sound` | `0.21.0` | [`cuongdm75/soundcraft`](https://github.com/cuongdm75/soundcraft) | [`storytold/soundcraft`](https://github.com/storytold/soundcraft) |
-| **TextureCraft** | `texture` | `0.6.1` | [`cuongdm75/texturecraft`](https://github.com/cuongdm75/texturecraft) | [`storytold/texturecraft`](https://github.com/storytold/texturecraft) |
-| **MaterialCraft** | `material` | `0.4.1` | [`cuongdm75/materialcraft`](https://github.com/cuongdm75/materialcraft) | [`storytold/materialcraft`](https://github.com/storytold/materialcraft) |
-| **Craft Anything** | `craft-anything` | `0.6.1` | [`cuongdm75/craft-anything`](https://github.com/cuongdm75/craft-anything) | [`storytold/craft-anything`](https://github.com/storytold/craft-anything) |
-| **StencilCraft** | `stencil` | `0.1.0` *(chờ release)* | [`cuongdm75/stencilcraft`](https://github.com/cuongdm75/stencilcraft) | [`storytold/stencilcraft`](https://github.com/storytold/stencilcraft) |
-| **LoopCraft** | `loop` | `0.1.0` *(chờ release)* | [`cuongdm75/loopcraft`](https://github.com/cuongdm75/loopcraft) | [`storytold/loopcraft`](https://github.com/storytold/loopcraft) |
+| **TextureCraft** | `texture` | `0.7.3` | [`cuongdm75/texturecraft`](https://github.com/cuongdm75/texturecraft) | [`storytold/texturecraft`](https://github.com/storytold/texturecraft) |
+| **MaterialCraft** | `material` | `0.5.0` | [`cuongdm75/materialcraft`](https://github.com/cuongdm75/materialcraft) | [`storytold/materialcraft`](https://github.com/storytold/materialcraft) |
+| **Craft Anything** | `craft-anything` | `0.7.0` | [`cuongdm75/craft-anything`](https://github.com/cuongdm75/craft-anything) | [`storytold/craft-anything`](https://github.com/storytold/craft-anything) |
+| **StencilCraft** | `stencil` | `0.1.0-nightly.*` | [`cuongdm75/stencilcraft`](https://github.com/cuongdm75/stencilcraft) | [`storytold/stencilcraft`](https://github.com/storytold/stencilcraft) |
+| **LoopCraft** | `loop` | `0.1.1-nightly.*` | [`cuongdm75/loopcraft`](https://github.com/cuongdm75/loopcraft) | [`storytold/loopcraft`](https://github.com/storytold/loopcraft) |
 
 ---
 
-## 4. Toàn bộ tính năng của EAA
+## 5. Tổng hợp tính năng chính của EAA
 
-1. **Setup Wizard 4 bước (`SetupWizard.tsx`):**
-   - Chọn vai trò công việc (`office`, `engineer`, `designer`, `manager`) -> tự động tải và cài đặt nhóm Craft Apps tương ứng -> cấu hình LLM (**Ollama Cloud**, **Ollama Local** hoặc **Scripted** kèm nút kiểm tra kết nối `Ping`) -> chọn thư mục Knowledge và tự động nạp sẵn các tài liệu quy chuẩn tiếng Việt theo vai trò (`sop_quote.md`, `tieu_chuan_ban_ve.md`, `don_gia_vat_tu.md`, `brand_guideline.md`, `quy_chuan_phu_de_video.md`, v.v.).
-2. **Control Board (`ControlBoard.tsx`):**
-   - Bảng Kanban theo dõi toàn bộ Job (`Queued`, `Planning`, `Executing`, `Paused`, `WaitingApproval`, `Verifying`, `Completed`, `Failed`, `Cancelled`, `RolledBack`) và Tasks.
-   - Điều khiển Job theo thời gian thực: **Pause**, **Resume**, **Cancel**, **Retry**, **Rollback** và phê duyệt/từ chối yêu cầu hành động nhạy cảm Tier 3 (`Approve` / `Reject`).
-   - Xem trực tiếp **Artifact Preview** (kèm gallery ảnh PNG render từ `.previews/`) và nút mở artifact sang Copilot Chat để chỉnh sửa tiếp.
-3. **Multi-Agent Swarm (`swarm.rs`, `SwarmTopologyView.tsx`):**
-   - Lập kế hoạch đa tác nhân, phân rã nhiệm vụ và điều phối nhiều agent thực thi song song, trực quan hóa topology trực tiếp trên Control Board (hiển thị badge model `🤖 <model>` trên từng agent node).
-   - Tích hợp vòng đánh giá & sửa lại (`max_rework`), hỗ trợ kích hoạt kỹ năng (`--skill`), định tuyến đa model theo vai trò và đề xuất cải tiến kỹ năng tự động sau khi chạy xong (`SkillImprovementProposal`).
-4. **Visual Flow Designer (`FlowDesigner.tsx`, `agent-flows`):**
-   - Trình thiết kế luồng công việc kéo-thả gồm 6 nhóm node: `Trigger`, `Knowledge`, `Craft Action`, `Business MCP`, `Logic & AI`, `Human Gate`.
-   - Kiểm tra đồ thị có hướng không chu trình (DAG) bằng thuật toán **Kahn topological sort**, hỗ trợ trigger `Manual`, `File Watcher`, `Mail`, `Cron`, Export/Import **JSON & YAML**, và 7 flow mẫu tích hợp sẵn: `pdf-grid-word`, `mail-triage`, `business-jira-triage`, `cad-qto`, `media-brief-review`, `meeting-notes-actions`, `doc-to-deck`.
-5. **Copilot Chat & Command Palette (`CopilotChat.tsx`, `intent.rs`):**
-   - Giao diện trò chuyện điều phối trực tiếp Craft Apps, hỗ trợ Command Palette nhanh qua phím tắt **`Ctrl+K`** hoặc **`Ctrl+Space`**.
-   - **Intent Router** tự động phân tích ngữ cảnh câu lệnh để chỉ nạp đúng tập MCP server cần thiết (giữ số tool gọn trong giới hạn, tránh tràn ngữ cảnh), hỗ trợ chuyển đổi phiên hội thoại thành **Flow mẫu** chỉ với một nút bấm.
-6. **Hybrid RAG Knowledge (`KnowledgePage.tsx`, `agent-knowledge`):**
-   - Lập chỉ mục tệp `.md` và `.txt` cục bộ, kết hợp tìm kiếm từ khóa **SQLite FTS5 BM25** và **vector embedding 256 chiều** qua công thức **Reciprocal Rank Fusion (RRF)**.
-   - Gắn nhãn phân loại (`SOP`, `Policy`, `Template`, `Pricing`, `Technical Standard`) và trả về trích dẫn chính xác (`<tệp> > <tiêu đề mục>`).
-7. **Claude-compatible Skills & Agent Rules (`SkillsPage.tsx`, `AgentRulesPage.tsx`):**
-   - **Kỹ năng (Skills):** Tương thích định dạng Markdown kèm YAML frontmatter (`SKILL.md`), hỗ trợ khớp kỹ năng tự động có chuẩn hóa dấu tiếng Việt (`fold_vietnamese_ascii`) và trường `model:` để chỉ định model ưu tiên cho từng kỹ năng.
-   - **Quy tắc Agent (Agent Rules):** Thiết lập quy chuẩn bắt buộc theo phạm vi `general` hoặc từng Craft App (`word`, `grid`, `deck`, `pdf`, `mail`, `note`, `cad`, `solid`, `photo`, v.v.).
-8. **External Business MCPs (`BusinessMcps.tsx`, `agent-mcp`):**
-   - Kết nối tới các hệ thống nghiệp vụ bên ngoài (Jira, ERP, CRM...) qua **Stdio**, **Streamable HTTP** hoặc **SSE**.
-   - Hỗ trợ xác thực **Bearer Token**, **API Key** và **OAuth 2.0 PKCE**; toàn bộ token/API key được lưu bảo mật trong **OS Keychain** (`keyring`).
-   - Tự động khám phá danh sách tool, gạt quyền từng tool (`ReadOnly` | `DraftWrite` | `ExternalSideEffect` | `Disabled`), và hỗ trợ bật **Mock Jira MCP (Demo)** 1 chạm.
-9. **Visual & Domain Verifiers (`verifier.rs`, `visual_verifier.rs`, `domain_verifier.rs`):**
-   - **Structural Verifier:** Kiểm tra cấu trúc tệp Office/PDF (`.docx`, `.xlsx`, `.pptx`, `.pdf`), phát hiện lỗi công thức bảng tính (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`), chỗ trống chưa điền (`[TODO]`, `{{`) và bảng Markdown rỗng.
-   - **Visual Verifier:** Tự động render artifact ra ảnh PNG `800x600` trong `<workspace>/.previews/` để kiểm tra tràn dòng, vỡ bảng và tùy chọn gửi tới Vision LLM (`vision_model`).
-   - **Domain Verifier (0-token):** Kiểm chứng tức thì tệp `.svg` (thẻ root, `viewBox`, text rỗng, phát hiện tràn chữ theo hệ số `0.6`), `.srt` (thứ tự cue, timecode, chống chồng lấn và giới hạn `<= 42` ký tự/dòng), `.csv` dự toán và `.csv` BOM.
-10. **Snapshot Rollback, Policy 3 cấp (+ Disabled) & Prompt Injection Guard (`policy.rs`, `guard.rs`):**
-    - **Snapshot Rollback:** Trước mọi thao tác ghi (`DraftWrite`), tạo snapshot nội dung tệp bằng hàm băm **BLAKE3** + nén **zstd** để có thể khôi phục nguyên trạng toàn bộ workspace theo `job_id`.
-    - **Policy 3 cấp (+ Disabled):** `ReadOnly` (cho phép đọc), `DraftWrite` (chụp snapshot rồi ghi trong sandbox workspace), `ExternalSideEffect` (Tier 3 — tạm dừng chờ người dùng duyệt, bắt buộc cho `mail__send` và các write tools của Business MCP), và `Disabled` (loại bỏ tool trước khi gửi cho LLM). Đọc file ngoài workspace mặc định bị tắt (`allow_external_read = false`).
-    - **Prompt Injection Guard & Chống lặp:** Đánh dấu luồng dữ liệu ngoại lai không tin cậy (`tainted`: email đọc từ MailCraft hoặc dữ liệu đọc từ Business MCP), nhận diện mẫu injection tiếng Anh/tiếng Việt, chặn leo thang hành động nhạy cảm, tự động nén ngữ cảnh (`ContextManager`) và ngắt vòng lặp tool (`LoopDetector`).
-
-### 4.1. Đa Model LLM (tối đa 3 model) & Ghi đè `model:` trong `SKILL.md`
-
-- **Cấu hình tối đa 3 Model bổ trợ trong tab Cài đặt (`Settings.tsx`):**
-  - EAA cho phép khai báo từ **1 đến 3 hồ sơ model (`models`)** với các trường `label`, `model`, `role` (`reasoning` | `vision` | `fast` | `coding` | `general`), `strengths` và `supportsVision`:
-    - **Slot 1 — Suy luận sâu (`reasoning`):** ví dụ `gpt-oss:120b` làm model chính cho Orchestrator, lập kế hoạch và xử lý logic phức tạp.
-    - **Slot 2 — Đọc ảnh & bản vẽ (`vision`):** ví dụ `gemma4:31b` (bật `supportsVision`) dùng cho đọc ảnh, bản vẽ PDF/CAD và `VisualVerifier`.
-    - **Slot 3 — Tốc độ cao (`fast`):** ví dụ `deepseek-v4.1-flash` dùng cho phân loại nhanh, tóm tắt hoặc định dạng đầu ra.
-  - Khi chạy **Multi-Agent Swarm**, Planner/Orchestrator tự động chọn model phù hợp cho từng Worker Subagent và hiển thị trực tiếp badge `🤖 <model>` trên sơ đồ topology.
-- **Ghi đè model theo từng kỹ năng (`model:` trong `SKILL.md`):**
-  - Trong YAML frontmatter của `SKILL.md` (hoặc mục **Model ưu tiên (`model`)** ở tab **Skills**), có thể chỉ định tên model cụ thể (ví dụ `gemma4:31b`, `gpt-oss:120b`) hoặc alias vai trò (`reasoning`, `vision`, `fast`).
-  - Khi Skill được kích hoạt, giá trị `model:` của Skill sẽ được ưu tiên **ghi đè model mặc định** của Orchestrator/Chat cho tác vụ hoặc Worker Subagent sử dụng Skill đó.
+1. **LLM Gateway & Tài khoản Web `$0`:** Định tuyến đa nhà cung cấp (`openai`, `anthropic`, `gemini`, `ollama`, `local_bridge`, `web_account`), fallback chain, circuit breaker, prompt caching, cost accounting, và đăng nhập trực tiếp ChatGPT/Claude/Gemini qua WebView cô lập (`web_adapters.toml` hot-load không cần build lại).
+2. **Đa Model LLM (tối đa 3 slot) & ghi đè `model:` trong `SKILL.md`:** Kết hợp `reasoning`, `vision` và `fast`; giá trị `model:` trong `SKILL.md` ưu tiên ghi đè model mặc định khi kỹ năng được kích hoạt.
+3. **Multi-Agent Swarm inline & Skill-Improver chạy nền:** Phân rã và điều phối nhiều agent song song (`Orchestrator → Worker Waves → Evaluator → Skill-Improver`), hiển thị kết quả inline trong Copilot Chat kèm action card duyệt cải tiến kỹ năng và sơ đồ topology trên Control Board.
+4. **Zero-Config Research Agent:** Tìm kiếm web đa nhà cung cấp (Tavily, Exa, Brave, SearXNG, DuckDuckGo Lite + hidden-browser search backend), hiển thị `ResearchSourceCards` và hỗ trợ lưu vào Knowledge Base.
+5. **Visual Flow Designer (DAG):** Kéo-thả 6 nhóm node, kiểm tra chu trình bằng Kahn topological sort, trigger `Manual` / `File Watcher` / `Mail` / `Cron`, Export/Import JSON & YAML, và **7 flow mẫu tích hợp**.
+6. **Dual-DB Hybrid RAG (`eaa_knowledge.db`):** SQLite FTS5 BM25 + vector embedding 384 chiều (`sqlite-vec`) qua RRF, Watch Folders hỗ trợ trích xuất qua Craft CLI, sao lưu/xuất/gộp/khôi phục gói `.eaa-kb`.
+7. **Dynamic MCP Tool Routing & Self-Tuning (`.eaa-opt`):** Chỉ mục `bincode` zero-SQLite (`tools_index.bin`, `routing_cache.bin`), công cụ `Diagnose Routing`, đề xuất tự tối ưu 1 chạm (`Undo Last Optimization`) và chia sẻ gói `.eaa-opt`.
+8. **Claude-compatible Skills & Agent Rules:** Chuẩn `SKILL.md` (YAML frontmatter), tự chuẩn hóa dấu tiếng Việt (`fold_vietnamese_ascii`) và quy tắc theo phạm vi `general` hoặc từng Craft App.
+9. **External Business MCPs:** Kết nối Stdio / Streamable HTTP / SSE với Bearer, API Key và OAuth 2.0 PKCE (lưu OS Keychain), gạt quyền từng tool.
+10. **Visual & Domain Verifiers:** `StructuralVerifier` (`.docx`/`.xlsx`/`.pptx`/`.pdf`), `VisualVerifier` (render PNG + Vision LLM), `DomainVerifier` 0-token (`.svg`, `.srt`, `.csv` dự toán/BOM).
+11. **An toàn & Khôi phục:** 3 cấp `hitl_level` (`system_only`, `balanced`, `strict`), Pre-Execution Snapshot (**BLAKE3 + zstd**), Rollback 1 chạm, Checkpoint Resume và **Prompt Injection Guard**.
+12. **Hiệu năng & Độ mượt End-to-End (API & Web LLM + Craft MCP):** Tối ưu xuyên suốt từ backend tới UI — zero-clone dispatch, typed Anthropic SSE & zero-Vec streaming ở `llm-gateway`; streaming ~60fps qua `web_bridge.js`, bỏ chọn model lặp & `std::sync::Mutex` ở `web_transport.rs`; cache schema/spec `meta_tools`/`ToolRegistry`, lazy `tool_is_safe_to_retry`, gom lưu warmup và HTTP/SSE pool ở Craft MCP/Router; SQLite WAL `prepare_cached` kèm index & cache RAG O(1); `spawn_blocking` cho fs/CPU/BLAKE3/render PNG và `join_all` song song trong Harness; cùng `CopilotChat` memoized, gom `ThoughtDelta` IPC và throttle `SwarmTopologyView` trên Desktop UI.
 
 ---
 
-## 5. Hướng dẫn cài đặt, build từ mã nguồn & Bảng lệnh CLI `eaa`
+## 6. Build từ mã nguồn & Bảng lệnh CLI `eaa`
 
-### 5.1. Dành cho người dùng cuối
-
-1. Tải gói cài đặt mới nhất từ mục **Releases** của repository (hoặc artifact của workflow CI):
-   - **Windows:** tệp cài đặt `.exe` (NSIS per-user — cài đặt trực tiếp vào thư mục người dùng, **không hỏi quyền Admin**).
-   - **macOS:** tệp ảnh đĩa `.dmg`.
-   - **Linux:** tệp thực thi `.AppImage`.
-2. Mở **Enterprise AI Agent**, hoàn tất **Setup Wizard**:
-   - Chọn vai trò của bạn để EAA tự động tải các Craft Apps cần thiết (cả CLI MCP và GUI).
-   - Nếu dùng **Ollama Cloud** (`https://ollama.com`, model mặc định `gpt-oss:120b`), nhập `OLLAMA_API_KEY` (hoặc đặt biến môi trường `OLLAMA_API_KEY`). Nếu dùng **Ollama Local**, chọn `http://localhost:11434`.
-3. Từ các lần mở sau, EAA tự động kiểm tra và cập nhật Craft Apps ngay khi khởi động (khi `auto_update_on_startup = true`), hoặc bạn có thể chủ động kiểm tra/cập nhật bất kỳ lúc nào trong tab **Craft Apps**.
-
-### 5.2. Build & Chạy từ mã nguồn (Windows / macOS / Linux)
+### 6.1. Build & Chạy ứng dụng Desktop từ mã nguồn
 
 **Yêu cầu môi trường:**
-- **Rust** toolchain ổn định (hỗ trợ Rust edition `2024`).
+- **Rust** toolchain ổn định (hỗ trợ edition `2024`).
 - **Node.js 22+** và `npm`.
-- **Linux (Ubuntu/Debian):** cần cài thêm thư viện hệ thống cho Tauri v2 / WebKitGTK:
+- **Linux (Ubuntu/Debian):**
   ```bash
   sudo apt-get update
   sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config
   ```
 
-**1. Kiểm thử & build Rust workspace:**
 ```powershell
-cargo test --workspace
+# 1. Kiểm thử & build Rust workspace (khớp CI; chạy eval-suite riêng bằng `cargo test -p eval-suite`)
+cargo test --workspace --exclude eval-suite
 cargo build --workspace
-```
 
-**2. Chạy ứng dụng Desktop (chế độ phát triển):**
-```powershell
+# 2. Chạy ứng dụng Desktop (dev)
 cd apps/enterprise-desktop
 npm install
 npm run build
 npm run tauri dev
+
+# 3. Đóng gói bộ cài đặt Desktop (User-Space)
+npx tauri build --bundles nsis      # Windows (currentUser)
+npx tauri build --bundles dmg       # macOS
+npx tauri build --bundles appimage  # Linux
 ```
 
-**3. Đóng gói bộ cài đặt Desktop (User-Space):**
-```powershell
-cd apps/enterprise-desktop
-# Windows (NSIS currentUser):
-npx tauri build --bundles nsis
-# macOS:
-npx tauri build --bundles dmg
-# Linux:
-npx tauri build --bundles appimage
-```
+### 6.2. Bảng lệnh CLI `eaa`
 
-### 5.3. Bảng lệnh CLI `eaa`
-
-Tất cả lệnh đều hỗ trợ cờ toàn cục `--data-dir <PATH>` để chỉ định thư mục dữ liệu user-space tùy chỉnh.
+Tất cả lệnh đều hỗ trợ cờ toàn cục `--data-dir <PATH>`. Các lệnh hỗ trợ `--llm` nhận giá trị: `scripted`, `ollama`, `openai`, `anthropic`, `gemini`, `local-bridge`, `gateway`.
 
 #### Quản lý Craft Apps (`eaa apps`)
-
 | Lệnh | Mô tả |
 |---|---|
-| `eaa apps list` | Liệt kê toàn bộ Craft Apps kèm trạng thái cài đặt, phiên bản hiện tại, phiên bản mới nhất và nguồn repo (`fork` / `upstream` / `manifest`). |
-| `eaa apps install <app>` | Tải bản mới nhất từ fork/upstream theo manifest cấu hình, kiểm chứng SHA-256 và cài đặt `<app>` (cả CLI MCP lẫn GUI). |
-| `eaa apps install --manifest <path\|url> <app>` | Cài đặt `<app>` từ tệp manifest cục bộ, URL manifest hoặc đường dẫn binary cục bộ chỉ định thủ công. |
-| `eaa apps check-updates` | Kiểm tra đồng thời phiên bản mới nhất cho toàn bộ Craft Apps (qua `releases/latest` + `SHA256SUMS.txt`). |
-| `eaa apps update` | Tự động cập nhật tất cả Craft Apps đã cài đặt lên phiên bản mới nhất và dọn dẹp phiên bản cũ. |
-| `eaa apps update <app>` | Cập nhật riêng một Craft App `<app>` lên phiên bản mới nhất. |
-| `eaa apps install-role <roles...>` | Cài đặt toàn bộ Craft Apps và nạp Knowledge Templates cho một hoặc nhiều vai trò (`office`, `engineer`, `designer`, `manager`). |
+| `eaa apps list` | Liệt kê 24 Craft Apps kèm trạng thái cài đặt, phiên bản và nguồn (`fork` / `upstream` / `manifest`). |
+| `eaa apps install <app>` | Tải bản mới nhất từ fork/upstream, kiểm chứng SHA-256 và cài `<app>` (CLI MCP + GUI). |
+| `eaa apps install --manifest <path\|url> <app>` | Cài `<app>` từ manifest cục bộ, URL manifest hoặc binary cục bộ. |
+| `eaa apps check-updates` | Kiểm tra đồng thời phiên bản mới nhất cho toàn bộ Craft Apps. |
+| `eaa apps update [app]` | Cập nhật tất cả Craft Apps đã cài (hoặc riêng `<app>`) và dọn phiên bản cũ. |
+| `eaa apps install-role <roles...>` | Cài toàn bộ Craft Apps và nạp Knowledge Templates cho vai trò (`office`, `engineer`, `designer`, `manager`). |
 
-#### Khởi tạo, LLM, Knowledge & Chat
-
+#### LLM, Knowledge, Chat, Mail & Routing
 | Lệnh | Mô tả |
 |---|---|
-| `eaa init` | Khởi tạo thư mục dữ liệu user-space, database SQLite và tệp `config.toml` mặc định. |
-| `eaa llm ping` | Kiểm tra kết nối tới LLM provider đang cấu hình (Ollama Cloud hoặc Ollama Local). |
-| `eaa knowledge index <dir>` | Lập chỉ mục các tài liệu `.md` và `.txt` trong `<dir>` vào Hybrid RAG Knowledge Base. |
-| `eaa knowledge search <query> [--limit N]` | Tìm kiếm tri thức kèm trích dẫn nguồn (mặc định `--limit 3`). |
-| `eaa chat "<prompt>" [--input <file>] [--llm ollama\|scripted]` | Gửi yêu cầu Copilot Chat một lượt (tự động định tuyến Craft Apps & Skills tối giản). |
-| `eaa mail check [--llm ollama\|scripted]` | Kiểm tra hộp thư MailCraft, phân loại email mới và tạo task trên Control Board. |
+| `eaa init` | Khởi tạo thư mục user-space, database và `config.toml` mặc định. |
+| `eaa llm ping` | Kiểm tra kết nối tới LLM provider đang cấu hình. |
+| `eaa llm routes [--json]` | Xem danh sách route của LLM Gateway, thứ tự fallback và bảng giá. |
+| `eaa knowledge index <dir>` | Lập chỉ mục `.md`/`.txt` trong `<dir>` vào Hybrid RAG Knowledge Base. |
+| `eaa knowledge search <query> [--limit N]` | Tìm kiếm tri thức kèm trích dẫn nguồn. |
+| `eaa chat "<prompt>" [--input <file>] [--llm <mode>]` | Gửi yêu cầu Copilot Chat một lượt (tự định tuyến Craft Apps & Skills). |
+| `eaa mail check [--llm <mode>]` | Kiểm tra hộp thư MailCraft, phân loại email mới và tạo task. |
+| `eaa sync-tools [--server ...] [--config ...] [--overrides ...] [--output ...]` | Quét MCP tools và xây dựng `tools_index.bin`. |
+| `eaa diagnose-routing "<prompt>" [--top-k N] [--domain <d>] [--json]` | Chẩn đoán điểm hybrid tool routing và cảnh báo chồng lặp domain. |
 
-#### Quản lý Flows, Jobs, Approvals, Business MCPs, Skills, Swarm & Eval
-
+#### Flows, Jobs, Approvals, MCP, Skills, Swarm & Eval
 | Lệnh | Mô tả |
 |---|---|
-| `eaa flows list` | Liệt kê tất cả Visual DAG Flows (tích hợp sẵn và tùy chỉnh). |
-| `eaa flows validate <file>` | Kiểm tra hợp lệ (không chu trình DAG) và biên dịch tệp Flow JSON/YAML. |
-| `eaa flows run <flow_id> [--input <file>] [--prompt <text>] [--llm scripted\|ollama]` | Chạy một Flow theo ID (ví dụ `cad-qto`, `business-jira-triage`, `pdf-grid-word`). |
-| `eaa run --flow <file> --input <file> --workspace <dir> [--llm ollama\|scripted]` | Chạy trực tiếp một tệp Flow vào workspace chỉ định. |
-| `eaa jobs` / `eaa tasks` / `eaa show <job_id>` | Xem danh sách Jobs, danh sách Tasks trên Control Board hoặc chi tiết từng bước của một Job. |
-| `eaa approve <job_id> [--note <text>] [--flow <file>] [--llm ...]` | Phê duyệt yêu cầu Tier 3 đang chờ và tiếp tục chạy Job. |
-| `eaa reject <job_id> [--note <text>]` / `eaa rollback <job_id>` | Từ chối phê duyệt (kèm rollback) hoặc khôi phục toàn bộ thay đổi tệp của Job. |
-| `eaa pause <job_id>` / `eaa resume <job_id>` / `eaa cancel <job_id>` | Tạm dừng, tiếp tục hoặc hủy một Job. |
-| `eaa mcp list` / `eaa mcp test <server>` | Liệt kê các MCP servers (bao gồm Business MCPs) và kiểm tra kết nối/tool của server. |
-| `eaa skills list` / `show <id>` / `add <file>` / `delete <id>` | Quản lý bộ kỹ năng Claude-compatible (`SKILL.md`). |
-| `eaa swarm run "<prompt>" [--input <file>] [--max-rework N] [--skill <id>] [--auto-apply-skills] [--llm ...]` | Chạy điều phối Multi-Agent Swarm cho tác vụ phức tạp. |
-| `eaa swarm list` / `eaa swarm show <swarm_id>` | Liệt kê các phiên Swarm đã chạy và xem chi tiết agent, thông điệp, đề xuất kỹ năng. |
-| `eaa eval <dir> [--llm scripted\|ollama]` | Chạy bộ regression eval từ thư mục (ví dụ `evals/`). |
+| `eaa flows list` / `validate <file>` | Liệt kê flow hoặc kiểm tra DAG & biên dịch file Flow JSON/YAML. |
+| `eaa flows run <flow_id> [--input <file>] [--prompt <text>] [--llm <mode>]` | Chạy một Flow theo ID (vd `cad-qto`, `pdf-grid-word`). |
+| `eaa run --flow <file> --input <file> --workspace <dir> [--llm <mode>]` | Chạy trực tiếp một tệp Flow vào workspace chỉ định. |
+| `eaa jobs` / `eaa tasks` / `eaa show <job_id>` | Xem danh sách Jobs, Tasks hoặc chi tiết một Job. |
+| `eaa approve <job_id>` / `reject <job_id>` / `rollback <job_id>` | Phê duyệt Tier 3, từ chối kèm rollback hoặc khôi phục snapshot. |
+| `eaa pause <job_id>` / `resume <job_id>` / `cancel <job_id>` | Tạm dừng, tiếp tục hoặc hủy Job. |
+| `eaa mcp list` / `test <server>` / `sync-tools` | Liệt kê, kiểm tra kết nối MCP server hoặc đồng bộ `tools_index.bin`. |
+| `eaa skills list` / `show <id>` / `add <file>` / `delete <id>` | Quản lý kỹ năng chuẩn `SKILL.md`. |
+| `eaa swarm run "<prompt>" [--input <file>] [--max-rework N] [--skill <id>] [--auto-apply-skills] [--llm <mode>]` | Chạy Multi-Agent Swarm (`list` / `show <swarm_id>` để xem lại). |
+| `eaa eval <dir> [--llm <mode>]` | Chạy bộ regression eval từ thư mục (vd `evals/`). |
 
 **Ví dụ nhanh:**
 ```powershell
-.\target\debug\eaa.exe init
-.\target\debug\eaa.exe apps install-role office engineer
-.\target\debug\eaa.exe apps check-updates
-.\target\debug\eaa.exe apps update
-.\target\debug\eaa.exe flows run cad-qto --input samples/cad/nha_xuong_A.dwg.txt --llm scripted
-.\target\debug\eaa.exe eval evals/ --llm scripted
+eaa init
+eaa apps install-role office engineer
+eaa llm routes --json
+eaa sync-tools
+eaa diagnose-routing "xuất file Excel tổng hợp báo giá" --top-k 10
+eaa flows run cad-qto --input samples/cad/nha_xuong_A.dwg.txt --llm scripted
+eaa eval evals/ --llm scripted
 ```
 
 ---
 
-## 6. Đồng bộ Fork với Upstream & Cấu hình `manifest_url` nội bộ
+## 7. Đồng bộ Fork & Cấu hình `manifest_url` nội bộ
 
-### 6.1. Đồng bộ toàn bộ 22 Fork về `cuongdm75/*` (`scripts/sync-artcraft-forks.ps1`)
+### 7.1. Đồng bộ fork từ upstream (`scripts/sync-artcraft-forks.ps1`)
 
-Repository cung cấp sẵn script PowerShell [`scripts/sync-artcraft-forks.ps1`](scripts/sync-artcraft-forks.ps1) sử dụng GitHub CLI (`gh`) để đồng bộ đồng loạt cả **12 Craft Apps cốt lõi** và **10 ứng dụng mở rộng** từ upstream về các nhánh fork cá nhân.
+Script PowerShell [`scripts/sync-artcraft-forks.ps1`](scripts/sync-artcraft-forks.ps1) dùng GitHub CLI (`gh`) để đồng bộ đồng loạt các repo fork (13 core gồm cả `zalo` + 10 extra = **23 repo**) về tài khoản `cuongdm75/*`.
 
-**Yêu cầu:** Đã cài đặt [`gh`](https://cli.github.com/) và đăng nhập (`gh auth login`).
+**Yêu cầu:** Đã cài [`gh`](https://cli.github.com/) và đăng nhập (`gh auth login`).
 
 ```powershell
-# Kiểm tra thử (không thực thi sync):
 .\scripts\sync-artcraft-forks.ps1 -DryRun
-
-# Đồng bộ toàn bộ 22 repo fork thuộc tài khoản cuongdm75:
 .\scripts\sync-artcraft-forks.ps1
-
-# Hoặc đồng bộ cho tài khoản / organization khác:
 .\scripts\sync-artcraft-forks.ps1 -Owner your-github-org
 ```
 
-### 6.2. Cấu hình `manifest_url` nội bộ doanh nghiệp
+### 7.2. Cấu hình `manifest_url` nội bộ doanh nghiệp
 
-Để triển khai tập trung trong mạng nội bộ doanh nghiệp (hoặc ghim phiên bản đã qua kiểm duyệt nội bộ):
-
-1. Lưu trữ tệp manifest định dạng TOML (theo cấu trúc `crates/craft-installer/craft-manifest.toml`) hoặc JSON trên máy chủ nội bộ, ví dụ `https://intranet.company.local/craft-manifest.toml`.
-2. Khai báo trong tab **Cài đặt** -> trường **Manifest URL** (và bật/tắt **Tự động kiểm tra và cập nhật Craft Apps khi khởi động EAA**), hoặc chỉnh trực tiếp trong `config.toml`:
+1. Lưu tệp manifest TOML/JSON (theo cấu trúc `crates/craft-installer/craft-manifest.toml`) trên máy chủ nội bộ.
+2. Khai báo trong **Cài đặt → Chung & LLM** hoặc chỉnh trực tiếp trong `config.toml` (xem mẫu đầy đủ tại [`config.example.toml`](config.example.toml)):
    ```toml
    [craft]
    manifest_url = "https://intranet.company.local/craft-manifest.toml"
    auto_update_on_startup = true
    ```
-3. Mỗi mục `[[apps]]` hoặc `[[extra_apps]]` trong manifest nội bộ có thể trỏ `repo` / `upstream_repo` về kho lưu trữ nội bộ hoặc URL tải trực tiếp trong `[apps.targets.windows|macos|linux]` kèm `sha256` để EAA kiểm chứng toàn vẹn trước khi giải nén.
 
 ---
 
-## 7. Tự động cập nhật EAA & Quy trình CI/CD Auto-Release
+## 8. Tự động cập nhật EAA & Quy trình CI/CD Auto-Release
 
-### 7.1. Cơ chế tự động cập nhật EAA Desktop (`self_updater.rs`, `EaaUpdateNotice.tsx`)
+### 8.1. Tự động cập nhật EAA Desktop (`self_updater.rs`, `EaaUpdateNotice.tsx`)
 
-Bên cạnh việc cập nhật hệ sinh thái Craft Apps, **EAA Desktop** còn tự động kiểm tra và cập nhật chính ứng dụng EAA từ GitHub Releases (`cuongdm75/enterprise-ai-agent`):
+Sau khi khởi động 4 giây (và lặp lại theo `check_interval_mins`, tối thiểu 15 phút), EAA tự kiểm tra GitHub Releases (`cuongdm75/enterprise-ai-agent`), tải sẵn bộ cài khi `auto_download = true`, xác thực **SHA-256** với `checksums-sha256.txt` và hiển thị banner `EaaUpdateNotice.tsx` gọn nhẹ kèm changelog để cài đặt 1 chạm.
 
-- **Kiểm tra nền & định kỳ:** Sau khi khởi động 4 giây (và lặp lại theo chu kỳ `check_interval_mins`, tối thiểu 15 phút), backend gọi GitHub Releases API (`/repos/{owner}/{repo}/releases/latest`) và so sánh SemVer (`compare_semver`) với phiên bản hiện tại.
-- **Tải sẵn & xác thực SHA-256:** Khi `auto_download = true` (mặc định), EAA tự động chọn đúng bộ cài theo hệ điều hành (`select_platform_asset`: `.exe` NSIS trên Windows, `.AppImage` trên Linux, `.dmg` trên macOS), tải streaming kèm tiến trình (`eaa-update-status`) và kiểm tra mã băm **SHA-256** với tệp `checksums-sha256.txt` của release.
-- **Thông báo changelog nhẹ & cài đặt 1 chạm:**
-  - Banner `EaaUpdateNotice.tsx` hiển thị gọn nhẹ phiên bản mới (`vX.Y.Z -> vX.Y.W`), thanh tiến trình tải và 2–3 điểm nổi bật từ changelog kèm nút mở rộng xem chi tiết hoặc mở trang GitHub Release.
-  - Người dùng có thể nhấn **Tải & Cập nhật**, **Cài đặt & Khởi động lại** (Windows chạy trình cài đặt `/S` và tự mở lại app; Linux hỗ trợ thay thế `AppImage`; macOS mở `.dmg`), **Để sau**, hoặc **Bỏ qua bản này**.
-  - Sau khi nâng cấp thành công, lần mở app tiếp theo sẽ hiển thị toast chúc mừng phiên bản mới và cập nhật số phiên bản ở Sidebar.
-- **Cấu hình trong `config.toml` & tab Cài đặt (`Chung & LLM`):**
-  ```toml
-  [eaa_update]
-  enabled = true
-  auto_download = true
-  check_interval_mins = 60
-  github_repo = "cuongdm75/enterprise-ai-agent"
-  ```
+```toml
+[eaa_update]
+enabled = true
+auto_download = true
+check_interval_mins = 60
+github_repo = "cuongdm75/enterprise-ai-agent"
+```
 
-### 7.2. Quy trình GitHub Actions tự build Release khi commit lên `main` (`.github/workflows/desktop-release.yml`)
+### 8.2. Quy trình GitHub Actions (`.github/workflows/desktop-release.yml`)
 
-Mỗi khi push commit mới lên nhánh `main` (hoặc đẩy tag `v*` / chạy thủ công `workflow_dispatch`):
-
-1. **`rust-checks`:** Build frontend và chạy toàn bộ `cargo test --workspace --exclude eval-suite` trên Ubuntu 22.04.
-2. **`prepare-release`:** Nếu commit message không chứa `[skip release]`, tự động đọc `major.minor` từ `apps/enterprise-desktop/src-tauri/tauri.conf.json`, tìm tag `v<major>.<minor>.*` mới nhất để tính phiên bản SemVer tiếp theo (`v<major>.<minor>.<next_patch>`), đồng thời trích xuất changelog ngắn gọn từ lịch sử commit kể từ tag trước.
-3. **`build-desktop`:** Đồng bộ phiên bản phát hành tạm thời trong working tree của runner (`tauri.conf.json`, `package.json`, `Cargo.toml`) và build song song cho 3 nền tảng: **Windows** (`.exe` NSIS), **macOS** (`.dmg`) và **Linux** (`.AppImage`).
-4. **`publish-release`:** Gom tất cả artifact từ 3 nền tảng, sinh tệp `checksums-sha256.txt` và phát hành GitHub Release mới nhất (`make_latest: true`) kèm release notes gọn nhẹ.
+Mỗi khi push lên `main` (không chứa `[skip release]`), đẩy tag `v*` hoặc chạy thủ công `workflow_dispatch`:
+1. **`rust-checks`:** Build frontend và chạy `cargo test --workspace --exclude eval-suite` trên Ubuntu 22.04.
+2. **`prepare-release`:** Tự động tăng bản vá SemVer (`v<major>.<minor>.<next_patch>`) và trích xuất changelog từ lịch sử commit.
+3. **`build-desktop`:** Build song song cho **Windows** (`.exe` NSIS), **macOS** (`.dmg`) và **Linux** (`.AppImage`).
+4. **`publish-release`:** Sinh `checksums-sha256.txt` và phát hành GitHub Release mới nhất.
 
 ---
 
-## 8. Giấy phép (License)
+## 9. Giấy phép (License)
 
-Dự án **Enterprise AI Agent (EAA)** được phát hành theo mô hình **giấy phép kép (Dual License)**, khớp với khai báo `license = "MIT OR Apache-2.0"` trong [`Cargo.toml`](Cargo.toml). Bạn có thể lựa chọn sử dụng mã nguồn theo một trong hai giấy phép sau:
+Dự án **Enterprise AI Agent (EAA)** được phát hành theo mô hình **giấy phép kép (Dual License)** khớp với `license = "MIT OR Apache-2.0"` trong [`Cargo.toml`](Cargo.toml):
 
-- **MIT License** — xem toàn văn tại [`LICENSE-MIT`](LICENSE-MIT)
-- **Apache License, Version 2.0** — xem toàn văn tại [`LICENSE-APACHE`](LICENSE-APACHE)
+- **MIT License** — xem [`LICENSE-MIT`](LICENSE-MIT)
+- **Apache License, Version 2.0** — xem [`LICENSE-APACHE`](LICENSE-APACHE)
 
-> **Lưu ý về các ứng dụng tích hợp:** Các ứng dụng thuộc hệ sinh thái **Craft Apps / ArtCraft Suite** và các thư viện/MCP bên ngoài do EAA tải về tuân theo giấy phép riêng tại từng kho lưu trữ gốc tương ứng.
+> **Lưu ý:** Các ứng dụng thuộc hệ sinh thái **Craft Apps / ArtCraft Suite** và các thư viện/MCP bên ngoài do EAA tải về tuân theo giấy phép riêng tại từng kho lưu trữ gốc tương ứng.
