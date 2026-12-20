@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_CACHED_GATEWAYS: usize = 32;
-const MAX_CACHED_DIRECT_PROVIDERS: usize = 64;
+const MAX_CACHED_DIRECT_PROVIDERS: usize = 128;
 const MAX_CACHED_MODEL_POOLS: usize = 32;
 const MAX_CACHED_VISION_CAPABILITIES: usize = 128;
 const VISION_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -72,8 +72,11 @@ fn cached_direct_provider(
     };
 
     if let Ok(mut guard) = direct_provider_cache().write() {
-        if guard.len() >= MAX_CACHED_DIRECT_PROVIDERS {
-            guard.clear();
+        if guard.len() >= MAX_CACHED_DIRECT_PROVIDERS
+            && !guard.contains_key(&key)
+            && let Some(&victim) = guard.keys().next()
+        {
+            guard.remove(&victim);
         }
         guard.insert(key, Arc::clone(&built));
     }

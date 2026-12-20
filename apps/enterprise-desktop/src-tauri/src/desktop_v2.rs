@@ -1040,7 +1040,13 @@ fn poll_job_stream_once(
             sources: cursor.seen_research_sources.clone(),
         });
     }
-    if cursor.last_status.as_deref() != Some(status_str.as_str()) {
+    let is_terminal_or_wait = matches!(
+        status_str.as_str(),
+        "completed" | "failed" | "waiting_approval" | "paused" | "cancelled" | "rolled_back"
+    );
+    if cursor.last_status.as_deref() != Some(status_str.as_str())
+        && (force_messages_check || !is_terminal_or_wait)
+    {
         emitter.emit_stream(AgentStreamEvent::StatusChanged {
             job_id: job_id.to_string(),
             status: status_str.clone(),
@@ -1057,6 +1063,7 @@ async fn run_future_with_watcher<F>(
     job_id: &str,
     route_id: Option<&str>,
     cursor: WatchCursor,
+    in_flight_slot: InFlightJobGuard,
     fut: F,
 ) -> (anyhow::Result<Job>, WatchCursor)
 where
@@ -1163,6 +1170,11 @@ where
         cursor_slot = Some(returned_cursor);
     }
 
+    // Release the per-conversation slot before the final flush emits a terminal or
+    // waiting_approval StatusChanged event so callers waking on that event never see
+    // a stale "in-flight" error.
+    drop(in_flight_slot);
+
     let final_cursor = match cursor_slot.take() {
         Some(mut c) => {
             let poll_emitter = emitter.clone();
@@ -1251,11 +1263,15 @@ fn spawn_watched_background_job<F>(
     F: Future<Output = anyhow::Result<Job>> + Send + 'static,
 {
     let task = async move {
-        let (res, mut cursor) =
-            run_future_with_watcher(&emitter, &job_id, route_id.as_deref(), cursor, fut).await;
-        // Release the per-conversation slot immediately once execution finishes so follow-up
-        // messages are never blocked behind post-job self-tuning analysis.
-        drop(in_flight_slot);
+        let (res, mut cursor) = run_future_with_watcher(
+            &emitter,
+            &job_id,
+            route_id.as_deref(),
+            cursor,
+            in_flight_slot,
+            fut,
+        )
+        .await;
         match res {
             Ok(job) => {
                 if job.status == JobStatus::Completed {
