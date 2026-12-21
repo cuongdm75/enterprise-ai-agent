@@ -1,27 +1,49 @@
 id = "doc-to-deck"
 name = "Tài liệu -> Slide thuyết trình"
-description = "Trích xuất ý chính từ tài liệu nguồn (PDF/Word/Markdown) và tạo bộ slide thuyết trình chuẩn DeckCraft."
+description = "Trích xuất ý chính và số liệu từ tài liệu nguồn (PDF/Word/Markdown) và tạo bộ slide thuyết trình chuẩn DeckCraft đã qua kiểm chứng OOXML, inventory nội dung và render thị giác."
 tainted_input = false
 servers = ["pdf", "deck"]
 
 [tool_tiers]
 "pdf__doc_open" = "DraftWrite"
+"pdf__doc_info" = "ReadOnly"
 "pdf__text_extract" = "ReadOnly"
+"pdf__text_find" = "ReadOnly"
+"pdf__tool_search" = "ReadOnly"
+"pdf__tool_call" = "DraftWrite"
 "pdf__doc_close" = "DraftWrite"
 "deck__new_presentation" = "DraftWrite"
+"deck__open_presentation" = "DraftWrite"
 "deck__add_slide" = "DraftWrite"
+"deck__add_shape" = "DraftWrite"
 "deck__add_text_box" = "DraftWrite"
+"deck__set_text" = "DraftWrite"
+"deck__insert_table" = "DraftWrite"
+"deck__insert_chart" = "DraftWrite"
+"deck__insert_picture" = "DraftWrite"
+"deck__list_commands" = "ReadOnly"
+"deck__run_command" = "DraftWrite"
+"deck__batch" = "DraftWrite"
+"deck__inspect_document" = "ReadOnly"
 "deck__inspect_slide" = "ReadOnly"
 "deck__render_slide" = "ReadOnly"
 "deck__save_presentation" = "DraftWrite"
+"deck__export" = "DraftWrite"
+# Native verification & source-reading tools
+"doc__extract_text" = "ReadOnly"
+"doc__pptx_inventory" = "ReadOnly"
+"doc__ooxml_validate" = "ReadOnly"
+"file__inspect" = "ReadOnly"
+"file__list_dir" = "ReadOnly"
+"file__read_chunk" = "ReadOnly"
 
 [[steps]]
 id = "extract_doc"
-description = "Đọc và trích xuất nội dung trọng tâm từ tài liệu PDF/văn bản nguồn."
+description = "Đọc và trích xuất luận điểm cốt lõi cùng số liệu gốc từ tài liệu nguồn: nếu là `.pdf`, gọi `pdf__doc_open {path}` -> `pdf__text_extract {doc, format: \"text\"}` (`format` chỉ nhận `\"text\"` hoặc `\"html\"`; nếu PDF scan rỗng chữ, chạy `pdf__tool_call {name: \"ocr_recognize\", arguments: {doc}}` 1 lần thay vì lặp preview từng trang) -> `pdf__doc_close {doc}`; nếu là `.docx`/`.pptx`/`.xlsx`, dùng `doc__extract_text {path}`; nếu là `.md`/`.txt`, dùng `file__read_chunk {path}`."
 server = "pdf"
 
 [[steps]]
 id = "build_deck"
-description = "Dựng slide mở đầu, các slide nội dung action-title và slide đề xuất, kiểm tra trực quan rồi lưu .pptx."
+description = "Dựng bộ slide 16:9 (`960 x 540 pt`, chỉ số slide 0-based) gồm slide mở đầu, các slide nội dung action-title có bố cục đa dạng (bảng/biểu đồ/2 cột/callout số liệu; KHÔNG gõ tiền tố `- ` hay `• ` thủ công vào text box) và slide khuyến nghị hành động. Gọi `deck__list_commands` tối đa <= 2 lần/lượt, không gọi lệnh UI-only (`app.info`, `slide.render`) trong `deck__run_command`, và lưu sớm ra `<workspace>/presentation.pptx` bằng `deck__save_presentation` ngay khi có khung slide. Trước khi kết thúc, bắt buộc vượt qua đủ 3 bước QA: (1) `file__inspect` + `doc__ooxml_validate` (`valid: true`), (2) `doc__pptx_inventory {path, include_notes: true}` (đủ slide, số liệu khớp tài liệu nguồn, 0 placeholder `TODO`/`lorem`), và (3) `deck__render_slide` xác nhận không tràn khung hay đè chữ."
 server = "deck"
 expected_output = "presentation.pptx"

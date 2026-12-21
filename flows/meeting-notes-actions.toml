@@ -1,6 +1,6 @@
 id = "meeting-notes-actions"
 name = "Biên bản họp -> Action Items"
-description = "Tổng hợp ghi chú cuộc họp vào NoteCraft, tạo đầu việc trên Control Board và xuất biên bản Word (.docx/.md)."
+description = "Tổng hợp ghi chú cuộc họp vào NoteCraft, tạo đầu việc trên Control Board và xuất biên bản Word (.docx) đã kiểm chứng cấu trúc OOXML lẫn nội dung thân bài."
 tainted_input = false
 servers = ["note", "board", "word"]
 
@@ -14,9 +14,22 @@ servers = ["note", "board", "word"]
 "note__new_node" = "DraftWrite"
 "board__create_task" = "DraftWrite"
 "word__new_document" = "DraftWrite"
+"word__open_document" = "DraftWrite"
 "word__type_text" = "DraftWrite"
 "word__insert_table" = "DraftWrite"
+"word__list_commands" = "ReadOnly"
+"word__execute" = "DraftWrite"
+"word__batch" = "DraftWrite"
+"word__inspect_document" = "ReadOnly"
 "word__save_document" = "DraftWrite"
+# Native verification & workspace file tools
+"doc__extract_text" = "ReadOnly"
+"doc__ooxml_validate" = "ReadOnly"
+"doc__ooxml_read_part" = "ReadOnly"
+"file__inspect" = "ReadOnly"
+"file__list_dir" = "ReadOnly"
+"file__read_chunk" = "ReadOnly"
+"file__write_text" = "DraftWrite"
 # Legacy / mock-craft-mcp compatibility aliases
 "note__list_notes" = "ReadOnly"
 "note__read_note" = "ReadOnly"
@@ -24,17 +37,17 @@ servers = ["note", "board", "word"]
 
 [[steps]]
 id = "note_save"
-description = "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_page` (hoặc `note__write_note` trên mock)."
+description = "Chuẩn hóa thời gian, thành phần tham dự, bối cảnh, các quyết định chính và danh sách action items vào `<workspace>/meeting_notes.md` bằng `note__write_page` / `file__write_text` (hoặc `note__write_note` trên mock), sau đó kiểm chứng tệp tồn tại và đầy đủ nội dung qua `file__inspect` + `file__read_chunk`."
 server = "note"
 expected_output = "meeting_notes.md"
 
 [[steps]]
 id = "board_actions"
-description = "Tạo thẻ công việc trên Control Board cho từng action item có người phụ trách và hạn xử lý."
+description = "Tạo thẻ công việc trên Control Board bằng `board__create_task` cho từng action item từ `meeting_notes.md`, đảm bảo mỗi thẻ đều có tiêu đề rõ ràng, người phụ trách, mức ưu tiên và hạn hoàn thành cụ thể."
 server = "board"
 
 [[steps]]
 id = "word_minutes"
-description = "Xuất biên bản cuộc họp chuẩn doanh nghiệp vào workspace."
+description = "Xuất biên bản cuộc họp chuẩn doanh nghiệp ra `<workspace>/bien_ban_hop.docx`: gọi `word__new_document` (không truyền `template: null`), truyền đúng số nguyên `doc` ID cho `word__type_text` / `word__insert_table` / `word__batch`, bắt buộc thoát khỏi ô bảng bằng `caret.docEnd` + `text.newParagraph` sau khi chèn bảng Action Items trước khi viết mục kết luận/chữ ký, rồi lưu bằng `word__save_document {doc, path: \"<workspace>/bien_ban_hop.docx\"}`. Bắt buộc kiểm tra đủ 2 tầng: `doc__ooxml_validate {path}` (`valid: true`) VÀ `doc__extract_text {path}` xác nhận toàn bộ quyết định, bảng Action Items khớp `meeting_notes.md`, không bị kẹt mục vào ô bảng và 0 placeholder (`[điền sau]`, `TODO`)."
 server = "word"
 expected_output = "bien_ban_hop.docx"

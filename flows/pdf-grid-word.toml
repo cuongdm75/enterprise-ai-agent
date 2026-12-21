@@ -1,6 +1,6 @@
 id = "pdf-grid-word"
 name = "PDF to Grid to Word"
-description = "Extract tables from PDF input via PdfCraft, calculate totals in GridCraft, and generate an executive report in WordCraft."
+description = "Extract tables and line items from PDF input via PdfCraft, calculate dynamic totals in GridCraft, generate an executive report in WordCraft, and verify non-empty disk artifacts."
 tainted_input = false
 servers = ["pdf", "grid", "word"]
 
@@ -10,6 +10,7 @@ servers = ["pdf", "grid", "word"]
 "pdf__text_extract" = "ReadOnly"
 "pdf__text_find" = "ReadOnly"
 "pdf__page_render" = "ReadOnly"
+"pdf__render_preview" = "ReadOnly"
 "pdf__tool_search" = "ReadOnly"
 "pdf__tool_call" = "DraftWrite"
 "pdf__doc_close" = "DraftWrite"
@@ -19,15 +20,28 @@ servers = ["pdf", "grid", "word"]
 "grid__format_range" = "DraftWrite"
 "grid__read_range" = "ReadOnly"
 "grid__evaluate_formula" = "ReadOnly"
+"grid__execute_command" = "DraftWrite"
+"grid__list_commands" = "ReadOnly"
 "grid__save_workbook" = "DraftWrite"
 "word__new_document" = "DraftWrite"
+"word__open_document" = "DraftWrite"
 "word__type_text" = "DraftWrite"
 "word__insert_table" = "DraftWrite"
 "word__list_commands" = "ReadOnly"
 "word__execute" = "DraftWrite"
+"word__batch" = "DraftWrite"
 "word__inspect_document" = "ReadOnly"
 "word__render_page" = "ReadOnly"
 "word__save_document" = "DraftWrite"
+# Native verification & workspace file tools
+"doc__extract_text" = "ReadOnly"
+"doc__ooxml_validate" = "ReadOnly"
+"doc__ooxml_read_part" = "ReadOnly"
+"doc__xlsx_audit" = "ReadOnly"
+"file__inspect" = "ReadOnly"
+"file__list_dir" = "ReadOnly"
+"file__read_chunk" = "ReadOnly"
+"file__write_text" = "DraftWrite"
 # Mock-craft-mcp compatibility
 "pdf__extract_tables" = "ReadOnly"
 "grid__write_sheet" = "DraftWrite"
@@ -36,17 +50,17 @@ servers = ["pdf", "grid", "word"]
 
 [[steps]]
 id = "extract_pdf"
-description = "Open the input PDF with `pdf__doc_open`, extract line items (item, qty, price) using `pdf__text_extract` / `pdf__text_find` (or `pdf__tool_search` + `pdf__tool_call` for OCR, or `pdf__extract_tables` on mock), then `pdf__doc_close`."
+description = "Open the input PDF with `pdf__doc_open {path}` (1-based pages; NEVER call `file__read_chunk`, `doc__extract_text`, or mock-only `pdf__extract_tables` on a real binary `.pdf`), extract line items (item, qty, unit_price) via `pdf__text_extract {doc, format: \"text\"}` (`format` must be `\"text\"` or `\"html\"`, never `\"plain\"`) and `pdf__text_find`. If `pdf__text_extract` returns empty text on a scanned PDF, run `pdf__tool_call {name: \"ocr_recognize\", arguments: {doc, output_mode: \"searchable\"}}` ONCE (do NOT loop `pdf__render_preview` across every page), re-extract text, then close with `pdf__doc_close {doc}` (use `pdf__extract_tables` ONLY on mock/text fixtures). Abort with an explicit error rather than claiming completion if extraction yields no source data."
 server = "pdf"
 
 [[steps]]
 id = "build_sheet"
-description = "Create a calculated spreadsheet in GridCraft (`grid__new_workbook` -> `grid__write_range` with `=` formulas -> `grid__format_range` -> `grid__read_range` to verify -> `grid__save_workbook`, or `grid__write_sheet` on mock)."
+description = "Create a calculated spreadsheet in GridCraft: `grid__new_workbook` -> `grid__write_range` with dynamic `=` line totals and `GRAND TOTAL` (NEVER pass a `sheet` argument to `grid__write_range`; encode sheet names inside A1 ranges like `'Sheet1'!A1:D10` and keep `values` strictly 2D scalar primitives) -> `grid__format_range` -> `grid__read_range` to verify calculated totals -> `grid__save_workbook` to `<workspace>/quote_summary.csv` (exactly `quote_summary.csv`, plus `.xlsx` audited with top-level `doc__xlsx_audit` if requested; or `grid__write_sheet` on mock). Verify `quote_summary.csv` exists on disk and contains calculated numbers via `file__inspect` and `file__read_chunk`."
 server = "grid"
 expected_output = "quote_summary.csv"
 
 [[steps]]
 id = "write_report"
-description = "Generate an executive summary report in WordCraft (`word__new_document` -> `word__type_text` / `word__insert_table` / `word__execute` -> `word__inspect_document` -> `word__save_document`, or `word__write_report` on mock)."
+description = "Generate an executive summary report populated with exact figures from `quote_summary.csv` (zero placeholders like `[Giá]` or `chưa có dữ liệu`): write `<workspace>/quote_report.md` (and `.docx` via `word__new_document` -> pass integer `doc` ID to `word__type_text` / `word__insert_table` -> exit tables with `caret.docEnd` before subsequent headings -> `word__save_document`, or `word__write_report` on mock). Before finishing, verify `quote_report.md` via `file__inspect` + `file__read_chunk` (and if `.docx` is saved, run BOTH `doc__ooxml_validate` and `doc__extract_text` to confirm non-placeholder body text and totals match `quote_summary.csv`)."
 server = "word"
 expected_output = "quote_report.md"

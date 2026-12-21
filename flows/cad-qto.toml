@@ -1,11 +1,12 @@
 id = "cad-qto"
 name = "Kiểm tra bản vẽ -> Bóc tách khối lượng"
-description = "Kiểm tra tiêu chuẩn bản vẽ CAD, bóc tách khối lượng vật tư sang bảng tính GridCraft và xuất biên bản review CADCraft."
+description = "Kiểm tra tiêu chuẩn bản vẽ CAD, bóc tách khối lượng vật tư sang bảng tính GridCraft có công thức tổng cộng và xuất biên bản review CADCraft đã kiểm chứng trên đĩa."
 tainted_input = false
 servers = ["cad", "grid"]
 
 [tool_tiers]
 "cad__open" = "DraftWrite"
+"cad__new_drawing" = "DraftWrite"
 "cad__inspect_drawing" = "ReadOnly"
 "cad__query_entities" = "ReadOnly"
 "cad__find_text" = "ReadOnly"
@@ -16,9 +17,19 @@ servers = ["cad", "grid"]
 "cad__save" = "DraftWrite"
 "grid__new_workbook" = "DraftWrite"
 "grid__write_range" = "DraftWrite"
+"grid__set_cell" = "DraftWrite"
 "grid__format_range" = "DraftWrite"
 "grid__read_range" = "ReadOnly"
+"grid__evaluate_formula" = "ReadOnly"
 "grid__save_workbook" = "DraftWrite"
+# Native verification & workspace file tools
+"doc__extract_text" = "ReadOnly"
+"doc__xlsx_audit" = "ReadOnly"
+"doc__ooxml_validate" = "ReadOnly"
+"file__inspect" = "ReadOnly"
+"file__list_dir" = "ReadOnly"
+"file__read_chunk" = "ReadOnly"
+"file__write_text" = "DraftWrite"
 # Mock-craft-mcp compatibility
 "cad__check_drawing_standards" = "ReadOnly"
 "cad__extract_quantities" = "ReadOnly"
@@ -27,22 +38,22 @@ servers = ["cad", "grid"]
 
 [[steps]]
 id = "cad_check"
-description = "Open drawing via `cad__open` and check standards (title block, units mm, scale, layers, text) using `cad__inspect_drawing` / `cad__query_entities` / `cad__find_text` (or `cad__check_drawing_standards` on mock)."
+description = "Xác định đường dẫn tệp bản vẽ (`.dwg`/`.dxf`) bằng `file__list_dir` / `file__inspect` tối đa 1 lần (KHÔNG lặp `file__inspect` hoặc `cad__open` trên thư mục/tệp thiếu gây kích hoạt LoopDetector). Mở bản vẽ bằng `cad__open {path}` và kiểm tra tiêu chuẩn (khung tên, đơn vị `mm`, tỷ lệ, layer, text) qua `cad__inspect_drawing`, `cad__query_entities`, `cad__find_text` (hoặc `cad__check_drawing_standards` trên mock)."
 server = "cad"
 
 [[steps]]
 id = "cad_qto"
-description = "Extract block counts and A-WALL lengths using `cad__query_entities` / `cad__inspect_drawing` (or `cad__extract_quantities` on mock)."
+description = "Bóc tách số lượng block/thiết bị theo từng layer/tag và tổng chiều dài cấu kiện (ví dụ `A-WALL`/tuyến ống) bằng `cad__query_entities` và `cad__inspect_drawing` (hoặc `cad__extract_quantities` trên mock), đối chiếu chéo với ghi chú văn bản từ `cad__find_text`."
 server = "cad"
 
 [[steps]]
 id = "cad_sheet"
-description = "Write calculated quantity take-off spreadsheet using `grid__new_workbook` + `grid__write_range` + `grid__save_workbook` (or `grid__write_sheet` on mock)."
+description = "Lập bảng tính khối lượng & dự toán bằng `grid__new_workbook` -> `grid__write_range` với công thức động `=` cho thành tiền từng hạng mục và dòng `GRAND_TOTAL` (KHÔNG truyền tham số `sheet` vào `grid__write_range`; dùng ký hiệu A1 `'Sheet1'!A1:F20` và mảng 2 chiều nguyên thủy) -> `grid__read_range` kiểm tra số tổng -> `grid__save_workbook` lưu trực tiếp ra `<workspace>/khoi_luong_du_toan.csv` (kèm `.xlsx` kiểm toán qua `doc__xlsx_audit` nếu yêu cầu; hoặc `grid__write_sheet` trên mock). Xác nhận `khoi_luong_du_toan.csv` tồn tại và có dữ liệu thật bằng `file__inspect` + `file__read_chunk`."
 server = "grid"
 expected_output = "khoi_luong_du_toan.csv"
 
 [[steps]]
 id = "cad_markup"
-description = "Render/save CAD review output via `cad__render` / `cad__save` (or `cad__write_markup` on mock)."
+description = "Kết xuất ảnh/bản vẽ kiểm tra qua `cad__render` / `cad__save` (nếu áp dụng) và xuất biên bản rà soát tiêu chuẩn + tổng hợp khối lượng khớp 100% số liệu `khoi_luong_du_toan.csv` ra `<workspace>/ban_ve_review.md` (hoặc `cad__write_markup` trên mock). Kiểm chứng lại `ban_ve_review.md` bằng `file__inspect` và `file__read_chunk` để chắc chắn không còn placeholder rỗng."
 server = "cad"
 expected_output = "ban_ve_review.md"
