@@ -948,7 +948,21 @@ fn poll_job_stream_once(
         cursor.last_cost_usd = job.cost_usd;
 
         let cfg = emitter.runtime.config_snapshot();
-        let (provider, provider_kind, model) = resolve_telemetry_provider_info(&cfg, route_id);
+        let served = emitter.runtime.last_served_route_for_job(job_id, route_id);
+        let (provider, provider_kind, model, actual_route_id, fallback_used, fallback_err) =
+            if let Some(info) = served {
+                (
+                    info.route_id.clone(),
+                    info.provider_kind,
+                    info.model,
+                    Some(info.route_id),
+                    info.fallback_used,
+                    info.fallback_reason,
+                )
+            } else {
+                let (p, k, m) = resolve_telemetry_provider_info(&cfg, route_id);
+                (p, k, m, route_id.map(str::to_string), false, None)
+            };
 
         if delta_in > 0 || delta_out > 0 {
             emitter.usage_ledger.record(CallRecord {
@@ -968,8 +982,8 @@ fn poll_job_stream_once(
                 },
                 latency_ms: 0,
                 success: true,
-                fallback_used: false,
-                error: None,
+                fallback_used,
+                error: fallback_err,
             });
         }
 
@@ -981,7 +995,7 @@ fn poll_job_stream_once(
             cost_usd: job.cost_usd,
             provider,
             model,
-            route_id: route_id.map(str::to_string),
+            route_id: actual_route_id,
             timestamp: now_iso(),
         });
     }
@@ -1069,9 +1083,12 @@ async fn run_future_with_watcher<F>(
 where
     F: Future<Output = anyhow::Result<Job>>,
 {
-    tokio::pin!(fut);
+    let scoped_fut = llm_gateway::scope_job_id(job_id.to_string(), fut);
+    tokio::pin!(scoped_fut);
     let mut delta_rx = emitter.runtime.subscribe_stream_deltas();
     let mut delta_open = true;
+    let mut fallback_rx = emitter.runtime.subscribe_route_fallbacks();
+    let mut fallback_open = true;
     let mut ticker = tokio::time::interval(Duration::from_millis(WATCH_POLL_INTERVAL_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -1082,7 +1099,47 @@ where
     let result = loop {
         tokio::select! {
             biased;
-            res = &mut fut => break res,
+            res = &mut scoped_fut => break res,
+            fb = fallback_rx.recv(), if fallback_open => {
+                match fb {
+                    Ok(ev) if ev.job_id.as_deref() == Some(job_id) => {
+                        let traces_dir = emitter.runtime.paths().traces_dir.clone();
+                        let trace_job_id = job_id.to_string();
+                        let trace_payload = serde_json::json!({
+                            "fromRouteId": ev.from_route_id,
+                            "fromModel": ev.from_model,
+                            "toRouteId": ev.to_route_id,
+                            "toModel": ev.to_model,
+                            "reason": ev.reason,
+                            "circuitOpened": ev.circuit_opened,
+                            "latencyMs": ev.latency_ms,
+                        });
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = agent_harness::trace::append_trace(
+                                &traces_dir,
+                                &trace_job_id,
+                                "llm_route_fallback",
+                                trace_payload,
+                            );
+                        });
+                        emitter.emit_stream(AgentStreamEvent::RouteFallback {
+                            job_id: job_id.to_string(),
+                            from_route_id: ev.from_route_id,
+                            from_model: ev.from_model,
+                            to_route_id: ev.to_route_id,
+                            to_model: ev.to_model,
+                            reason: ev.reason,
+                            circuit_opened: ev.circuit_opened,
+                            latency_ms: ev.latency_ms,
+                            timestamp: ev.timestamp,
+                        });
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        fallback_open = false;
+                    }
+                }
+            }
             ev = delta_rx.recv(), if delta_open => {
                 match ev {
                     Ok(mut first) if first.job_id == job_id => {
@@ -3163,15 +3220,31 @@ pub async fn get_llm_gateway_status(
 #[tauri::command]
 pub async fn switch_llm_route(
     state: State<'_, SharedAppState>,
+    web_transport: State<'_, crate::web_transport::SharedWebTransport>,
     route_id_or_provider: String,
     model: Option<String>,
 ) -> Result<LlmGatewayStatusDto, String> {
     let state_arc = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
+    let web_kind_hint = WebProviderKind::parse(&route_id_or_provider)
+        .or_else(|| model.as_deref().and_then(WebProviderKind::parse));
+    let dto = tokio::task::spawn_blocking(move || {
         switch_llm_route_impl(state_arc.as_ref(), route_id_or_provider, model)
     })
     .await
-    .map_err(|e| format!("switch_llm_route join error: {e}"))?
+    .map_err(|e| format!("switch_llm_route join error: {e}"))??;
+
+    // Pre-warm the hidden WebView immediately when switching to a connected Web LLM
+    // so the next user prompt avoids cold-start latency.
+    let target_web_kind = web_kind_hint
+        .or_else(|| WebProviderKind::parse(&dto.active_provider))
+        .or_else(|| WebProviderKind::parse(&dto.active_model));
+    if let Some(kind) = target_web_kind {
+        let wt = Arc::clone(web_transport.inner());
+        tauri::async_runtime::spawn(async move {
+            wt.prewarm_provider(kind).await;
+        });
+    }
+    Ok(dto)
 }
 
 #[tauri::command]

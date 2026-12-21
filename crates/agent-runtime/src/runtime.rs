@@ -86,9 +86,10 @@ use crate::knowledge_service::{
     default_workspace_name_for_folder, validate_restore_confirmed, workspace_id_for_folder,
 };
 use crate::llm::{
-    ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool_with_web_transport,
-    build_provider, build_provider_with_web_transport, build_vision_provider_with_web_transport,
-    check_vision_status, purpose_for_flow,
+    ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool_with_options,
+    build_provider, build_provider_with_options, build_vision_provider_with_web_transport,
+    check_vision_status, latest_served_route_for, latest_served_route_for_job, purpose_for_flow,
+    reset_gateway_route_circuit,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::optimization_pack::{
@@ -372,6 +373,9 @@ pub struct AgentRuntime {
     startup_warmup_abort: Mutex<Option<tokio::task::AbortHandle>>,
     startup_warmup_cancel: Mutex<Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     stream_delta_tx: tokio::sync::broadcast::Sender<RuntimeStreamDelta>,
+    route_fallback_tx: tokio::sync::broadcast::Sender<llm_gateway::GatewayFallbackEvent>,
+    last_route_fallback: Arc<Mutex<Option<llm_gateway::GatewayFallbackEvent>>>,
+    fallback_callback: llm_gateway::FallbackEventCallback,
 }
 
 use std::collections::HashSet;
@@ -505,6 +509,17 @@ impl AgentRuntime {
         ));
 
         let (stream_delta_tx, _) = tokio::sync::broadcast::channel(2048);
+        let (route_fallback_tx, _) = tokio::sync::broadcast::channel(256);
+        let last_route_fallback: Arc<Mutex<Option<llm_gateway::GatewayFallbackEvent>>> =
+            Arc::new(Mutex::new(None));
+        let fallback_tx_cb = route_fallback_tx.clone();
+        let last_fallback_cb = Arc::clone(&last_route_fallback);
+        let fallback_callback: llm_gateway::FallbackEventCallback = Arc::new(move |ev| {
+            if let Ok(mut guard) = last_fallback_cb.lock() {
+                *guard = Some(ev.clone());
+            }
+            let _ = fallback_tx_cb.send(ev);
+        });
 
         let rt = Arc::new(Self {
             paths,
@@ -547,6 +562,9 @@ impl AgentRuntime {
             startup_warmup_abort: Mutex::new(None),
             startup_warmup_cancel: Mutex::new(None),
             stream_delta_tx,
+            route_fallback_tx,
+            last_route_fallback,
+            fallback_callback,
         });
         rt.start_idle_reaper_for(&rt.mcp_arc(), idle_secs);
         rt.spawn_startup_capability_warmup();
@@ -555,6 +573,50 @@ impl AgentRuntime {
 
     pub fn subscribe_stream_deltas(&self) -> tokio::sync::broadcast::Receiver<RuntimeStreamDelta> {
         self.stream_delta_tx.subscribe()
+    }
+
+    pub fn subscribe_route_fallbacks(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<llm_gateway::GatewayFallbackEvent> {
+        self.route_fallback_tx.subscribe()
+    }
+
+    pub fn last_route_fallback(&self) -> Option<llm_gateway::GatewayFallbackEvent> {
+        self.last_route_fallback.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn last_served_route(
+        &self,
+        route_override: Option<&str>,
+    ) -> Option<llm_gateway::ServedRouteInfo> {
+        let cfg = self.config_snapshot();
+        let wt = self.web_transport();
+        latest_served_route_for(
+            &cfg,
+            route_override,
+            wt.as_ref(),
+            Some(&self.fallback_callback),
+        )
+    }
+
+    pub fn last_served_route_for_job(
+        &self,
+        job_id: &str,
+        route_override: Option<&str>,
+    ) -> Option<llm_gateway::ServedRouteInfo> {
+        let cfg = self.config_snapshot();
+        let wt = self.web_transport();
+        latest_served_route_for_job(
+            &cfg,
+            job_id,
+            route_override,
+            wt.as_ref(),
+            Some(&self.fallback_callback),
+        )
+    }
+
+    pub fn reset_web_route_circuit(&self, provider_or_route: &str) -> usize {
+        reset_gateway_route_circuit(provider_or_route)
     }
 
     fn ensure_dirs_cached(&self) -> Result<()> {
@@ -656,7 +718,13 @@ impl AgentRuntime {
         purpose: ProviderPurpose,
         provider_override: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>> {
-        build_provider_with_web_transport(cfg, purpose, provider_override, self.web_transport())
+        build_provider_with_options(
+            cfg,
+            purpose,
+            provider_override,
+            self.web_transport(),
+            Some(Arc::clone(&self.fallback_callback)),
+        )
     }
 
     pub async fn web_search(
@@ -1783,10 +1851,11 @@ impl AgentRuntime {
         let kb = (*self.knowledge_store).clone();
         let rules = self.load_rules_with_fallback();
         let web_transport = self.web_transport();
-        let pool = build_model_pool_with_web_transport(
+        let pool = build_model_pool_with_options(
             cfg,
             Arc::clone(&provider),
             web_transport.clone(),
+            Some(Arc::clone(&self.fallback_callback)),
         );
         let stream_tx = self.stream_delta_tx.clone();
         let stream_cb: agent_harness::HarnessStreamCallback =
@@ -2544,10 +2613,11 @@ impl AgentRuntime {
         let user_rules = self.load_rules_with_fallback();
 
         let web_transport = self.web_transport();
-        let pool = build_model_pool_with_web_transport(
+        let pool = build_model_pool_with_options(
             &cfg,
             Arc::clone(&provider),
             web_transport.clone(),
+            Some(Arc::clone(&self.fallback_callback)),
         );
         let orchestrator = Arc::new(
             SwarmOrchestrator::new(
@@ -3492,7 +3562,9 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.run_job(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(job_id.to_string(), harness.run_job(job_id, flow.as_ref()))
+            .await
+        {
             Ok(j) => {
                 if j.source == "swarm"
                     && let Ok(Some(sw)) = self.storage.get_swarm_run_by_job(&j.id)
@@ -3589,7 +3661,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.approve_job(job_id, note, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.approve_job(job_id, note, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
@@ -3666,7 +3743,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.resume_job(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.resume_job(job_id, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
@@ -3716,7 +3798,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.resume_from_checkpoint(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.resume_from_checkpoint(job_id, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 if matches!(
                     j.status,

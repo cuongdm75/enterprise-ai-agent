@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,9 +18,10 @@ use crate::providers::{
     scope_healthy_fallback,
 };
 use crate::types::{
-    EmbeddingRequest, EmbeddingResponse, FallbackPolicy, GatewayChatResponse, GatewayError,
-    GatewayProviderConfig, GatewayRequestOptions, GatewayResult, ProviderKind, RetryPolicy,
-    StreamEvent, StreamEventCallback,
+    EmbeddingRequest, EmbeddingResponse, FallbackEventCallback, FallbackPolicy,
+    GatewayChatResponse, GatewayError, GatewayFallbackEvent, GatewayProviderConfig,
+    GatewayRequestOptions, GatewayResult, ProviderKind, RetryPolicy, ServedRouteInfo, StreamEvent,
+    StreamEventCallback,
 };
 use crate::web_provider::WebAccountProvider;
 use crate::web_transport::{
@@ -40,6 +42,25 @@ pub struct RouteSummary {
 
 pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
 pub const DEFAULT_CIRCUIT_COOLDOWN_SECS: u64 = 90;
+const MAX_TRACKED_JOB_SERVED_ROUTES: usize = 64;
+
+tokio::task_local! {
+    static ACTIVE_JOB_ID: String;
+}
+
+/// Scopes an active `job_id` onto the current Tokio task so `GatewayFallbackEvent`
+/// and `ServedRouteInfo` recorded inside `fut` are attributed strictly to that job.
+pub async fn scope_job_id<F>(job_id: impl Into<String>, fut: F) -> F::Output
+where
+    F: Future,
+{
+    ACTIVE_JOB_ID.scope(job_id.into(), fut).await
+}
+
+/// Returns the `job_id` currently scoped via `scope_job_id`, if any.
+pub fn current_scoped_job_id() -> Option<String> {
+    ACTIVE_JOB_ID.try_with(Clone::clone).ok()
+}
 
 #[derive(Debug, Default)]
 struct CircuitBreakerState {
@@ -65,6 +86,16 @@ impl CircuitBreakerState {
 
     fn is_open(&self, cooldown: Duration) -> bool {
         self.opened_at.is_some_and(|t| t.elapsed() < cooldown)
+    }
+
+    fn remaining_cooldown_secs(&self, cooldown: Duration) -> Option<u64> {
+        let opened_at = self.opened_at?;
+        let elapsed = opened_at.elapsed();
+        if elapsed < cooldown {
+            Some((cooldown - elapsed).as_secs().max(1))
+        } else {
+            None
+        }
     }
 
     fn record_success(&mut self) {
@@ -124,13 +155,20 @@ impl RouteEntry {
             .unwrap_or(false)
     }
 
+    fn remaining_circuit_cooldown_secs(&self, cooldown: Duration) -> Option<u64> {
+        self.circuit
+            .lock()
+            .ok()
+            .and_then(|g| g.remaining_cooldown_secs(cooldown))
+    }
+
     fn record_success(&self) {
         if let Ok(mut g) = self.circuit.lock() {
             g.record_success();
         }
     }
 
-    fn record_failure(&self, threshold: u32, cooldown: Duration) {
+    fn record_failure(&self, threshold: u32, cooldown: Duration) -> bool {
         if let Ok(mut g) = self.circuit.lock()
             && g.record_failure(threshold)
         {
@@ -140,7 +178,9 @@ impl RouteEntry {
                 cooldown_secs = cooldown.as_secs(),
                 "circuit breaker opened for gateway route"
             );
+            return true;
         }
+        false
     }
 }
 
@@ -156,6 +196,7 @@ pub struct LlmGatewayBuilder {
     ledger: Option<UsageLedger>,
     circuit_failure_threshold: u32,
     circuit_cooldown: Duration,
+    on_fallback: Option<FallbackEventCallback>,
 }
 
 impl Default for LlmGatewayBuilder {
@@ -172,6 +213,7 @@ impl Default for LlmGatewayBuilder {
             ledger: None,
             circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
             circuit_cooldown: Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
+            on_fallback: None,
         }
     }
 }
@@ -266,6 +308,11 @@ impl LlmGatewayBuilder {
         self
     }
 
+    pub fn on_fallback(mut self, callback: FallbackEventCallback) -> Self {
+        self.on_fallback = Some(callback);
+        self
+    }
+
     pub fn build(self) -> GatewayResult<LlmGateway> {
         let mut entries = Vec::with_capacity(self.configs.len() + self.custom_backends.len());
         for cfg in self.configs {
@@ -288,6 +335,7 @@ impl LlmGatewayBuilder {
             self.ledger.unwrap_or_default(),
             self.circuit_failure_threshold,
             self.circuit_cooldown,
+            self.on_fallback,
         )
     }
 }
@@ -301,6 +349,10 @@ pub struct LlmGateway {
     circuit_failure_threshold: u32,
     circuit_cooldown: Duration,
     last_served_max_output_tokens: AtomicU64,
+    on_fallback: Option<FallbackEventCallback>,
+    last_served_route: Mutex<Option<ServedRouteInfo>>,
+    last_served_by_job: Mutex<HashMap<String, ServedRouteInfo>>,
+    last_fallback_event: Mutex<Option<GatewayFallbackEvent>>,
 }
 
 impl LlmGateway {
@@ -334,6 +386,7 @@ impl LlmGateway {
             UsageLedger::new(),
             DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
             Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
+            None,
         )
     }
 
@@ -342,11 +395,59 @@ impl LlmGateway {
         (v > 0).then_some(v)
     }
 
+    pub fn last_served_route(&self) -> Option<ServedRouteInfo> {
+        self.last_served_route.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn last_served_route_for_job(&self, job_id: &str) -> Option<ServedRouteInfo> {
+        self.last_served_by_job
+            .lock()
+            .ok()
+            .and_then(|g| g.get(job_id).cloned())
+    }
+
+    pub fn last_fallback_event(&self) -> Option<GatewayFallbackEvent> {
+        self.last_fallback_event.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn is_route_circuit_open(&self, route_id: &str) -> bool {
         self.routes
             .iter()
             .find(|r| r.backend.id() == route_id)
             .is_some_and(|r| r.is_circuit_open(self.circuit_cooldown))
+    }
+
+    /// Resets the circuit breaker for the matching route (or web provider alias) so
+    /// recovered sessions immediately resume serving traffic instead of waiting out cooldown.
+    pub fn reset_route_circuit(&self, route_id_or_alias: &str) -> bool {
+        let needle = route_id_or_alias.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let target_web = WebProviderKind::parse(needle);
+        let mut reset_any = false;
+        for r in &self.routes {
+            let matches = r.backend.id().eq_ignore_ascii_case(needle)
+                || r.backend.model_name().eq_ignore_ascii_case(needle)
+                || (target_web.is_some()
+                    && r.backend.kind() == ProviderKind::WebAccount
+                    && (WebProviderKind::parse(r.backend.id()) == target_web
+                        || WebProviderKind::parse(r.backend.model_name()) == target_web));
+            if matches {
+                r.record_success();
+                reset_any = true;
+            }
+        }
+        reset_any
+    }
+
+    fn emit_fallback_event(&self, event: GatewayFallbackEvent) {
+        if let Ok(mut guard) = self.last_fallback_event.lock() {
+            *guard = Some(event.clone());
+        }
+        if let Some(ref cb) = self.on_fallback {
+            cb(event);
+        }
     }
 
     pub fn ledger(&self) -> &UsageLedger {
@@ -554,15 +655,33 @@ impl LlmGateway {
         opts: GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<GatewayChatResponse> {
-        let candidates = self.select_candidates(opts.provider_id.as_deref())?;
+        let (candidates, skipped_primary_circuit) =
+            self.select_candidates_with_circuit_info(opts.provider_id.as_deref())?;
         let total_candidates = candidates.len();
         let mut attempt_errors = Vec::new();
         let mut attempts = 0usize;
+        let mut pending_fallback_origin: Option<(
+            String,
+            ProviderKind,
+            String,
+            String,
+            bool,
+            u64,
+        )> = skipped_primary_circuit.map(|(id, kind, model, rem_secs)| {
+            (
+                id.clone(),
+                kind,
+                model,
+                format!("circuit breaker open for `{id}` ({rem_secs}s cooldown remaining)"),
+                true,
+                0,
+            )
+        });
 
         let mut pending_req = Some(req);
         for (idx, route) in candidates.into_iter().enumerate() {
             attempts += 1;
-            let fallback_used = idx > 0;
+            let fallback_used = idx > 0 || pending_fallback_origin.is_some();
             let has_more = idx + 1 < total_candidates;
             let started = Instant::now();
 
@@ -655,7 +774,8 @@ impl LlmGateway {
                         norm.content.trim().is_empty() && norm.tool_calls.is_empty();
 
                     if is_empty_reply && has_more && !already_streamed {
-                        route.record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
+                        let circuit_opened = route
+                            .record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
                         let empty_err =
                             "empty assistant reply (no content and no tool calls)".to_string();
                         self.ledger.record(CallRecord {
@@ -675,6 +795,16 @@ impl LlmGateway {
                             error: Some(empty_err.clone()),
                         });
                         attempt_errors.push(format!("{}: {}", route.backend.id(), empty_err));
+                        if pending_fallback_origin.is_none() {
+                            pending_fallback_origin = Some((
+                                route.backend.id().to_string(),
+                                route.backend.kind(),
+                                norm.model.clone(),
+                                empty_err.clone(),
+                                circuit_opened,
+                                latency_ms,
+                            ));
+                        }
                         tracing::warn!(
                             provider = %route.backend.id(),
                             model = %norm.model,
@@ -689,6 +819,70 @@ impl LlmGateway {
                         route.backend.effective_max_output_tokens().unwrap_or(0),
                         Ordering::Relaxed,
                     );
+
+                    let active_job_id = current_scoped_job_id();
+                    let fallback_reason = if let Some((
+                        from_route_id,
+                        from_provider_kind,
+                        from_model,
+                        reason,
+                        circuit_opened,
+                        from_latency_ms,
+                    )) = pending_fallback_origin.take()
+                    {
+                        tracing::warn!(
+                            job_id = ?active_job_id,
+                            from_route = %from_route_id,
+                            from_model = %from_model,
+                            to_route = %route.backend.id(),
+                            to_model = %norm.model,
+                            reason = %reason,
+                            circuit_opened,
+                            from_latency_ms,
+                            "gateway request served by fallback route"
+                        );
+                        self.emit_fallback_event(GatewayFallbackEvent {
+                            job_id: active_job_id.clone(),
+                            from_route_id,
+                            from_provider_kind,
+                            from_model,
+                            to_route_id: route.backend.id().to_string(),
+                            to_provider_kind: route.backend.kind(),
+                            to_model: norm.model.clone(),
+                            reason: reason.clone(),
+                            circuit_opened,
+                            latency_ms: from_latency_ms,
+                            timestamp: Utc::now().to_rfc3339(),
+                        });
+                        Some(reason)
+                    } else {
+                        None
+                    };
+
+                    let served_info = ServedRouteInfo {
+                        job_id: active_job_id.clone(),
+                        route_id: route.backend.id().to_string(),
+                        provider_kind: route.backend.kind(),
+                        model: norm.model.clone(),
+                        fallback_used,
+                        fallback_reason,
+                        latency_ms,
+                        timestamp: Utc::now().to_rfc3339(),
+                    };
+                    if let Ok(mut guard) = self.last_served_route.lock() {
+                        *guard = Some(served_info.clone());
+                    }
+                    if let Some(jid) = active_job_id
+                        && let Ok(mut by_job) = self.last_served_by_job.lock()
+                    {
+                        if by_job.len() >= MAX_TRACKED_JOB_SERVED_ROUTES
+                            && !by_job.contains_key(&jid)
+                            && let Some(victim) = by_job.keys().next().cloned()
+                        {
+                            by_job.remove(&victim);
+                        }
+                        by_job.insert(jid, served_info);
+                    }
 
                     if let (Some(cb), Some(deferred)) = (&on_event, &deferred_terminal_events)
                         && let Ok(mut guard) = deferred.lock()
@@ -762,9 +956,11 @@ impl LlmGateway {
 
                     attempt_errors.push(format!("{}: {}", route.backend.id(), err_msg));
 
-                    if self.should_fallback(&err) {
-                        route.record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
-                    }
+                    let circuit_opened = if self.should_fallback(&err) {
+                        route.record_failure(self.circuit_failure_threshold, self.circuit_cooldown)
+                    } else {
+                        false
+                    };
 
                     if already_streamed {
                         tracing::warn!(
@@ -789,9 +985,25 @@ impl LlmGateway {
                         });
                     }
 
+                    if pending_fallback_origin.is_none() {
+                        pending_fallback_origin = Some((
+                            route.backend.id().to_string(),
+                            route.backend.kind(),
+                            opts.model_override
+                                .as_deref()
+                                .unwrap_or_else(|| route.backend.model_name())
+                                .to_string(),
+                            err_msg.clone(),
+                            circuit_opened,
+                            latency_ms,
+                        ));
+                    }
+
                     tracing::warn!(
                         provider = %route.backend.id(),
                         error = %err_msg,
+                        circuit_opened,
+                        latency_ms,
                         "gateway falling back to next route"
                     );
                 }
@@ -804,13 +1016,22 @@ impl LlmGateway {
     }
 
     fn select_candidates(&self, pinned_provider: Option<&str>) -> GatewayResult<Vec<&RouteEntry>> {
+        self.select_candidates_with_circuit_info(pinned_provider)
+            .map(|(candidates, _)| candidates)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn select_candidates_with_circuit_info(
+        &self,
+        pinned_provider: Option<&str>,
+    ) -> GatewayResult<(Vec<&RouteEntry>, Option<(String, ProviderKind, String, u64)>)> {
         if let Some(target) = pinned_provider.map(str::trim).filter(|s| !s.is_empty()) {
             let route = self
                 .routes
                 .iter()
                 .find(|r| r.enabled && r.backend.id() == target)
                 .ok_or_else(|| GatewayError::ProviderNotFound(target.to_string()))?;
-            return Ok(vec![route]);
+            return Ok((vec![route], None));
         }
 
         let enabled: Vec<&RouteEntry> = self
@@ -824,8 +1045,21 @@ impl LlmGateway {
             });
         }
         if enabled.len() == 1 {
-            return Ok(enabled);
+            return Ok((enabled, None));
         }
+
+        let primary_open_info = enabled.first().and_then(|primary| {
+            primary
+                .remaining_circuit_cooldown_secs(self.circuit_cooldown)
+                .map(|rem| {
+                    (
+                        primary.backend.id().to_string(),
+                        primary.backend.kind(),
+                        primary.backend.model_name().to_string(),
+                        rem,
+                    )
+                })
+        });
 
         let available: Vec<&RouteEntry> = enabled
             .iter()
@@ -833,9 +1067,15 @@ impl LlmGateway {
             .filter(|r| r.allow_request(self.circuit_cooldown))
             .collect();
         if available.is_empty() {
-            return Ok(enabled);
+            return Ok((enabled, None));
         }
-        Ok(available)
+        let skipped_primary = match (&primary_open_info, available.first()) {
+            (Some((pid, _, _, _)), Some(first_avail)) if first_avail.backend.id() != pid => {
+                primary_open_info
+            }
+            _ => None,
+        };
+        Ok((available, skipped_primary))
     }
 
     fn should_fallback(&self, err: &GatewayError) -> bool {
@@ -1030,6 +1270,7 @@ fn assemble_gateway(
     ledger: UsageLedger,
     circuit_failure_threshold: u32,
     circuit_cooldown: Duration,
+    on_fallback: Option<FallbackEventCallback>,
 ) -> GatewayResult<LlmGateway> {
     if entries.is_empty() {
         return Err(GatewayError::InvalidConfig(
@@ -1121,6 +1362,10 @@ fn assemble_gateway(
         circuit_failure_threshold,
         circuit_cooldown,
         last_served_max_output_tokens: AtomicU64::new(0),
+        on_fallback,
+        last_served_route: Mutex::new(None),
+        last_served_by_job: Mutex::new(HashMap::new()),
+        last_fallback_event: Mutex::new(None),
     })
 }
 
@@ -1965,5 +2210,382 @@ mod tests {
         }));
         let json_err = serde_json::from_str::<serde_json::Value>("<html>502</html>").unwrap_err();
         assert!(gw.should_fallback(&GatewayError::Json(json_err)));
+    }
+
+    #[tokio::test]
+    async fn gateway_emits_fallback_events_and_reset_route_circuit_restores_web_primary() {
+        let recorded = Arc::new(Mutex::new(Vec::<GatewayFallbackEvent>::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let fallback_cb: FallbackEventCallback = Arc::new(move |ev| {
+            recorded_cb.lock().unwrap().push(ev);
+        });
+
+        let web_primary = FakeBackend::new(
+            "web/gemini-default",
+            ProviderKind::WebAccount,
+            "web/gemini/4-hydrogen",
+            vec![
+                Err(GatewayError::Timeout {
+                    provider: "web/gemini-default".into(),
+                    timeout_secs: 20,
+                }),
+                Err(GatewayError::Timeout {
+                    provider: "web/gemini-default".into(),
+                    timeout_secs: 20,
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "gemini recovered".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "web/gemini/4-hydrogen".into(),
+                }),
+            ],
+        );
+        let api_fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "gpt-oss:120b",
+            vec![
+                Ok(NormalizedChatResponse {
+                    content: "fallback-1".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "gpt-oss:120b".into(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "fallback-2".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "gpt-oss:120b".into(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "fallback-3-circuit".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "gpt-oss:120b".into(),
+                }),
+            ],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(web_primary, None)
+            .add_backend(api_fallback, None)
+            .primary_route("web/gemini-default")
+            .fallback_routes(vec!["ollama-fallback".into()])
+            .circuit_breaker(2, Duration::from_secs(90))
+            .on_fallback(fallback_cb)
+            .build()
+            .unwrap();
+
+        let make_req = || ChatRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+        };
+
+        // Call 1 & 2: timeout -> fallback to ollama-fallback; Call 2 opens circuit breaker
+        let r1 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.provider_id, "ollama-fallback");
+        assert!(r1.fallback_used);
+
+        let r2 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.provider_id, "ollama-fallback");
+        assert!(gw.is_route_circuit_open("web/gemini-default"));
+
+        // Call 3: primary skipped due to open circuit -> MUST still emit visible fallback event and mark fallback_used = true
+        let r3 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r3.provider_id, "ollama-fallback");
+        assert!(r3.fallback_used);
+        let served3 = gw.last_served_route().expect("last served route");
+        assert_eq!(served3.route_id, "ollama-fallback");
+        assert_eq!(served3.model, "gpt-oss:120b");
+        assert!(served3.fallback_used);
+        assert!(
+            served3
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("circuit breaker open")
+        );
+
+        let events = recorded.lock().unwrap().clone();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].from_route_id, "web/gemini-default");
+        assert_eq!(events[0].to_route_id, "ollama-fallback");
+        assert!(!events[0].circuit_opened);
+        assert!(events[1].circuit_opened);
+        assert!(events[2].reason.contains("circuit breaker open"));
+
+        // Resetting circuit breaker on WebView ready immediately restores web/gemini-default
+        assert!(gw.reset_route_circuit("gemini_web"));
+        assert!(!gw.is_route_circuit_open("web/gemini-default"));
+        let r4 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r4.provider_id, "web/gemini-default");
+        assert!(!r4.fallback_used);
+        let served4 = gw.last_served_route().expect("last served route");
+        assert_eq!(served4.route_id, "web/gemini-default");
+        assert!(!served4.fallback_used);
+        assert!(served4.fallback_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_web_account_requests_queue_without_starving_deadline_or_tripping_circuit() {
+        use crate::web_transport::{
+            WebAccountInfo, WebProviderKind, WebProviderStatus, WebSessionTransport, WebStreamEvent,
+        };
+        use tokio::sync::mpsc;
+
+        struct SlowMockWebTransport {
+            delay_ms: u64,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for SlowMockWebTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let delay = self.delay_ms;
+                let reply = format!("web-ok:{prompt}");
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let _ = tx.send(WebStreamEvent::Delta(reply)).await;
+                    let _ = tx.send(WebStreamEvent::Done).await;
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        let recorded_fallbacks = Arc::new(Mutex::new(Vec::<GatewayFallbackEvent>::new()));
+        let recorded_cb = Arc::clone(&recorded_fallbacks);
+        let fallback_cb: FallbackEventCallback = Arc::new(move |ev| {
+            recorded_cb.lock().unwrap().push(ev);
+        });
+
+        // Each web turn takes 1200ms while per-turn timeout is 2s.
+        // Under 3 concurrent callers, total serialized wall time is ~3.6s (> 2s).
+        // Because the per-turn deadline starts ONLY after acquiring `request_lock`,
+        // all 3 callers must complete on `web/gemini-default` with zero fallback.
+        let web_provider = Arc::new(
+            WebAccountProvider::new(
+                WebProviderKind::GeminiWeb,
+                Arc::new(SlowMockWebTransport { delay_ms: 1_200 }),
+            )
+            .with_id_and_model("web/gemini-default", "web/gemini/4-hydrogen")
+            .with_timeout_secs(2)
+            .with_first_token_timeout_secs(2)
+            .with_chunk_idle_timeout_secs(2)
+            .with_queue_wait_timeout_secs(30),
+        );
+        let api_fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "gpt-oss:120b",
+            (0..3)
+                .map(|_| {
+                    Ok(NormalizedChatResponse {
+                        content: "unexpected-fallback".into(),
+                        tool_calls: Vec::new(),
+                        usage: Default::default(),
+                        finish_reason: Some("stop".into()),
+                        model: "gpt-oss:120b".into(),
+                    })
+                })
+                .collect(),
+        );
+
+        let gw = Arc::new(
+            LlmGateway::builder()
+                .add_backend(web_provider, None)
+                .add_backend(api_fallback, None)
+                .primary_route("web/gemini-default")
+                .fallback_routes(vec!["ollama-fallback".into()])
+                .circuit_breaker(2, Duration::from_secs(90))
+                .on_fallback(fallback_cb)
+                .build()
+                .unwrap(),
+        );
+
+        let call = |label: &'static str| {
+            let gw = Arc::clone(&gw);
+            async move {
+                gw.chat_gateway(
+                    ChatRequest {
+                        messages: vec![Message::user(label)],
+                        tools: Vec::new(),
+                    },
+                    GatewayRequestOptions::default(),
+                )
+                .await
+            }
+        };
+
+        let (r1, r2, r3) = tokio::join!(call("worker-1"), call("worker-2"), call("worker-3"));
+        for (idx, res) in [r1, r2, r3].into_iter().enumerate() {
+            let resp = res.unwrap_or_else(|e| panic!("caller {} failed: {e}", idx + 1));
+            assert_eq!(resp.provider_id, "web/gemini-default");
+            assert!(!resp.fallback_used, "caller {} unexpectedly fell back", idx + 1);
+            assert_eq!(resp.attempts, 1);
+        }
+        assert!(
+            !gw.is_route_circuit_open("web/gemini-default"),
+            "web primary circuit breaker must remain closed"
+        );
+        assert!(
+            recorded_fallbacks.lock().unwrap().is_empty(),
+            "zero fallback events expected"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_scoped_fallback_events_and_served_routes_do_not_cross_contaminate() {
+        let recorded = Arc::new(Mutex::new(Vec::<GatewayFallbackEvent>::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let fallback_cb: FallbackEventCallback = Arc::new(move |ev| {
+            recorded_cb.lock().unwrap().push(ev);
+        });
+
+        struct JobConditionalBackend;
+
+        #[async_trait]
+        impl GatewayBackend for JobConditionalBackend {
+            fn id(&self) -> &str {
+                "web/gemini-default"
+            }
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::WebAccount
+            }
+            fn model_name(&self) -> &str {
+                "web/gemini/4-hydrogen"
+            }
+            async fn chat_normalized(
+                &self,
+                req: ChatRequest,
+                _opts: &GatewayRequestOptions,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                let text = req.messages.last().map(|m| m.content.as_str()).unwrap_or("");
+                if text.contains("fail-job-a") {
+                    Err(GatewayError::Timeout {
+                        provider: "web/gemini-default".into(),
+                        timeout_secs: 20,
+                    })
+                } else {
+                    Ok(NormalizedChatResponse {
+                        content: "primary-ok".into(),
+                        tool_calls: Vec::new(),
+                        usage: Default::default(),
+                        finish_reason: Some("stop".into()),
+                        model: "web/gemini/4-hydrogen".into(),
+                    })
+                }
+            }
+            async fn chat_stream_normalized(
+                &self,
+                req: ChatRequest,
+                opts: &GatewayRequestOptions,
+                _on_event: Option<StreamEventCallback>,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                self.chat_normalized(req, opts).await
+            }
+        }
+
+        let api_fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "gpt-oss:120b",
+            vec![Ok(NormalizedChatResponse {
+                content: "fallback-ok".into(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                finish_reason: Some("stop".into()),
+                model: "gpt-oss:120b".into(),
+            })],
+        );
+
+        let gw = Arc::new(
+            LlmGateway::builder()
+                .add_backend(Arc::new(JobConditionalBackend), None)
+                .add_backend(api_fallback, None)
+                .primary_route("web/gemini-default")
+                .fallback_routes(vec!["ollama-fallback".into()])
+                .circuit_breaker(5, Duration::from_secs(90))
+                .on_fallback(fallback_cb)
+                .build()
+                .unwrap(),
+        );
+
+        let gw_a = Arc::clone(&gw);
+        let gw_b = Arc::clone(&gw);
+        let (ra, rb) = tokio::join!(
+            scope_job_id("job-a", async move {
+                gw_a.chat_gateway(
+                    ChatRequest {
+                        messages: vec![Message::user("fail-job-a")],
+                        tools: Vec::new(),
+                    },
+                    GatewayRequestOptions::default(),
+                )
+                .await
+            }),
+            scope_job_id("job-b", async move {
+                gw_b.chat_gateway(
+                    ChatRequest {
+                        messages: vec![Message::user("ok-job-b")],
+                        tools: Vec::new(),
+                    },
+                    GatewayRequestOptions::default(),
+                )
+                .await
+            }),
+        );
+        assert_eq!(ra.unwrap().provider_id, "ollama-fallback");
+        assert_eq!(rb.unwrap().provider_id, "web/gemini-default");
+
+        let served_a = gw
+            .last_served_route_for_job("job-a")
+            .expect("served route for job-a");
+        assert_eq!(served_a.job_id.as_deref(), Some("job-a"));
+        assert_eq!(served_a.route_id, "ollama-fallback");
+        assert!(served_a.fallback_used);
+
+        let served_b = gw
+            .last_served_route_for_job("job-b")
+            .expect("served route for job-b");
+        assert_eq!(served_b.job_id.as_deref(), Some("job-b"));
+        assert_eq!(served_b.route_id, "web/gemini-default");
+        assert!(!served_b.fallback_used);
+
+        let events = recorded.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].job_id.as_deref(), Some("job-a"));
+        assert_eq!(events[0].to_route_id, "ollama-fallback");
     }
 }

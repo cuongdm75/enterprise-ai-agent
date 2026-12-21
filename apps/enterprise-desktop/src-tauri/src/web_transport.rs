@@ -24,8 +24,25 @@ pub const WEB_BRIDGE_JS: &str = include_str!("../assets/web_bridge.js");
 
 pub const WEB_PROVIDER_STATUS_CHANGED_EVENT: &str = "web-provider-status-changed";
 pub const WEB_PROVIDER_ATTENTION_NEEDED_EVENT: &str = "web-provider-attention-needed";
+/// Maximum seconds to wait for a hidden WebView page/bridge readiness handshake.
+/// Warm persistent WebViews return immediately (0ms); cold starts typically settle in 2-8s.
+/// Capping at 20s prevents burning the full 120s LLM generation budget when a tab is stuck.
+pub const WEB_READY_TIMEOUT_MIN_SECS: u64 = 5;
+pub const WEB_READY_TIMEOUT_MAX_SECS: u64 = 20;
 
 pub type SharedWebTransport = Arc<TauriWebSessionTransport>;
+
+/// Inlined Tauri v2 plugin exposing ONLY `on_web_stream_chunk` and `on_web_bridge_event`
+/// to remote web-provider origins (`web-chatgpt`, `web-claude`, `web-gemini`) via
+/// `capabilities/web-providers.json` (`web-bridge:default`).
+pub fn web_bridge_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("web-bridge")
+        .invoke_handler(tauri::generate_handler![
+            on_web_stream_chunk,
+            on_web_bridge_event
+        ])
+        .build()
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WebAdaptersConfig {
@@ -435,6 +452,32 @@ impl TauriWebSessionTransport {
         }
     }
 
+    /// Pre-warms a single connected WebView window in the background when the user switches
+    /// active route or selects a model variant so the next prompt hits a warm tab (0ms startup).
+    pub async fn prewarm_provider(&self, kind: WebProviderKind) {
+        if self.read_account_info_async(kind).await.status != WebProviderStatus::Connected {
+            return;
+        }
+        if self
+            .app
+            .get_webview_window(window_label_for_provider(kind))
+            .is_some()
+        {
+            return;
+        }
+        let transport_clone = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = transport_clone.ensure_webview_window(kind, false, false) {
+                tracing::debug!(
+                    provider = kind.as_str(),
+                    error = %err,
+                    "on-demand WebView pre-warm failed"
+                );
+            }
+        })
+        .await;
+    }
+
     fn provider_sync(&self, provider: WebProviderKind) -> &Arc<ProviderSync> {
         &self.provider_syncs[provider_index(provider)]
     }
@@ -459,6 +502,10 @@ impl TauriWebSessionTransport {
 
     fn configured_ready_timeout(&self, provider: WebProviderKind) -> Duration {
         let cfg = self.runtime.config_snapshot();
+        Self::clamp_ready_timeout_secs(Self::resolve_route_timeout_secs(&cfg, provider))
+    }
+
+    fn resolve_route_timeout_secs(cfg: &agent_types::AppConfig, provider: WebProviderKind) -> u64 {
         let route_timeout = cfg
             .gateway
             .routes
@@ -471,10 +518,15 @@ impl TauriWebSessionTransport {
             })
             .and_then(|r| r.timeout_secs)
             .filter(|&secs| secs > 0);
-        let secs = route_timeout
+        route_timeout
             .or_else(|| (cfg.llm.timeout_secs > 0).then_some(cfg.llm.timeout_secs))
-            .unwrap_or(60);
-        Duration::from_secs(secs)
+            .unwrap_or(WEB_READY_TIMEOUT_MAX_SECS)
+    }
+
+    fn clamp_ready_timeout_secs(route_timeout_secs: u64) -> Duration {
+        Duration::from_secs(
+            route_timeout_secs.clamp(WEB_READY_TIMEOUT_MIN_SECS, WEB_READY_TIMEOUT_MAX_SECS),
+        )
     }
 
     async fn wait_until_ready(
@@ -487,7 +539,8 @@ impl TauriWebSessionTransport {
             return Ok(());
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
         let label = window_label_for_provider(provider);
         let mut nudge_count = 0u32;
 
@@ -496,6 +549,12 @@ impl TauriWebSessionTransport {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if sync.ready.load(Ordering::Acquire) {
+                tracing::info!(
+                    provider = provider.as_str(),
+                    ready_wait_ms = started.elapsed().as_millis() as u64,
+                    nudges = nudge_count,
+                    "web provider WebView ready"
+                );
                 return Ok(());
             }
             let status = self.read_account_info_async(provider).await.status;
@@ -527,17 +586,28 @@ impl TauriWebSessionTransport {
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                let current_url = win
+                    .url()
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| "unknown".to_string());
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    timeout_secs = timeout.as_secs(),
+                    current_url = %current_url,
+                    "web provider WebView readiness timed out"
+                );
                 return Err(format!(
-                    "WebView {} chưa sẵn sàng sau {}s (chưa nhận được tín hiệu ready từ bridge).",
+                    "WebView {} chưa sẵn sàng sau {}s (URL hiện tại: {current_url}; chưa nhận tín hiệu ready từ bridge).",
                     provider.display_label(),
                     timeout.as_secs()
                 ));
             }
             let backoff_ms = match nudge_count {
-                0 => 200,
-                1 => 400,
-                2 => 800,
-                _ => 1_500,
+                0 => 100,
+                1 => 200,
+                2 => 400,
+                3 => 800,
+                _ => 1_000,
             };
             let step = remaining.min(Duration::from_millis(backoff_ms));
             nudge_count = nudge_count.saturating_add(1);
@@ -545,14 +615,30 @@ impl TauriWebSessionTransport {
             match tokio::time::timeout(step, notified).await {
                 Ok(()) => {
                     if sync.ready.load(Ordering::Acquire) {
+                        tracing::info!(
+                            provider = provider.as_str(),
+                            ready_wait_ms = started.elapsed().as_millis() as u64,
+                            nudges = nudge_count,
+                            "web provider WebView ready"
+                        );
                         return Ok(());
                     }
                     // Woken by an auth/unready state transition — re-check immediately on next loop iteration.
                 }
                 Err(_) => {
                     if tokio::time::Instant::now() >= deadline {
+                        let current_url = win
+                            .url()
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|_| "unknown".to_string());
+                        tracing::warn!(
+                            provider = provider.as_str(),
+                            timeout_secs = timeout.as_secs(),
+                            current_url = %current_url,
+                            "web provider WebView readiness timed out"
+                        );
                         return Err(format!(
-                            "WebView {} chưa sẵn sàng sau {}s (chưa nhận được tín hiệu ready từ bridge).",
+                            "WebView {} chưa sẵn sàng sau {}s (URL hiện tại: {current_url}; chưa nhận tín hiệu ready từ bridge).",
                             provider.display_label(),
                             timeout.as_secs()
                         ));
@@ -989,6 +1075,14 @@ impl TauriWebSessionTransport {
                     .any(|p| url_str.starts_with(p));
                 if on_ready && !on_login {
                     self.set_provider_ready(provider, true);
+                let reset_count = self.runtime.reset_web_route_circuit(provider.as_str());
+                if reset_count > 0 {
+                    tracing::info!(
+                        provider = provider.as_str(),
+                        reset_count,
+                        "reset gateway circuit breaker after web provider became ready"
+                    );
+                }
                 }
             }
             let _ = win.hide();
@@ -1108,6 +1202,8 @@ impl TauriWebSessionTransport {
                 "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.selectModel === 'function') {{ window.__EAA_BRIDGE__.selectModel({target_json}); }}"
             ));
             let _ = tokio::time::timeout(Duration::from_millis(1_500), notified).await;
+        } else {
+            self.prewarm_provider(provider).await;
         }
 
         let dto = self.build_account_dto(self.read_account_info_async(provider).await);
@@ -1281,6 +1377,14 @@ impl TauriWebSessionTransport {
                     }
                 }
                 self.set_provider_ready(provider, true);
+                let reset_count = self.runtime.reset_web_route_circuit(provider.as_str());
+                if reset_count > 0 {
+                    tracing::info!(
+                        provider = provider.as_str(),
+                        reset_count,
+                        "reset gateway circuit breaker after web provider became ready"
+                    );
+                }
             }
             "attention_needed" | "login_required" => {
                 let err_detail = detail.clone().unwrap_or_else(|| {
@@ -1410,19 +1514,24 @@ impl WebSessionTransport for TauriWebSessionTransport {
             });
         }
 
-        // Guard single-in-flight per provider tab cleanly across transport callers.
+        // Guard single-in-flight per provider tab cleanly across transport callers using
+        // the dedicated queue-wait timeout so queued turns never starve behind an active turn.
         let sem = Arc::clone(&self.provider_sync(provider).tab_sem);
-        let permit = tokio::time::timeout(Duration::from_secs(120), sem.acquire_owned())
-            .await
-            .map_err(|_| GatewayError::Timeout {
-                provider: provider.as_str().to_string(),
-                timeout_secs: 120,
-            })?
-            .map_err(|_| GatewayError::Api {
-                provider: provider.as_str().to_string(),
-                status: 500,
-                body: "WebView tab semaphore closed".to_string(),
-            })?;
+        let queue_timeout_secs = llm_gateway::DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS;
+        let permit = tokio::time::timeout(
+            Duration::from_secs(queue_timeout_secs),
+            sem.acquire_owned(),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            provider: provider.as_str().to_string(),
+            timeout_secs: queue_timeout_secs,
+        })?
+        .map_err(|_| GatewayError::Api {
+            provider: provider.as_str().to_string(),
+            status: 500,
+            body: "WebView tab semaphore closed".to_string(),
+        })?;
 
         let label = window_label_for_provider(provider);
         let win = if let Some(existing) = self.app.get_webview_window(label) {
@@ -1531,7 +1640,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
         let model_json = serde_json::to_string(&effective_variant)
             .unwrap_or_else(|_| "null".to_string());
         let eval_script = format!(
-            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}, {model_json}); }} else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{ window.__TAURI_INTERNALS__.invoke('on_web_stream_chunk', {{ requestId: {req_json}, delta: '', isDone: true, error: 'BRIDGE_NOT_READY' }}); }}"
+            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}, {model_json}); }} else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{ window.__TAURI_INTERNALS__.invoke('plugin:web-bridge|on_web_stream_chunk', {{ requestId: {req_json}, delta: '', isDone: true, error: 'BRIDGE_NOT_READY' }}); }}"
         );
 
         if let Err(err) = win.eval(&eval_script) {
@@ -1743,5 +1852,69 @@ mod tests {
         assert!(!cfg.providers["gemini_web"].supports_file_upload);
         assert!(cfg.providers["chatgpt_web"].supports_file_upload);
         assert!(cfg.providers["claude_web"].supports_file_upload);
+    }
+
+    #[test]
+    fn ready_timeout_is_clamped_to_sane_bounds_instead_of_full_generation_timeout() {
+        assert_eq!(
+            TauriWebSessionTransport::clamp_ready_timeout_secs(120),
+            Duration::from_secs(WEB_READY_TIMEOUT_MAX_SECS)
+        );
+        assert_eq!(
+            TauriWebSessionTransport::clamp_ready_timeout_secs(180),
+            Duration::from_secs(WEB_READY_TIMEOUT_MAX_SECS)
+        );
+        assert_eq!(
+            TauriWebSessionTransport::clamp_ready_timeout_secs(12),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            TauriWebSessionTransport::clamp_ready_timeout_secs(1),
+            Duration::from_secs(WEB_READY_TIMEOUT_MIN_SECS)
+        );
+    }
+
+    #[test]
+    fn web_bridge_js_uses_inlined_plugin_commands_and_intercepts_xhr_and_fetch() {
+        assert!(
+            WEB_BRIDGE_JS.contains("plugin:web-bridge|on_web_stream_chunk"),
+            "web_bridge.js must invoke plugin:web-bridge|on_web_stream_chunk for Tauri v2 remote ACL"
+        );
+        assert!(
+            WEB_BRIDGE_JS.contains("plugin:web-bridge|on_web_bridge_event"),
+            "web_bridge.js must invoke plugin:web-bridge|on_web_bridge_event for Tauri v2 remote ACL"
+        );
+        assert!(
+            WEB_BRIDGE_JS.contains("window.XMLHttpRequest.prototype.send"),
+            "web_bridge.js must intercept XMLHttpRequest for Gemini StreamGenerate"
+        );
+        assert!(
+            WEB_BRIDGE_JS.contains("window.fetch = function"),
+            "web_bridge.js must intercept window.fetch for ChatGPT/Claude/Gemini fetch streams"
+        );
+    }
+
+    #[test]
+    fn web_providers_capability_grants_web_bridge_plugin_to_remote_origins() {
+        let cap_raw = include_str!("../capabilities/web-providers.json");
+        let cap: serde_json::Value =
+            serde_json::from_str(cap_raw).expect("web-providers.json must be valid JSON");
+        let perms: Vec<&str> = cap["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            perms.contains(&"web-bridge:default"),
+            "web-providers.json must grant web-bridge:default so remote origins pass Tauri v2 ACL"
+        );
+        let windows: Vec<&str> = cap["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(windows, vec!["web-chatgpt", "web-claude", "web-gemini"]);
     }
 }

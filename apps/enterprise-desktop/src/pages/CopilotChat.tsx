@@ -28,6 +28,7 @@ import {
   SyncToolsReport,
   TaskCheckpointDto,
   TaskCheckpointRecord,
+  LlmRouteFallbackEvent,
   ToolsIndexUpdatedEvent,
   WebAccountInfo,
   WebProviderAttentionEvent,
@@ -391,6 +392,7 @@ export default function CopilotChat({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [webAccounts, setWebAccounts] = useState<WebAccountInfo[]>(DEFAULT_WEB_ACCOUNTS);
   const [webAttentionAlerts, setWebAttentionAlerts] = useState<WebProviderAttentionEvent[]>([]);
+  const [routeFallbackAlert, setRouteFallbackAlert] = useState<LlmRouteFallbackEvent | null>(null);
   const [openingWebProvider, setOpeningWebProvider] = useState<WebProviderId | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [input, setInput] = useState("");
@@ -734,6 +736,19 @@ export default function CopilotChat({
       },
     );
 
+    const unlistenRouteFallbackPromise = listen<LlmRouteFallbackEvent>(
+      "llm-route-fallback",
+      (ev) => {
+        const payload = ev.payload;
+        if (!payload?.toModel) return;
+        const curId = activeConvRef.current;
+        if (curId && payload.jobId && payload.jobId !== curId) {
+          return;
+        }
+        setRouteFallbackAlert(payload);
+      },
+    );
+
     const unlistenKbUpdatedPromise = listen("kb-indexing-updated", () => {
       api
         .kbListWorkspaces()
@@ -1008,6 +1023,19 @@ export default function CopilotChat({
           void loadSession(payload.jobId);
           break;
         }
+        case "routeFallback": {
+          setRouteFallbackAlert({
+            fromRouteId: payload.fromRouteId,
+            fromModel: payload.fromModel,
+            toRouteId: payload.toRouteId,
+            toModel: payload.toModel,
+            reason: payload.reason,
+            circuitOpened: payload.circuitOpened,
+            latencyMs: payload.latencyMs,
+            timestamp: payload.timestamp,
+          });
+          break;
+        }
         case "statusChanged": {
           if (payload.status === "failed" && payload.error) {
             setStreamError(payload.error);
@@ -1061,6 +1089,7 @@ export default function CopilotChat({
       void unlistenStreamPromise.then((u) => u());
       void unlistenResearchProgressPromise.then((u) => u());
       void unlistenKbUpdatedPromise.then((u) => u());
+      void unlistenRouteFallbackPromise.then((u) => u());
       void unlistenWebStatusPromise.then((u) => u());
       void unlistenWebAttentionPromise.then((u) => u());
     };
@@ -2541,6 +2570,37 @@ export default function CopilotChat({
                 {retrying ? "Đang thử lại..." : "↻ Thử lại (Retry)"}
               </button>
             )}
+          </div>
+        )}
+
+        {routeFallbackAlert && (
+          <div className="web-attention-banner-stack">
+            <div className="web-attention-banner" role="status">
+              <div className="web-attention-banner-body">
+                <strong>
+                  ⚠ Đã tự động chuyển dự phòng: {routeFallbackAlert.fromModel} →{" "}
+                  {routeFallbackAlert.toModel}
+                </strong>
+                <div className="web-attention-banner-msg">
+                  Lý do: {routeFallbackAlert.reason}
+                  {routeFallbackAlert.latencyMs > 0
+                    ? ` (sau ${(routeFallbackAlert.latencyMs / 1000).toFixed(1)}s)`
+                    : ""}
+                  {routeFallbackAlert.circuitOpened
+                    ? " · Circuit breaker tạm mở để tránh chờ lặp lại."
+                    : ""}
+                </div>
+              </div>
+              <div className="web-attention-banner-actions">
+                <button
+                  type="button"
+                  onClick={() => setRouteFallbackAlert(null)}
+                  style={{ fontSize: 12, padding: "4px 8px" }}
+                >
+                  Đóng
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

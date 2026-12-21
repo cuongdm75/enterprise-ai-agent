@@ -271,6 +271,39 @@ pub enum StreamEvent {
 
 pub type StreamEventCallback = Arc<dyn Fn(StreamEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayFallbackEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub from_route_id: String,
+    pub from_provider_kind: ProviderKind,
+    pub from_model: String,
+    pub to_route_id: String,
+    pub to_provider_kind: ProviderKind,
+    pub to_model: String,
+    pub reason: String,
+    pub circuit_opened: bool,
+    pub latency_ms: u64,
+    pub timestamp: String,
+}
+
+pub type FallbackEventCallback = Arc<dyn Fn(GatewayFallbackEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServedRouteInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub route_id: String,
+    pub provider_kind: ProviderKind,
+    pub model: String,
+    pub fallback_used: bool,
+    pub fallback_reason: Option<String>,
+    pub latency_ms: u64,
+    pub timestamp: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizedChatResponse {
     pub content: String,

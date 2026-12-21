@@ -2581,6 +2581,36 @@
           "type": "string",
           "const": "opener:deny-reveal-item-in-dir",
           "markdownDescription": "Denies the reveal_item_in_dir command without any pre-configured scope."
+        },
+        {
+          "description": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-on-web-stream-chunk`\n- `allow-on-web-bridge-event`",
+          "type": "string",
+          "const": "web-bridge:default",
+          "markdownDescription": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-on-web-stream-chunk`\n- `allow-on-web-bridge-event`"
+        },
+        {
+          "description": "Enables the on_web_bridge_event command without any pre-configured scope.",
+          "type": "string",
+          "const": "web-bridge:allow-on-web-bridge-event",
+          "markdownDescription": "Enables the on_web_bridge_event command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the on_web_stream_chunk command without any pre-configured scope.",
+          "type": "string",
+          "const": "web-bridge:allow-on-web-stream-chunk",
+          "markdownDescription": "Enables the on_web_stream_chunk command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the on_web_bridge_event command without any pre-configured scope.",
+          "type": "string",
+          "const": "web-bridge:deny-on-web-bridge-event",
+          "markdownDescription": "Denies the on_web_bridge_event command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the on_web_stream_chunk command without any pre-configured scope.",
+          "type": "string",
+          "const": "web-bridge:deny-on-web-stream-chunk",
+          "markdownDescription": "Denies the on_web_stream_chunk command without any pre-configured scope."
         }
       ]
     },

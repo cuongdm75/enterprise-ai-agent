@@ -125,7 +125,8 @@ impl ModelPool {
     pub fn vision_provider(&self) -> Option<Arc<dyn LlmProvider>> {
         self.entries
             .iter()
-            .find(|e| e.profile.supports_vision || e.profile.role.eq_ignore_ascii_case("vision"))
+            .find(|e| e.profile.role.eq_ignore_ascii_case("vision"))
+            .or_else(|| self.entries.iter().find(|e| e.profile.supports_vision))
             .map(|e| Arc::clone(&e.provider))
     }
 
@@ -151,7 +152,19 @@ impl ModelPool {
             return None;
         }
 
-        // (1) Exact profile.id
+        // (1) Exact match against default_provider model name (keeps stateful web sessions intact)
+        if self
+            .default_provider
+            .model_name()
+            .eq_ignore_ascii_case(trimmed)
+        {
+            return Some((
+                self.default_provider.model_name().to_string(),
+                Arc::clone(&self.default_provider),
+            ));
+        }
+
+        // (2) Exact profile.id
         if let Some(entry) = self
             .entries
             .iter()

@@ -337,6 +337,20 @@ export interface WebProviderAttentionEvent {
   message: string;
 }
 
+export interface LlmRouteFallbackEvent {
+  jobId?: string | null;
+  fromRouteId: string;
+  fromProviderKind?: string;
+  fromModel: string;
+  toRouteId: string;
+  toProviderKind?: string;
+  toModel: string;
+  reason: string;
+  circuitOpened: boolean;
+  latencyMs: number;
+  timestamp: string;
+}
+
 export interface SetupStateDto {
   completed: boolean;
   roles: RoleId[];
@@ -816,6 +830,18 @@ export type AgentStreamEvent =
       humanReadableSummary: string;
       proposedTags: string[];
       confidence: number;
+      timestamp: string;
+    }
+  | {
+      kind: "routeFallback";
+      jobId: string;
+      fromRouteId: string;
+      fromModel: string;
+      toRouteId: string;
+      toModel: string;
+      reason: string;
+      circuitOpened: boolean;
+      latencyMs: number;
       timestamp: string;
     };
 
