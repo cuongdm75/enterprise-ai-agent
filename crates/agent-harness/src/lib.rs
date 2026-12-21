@@ -3,6 +3,7 @@ pub mod builtin;
 pub mod context;
 pub mod doc_tools;
 pub mod domain_verifier;
+pub mod evaluator;
 pub mod friction;
 pub mod guard;
 pub mod handoff;

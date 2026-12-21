@@ -23,6 +23,10 @@ use uuid::Uuid;
 use tracing::warn;
 
 use crate::context::{self, ContextManager};
+use crate::evaluator;
+pub use crate::evaluator::{
+    EvaluationOutcome, EvaluationStatus, RequirementCheck, ReworkDirective, ScoreBand,
+};
 use crate::loop_detector::{LoopAction, LoopDetector};
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::skills::{
@@ -54,25 +58,6 @@ pub struct CreateSwarmRequest {
     pub max_rework_rounds: u32,
     pub skill_hints: Vec<String>,
     pub auto_apply_skill_improvements: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReworkDirective {
-    pub agent_key: String,
-    pub feedback: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvaluationOutcome {
-    pub approved: bool,
-    pub score: i64,
-    pub summary: String,
-    #[serde(default)]
-    pub findings: Vec<String>,
-    #[serde(default)]
-    pub rework_targets: Vec<ReworkDirective>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +852,7 @@ impl SwarmOrchestrator {
                 .evaluate_swarm(
                     &run,
                     &job.workspace,
+                    job.input_path.as_deref(),
                     &plan,
                     &selected_skill_docs,
                     &workers_now,
@@ -874,26 +860,44 @@ impl SwarmOrchestrator {
                 .await?;
 
             self.sync_run_tokens(&mut run)?;
-            final_approved = outcome.approved;
-            run.evaluation_score = Some(outcome.score);
+            final_approved = outcome.approved && outcome.status != EvaluationStatus::ParseFailed;
+            run.evaluation_score = if outcome.status == EvaluationStatus::ParseFailed {
+                None
+            } else {
+                Some(outcome.score)
+            };
             run.evaluation_summary = Some(outcome.summary.clone());
             self.storage.update_swarm_run(&run)?;
 
-            self.storage.append_swarm_message(
-                swarm_id,
-                "evaluator",
-                "orchestrator",
-                SwarmMessageKind::Evaluation,
-                &format!(
-                    "Điểm: {}/100 ({}). {}",
+            let eval_msg_text = if outcome.status == EvaluationStatus::ParseFailed {
+                format!(
+                    "Điểm: Không xác định (Thất bại kiểm định). {}",
+                    outcome.summary
+                )
+            } else {
+                let band_label = outcome
+                    .score_band
+                    .unwrap_or_else(|| ScoreBand::from_score(outcome.score, false))
+                    .as_str();
+                format!(
+                    "Điểm: {}/100 ({}, {}). {}",
                     outcome.score,
                     if outcome.approved {
                         "Đạt yêu cầu"
                     } else {
                         "Cần chỉnh sửa"
                     },
+                    band_label,
                     outcome.summary
-                ),
+                )
+            };
+
+            self.storage.append_swarm_message(
+                swarm_id,
+                "evaluator",
+                "orchestrator",
+                SwarmMessageKind::Evaluation,
+                &eval_msg_text,
                 Some(&serde_json::to_value(&outcome)?),
             )?;
 
@@ -1386,6 +1390,7 @@ impl SwarmOrchestrator {
         &self,
         run: &SwarmRun,
         workspace: &str,
+        input_path: Option<&str>,
         plan: &SwarmPlan,
         active_skills: &[SkillDocument],
         workers: &[SwarmAgentNode],
@@ -1413,6 +1418,11 @@ impl SwarmOrchestrator {
                         feedback: "Hãy bổ sung bảng đối soát số liệu chi tiết, kiểm tra lại tổng hợp và ghi rõ giả định kiểm chứng."
                             .to_string(),
                     }],
+                    requirement_checks: Vec::new(),
+                    quoted_evidence: Vec::new(),
+                    applied_caps: Vec::new(),
+                    score_band: Some(ScoreBand::Partial),
+                    status: EvaluationStatus::Evaluated,
                 }
             } else if wants_rework {
                 EvaluationOutcome {
@@ -1425,6 +1435,11 @@ impl SwarmOrchestrator {
                             .to_string(),
                     ],
                     rework_targets: Vec::new(),
+                    requirement_checks: Vec::new(),
+                    quoted_evidence: Vec::new(),
+                    applied_caps: Vec::new(),
+                    score_band: Some(ScoreBand::Exemplary),
+                    status: EvaluationStatus::Evaluated,
                 }
             } else {
                 EvaluationOutcome {
@@ -1436,6 +1451,11 @@ impl SwarmOrchestrator {
                         "Tệp đầu ra trong workspace hợp lệ và có cấu trúc rõ ràng.".to_string(),
                     ],
                     rework_targets: Vec::new(),
+                    requirement_checks: Vec::new(),
+                    quoted_evidence: Vec::new(),
+                    applied_caps: Vec::new(),
+                    score_band: Some(ScoreBand::Exemplary),
+                    status: EvaluationStatus::Evaluated,
                 }
             };
             self.persist_system_tokens(&run.id, "evaluator", 80, 40)?;
@@ -1457,10 +1477,14 @@ impl SwarmOrchestrator {
             }
         }
         let verify_issues = verify_files(&files_to_verify);
-        let verify_issue_lines: Vec<String> = verify_issues
-            .iter()
-            .map(|i| format!("{}: {}", i.file_path, i.message))
-            .collect();
+        let evidence = evaluator::inspect_workspace_evidence(
+            &run.user_prompt,
+            workspace,
+            input_path,
+            plan,
+            workers,
+            &verify_issues,
+        );
 
         let used_servers = collect_used_servers(Some(plan), workers, &self.app_config);
         let mcp_used: Vec<String> = used_servers
@@ -1473,81 +1497,17 @@ impl SwarmOrchestrator {
         let ecosystem = app_guides::build_active_ecosystem_overview(&used_servers);
         let playbooks = app_guides::build_app_playbooks(&used_servers, &[], compact_pdf);
 
-        let selected_skill_names: Vec<&str> =
-            active_skills.iter().map(|s| s.id.as_str()).collect();
-        let worker_report: Vec<Value> = workers
-            .iter()
-            .map(|w| {
-                let capped_summary = w
-                    .output_summary
-                    .as_deref()
-                    .map(|s| context::truncate_for_prompt(s, 1500));
-                json!({
-                    "agentKey": w.agent_key,
-                    "name": w.name,
-                    "status": w.status.as_str(),
-                    "attempt": w.attempt,
-                    "outputSummary": capped_summary,
-                    "artifacts": w.artifacts,
-                    "error": w.error,
-                })
-            })
-            .collect();
-
-        let valid_agent_keys: Vec<&str> = workers.iter().map(|w| w.agent_key.as_str()).collect();
-        let valid_keys_display = if valid_agent_keys.is_empty() {
-            "none".to_string()
-        } else {
-            valid_agent_keys.join(", ")
-        };
-        let example_key = valid_agent_keys.first().copied().unwrap_or("worker-1");
-        let mut sys = format!(
-            "You are the Swarm Quality Evaluator. Inspect the user prompt, plan, active skills, deterministic file verification results, worker outputs, and workspace files.\n\
-            Reject (approved: false) if any worker failed, if deterministic verification reported issues, or if expected deliverables are missing or broken.\n\
-            Valid subagent `agentKey` values in this swarm: [{valid_keys_display}]. ONLY use exact `agentKey` values from this list in `reworkTargets` — NEVER invent new agent keys.\n\
-            Respond ONLY with JSON matching:\n\
-            {{\n\
-              \"approved\": true/false,\n\
-              \"score\": 0-100,\n\
-              \"summary\": \"concise evaluation\",\n\
-              \"findings\": [\"finding 1\"],\n\
-              \"reworkTargets\": [{{\"agentKey\": \"{example_key}\", \"feedback\": \"concrete fix\"}}]\n\
-            }}\n\n\
-            ## ArtCraft / Craft Ecosystem\n{ecosystem}\n\n\
-            ## App Playbooks\n{playbooks}"
-        );
-        if !server_instrs.is_empty() {
-            sys.push_str("\n\n<server_instructions>\n");
-            for (srv, instr) in &server_instrs {
-                sys.push_str(&format!("- `{srv}`: {instr}\n"));
-            }
-            sys.push_str("</server_instructions>");
-        }
-        crate::refresh_user_rules_block(&mut sys, &self.user_rules, &used_servers);
-        crate::refresh_active_skills_block(&mut sys, active_skills);
-
-        let user_msg = format!(
-            "User prompt: {}\nGoal: {}\nRework round: {}/{}\n\nDeterministic File Verification Issues:\n{}\n\nActive Skill IDs: {}\n\nWorker Outputs:\n{}\n\nWorkspace Files:\n{}",
-            run.user_prompt,
-            plan.goal,
-            run.rework_round,
-            run.max_rework_rounds,
-            if verify_issue_lines.is_empty() {
-                "None".to_string()
-            } else {
-                verify_issue_lines.join("\n")
-            },
-            if selected_skill_names.is_empty() {
-                "None".to_string()
-            } else {
-                selected_skill_names.join(", ")
-            },
-            serde_json::to_string_pretty(&worker_report)?,
-            if ws_files.is_empty() {
-                "None".to_string()
-            } else {
-                ws_files.join("\n")
-            }
+        let (sys, user_msg) = evaluator::build_evaluator_prompts(
+            run,
+            plan,
+            active_skills,
+            workers,
+            &evidence,
+            &ecosystem,
+            &playbooks,
+            &server_instrs,
+            &self.user_rules,
+            &used_servers,
         );
 
         self.check_run_token_budget(&run.id)?;
@@ -1567,109 +1527,26 @@ impl SwarmOrchestrator {
         let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "evaluator", tok_in, tok_out)?;
 
-        let parsed = extract_json_object(&resp.content)
-            .and_then(|json_str| serde_json::from_str::<EvaluationOutcome>(json_str).ok());
-
-        let mut outcome = match parsed {
-            Some(mut ev) => {
-                ev.score = ev.score.clamp(0, 100);
-                ev
-            }
+        let mut outcome = match evaluator::parse_evaluation_response(&resp.content) {
+            Some(ev) => evaluator::enforce_rubric_and_caps(ev, &evidence, workers),
             None => {
-                warn!(swarm_id = %run.id, "Evaluator LLM output was not valid EvaluationOutcome JSON; using deterministic fallback");
+                warn!(
+                    swarm_id = %run.id,
+                    "Evaluator LLM output was not valid EvaluationOutcome JSON; treating evaluation as failed/unknown (no fallback high score)"
+                );
                 let _ = append_trace(
                     &self.paths.traces_dir,
                     &run.job_id,
                     "llm_json_fallback",
-                    json!({ "agent": "evaluator", "phase": "evaluate_swarm" }),
+                    json!({
+                        "agent": "evaluator",
+                        "phase": "evaluate_swarm",
+                        "reason": "parse_failed"
+                    }),
                 );
-                let failed: Vec<&SwarmAgentNode> = workers
-                    .iter()
-                    .filter(|w| w.status == SwarmAgentStatus::Failed)
-                    .collect();
-                if failed.is_empty() && verify_issue_lines.is_empty() {
-                    EvaluationOutcome {
-                        approved: true,
-                        score: 85,
-                        summary: "Đầu ra các subagent hoàn tất và đáp ứng yêu cầu.".to_string(),
-                        findings: Vec::new(),
-                        rework_targets: Vec::new(),
-                    }
-                } else {
-                    let mut findings: Vec<String> = failed
-                        .iter()
-                        .map(|w| format!("{} failed: {:?}", w.agent_key, w.error))
-                        .collect();
-                    findings.extend(verify_issue_lines.iter().cloned());
-                    let targets: Vec<ReworkDirective> = if !failed.is_empty() {
-                        failed
-                            .into_iter()
-                            .map(|w| ReworkDirective {
-                                agent_key: w.agent_key.clone(),
-                                feedback: "Khắc phục lỗi thực thi và tạo đầy đủ tệp đầu ra."
-                                    .to_string(),
-                            })
-                            .collect()
-                    } else {
-                        workers
-                            .iter()
-                            .filter(|w| w.status != SwarmAgentStatus::Skipped)
-                            .map(|w| ReworkDirective {
-                                agent_key: w.agent_key.clone(),
-                                feedback: format!(
-                                    "Khắc phục lỗi kiểm chứng tệp: {}",
-                                    verify_issue_lines.join("; ")
-                                ),
-                            })
-                            .collect()
-                    };
-                    EvaluationOutcome {
-                        approved: false,
-                        score: 55,
-                        summary: "Phát hiện lỗi thực thi hoặc lỗi kiểm chứng tệp đầu ra."
-                            .to_string(),
-                        findings,
-                        rework_targets: targets,
-                    }
-                }
+                evaluator::build_parse_failure_outcome(&evidence, workers)
             }
         };
-
-        if !verify_issue_lines.is_empty() {
-            outcome.approved = false;
-            outcome.score = outcome.score.min(60);
-            for issue in &verify_issue_lines {
-                if !outcome.findings.contains(issue) {
-                    outcome.findings.push(issue.clone());
-                }
-            }
-            if outcome.rework_targets.is_empty() {
-                for w in workers.iter().filter(|w| {
-                    w.artifacts.iter().any(|a| {
-                        verify_issues.iter().any(|vi| vi.file_path == *a)
-                    })
-                }) {
-                    outcome.rework_targets.push(ReworkDirective {
-                        agent_key: w.agent_key.clone(),
-                        feedback: format!(
-                            "Sửa các lỗi kiểm chứng trên tệp đầu ra: {}",
-                            verify_issue_lines.join("; ")
-                        ),
-                    });
-                }
-                if outcome.rework_targets.is_empty()
-                    && let Some(first) = workers.first()
-                {
-                    outcome.rework_targets.push(ReworkDirective {
-                        agent_key: first.agent_key.clone(),
-                        feedback: format!(
-                            "Sửa các lỗi kiểm chứng trên tệp đầu ra: {}",
-                            verify_issue_lines.join("; ")
-                        ),
-                    });
-                }
-            }
-        }
 
         outcome.rework_targets = normalize_rework_targets(outcome.rework_targets, workers);
 
@@ -5072,16 +4949,18 @@ fn deterministic_skill_proposal(
             .iter()
             .any(|m| m.kind == SwarmMessageKind::Rework);
 
+    let score_display = run
+        .evaluation_score
+        .map(|s| format!("{s}/100"))
+        .unwrap_or_else(|| "Chưa xác định".to_string());
     let lesson_note = if had_rework {
         format!(
-            "- Luôn thực hiện đối soát số liệu, kiểm tra tổng hợp và ghi rõ giả định kiểm chứng ngay từ vòng đầu (rút kinh nghiệm từ {} vòng rework, điểm đánh giá cuối: {}/100).",
+            "- Luôn thực hiện đối soát số liệu, kiểm tra tổng hợp và ghi rõ giả định kiểm chứng ngay từ vòng đầu (rút kinh nghiệm từ {} vòng rework, điểm đánh giá cuối: {score_display}).",
             run.rework_round,
-            run.evaluation_score.unwrap_or(90)
         )
     } else {
         format!(
-            "- Đảm bảo kiểm tra đầy đủ tệp đầu ra trong workspace và đính kèm tóm tắt đối soát (điểm đánh giá: {}/100).",
-            run.evaluation_score.unwrap_or(92)
+            "- Đảm bảo kiểm tra đầy đủ tệp đầu ra trong workspace và đính kèm tóm tắt đối soát (điểm đánh giá: {score_display}).",
         )
     };
 
@@ -5215,18 +5094,20 @@ fn build_final_synthesis(
     proposals: &[SkillImprovementProposal],
     final_approved: bool,
 ) -> String {
-    let score = run.evaluation_score.unwrap_or(0);
+    let score_label = run
+        .evaluation_score
+        .map(|s| format!("{s}/100"))
+        .unwrap_or_else(|| "Không xác định (lỗi kiểm định)".to_string());
     let mut out = String::new();
-    if !final_approved || score < 60 {
+    if !final_approved || run.evaluation_score.is_none_or(|s| s < 60) {
         out.push_str(&format!(
-            "> ⚠️ **Cảnh báo chất lượng Swarm**: Nhiệm vụ chưa đạt tiêu chuẩn hoàn thiện (Điểm Evaluator: **{score}/100**, Đạt: **{}**). Vui lòng kiểm tra nhận xét Evaluator và lịch sử lỗi bên dưới.\n\n",
+            "> ⚠️ **Cảnh báo chất lượng Swarm**: Nhiệm vụ chưa đạt tiêu chuẩn hoàn thiện (Điểm Evaluator: **{score_label}**, Đạt: **{}**). Vui lòng kiểm tra nhận xét Evaluator và lịch sử lỗi bên dưới.\n\n",
             if final_approved { "Có" } else { "Chưa" }
         ));
     }
     out.push_str(&format!(
-        "## Tổng hợp kết quả Swarm\n- **Mục tiêu**: {}\n- **Điểm đánh giá**: {}/100 (Vòng rework: {})\n",
+        "## Tổng hợp kết quả Swarm\n- **Mục tiêu**: {}\n- **Điểm đánh giá**: {score_label} (Vòng rework: {})\n",
         run.goal,
-        score,
         run.rework_round
     ));
     if let Some(ref eval_sum) = run.evaluation_summary {

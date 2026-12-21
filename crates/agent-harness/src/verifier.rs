@@ -1,6 +1,8 @@
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+
+use zip::ZipArchive;
 
 use crate::domain_verifier::verify_domain_file;
 
@@ -8,6 +10,7 @@ const SPREADSHEET_ERRORS: &[&str] = &["#REF!", "#DIV/0!", "#VALUE!", "#NAME?"];
 const DOC_PLACEHOLDERS: &[&str] = &["[TODO]", "{{"];
 pub(crate) const MAX_OOXML_VERIFY_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_TEXT_VERIFY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_OOXML_XML_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct VerificationIssue {
@@ -354,12 +357,32 @@ pub(crate) fn validate_binary_office_or_pdf(
                     "OOXML `.{ext}` archive missing required part `{required_part}`"
                 )));
             }
-            // Inspect stored (uncompressed) XML parts for formula errors or unresolved placeholders
+            // Inspect both stored and deflated XML parts for formula errors or unresolved placeholders
+            let mut archive = ZipArchive::new(Cursor::new(bytes)).ok();
             for entry in &entries {
-                if entry.compression == 0
-                    && entry.name.ends_with(".xml")
-                    && let Some(xml_bytes) = extract_stored_zip_entry(bytes, entry)
-                    && let Ok(xml_str) = std::str::from_utf8(xml_bytes)
+                if !entry.name.to_ascii_lowercase().ends_with(".xml") {
+                    continue;
+                }
+                let owned_xml: Option<Vec<u8>> = if entry.compression == 0 {
+                    extract_stored_zip_entry(bytes, entry).map(|s| s.to_vec())
+                } else if let Some(ref mut zip) = archive
+                    && let Ok(zentry) = zip.by_name(&entry.name)
+                {
+                    let mut buf = Vec::new();
+                    if zentry
+                        .take(MAX_OOXML_XML_ENTRY_BYTES)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                    {
+                        Some(buf)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(xml_bytes) = owned_xml
+                    && let Ok(xml_str) = std::str::from_utf8(&xml_bytes)
                 {
                     if ext == "xlsx" {
                         for marker in SPREADSHEET_ERRORS {
@@ -676,5 +699,27 @@ mod tests {
         )
         .unwrap();
         assert!(verify_files(&[valid_table_md.to_string_lossy().to_string()]).is_empty());
+
+        // Deflated OOXML `.docx` containing unresolved placeholder `[TODO]` must be caught
+        let deflated_bad_docx = tmp.path().join("deflated_todo.docx");
+        {
+            use std::io::Write;
+            use zip::CompressionMethod;
+            use zip::write::SimpleFileOptions;
+            let f = File::create(&deflated_bad_docx).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            z.start_file("[Content_Types].xml", opts).unwrap();
+            z.write_all(b"<Types/>").unwrap();
+            z.start_file("word/document.xml", opts).unwrap();
+            z.write_all(b"<w:document><w:body><w:p><w:r><w:t>[TODO] fill report</w:t></w:r></w:p></w:body></w:document>").unwrap();
+            z.finish().unwrap();
+        }
+        let deflated_issues = verify_files(&[deflated_bad_docx.to_string_lossy().to_string()]);
+        assert!(
+            deflated_issues.iter().any(|i| i.message.contains("[TODO]")),
+            "expected deflated docx placeholder detection, got {:?}",
+            deflated_issues
+        );
     }
 }
