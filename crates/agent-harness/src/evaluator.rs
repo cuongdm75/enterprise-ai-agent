@@ -113,6 +113,10 @@ pub enum RequirementKind {
         extension: String,
         from_user_prompt: bool,
     },
+    ProseObjective {
+        agent_key: String,
+        text: String,
+    },
     ContentTopic {
         label: String,
         keywords: Vec<String>,
@@ -169,6 +173,8 @@ pub struct EvaluationEvidencePacket {
     pub artifacts: Vec<ArtifactInspection>,
     pub missing_deliverables: Vec<String>,
     pub template_only_deliverables: Vec<String>,
+    pub stale_downstream_deliverables: Vec<String>,
+    pub raw_markdown_pptx_issues: Vec<String>,
     pub unverified_claims: Vec<UnverifiedClaim>,
     pub verify_issue_lines: Vec<String>,
     pub topic_coverage_total: usize,
@@ -366,49 +372,71 @@ pub fn extract_prompt_requirements(
         );
     }
 
-    // 2. Explicit expected output filenames from planner tasks (excluding input files).
+    // 2. Explicit expected output filenames from planner tasks (excluding input files and prose-only descriptions).
     for task in &plan.tasks {
         for raw in &task.expected_outputs {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("inputs/") || lower.starts_with("inputs\\") {
-                continue;
-            }
-            let base = Path::new(trimmed)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(trimmed)
-                .to_string();
-            let base_lower = base.to_ascii_lowercase();
-            if input_basename_lower
-                .as_deref()
-                .is_some_and(|ib| ib == base_lower)
+            if trimmed.is_empty()
+                || matches!(trimmed, "..." | "…" | "none" | "None" | "N/A")
             {
                 continue;
             }
-            let ext = Path::new(&base)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if seen_files.insert(base_lower) {
-                let from_user_prompt = folded.contains(&base.to_ascii_lowercase());
+            let extracted_files = extract_expected_file_tokens(trimmed);
+            if extracted_files.is_empty() {
+                // Prose requirement (e.g. "Bảng Markdown dữ liệu thị trường..." or "Kết luận QA trong phản hồi cuối"):
+                // keep as a semantic checklist requirement for the judge, NEVER as a missing disk filename.
                 let id = format!("REQ-{}", reqs.len() + 1);
                 reqs.push(PromptRequirement {
                     id,
-                    kind: RequirementKind::ExpectedFile {
-                        filename: trimmed.to_string(),
-                        extension: ext,
-                        from_user_prompt,
+                    kind: RequirementKind::ProseObjective {
+                        agent_key: task.agent_key.clone(),
+                        text: trimmed.to_string(),
                     },
                     description: format!(
-                        "Expected deliverable `{trimmed}` (assigned to `{}`) exists on disk and is non-empty.",
+                        "Expected output from `{}`: {trimmed}",
                         task.agent_key
                     ),
                 });
+                continue;
+            }
+            for file_tok in extracted_files {
+                let lower = file_tok.to_ascii_lowercase();
+                if lower.starts_with("inputs/") || lower.starts_with("inputs\\") {
+                    continue;
+                }
+                let base = Path::new(&file_tok)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&file_tok)
+                    .to_string();
+                let base_lower = base.to_ascii_lowercase();
+                if input_basename_lower
+                    .as_deref()
+                    .is_some_and(|ib| ib == base_lower)
+                {
+                    continue;
+                }
+                let ext = Path::new(&base)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if seen_files.insert(base_lower) {
+                    let from_user_prompt = folded.contains(&base.to_ascii_lowercase());
+                    let id = format!("REQ-{}", reqs.len() + 1);
+                    reqs.push(PromptRequirement {
+                        id,
+                        kind: RequirementKind::ExpectedFile {
+                            filename: file_tok.clone(),
+                            extension: ext,
+                            from_user_prompt,
+                        },
+                        description: format!(
+                            "Expected deliverable `{file_tok}` (assigned to `{}`) exists on disk and is non-empty.",
+                            task.agent_key
+                        ),
+                    });
+                }
             }
         }
     }
@@ -522,6 +550,68 @@ pub fn extract_prompt_requirements(
     }
 
     reqs
+}
+
+const KNOWN_DELIVERABLE_EXTENSIONS: &[&str] = &[
+    "docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "pdf", "dwg", "dxf", "csv", "tsv", "md",
+    "txt", "json", "yaml", "yml", "toml", "xml", "svg", "html", "htm", "png", "jpg", "jpeg",
+    "srt", "zip",
+];
+
+/// Extracts concrete file/path tokens from a planner `expected_outputs` entry.
+/// - Clean filenames/paths/globs (e.g. `report.docx`, `outputs/qto.xlsx`, `dwg_outputs/*.dwg`) are returned as-is.
+/// - Filenames embedded inside prose (e.g. `Bao_cao_phan_tich_dau_tu_SWOT.docx trong workspace (đã lưu và kiểm tra)`)
+///   have their `name.ext` token extracted.
+/// - Pure prose descriptions without file tokens (e.g. `Bảng Markdown dữ liệu thị trường...`,
+///   `Kết luận QA trong phản hồi cuối`) return an empty `Vec` so they are evaluated semantically
+///   rather than falsely failing a disk-filename check.
+fn extract_expected_file_tokens(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.chars().any(char::is_whitespace) {
+        return clean_file_token(trimmed).into_iter().collect();
+    }
+    let mut out = Vec::new();
+    for piece in trimmed.split_whitespace() {
+        if let Some(tok) = clean_file_token(piece)
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&tok))
+        {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn clean_file_token(piece: &str) -> Option<String> {
+    let cleaned = piece.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '!' | '?'
+        )
+    });
+    let cleaned = cleaned.trim_end_matches('.');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+        return None;
+    }
+    let dot = cleaned.rfind('.')?;
+    if dot == 0 || dot + 1 >= cleaned.len() {
+        return None;
+    }
+    let ext = cleaned[dot + 1..].to_ascii_lowercase();
+    if !KNOWN_DELIVERABLE_EXTENSIONS.contains(&ext.as_str()) {
+        return None;
+    }
+    let stem = &cleaned[..dot];
+    if stem.is_empty() || stem.ends_with('/') || stem.ends_with('\\') {
+        return None;
+    }
+    Some(cleaned.to_string())
 }
 
 fn mentions_output_format(
@@ -765,7 +855,66 @@ pub fn inspect_workspace_evidence(
                     ));
                 }
             }
-            RequirementKind::ContentTopic { .. } => {}
+            RequirementKind::ProseObjective { .. } | RequirementKind::ContentTopic { .. } => {}
+        }
+    }
+
+    // Check stale downstream deliverables: when an upstream dependency was reworked (higher attempt)
+    // but a downstream worker owning deliverable artifacts was never re-run (lower attempt).
+    let mut stale_downstream_deliverables: Vec<String> = Vec::new();
+    for w in workers {
+        if w.depends_on.is_empty() || w.artifacts.is_empty() {
+            continue;
+        }
+        for dep_key in &w.depends_on {
+            if let Some(upstream) = workers.iter().find(|u| u.agent_key == *dep_key)
+                && upstream.attempt > w.attempt
+            {
+                let art_names: Vec<String> = w
+                    .artifacts
+                    .iter()
+                    .map(|a| {
+                        Path::new(a)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(a.as_str())
+                            .to_string()
+                    })
+                    .collect();
+                stale_downstream_deliverables.push(format!(
+                    "Downstream worker `{}` (attempt {}) was not re-run after upstream `{}` was reworked (attempt {}); deliverable(s) [{}] may still reflect rejected pre-rework input",
+                    w.agent_key,
+                    w.attempt,
+                    upstream.agent_key,
+                    upstream.attempt,
+                    art_names.join(", ")
+                ));
+            }
+        }
+    }
+
+    // Check raw Markdown `- ` bullet prefixes dominating `.pptx` slide text (DeckCraft formatting defect).
+    let mut raw_markdown_pptx_issues: Vec<String> = Vec::new();
+    for art in &artifacts {
+        if art.exists && !art.is_empty && matches!(art.extension.as_str(), "pptx" | "pptm") {
+            let mut body_count = 0usize;
+            let mut dash_bullet_count = 0usize;
+            for line in art.content_excerpt.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with("## Slide ") {
+                    continue;
+                }
+                body_count += 1;
+                if t.starts_with("- ") || t.starts_with("* ") {
+                    dash_bullet_count += 1;
+                }
+            }
+            if body_count >= 4 && dash_bullet_count * 2 >= body_count {
+                raw_markdown_pptx_issues.push(format!(
+                    "`{}` contains raw Markdown bullet prefixes (`- ` / `* `) on {dash_bullet_count}/{body_count} slide lines",
+                    art.display_name
+                ));
+            }
         }
     }
 
@@ -883,6 +1032,9 @@ pub fn inspect_workspace_evidence(
     {
         apply_cap(50);
     }
+    if !stale_downstream_deliverables.is_empty() {
+        apply_cap(55);
+    }
     if topic_coverage_total >= 2 && !primary_for_topics.is_empty() {
         if topic_coverage_met == 0 {
             apply_cap(45);
@@ -896,6 +1048,8 @@ pub fn inspect_workspace_evidence(
         artifacts,
         missing_deliverables,
         template_only_deliverables,
+        stale_downstream_deliverables,
+        raw_markdown_pptx_issues,
         unverified_claims,
         verify_issue_lines,
         topic_coverage_total,
@@ -1909,6 +2063,12 @@ pub fn build_evaluator_prompts(
     for t in &evidence.template_only_deliverables {
         pre_audit_alerts.push(format!("[TEMPLATE-ONLY/EMPTY DELIVERABLE] {t}"));
     }
+    for s in &evidence.stale_downstream_deliverables {
+        pre_audit_alerts.push(format!("[STALE DOWNSTREAM DELIVERABLE] {s}"));
+    }
+    for p in &evidence.raw_markdown_pptx_issues {
+        pre_audit_alerts.push(format!("[PPTX MARKDOWN FORMATTING] {p}"));
+    }
     for c in &evidence.unverified_claims {
         pre_audit_alerts.push(format!(
             "[UNVERIFIED CLAIM by `{}`] {} — Evidence: {}",
@@ -2031,6 +2191,7 @@ pub fn build_parse_failure_outcome(
             .iter()
             .map(|t| format!("Template-only/empty deliverable: {t}")),
     );
+    findings.extend(evidence.stale_downstream_deliverables.iter().cloned());
     findings.extend(evidence.verify_issue_lines.iter().cloned());
     for fw in &evidence.failed_workers {
         findings.push(format!("Worker failed: {fw}"));
@@ -2038,6 +2199,7 @@ pub fn build_parse_failure_outcome(
 
     let rework_targets = if !evidence.missing_deliverables.is_empty()
         || !evidence.template_only_deliverables.is_empty()
+        || !evidence.stale_downstream_deliverables.is_empty()
         || !evidence.verify_issue_lines.is_empty()
         || !evidence.failed_workers.is_empty()
     {
@@ -2164,6 +2326,25 @@ pub fn enforce_rubric_and_caps(
             .iter()
             .chain(ooxml_error_lines.iter())
         {
+            push_finding(&mut outcome.findings, issue.clone());
+        }
+    }
+
+    // 4b. Stale downstream deliverable after upstream rework hard cap (<= 55)
+    if !evidence.stale_downstream_deliverables.is_empty() {
+        effective_score = effective_score.min(55);
+        effective_approved = false;
+        caps.push("stale_downstream_deliverable: capped score <= 55".to_string());
+        for stale in &evidence.stale_downstream_deliverables {
+            push_finding(&mut outcome.findings, stale.clone());
+        }
+    }
+
+    // 4c. Raw Markdown bullet formatting in PPTX slides (-10 penalty)
+    if !evidence.raw_markdown_pptx_issues.is_empty() {
+        effective_score = (effective_score - 10).max(0);
+        caps.push("pptx_raw_markdown_bullets: -10 penalty".to_string());
+        for issue in &evidence.raw_markdown_pptx_issues {
             push_finding(&mut outcome.findings, issue.clone());
         }
     }
@@ -2413,6 +2594,15 @@ fn build_deterministic_requirement_checks(
                     }),
                 }
             }
+            RequirementKind::ProseObjective { agent_key, text } => {
+                checks.push(RequirementCheck {
+                    requirement: format!("[{}] {}", req.id, req.description),
+                    met: true,
+                    evidence: format!(
+                        "Semantic/response deliverable for `{agent_key}` ({text}); evaluated against content & worker summary rather than disk filename."
+                    ),
+                });
+            }
             RequirementKind::ContentTopic { label, .. } => {
                 let met = !evidence.missing_topics.contains(label);
                 checks.push(RequirementCheck {
@@ -2473,6 +2663,7 @@ fn build_deterministic_rework_targets(
             .iter()
             .map(|t| format!("Replace template/placeholder shell with real content in {t}")),
     );
+    reasons.extend(evidence.stale_downstream_deliverables.iter().cloned());
     reasons.extend(evidence.verify_issue_lines.iter().cloned());
     if !evidence.missing_topics.is_empty() && evidence.topic_coverage_met * 2 < evidence.topic_coverage_total
     {
@@ -2491,6 +2682,24 @@ fn build_deterministic_rework_targets(
     // 1. Target any failed workers first.
     for w in workers.iter().filter(|w| w.status == SwarmAgentStatus::Failed) {
         if seen.insert(w.agent_key.clone()) {
+            targets.push(ReworkDirective {
+                agent_key: w.agent_key.clone(),
+                feedback: summary_feedback.clone(),
+            });
+        }
+    }
+
+    // 1b. Target stale downstream workers whose upstream dependency was reworked.
+    for w in workers {
+        if w.depends_on.is_empty() || w.artifacts.is_empty() {
+            continue;
+        }
+        let is_stale = w.depends_on.iter().any(|dep| {
+            workers
+                .iter()
+                .any(|u| u.agent_key == *dep && u.attempt > w.attempt)
+        });
+        if is_stale && seen.insert(w.agent_key.clone()) {
             targets.push(ReworkDirective {
                 agent_key: w.agent_key.clone(),
                 feedback: summary_feedback.clone(),
@@ -2973,6 +3182,289 @@ mod tests {
                 .applied_caps
                 .iter()
                 .any(|c| c.contains("missing_quoted_evidence"))
+        );
+    }
+
+    #[test]
+    fn prose_and_embedded_filename_expected_outputs_do_not_false_fail_good_swarm() {
+        // Regression test using exact real planner strings from Swarms 97989300 and aeefb439.
+        let tmp = TempDir::new().unwrap();
+        let docx_path = tmp.path().join("Bao_cao_phan_tich_dau_tu_SWOT.docx");
+        make_docx(
+            &docx_path,
+            &[
+                "BÁO CÁO PHÂN TÍCH THỊ TRƯỜNG VÀ KHUYẾN NGHỊ ĐẦU TƯ",
+                "1. TÓM TẮT ĐIỀU HÀNH",
+                "FOMC tăng lãi suất điều hành lên 4,00-4,25%. Giá dầu Brent đạt 87,82 USD/thùng, giá vàng spot XAU đạt 3.650,82 USD/oz, chỉ số USD DXY ở mức 106,28 và Bitcoin giao dịch tại 45.455 USD.",
+                "2. PHÂN TÍCH SWOT",
+                "Điểm mạnh (Strengths): Dòng tiền trú ẩn hỗ trợ vàng và trái phiếu ngắn hạn. Điểm yếu (Weaknesses): Lãi suất FED cao tạo áp lực lên tài sản rủi ro như Bitcoin. Cơ hội (Opportunities): Tích lũy cổ phiếu phòng thủ định giá hấp dẫn. Thách thức (Threats): Biến động giá dầu thô Brent-WTI và tỷ giá USD.",
+                "3. KHUYẾN NGHỊ PHÂN BỔ TÀI SẢN",
+                "Khuyến nghị phân bổ danh mục cân bằng: 40% trái phiếu ngắn hạn, 25% cổ phiếu phòng thủ, 20% vàng, 10% tiền mặt USD, 5% Bitcoin (tổng 100%).",
+            ],
+        );
+
+        let plan = SwarmPlan {
+            goal: "Thu thập giá dầu, vàng, USD, bitcoin, lãi suất FED; phân tích SWOT và lập báo cáo Word".to_string(),
+            analysis: "2-stage swarm".to_string(),
+            selected_skills: Vec::new(),
+            tasks: vec![
+                SwarmPlanTask {
+                    agent_key: "market-researcher".to_string(),
+                    name: "Market Researcher".to_string(),
+                    objective: "Collect market data".to_string(),
+                    assigned_skills: Vec::new(),
+                    servers: Vec::new(),
+                    depends_on: Vec::new(),
+                    expected_outputs: vec![
+                        "Bảng Markdown dữ liệu thị trường có cột Nguồn (URL) và Ngày ghi nhận".to_string(),
+                        "Danh sách nhận định driver vĩ mô then chốt kèm dẫn nguồn".to_string(),
+                    ],
+                    model: None,
+                },
+                SwarmPlanTask {
+                    agent_key: "report-writer".to_string(),
+                    name: "Report Writer".to_string(),
+                    objective: "Write SWOT Word report".to_string(),
+                    assigned_skills: Vec::new(),
+                    servers: vec!["word".to_string()],
+                    depends_on: vec!["market-researcher".to_string()],
+                    expected_outputs: vec![
+                        "Bao_cao_phan_tich_dau_tu_SWOT.docx trong workspace (đã lưu và kiểm tra)".to_string(),
+                        "Tóm tắt 3–5 khuyến nghị đầu tư cốt lõi kèm tỷ trọng phân bổ".to_string(),
+                        "Kết luận QA trong phản hồi cuối".to_string(),
+                    ],
+                    model: None,
+                },
+            ],
+        };
+
+        let mut researcher = make_worker(
+            "market-researcher",
+            SwarmAgentStatus::Completed,
+            "Đã thu thập bảng dữ liệu thị trường và driver vĩ mô.",
+            Vec::new(),
+        );
+        researcher.attempt = 2;
+        let mut writer = make_worker(
+            "report-writer",
+            SwarmAgentStatus::Completed,
+            "Đã lưu Bao_cao_phan_tich_dau_tu_SWOT.docx trong workspace.",
+            vec![docx_path.to_string_lossy().to_string()],
+        );
+        writer.depends_on = vec!["market-researcher".to_string()];
+        writer.attempt = 2;
+        let workers = vec![researcher, writer];
+
+        let prompt = "Thu thập giá dầu, vàng, USD, bitcoin và lãi suất FED; thực hiện phân tích SWOT và đưa ra khuyến nghị đầu tư trong báo cáo Word";
+        let evidence = inspect_workspace_evidence(
+            prompt,
+            &tmp.path().to_string_lossy(),
+            None,
+            &plan,
+            &workers,
+            &[],
+        );
+
+        assert!(
+            evidence.missing_deliverables.is_empty(),
+            "prose expected_outputs must NOT cause false missing deliverables: {:?}",
+            evidence.missing_deliverables
+        );
+        assert!(
+            evidence.requirements.iter().any(|r| matches!(
+                &r.kind,
+                RequirementKind::ExpectedFile { filename, .. } if filename == "Bao_cao_phan_tich_dau_tu_SWOT.docx"
+            )),
+            "embedded filename must be extracted from prose expected_output"
+        );
+        assert!(
+            evidence.requirements.iter().any(|r| matches!(
+                &r.kind,
+                RequirementKind::ProseObjective { text, .. } if text.contains("Kết luận QA trong phản hồi cuối")
+            ))
+        );
+
+        let good_llm = EvaluationOutcome {
+            approved: true,
+            score: 88,
+            summary: "Bao_cao_phan_tich_dau_tu_SWOT.docx covers all 5 assets, SWOT, and allocations cleanly.".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: vec![RequirementCheck {
+                requirement: "REQ-1 Word report".to_string(),
+                met: true,
+                evidence: "Bao_cao_phan_tich_dau_tu_SWOT.docx: 'Brent đạt 87,82 USD/thùng, XAU 3.650,82 USD/oz'".to_string(),
+            }],
+            quoted_evidence: vec![
+                "Bao_cao_phan_tich_dau_tu_SWOT.docx: 'Khuyến nghị phân bổ danh mục cân bằng: 40% trái phiếu ngắn hạn'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced = enforce_rubric_and_caps(good_llm, &evidence, &workers);
+        assert!(enforced.approved, "good swarm must be approved, caps={:?}", enforced.applied_caps);
+        assert_eq!(enforced.score, 88);
+    }
+
+    fn make_pptx(path: &Path, slides: &[&[&str]]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"#,
+        )
+        .unwrap();
+
+        let mut sld_ids = String::new();
+        for (i, _) in slides.iter().enumerate() {
+            sld_ids.push_str(&format!(r#"<p:sldId id="{}" r:id="rId{}"/>"#, 256 + i, i + 1));
+        }
+        zip.start_file("ppt/presentation.xml", opts).unwrap();
+        zip.write_all(
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>{sld_ids}</p:sldIdLst></p:presentation>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        for (i, lines) in slides.iter().enumerate() {
+            let mut body = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody>"#,
+            );
+            for line in *lines {
+                let escaped = line
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                body.push_str(&format!("<a:p><a:r><a:t>{escaped}</a:t></a:r></a:p>"));
+            }
+            body.push_str("</p:txBody></p:sp></p:spTree></p:cSld></p:sld>");
+            zip.start_file(format!("ppt/slides/slide{}.xml", i + 1), opts)
+                .unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn stale_downstream_pptx_after_upstream_rework_is_caught_and_capped() {
+        // Mirrors real Swarm 73c1f2d5: `poet` reworked (attempt 2), but dependent `deckmaker` stayed at attempt 1
+        // leaving `lunar_new_year_2027.pptx` with stale pre-rework poem and raw `- ` bullets.
+        let tmp = TempDir::new().unwrap();
+        let pptx_path = tmp.path().join("lunar_new_year_2027.pptx");
+        make_pptx(
+            &pptx_path,
+            &[
+                &[
+                    "Chúc Mừng Năm Mới 2027",
+                    "- Xuân sang, năm mới rực rỡ",
+                    "- Cùng nhau đón Tết âm lịch 2027",
+                ],
+                &[
+                    "Thơ Tết 2027",
+                    "- Năm mới xuân sang rực rỡ Đông",
+                    "- Đào hồng thắm khoe sắc đỏ Đào",
+                    "- Cổng hoa nở tươi mát Đông đầy",
+                    "- Mừng xuân 2027 tràn đầy Hương tươi",
+                ],
+            ],
+        );
+
+        let plan = SwarmPlan {
+            goal: "Compose poem and build Lunar New Year 2027 slide deck".to_string(),
+            analysis: "poet -> deckmaker".to_string(),
+            selected_skills: Vec::new(),
+            tasks: vec![
+                SwarmPlanTask {
+                    agent_key: "poet".to_string(),
+                    name: "Poet".to_string(),
+                    objective: "Write thất ngôn bát cú poem".to_string(),
+                    assigned_skills: Vec::new(),
+                    servers: Vec::new(),
+                    depends_on: Vec::new(),
+                    expected_outputs: vec!["poem.md".to_string()],
+                    model: None,
+                },
+                SwarmPlanTask {
+                    agent_key: "deckmaker".to_string(),
+                    name: "Deckmaker".to_string(),
+                    objective: "Build PPTX slide deck".to_string(),
+                    assigned_skills: Vec::new(),
+                    servers: vec!["deck".to_string()],
+                    depends_on: vec!["poet".to_string()],
+                    expected_outputs: vec!["lunar_new_year_2027.pptx".to_string()],
+                    model: None,
+                },
+            ],
+        };
+
+        let poem_path = tmp.path().join("poem.md");
+        fs::write(&poem_path, "# Thơ Tết 2027\n\nXuân về rạng rỡ khắp muôn nơi\n").unwrap();
+
+        let mut poet = make_worker(
+            "poet",
+            SwarmAgentStatus::Completed,
+            "Reworked poem in attempt 2",
+            vec![poem_path.to_string_lossy().to_string()],
+        );
+        poet.attempt = 2;
+
+        let mut deckmaker = make_worker(
+            "deckmaker",
+            SwarmAgentStatus::Completed,
+            "Built lunar_new_year_2027.pptx in attempt 1",
+            vec![pptx_path.to_string_lossy().to_string()],
+        );
+        deckmaker.depends_on = vec!["poet".to_string()];
+        deckmaker.attempt = 1;
+
+        let workers = vec![poet, deckmaker];
+        let evidence = inspect_workspace_evidence(
+            "hãy làm một bài thơ thất ngôn bát cú đúng niêm luật rồi trình bày thành một slide thật đẹp để chúc mừng tết âm lịch năm 2027",
+            &tmp.path().to_string_lossy(),
+            None,
+            &plan,
+            &workers,
+            &[],
+        );
+
+        assert!(!evidence.stale_downstream_deliverables.is_empty());
+        assert!(!evidence.raw_markdown_pptx_issues.is_empty());
+
+        let inflated_llm = EvaluationOutcome {
+            approved: true,
+            score: 92,
+            summary: "Both agents completed and lunar_new_year_2027.pptx exists.".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: vec!["lunar_new_year_2027.pptx (23938B)".to_string()],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced = enforce_rubric_and_caps(inflated_llm, &evidence, &workers);
+        assert!(!enforced.approved);
+        assert!(
+            enforced.score <= 55,
+            "stale downstream pptx must be capped <= 55, got {}",
+            enforced.score
+        );
+        assert!(
+            enforced
+                .rework_targets
+                .iter()
+                .any(|t| t.agent_key == "deckmaker"),
+            "stale downstream deckmaker must be targeted for rework: {:?}",
+            enforced.rework_targets
         );
     }
 }
