@@ -2228,14 +2228,24 @@ async fn tightened_tool_schema_single_server_cap_and_cached_digest_stability_e2e
             },
             ChatResponse {
                 content: "Step 2".to_string(),
-                tool_calls: vec![ToolCall {
-                    id: Some("c2".to_string()),
-                    name: "word__save_document".to_string(),
-                    arguments: json!({
-                        "doc": "word-1",
-                        "path": out_docx.to_string_lossy()
-                    }),
-                }],
+                tool_calls: vec![
+                    ToolCall {
+                        id: Some("c2a".to_string()),
+                        name: "word__type_text".to_string(),
+                        arguments: json!({
+                            "doc": "word-1",
+                            "text": "Cached digest verification body content."
+                        }),
+                    },
+                    ToolCall {
+                        id: Some("c2b".to_string()),
+                        name: "word__save_document".to_string(),
+                        arguments: json!({
+                            "doc": "word-1",
+                            "path": out_docx.to_string_lossy()
+                        }),
+                    },
+                ],
                 usage: TokenUsage::default(),
             },
             ChatResponse {

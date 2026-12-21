@@ -144,16 +144,17 @@ pub fn build_active_ecosystem_overview(active_servers: &[String]) -> String {
 fn playbook_for_server(server: &str, compact_pdf: bool) -> Option<String> {
     let text = match server {
         "word" => concat!(
-            "### WordCraft (`word__*`)\n",
-            "- **`doc` param & 2-4 step path**: `word__new_document {template?}` returns integer `id` and activates it. `doc` (integer `id`, NEVER a path) is optional on `type_text`/`batch`/`execute`/`save_document`/`inspect_document` (omit for active doc). Simple formatted `.docx` (poem, memo, letter) takes **2-4 steps**: `word__new_document` -> ONE `word__batch` (or `word__type_text {text, paragraphs:true}`) -> `word__save_document {path:\"<workspace>/out.docx\"}`.\n",
-            "- **NEVER call `word__list_commands` more than once**: Common commands are below; call `word__list_commands {query}` at most **1 time** only for unlisted advanced commands (e.g. redlining/comments).\n",
+            "### WordCraft (`word__*`) & Markdown-to-DOCX (`doc__markdown_to_docx`)\n",
+            "- **Preferred 1-step path for full `.docx` reports**: Write/read Markdown and call `doc__markdown_to_docx {markdown_path (or markdown), output_path:\"<workspace>/out.docx\", template_path?, header_text?, footer_page_numbers?:true}` to export all headings, lists, pipe tables, and bold/italic cleanly in one step (using optional `template_path` strictly for styling).\n",
+            "- **Interactive WordCraft (`doc` param & 2-4 step path)**: `word__new_document {template?}` returns integer `id`. `doc` (integer `id`, NEVER a path) is optional on `type_text`/`batch`/`execute`/`save_document`/`inspect_document`. Simple `.docx` takes **2-4 steps**: `word__new_document` -> ONE `word__batch` (or `word__type_text {text, paragraphs:true}`) -> `word__save_document {path:\"<workspace>/out.docx\"}`.\n",
+            "- **NEVER call `word__list_commands` more than once**: Common commands below; call `word__list_commands {query}` at most **1 time** only for unlisted commands (e.g. redlining/comments).\n",
             "- **Cheat-Sheet (`word__execute {command, params?, doc?}` / `word__batch {commands:[{command, params?}], doc?, keepGoing?}`)**:\n",
-            "  - Page: `layout.size {\"name\":\"A4\"|\"Letter\"}`, `layout.margins {\"preset\":\"normal\"|\"narrow\"|\"moderate\"|\"wide\"}` (or `top`/`bottom`/`left`/`right` pt).\n",
+            "  - Page: `layout.size {\"name\":\"A4\"|\"Letter\"}`, `layout.margins {\"preset\":\"normal\"|\"narrow\"|\"moderate\"|\"wide\"}`.\n",
             "  - Char: `format.font {\"name\":\"Times New Roman\"}`, `format.size {\"size\":13}`, `format.bold {\"value\":bool}`, `format.italic {\"value\":bool}`.\n",
-            "  - Para: `para.alignCenter {}` (`para.alignLeft`/`para.alignRight`/`para.align {\"value\":\"left|center|right|justify\"}`), `para.lineSpacing {\"value\":1.15}`, `para.spacing {\"before\"?:pt,\"after\"?:pt}`, `para.indents {\"left\"?:pt,\"firstLine\"?:pt}`, `para.style {\"style\":\"Heading 1\"}`.\n",
-            "  - Text (**Selection Hazard!**): `text.insert {\"text\":\"...\", \"paragraphs\"?:true}` (or `word__type_text {text, paragraphs?:true}`), `text.newParagraph {}`, `caret.docEnd {}`. **CRITICAL**: `text.newParagraph`, `text.insert`, and `word__type_text` **replace active selection** — NEVER call `word__select_text` before `text.newParagraph`/`text.insert`; format BEFORE typing or run `caret.docEnd {}` first.\n",
-            "  - Save/PDF: `word__save_document {path:\"<workspace>/out.docx\"}` (ALWAYS pass workspace `path`; extension picks `.docx`/`.pdf`/`.md`), or `word__execute {command:\"file.exportPdf\", params:{path:\"<workspace>/out.pdf\"}}` (`export_pdf`).\n",
-            "- **`doc_tools` vs WordCraft**: `doc__ooxml_validate` / `doc__ooxml_read_part` are **read-only OOXML QA/XML tools** (cannot create/edit `.docx`). Always use `word__*` to create/save `.docx`; run `doc__ooxml_validate` once after saving when OOXML/redline QA is needed. For `.md`, check content with `file__read_chunk`."
+            "  - Para: `para.alignCenter {}` (`para.alignLeft`/`para.alignRight`/`para.align`), `para.lineSpacing {\"value\":1.15}`, `para.spacing {\"before\"?:pt,\"after\"?:pt}`, `para.style {\"style\":\"Heading 1\"}`.\n",
+            "  - Text (**Hazards!**): `text.insert {\"text\":\"...\", \"paragraphs\"?:true}`, `text.newParagraph {}`, `caret.docEnd {}`. `text.insert`/`word__type_text` replace active selection — run `caret.docEnd {}` first. After `insert.createHeader`/`insert.createFooter`, ALWAYS call `insert.closeHeader {}` before inserting body text.\n",
+            "  - Save/PDF: `word__save_document {path:\"<workspace>/out.docx\"}` or `word__execute {command:\"file.exportPdf\", params:{path:\"<workspace>/out.pdf\"}}` (`export_pdf`).\n",
+            "- **QA (read-only)**: `doc__ooxml_validate`, `doc__ooxml_read_part`, and `doc__extract_text` are read-only QA tools; run `doc__ooxml_validate` + `doc__extract_text` after saving `.docx` to confirm non-empty body content."
         ),
         "grid" => concat!(
             "### GridCraft (`grid__*`)\n",

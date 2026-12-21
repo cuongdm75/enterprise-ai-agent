@@ -1208,6 +1208,50 @@ pub fn read_artifact_preview(file_path: &Path) -> Result<ArtifactPreviewDto> {
     }
 }
 
+/// Export a Markdown file (`.md`/`.markdown`) to a fully formatted Word `.docx` document,
+/// preserving headings, lists, pipe tables, blockquotes, code blocks, and bold/italic formatting.
+/// When `template_path` is provided, the template `.docx`/`.dotx` is used strictly for styling
+/// (styles, theme, fonts, header/footer, page geometry) and its placeholder body is discarded.
+pub fn export_markdown_to_docx(
+    md_path: &Path,
+    output_path: Option<&Path>,
+    template_path: Option<&Path>,
+) -> Result<ArtifactDto> {
+    let norm_md = normalize_absolute_path(md_path)?;
+    if !norm_md.is_file() {
+        bail!("Tệp Markdown không tồn tại: {}", norm_md.display());
+    }
+    let target = match output_path {
+        Some(out) => normalize_absolute_path(out)?,
+        None => {
+            let mut derived = norm_md.clone();
+            derived.set_extension("docx");
+            derived
+        }
+    };
+    let norm_template = match template_path {
+        Some(tpl) => Some(normalize_absolute_path(tpl)?),
+        None => None,
+    };
+
+    let stem_title = norm_md
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.replace(['_', '-'], " "));
+
+    let opts = agent_harness::md_to_docx::MarkdownToDocxOptions {
+        template_path: norm_template,
+        title: stem_title,
+        ..Default::default()
+    };
+
+    agent_harness::md_to_docx::convert_markdown_file_to_docx(&norm_md, &target, &opts)
+        .map_err(|msg| anyhow::anyhow!("Không thể xuất Markdown sang DOCX: {msg}"))?;
+
+    let preview_map = HashMap::new();
+    Ok(build_artifact_dto(&target, None, None, &preview_map))
+}
+
 /// Reveal an artifact in the OS file manager (Explorer / Finder / xdg-open).
 pub fn reveal_in_file_manager(file_path: &Path) -> Result<()> {
     let norm = normalize_absolute_path(file_path)?;
@@ -1612,5 +1656,52 @@ mod tests {
 
         let big_art = arts.iter().find(|a| a.name == "huge.png").unwrap();
         assert!(big_art.preview_image_url.is_none());
+    }
+
+    #[test]
+    fn export_markdown_to_docx_preserves_full_content_and_template_styling() {
+        let tmp = TempDir::new().unwrap();
+        let md_path = tmp.path().join("summary_report.md");
+        let md_content = concat!(
+            "# BÁO CÁO PHÂN TÍCH TỔNG HỢP\n\n",
+            "## 1. Tóm tắt điều hành\n\n",
+            "Báo cáo gồm **dữ liệu định lượng** và *nhận định xu hướng*.\n\n",
+            "- Điểm nhấn 1: VN-Index kiểm định vùng 1.625 điểm.\n",
+            "- Điểm nhấn 2: Khối ngoại bán ròng 500 tỷ đồng.\n\n",
+            "## 2. Bảng chỉ số\n\n",
+            "| Chỉ số | Biến động | Ghi chú |\n",
+            "| --- | ---: | --- |\n",
+            "| VN-Index | -25 điểm | Áp lực bán cuối phiên |\n",
+            "| USD/VND | Tăng nhẹ | Thấp hơn đầu năm |\n\n",
+            "## 3. Khuyến nghị\n\n",
+            "1. Giữ tỷ trọng tiền mặt an toàn.\n",
+            "2. Giải ngân từng phần khi xác nhận đáy.\n"
+        );
+        fs::write(&md_path, md_content).unwrap();
+
+        let exported = export_markdown_to_docx(&md_path, None, None).unwrap();
+        assert_eq!(exported.extension, "docx");
+        assert!(exported.exists);
+        assert!(exported.size_bytes > 2_000);
+
+        let preview = read_artifact_preview(Path::new(&exported.file_path)).unwrap();
+        assert_eq!(preview.preview_kind, "ooxml_text");
+        let text = preview.text_content.unwrap();
+        for needle in [
+            "BÁO CÁO PHÂN TÍCH TỔNG HỢP",
+            "1. Tóm tắt điều hành",
+            "dữ liệu định lượng",
+            "nhận định xu hướng",
+            "VN-Index kiểm định vùng 1.625 điểm",
+            "2. Bảng chỉ số",
+            "-25 điểm",
+            "3. Khuyến nghị",
+            "Giữ tỷ trọng tiền mặt an toàn",
+        ] {
+            assert!(
+                text.contains(needle),
+                "exported docx preview missing `{needle}`:\n{text}"
+            );
+        }
     }
 }

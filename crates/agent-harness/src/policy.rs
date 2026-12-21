@@ -21,6 +21,8 @@ pub const PATH_ARG_KEYS: &[&str] = &[
     "poster",
     "original",
     "template",
+    "template_path",
+    "markdown_path",
     "dictionariesFolder",
     "customDictionary",
     "userTemplatesFolder",
@@ -66,6 +68,8 @@ const READ_ONLY_KEYS: &[&str] = &[
     "poster",
     "original",
     "template",
+    "template_path",
+    "markdown_path",
     "directories",
     "table_path",
     "dictionariesFolder",
@@ -258,7 +262,11 @@ impl PolicyEngine {
         }
         if matches!(
             tool_name,
-            "board__create_task" | "file__write_text" | "image__render_svg" | "commit_execution_plan"
+            "board__create_task"
+                | "file__write_text"
+                | "image__render_svg"
+                | "doc__markdown_to_docx"
+                | "commit_execution_plan"
         ) {
             return PermissionTier::DraftWrite;
         }

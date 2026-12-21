@@ -573,6 +573,15 @@ pub fn execute_doc_tool(
     crate::doc_tools::execute_doc_tool(tool_name, args, max_bytes)
 }
 
+pub fn execute_doc_tool_with_workspace(
+    workspace: Option<&Path>,
+    tool_name: &str,
+    args: &Value,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    crate::doc_tools::execute_doc_tool_with_workspace(workspace, tool_name, args, max_bytes)
+}
+
 pub fn image_tool_specs() -> Vec<ToolSpec> {
     crate::image_tools::image_tool_specs()
 }
