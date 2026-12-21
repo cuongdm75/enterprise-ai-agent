@@ -8,10 +8,10 @@ All external Python/Node/CLI/LibreOffice/Poppler dependencies have been replaced
 
 | Skill | Version | `allowed-tools` | Primary Craft MCP | Native Verification / Inspection Tools |
 |---|---|---|---|---|
-| [`docx`](docx/SKILL.md) | `2.0.0` | `word__*`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__read_chunk` | WordCraft (`word__*`) | `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__read_chunk` |
-| [`pdf`](pdf/SKILL.md) | `2.0.0` | `pdf__*`, `doc__pdf_check_bboxes`, `file__inspect`, `file__read_chunk` | PdfCraft (`pdf__*`, `--compact`) | `doc__pdf_check_bboxes`, `file__inspect`, `file__read_chunk` |
-| [`pptx`](pptx/SKILL.md) | `2.0.0` | `deck__*`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__read_chunk` | DeckCraft (`deck__*`) | `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__read_chunk` |
-| [`xlsx`](xlsx/SKILL.md) | `2.0.0` | `grid__*`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__read_chunk` | GridCraft (`grid__*`) | `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__read_chunk` |
+| [`docx`](docx/SKILL.md) | `2.1.0` | `word__*`, `doc__extract_text`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | WordCraft (`word__*`) | `doc__extract_text`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`pdf`](pdf/SKILL.md) | `2.1.0` | `pdf__*`, `doc__pdf_check_bboxes`, `file__inspect`, `file__list_dir`, `file__read_chunk` | PdfCraft (`pdf__*`, `--compact`) | `doc__pdf_check_bboxes`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`pptx`](pptx/SKILL.md) | `2.1.0` | `deck__*`, `doc__extract_text`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | DeckCraft (`deck__*`) | `doc__extract_text`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`xlsx`](xlsx/SKILL.md) | `2.1.0` | `grid__*`, `doc__extract_text`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | GridCraft (`grid__*`) | `doc__extract_text`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
 
 ## 2. Complete Conversion Matrix: 18 Original Scripts → EAA Native & Craft MCP Tools
 
@@ -40,8 +40,9 @@ All external Python/Node/CLI/LibreOffice/Poppler dependencies have been replaced
 
 ## 3. Native `doc__*` Tools Architecture (`crates/agent-harness/src/doc_tools.rs`)
 
-All five `doc__*` tools are classified as **Tier 1 `ReadOnly`** in `crates/agent-harness/src/policy.rs`, strictly enforce workspace/read-sandbox path validation on `"path"`, and are dynamically injected when matching Craft servers are active:
-- `word` → `doc__ooxml_validate`, `doc__ooxml_read_part`
-- `grid` → `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`
-- `deck` → `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`
+All six `doc__*` tools are classified as **Tier 1 `ReadOnly`** in `crates/agent-harness/src/policy.rs`, strictly enforce workspace/read-sandbox path validation on `"path"`, and are available for deterministic post-export QA (with `doc__extract_text` always registered for reading `.docx`, `.xlsx`, `.xlsm`, `.pptx`, `.potx`, `.md`, `.csv`, `.txt`, and `.srt` body text + tables, and format-specific auditors injected alongside matching Craft servers):
+- `always-on` → `doc__extract_text` (mandatory post-save body & table content verification for `.docx`/`.xlsx`/`.pptx`; rejects binary `.pdf` in favor of `pdf__*`)
+- `word` → `doc__ooxml_validate`, `doc__ooxml_read_part`, `doc__extract_text` (two-stage OOXML structure + non-placeholder body QA gate)
+- `grid` → `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `doc__extract_text`
+- `deck` → `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `doc__extract_text`
 - `pdf` → `doc__pdf_check_bboxes`
