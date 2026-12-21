@@ -948,7 +948,7 @@ fn poll_job_stream_once(
         cursor.last_cost_usd = job.cost_usd;
 
         let cfg = emitter.runtime.config_snapshot();
-        let served = emitter.runtime.last_served_route(route_id);
+        let served = emitter.runtime.last_served_route_for_job(job_id, route_id);
         let (provider, provider_kind, model, actual_route_id, fallback_used, fallback_err) =
             if let Some(info) = served {
                 (
@@ -1083,7 +1083,8 @@ async fn run_future_with_watcher<F>(
 where
     F: Future<Output = anyhow::Result<Job>>,
 {
-    tokio::pin!(fut);
+    let scoped_fut = llm_gateway::scope_job_id(job_id.to_string(), fut);
+    tokio::pin!(scoped_fut);
     let mut delta_rx = emitter.runtime.subscribe_stream_deltas();
     let mut delta_open = true;
     let mut fallback_rx = emitter.runtime.subscribe_route_fallbacks();
@@ -1098,10 +1099,10 @@ where
     let result = loop {
         tokio::select! {
             biased;
-            res = &mut fut => break res,
+            res = &mut scoped_fut => break res,
             fb = fallback_rx.recv(), if fallback_open => {
                 match fb {
-                    Ok(ev) => {
+                    Ok(ev) if ev.job_id.as_deref() == Some(job_id) => {
                         let traces_dir = emitter.runtime.paths().traces_dir.clone();
                         let trace_job_id = job_id.to_string();
                         let trace_payload = serde_json::json!({
@@ -1133,7 +1134,7 @@ where
                             timestamp: ev.timestamp,
                         });
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         fallback_open = false;
                     }

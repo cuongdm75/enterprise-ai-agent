@@ -381,10 +381,25 @@ impl SwarmOrchestrator {
         skill_hints: &[String],
         auto_apply_skill_improvements: bool,
     ) -> Result<SwarmDetailDto> {
-        match self
-            .execute_run_inner(swarm_id, skill_hints, auto_apply_skill_improvements)
-            .await
-        {
+        let scoped_job_id = self
+            .storage
+            .get_swarm_run(swarm_id)
+            .ok()
+            .map(|r| r.job_id);
+        let run_result = match scoped_job_id {
+            Some(job_id) => {
+                llm_gateway::scope_job_id(
+                    job_id,
+                    self.execute_run_inner(swarm_id, skill_hints, auto_apply_skill_improvements),
+                )
+                .await
+            }
+            None => {
+                self.execute_run_inner(swarm_id, skill_hints, auto_apply_skill_improvements)
+                    .await
+            }
+        };
+        match run_result {
             Ok(detail) => Ok(detail),
             Err(err) => {
                 if let Ok(mut run) = self.storage.get_swarm_run(swarm_id)
@@ -738,6 +753,8 @@ impl SwarmOrchestrator {
 
             let current_agents = self.storage.list_swarm_agents(swarm_id)?;
             let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+            let mut web_serial_queue: Vec<(SwarmAgentNode, Vec<(String, String, Vec<String>)>)> =
+                Vec::new();
 
             for key in &wave {
                 remaining_keys.remove(key);
@@ -768,11 +785,52 @@ impl SwarmOrchestrator {
                     }
                     let upstream_outputs =
                         collect_upstream_outputs(&current_agents, &worker.depends_on);
-                    let ctx = Arc::clone(&worker_ctx);
-                    join_set.spawn(async move {
-                        run_worker_task(ctx, worker, upstream_outputs, None).await
-                    });
+                    if worker_targets_web_account(&worker, &worker_ctx) {
+                        web_serial_queue.push((worker, upstream_outputs));
+                    } else {
+                        let ctx = Arc::clone(&worker_ctx);
+                        let scoped_jid = ctx.job_id.clone();
+                        join_set.spawn(async move {
+                            llm_gateway::scope_job_id(
+                                scoped_jid,
+                                run_worker_task(ctx, worker, upstream_outputs, None),
+                            )
+                            .await
+                        });
+                    }
                 }
+            }
+
+            if !web_serial_queue.is_empty() {
+                if web_serial_queue.len() > 1 {
+                    tracing::info!(
+                        swarm_id = %swarm_id,
+                        web_workers = web_serial_queue.len(),
+                        "serializing swarm wave workers targeting consumer web LLM to preserve incremental session sync"
+                    );
+                }
+                let ctx = Arc::clone(&worker_ctx);
+                let scoped_jid = ctx.job_id.clone();
+                join_set.spawn(async move {
+                    llm_gateway::scope_job_id(scoped_jid, async move {
+                        let mut first_err: Option<HarnessError> = None;
+                        for (worker, upstream_outputs) in web_serial_queue {
+                            if let Err(err) =
+                                run_worker_task(Arc::clone(&ctx), worker, upstream_outputs, None)
+                                    .await
+                                && first_err.is_none()
+                            {
+                                first_err = Some(err);
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            Err(err)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .await
+                });
             }
 
             // Drain all wave tasks before returning an error so sibling workers never get
@@ -946,6 +1004,11 @@ impl SwarmOrchestrator {
 
                     let current_agents = self.storage.list_swarm_agents(swarm_id)?;
                     let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+                    let mut web_rework_queue: Vec<(
+                        SwarmAgentNode,
+                        Vec<(String, String, Vec<String>)>,
+                        String,
+                    )> = Vec::new();
 
                     for key in &wave {
                         remaining_rework.remove(key);
@@ -998,9 +1061,54 @@ impl SwarmOrchestrator {
 
                         let upstream_outputs =
                             collect_upstream_outputs(&current_agents, &worker.depends_on);
+                        if worker_targets_web_account(&worker, &worker_ctx) {
+                            web_rework_queue.push((worker, upstream_outputs, feedback));
+                        } else {
+                            let ctx = Arc::clone(&worker_ctx);
+                            let scoped_jid = ctx.job_id.clone();
+                            join_set.spawn(async move {
+                                llm_gateway::scope_job_id(
+                                    scoped_jid,
+                                    run_worker_task(ctx, worker, upstream_outputs, Some(feedback)),
+                                )
+                                .await
+                            });
+                        }
+                    }
+
+                    if !web_rework_queue.is_empty() {
+                        if web_rework_queue.len() > 1 {
+                            tracing::info!(
+                                swarm_id = %swarm_id,
+                                web_workers = web_rework_queue.len(),
+                                "serializing swarm rework wave workers targeting consumer web LLM"
+                            );
+                        }
                         let ctx = Arc::clone(&worker_ctx);
+                        let scoped_jid = ctx.job_id.clone();
                         join_set.spawn(async move {
-                            run_worker_task(ctx, worker, upstream_outputs, Some(feedback)).await
+                            llm_gateway::scope_job_id(scoped_jid, async move {
+                                let mut first_err: Option<HarnessError> = None;
+                                for (worker, upstream_outputs, feedback) in web_rework_queue {
+                                    if let Err(err) = run_worker_task(
+                                        Arc::clone(&ctx),
+                                        worker,
+                                        upstream_outputs,
+                                        Some(feedback),
+                                    )
+                                    .await
+                                        && first_err.is_none()
+                                    {
+                                        first_err = Some(err);
+                                    }
+                                }
+                                if let Some(err) = first_err {
+                                    Err(err)
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .await
                         });
                     }
 
@@ -1975,6 +2083,34 @@ fn resolve_worker_skills(
         })
         .cloned()
         .collect()
+}
+
+fn is_web_account_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("web/")
+        || matches!(
+            lower.as_str(),
+            "chatgpt_web"
+                | "chat_gpt_web"
+                | "chatgpt-web"
+                | "claude_web"
+                | "claude-web"
+                | "gemini_web"
+                | "gemini-web"
+                | "web_account"
+                | "web-account"
+        )
+}
+
+fn worker_targets_web_account(worker: &SwarmAgentNode, ctx: &WorkerExecContext) -> bool {
+    let worker_skills = resolve_worker_skills(&ctx.all_skills, &worker.assigned_skills);
+    let (effective_model, _) = resolve_model_for(
+        ctx.model_pool.as_ref(),
+        &ctx.llm,
+        &worker_skills,
+        worker.model.as_deref(),
+    );
+    is_web_account_model(&effective_model)
 }
 
 fn resolve_model_for(
@@ -7049,5 +7185,205 @@ mod tests {
         let calls = research_exec.queries.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0], vec!["Rust 2026 release".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn web_account_swarm_wave_executes_workers_sequentially_without_interleaving() {
+        use agent_llm::TokenUsage;
+        use agent_types::ToolCall;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WebWaveAuditLlm {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            worker_events: Mutex<Vec<String>>,
+            worker_turn_count: Mutex<HashMap<String, usize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for WebWaveAuditLlm {
+            fn model_name(&self) -> &str {
+                "web/gemini/4-hydrogen"
+            }
+
+            async fn chat(&self, req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+                let sys = req
+                    .messages
+                    .iter()
+                    .find(|m| m.role == MessageRole::System)
+                    .map(|m| m.content.as_str())
+                    .unwrap_or("");
+                let user_text = req
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User)
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                let resp = if sys.contains("Swarm Orchestrator Planner") {
+                    ChatResponse {
+                        content: serde_json::json!({
+                            "goal": "Two parallel web-LLM workers in one wave",
+                            "analysis": "Two independent workers in the same DAG wave",
+                            "selectedSkills": [],
+                            "tasks": [
+                                {
+                                    "agentKey": "web-worker-a",
+                                    "name": "Web Worker A",
+                                    "role": "specialist",
+                                    "objective": "Task alpha for worker A",
+                                    "assignedSkills": [],
+                                    "servers": ["board"],
+                                    "dependsOn": [],
+                                    "expectedOutputs": [],
+                                    "model": null
+                                },
+                                {
+                                    "agentKey": "web-worker-b",
+                                    "name": "Web Worker B",
+                                    "role": "specialist",
+                                    "objective": "Task beta for worker B",
+                                    "assignedSkills": [],
+                                    "servers": ["board"],
+                                    "dependsOn": [],
+                                    "expectedOutputs": [],
+                                    "model": null
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    }
+                } else if sys.contains("Swarm Quality Evaluator") {
+                    ChatResponse {
+                        content: serde_json::json!({
+                            "approved": true,
+                            "score": 96,
+                            "summary": "Both web workers completed sequentially.",
+                            "findings": [],
+                            "reworkTargets": []
+                        })
+                        .to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    }
+                } else if sys.contains("Swarm Skill-Improver Agent") {
+                    ChatResponse {
+                        content: "fallback".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    }
+                } else if sys.contains("Synthesizer") || sys.contains("tổng hợp kết quả") {
+                    ChatResponse {
+                        content: "Final synthesized summary.".to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    }
+                } else {
+                    let key = if user_text.contains("Task alpha") || sys.contains("web-worker-a") {
+                        "web-worker-a"
+                    } else if user_text.contains("Task beta") || sys.contains("web-worker-b") {
+                        "web-worker-b"
+                    } else {
+                        "unknown"
+                    };
+                    let turn = {
+                        let mut counts = self.worker_turn_count.lock().unwrap();
+                        let entry = counts.entry(key.to_string()).or_insert(0);
+                        *entry += 1;
+                        *entry
+                    };
+                    self.worker_events
+                        .lock()
+                        .unwrap()
+                        .push(format!("{key}:turn{turn}"));
+                    if turn == 1 {
+                        ChatResponse {
+                            content: String::new(),
+                            tool_calls: vec![ToolCall {
+                                id: Some(format!("tc_{key}_1")),
+                                name: "board__list_tasks".to_string(),
+                                arguments: serde_json::json!({}),
+                            }],
+                            usage: TokenUsage::default(),
+                        }
+                    } else {
+                        ChatResponse {
+                            content: format!("Completed {key} cleanly."),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage::default(),
+                        }
+                    }
+                };
+
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(resp)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let ws = tmp.path().join("ws_web_serial");
+        fs::create_dir_all(&ws).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let cfg = AppConfig::default();
+        let mcp = Arc::new(McpSupervisor::new(
+            Default::default(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+        let llm = Arc::new(WebWaveAuditLlm {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            worker_events: Mutex::new(Vec::new()),
+            worker_turn_count: Mutex::new(HashMap::new()),
+        });
+
+        let orch = SwarmOrchestrator::new(
+            storage,
+            knowledge,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths,
+            &cfg,
+        );
+        let run = orch
+            .create_run(CreateSwarmRequest {
+                prompt: "Run two independent web-LLM workers in one wave".to_string(),
+                input_path: None,
+                workspace: ws.to_string_lossy().to_string(),
+                max_rework_rounds: 0,
+                skill_hints: Vec::new(),
+                auto_apply_skill_improvements: false,
+            })
+            .unwrap();
+        let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, SwarmStatus::Completed);
+        assert_eq!(
+            llm.max_in_flight.load(Ordering::SeqCst),
+            1,
+            "web-account swarm wave must never overlap concurrent turns on the same web tab"
+        );
+        let events = llm.worker_events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                "web-worker-a:turn1",
+                "web-worker-a:turn2",
+                "web-worker-b:turn1",
+                "web-worker-b:turn2",
+            ],
+            "worker A must finish all incremental turns before worker B starts to avoid sync_state thrash"
+        );
     }
 }

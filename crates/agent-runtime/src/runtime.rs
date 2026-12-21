@@ -84,7 +84,8 @@ use crate::knowledge_service::{
 use crate::llm::{
     ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool_with_options,
     build_provider, build_provider_with_options, build_vision_provider_with_web_transport,
-    check_vision_status, latest_served_route_for, purpose_for_flow, reset_gateway_route_circuit,
+    check_vision_status, latest_served_route_for, latest_served_route_for_job, purpose_for_flow,
+    reset_gateway_route_circuit,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::optimization_pack::{
@@ -584,6 +585,22 @@ impl AgentRuntime {
         let wt = self.web_transport();
         latest_served_route_for(
             &cfg,
+            route_override,
+            wt.as_ref(),
+            Some(&self.fallback_callback),
+        )
+    }
+
+    pub fn last_served_route_for_job(
+        &self,
+        job_id: &str,
+        route_override: Option<&str>,
+    ) -> Option<llm_gateway::ServedRouteInfo> {
+        let cfg = self.config_snapshot();
+        let wt = self.web_transport();
+        latest_served_route_for_job(
+            &cfg,
+            job_id,
             route_override,
             wt.as_ref(),
             Some(&self.fallback_callback),
@@ -3439,7 +3456,9 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.run_job(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(job_id.to_string(), harness.run_job(job_id, flow.as_ref()))
+            .await
+        {
             Ok(j) => {
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
@@ -3513,7 +3532,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.approve_job(job_id, note, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.approve_job(job_id, note, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
@@ -3590,7 +3614,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.resume_job(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.resume_job(job_id, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
@@ -3640,7 +3669,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.resume_from_checkpoint(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.resume_from_checkpoint(job_id, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 if matches!(
                     j.status,

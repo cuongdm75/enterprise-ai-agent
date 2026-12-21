@@ -25,6 +25,10 @@ use crate::web_transport::{
 };
 
 pub const DEFAULT_WEB_PROVIDER_TIMEOUT_SECS: u64 = 120;
+/// Maximum time a caller waits in the per-tab FIFO queue before its own turn begins.
+/// Separated from `timeout_secs` so concurrent callers (e.g. swarm workers or overlapping jobs)
+/// do not exhaust their per-turn execution deadline while waiting behind an active turn.
+pub const DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS: u64 = 600;
 /// Waiting for the first token (TTFT) on consumer web thinking models (e.g. Gemini 4 Hydrogen,
 /// GPT-5 Thinking, o3) can legitimately exceed 45s before output begins streaming.
 pub const DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS: u64 = 90;
@@ -296,6 +300,7 @@ pub struct WebAccountProvider {
     model: String,
     transport: Arc<dyn WebSessionTransport>,
     timeout_secs: u64,
+    queue_wait_timeout_secs: u64,
     first_token_timeout_secs: u64,
     chunk_idle_timeout_secs: u64,
     request_lock: AsyncMutex<()>,
@@ -310,6 +315,7 @@ impl WebAccountProvider {
             model: web_kind.model_alias().to_string(),
             transport,
             timeout_secs: DEFAULT_WEB_PROVIDER_TIMEOUT_SECS,
+            queue_wait_timeout_secs: DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS,
             first_token_timeout_secs: DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS,
             chunk_idle_timeout_secs: DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS,
             request_lock: AsyncMutex::new(()),
@@ -329,6 +335,11 @@ impl WebAccountProvider {
 
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = timeout_secs.max(1);
+        self
+    }
+
+    pub fn with_queue_wait_timeout_secs(mut self, secs: u64) -> Self {
+        self.queue_wait_timeout_secs = secs.max(1);
         self
     }
 
@@ -436,20 +447,24 @@ impl WebAccountProvider {
     ) -> GatewayResult<NormalizedChatResponse> {
         let request_started = Instant::now();
         let timeout_dur = Duration::from_secs(self.timeout_secs);
-        let overall_deadline = request_started + timeout_dur;
+        let queue_wait_dur = Duration::from_secs(self.queue_wait_timeout_secs).max(timeout_dur);
         let first_token_timeout_dur =
             Duration::from_secs(self.first_token_timeout_secs).min(timeout_dur);
         let idle_timeout_dur =
             Duration::from_secs(self.chunk_idle_timeout_secs).min(timeout_dur);
 
-        // Serialize requests per WebView tab with timeout.
-        let _guard = tokio::time::timeout(timeout_dur, self.request_lock.lock())
+        // Serialize requests per WebView tab with a dedicated queue-wait budget so callers
+        // queued behind an active turn do not lose their per-turn execution deadline.
+        let _guard = tokio::time::timeout(queue_wait_dur, self.request_lock.lock())
             .await
             .map_err(|_| GatewayError::Timeout {
                 provider: self.id.clone(),
-                timeout_secs: self.timeout_secs,
+                timeout_secs: queue_wait_dur.as_secs(),
             })?;
         let lock_wait_ms = request_started.elapsed().as_millis() as u64;
+        // Start the per-turn execution deadline only after acquiring the per-tab lock.
+        let turn_started = Instant::now();
+        let overall_deadline = turn_started + timeout_dur;
 
         let effective_model = opts
             .model_override
@@ -627,6 +642,7 @@ impl WebAccountProvider {
                 lock_wait_ms,
                 send_ms,
                 ttft_ms = ?ttft_ms,
+                turn_ms = turn_started.elapsed().as_millis() as u64,
                 total_ms = request_started.elapsed().as_millis() as u64,
                 error = %err,
                 "web account stream failed"
@@ -646,6 +662,7 @@ impl WebAccountProvider {
             lock_wait_ms,
             send_ms,
             ttft_ms = ?ttft_ms,
+            turn_ms = turn_started.elapsed().as_millis() as u64,
             total_ms = request_started.elapsed().as_millis() as u64,
             completion_tokens,
             tool_calls = tool_calls.len(),

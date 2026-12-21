@@ -1514,19 +1514,24 @@ impl WebSessionTransport for TauriWebSessionTransport {
             });
         }
 
-        // Guard single-in-flight per provider tab cleanly across transport callers.
+        // Guard single-in-flight per provider tab cleanly across transport callers using
+        // the dedicated queue-wait timeout so queued turns never starve behind an active turn.
         let sem = Arc::clone(&self.provider_sync(provider).tab_sem);
-        let permit = tokio::time::timeout(Duration::from_secs(120), sem.acquire_owned())
-            .await
-            .map_err(|_| GatewayError::Timeout {
-                provider: provider.as_str().to_string(),
-                timeout_secs: 120,
-            })?
-            .map_err(|_| GatewayError::Api {
-                provider: provider.as_str().to_string(),
-                status: 500,
-                body: "WebView tab semaphore closed".to_string(),
-            })?;
+        let queue_timeout_secs = llm_gateway::DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS;
+        let permit = tokio::time::timeout(
+            Duration::from_secs(queue_timeout_secs),
+            sem.acquire_owned(),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            provider: provider.as_str().to_string(),
+            timeout_secs: queue_timeout_secs,
+        })?
+        .map_err(|_| GatewayError::Api {
+            provider: provider.as_str().to_string(),
+            status: 500,
+            body: "WebView tab semaphore closed".to_string(),
+        })?;
 
         let label = window_label_for_provider(provider);
         let win = if let Some(existing) = self.app.get_webview_window(label) {

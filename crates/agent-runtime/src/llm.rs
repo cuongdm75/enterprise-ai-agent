@@ -518,6 +518,43 @@ pub fn reset_gateway_route_circuit(route_id_or_alias: &str) -> usize {
     reset_count
 }
 
+/// Returns the most recent `ServedRouteInfo` recorded for a specific `job_id` by the active
+/// cached `LlmGateway` matching the given configuration, avoiding cross-job contamination.
+pub fn latest_served_route_for_job(
+    cfg: &AppConfig,
+    job_id: &str,
+    provider_override: Option<&str>,
+    web_transport: Option<&Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<&FallbackEventCallback>,
+) -> Option<ServedRouteInfo> {
+    let effective_override = if provider_override.is_none() {
+        if is_web_model_alias(&cfg.llm.model) {
+            Some(cfg.llm.model.as_str())
+        } else if WebProviderKind::parse(&cfg.llm.provider).is_some() {
+            Some(cfg.llm.provider.as_str())
+        } else {
+            None
+        }
+    } else {
+        provider_override
+    };
+    let key = config_fingerprint(cfg, effective_override, web_transport, on_fallback);
+    if let Ok(guard) = gateway_cache().read()
+        && let Some(gw) = guard.get(&key)
+        && let Some(info) = gw.last_served_route_for_job(job_id)
+    {
+        return Some(info);
+    }
+    let key_plain = config_fingerprint(cfg, provider_override, web_transport, on_fallback);
+    if key_plain != key
+        && let Ok(guard) = gateway_cache().read()
+        && let Some(gw) = guard.get(&key_plain)
+    {
+        return gw.last_served_route_for_job(job_id);
+    }
+    None
+}
+
 /// Returns the most recent `ServedRouteInfo` recorded by the active cached `LlmGateway`
 /// matching the given configuration, if any.
 pub fn latest_served_route_for(

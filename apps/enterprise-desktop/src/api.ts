@@ -338,6 +338,7 @@ export interface WebProviderAttentionEvent {
 }
 
 export interface LlmRouteFallbackEvent {
+  jobId?: string | null;
   fromRouteId: string;
   fromProviderKind?: string;
   fromModel: string;

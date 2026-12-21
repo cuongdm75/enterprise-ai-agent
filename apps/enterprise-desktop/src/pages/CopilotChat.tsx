@@ -720,6 +720,10 @@ export default function CopilotChat({
       (ev) => {
         const payload = ev.payload;
         if (!payload?.toModel) return;
+        const curId = activeConvRef.current;
+        if (curId && payload.jobId && payload.jobId !== curId) {
+          return;
+        }
         setRouteFallbackAlert(payload);
       },
     );

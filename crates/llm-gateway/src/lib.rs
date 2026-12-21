@@ -27,7 +27,9 @@ pub use providers::{
     AnthropicProvider, GatewayBackend, GeminiProvider, LocalBridgeProtocol, LocalBridgeProvider,
     OpenAiGatewayProvider,
 };
-pub use router::{LlmGateway, LlmGatewayBuilder, RouteSummary};
+pub use router::{
+    LlmGateway, LlmGatewayBuilder, RouteSummary, current_scoped_job_id, scope_job_id,
+};
 pub use types::{
     EmbeddingRequest, EmbeddingResponse, FallbackEventCallback, FallbackPolicy,
     GatewayChatResponse, GatewayError, GatewayFallbackEvent, GatewayProviderConfig,
@@ -36,8 +38,8 @@ pub use types::{
 };
 pub use web_provider::{
     DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS, DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS,
-    DEFAULT_WEB_PROVIDER_TIMEOUT_SECS, WebAccountProvider, compose_full_context_prompt,
-    compose_incremental_prompt, compute_conversation_hash,
+    DEFAULT_WEB_PROVIDER_TIMEOUT_SECS, DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS, WebAccountProvider,
+    compose_full_context_prompt, compose_incremental_prompt, compute_conversation_hash,
 };
 pub use web_tool_polyfill::{
     EAA_TOOL_CLOSE_TAG, EAA_TOOL_OPEN_TAG, StreamXmlToolParser, XmlParserEvent,

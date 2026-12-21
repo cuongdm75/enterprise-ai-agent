@@ -274,6 +274,8 @@ pub type StreamEventCallback = Arc<dyn Fn(StreamEvent) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayFallbackEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub from_route_id: String,
     pub from_provider_kind: ProviderKind,
     pub from_model: String,
@@ -291,6 +293,8 @@ pub type FallbackEventCallback = Arc<dyn Fn(GatewayFallbackEvent) + Send + Sync>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServedRouteInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub route_id: String,
     pub provider_kind: ProviderKind,
     pub model: String,
