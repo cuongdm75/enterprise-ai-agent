@@ -21,6 +21,27 @@ Beyond Sessions 1–10, EAA has evolved into a 16-crate Rust workspace + Tauri v
 - **Swarm & Desktop UI (`agent-harness`, `apps/enterprise-desktop`)**:
   - Multi-agent Swarm orchestration with inline chat UI, HITL approval/rollback, 1-click self-tuning (`routing_proposals` + `overrides_history/`), and `.eaa-opt` Optimization Packs.
 
+## [Post-Audit Reliability & Quality Fixes (v2.1.0 Integration)]
+
+Five targeted fixes addressing root causes identified in the forensic last-run audit ([`docs/audit-last-run.md`](docs/audit-last-run.md)):
+
+1. **Upgraded Document Skills (`v2.1.0`), TOML Flows & Forensic Audit (`swarm-skills` @ `b064a4a`, merged `6742abe`)**:
+   - **Root causes**: XML-valid stub `.docx` outputs passing QA without body checks, WordCraft table-caret entrapment (`caret.docEnd` omitted), late-save wipeouts under compaction/step caps, Craft MCP schema/subcommand hallucinations (`grid__write_range` `"sheet"` arg, `pdf__extract_tables` on binary PDFs, 29x `pdf__render_preview` loops instead of `ocr_recognize`), and unnecessary `keepGoing` CLI batch fallbacks.
+   - **Key files**: `docs/audit-last-run.md`, `skills/document-skills/{README.md,docx/SKILL.md,xlsx/SKILL.md,pdf/SKILL.md,pptx/SKILL.md}`, `flows/{pdf-grid-word,mail-triage,cad-qto,media-brief-review,meeting-notes-actions,doc-to-deck}.toml`.
+   - **Rollout gap (`data\skills` seeding)**: Built-in `flows/*.toml` embed via `include_str!` and take effect immediately on rebuild, **but** `SkillRegistry::ensure_seeded_defaults()` (`crates/agent-harness/src/skills.rs`) exits early whenever `data\skills` is non-empty (`has_any_skill_files() == true`). Existing installations with populated `data\skills` (e.g., stale or `skill-improver`-mutated overrides) will **not** automatically receive the v2.1.0 embedded skills until the user runs **Reset default skills** or a future version-aware skill migration is added.
+2. **Deterministic Markdown-to-DOCX Conversion, Template Styling & Body QA (`swarm-docx` @ `76cf4dc`, merged `cafd463`)**:
+   - **Root causes**: Multi-step WordCraft editing frequently left skeleton/empty `.docx` bodies, trapped sections inside table cells, or failed to overwrite template placeholder text, while `doc__ooxml_validate` did not inspect body text completeness.
+   - **Key files**: `crates/agent-harness/src/md_to_docx.rs`, `crates/agent-harness/src/doc_tools.rs` (`doc__markdown_to_docx`, `bodyParagraphs`/`bodyTables`/`bodyChars` QA metrics), `crates/agent-harness/src/verifier.rs`, `crates/agent-harness/src/app_guides.rs`, `crates/agent-harness/src/builtin.rs`, `crates/agent-harness/src/policy.rs`, `crates/agent-harness/tests/md_to_docx_regression.rs`, `crates/agent-runtime/src/{artifacts.rs,runtime.rs}`, `apps/enterprise-desktop/src-tauri/src/{commands.rs,lib.rs}`, `apps/enterprise-desktop/src/{api.ts,components/ArtifactPreviewPanel.tsx}`.
+3. **Evidence-Backed Evaluator Rubric, Hard Score Caps & Fail-Closed JSON Parsing (`swarm-evaluator` @ `d0cc833`, merged `eb15501`)**:
+   - **Root causes**: Swarm Evaluator awarded inflated scores (`85`–`95/100`) on 672-char placeholder stubs or zero deliverables without inspecting extracted artifact text, accepted prose/malformed JSON leniently, and missed stale downstream rework dependencies.
+   - **Key files**: `crates/agent-harness/src/evaluator.rs`, `crates/agent-harness/src/swarm.rs`, `crates/agent-harness/src/doc_tools.rs`, `crates/agent-harness/tests/evaluator_rubric_e2e.rs`.
+4. **Swarm ↔ `chat_sessions` Linking, Legacy Backfill & Follow-Up Routing (`swarm-swarmchat` @ `52a453a`, merged `c054110`)**:
+   - **Root causes**: `0/23` historical `swarm_runs` had linked `chat_sessions` rows (`chat_sessions.job_id` was `NULL`), swarm transcripts were missing from `chat_logs`, and follow-up messages could not seamlessly continue inside an existing swarm conversation.
+   - **Key files**: `crates/agent-storage/src/{chat_logs.rs,lib.rs,swarm_store.rs}`, `crates/agent-types/src/swarm.rs`, `crates/agent-harness/src/swarm.rs`, `crates/agent-harness/tests/swarm_e2e.rs`, `crates/agent-runtime/src/runtime.rs`, `crates/agent-cli/src/main.rs`, `apps/enterprise-desktop/src-tauri/src/{commands.rs,desktop_v2.rs}`, `apps/enterprise-desktop/src/{api.ts,pages/CopilotChat.tsx,pages/ControlBoard.tsx}`.
+5. **WebLLM Bridge ACL, Gemini XHR Stream Interception, Queue Starvation Fix, Wave Serialization & Job-Scoped Fallback Telemetry (`swarm-webllm` @ `4c9b1a9`, merged `2b5fa27`)**:
+   - **Root causes**: Tauri v2 remote-origin ACL silently blocked `on_web_bridge_event` / `on_web_stream_chunk` invokes on `gemini.google.com`/`chatgpt.com`/`claude.ai` (causing 15s–123s ready timeouts and silent fallback to `ollama-fallback`); stale `[[llm.models]]` entries re-routed Swarm workers to API models (`deepseek-v4.1-flash`); concurrent Swarm waves starved `WebAccountProvider` deadlines and thrashed `sync_state` prefix hashes; fallback telemetry lacked `job_id` scoping.
+   - **Key files**: `apps/enterprise-desktop/src-tauri/{build.rs,capabilities/web-providers.json,assets/web_bridge.js,src/web_transport.rs,src/lib.rs,src/state.rs,src/desktop_v2.rs}`, `apps/enterprise-desktop/src/{api.ts,pages/CopilotChat.tsx}`, `crates/llm-gateway/src/{web_provider.rs,router.rs,types.rs,lib.rs}`, `crates/agent-harness/src/{lib.rs,swarm.rs}`, `crates/agent-runtime/src/{llm.rs,runtime.rs,lib.rs}`.
+
 ## [Completed Sessions]
 
 Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gateway`, `mcp-router`, `agent-mcp`, `agent-storage`, `agent-knowledge`, `agent-harness`, `agent-runtime`, `agent-cli`, `agent-types`, `eval-suite`) and the Tauri v2 desktop application (`apps/enterprise-desktop`), with zero SQLite usage for MCP tool indexing/caching, zero `.unwrap()`/`.expect()` in Session 8–10 non-test Rust code, and full end-to-end verification.
@@ -270,6 +291,8 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
 5. **Override Precedence, Relative Command Paths & Windows TOML Escaping**:
    - `AgentRuntime::sync_tools_with_options` resolves overrides in precedence order: explicit `--overrides` (`overrides_path`) > `apps.toml` `overrides` field > `<data_dir>/tool_overrides.toml` (only if the file exists). When `servers_filter` is set with `apps_config_path = None` (partial-server merge), existing `append_description` suffixes are stripped before re-applying overrides to prevent duplicate concatenation.
    - `AppsSyncConfig::load_from_path` resolves relative `command` paths against `path.parent()` only when `command` contains `/`, `\`, or starts with `.` (leaving bare binary names like `mock-craft-mcp` on `PATH` untouched). On Windows, absolute paths inside TOML basic strings must be escaped (e.g. via `serde_json::to_string`) or use forward slashes.
+6. **Built-in Skill Rollout Gap (`data\skills` vs. Embedded `v2.1.0` Skills)**:
+   - `SkillRegistry::ensure_seeded_defaults()` (`crates/agent-harness/src/skills.rs`) only seeds embedded skills when `data\skills` is empty (`!self.has_any_skill_files()`). Existing installations with populated `data\skills` directories will retain older or `skill-improver`-modified copies and need **Reset default skills** (or a future version-aware migration in `skills.rs`) to pick up the `v2.1.0` embedded document skills.
 
 ## [Next Session Prompt]
 
