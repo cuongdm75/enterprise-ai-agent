@@ -577,12 +577,6 @@ pub fn rename_conversation(
 
 pub fn delete_conversation_impl(rt: &AgentRuntime, job_id: &str) -> Result<(), String> {
     rt.delete_conversation(job_id).map_err(err_str)?;
-    let _ = rt.storage().with_conn(|conn| {
-        let _ = conn.execute("DELETE FROM chat_logs WHERE session_id = ?1", [job_id]);
-        let _ = conn.execute("DELETE FROM task_checkpoints WHERE task_id = ?1", [job_id]);
-        let _ = conn.execute("DELETE FROM routing_proposals WHERE job_id = ?1", [job_id]);
-        Ok(())
-    });
     Ok(())
 }
 
@@ -1196,15 +1190,37 @@ pub fn start_swarm(
     rt: State<'_, AppRuntime>,
     input: StartSwarmInput,
 ) -> Result<SwarmRun, String> {
+    let target_conv_id = input
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pre_guard = match target_conv_id.as_deref() {
+        Some(conv_id) => Some(rt.try_acquire_job_guard(conv_id).map_err(err_str)?),
+        None => None,
+    };
+
     let skill_hints = input.skill_hints.clone().unwrap_or_default();
     let auto_apply = input.auto_apply_skill_improvements.unwrap_or(false);
     let sink: Arc<dyn SwarmEventSink> = Arc::new(TauriSwarmEventSink { app: app.clone() });
     let (run, orchestrator) = rt.create_swarm_run(input, sink, None).map_err(err_str)?;
 
+    let job_guard = match pre_guard {
+        Some(g) if target_conv_id.as_deref() == Some(run.job_id.as_str()) => g,
+        other => {
+            drop(other);
+            rt.try_acquire_job_guard(&run.job_id).map_err(err_str)?
+        }
+    };
+
     let swarm_id = run.id.clone();
     let job_id = run.job_id.clone();
+    emit_job_updated(&app, &job_id, "queued", None);
+
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _guard = job_guard;
         let final_status = match orchestrator
             .execute_run(&swarm_id, &skill_hints, auto_apply)
             .await
@@ -1215,6 +1231,7 @@ pub fn start_swarm(
                 "failed".to_string()
             }
         };
+        drop(_guard);
         let _ = app_bg.emit(
             "swarm-updated",
             SwarmUpdatedEvent {

@@ -297,8 +297,26 @@ const ChatMessagesList = memo(function ChatMessagesList({
     );
   }
 
-  const firstUserIdx = messages.findIndex((m) => m.role === "user");
-  const hasFinalMessageInChat = messages.some((m) => m.role === "assistant");
+  const swarmPromptNorm = normalizeMessageForDedupe(activeSwarmDetail.run.userPrompt);
+  let anchorUserIdx = -1;
+  if (swarmPromptNorm.length > 0) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (
+        messages[i].role === "user" &&
+        normalizeMessageForDedupe(messages[i].content) === swarmPromptNorm
+      ) {
+        anchorUserIdx = i;
+        break;
+      }
+    }
+  }
+  if (anchorUserIdx < 0) {
+    anchorUserIdx = messages.findIndex((m) => m.role === "user");
+  }
+  const hasFinalMessageInChat =
+    anchorUserIdx >= 0
+      ? messages.slice(anchorUserIdx + 1).some((m) => m.role === "assistant")
+      : messages.some((m) => m.role === "assistant");
   const swarmPanel = (
     <SwarmChatInlinePanel
       key={`swarm-panel-${activeSwarmDetail.run.id}`}
@@ -310,7 +328,7 @@ const ChatMessagesList = memo(function ChatMessagesList({
     />
   );
 
-  if (firstUserIdx < 0) {
+  if (anchorUserIdx < 0) {
     return (
       <>
         {swarmPanel}
@@ -337,7 +355,7 @@ const ChatMessagesList = memo(function ChatMessagesList({
             {m.content}
           </div>
         );
-        return idx === firstUserIdx ? [bubble, swarmPanel] : [bubble];
+        return idx === anchorUserIdx ? [bubble, swarmPanel] : [bubble];
       })}
     </>
   );
@@ -598,6 +616,20 @@ export default function CopilotChat({
     }
   }, []);
 
+  const loadSwarmById = useCallback(async (swarmId: string) => {
+    try {
+      const sw = await api.getSwarmDetail(swarmId);
+      if (activeConvRef.current && sw.run.jobId !== activeConvRef.current) {
+        return;
+      }
+      activeSwarmIdRef.current = sw.run.id;
+      setLastSwarmId(sw.run.id);
+      setActiveSwarmDetail(sw);
+    } catch {
+      // Ignore if swarm run no longer exists
+    }
+  }, []);
+
   const refreshAfterJobUpdate = useCallback(
     (jobId: string | undefined, status: string | undefined, reloadActiveSession: boolean) => {
       const sig = `${jobId ?? "*"}:${status ?? "*"}`;
@@ -612,24 +644,13 @@ export default function CopilotChat({
       const curId = activeConvRef.current;
       if (reloadActiveSession && curId && (!jobId || jobId === curId)) {
         void loadSession(curId);
+        if (activeSwarmIdRef.current) {
+          void loadSwarmById(activeSwarmIdRef.current);
+        }
       }
     },
-    [loadCheckpoints, loadConversations, loadSession],
+    [loadCheckpoints, loadConversations, loadSession, loadSwarmById],
   );
-
-  const loadSwarmById = useCallback(async (swarmId: string) => {
-    try {
-      const sw = await api.getSwarmDetail(swarmId);
-      if (activeConvRef.current && sw.run.jobId !== activeConvRef.current) {
-        return;
-      }
-      activeSwarmIdRef.current = sw.run.id;
-      setLastSwarmId(sw.run.id);
-      setActiveSwarmDetail(sw);
-    } catch {
-      // Ignore if swarm run no longer exists
-    }
-  }, []);
 
   const loadSwarmForJob = useCallback(
     async (jobId: string) => {
@@ -743,6 +764,10 @@ export default function CopilotChat({
     const unlistenSwarmPromise = listen<SwarmUpdatedEvent>("swarm-updated", (ev) => {
       const payload = ev.payload;
       if (!payload) return;
+      const isTerminal =
+        payload.status === "completed" ||
+        payload.status === "failed" ||
+        payload.status === "cancelled";
       const curId = activeConvRef.current;
       const curSwarmId = activeSwarmIdRef.current;
       if (
@@ -750,10 +775,6 @@ export default function CopilotChat({
         (curSwarmId && payload.swarmId === curSwarmId)
       ) {
         lastSwarmEventAtRef.current = Date.now();
-        const isTerminal =
-          payload.status === "completed" ||
-          payload.status === "failed" ||
-          payload.status === "cancelled";
         if (isTerminal) {
           if (swarmRefreshTimerRef.current) {
             clearTimeout(swarmRefreshTimerRef.current);
@@ -771,6 +792,8 @@ export default function CopilotChat({
             void loadSwarmById(targetSwarmId);
           }, 250);
         }
+      } else if (isTerminal || payload.status === "analyzing") {
+        void loadConversations();
       }
     });
 
@@ -1382,8 +1405,12 @@ export default function CopilotChat({
     setInfoMsg(null);
     try {
       if (swarmMode) {
+        if (isSwarmActive || isRunning) {
+          return;
+        }
         const run = await api.startSwarm({
           prompt: text,
+          conversationId: activeConversationId ?? undefined,
           inputPath: attachedInputPath ?? undefined,
           maxReworkRounds: 2,
         });
@@ -2265,6 +2292,11 @@ export default function CopilotChat({
                           <>
                             <div className="chat-conv-title">{c.title}</div>
                             <div className="chat-conv-meta">
+                              {(c.source === "swarm" || c.swarmId) && (
+                                <span className="badge swarm" title="Phiên Multi-Agent Swarm">
+                                  Swarm
+                                </span>
+                              )}
                               <span className="badge">{c.status}</span>
                               <span title="chat_logs count">{count} logs</span>
                             </div>
@@ -2899,7 +2931,9 @@ export default function CopilotChat({
                 !e.shiftKey &&
                 !e.nativeEvent.isComposing &&
                 !sending &&
-                (swarmMode || (!isRunning && !isWaitingApproval))
+                !isRunning &&
+                !isSwarmActive &&
+                (swarmMode || !isWaitingApproval)
               ) {
                 e.preventDefault();
                 void handleSend();
@@ -2952,14 +2986,20 @@ export default function CopilotChat({
               </button>
               <button
                 className="primary"
-                disabled={sending || (!swarmMode && (isRunning || isWaitingApproval)) || !input.trim()}
+                disabled={
+                  sending ||
+                  isRunning ||
+                  isSwarmActive ||
+                  (!swarmMode && isWaitingApproval) ||
+                  !input.trim()
+                }
                 onClick={() => void handleSend()}
               >
                 {sending
                   ? "Đang gửi..."
                   : !swarmMode && isWaitingApproval
                     ? "Chờ duyệt..."
-                    : !swarmMode && isRunning
+                    : isRunning || isSwarmActive
                       ? "Đang chạy..."
                       : swarmMode
                         ? "Chạy Swarm"

@@ -1477,10 +1477,18 @@ pub fn get_session_history_impl(
     let rt = &state.runtime;
     let detail = rt.job_detail(&session_id).map_err(err_str)?;
     let job = detail.job.clone();
-    let chat_logs = rt
+    let mut chat_logs = rt
         .storage()
         .list_chat_logs(&session_id)
         .map_err(err_str)?;
+    if chat_logs.is_empty() && job.source == "swarm" {
+        let _ = rt.storage().backfill_swarm_chat_sessions();
+        agent_harness::swarm::seed_chat_logs_from_job_messages(rt.storage(), &job);
+        chat_logs = rt
+            .storage()
+            .list_chat_logs(&session_id)
+            .map_err(err_str)?;
+    }
     let latest_checkpoint = rt
         .storage()
         .get_latest_task_checkpoint(&session_id)

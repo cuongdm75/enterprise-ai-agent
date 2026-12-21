@@ -1716,6 +1716,7 @@ async fn cmd_swarm_run(
     let (run, orchestrator) = rt.create_swarm_run(
         StartSwarmInput {
             prompt,
+            conversation_id: None,
             input_path: input.map(|p| p.to_string_lossy().to_string()),
             max_rework_rounds: Some(max_rework),
             skill_hints: if skills.is_empty() {

@@ -1043,3 +1043,118 @@ async fn swarm_e2e_worker_empty_retry_deliverable_gate_and_honest_failure() {
         "expected honest failure error, got: {err_msg}"
     );
 }
+
+#[tokio::test]
+async fn swarm_e2e_links_chat_session_logs_history_and_runs_followup_wave_in_same_conversation() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_swarm_chat_link");
+    fs::create_dir_all(&ws).unwrap();
+
+    let (orch, storage, _paths, _sink) = setup_swarm(&tmp);
+
+    let req1 = CreateSwarmRequest {
+        prompt: "Lập báo cáo tổng hợp chi phí dự án Q4".to_string(),
+        input_path: None,
+        workspace: ws.to_string_lossy().to_string(),
+        max_rework_rounds: 1,
+        skill_hints: vec!["executive-word-report".to_string()],
+        auto_apply_skill_improvements: false,
+    };
+
+    let run1 = orch.create_run(req1.clone()).unwrap();
+    // Immediately upon creation, a chat_session is created & linked and turn 1 user prompt is logged.
+    let session = storage
+        .get_chat_session_by_job(&run1.job_id)
+        .unwrap()
+        .expect("swarm create_run must create and link a chat_session");
+    assert_eq!(session.id, run1.job_id);
+    assert_eq!(session.job_id.as_deref(), Some(run1.job_id.as_str()));
+    assert!(storage.list_chat_jobs().unwrap().iter().any(|j| j.id == run1.job_id));
+
+    // Reject follow-up swarm while run1 is still active.
+    let active_err = orch
+        .create_followup_run(
+            &run1.job_id,
+            CreateSwarmRequest {
+                prompt: "Follow-up while active".to_string(),
+                input_path: None,
+                workspace: ws.to_string_lossy().to_string(),
+                max_rework_rounds: 1,
+                skill_hints: Vec::new(),
+                auto_apply_skill_improvements: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        active_err.to_string().contains("Swarm"),
+        "expected active swarm guard error, got: {active_err}"
+    );
+
+    let detail1 = orch
+        .execute_run(&run1.id, &req1.skill_hints, false)
+        .await
+        .unwrap();
+    assert_eq!(detail1.run.status, SwarmStatus::Completed);
+
+    let logs_after_turn1 = storage.list_chat_logs(&run1.job_id).unwrap();
+    assert_eq!(logs_after_turn1.len(), 2);
+    assert_eq!(logs_after_turn1[0].role, "user");
+    assert_eq!(logs_after_turn1[0].content, req1.prompt);
+    assert_eq!(logs_after_turn1[1].role, "assistant");
+    assert_eq!(
+        logs_after_turn1[1].content,
+        detail1.run.final_output.as_deref().unwrap_or("")
+    );
+
+    // Follow-up Swarm wave inside the same conversation reuses job_id & workspace and appends turn 2.
+    let req2 = CreateSwarmRequest {
+        prompt: "Bổ sung phần phân tích rủi ro ngân sách cho báo cáo Q4".to_string(),
+        input_path: None,
+        workspace: ws.to_string_lossy().to_string(),
+        max_rework_rounds: 1,
+        skill_hints: vec!["executive-word-report".to_string()],
+        auto_apply_skill_improvements: false,
+    };
+    let run2 = orch.create_followup_run(&run1.job_id, req2.clone()).unwrap();
+    assert_eq!(run2.job_id, run1.job_id);
+    assert_ne!(run2.id, run1.id);
+
+    let detail2 = orch
+        .execute_run(&run2.id, &req2.skill_hints, false)
+        .await
+        .unwrap();
+    assert_eq!(detail2.run.status, SwarmStatus::Completed);
+
+    // Both swarm runs are linked to the single conversation job_id.
+    let runs_for_job = storage.list_swarm_runs_by_job(&run1.job_id).unwrap();
+    assert_eq!(runs_for_job.len(), 2);
+    assert_eq!(runs_for_job[0].id, run1.id);
+    assert_eq!(runs_for_job[1].id, run2.id);
+
+    // Follow-up dispatch message is recorded in swarm_messages with followup metadata.
+    assert!(detail2.messages.iter().any(|m| {
+        m.from_agent == "user"
+            && m.to_agent == "orchestrator"
+            && m.kind == SwarmMessageKind::Dispatch
+            && m.content == req2.prompt
+            && m.metadata
+                .as_ref()
+                .and_then(|v| v.get("followup"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+    }));
+
+    // Full chronological history (turn 1 + turn 2) is preserved in chat_logs.
+    let logs_after_turn2 = storage.list_chat_logs(&run1.job_id).unwrap();
+    assert_eq!(logs_after_turn2.len(), 4);
+    assert_eq!(logs_after_turn2[0].role, "user");
+    assert_eq!(logs_after_turn2[0].content, req1.prompt);
+    assert_eq!(logs_after_turn2[1].role, "assistant");
+    assert_eq!(logs_after_turn2[2].role, "user");
+    assert_eq!(logs_after_turn2[2].content, req2.prompt);
+    assert_eq!(logs_after_turn2[3].role, "assistant");
+    assert_eq!(
+        logs_after_turn2[3].content,
+        detail2.run.final_output.as_deref().unwrap_or("")
+    );
+}

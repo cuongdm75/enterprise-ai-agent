@@ -1,5 +1,6 @@
+use agent_types::SwarmRun;
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, Storage, parse_dt};
@@ -213,9 +214,69 @@ impl Storage {
         Ok(row)
     }
 
+    /// Fetches a chat session linked to `job_id` (matching either `id` or `job_id`).
+    pub fn get_chat_session_by_job(&self, job_id: &str) -> Result<Option<ChatSession>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE id = ?1 OR job_id = ?1 LIMIT 1"
+        );
+        let row = conn
+            .query_row(&sql, params![job_id], row_to_chat_session)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetches (lazily creating/linking if needed) the chat session for `swarm_id`.
+    pub fn get_chat_session_by_swarm(&self, swarm_id: &str) -> Result<Option<ChatSession>> {
+        let conn = self.lock_conn()?;
+        let job_id: Option<String> = conn
+            .query_row(
+                "SELECT job_id FROM swarm_runs WHERE id = ?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(jid) = job_id else {
+            return Ok(None);
+        };
+        let session_key = if jid.trim().is_empty() { swarm_id } else { jid.as_str() };
+        let sql = format!(
+            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE id = ?1 OR job_id = ?1 LIMIT 1"
+        );
+        if let Some(existing) = conn
+            .query_row(&sql, params![session_key], row_to_chat_session)
+            .optional()?
+        {
+            return Ok(Some(existing));
+        }
+        let _ = backfill_swarm_chat_sessions_conn(&conn)?;
+        let row = conn
+            .query_row(&sql, params![session_key], row_to_chat_session)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Ensures a `chat_sessions` row exists and is linked for the given `SwarmRun`.
+    pub fn ensure_swarm_chat_session(&self, run: &SwarmRun) -> Result<ChatSession> {
+        let conn = self.lock_conn()?;
+        ensure_swarm_chat_session_conn(&conn, run)
+    }
+
+    /// Backfills `chat_sessions` (and missing initial `chat_logs` entries) for any
+    /// `swarm_runs` rows that do not yet have a linked chat session.
+    /// Returns the number of newly created or newly linked sessions.
+    pub fn backfill_swarm_chat_sessions(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        backfill_swarm_chat_sessions_conn(&conn)
+    }
+
     /// Lists chat sessions, optionally filtered by `workspace_id`, newest first.
+    /// When `workspace_id` is `None`, lazily backfills any unlinked `swarm_runs`.
     pub fn list_chat_sessions(&self, workspace_id: Option<&str>) -> Result<Vec<ChatSession>> {
         let conn = self.lock_conn()?;
+        if workspace_id.is_none() {
+            let _ = backfill_swarm_chat_sessions_conn(&conn)?;
+        }
         let mut out = Vec::new();
         match workspace_id {
             Some(ws) => {
@@ -263,13 +324,32 @@ impl Storage {
         tx.execute(
             r#"
             INSERT OR IGNORE INTO chat_sessions (
-                id, title, status, created_at, updated_at
-            ) VALUES (?1, ?1, 'active', ?2, ?2)
+                id, job_id, title, status, created_at, updated_at
+            ) VALUES (
+                ?1,
+                CASE WHEN EXISTS (SELECT 1 FROM jobs WHERE id = ?1) THEN ?1 ELSE NULL END,
+                COALESCE((SELECT title FROM jobs WHERE id = ?1), ?1),
+                'active',
+                ?2,
+                ?2
+            )
             "#,
             params![entry.session_id, created_str],
         )?;
         tx.execute(
-            "UPDATE chat_sessions SET updated_at = ?2 WHERE id = ?1",
+            r#"
+            UPDATE chat_sessions
+            SET updated_at = ?2,
+                job_id = COALESCE(
+                    job_id,
+                    CASE WHEN EXISTS (SELECT 1 FROM jobs WHERE id = ?1) THEN ?1 ELSE NULL END
+                ),
+                title = CASE
+                    WHEN title = id THEN COALESCE((SELECT title FROM jobs WHERE id = ?1), title)
+                    ELSE title
+                END
+            WHERE id = ?1
+            "#,
             params![entry.session_id, created_str],
         )?;
         tx.execute(
@@ -350,6 +430,233 @@ impl Storage {
         )?;
         Ok(affected)
     }
+}
+
+fn derive_swarm_session_title(prompt: &str, goal: &str) -> String {
+    let source = if !prompt.trim().is_empty() {
+        prompt
+    } else {
+        goal
+    };
+    let preview: String = source
+        .lines()
+        .next()
+        .unwrap_or("Swarm Execution")
+        .trim()
+        .chars()
+        .take(72)
+        .collect();
+    if preview.is_empty() {
+        "Swarm Execution".to_string()
+    } else if preview.starts_with("Swarm:") {
+        preview
+    } else {
+        format!("Swarm: {preview}")
+    }
+}
+
+pub(crate) fn ensure_swarm_chat_session_conn(
+    conn: &Connection,
+    run: &SwarmRun,
+) -> Result<ChatSession> {
+    let session_id = if run.job_id.trim().is_empty() {
+        run.id.as_str()
+    } else {
+        run.job_id.as_str()
+    };
+    let job_title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM jobs WHERE id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let job_id_fk: Option<&str> = job_title.as_ref().map(|_| session_id);
+    let fallback_title = derive_swarm_session_title(&run.user_prompt, &run.goal);
+    let title = job_title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(fallback_title.as_str());
+    let created_str = run.created_at.to_rfc3339();
+    let updated_str = run.updated_at.to_rfc3339();
+
+    conn.execute(
+        r#"
+        INSERT INTO chat_sessions (
+            id, job_id, workspace_id, title, model_route, status, created_at, updated_at
+        ) VALUES (?1, ?2, NULL, ?3, NULL, 'active', ?4, ?5)
+        ON CONFLICT(id) DO UPDATE SET
+            job_id = COALESCE(chat_sessions.job_id, excluded.job_id),
+            title = CASE
+                WHEN chat_sessions.title = chat_sessions.id THEN excluded.title
+                ELSE chat_sessions.title
+            END,
+            updated_at = CASE
+                WHEN excluded.updated_at > chat_sessions.updated_at THEN excluded.updated_at
+                ELSE chat_sessions.updated_at
+            END
+        "#,
+        params![session_id, job_id_fk, title, created_str, updated_str],
+    )?;
+
+    let sql = format!("SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE id = ?1");
+    let stored = conn.query_row(&sql, params![session_id], row_to_chat_session)?;
+    Ok(stored)
+}
+
+/// Idempotently backfills `chat_sessions` (and missing initial `chat_logs` turns)
+/// for all `swarm_runs` rows that do not yet have a linked session.
+pub(crate) fn backfill_swarm_chat_sessions_conn(conn: &Connection) -> Result<usize> {
+    // 1. Link any existing `chat_sessions` whose `id` matches a `jobs.id` but has `job_id IS NULL`.
+    let linked_existing = conn.execute(
+        r#"
+        UPDATE chat_sessions
+        SET job_id = id,
+            title = CASE
+                WHEN title = id THEN COALESCE((SELECT j.title FROM jobs j WHERE j.id = chat_sessions.id), title)
+                ELSE title
+            END
+        WHERE job_id IS NULL
+          AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = chat_sessions.id)
+        "#,
+        [],
+    )?;
+
+    // 2. Find swarm runs grouped by session key (`job_id` or fallback `id`) lacking a chat_sessions row.
+    struct MissingSwarmSession {
+        session_id: String,
+        has_job: bool,
+        title: String,
+        created_at: String,
+        updated_at: String,
+    }
+
+    let missing: Vec<MissingSwarmSession> = {
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT
+                CASE WHEN trim(sr.job_id) != '' THEN sr.job_id ELSE sr.id END AS session_key,
+                EXISTS (SELECT 1 FROM jobs j WHERE j.id = sr.job_id) AS has_job,
+                (SELECT j.title FROM jobs j WHERE j.id = sr.job_id) AS job_title,
+                sr.user_prompt,
+                sr.goal,
+                MIN(sr.created_at) AS min_created,
+                MAX(sr.updated_at) AS max_updated
+            FROM swarm_runs sr
+            WHERE NOT EXISTS (
+                SELECT 1 FROM chat_sessions cs
+                WHERE cs.id = (CASE WHEN trim(sr.job_id) != '' THEN sr.job_id ELSE sr.id END)
+                   OR (trim(sr.job_id) != '' AND cs.job_id = sr.job_id)
+            )
+            GROUP BY session_key
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let session_id: String = r.get(0)?;
+            let has_job: bool = r.get::<_, i64>(1)? != 0;
+            let job_title: Option<String> = r.get(2)?;
+            let user_prompt: String = r.get(3)?;
+            let goal: String = r.get(4)?;
+            let created_at: String = r.get(5)?;
+            let updated_at: String = r.get(6)?;
+            let title = job_title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| derive_swarm_session_title(&user_prompt, &goal));
+            Ok(MissingSwarmSession {
+                session_id,
+                has_job,
+                title,
+                created_at,
+                updated_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let mut inserted = 0usize;
+    for item in &missing {
+        let job_id_fk = if item.has_job {
+            Some(item.session_id.as_str())
+        } else {
+            None
+        };
+        let affected = conn.execute(
+            r#"
+            INSERT OR IGNORE INTO chat_sessions (
+                id, job_id, workspace_id, title, model_route, status, created_at, updated_at
+            ) VALUES (?1, ?2, NULL, ?3, NULL, 'active', ?4, ?5)
+            "#,
+            params![
+                item.session_id,
+                job_id_fk,
+                item.title,
+                item.created_at,
+                item.updated_at,
+            ],
+        )?;
+        if affected > 0 {
+            inserted += 1;
+        }
+
+        // Seed initial `chat_logs` entries for backfilled swarm sessions that have no logs yet,
+        // so reopening and sending follow-up messages never hides turn 1.
+        let existing_logs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_logs WHERE session_id = ?1",
+            params![item.session_id],
+            |r| r.get(0),
+        )?;
+        if existing_logs == 0 {
+            let mut run_stmt = conn.prepare_cached(
+                r#"
+                SELECT user_prompt, final_output, created_at, updated_at
+                FROM swarm_runs
+                WHERE (CASE WHEN trim(job_id) != '' THEN job_id ELSE id END) = ?1
+                ORDER BY created_at ASC, rowid ASC
+                "#,
+            )?;
+            let runs: Vec<(String, Option<String>, String, String)> = run_stmt
+                .query_map(params![item.session_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            let mut insert_log = conn.prepare_cached(
+                r#"
+                INSERT INTO chat_logs (
+                    session_id, turn_no, role, content, tool_name,
+                    tool_args_json, tool_result_summary, is_error, latency_ms, created_at
+                ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, 0, 0, ?5)
+                "#,
+            )?;
+            for (idx, (prompt, final_output, created_at, updated_at)) in runs.into_iter().enumerate() {
+                let turn_no = (idx as i64) + 1;
+                if !prompt.trim().is_empty() {
+                    insert_log.execute(params![
+                        item.session_id,
+                        turn_no,
+                        "user",
+                        prompt,
+                        created_at,
+                    ])?;
+                }
+                if let Some(output) = final_output.filter(|s| !s.trim().is_empty()) {
+                    insert_log.execute(params![
+                        item.session_id,
+                        turn_no,
+                        "assistant",
+                        output,
+                        updated_at,
+                    ])?;
+                }
+            }
+        }
+    }
+
+    Ok(inserted + linked_existing)
 }
 
 fn row_to_chat_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSession> {
@@ -638,5 +945,191 @@ mod tests {
             storage.delete_chat_logs("s"),
             Err(StorageError::LockPoisoned)
         ));
+    }
+
+    #[test]
+    fn swarm_run_creates_linked_chat_session_syncs_rename_and_cleans_delete() {
+        use agent_types::{Job, JobStatus, SwarmStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("swarm_sess.db"), &tmp.path().join("snaps")).unwrap();
+
+        let now = Utc::now();
+        let job = Job {
+            id: "job-sw-1".to_string(),
+            title: "Swarm: Phân tích thị trường".to_string(),
+            source: "swarm".to_string(),
+            flow_id: None,
+            workspace: tmp.path().to_string_lossy().to_string(),
+            input_path: None,
+            status: JobStatus::Completed,
+            tainted: false,
+            messages_json: r#"[{"role":"user","content":"Phân tích thị trường"}]"#.to_string(),
+            active_servers_json: "[]".to_string(),
+            step_count: 0,
+            verify_attempts: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        storage.create_job(&job).unwrap();
+
+        let run = SwarmRun {
+            id: "sw-run-1".to_string(),
+            job_id: "job-sw-1".to_string(),
+            user_prompt: "Phân tích thị trường".to_string(),
+            goal: "Phân tích thị trường".to_string(),
+            status: SwarmStatus::Analyzing,
+            plan: None,
+            selected_skills: Vec::new(),
+            rework_round: 0,
+            max_rework_rounds: 2,
+            evaluation_score: None,
+            evaluation_summary: None,
+            final_output: None,
+            token_in: 0,
+            token_out: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        storage.create_swarm_run(&run).unwrap();
+
+        let by_job = storage.get_chat_session_by_job("job-sw-1").unwrap().unwrap();
+        assert_eq!(by_job.id, "job-sw-1");
+        assert_eq!(by_job.job_id.as_deref(), Some("job-sw-1"));
+        assert_eq!(by_job.title, "Swarm: Phân tích thị trường");
+
+        let by_swarm = storage.get_chat_session_by_swarm("sw-run-1").unwrap().unwrap();
+        assert_eq!(by_swarm.id, "job-sw-1");
+
+        let sessions = storage.list_chat_sessions(None).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "job-sw-1");
+
+        let chat_jobs = storage.list_chat_jobs().unwrap();
+        assert_eq!(chat_jobs.len(), 1);
+        assert_eq!(chat_jobs[0].id, "job-sw-1");
+
+        // Rename job synchronizes chat_sessions title.
+        storage.rename_job("job-sw-1", "Báo cáo thị trường Q4").unwrap();
+        let renamed = storage.get_chat_session_by_job("job-sw-1").unwrap().unwrap();
+        assert_eq!(renamed.title, "Báo cáo thị trường Q4");
+
+        // Deleting conversation records removes job, swarm_run, chat_session, and does not resurrect.
+        storage.delete_conversation_records("job-sw-1").unwrap();
+        assert!(storage.get_chat_session_by_job("job-sw-1").unwrap().is_none());
+        assert!(storage.list_swarm_runs().unwrap().is_empty());
+        assert_eq!(storage.backfill_swarm_chat_sessions().unwrap(), 0);
+        assert!(storage.list_chat_sessions(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backfill_existing_swarm_runs_without_chat_sessions_on_migration_and_lazy_list() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy_swarm.db");
+        let snaps_dir = tmp.path().join("snaps");
+
+        // Step 1: Open once to create schema, then insert legacy swarm_runs WITHOUT chat_sessions/chat_logs.
+        {
+            let storage = Storage::open(&db_path, &snaps_dir).unwrap();
+            storage
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        r#"
+                        INSERT INTO jobs (
+                            id, title, source, flow_id, workspace, input_path, status, tainted,
+                            messages_json, active_servers_json, step_count, verify_attempts,
+                            token_in, token_out, cost_usd, last_error, created_at, updated_at
+                        ) VALUES (
+                            'legacy-sw-job-1', 'Swarm: Giá dầu & vàng', 'swarm', NULL, '/ws/sw1', NULL,
+                            'completed', 0,
+                            '[{"role":"user","content":"Phân tích giá dầu"},{"role":"assistant","content":"Báo cáo giá dầu hoàn tất"}]',
+                            '[]', 0, 0, 100, 50, 0.0, NULL,
+                            '2026-12-20T10:00:00Z', '2026-12-20T10:15:00Z'
+                        );
+                        INSERT INTO swarm_runs (
+                            id, job_id, user_prompt, goal, status, plan_json, selected_skills_json,
+                            rework_round, max_rework_rounds, evaluation_score, evaluation_summary,
+                            final_output, token_in, token_out, created_at, updated_at
+                        ) VALUES (
+                            'legacy-sw-run-1', 'legacy-sw-job-1', 'Phân tích giá dầu', 'Phân tích giá dầu',
+                            'completed', NULL, '[]', 0, 2, 90, 'Good', 'Báo cáo giá dầu hoàn tất',
+                            100, 50, '2026-12-20T10:00:00Z', '2026-12-20T10:15:00Z'
+                        );
+                        -- Orphan swarm_run with no matching jobs row (still must not violate FK).
+                        INSERT INTO swarm_runs (
+                            id, job_id, user_prompt, goal, status, plan_json, selected_skills_json,
+                            rework_round, max_rework_rounds, evaluation_score, evaluation_summary,
+                            final_output, token_in, token_out, created_at, updated_at
+                        ) VALUES (
+                            'orphan-sw-run-2', 'orphan-sw-job-2', 'Orphan prompt', 'Orphan goal',
+                            'failed', NULL, '[]', 0, 2, NULL, NULL, NULL,
+                            10, 5, '2026-12-19T08:00:00Z', '2026-12-19T08:05:00Z'
+                        );
+                        "#,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // Step 2: Re-open Storage -> migrate_conn automatically backfills both swarm_runs.
+        let storage = Storage::open(&db_path, &snaps_dir).unwrap();
+        let sess1 = storage
+            .get_chat_session_by_job("legacy-sw-job-1")
+            .unwrap()
+            .expect("legacy swarm job must have backfilled chat_session");
+        assert_eq!(sess1.id, "legacy-sw-job-1");
+        assert_eq!(sess1.job_id.as_deref(), Some("legacy-sw-job-1"));
+        assert_eq!(sess1.title, "Swarm: Giá dầu & vàng");
+
+        let logs1 = storage.list_chat_logs("legacy-sw-job-1").unwrap();
+        assert_eq!(logs1.len(), 2);
+        assert_eq!(logs1[0].role, "user");
+        assert_eq!(logs1[0].content, "Phân tích giá dầu");
+        assert_eq!(logs1[1].role, "assistant");
+        assert_eq!(logs1[1].content, "Báo cáo giá dầu hoàn tất");
+
+        let sess2 = storage
+            .get_chat_session_by_swarm("orphan-sw-run-2")
+            .unwrap()
+            .expect("orphan swarm run must also have a chat_session");
+        assert_eq!(sess2.id, "orphan-sw-job-2");
+        assert_eq!(sess2.job_id, None);
+        assert_eq!(sess2.title, "Swarm: Orphan prompt");
+
+        // Step 3: Insert another raw swarm_run without reopening -> list_chat_sessions lazily links it.
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    r#"
+                    INSERT INTO swarm_runs (
+                        id, job_id, user_prompt, goal, status, plan_json, selected_skills_json,
+                        rework_round, max_rework_rounds, evaluation_score, evaluation_summary,
+                        final_output, token_in, token_out, created_at, updated_at
+                    ) VALUES (
+                        'lazy-sw-run-3', 'lazy-sw-job-3', 'Lazy backfill prompt', 'Lazy goal',
+                        'completed', NULL, '[]', 0, 2, 85, NULL, 'Lazy output',
+                        20, 10, '2026-12-21T09:00:00Z', '2026-12-21T09:10:00Z'
+                    )
+                    "#,
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let all_sessions = storage.list_chat_sessions(None).unwrap();
+        assert_eq!(all_sessions.len(), 3);
+        assert_eq!(all_sessions[0].id, "lazy-sw-job-3");
+        assert_eq!(all_sessions[1].id, "legacy-sw-job-1");
+        assert_eq!(all_sessions[2].id, "orphan-sw-job-2");
+
+        // Idempotent second call creates 0 new rows.
+        assert_eq!(storage.backfill_swarm_chat_sessions().unwrap(), 0);
     }
 }
