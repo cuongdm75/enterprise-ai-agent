@@ -460,11 +460,12 @@ fn read_zip_entry_bytes(
     archive: &mut ZipArchive<File>,
     name: &str,
 ) -> std::result::Result<Vec<u8>, String> {
-    let mut entry = archive
+    let entry = archive
         .by_name(name)
         .map_err(|e| format!("failed to read ZIP entry `{name}`: {e}"))?;
     let mut buf = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
     entry
+        .take(MAX_EXTRACT_FILE_BYTES)
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed reading bytes for `{name}`: {e}"))?;
     Ok(buf)
@@ -586,7 +587,7 @@ fn extract_document_text(
     .to_string())
 }
 
-fn extract_docx_plain_text(path: &Path) -> std::result::Result<String, String> {
+pub(crate) fn extract_docx_plain_text(path: &Path) -> std::result::Result<String, String> {
     let mut archive = open_zip_archive(path)?;
     let bytes = read_zip_entry_bytes(&mut archive, "word/document.xml")?;
     let xml = strip_utf8_bom(
@@ -676,7 +677,7 @@ fn col_ref_to_index(cell_ref: &str) -> Option<usize> {
     }
 }
 
-fn extract_xlsx_plain_text(path: &Path) -> std::result::Result<String, String> {
+pub(crate) fn extract_xlsx_plain_text(path: &Path) -> std::result::Result<String, String> {
     let mut archive = open_zip_archive(path)?;
     let mut entry_names = BTreeSet::new();
     for i in 0..archive.len() {
@@ -828,7 +829,7 @@ fn extract_xlsx_plain_text(path: &Path) -> std::result::Result<String, String> {
     Ok(out_sections.join("\n\n"))
 }
 
-fn extract_pptx_plain_text(path: &Path) -> std::result::Result<String, String> {
+pub(crate) fn extract_pptx_plain_text(path: &Path) -> std::result::Result<String, String> {
     let mut archive = open_zip_archive(path)?;
     let mut slide_entries: Vec<(usize, String)> = Vec::new();
     for i in 0..archive.len() {
@@ -901,7 +902,7 @@ fn detect_ooxml_kind(path: &Path, entries: &BTreeSet<String>) -> &'static str {
     }
 }
 
-fn ooxml_validate(path: &Path, check_redlining: bool) -> std::result::Result<String, String> {
+pub(crate) fn ooxml_validate(path: &Path, check_redlining: bool) -> std::result::Result<String, String> {
     let mut archive = match open_zip_archive(path) {
         Ok(a) => a,
         Err(zip_err) => {
