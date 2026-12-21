@@ -471,6 +471,7 @@ impl Storage {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_chat_sessions_workspace ON chat_sessions(workspace_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_chat_sessions_job ON chat_sessions(job_id);
 
             CREATE TABLE IF NOT EXISTS chat_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -652,6 +653,9 @@ impl Storage {
             "#,
             [],
         )?;
+
+        // Backfill `chat_sessions` (and missing initial `chat_logs`) for any existing `swarm_runs`.
+        let _ = chat_logs::backfill_swarm_chat_sessions_conn(conn)?;
 
         // Migrate legacy `task_checkpoints` table -> `checkpoints` and install compatibility view.
         let legacy_tc_type: Option<String> = conn
@@ -871,7 +875,7 @@ impl Storage {
             SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
                    messages_json, active_servers_json, step_count, verify_attempts,
                    token_in, token_out, cost_usd, last_error, created_at, updated_at
-            FROM jobs WHERE source = 'chat' ORDER BY updated_at DESC
+            FROM jobs WHERE source IN ('chat', 'swarm') ORDER BY updated_at DESC
             "#,
         )?;
         let rows = stmt.query_map([], row_to_job)?;
@@ -884,12 +888,17 @@ impl Storage {
 
     pub fn rename_job(&self, job_id: &str, title: &str) -> Result<()> {
         let conn = self.lock_conn()?;
+        let now = Utc::now().to_rfc3339();
         let mut stmt =
             conn.prepare_cached("UPDATE jobs SET title = ?2, updated_at = ?3 WHERE id = ?1")?;
-        let affected = stmt.execute(params![job_id, title, Utc::now().to_rfc3339()])?;
+        let affected = stmt.execute(params![job_id, title, &now])?;
         if affected == 0 {
             return Err(StorageError::JobNotFound(job_id.to_string()));
         }
+        let _ = conn.execute(
+            "UPDATE chat_sessions SET title = ?2, updated_at = ?3 WHERE id = ?1 OR job_id = ?1",
+            params![job_id, title, &now],
+        );
         Ok(())
     }
 
@@ -923,6 +932,28 @@ impl Storage {
         if affected == 0 {
             return Err(StorageError::JobNotFound(job_id.to_string()));
         }
+        Ok(())
+    }
+
+    /// Atomically deletes a conversation job along with its linked `swarm_runs`
+    /// (cascading to `swarm_agents`, `swarm_messages`, `skill_proposals`),
+    /// `chat_sessions`, `chat_logs`, `checkpoints`, and `routing_proposals`.
+    pub fn delete_conversation_records(&self, job_id: &str) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM swarm_runs WHERE job_id = ?1", params![job_id])?;
+        tx.execute("DELETE FROM chat_logs WHERE session_id = ?1", params![job_id])?;
+        tx.execute(
+            "DELETE FROM chat_sessions WHERE id = ?1 OR job_id = ?1",
+            params![job_id],
+        )?;
+        tx.execute("DELETE FROM checkpoints WHERE task_id = ?1", params![job_id])?;
+        tx.execute("DELETE FROM routing_proposals WHERE job_id = ?1", params![job_id])?;
+        let affected = tx.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
+        if affected == 0 {
+            return Err(StorageError::JobNotFound(job_id.to_string()));
+        }
+        tx.commit()?;
         Ok(())
     }
 

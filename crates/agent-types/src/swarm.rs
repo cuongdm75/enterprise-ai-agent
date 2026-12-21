@@ -284,6 +284,8 @@ pub struct SwarmDetailDto {
 #[serde(rename_all = "camelCase")]
 pub struct StartSwarmInput {
     pub prompt: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     pub input_path: Option<String>,
     pub max_rework_rounds: Option<u32>,
     pub skill_hints: Option<Vec<String>>,

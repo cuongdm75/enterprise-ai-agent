@@ -17,7 +17,10 @@ use agent_harness::policy::PolicyEngine;
 use agent_harness::skills::{
     SkillStore, filter_skills_for_servers, fold_vietnamese_ascii, match_skills_for_prompt,
 };
-use agent_harness::swarm::{CreateSwarmRequest, SwarmEventSink, SwarmOrchestrator};
+use agent_harness::swarm::{
+    CreateSwarmRequest, SwarmEventSink, SwarmOrchestrator, build_swarm_coordinator_system_prompt,
+    is_swarm_status_active, seed_chat_logs_from_job_messages,
+};
 use agent_harness::{CreateJobRequest, Harness};
 use agent_knowledge::{
     BackupMode, BackupReport, ConflictPolicy, CraftDocumentIngestor, ExportReport, ExportScope,
@@ -36,7 +39,7 @@ use agent_types::{
     AgentRule, AgentTokenUsage, AppConfig, Approval, DataPaths, FlowDefinition, FlowGraph, Job,
     JobStatus, McpAuthKind, McpServerConfig, McpTransportKind, Message, MessageRole, OAuthConfig,
     PermissionTier, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal, SnapshotRecord,
-    StartSwarmInput, Step, SwarmDetailDto, SwarmRun, TaskRecord,
+    StartSwarmInput, Step, SwarmDetailDto, SwarmMessageKind, SwarmRun, TaskRecord,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -266,6 +269,10 @@ pub struct ConversationSummaryDto {
     pub last_message: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -2498,7 +2505,31 @@ impl AgentRuntime {
     ) -> Result<(SwarmRun, Arc<SwarmOrchestrator>)> {
         self.paths.ensure_dirs()?;
         let cfg = self.config_snapshot();
-        let ws_canon = self.new_job_workspace("swarm")?;
+        let target_conversation_id = input
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let ws_canon = if let Some(ref conv_id) = target_conversation_id {
+            let existing_job = self.storage.get_job(conv_id)?;
+            Self::ensure_chat_turn_mutable(&existing_job)?;
+            if let Some(existing_swarm) = self.storage.get_swarm_run_by_job(conv_id)?
+                && is_swarm_status_active(existing_swarm.status)
+            {
+                anyhow::bail!(
+                    "Phiên Swarm `{}` đang thực thi (`{}`); vui lòng đợi hoàn tất hoặc dừng Swarm trước khi gửi chỉ dẫn tiếp theo.",
+                    existing_swarm.id,
+                    existing_swarm.status.as_str()
+                );
+            }
+            let ws_path = PathBuf::from(&existing_job.workspace);
+            fs::create_dir_all(&ws_path)?;
+            normalize_absolute_path(&ws_path)?
+        } else {
+            self.new_job_workspace("swarm")?
+        };
         let ws_str = ws_canon.to_string_lossy().to_string();
 
         let provider = self.build_runtime_provider(
@@ -2563,14 +2594,19 @@ impl AgentRuntime {
             ));
         }
 
-        let run = orchestrator.create_run(CreateSwarmRequest {
+        let create_req = CreateSwarmRequest {
             prompt: effective_prompt,
             input_path,
             workspace: ws_str,
             max_rework_rounds: input.max_rework_rounds.unwrap_or(2),
             skill_hints: input.skill_hints.unwrap_or_default(),
             auto_apply_skill_improvements: input.auto_apply_skill_improvements.unwrap_or(false),
-        })?;
+        };
+        let run = if let Some(ref conv_id) = target_conversation_id {
+            orchestrator.create_followup_run(conv_id, create_req)?
+        } else {
+            orchestrator.create_run(create_req)?
+        };
 
         Ok((run, orchestrator))
     }
@@ -2886,6 +2922,18 @@ impl AgentRuntime {
             let guard = self.try_acquire_job_guard(conv_id)?;
             let mut job = self.storage.get_job(conv_id)?;
             Self::ensure_chat_turn_mutable(&job)?;
+            let linked_swarm = self.storage.get_swarm_run_by_job(conv_id)?;
+            if let Some(ref sw) = linked_swarm
+                && is_swarm_status_active(sw.status)
+            {
+                anyhow::bail!(
+                    "Phiên Swarm `{}` đang thực thi (`{}`); vui lòng đợi hoàn tất hoặc dừng Swarm trước khi gửi chỉ dẫn tiếp theo.",
+                    sw.id,
+                    sw.status.as_str()
+                );
+            }
+            seed_chat_logs_from_job_messages(&self.storage, &job);
+
             let (input_canon, staged) = self.prepare_staged_input(
                 &cfg,
                 input_path,
@@ -2914,8 +2962,23 @@ impl AgentRuntime {
                 &cfg.setup.roles,
                 &cfg.mcp.servers,
             );
-            let prev_servers: Vec<String> =
+            let mut prev_servers: Vec<String> =
                 serde_json::from_str(&job.active_servers_json).unwrap_or_default();
+            let linked_swarm_agents = match linked_swarm.as_ref() {
+                Some(sw) => self.storage.list_swarm_agents(&sw.id).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if prev_servers.is_empty() && !linked_swarm_agents.is_empty() {
+                for agent in &linked_swarm_agents {
+                    for srv in &agent.servers {
+                        if cfg.mcp.servers.get(srv).is_some_and(|c| c.enabled)
+                            && !prev_servers.contains(srv)
+                        {
+                            prev_servers.push(srv.clone());
+                        }
+                    }
+                }
+            }
             let mut servers = turn_servers;
             let workspace_hint = format_workspace_files_hint(Path::new(&job.workspace));
             if Self::is_continuation_followup(text) {
@@ -2931,6 +2994,24 @@ impl AgentRuntime {
                 if servers.is_empty() && workspace_hint.is_some() {
                     servers.push(BUILTIN_WORKSPACE_SERVER.to_string());
                 }
+            }
+
+            if job.source == "swarm" && messages.iter().all(|m| m.role != MessageRole::System) {
+                let allowed_dirs: Vec<PathBuf> = cfg
+                    .policy
+                    .allowed_read_dirs
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let coord_prompt = build_swarm_coordinator_system_prompt(
+                    &job.workspace,
+                    cfg.policy.allow_external_read,
+                    &allowed_dirs,
+                    &servers,
+                    linked_swarm.as_ref(),
+                    &linked_swarm_agents,
+                );
+                messages.insert(0, Message::system(coord_prompt));
             }
 
             let mut user_text = if let Some(ref inp) = input_str {
@@ -2969,6 +3050,20 @@ impl AgentRuntime {
             job.active_servers_json = serde_json::to_string(&servers)?;
             job.messages_json = serde_json::to_string(&messages)?;
             self.storage.update_job(&job)?;
+
+            if let Some(ref sw) = linked_swarm {
+                let _ = self.storage.append_swarm_message(
+                    &sw.id,
+                    "user",
+                    "orchestrator",
+                    SwarmMessageKind::Dispatch,
+                    text,
+                    Some(&json!({
+                        "followup": true,
+                        "conversationId": job.id,
+                    })),
+                );
+            }
 
             self.providers
                 .lock()
@@ -3039,6 +3134,7 @@ impl AgentRuntime {
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationSummaryDto>> {
+        let _ = self.storage.backfill_swarm_chat_sessions();
         struct MetaRow {
             id: String,
             title: String,
@@ -3048,13 +3144,18 @@ impl AgentRuntime {
             msg_bytes: i64,
             created_raw: String,
             updated_raw: String,
+            source: String,
+            swarm_id: Option<String>,
         }
 
         let rows: Vec<MetaRow> = self.storage.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, title, status, workspace, input_path, \
-                 OCTET_LENGTH(CAST(messages_json AS BLOB)), created_at, updated_at \
-                 FROM jobs WHERE source = 'chat' ORDER BY updated_at DESC",
+                "SELECT j.id, j.title, j.status, j.workspace, j.input_path, \
+                 OCTET_LENGTH(CAST(j.messages_json AS BLOB)), j.created_at, j.updated_at, \
+                 j.source, \
+                 (SELECT sr.id FROM swarm_runs sr WHERE sr.job_id = j.id \
+                  ORDER BY sr.created_at DESC, sr.rowid DESC LIMIT 1) AS swarm_id \
+                 FROM jobs j WHERE j.source IN ('chat', 'swarm') ORDER BY j.updated_at DESC",
             )?;
             let mapped = stmt.query_map([], |row| {
                 Ok(MetaRow {
@@ -3066,6 +3167,8 @@ impl AgentRuntime {
                     msg_bytes: row.get(5)?,
                     created_raw: row.get(6)?,
                     updated_raw: row.get(7)?,
+                    source: row.get(8)?,
+                    swarm_id: row.get(9)?,
                 })
             })?;
             let mut collected = Vec::new();
@@ -3164,6 +3267,8 @@ impl AgentRuntime {
                 last_message,
                 created_at,
                 updated_at,
+                source: r.source,
+                swarm_id: r.swarm_id,
             });
         }
         Ok(out)
@@ -3185,7 +3290,7 @@ impl AgentRuntime {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
                 .remove(job_id);
-            self.storage.delete_job(job_id)?;
+            self.storage.delete_conversation_records(job_id)?;
         }
         if let Ok(mut locks) = self.job_locks.lock() {
             locks.remove(job_id);
@@ -3388,6 +3493,29 @@ impl AgentRuntime {
         };
         match harness.run_job(job_id, flow.as_ref()).await {
             Ok(j) => {
+                if j.source == "swarm"
+                    && let Ok(Some(sw)) = self.storage.get_swarm_run_by_job(&j.id)
+                {
+                    let msgs: Vec<Message> =
+                        serde_json::from_str(&j.messages_json).unwrap_or_default();
+                    if let Some(reply) = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
+                    {
+                        let _ = self.storage.append_swarm_message(
+                            &sw.id,
+                            "orchestrator",
+                            "user",
+                            SwarmMessageKind::Result,
+                            &reply.content,
+                            Some(&json!({
+                                "followup": true,
+                                "conversationId": j.id,
+                            })),
+                        );
+                    }
+                }
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
             }
@@ -3641,7 +3769,7 @@ impl AgentRuntime {
             .unwrap_or_else(|| job.title.clone());
         let purpose = if let Some(ref fl) = flow {
             purpose_for_flow(fl, job.input_path.as_deref(), &job.workspace, &latest_prompt)
-        } else if job.source == "chat" {
+        } else if matches!(job.source.as_str(), "chat" | "swarm") {
             ProviderPurpose::Chat {
                 prompt: latest_prompt,
             }
@@ -3872,16 +4000,27 @@ impl AgentRuntime {
 
         if let Some(conv_id) = conversation_id
             && let Ok(mut job) = self.storage.get_job(conv_id)
-            && job.source == "chat"
+            && matches!(job.source.as_str(), "chat" | "swarm")
         {
             let ws_canon = normalize_absolute_path(Path::new(&job.workspace))
                 .unwrap_or_else(|_| PathBuf::from(&job.workspace));
             if canon_path.starts_with(&ws_canon) {
                 let guard = self.try_acquire_job_guard(conv_id)?;
                 Self::ensure_chat_turn_mutable(&job)?;
+                let linked_swarm = self.storage.get_swarm_run_by_job(conv_id)?;
+                if let Some(ref sw) = linked_swarm
+                    && is_swarm_status_active(sw.status)
+                {
+                    anyhow::bail!(
+                        "Phiên Swarm `{}` đang thực thi (`{}`); vui lòng đợi hoàn tất hoặc dừng Swarm trước khi chỉnh sửa artifact.",
+                        sw.id,
+                        sw.status.as_str()
+                    );
+                }
+                seed_chat_logs_from_job_messages(&self.storage, &job);
+
                 let mut messages: Vec<Message> =
                     serde_json::from_str(&job.messages_json).unwrap_or_default();
-                messages.push(Message::user(prompt_text.clone()));
 
                 let mut servers: Vec<String> =
                     serde_json::from_str(&job.active_servers_json).unwrap_or_default();
@@ -3895,6 +4034,30 @@ impl AgentRuntime {
                         servers.push(s);
                     }
                 }
+
+                if job.source == "swarm" && messages.iter().all(|m| m.role != MessageRole::System) {
+                    let swarm_agents = match linked_swarm.as_ref() {
+                        Some(sw) => self.storage.list_swarm_agents(&sw.id).unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    let allowed_dirs: Vec<PathBuf> = cfg
+                        .policy
+                        .allowed_read_dirs
+                        .iter()
+                        .map(PathBuf::from)
+                        .collect();
+                    let coord_prompt = build_swarm_coordinator_system_prompt(
+                        &job.workspace,
+                        cfg.policy.allow_external_read,
+                        &allowed_dirs,
+                        &servers,
+                        linked_swarm.as_ref(),
+                        &swarm_agents,
+                    );
+                    messages.insert(0, Message::system(coord_prompt));
+                }
+
+                messages.push(Message::user(prompt_text.clone()));
 
                 let prompt_history: Vec<String> = messages
                     .iter()
@@ -3912,6 +4075,21 @@ impl AgentRuntime {
                 job.active_servers_json = serde_json::to_string(&servers)?;
                 job.messages_json = serde_json::to_string(&messages)?;
                 self.storage.update_job(&job)?;
+
+                if let Some(ref sw) = linked_swarm {
+                    let _ = self.storage.append_swarm_message(
+                        &sw.id,
+                        "user",
+                        "orchestrator",
+                        SwarmMessageKind::Dispatch,
+                        trimmed_instr,
+                        Some(&json!({
+                            "followup": true,
+                            "artifactEdit": true,
+                            "conversationId": job.id,
+                        })),
+                    );
+                }
 
                 self.providers
                     .lock()
@@ -6867,6 +7045,7 @@ mod tests {
             .create_swarm_run(
                 StartSwarmInput {
                     prompt: "Lập báo giá và báo cáo điều hành [demo-rework]".to_string(),
+                    conversation_id: None,
                     input_path: None,
                     max_rework_rounds: Some(2),
                     skill_hints: Some(vec!["quote-budget-report".to_string()]),
@@ -6903,6 +7082,7 @@ mod tests {
             .create_swarm_run(
                 StartSwarmInput {
                     prompt: "Kiểm tra cancel swarm".to_string(),
+                    conversation_id: None,
                     input_path: None,
                     max_rework_rounds: Some(1),
                     skill_hints: None,
@@ -6920,6 +7100,7 @@ mod tests {
             .create_swarm_run(
                 StartSwarmInput {
                     prompt: "Kiểm tra recover orphaned swarm".to_string(),
+                    conversation_id: None,
                     input_path: None,
                     max_rework_rounds: Some(1),
                     skill_hints: None,
@@ -8757,5 +8938,164 @@ done
         let job3 = rt.storage().get_job(&j3).unwrap();
         let srvs3: Vec<String> = serde_json::from_str(&job3.active_servers_json).unwrap();
         assert_eq!(srvs3, vec!["builtin".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn swarm_conversation_listed_reopens_with_history_and_routes_followup_to_coordinator() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.clear();
+        })
+        .unwrap();
+
+        // 1. Run a new Swarm and verify it appears in list_conversations() & chat_sessions.
+        let (run, orchestrator) = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "Phân tích thị trường năng lượng quý IV".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+
+        let convs_during = rt.list_conversations().unwrap();
+        assert_eq!(convs_during.len(), 1);
+        assert_eq!(convs_during[0].id, run.job_id);
+        assert_eq!(convs_during[0].source, "swarm");
+        assert_eq!(convs_during[0].swarm_id.as_deref(), Some(run.id.as_str()));
+
+        // Follow-up while Swarm is still active must be rejected cleanly.
+        let active_err = rt
+            .chat_send_for_run(
+                "Tóm tắt sớm khi đang chạy",
+                Some(&run.job_id),
+                None,
+                Some("scripted"),
+            )
+            .unwrap_err();
+        assert!(
+            active_err.to_string().contains("Swarm"),
+            "expected active swarm error, got: {active_err}"
+        );
+
+        let detail = orchestrator.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, agent_types::SwarmStatus::Completed);
+
+        let convs_after = rt.list_conversations().unwrap();
+        assert_eq!(convs_after.len(), 1);
+        assert_eq!(convs_after[0].id, run.job_id);
+        assert!(convs_after[0].message_count >= 2);
+        assert!(!convs_after[0].last_message.trim().is_empty());
+
+        let sess = rt
+            .storage()
+            .get_chat_session_by_job(&run.job_id)
+            .unwrap()
+            .expect("swarm run must have a linked chat_session");
+        assert_eq!(sess.job_id.as_deref(), Some(run.job_id.as_str()));
+
+        // 2. Send a normal chat follow-up routed to the Swarm Coordinator in the same conversation.
+        let followup_text = "Tóm tắt 3 điểm quan trọng nhất từ kết quả Swarm ở trên";
+        let (followup_job_id, guard) = rt
+            .chat_send_for_run(followup_text, Some(&run.job_id), None, Some("scripted"))
+            .unwrap();
+        assert_eq!(followup_job_id, run.job_id);
+
+        let finished_job = rt.run_with_guard(&followup_job_id, guard).await.unwrap();
+        assert_eq!(finished_job.status, JobStatus::Completed);
+
+        // Coordinator system prompt with swarm context was injected.
+        let msgs: Vec<Message> = serde_json::from_str(&finished_job.messages_json).unwrap();
+        assert!(
+            msgs.first().is_some_and(|m| {
+                m.role == MessageRole::System
+                    && m.content.contains("Swarm Coordinator")
+                    && m.content.contains("<swarm_coordinator_context>")
+            }),
+            "expected Swarm Coordinator system prompt in messages_json"
+        );
+
+        // Chat logs preserve turn 1 (initial swarm prompt + synthesis) AND turn 2 (follow-up).
+        let chat_logs = rt.storage().list_chat_logs(&run.job_id).unwrap();
+        let user_logs: Vec<&str> = chat_logs
+            .iter()
+            .filter(|l| l.role == "user")
+            .map(|l| l.content.as_str())
+            .collect();
+        let assistant_logs: Vec<&str> = chat_logs
+            .iter()
+            .filter(|l| l.role == "assistant")
+            .map(|l| l.content.as_str())
+            .collect();
+        assert!(
+            user_logs
+                .iter()
+                .any(|c| c.contains("Phân tích thị trường năng lượng quý IV")),
+            "expected initial swarm user prompt in chat_logs: {user_logs:?}"
+        );
+        assert!(
+            user_logs.iter().any(|c| c.contains(followup_text)),
+            "expected follow-up user prompt in chat_logs: {user_logs:?}"
+        );
+        assert!(
+            assistant_logs.len() >= 2,
+            "expected both swarm synthesis and coordinator follow-up reply in chat_logs: {assistant_logs:?}"
+        );
+
+        // Swarm messages also record the follow-up dispatch (user -> orchestrator) and reply (orchestrator -> user).
+        let sw_msgs = rt.storage().list_swarm_messages(&run.id).unwrap();
+        assert!(sw_msgs.iter().any(|m| {
+            m.from_agent == "user"
+                && m.to_agent == "orchestrator"
+                && m.kind == SwarmMessageKind::Dispatch
+                && m.content == followup_text
+        }));
+        assert!(sw_msgs.iter().any(|m| {
+            m.from_agent == "orchestrator"
+                && m.to_agent == "user"
+                && m.kind == SwarmMessageKind::Result
+                && m.metadata
+                    .as_ref()
+                    .and_then(|v| v.get("followup"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+        }));
+
+        // 3. Send a follow-up Swarm wave inside the SAME conversation (`conversation_id: Some(...)`).
+        let (run2, orch2) = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "Mở rộng thêm dự báo quý I năm sau".to_string(),
+                    conversation_id: Some(run.job_id.clone()),
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        assert_eq!(run2.job_id, run.job_id);
+        let detail2 = orch2.execute_run(&run2.id, &[], false).await.unwrap();
+        assert_eq!(detail2.run.status, agent_types::SwarmStatus::Completed);
+
+        let convs_multi = rt.list_conversations().unwrap();
+        assert_eq!(convs_multi.len(), 1);
+        assert_eq!(convs_multi[0].swarm_id.as_deref(), Some(run2.id.as_str()));
+
+        // 4. Deleting the swarm conversation removes it completely from conversations, sessions, and swarm_runs.
+        rt.delete_conversation(&run.job_id).unwrap();
+        assert!(rt.list_conversations().unwrap().is_empty());
+        assert!(rt.list_swarm_runs().unwrap().is_empty());
+        assert!(rt.storage().list_chat_sessions(None).unwrap().is_empty());
     }
 }

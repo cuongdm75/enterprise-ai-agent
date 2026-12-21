@@ -58,6 +58,7 @@ impl Storage {
                     run.updated_at.to_rfc3339(),
                 ],
             )?;
+            let _ = crate::chat_logs::ensure_swarm_chat_session_conn(conn, run)?;
             Ok(())
         })
     }
@@ -66,6 +67,7 @@ impl Storage {
         let plan_json = run.plan.as_ref().map(serde_json::to_string).transpose()?;
         let selected_skills_json = serde_json::to_string(&run.selected_skills)?;
 
+        let now_str = Utc::now().to_rfc3339();
         self.with_conn(|conn| {
             let affected = conn.execute(
                 r#"
@@ -101,12 +103,21 @@ impl Storage {
                     run.final_output,
                     run.token_in,
                     run.token_out,
-                    Utc::now().to_rfc3339(),
+                    now_str,
                 ],
             )?;
             if affected == 0 {
                 return Err(StorageError::SwarmNotFound(run.id.clone()));
             }
+            let session_key = if run.job_id.trim().is_empty() {
+                run.id.as_str()
+            } else {
+                run.job_id.as_str()
+            };
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = ?2 WHERE id = ?1 OR job_id = ?1",
+                params![session_key, now_str],
+            )?;
             Ok(())
         })
     }
@@ -124,6 +135,21 @@ impl Storage {
             stmt.query_row(params![job_id], row_to_swarm_run)
                 .optional()
                 .map_err(StorageError::from)
+        })
+    }
+
+    pub fn list_swarm_runs_by_job(&self, job_id: &str) -> Result<Vec<SwarmRun>> {
+        self.with_conn(|conn| {
+            let sql = format!(
+                "SELECT {SWARM_RUN_COLS} FROM swarm_runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params![job_id], row_to_swarm_run)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 

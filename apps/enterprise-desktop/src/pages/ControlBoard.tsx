@@ -770,7 +770,7 @@ export default function ControlBoard({
                 </div>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-                {detail.job.source === "chat" && onOpenChatJob && (
+                {(detail.job.source === "chat" || detail.job.source === "swarm") && onOpenChatJob && (
                   <button
                     className="primary"
                     onClick={() => {

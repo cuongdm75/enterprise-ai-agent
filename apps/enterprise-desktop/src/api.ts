@@ -414,6 +414,8 @@ export interface ConversationSummaryDto {
   lastMessage: string;
   createdAt: string;
   updatedAt: string;
+  source?: string;
+  swarmId?: string | null;
 }
 
 export interface KnowledgeHit {
@@ -699,6 +701,7 @@ export interface SwarmDetailDto {
 
 export interface StartSwarmInput {
   prompt: string;
+  conversationId?: string;
   inputPath?: string;
   maxReworkRounds?: number;
   skillHints?: string[];

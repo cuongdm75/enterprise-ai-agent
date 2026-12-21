@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use agent_knowledge::KnowledgeStore;
 use agent_llm::{ChatRequest, ChatResponse, LlmProvider};
 use agent_mcp::McpSupervisor;
-use agent_storage::{Storage, normalize_absolute_path};
+use agent_storage::{NewChatLogEntry, Storage, normalize_absolute_path};
 use agent_types::{
     AgentRule, AppConfig, DataPaths, HarnessConfig, Job, JobStatus, Message, MessageRole,
     PermissionTier, SkillDocument, SkillFrontmatter, SkillImprovementProposal, SwarmAgentNode,
@@ -327,6 +327,14 @@ impl SwarmOrchestrator {
             updated_at: now,
         };
         self.storage.create_swarm_run(&run)?;
+        if !run.user_prompt.trim().is_empty() {
+            let _ = self.storage.append_chat_log(&NewChatLogEntry::message(
+                &job_id,
+                1,
+                "user",
+                &run.user_prompt,
+            ));
+        }
 
         let system_model = self.default_llm().model_name().to_string();
         for (agent_key, name, role) in [
@@ -364,6 +372,160 @@ impl SwarmOrchestrator {
             "swarm_created",
             json!({
                 "swarm_id": swarm_id,
+                "max_rework_rounds": run.max_rework_rounds,
+                "auto_apply_skill_improvements": req.auto_apply_skill_improvements,
+            }),
+        )?;
+
+        self.event_sink
+            .on_update(&run.id, &run.job_id, run.status.as_str());
+
+        Ok(run)
+    }
+
+    /// Creates a follow-up Swarm run inside an existing conversation (`job_id` / `chat_session`),
+    /// reusing the conversation workspace and preserving full chat history.
+    pub fn create_followup_run(
+        &self,
+        conversation_id: &str,
+        req: CreateSwarmRequest,
+    ) -> Result<SwarmRun> {
+        self.paths.ensure_dirs()?;
+        let mut job = self.storage.get_job(conversation_id)?;
+        if matches!(
+            job.status,
+            JobStatus::Planning
+                | JobStatus::Executing
+                | JobStatus::Verifying
+                | JobStatus::WaitingApproval
+                | JobStatus::Paused
+        ) {
+            return Err(HarnessError::Io(std::io::Error::other(format!(
+                "Phiên làm việc `{}` đang ở trạng thái `{}` nên chưa thể chạy Swarm tiếp theo.",
+                job.id,
+                job.status.as_str()
+            ))));
+        }
+        if let Some(existing_swarm) = self.storage.get_swarm_run_by_job(conversation_id)?
+            && is_swarm_status_active(existing_swarm.status)
+        {
+            return Err(HarnessError::Io(std::io::Error::other(format!(
+                "Phiên Swarm `{}` đang ở trạng thái `{}`; vui lòng đợi hoàn tất hoặc dừng Swarm trước khi gửi chỉ dẫn tiếp theo.",
+                existing_swarm.id,
+                existing_swarm.status.as_str()
+            ))));
+        }
+
+        let ws_path = Path::new(&job.workspace);
+        fs::create_dir_all(ws_path)?;
+
+        let input_canon = req
+            .input_path
+            .as_deref()
+            .map(|p| normalize_absolute_path(Path::new(p)))
+            .transpose()?
+            .map(|p| p.to_string_lossy().to_string());
+
+        // Ensure prior turns exist in `chat_logs` before appending the new follow-up turn.
+        seed_chat_logs_from_job_messages(&self.storage, &job);
+
+        let mut messages: Vec<Message> =
+            serde_json::from_str(&job.messages_json).unwrap_or_default();
+        let next_turn = (messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .count() as i64)
+            + 1;
+        messages.push(Message::user(&req.prompt));
+        job.messages_json = serde_json::to_string(&messages)?;
+        if let Some(inp) = input_canon {
+            job.input_path = Some(inp);
+        }
+        job.status = JobStatus::Queued;
+        job.last_error = None;
+        self.storage.update_job(&job)?;
+
+        let now = Utc::now();
+        let swarm_id = Uuid::new_v4().to_string();
+        let goal_preview: String = req.prompt.trim().chars().take(160).collect();
+        let run = SwarmRun {
+            id: swarm_id.clone(),
+            job_id: job.id.clone(),
+            user_prompt: req.prompt,
+            goal: goal_preview,
+            status: SwarmStatus::Analyzing,
+            plan: None,
+            selected_skills: req.skill_hints,
+            rework_round: 0,
+            max_rework_rounds: req.max_rework_rounds as i64,
+            evaluation_score: None,
+            evaluation_summary: None,
+            final_output: None,
+            token_in: 0,
+            token_out: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        self.storage.create_swarm_run(&run)?;
+
+        if !run.user_prompt.trim().is_empty() {
+            let _ = self.storage.append_chat_log(&NewChatLogEntry::message(
+                &job.id,
+                next_turn,
+                "user",
+                &run.user_prompt,
+            ));
+        }
+        let _ = self.storage.append_swarm_message(
+            &swarm_id,
+            "user",
+            "orchestrator",
+            SwarmMessageKind::Dispatch,
+            &run.user_prompt,
+            Some(&json!({
+                "followup": true,
+                "conversationId": job.id,
+                "turnNo": next_turn,
+            })),
+        );
+
+        let system_model = self.default_llm().model_name().to_string();
+        for (agent_key, name, role) in [
+            ("orchestrator", "Orchestrator", SwarmAgentRole::Orchestrator),
+            ("evaluator", "Evaluator", SwarmAgentRole::Evaluator),
+            ("skill-improver", "Skill Improver", SwarmAgentRole::SkillImprover),
+        ] {
+            let node = SwarmAgentNode {
+                id: Uuid::new_v4().to_string(),
+                swarm_id: swarm_id.clone(),
+                agent_key: agent_key.to_string(),
+                name: name.to_string(),
+                role,
+                status: SwarmAgentStatus::Queued,
+                model: Some(system_model.clone()),
+                assigned_skills: Vec::new(),
+                servers: Vec::new(),
+                depends_on: Vec::new(),
+                objective: String::new(),
+                attempt: 1,
+                output_summary: None,
+                artifacts: Vec::new(),
+                error: None,
+                token_in: 0,
+                token_out: 0,
+                started_at: None,
+                finished_at: None,
+            };
+            self.storage.upsert_swarm_agent(&node)?;
+        }
+
+        append_trace(
+            &self.paths.traces_dir,
+            &job.id,
+            "swarm_followup_created",
+            json!({
+                "swarm_id": swarm_id,
+                "turn_no": next_turn,
                 "max_rework_rounds": run.max_rework_rounds,
                 "auto_apply_skill_improvements": req.auto_apply_skill_improvements,
             }),
@@ -486,6 +648,10 @@ impl SwarmOrchestrator {
         let candidate_skills = match_skills_for_prompt(&run.user_prompt, &all_skills, &merged_hints, 5);
         let kb_hits = self.knowledge.search(&run.user_prompt, 3)?;
         let mut kb_block = String::new();
+        if let Some(history_ctx) = format_prior_conversation_context(&job, &run.user_prompt) {
+            kb_block.push_str(&history_ctx);
+            kb_block.push_str("\n\n");
+        }
         for h in &kb_hits {
             kb_block.push_str(&format!("[Citation: {}]\n{}\n\n", h.citation(), h.content));
         }
@@ -1165,6 +1331,17 @@ impl SwarmOrchestrator {
         }
         job.status = JobStatus::Completed;
         self.storage.update_job(&job)?;
+        let completed_turn_no = (job_messages
+            .iter()
+            .filter(|m| m.role == agent_types::MessageRole::Assistant)
+            .count() as i64)
+            .max(1);
+        let _ = self.storage.append_chat_log(&NewChatLogEntry::message(
+            &run.job_id,
+            completed_turn_no,
+            "assistant",
+            &final_output,
+        ));
 
         append_trace(
             &self.paths.traces_dir,
@@ -5553,6 +5730,155 @@ pub fn extract_json_object(text: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Returns `true` when `status` represents an in-flight swarm execution phase.
+pub fn is_swarm_status_active(status: SwarmStatus) -> bool {
+    matches!(
+        status,
+        SwarmStatus::Analyzing
+            | SwarmStatus::Planning
+            | SwarmStatus::Executing
+            | SwarmStatus::Reviewing
+            | SwarmStatus::Evaluating
+            | SwarmStatus::Reworking
+            | SwarmStatus::ImprovingSkills
+    )
+}
+
+/// If `chat_logs` is currently empty for `job.id`, seeds it from persisted `job.messages_json`
+/// so appending a follow-up turn never hides earlier turns in the UI.
+pub fn seed_chat_logs_from_job_messages(storage: &Storage, job: &Job) {
+    let existing = match storage.list_chat_logs(&job.id) {
+        Ok(logs) => logs,
+        Err(_) => return,
+    };
+    if !existing.is_empty() {
+        return;
+    }
+    let messages: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap_or_default();
+    let mut turn_no: i64 = 0;
+    for msg in &messages {
+        let trimmed = msg.content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match msg.role {
+            MessageRole::User => {
+                turn_no += 1;
+                let _ = storage.append_chat_log(&NewChatLogEntry::message(
+                    &job.id,
+                    turn_no.max(1),
+                    "user",
+                    &msg.content,
+                ));
+            }
+            MessageRole::Assistant => {
+                let _ = storage.append_chat_log(&NewChatLogEntry::message(
+                    &job.id,
+                    turn_no.max(1),
+                    "assistant",
+                    &msg.content,
+                ));
+            }
+            MessageRole::System | MessageRole::Tool => {}
+        }
+    }
+}
+
+fn format_prior_conversation_context(job: &Job, current_prompt: &str) -> Option<String> {
+    let messages: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap_or_default();
+    let mut visible: Vec<(&str, &str)> = messages
+        .iter()
+        .filter_map(|m| {
+            let trimmed = m.content.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match m.role {
+                MessageRole::User => Some(("User", trimmed)),
+                MessageRole::Assistant => Some(("Coordinator", trimmed)),
+                MessageRole::System | MessageRole::Tool => None,
+            }
+        })
+        .collect();
+    if let Some((role, content)) = visible.last()
+        && *role == "User"
+        && *content == current_prompt.trim()
+    {
+        visible.pop();
+    }
+    if visible.is_empty() {
+        return None;
+    }
+    let start = visible.len().saturating_sub(6);
+    let mut block = String::from("<prior_conversation_context>\n");
+    for (role, content) in &visible[start..] {
+        let clipped = context::truncate_for_prompt(content, 700);
+        block.push_str(&format!("[{role}]: {clipped}\n\n"));
+    }
+    block.push_str("</prior_conversation_context>");
+    Some(context::truncate_for_prompt(&block, 3_000))
+}
+
+/// Builds a system prompt for the Swarm Coordinator when handling follow-up instructions
+/// inside a Swarm conversation (`source == "swarm"`), preserving workspace sandbox rules,
+/// active Craft Apps guides, and prior subagent outputs/artifacts.
+pub fn build_swarm_coordinator_system_prompt(
+    workspace: &str,
+    allow_external_read: bool,
+    allowed_read_dirs: &[PathBuf],
+    active_servers: &[String],
+    swarm_run: Option<&SwarmRun>,
+    swarm_agents: &[SwarmAgentNode],
+) -> String {
+    let mut prompt = crate::build_artcraft_system_guide_for_servers(
+        workspace,
+        allow_external_read,
+        allowed_read_dirs,
+        active_servers,
+    );
+    prompt.push_str(
+        "\n\nYou are the Swarm Coordinator continuing an existing multi-agent Swarm conversation.\n\
+         Respond directly to the user's follow-up instruction using the existing workspace files, prior agent outputs, and available Craft Apps tools.\n\
+         When editing or extending artifacts produced by earlier Swarm agents, operate directly on the existing files inside the workspace.\n",
+    );
+    if let Some(run) = swarm_run {
+        prompt.push_str("\n<swarm_coordinator_context>\n");
+        prompt.push_str(&format!("Swarm Run ID: {}\n", run.id));
+        prompt.push_str(&format!("Original Goal: {}\n", run.goal));
+        prompt.push_str(&format!("Status: {}\n", run.status.as_str()));
+        if let Some(score) = run.evaluation_score {
+            prompt.push_str(&format!("Evaluation Score: {score}/100\n"));
+        }
+        let mut artifacts: BTreeSet<&str> = BTreeSet::new();
+        for agent in swarm_agents {
+            if agent.role == SwarmAgentRole::Subagent {
+                if let Some(ref summary) = agent.output_summary
+                    && !summary.trim().is_empty()
+                {
+                    let clipped = context::truncate_for_prompt(summary.trim(), 400);
+                    prompt.push_str(&format!(
+                        "- Agent `{}` ({}): {}\n",
+                        agent.agent_key,
+                        agent.status.as_str(),
+                        clipped
+                    ));
+                }
+                for art in &agent.artifacts {
+                    artifacts.insert(art.as_str());
+                }
+            }
+        }
+        if !artifacts.is_empty() {
+            prompt.push_str("Artifacts produced in workspace:\n");
+            for art in artifacts {
+                prompt.push_str(&format!("  - {art}\n"));
+            }
+        }
+        prompt.push_str("</swarm_coordinator_context>\n");
+    }
+    prompt
 }
 
 #[cfg(test)]
