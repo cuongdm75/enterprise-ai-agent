@@ -154,7 +154,7 @@ fn playbook_for_server(server: &str, compact_pdf: bool) -> Option<String> {
             "  - Para: `para.alignCenter {}` (`para.alignLeft`/`para.alignRight`/`para.align`), `para.lineSpacing {\"value\":1.15}`, `para.spacing {\"before\"?:pt,\"after\"?:pt}`, `para.style {\"style\":\"Heading 1\"}`.\n",
             "  - Text (**Hazards!**): `text.insert {\"text\":\"...\", \"paragraphs\"?:true}`, `text.newParagraph {}`, `caret.docEnd {}`. `text.insert`/`word__type_text` replace active selection — run `caret.docEnd {}` first. After `insert.createHeader`/`insert.createFooter`, ALWAYS call `insert.closeHeader {}` before inserting body text.\n",
             "  - Save/PDF: `word__save_document {path:\"<workspace>/out.docx\"}` or `word__execute {command:\"file.exportPdf\", params:{path:\"<workspace>/out.pdf\"}}` (`export_pdf`).\n",
-            "- **QA**: Run `doc__ooxml_validate` + `doc__extract_text` after saving `.docx` to confirm non-empty body content (`doc__ooxml_read_part` inspects XML)."
+            "- **QA (read-only)**: `doc__ooxml_validate`, `doc__ooxml_read_part`, and `doc__extract_text` are read-only QA tools; run `doc__ooxml_validate` + `doc__extract_text` after saving `.docx` to confirm non-empty body content."
         ),
         "grid" => concat!(
             "### GridCraft (`grid__*`)\n",
