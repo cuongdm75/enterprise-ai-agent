@@ -1313,6 +1313,37 @@ pub async fn read_artifact_preview(
 }
 
 #[tauri::command]
+pub async fn export_markdown_to_docx(
+    rt: State<'_, AppRuntime>,
+    file_path: String,
+    output_path: Option<String>,
+    template_path: Option<String>,
+) -> Result<ArtifactDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        let out_buf = output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let tpl_buf = template_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        runtime
+            .export_markdown_to_docx(
+                PathBuf::from(&file_path).as_path(),
+                out_buf.as_deref(),
+                tpl_buf.as_deref(),
+            )
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("export_markdown_to_docx join error: {e}"))?
+}
+
+#[tauri::command]
 pub fn reveal_artifact_in_folder(
     rt: State<'_, AppRuntime>,
     file_path: String,

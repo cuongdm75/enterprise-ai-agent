@@ -354,32 +354,44 @@ pub(crate) fn validate_binary_office_or_pdf(
                     "OOXML `.{ext}` archive missing required part `{required_part}`"
                 )));
             }
-            // Inspect stored (uncompressed) XML parts for formula errors or unresolved placeholders
+            // Inspect XML parts (both stored and deflated ZIP entries) for formula errors,
+            // unresolved placeholders, or empty `.docx` body content.
+            let mut inspected_entries: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+                for idx in 0..archive.len() {
+                    let Ok(mut entry) = archive.by_index(idx) else {
+                        continue;
+                    };
+                    let entry_name = entry.name().to_string();
+                    if !entry_name.ends_with(".xml") || entry.size() > MAX_TEXT_VERIFY_BYTES {
+                        continue;
+                    }
+                    let mut xml_bytes = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
+                    if entry
+                        .by_ref()
+                        .take(MAX_TEXT_VERIFY_BYTES)
+                        .read_to_end(&mut xml_bytes)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(xml_str) = std::str::from_utf8(&xml_bytes) else {
+                        continue;
+                    };
+                    inspected_entries.insert(entry_name.clone());
+                    check_ooxml_part_xml(ext, &entry_name, xml_str).map_err(err)?;
+                }
+            }
+            // Fallback for synthetic stored ZIP entries whose header CRC was omitted in tests.
             for entry in &entries {
                 if entry.compression == 0
                     && entry.name.ends_with(".xml")
+                    && !inspected_entries.contains(&entry.name)
                     && let Some(xml_bytes) = extract_stored_zip_entry(bytes, entry)
                     && let Ok(xml_str) = std::str::from_utf8(xml_bytes)
                 {
-                    if ext == "xlsx" {
-                        for marker in SPREADSHEET_ERRORS {
-                            if xml_str.contains(marker) {
-                                return Err(err(format!(
-                                    "OOXML `.xlsx` part `{}` contains formula error `{marker}`",
-                                    entry.name
-                                )));
-                            }
-                        }
-                    } else if matches!(ext, "docx" | "pptx") {
-                        for marker in DOC_PLACEHOLDERS {
-                            if xml_str.contains(marker) {
-                                return Err(err(format!(
-                                    "OOXML `.{ext}` part `{}` contains unresolved placeholder `{marker}`",
-                                    entry.name
-                                )));
-                            }
-                        }
-                    }
+                    check_ooxml_part_xml(ext, &entry.name, xml_str).map_err(err)?;
                 }
             }
             return Ok(Some(format!(
@@ -399,6 +411,109 @@ pub(crate) fn validate_binary_office_or_pdf(
     }
 
     Ok(None)
+}
+
+fn check_ooxml_part_xml(ext: &str, entry_name: &str, xml_str: &str) -> Result<(), String> {
+    if ext == "xlsx" {
+        for marker in SPREADSHEET_ERRORS {
+            if xml_str.contains(marker) {
+                return Err(format!(
+                    "OOXML `.xlsx` part `{entry_name}` contains formula error `{marker}`"
+                ));
+            }
+        }
+    } else if matches!(ext, "docx" | "pptx") {
+        for marker in DOC_PLACEHOLDERS {
+            if xml_str.contains(marker) {
+                return Err(format!(
+                    "OOXML `.{ext}` part `{entry_name}` contains unresolved placeholder `{marker}`"
+                ));
+            }
+        }
+        if ext == "docx" && entry_name == "word/document.xml" {
+            if let Some(issue_msg) = inspect_docx_body_xml(xml_str) {
+                return Err(issue_msg);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inspect_docx_body_xml(xml: &str) -> Option<String> {
+    let body_start = xml.find("<w:body")?;
+    let body_open_end = xml[body_start..].find('>')? + body_start + 1;
+    let body_end = xml.rfind("</w:body>").unwrap_or(xml.len());
+    if body_open_end > body_end {
+        return None;
+    }
+    let body = &xml[body_open_end..body_end];
+
+    let mut plain = String::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("<w:t") {
+        let tag_start = cursor + rel;
+        let next_byte = body.as_bytes().get(tag_start + 4).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            cursor = tag_start + 4;
+            continue;
+        }
+        let Some(gt_rel) = body[tag_start..].find('>') else {
+            break;
+        };
+        let text_start = tag_start + gt_rel + 1;
+        if body[tag_start..text_start].ends_with("/>") {
+            cursor = text_start;
+            continue;
+        }
+        let Some(close_rel) = body[text_start..].find("</w:t>") else {
+            break;
+        };
+        let raw_t = &body[text_start..text_start + close_rel];
+        plain.push_str(raw_t);
+        plain.push(' ');
+        cursor = text_start + close_rel + "</w:t>".len();
+    }
+
+    let decoded = plain
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+
+    if decoded.trim().is_empty() {
+        return Some(
+            "OOXML `.docx` `word/document.xml` body is empty (contains no document text)"
+                .to_string(),
+        );
+    }
+
+    // Catch unresolved template placeholder tags such as `<<Giá WTI>>` or `[điền sau]`
+    if let Some(open_idx) = decoded.find("<<")
+        && let Some(close_rel) = decoded[open_idx + 2..].find(">>")
+        && close_rel > 0
+        && close_rel <= 80
+    {
+        let token = &decoded[open_idx..open_idx + 2 + close_rel + 2];
+        return Some(format!(
+            "OOXML `.docx` body contains unresolved template placeholder `{token}`"
+        ));
+    }
+
+    for marker in [
+        "[điền sau]",
+        "[Giá]",
+        "[Lãi suất]",
+        "Tiêu đề bài – ngày đăng DD/MM/YYYY",
+    ] {
+        if decoded.contains(marker) {
+            return Some(format!(
+                "OOXML `.docx` body contains unresolved skeleton placeholder `{marker}`"
+            ));
+        }
+    }
+
+    None
 }
 
 struct ZipEntryMeta {

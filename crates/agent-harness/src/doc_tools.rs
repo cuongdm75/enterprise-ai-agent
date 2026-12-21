@@ -39,6 +39,7 @@ pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
     };
 
     if active.contains("word") {
+        push_unique("doc__markdown_to_docx");
         push_unique("doc__ooxml_validate");
         push_unique("doc__ooxml_read_part");
     }
@@ -66,6 +67,7 @@ pub fn doc_extract_text_tool_spec() -> ToolSpec {
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     [
         "doc__extract_text",
+        "doc__markdown_to_docx",
         "doc__ooxml_validate",
         "doc__ooxml_read_part",
         "doc__xlsx_audit",
@@ -102,6 +104,55 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
                     }
                 },
                 "required": ["path"]
+            }),
+        },
+        "doc__markdown_to_docx" => ToolSpec {
+            name: "doc__markdown_to_docx".to_string(),
+            description: "Convert a Markdown file (`markdown_path`) or Markdown text (`markdown`) into a fully formatted Word `.docx` document (`output_path`) in one deterministic step, preserving all headings, lists, pipe tables, blockquotes, code blocks, and bold/italic formatting. Optional `template_path` (.docx/.dotx) is used strictly for styling (styles, theme, fonts, header/footer, page layout) while replacing template placeholder body text.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "markdown_path": {
+                        "type": "string",
+                        "description": "Path to a source Markdown (.md) file to convert (provide either `markdown_path` or `markdown`)"
+                    },
+                    "markdown": {
+                        "type": "string",
+                        "description": "Inline Markdown content to convert when not reading from `markdown_path`"
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination `.docx` path inside `<workspace>` (alias: `path`)"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Alias for `output_path` (destination `.docx` path inside `<workspace>`)"
+                    },
+                    "template_path": {
+                        "type": "string",
+                        "description": "Optional `.docx`/`.dotx` template path used strictly for styling (styles/theme/header/footer/page setup); template body placeholders are discarded"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional document title metadata"
+                    },
+                    "header_text": {
+                        "type": "string",
+                        "description": "Optional header text when generating without a template header"
+                    },
+                    "footer_page_numbers": {
+                        "type": "boolean",
+                        "description": "Whether to include `Trang PAGE / NUMPAGES` footer in standalone mode (default: true)"
+                    },
+                    "font_name": {
+                        "type": "string",
+                        "description": "Base font family in standalone mode (default: \"Times New Roman\")"
+                    },
+                    "font_size_pt": {
+                        "type": "number",
+                        "description": "Base font size in points in standalone mode (default: 13)"
+                    }
+                }
             }),
         },
         "doc__ooxml_validate" => ToolSpec {
@@ -215,27 +266,38 @@ pub fn execute_doc_tool(
     args: &Value,
     max_bytes: usize,
 ) -> std::result::Result<String, String> {
+    execute_doc_tool_with_workspace(None, tool_name, args, max_bytes)
+}
+
+/// Executes a native `doc__*` tool call with optional workspace base path resolution.
+pub fn execute_doc_tool_with_workspace(
+    workspace: Option<&Path>,
+    tool_name: &str,
+    args: &Value,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
     match tool_name {
+        "doc__markdown_to_docx" => execute_markdown_to_docx_tool(workspace, args),
         "doc__extract_text" => {
-            let path = require_existing_file(args)?;
+            let path = require_existing_file_in_workspace(workspace, args)?;
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let max_chars = args
                 .get("max_chars")
                 .and_then(|v| v.as_u64())
                 .map(|n| (n as usize).clamp(256, 64_000))
                 .unwrap_or(12_000);
-            extract_document_text(path, offset, max_chars)
+            extract_document_text(&path, offset, max_chars)
         }
         "doc__ooxml_validate" => {
-            let path = require_existing_file(args)?;
+            let path = require_existing_file_in_workspace(workspace, args)?;
             let check_redlining = args
                 .get("check_redlining")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            ooxml_validate(path, check_redlining)
+            ooxml_validate(&path, check_redlining)
         }
         "doc__ooxml_read_part" => {
-            let path = require_existing_file(args)?;
+            let path = require_existing_file_in_workspace(workspace, args)?;
             let part = args
                 .get("part")
                 .and_then(|v| v.as_str())
@@ -248,37 +310,143 @@ pub fn execute_doc_tool(
                 .and_then(|v| v.as_u64())
                 .map(|n| (n as usize).clamp(1, cap))
                 .unwrap_or_else(|| DEFAULT_READ_PART_BYTES.min(cap));
-            ooxml_read_part(path, part, offset, req_max)
+            ooxml_read_part(&path, part, offset, req_max)
         }
         "doc__xlsx_audit" => {
-            let path = require_existing_file(args)?;
-            xlsx_audit(path)
+            let path = require_existing_file_in_workspace(workspace, args)?;
+            xlsx_audit(&path)
         }
         "doc__pptx_inventory" => {
-            let path = require_existing_file(args)?;
+            let path = require_existing_file_in_workspace(workspace, args)?;
             let include_notes = args
                 .get("include_notes")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            pptx_inventory(path, include_notes)
+            pptx_inventory(&path, include_notes)
         }
         "doc__pdf_check_bboxes" => pdf_check_bboxes(args),
         other => Err(format!("unknown builtin doc tool `{other}`")),
     }
 }
 
-fn require_existing_file(args: &Value) -> std::result::Result<&Path, String> {
+fn resolve_tool_path(workspace: Option<&Path>, raw: &str) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(ws) = workspace {
+        ws.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn require_existing_file_in_workspace(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<std::path::PathBuf, String> {
     let raw_path = args
         .get("path")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing `path` argument".to_string())?;
-    let path = Path::new(raw_path);
+    let path = resolve_tool_path(workspace, raw_path);
     if !path.exists() || !path.is_file() {
         return Err(format!("file not found: `{}`", path.display()));
     }
     Ok(path)
+}
+
+fn execute_markdown_to_docx_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let raw_out = args
+        .get("output_path")
+        .or_else(|| args.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `output_path` (or `path`) argument for `doc__markdown_to_docx`".to_string())?;
+    let out_path = resolve_tool_path(workspace, raw_out);
+
+    let md_path = args
+        .get("markdown_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_tool_path(workspace, raw));
+
+    let inline_md = args
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+
+    if md_path.is_none() && inline_md.is_none() {
+        return Err(
+            "provide either `markdown_path` (path to .md file) or `markdown` (inline Markdown string)"
+                .to_string(),
+        );
+    }
+
+    let template_path = args
+        .get("template_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_tool_path(workspace, raw));
+
+    let mut opts = crate::md_to_docx::MarkdownToDocxOptions {
+        template_path,
+        title: args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        header_text: args
+            .get("header_text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        footer_page_numbers: args
+            .get("footer_page_numbers")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        ..Default::default()
+    };
+    if let Some(font) = args
+        .get("font_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        opts.font_name = font.to_string();
+    }
+    if let Some(sz) = args.get("font_size_pt").and_then(|v| v.as_f64()) {
+        opts.font_size_pt = sz as f32;
+    }
+
+    let report = if let Some(ref mp) = md_path {
+        crate::md_to_docx::convert_markdown_file_to_docx(mp, &out_path, &opts)?
+    } else if let Some(md) = inline_md {
+        crate::md_to_docx::convert_markdown_to_docx(md, &out_path, &opts)?
+    } else {
+        return Err("missing markdown input".to_string());
+    };
+
+    Ok(json!({
+        "ok": true,
+        "output_path": report.output_path.to_string_lossy(),
+        "bytes_written": report.bytes_written,
+        "headings": report.headings,
+        "paragraphs": report.paragraphs,
+        "list_items": report.list_items,
+        "tables": report.tables,
+        "code_blocks": report.code_blocks,
+        "blockquotes": report.blockquotes,
+        "used_template": report.used_template,
+    })
+    .to_string())
 }
 
 fn open_zip_archive(path: &Path) -> std::result::Result<ZipArchive<File>, String> {
@@ -797,6 +965,7 @@ fn ooxml_validate(path: &Path, check_redlining: bool) -> std::result::Result<Str
     let mut broken_rels = 0usize;
 
     let mut redline_stats = RedlineStats::default();
+    let mut docx_body_stats: Option<(usize, usize, usize)> = None;
     let mut pptx_sld_id_count: Option<usize> = None;
 
     for name in &all_names {
@@ -867,6 +1036,30 @@ fn ooxml_validate(path: &Path, check_redlining: bool) -> std::result::Result<Str
             }
         }
 
+        if kind == "docx" && name == "word/document.xml"
+            && let Ok(root) = parse_xml_tree(text)
+        {
+            let body = root
+                .find_descendants_local("body")
+                .into_iter()
+                .next()
+                .unwrap_or(&root);
+            let p_count = body.find_descendants_local("p").len();
+            let tbl_count = body.find_descendants_local("tbl").len();
+            let text_chars: usize = body
+                .find_descendants_local("t")
+                .into_iter()
+                .map(|t| t.collect_all_text().trim().chars().count())
+                .sum();
+            docx_body_stats = Some((p_count, tbl_count, text_chars));
+            if text_chars == 0 {
+                warnings.push(
+                    "word/document.xml body contains zero text characters (empty or skeleton-only document)"
+                        .to_string(),
+                );
+            }
+        }
+
         if kind == "docx" && check_redlining && is_word_story_part(&lower) {
             inspect_docx_redlining(name, text, &mut redline_stats, &mut errors);
         }
@@ -890,6 +1083,12 @@ fn ooxml_validate(path: &Path, check_redlining: bool) -> std::result::Result<Str
     let mut stats = serde_json::Map::new();
     stats.insert("relsChecked".to_string(), json!(rels_checked));
     stats.insert("brokenRels".to_string(), json!(broken_rels));
+
+    if let Some((body_p, body_tbl, body_chars)) = docx_body_stats {
+        stats.insert("bodyParagraphs".to_string(), json!(body_p));
+        stats.insert("bodyTables".to_string(), json!(body_tbl));
+        stats.insert("bodyChars".to_string(), json!(body_chars));
+    }
 
     if kind == "docx" && check_redlining {
         stats.insert("insCount".to_string(), json!(redline_stats.ins_count));
@@ -2604,7 +2803,11 @@ mod tests {
         let word_only = doc_tool_specs_for_servers(&["word".into()]);
         assert_eq!(
             word_only.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["doc__ooxml_validate", "doc__ooxml_read_part"]
+            vec![
+                "doc__markdown_to_docx",
+                "doc__ooxml_validate",
+                "doc__ooxml_read_part",
+            ]
         );
 
         let all = doc_tool_specs_for_servers(&[
@@ -2619,6 +2822,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "doc__markdown_to_docx",
                 "doc__ooxml_validate",
                 "doc__ooxml_read_part",
                 "doc__xlsx_audit",

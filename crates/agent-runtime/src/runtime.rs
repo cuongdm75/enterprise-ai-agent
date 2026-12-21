@@ -63,6 +63,7 @@ use crate::app_discovery::{
 use crate::apps_config::AppsSyncConfig;
 use crate::artifacts::{
     ArtifactDto, ArtifactPreviewDto, classify_artifact, collect_job_artifacts,
+    export_markdown_to_docx as convert_md_artifact_to_docx,
     read_artifact_preview as load_artifact_preview, reveal_in_file_manager,
 };
 use crate::cli_executor::CliExecutor;
@@ -3810,6 +3811,15 @@ impl AgentRuntime {
 
     pub fn read_artifact_preview(&self, file_path: &Path) -> Result<ArtifactPreviewDto> {
         load_artifact_preview(file_path)
+    }
+
+    pub fn export_markdown_to_docx(
+        &self,
+        md_path: &Path,
+        output_path: Option<&Path>,
+        template_path: Option<&Path>,
+    ) -> Result<ArtifactDto> {
+        convert_md_artifact_to_docx(md_path, output_path, template_path)
     }
 
     pub fn reveal_artifact_in_folder(&self, file_path: &Path) -> Result<()> {

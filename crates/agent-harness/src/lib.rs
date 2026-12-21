@@ -9,6 +9,7 @@ pub mod handoff;
 pub mod hybrid_dispatch;
 pub mod image_tools;
 pub mod loop_detector;
+pub mod md_to_docx;
 pub mod policy;
 pub mod research_tools;
 pub use research_tools::ResearchToolExecutor;
@@ -4425,10 +4426,16 @@ pub(crate) async fn dispatch_tool_call(
             },
         })
     } else if tool_name.starts_with("doc__") {
+        let ws_bg = workspace.map(Path::to_path_buf);
         let tool_bg = tool_name.to_string();
         let args_bg = normalized_args.clone();
         let res = tokio::task::spawn_blocking(move || {
-            builtin::execute_doc_tool(&tool_bg, &args_bg, max_file_chunk_bytes)
+            builtin::execute_doc_tool_with_workspace(
+                ws_bg.as_deref(),
+                &tool_bg,
+                &args_bg,
+                max_file_chunk_bytes,
+            )
         })
         .await
         .unwrap_or_else(|e| Err(format!("doc tool task failed: {e}")));

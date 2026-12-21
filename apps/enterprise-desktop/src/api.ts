@@ -1506,6 +1506,16 @@ export const api = {
   listJobArtifacts: (jobId: string) => invoke<ArtifactDto[]>("list_job_artifacts", { jobId }),
   readArtifactPreview: (filePath: string) =>
     invoke<ArtifactPreviewDto>("read_artifact_preview", { filePath }),
+  exportMarkdownToDocx: (
+    filePath: string,
+    outputPath?: string | null,
+    templatePath?: string | null
+  ) =>
+    invoke<ArtifactDto>("export_markdown_to_docx", {
+      filePath,
+      outputPath: outputPath ?? null,
+      templatePath: templatePath ?? null,
+    }),
   revealArtifactInFolder: (filePath: string) =>
     invoke<void>("reveal_artifact_in_folder", { filePath }),
   editArtifactWithEaa: (

@@ -49,7 +49,7 @@ pub use agent_rules::{
 pub use apps_config::AppsSyncConfig;
 pub use artifacts::{
     ArtifactDto, ArtifactPreviewDto, classify_artifact, collect_job_artifacts,
-    read_artifact_preview, reveal_in_file_manager,
+    export_markdown_to_docx, read_artifact_preview, reveal_in_file_manager,
 };
 pub use config::{
     effective_workspaces_dir, load_config, repair_mcp_servers, repair_mcp_servers_with_policy,

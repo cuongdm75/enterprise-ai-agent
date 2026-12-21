@@ -245,6 +245,7 @@ function ArtifactPreviewPanel({
   const [showRawSource, setShowRawSource] = useState(false);
   const [editInstruction, setEditInstruction] = useState("");
   const [submittingEdit, setSubmittingEdit] = useState(false);
+  const [exportingDocx, setExportingDocx] = useState(false);
   const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
   const reqIdRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -333,6 +334,23 @@ function ArtifactPreviewPanel({
     }
   };
 
+  const handleExportMarkdownToDocx = async () => {
+    if (exportingDocx) return;
+    setExportingDocx(true);
+    setError(null);
+    setInfoMsg(null);
+    try {
+      const exported = await api.exportMarkdownToDocx(selectedArtifact.filePath);
+      setInfoMsg(
+        `Đã xuất đầy đủ nội dung sang Word (.docx): ${exported.name} (${formatBytes(exported.sizeBytes)}).`
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setExportingDocx(false);
+    }
+  };
+
   const handleCopyContent = async () => {
     if (!preview?.textContent) return;
     try {
@@ -416,6 +434,17 @@ function ArtifactPreviewPanel({
         </div>
 
         <div className="artifact-header-actions">
+          {selectedArtifact.kind === "markdown" && (
+            <button
+              type="button"
+              style={{ padding: "5px 10px", fontSize: 12 }}
+              disabled={exportingDocx}
+              onClick={() => void handleExportMarkdownToDocx()}
+              title="Xuất toàn bộ nội dung Markdown (tiêu đề, danh sách, bảng, in đậm/nghiêng) sang tệp Word .docx"
+            >
+              {exportingDocx ? "Đang xuất..." : "Xuất Word (.docx)"}
+            </button>
+          )}
           <button
             type="button"
             className="primary"
