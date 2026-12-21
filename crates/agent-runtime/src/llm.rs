@@ -16,8 +16,9 @@ use agent_storage::secrets;
 use agent_types::{AppConfig, FlowDefinition, GatewayRouteConfig, LlmModelProfile, Message};
 use anyhow::Result;
 use llm_gateway::{
-    FallbackPolicy, GatewayProviderConfig, LlmGateway, LlmGatewayBuilder, ModelPricing,
-    ProviderKind, RetryPolicy, WebProviderKind, WebSessionTransport, is_web_model_alias,
+    FallbackEventCallback, FallbackPolicy, GatewayProviderConfig, LlmGateway, LlmGatewayBuilder,
+    ModelPricing, ProviderKind, RetryPolicy, ServedRouteInfo, WebProviderKind, WebSessionTransport,
+    is_web_model_alias,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,6 +97,7 @@ fn config_fingerprint(
     cfg: &AppConfig,
     provider_override: Option<&str>,
     web_transport: Option<&Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<&FallbackEventCallback>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
 
@@ -155,6 +157,10 @@ fn config_fingerprint(
         .map(|t| Arc::as_ptr(t) as *const () as usize)
         .unwrap_or(0);
     wt_ptr.hash(&mut hasher);
+    let fb_ptr = on_fallback
+        .map(|cb| Arc::as_ptr(cb) as *const () as usize)
+        .unwrap_or(0);
+    fb_ptr.hash(&mut hasher);
     secrets::secret_generation().hash(&mut hasher);
 
     const KNOWN_KEY_ENVS: &[&str] = &[
@@ -467,14 +473,28 @@ pub fn build_gateway_with_web_transport(
     provider_override: Option<&str>,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
 ) -> Result<Arc<LlmGateway>> {
-    let key = config_fingerprint(cfg, provider_override, web_transport.as_ref());
+    build_gateway_with_options(cfg, provider_override, web_transport, None)
+}
+
+pub fn build_gateway_with_options(
+    cfg: &AppConfig,
+    provider_override: Option<&str>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
+) -> Result<Arc<LlmGateway>> {
+    let key = config_fingerprint(
+        cfg,
+        provider_override,
+        web_transport.as_ref(),
+        on_fallback.as_ref(),
+    );
     if let Ok(guard) = gateway_cache().read()
         && let Some(cached) = guard.get(&key)
     {
         return Ok(Arc::clone(cached));
     }
 
-    let built = build_gateway_uncached(cfg, provider_override, web_transport)?;
+    let built = build_gateway_uncached(cfg, provider_override, web_transport, on_fallback)?;
     if let Ok(mut guard) = gateway_cache().write() {
         if guard.len() >= MAX_CACHED_GATEWAYS {
             guard.clear();
@@ -484,10 +504,62 @@ pub fn build_gateway_with_web_transport(
     Ok(built)
 }
 
+/// Resets the circuit breaker for a matching route/web provider across all cached gateways
+/// (e.g. immediately after a WebView signals `ready` following recovery or re-authentication).
+pub fn reset_gateway_route_circuit(route_id_or_alias: &str) -> usize {
+    let mut reset_count = 0usize;
+    if let Ok(guard) = gateway_cache().read() {
+        for gw in guard.values() {
+            if gw.reset_route_circuit(route_id_or_alias) {
+                reset_count += 1;
+            }
+        }
+    }
+    reset_count
+}
+
+/// Returns the most recent `ServedRouteInfo` recorded by the active cached `LlmGateway`
+/// matching the given configuration, if any.
+pub fn latest_served_route_for(
+    cfg: &AppConfig,
+    provider_override: Option<&str>,
+    web_transport: Option<&Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<&FallbackEventCallback>,
+) -> Option<ServedRouteInfo> {
+    let effective_override = if provider_override.is_none() {
+        if is_web_model_alias(&cfg.llm.model) {
+            Some(cfg.llm.model.as_str())
+        } else if WebProviderKind::parse(&cfg.llm.provider).is_some() {
+            Some(cfg.llm.provider.as_str())
+        } else {
+            None
+        }
+    } else {
+        provider_override
+    };
+    let key = config_fingerprint(cfg, effective_override, web_transport, on_fallback);
+    if let Ok(guard) = gateway_cache().read()
+        && let Some(gw) = guard.get(&key)
+        && let Some(info) = gw.last_served_route()
+    {
+        return Some(info);
+    }
+    // Also check without the synthesized override in case the gateway was cached with `None`.
+    let key_plain = config_fingerprint(cfg, provider_override, web_transport, on_fallback);
+    if key_plain != key
+        && let Ok(guard) = gateway_cache().read()
+        && let Some(gw) = guard.get(&key_plain)
+    {
+        return gw.last_served_route();
+    }
+    None
+}
+
 fn build_gateway_uncached(
     cfg: &AppConfig,
     provider_override: Option<&str>,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
 ) -> Result<Arc<LlmGateway>> {
     let override_str = provider_override.map(str::trim).filter(|s| !s.is_empty());
 
@@ -686,6 +758,9 @@ fn build_gateway_uncached(
     if let Some(transport) = web_transport {
         builder = builder.web_transport(transport);
     }
+    if let Some(cb) = on_fallback {
+        builder = builder.on_fallback(cb);
+    }
     if let Some(pid) = primary_route {
         builder = builder.primary_route(pid);
     }
@@ -717,6 +792,16 @@ pub fn build_provider_with_web_transport(
     purpose: ProviderPurpose,
     provider_override: Option<&str>,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Result<Arc<dyn LlmProvider>> {
+    build_provider_with_options(cfg, purpose, provider_override, web_transport, None)
+}
+
+pub fn build_provider_with_options(
+    cfg: &AppConfig,
+    purpose: ProviderPurpose,
+    provider_override: Option<&str>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
 ) -> Result<Arc<dyn LlmProvider>> {
     let mode = provider_override.unwrap_or(cfg.llm.provider.as_str());
     if mode.eq_ignore_ascii_case("scripted") {
@@ -759,7 +844,8 @@ pub fn build_provider_with_web_transport(
         } else {
             provider_override
         };
-        let gateway = build_gateway_with_web_transport(cfg, effective_override, web_transport)?;
+        let gateway =
+            build_gateway_with_options(cfg, effective_override, web_transport, on_fallback)?;
         return Ok(gateway as Arc<dyn LlmProvider>);
     }
 
@@ -1014,11 +1100,34 @@ pub fn build_model_pool_with_web_transport(
     default_provider: Arc<dyn LlmProvider>,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
 ) -> Arc<ModelPool> {
+    build_model_pool_with_options(cfg, default_provider, web_transport, None)
+}
+
+pub fn build_model_pool_with_options(
+    cfg: &AppConfig,
+    default_provider: Arc<dyn LlmProvider>,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
+) -> Arc<ModelPool> {
     if default_provider.model_name().starts_with("scripted") {
         return Arc::new(ModelPool::single(default_provider));
     }
 
-    let key = config_fingerprint(cfg, None, web_transport.as_ref());
+    let default_model = default_provider.model_name().trim().to_string();
+    let is_web_primary = is_web_model_alias(&default_model)
+        || WebProviderKind::parse(&cfg.llm.provider).is_some()
+        || cfg
+            .gateway
+            .primary_route
+            .as_deref()
+            .is_some_and(|r| WebProviderKind::parse(r).is_some());
+
+    let mut key_hasher = DefaultHasher::new();
+    config_fingerprint(cfg, None, web_transport.as_ref(), on_fallback.as_ref())
+        .hash(&mut key_hasher);
+    default_model.hash(&mut key_hasher);
+    let key = key_hasher.finish();
+
     if let Ok(guard) = model_pool_cache().read()
         && let Some((cached_entries, cached_factory)) = guard.get(&key)
     {
@@ -1032,8 +1141,33 @@ pub fn build_model_pool_with_web_transport(
     let profiles = cfg
         .llm
         .effective_profiles(cfg.harness.vision_model.as_deref());
-    let mut entries = Vec::with_capacity(profiles.len());
+    let mut entries = Vec::with_capacity(profiles.len() + 1);
+    let mut has_primary_slot = false;
     for mut profile in profiles {
+        let is_primary_or_reasoning = profile.id.eq_ignore_ascii_case("primary")
+            || profile.role.eq_ignore_ascii_case("reasoning");
+        let is_vision_slot = profile.role.eq_ignore_ascii_case("vision") || profile.supports_vision;
+
+        // When the user's active primary route is a Web LLM (e.g. `web/gemini/4-hydrogen`),
+        // rebind the `primary` / `reasoning` slot to `default_provider` instead of letting
+        // a stale API entry in `[[llm.models]]` (e.g. `deepseek-v4.1-flash`) hijack swarm
+        // workers and reasoning turns back to paid API routes.
+        if is_web_primary && is_primary_or_reasoning && !is_vision_slot {
+            has_primary_slot = true;
+            profile.model = default_model.clone();
+            profile.provider = Some(cfg.llm.provider.clone());
+            profile.base_url = None;
+            // Consumer WebAccount DOM bridge sends text prompts rather than API `Message.images`
+            // payloads, so keep `supports_vision = false` here so dedicated `vision` slots
+            // (e.g. `gemma4:31b`) continue serving VisualVerifier / PDF image inspection.
+            profile.supports_vision = false;
+            entries.push(ModelPoolEntry {
+                profile,
+                provider: Arc::clone(&default_provider),
+            });
+            continue;
+        }
+
         profile.supports_vision = profile.supports_vision
             || profile.role.eq_ignore_ascii_case("vision")
             || infer_vision_support(&profile.model);
@@ -1048,6 +1182,26 @@ pub fn build_model_pool_with_web_transport(
                 );
             }
         }
+    }
+
+    if is_web_primary && !has_primary_slot {
+        entries.insert(
+            0,
+            ModelPoolEntry {
+                profile: LlmModelProfile {
+                    id: "primary".to_string(),
+                    label: "Model chính (Web Account)".to_string(),
+                    model: default_model.clone(),
+                    provider: Some(cfg.llm.provider.clone()),
+                    base_url: None,
+                    role: "reasoning".to_string(),
+                    strengths: "Tài khoản Web đang chọn làm model chính cho lập kế hoạch và thực thi"
+                        .to_string(),
+                    supports_vision: false,
+                },
+                provider: Arc::clone(&default_provider),
+            },
+        );
     }
 
     let cfg_clone = cfg.clone();
@@ -2003,5 +2157,145 @@ mod tests {
         )
         .expect("ollama p3");
         assert!(!Arc::ptr_eq(&p1, &p3));
+    }
+
+    #[tokio::test]
+    async fn web_primary_model_pool_keeps_reasoning_on_web_instead_of_stale_api_slot() {
+        use llm_gateway::web_transport::{WebAccountInfo, WebProviderStatus, WebStreamEvent};
+        use tokio::sync::mpsc;
+
+        struct EchoWebTransport;
+        #[async_trait::async_trait]
+        impl WebSessionTransport for EchoWebTransport {
+            async fn send_prompt(
+                &self,
+                provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> llm_gateway::GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let (tx, rx) = mpsc::channel(4);
+                let label = provider.display_label().to_string();
+                tokio::spawn(async move {
+                    let _ = tx.send(WebStreamEvent::Delta(label)).await;
+                    let _ = tx.send(WebStreamEvent::Done).await;
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        // Exact reproduction of real user config.toml where primary is `gemini_web`
+        // (`web/gemini/4-hydrogen`) while `[[llm.models]]` still contains legacy
+        // `primary = deepseek-v4.1-flash` and `vision = gemma4:31b`.
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "gemini_web".to_string();
+        cfg.llm.base_url = "https://ollama.com".to_string();
+        cfg.llm.model = "web/gemini/4-hydrogen".to_string();
+        cfg.llm.models = vec![
+            LlmModelProfile {
+                id: "primary".to_string(),
+                label: "Model chính (Suy luận sâu)".to_string(),
+                model: "deepseek-v4.1-flash".to_string(),
+                provider: None,
+                base_url: None,
+                role: "reasoning".to_string(),
+                strengths: "Suy luận sâu".to_string(),
+                supports_vision: false,
+            },
+            LlmModelProfile {
+                id: "vision".to_string(),
+                label: "Vision Model".to_string(),
+                model: "gemma4:31b".to_string(),
+                provider: None,
+                base_url: None,
+                role: "vision".to_string(),
+                strengths: "Đọc ảnh".to_string(),
+                supports_vision: true,
+            },
+        ];
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+        cfg.gateway.fallback_routes = vec!["ollama-fallback".to_string()];
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "ollama-primary".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "deepseek-v4.1-flash".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "ollama-fallback".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "gpt-oss:120b".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "ollama-vision".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "gemma4:31b".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "web/gemini-default".to_string(),
+                provider: "gemini_web".to_string(),
+                model: "web/gemini/4-hydrogen".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let transport: Arc<dyn WebSessionTransport> = Arc::new(EchoWebTransport);
+        let default_provider = build_provider_with_web_transport(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "test".into(),
+            },
+            None,
+            Some(Arc::clone(&transport)),
+        )
+        .expect("build web primary");
+        assert_eq!(default_provider.model_name(), "web/gemini/4-hydrogen");
+
+        let pool =
+            build_model_pool_with_web_transport(&cfg, Arc::clone(&default_provider), Some(transport));
+
+        // Primary and reasoning MUST resolve to the active Web LLM, NOT stale `deepseek-v4.1-flash`!
+        let (p_model, p_prov) = pool.resolve("primary").expect("resolve primary");
+        assert_eq!(p_model, "web/gemini/4-hydrogen");
+        assert!(Arc::ptr_eq(&p_prov, &default_provider));
+
+        let (r_model, r_prov) = pool.resolve("reasoning").expect("resolve reasoning");
+        assert_eq!(r_model, "web/gemini/4-hydrogen");
+        assert!(Arc::ptr_eq(&r_prov, &default_provider));
+
+        // Catalog prompt shown to Swarm Orchestrator must advertise web/gemini/4-hydrogen, NOT deepseek-v4.1-flash.
+        let catalog = pool.catalog_prompt();
+        assert!(
+            catalog.contains("web/gemini/4-hydrogen"),
+            "catalog should advertise active web model: {catalog}"
+        );
+        assert!(
+            !catalog.contains("deepseek-v4.1-flash"),
+            "catalog must not advertise stale API model when web primary is active: {catalog}"
+        );
+
+        // Vision slot must remain available for dedicated image/PDF inspection.
+        let vision = pool.vision_provider().expect("vision provider preserved");
+        assert_eq!(vision.model_name(), "gemma4:31b");
     }
 }

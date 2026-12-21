@@ -55,14 +55,24 @@
     return cachedAdapter;
   }
 
+  const CMD_WEB_STREAM_CHUNK = "plugin:web-bridge|on_web_stream_chunk";
+  const CMD_WEB_BRIDGE_EVENT = "plugin:web-bridge|on_web_bridge_event";
+
   function tauriInvoke(cmd, args) {
     try {
+      let promise = null;
       if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === "function") {
-        return window.__TAURI__.core.invoke(cmd, args);
+        promise = window.__TAURI__.core.invoke(cmd, args);
+      } else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
+        promise = window.__TAURI_INTERNALS__.invoke(cmd, args);
       }
-      if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
-        return window.__TAURI_INTERNALS__.invoke(cmd, args);
+      if (promise && typeof promise.catch === "function") {
+        return promise.catch((err) => {
+          console.warn("[EAA Bridge] invoke rejected:", cmd, err);
+          return null;
+        });
       }
+      return Promise.resolve(promise);
     } catch (err) {
       console.warn("[EAA Bridge] invoke failed:", cmd, err);
     }
@@ -74,6 +84,9 @@
     streamBoundRequestId: null,
     activeReader: null,
     activeReaderRequestId: null,
+    activeXhr: null,
+    activeXhrRequestId: null,
+    streamStartWatchdog: null,
     lastReportedStatus: null,
     streamCompletedForRequest: false,
     hasSentMessageInTab: false,
@@ -85,11 +98,19 @@
     ipcChain: Promise.resolve(),
   };
 
+  function clearStreamStartWatchdog() {
+    if (state.streamStartWatchdog) {
+      clearTimeout(state.streamStartWatchdog);
+      state.streamStartWatchdog = null;
+    }
+  }
+
   function abortRequest(requestId) {
     const reqId = requestId ? String(requestId) : null;
     if (reqId && state.activeRequestId && state.activeRequestId !== reqId) {
       return false;
     }
+    clearStreamStartWatchdog();
     if (state.flushTimer) {
       clearTimeout(state.flushTimer);
       state.flushTimer = null;
@@ -102,6 +123,10 @@
       try {
         readerToCancel.cancel().catch(() => {});
       } catch (_) {}
+    }
+    if (state.activeXhr && (!reqId || state.activeXhrRequestId === reqId)) {
+      state.activeXhr = null;
+      state.activeXhrRequestId = null;
     }
     if (!reqId || state.activeRequestId === reqId) {
       state.activeRequestId = null;
@@ -120,7 +145,7 @@
       error: error ? String(error) : null,
     };
     state.ipcChain = state.ipcChain
-      .then(() => tauriInvoke("on_web_stream_chunk", payload))
+      .then(() => tauriInvoke(CMD_WEB_STREAM_CHUNK, payload))
       .catch(() => {});
   }
 
@@ -178,7 +203,7 @@
 
   function emitBridgeEvent(eventName, detail) {
     const adapter = getAdapter();
-    tauriInvoke("on_web_bridge_event", {
+    tauriInvoke(CMD_WEB_BRIDGE_EVENT, {
       provider: adapter.provider,
       event: eventName,
       detail: detail ? String(detail) : null,
@@ -328,25 +353,74 @@
     try {
       const outer = JSON.parse(line);
       if (!Array.isArray(outer)) return null;
+      let latestText = null;
       for (const item of outer) {
         if (Array.isArray(item) && item[0] === "wrb.fr" && typeof item[2] === "string") {
           const inner = JSON.parse(item[2]);
           // Common path: inner[4][0][1][0] holds the cumulative assistant response string
           if (Array.isArray(inner) && Array.isArray(inner[4]) && Array.isArray(inner[4][0])) {
             const candidate = inner[4][0];
-            if (Array.isArray(candidate[1]) && typeof candidate[1][0] === "string") {
-              return candidate[1][0];
-            }
-            if (typeof candidate[1] === "string") {
-              return candidate[1];
+            if (Array.isArray(candidate[1])) {
+              const parts = candidate[1].filter((p) => typeof p === "string");
+              if (parts.length > 0) {
+                latestText = parts.join("");
+              }
+            } else if (typeof candidate[1] === "string") {
+              latestText = candidate[1];
             }
           }
         }
       }
+      return latestText;
     } catch (_) {
       // Ignore length prefixes or non-JSON lines
     }
     return null;
+  }
+
+  function processStreamLine(rawLine, requestId, adapter, streamCtx) {
+    const line = rawLine.trim();
+    if (!line) return false;
+
+    if (adapter.streamFormat === "gemini_batch") {
+      if (line === ")]}'" || /^\d+$/.test(line)) return false;
+      const fullText = extractGeminiTextFromEnvelope(line);
+      if (fullText !== null) {
+        const delta = computeCumulativeDelta(fullText, streamCtx);
+        if (delta) {
+          emitChunk(requestId, delta, false, null);
+        }
+      }
+      return false;
+    }
+
+    // SSE formats (ChatGPT & Claude)
+    if (!line.startsWith("data:")) return false;
+    const payload = line.slice(5).trim();
+    if (!payload) return false;
+
+    if (payload === "[DONE]") {
+      emitChunk(requestId, "", true, null);
+      return true;
+    }
+
+    const parsed =
+      adapter.streamFormat === "claude_sse"
+        ? parseClaudePayload(payload)
+        : parseChatGptPayload(payload, streamCtx);
+
+    if (parsed.error) {
+      emitChunk(requestId, "", true, parsed.error);
+      return true;
+    }
+    if (parsed.delta) {
+      emitChunk(requestId, parsed.delta, false, null);
+    }
+    if (parsed.done) {
+      emitChunk(requestId, "", true, null);
+      return true;
+    }
+    return false;
   }
 
   async function consumeClonedStream(response, requestId) {
@@ -356,6 +430,7 @@
       lastCumulativeText: "",
       lastChatGptPointer: "",
     };
+    clearStreamStartWatchdog();
 
     if (status === 429) {
       emitChunk(requestId, "", true, "RATE_LIMITED: HTTP 429");
@@ -379,48 +454,8 @@
     let finished = false;
 
     const processLine = (rawLine) => {
-      const line = rawLine.trim();
-      if (!line) return;
-
-      if (adapter.streamFormat === "gemini_batch") {
-        if (line === ")]}'" || /^\d+$/.test(line)) return;
-        const fullText = extractGeminiTextFromEnvelope(line);
-        if (fullText !== null) {
-          const delta = computeCumulativeDelta(fullText, streamCtx);
-          if (delta) {
-            emitChunk(requestId, delta, false, null);
-          }
-        }
-        return;
-      }
-
-      // SSE formats (ChatGPT & Claude)
-      if (!line.startsWith("data:")) return;
-      const payload = line.slice(5).trim();
-      if (!payload) return;
-
-      if (payload === "[DONE]") {
+      if (processStreamLine(rawLine, requestId, adapter, streamCtx)) {
         finished = true;
-        emitChunk(requestId, "", true, null);
-        return;
-      }
-
-      const parsed =
-        adapter.streamFormat === "claude_sse"
-          ? parseClaudePayload(payload)
-          : parseChatGptPayload(payload, streamCtx);
-
-      if (parsed.error) {
-        finished = true;
-        emitChunk(requestId, "", true, parsed.error);
-        return;
-      }
-      if (parsed.delta) {
-        emitChunk(requestId, parsed.delta, false, null);
-      }
-      if (parsed.done) {
-        finished = true;
-        emitChunk(requestId, "", true, null);
       }
     };
 
@@ -540,6 +575,154 @@
           }
           throw err;
         });
+    };
+  }
+
+  // Also intercept XMLHttpRequest for providers (notably Google Gemini / Wiz `StreamGenerate`)
+  // that stream responses over XHR `onprogress` rather than `window.fetch`.
+  // Fast-path: zero overhead when no EAA request is active or URL does not match.
+  if (typeof window.XMLHttpRequest === "function" && window.XMLHttpRequest.prototype) {
+    const origXhrOpen = window.XMLHttpRequest.prototype.open;
+    const origXhrSend = window.XMLHttpRequest.prototype.send;
+
+    window.XMLHttpRequest.prototype.open = function (method, url) {
+      try {
+        this.__eaaUrl = typeof url === "string" ? url : String(url || "");
+      } catch (_) {
+        this.__eaaUrl = "";
+      }
+      return origXhrOpen.apply(this, arguments);
+    };
+
+    window.XMLHttpRequest.prototype.send = function () {
+      const urlStr = this.__eaaUrl || "";
+      const reqId = state.activeRequestId;
+      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr)) {
+        return origXhrSend.apply(this, arguments);
+      }
+
+      const xhr = this;
+      const adapter = getAdapter();
+      state.streamBoundRequestId = reqId;
+      state.activeXhr = xhr;
+      state.activeXhrRequestId = reqId;
+      clearStreamStartWatchdog();
+
+      const streamCtx = {
+        lastCumulativeText: "",
+        lastChatGptPointer: "",
+      };
+      let processedLen = 0;
+      let lineBuffer = "";
+      let finished = false;
+      let checkedStatus = false;
+
+      const cleanupXhr = () => {
+        if (state.activeXhr === xhr) {
+          state.activeXhr = null;
+          state.activeXhrRequestId = null;
+        }
+        if (state.streamBoundRequestId === reqId) {
+          state.streamBoundRequestId = null;
+        }
+        state.streamCompletedForRequest = true;
+      };
+
+      const drainAvailableText = (flushTail) => {
+        if (finished || state.activeRequestId !== reqId) return;
+        if (!checkedStatus && xhr.readyState >= 2 && xhr.status > 0) {
+          checkedStatus = true;
+          if (xhr.status === 429) {
+            finished = true;
+            emitChunk(reqId, "", true, "RATE_LIMITED: HTTP 429");
+            cleanupXhr();
+            return;
+          }
+          if (xhr.status === 401 || xhr.status === 403) {
+            finished = true;
+            emitBridgeEvent("attention_needed", "HTTP " + xhr.status + " auth required");
+            emitChunk(reqId, "", true, "AUTH_REQUIRED: HTTP " + xhr.status);
+            cleanupXhr();
+            return;
+          }
+        }
+        let text = "";
+        try {
+          if (xhr.responseType === "" || xhr.responseType === "text") {
+            text = xhr.responseText || "";
+          }
+        } catch (_) {
+          return;
+        }
+        if (text.length > processedLen) {
+          lineBuffer += text.slice(processedLen);
+          processedLen = text.length;
+          let nlIdx = lineBuffer.indexOf("\n");
+          if (nlIdx !== -1) {
+            let start = 0;
+            while (nlIdx !== -1) {
+              if (processStreamLine(lineBuffer.slice(start, nlIdx), reqId, adapter, streamCtx)) {
+                finished = true;
+                break;
+              }
+              start = nlIdx + 1;
+              nlIdx = lineBuffer.indexOf("\n", start);
+            }
+            lineBuffer = finished ? "" : lineBuffer.slice(start);
+          }
+        }
+        if (flushTail && !finished && state.activeRequestId === reqId) {
+          if (lineBuffer.trim()) {
+            if (processStreamLine(lineBuffer, reqId, adapter, streamCtx)) {
+              finished = true;
+            }
+            lineBuffer = "";
+          }
+          if (!finished && state.activeRequestId === reqId) {
+            finished = true;
+            emitChunk(reqId, "", true, null);
+          }
+          cleanupXhr();
+        }
+      };
+
+      xhr.addEventListener("progress", () => drainAvailableText(false));
+      xhr.addEventListener("readystatechange", () => {
+        if (xhr.readyState === 3) {
+          drainAvailableText(false);
+        } else if (xhr.readyState === 4) {
+          if (xhr.status === 0 && !finished && state.activeRequestId === reqId) {
+            finished = true;
+            emitChunk(reqId, "", true, "XHR_NETWORK_ERROR: status 0");
+            cleanupXhr();
+          } else {
+            drainAvailableText(true);
+          }
+        }
+      });
+      xhr.addEventListener("error", () => {
+        if (!finished && state.activeRequestId === reqId) {
+          finished = true;
+          emitChunk(reqId, "", true, "XHR_ERROR: network request failed");
+          cleanupXhr();
+        }
+      });
+      xhr.addEventListener("abort", () => {
+        if (!finished && state.activeRequestId === reqId) {
+          finished = true;
+          emitChunk(reqId, "", true, "XHR_ABORTED");
+          cleanupXhr();
+        }
+      });
+      xhr.addEventListener("timeout", () => {
+        if (!finished && state.activeRequestId === reqId) {
+          finished = true;
+          emitChunk(reqId, "", true, "XHR_TIMEOUT");
+          cleanupXhr();
+        }
+      });
+
+      return origXhrSend.apply(this, arguments);
     };
   }
 
@@ -885,9 +1068,19 @@
       el.dispatchEvent(new Event("change", { bubbles: true }));
     } else {
       // ContentEditable (ProseMirror / Quill / ChatGPT div#prompt-textarea):
-      // Prefer a single atomic ClipboardEvent("paste") with DataTransfer to avoid
-      // O(N^2) layout/undo overhead of execCommand("insertText") on large prompts.
+      // Place selection inside `el` before dispatching paste/insertText so Angular/Quill
+      // (Gemini) and React/ProseMirror (ChatGPT/Claude) register the text change immediately.
       el.textContent = "";
+      try {
+        const sel = window.getSelection && window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch (_) {}
       let inserted = false;
       try {
         const dt = new DataTransfer();
@@ -916,6 +1109,10 @@
       if (!inserted) {
         el.textContent = text;
         el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      } else {
+        try {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        } catch (_) {}
       }
     }
   }
@@ -1096,6 +1293,23 @@
           })
         );
       }
+
+      // Event-driven stream-start watchdog: if no fetch/XHR stream endpoint matched within
+      // 12s after submit, inspect page state once to surface login/CAPTCHA redirects early.
+      const submittedReqId = String(requestId);
+      clearStreamStartWatchdog();
+      state.streamStartWatchdog = setTimeout(() => {
+        state.streamStartWatchdog = null;
+        if (
+          state.activeRequestId === submittedReqId &&
+          state.streamBoundRequestId !== submittedReqId &&
+          !state.streamCompletedForRequest
+        ) {
+          try {
+            detectPageState(true);
+          } catch (_) {}
+        }
+      }, 12000);
       return true;
     } catch (err) {
       emitChunk(requestId, "", true, "BRIDGE_ERROR: " + (err && err.message ? err.message : String(err)));

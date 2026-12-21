@@ -49,12 +49,14 @@ use self_updater::{
     EaaSelfUpdater, eaa_check_for_updates, eaa_dismiss_update_version, eaa_download_update,
     eaa_get_update_settings, eaa_get_update_status, eaa_install_update, eaa_save_update_settings,
 };
-use state::{APP_INDEX_UPDATED_EVENT, AppIndexUpdatedDto, AppState};
+use state::{
+    APP_INDEX_UPDATED_EVENT, AppIndexUpdatedDto, AppState, LLM_ROUTE_FALLBACK_EVENT,
+};
 use tauri::{Emitter, Manager};
 use web_transport::{
     TauriWebSessionTransport, complete_web_login_manually, disconnect_web_provider,
     discover_web_provider_models, get_all_web_providers_status, on_web_bridge_event,
-    on_web_stream_chunk, open_web_login_window, select_web_provider_model,
+    on_web_stream_chunk, open_web_login_window, select_web_provider_model, web_bridge_plugin,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -81,6 +83,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(web_bridge_plugin())
         .manage(Arc::clone(&runtime))
         .manage(Arc::clone(&app_state))
         .manage(Arc::clone(&self_updater))
@@ -93,6 +96,23 @@ pub fn run() {
                 Arc::clone(&web_transport) as Arc<dyn llm_gateway::WebSessionTransport>;
             runtime.set_web_transport(web_transport_dyn);
             app.manage(Arc::clone(&web_transport));
+
+            // Forward LLM route fallback events visibly to the desktop UI for both chat & swarm.
+            let app_handle_fallback = app.handle().clone();
+            let mut fallback_rx = runtime.subscribe_route_fallbacks();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match fallback_rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_handle_fallback.emit(LLM_ROUTE_FALLBACK_EVENT, &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "llm-route-fallback receiver lagged");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
 
             let hidden_browser = Arc::new(TauriHiddenBrowserBackend::new(
                 app.handle().clone(),

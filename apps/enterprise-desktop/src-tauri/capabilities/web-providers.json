@@ -19,6 +19,7 @@
     ]
   },
   "permissions": [
-    "core:default"
+    "core:default",
+    "web-bridge:default"
   ]
 }

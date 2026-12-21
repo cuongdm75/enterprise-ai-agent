@@ -25,6 +25,9 @@ use crate::web_transport::{
 };
 
 pub const DEFAULT_WEB_PROVIDER_TIMEOUT_SECS: u64 = 120;
+/// Waiting for the first token (TTFT) on consumer web thinking models (e.g. Gemini 4 Hydrogen,
+/// GPT-5 Thinking, o3) can legitimately exceed 45s before output begins streaming.
+pub const DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS: u64 = 45;
 
 #[derive(Debug, Clone)]
@@ -293,6 +296,8 @@ pub struct WebAccountProvider {
     model: String,
     transport: Arc<dyn WebSessionTransport>,
     timeout_secs: u64,
+    first_token_timeout_secs: u64,
+    chunk_idle_timeout_secs: u64,
     request_lock: AsyncMutex<()>,
     sync_state: StdMutex<Option<ConversationSyncState>>,
 }
@@ -305,6 +310,8 @@ impl WebAccountProvider {
             model: web_kind.model_alias().to_string(),
             transport,
             timeout_secs: DEFAULT_WEB_PROVIDER_TIMEOUT_SECS,
+            first_token_timeout_secs: DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS,
+            chunk_idle_timeout_secs: DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS,
             request_lock: AsyncMutex::new(()),
             sync_state: StdMutex::new(None),
         }
@@ -322,6 +329,16 @@ impl WebAccountProvider {
 
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = timeout_secs.max(1);
+        self
+    }
+
+    pub fn with_first_token_timeout_secs(mut self, secs: u64) -> Self {
+        self.first_token_timeout_secs = secs.max(1);
+        self
+    }
+
+    pub fn with_chunk_idle_timeout_secs(mut self, secs: u64) -> Self {
+        self.chunk_idle_timeout_secs = secs.max(1);
         self
     }
 
@@ -417,10 +434,13 @@ impl WebAccountProvider {
         opts: &GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<NormalizedChatResponse> {
+        let request_started = Instant::now();
         let timeout_dur = Duration::from_secs(self.timeout_secs);
-        let overall_deadline = Instant::now() + timeout_dur;
+        let overall_deadline = request_started + timeout_dur;
+        let first_token_timeout_dur =
+            Duration::from_secs(self.first_token_timeout_secs).min(timeout_dur);
         let idle_timeout_dur =
-            Duration::from_secs(DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS).min(timeout_dur);
+            Duration::from_secs(self.chunk_idle_timeout_secs).min(timeout_dur);
 
         // Serialize requests per WebView tab with timeout.
         let _guard = tokio::time::timeout(timeout_dur, self.request_lock.lock())
@@ -429,6 +449,7 @@ impl WebAccountProvider {
                 provider: self.id.clone(),
                 timeout_secs: self.timeout_secs,
             })?;
+        let lock_wait_ms = request_started.elapsed().as_millis() as u64;
 
         let effective_model = opts
             .model_override
@@ -442,6 +463,7 @@ impl WebAccountProvider {
         let (is_new_chat, prompt, tool_hashes) =
             self.prepare_prompt_for_model(&req, model_variant.as_deref());
         let request_id = format!("web_{}", Uuid::new_v4().simple());
+        let prompt_chars = prompt.chars().count();
         let prompt_tokens = estimate_tokens_local(&prompt);
 
         let remaining_for_send = overall_deadline
@@ -451,6 +473,7 @@ impl WebAccountProvider {
                 timeout_secs: self.timeout_secs,
             })?;
 
+        let send_started = Instant::now();
         let send_res = tokio::time::timeout(
             remaining_for_send,
             self.transport.send_prompt_with_model(
@@ -466,13 +489,30 @@ impl WebAccountProvider {
             provider: self.id.clone(),
             timeout_secs: self.timeout_secs,
         });
+        let send_ms = send_started.elapsed().as_millis() as u64;
         let mut rx = match send_res {
             Ok(Ok(rx)) => rx,
             Ok(Err(err)) => {
+                tracing::warn!(
+                    provider = %self.id,
+                    model = %effective_model,
+                    lock_wait_ms,
+                    send_ms,
+                    error = %err,
+                    "web account transport send_prompt failed"
+                );
                 self.reset_conversation_state();
                 return Err(err);
             }
             Err(err) => {
+                tracing::warn!(
+                    provider = %self.id,
+                    model = %effective_model,
+                    lock_wait_ms,
+                    send_ms,
+                    error = %err,
+                    "web account transport send_prompt timed out"
+                );
                 self.reset_conversation_state();
                 return Err(err);
             }
@@ -482,6 +522,8 @@ impl WebAccountProvider {
         let mut full_content = String::new();
         let mut completion_token_counter = LocalTokenCounter::default();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut saw_first_chunk = false;
+        let mut ttft_ms: Option<u64> = None;
 
         let stream_result: GatewayResult<()> = async {
             loop {
@@ -491,7 +533,12 @@ impl WebAccountProvider {
                         provider: self.id.clone(),
                         timeout_secs: self.timeout_secs,
                     })?;
-                let step_timeout = remaining.min(idle_timeout_dur);
+                let per_step_cap = if saw_first_chunk {
+                    idle_timeout_dur
+                } else {
+                    first_token_timeout_dur
+                };
+                let step_timeout = remaining.min(per_step_cap);
                 let next_event = tokio::time::timeout(step_timeout, rx.recv())
                     .await
                     .map_err(|_| GatewayError::Timeout {
@@ -514,6 +561,10 @@ impl WebAccountProvider {
 
                 match event {
                     WebStreamEvent::Delta(chunk) => {
+                        if !saw_first_chunk {
+                            saw_first_chunk = true;
+                            ttft_ms = Some(send_started.elapsed().as_millis() as u64);
+                        }
                         completion_token_counter.push_str(&chunk);
                         for parsed in parser.push_chunk(&chunk) {
                             dispatch_parser_event(
@@ -568,6 +619,18 @@ impl WebAccountProvider {
         .await;
 
         if let Err(err) = stream_result {
+            tracing::warn!(
+                provider = %self.id,
+                model = %effective_model,
+                is_new_chat,
+                prompt_chars,
+                lock_wait_ms,
+                send_ms,
+                ttft_ms = ?ttft_ms,
+                total_ms = request_started.elapsed().as_millis() as u64,
+                error = %err,
+                "web account stream failed"
+            );
             // Reset sync_state on any failure (both new chat and incremental turn) so the
             // next turn does not assume the web tab DOM stayed in sync.
             self.reset_conversation_state();
@@ -575,6 +638,19 @@ impl WebAccountProvider {
         }
 
         let completion_tokens = completion_token_counter.finish();
+        tracing::info!(
+            provider = %self.id,
+            model = %effective_model,
+            is_new_chat,
+            prompt_chars,
+            lock_wait_ms,
+            send_ms,
+            ttft_ms = ?ttft_ms,
+            total_ms = request_started.elapsed().as_millis() as u64,
+            completion_tokens,
+            tool_calls = tool_calls.len(),
+            "web account turn completed"
+        );
         let usage = UsageStats {
             prompt_tokens,
             completion_tokens,
@@ -1085,5 +1161,62 @@ mod tests {
             "continuation hint must be emitted once per batch, not repeated per tool result"
         );
         assert!(calls[3].2, "turn 4 must be fresh chat after turn 3 incremental failure");
+    }
+
+    #[tokio::test]
+    async fn first_token_timeout_allows_thinking_delay_longer_than_chunk_idle_timeout() {
+        struct DelayedFirstTokenTransport {
+            first_delay_ms: u64,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for DelayedFirstTokenTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let delay = self.first_delay_ms;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let _ = tx.send(WebStreamEvent::Delta("thought complete".into())).await;
+                    let _ = tx.send(WebStreamEvent::Done).await;
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        // First token arrives after 1200ms > chunk_idle_timeout (1s), but < first_token_timeout (3s).
+        let transport = Arc::new(DelayedFirstTokenTransport {
+            first_delay_ms: 1_200,
+        });
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, transport)
+            .with_timeout_secs(5)
+            .with_first_token_timeout_secs(3)
+            .with_chunk_idle_timeout_secs(1);
+
+        let resp = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("think deeply")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .expect("thinking model should not prematurely time out before first token");
+        assert_eq!(resp.content, "thought complete");
     }
 }

@@ -1294,7 +1294,7 @@ impl SwarmOrchestrator {
             - One deliverable or Craft app stage per subagent: NEVER cram multiple unrelated deliverables or Craft apps into a single subagent prompt.\n\
             - Assign ONLY the exact MCP servers each subagent needs: use `[]` for pure text, creative writing, Q&A, or built-in workspace file reading; assign strictly 1-2 servers for Craft app stages (never dump all available servers onto a subagent).\n\
             - Assign ONLY 0-2 matching skills (`assignedSkills`) whose purpose and `allowed-tools` directly align with that subagent's specific objective and `servers`.\n\
-            Model routing rules for each task's `model`: use \"reasoning\" (e.g. `gpt-oss`) for deep reasoning/planning/CAD logic, \"vision\" (e.g. `gemma4:31b`) for reading images/PDF drawings/visual inspection, and \"fast\" for quick formatting/triage; respect any skill's `model:` preference (omit or match it).\n\
+            Model routing rules for each task's `model`: omit `model` or use \"default\" / the primary model from Configured LLM Models for reasoning, planning, research, and writing; use \"vision\" ONLY for reading images/PDF drawings/visual inspection; respect any skill's explicit `model:` preference (omit or match it).\n\
             Return ONLY a valid JSON object matching this exact schema:\n\
             {{\n\
               \"goal\": \"concise goal string\",\n\

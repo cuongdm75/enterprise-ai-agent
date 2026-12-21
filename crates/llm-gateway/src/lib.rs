@@ -29,11 +29,13 @@ pub use providers::{
 };
 pub use router::{LlmGateway, LlmGatewayBuilder, RouteSummary};
 pub use types::{
-    EmbeddingRequest, EmbeddingResponse, FallbackPolicy, GatewayChatResponse, GatewayError,
-    GatewayProviderConfig, GatewayRequestOptions, GatewayResult, NormalizedChatResponse,
-    ProviderKind, RetryPolicy, StreamEvent, StreamEventCallback, UsageStats,
+    EmbeddingRequest, EmbeddingResponse, FallbackEventCallback, FallbackPolicy,
+    GatewayChatResponse, GatewayError, GatewayFallbackEvent, GatewayProviderConfig,
+    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, RetryPolicy,
+    ServedRouteInfo, StreamEvent, StreamEventCallback, UsageStats,
 };
 pub use web_provider::{
+    DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS, DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS,
     DEFAULT_WEB_PROVIDER_TIMEOUT_SECS, WebAccountProvider, compose_full_context_prompt,
     compose_incremental_prompt, compute_conversation_hash,
 };

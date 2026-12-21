@@ -14,6 +14,7 @@ pub const TOOLS_INDEX_UPDATED_EVENT: &str = "tools-index-updated";
 pub const APP_INDEX_UPDATED_EVENT: &str = "app-index-updated";
 pub const SETTINGS_UPDATED_EVENT: &str = "settings-updated";
 pub const RESEARCH_PROGRESS_EVENT: &str = "research-progress";
+pub const LLM_ROUTE_FALLBACK_EVENT: &str = "llm-route-fallback";
 
 const STREAM_CHANNEL_CAPACITY: usize = 512;
 
@@ -219,6 +220,18 @@ pub enum AgentStreamEvent {
         human_readable_summary: String,
         proposed_tags: Vec<String>,
         confidence: f64,
+        timestamp: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    RouteFallback {
+        job_id: String,
+        from_route_id: String,
+        from_model: String,
+        to_route_id: String,
+        to_model: String,
+        reason: String,
+        circuit_opened: bool,
+        latency_ms: u64,
         timestamp: String,
     },
 }
