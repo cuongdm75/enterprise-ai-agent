@@ -5294,16 +5294,78 @@ impl AgentRuntime {
         self.invalidate_routing_cache();
         Ok(())
     }
+}
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn repair_plaintext_docx_if_needed(file_path: &Path) -> Result<()> {
+    const MAX_REPAIR_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::metadata(file_path)
+        .with_context(|| format!("Không thể đọc metadata của {}", file_path.display()))?;
+    if meta.len() > MAX_REPAIR_BYTES {
+        return Ok(());
+    }
+    let bytes = std::fs::read(file_path)
+        .with_context(|| format!("Không thể đọc tệp {}", file_path.display()))?;
+    if bytes.starts_with(b"PK\x03\x04") {
+        return Ok(());
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes)
+        && !text.trim().is_empty()
+    {
+        let mut opts = agent_harness::md_to_docx::MarkdownToDocxOptions::default();
+        if let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) {
+            let cleaned = stem.replace(['_', '-'], " ").trim().to_string();
+            if !cleaned.is_empty() {
+                opts.title = Some(cleaned);
+            }
+        }
+        tracing::warn!(
+            path = %file_path.display(),
+            "detected plaintext/Markdown .docx without ZIP/OOXML header; auto-converting in-place before opening"
+        );
+        agent_harness::md_to_docx::convert_markdown_to_docx(text, file_path, &opts)
+            .map_err(|e| anyhow::anyhow!("Không thể chuyển đổi tự động tệp .docx bị lỗi: {e}"))?;
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Tệp .docx bị lỗi định dạng (không phải tệp Word OOXML hợp lệ) nên không thể mở bằng WordCraft: {}",
+        file_path.display()
+    );
+}
+
+impl AgentRuntime {
     pub fn open_file_in_craft(&self, file_path: &Path) -> Result<String> {
         if !file_path.exists() {
             anyhow::bail!("Tệp không tồn tại: {}", file_path.display());
         }
-        let ext = file_path
+        let clean_path = strip_windows_verbatim_prefix(
+            &file_path
+                .canonicalize()
+                .unwrap_or_else(|_| file_path.to_path_buf()),
+        );
+        let ext = clean_path
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
+
+        if ext == "docx" {
+            repair_plaintext_docx_if_needed(&clean_path)?;
+        }
 
         let matched_app = match ext.as_str() {
             "docx" | "doc" | "odt" | "rtf" | "md" | "markdown" => Some("word"),
@@ -5343,7 +5405,11 @@ impl AgentRuntime {
             if let Some(gui_bin) = explicit_gui
                 .or_else(|| candidate_bin.and_then(|bin| craft_installer::resolve_gui_sibling(&bin)))
             {
-                Command::new(&gui_bin).arg(file_path).spawn().with_context(|| {
+                let mut cmd = Command::new(&gui_bin);
+                if let Some(parent) = gui_bin.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.arg(&clean_path).spawn().with_context(|| {
                     format!("Không thể khởi chạy {}", gui_bin.display())
                 })?;
                 return Ok(app_display_name(app).to_string());
@@ -5356,17 +5422,17 @@ impl AgentRuntime {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             Command::new("cmd")
                 .args(["/C", "start", ""])
-                .arg(file_path)
+                .arg(&clean_path)
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()?;
         }
         #[cfg(target_os = "macos")]
         {
-            Command::new("open").arg(file_path).spawn()?;
+            Command::new("open").arg(&clean_path).spawn()?;
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            Command::new("xdg-open").arg(file_path).spawn()?;
+            Command::new("xdg-open").arg(&clean_path).spawn()?;
         }
         Ok("Hệ thống mặc định".to_string())
     }
@@ -9256,5 +9322,52 @@ done
             .err()
             .expect("empty swarm prompt should fail");
         assert!(swarm_err.to_string().contains("không được để trống"));
+    }
+
+    #[test]
+    fn repair_plaintext_docx_converts_markdown_preserves_zip_and_rejects_corrupt_binary() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Plaintext Markdown saved as .docx is auto-repaired in-place into valid OOXML ZIP.
+        let md_docx = tmp.path().join("legacy_report.docx");
+        std::fs::write(&md_docx, "# Báo cáo cũ\n\nNội dung tiếng Việt.\n").unwrap();
+        repair_plaintext_docx_if_needed(&md_docx).unwrap();
+        let repaired_bytes = std::fs::read(&md_docx).unwrap();
+        assert!(repaired_bytes.starts_with(b"PK\x03\x04"));
+        let validate_out = agent_harness::doc_tools::execute_doc_tool(
+            "doc__ooxml_validate",
+            &serde_json::json!({ "path": md_docx.to_string_lossy() }),
+            8192,
+        )
+        .unwrap();
+        let validate_json: serde_json::Value = serde_json::from_str(&validate_out).unwrap();
+        assert_eq!(validate_json["valid"], true);
+
+        // 2. Valid ZIP .docx is left untouched byte-for-byte.
+        repair_plaintext_docx_if_needed(&md_docx).unwrap();
+        assert_eq!(std::fs::read(&md_docx).unwrap(), repaired_bytes);
+
+        // 3. Random corrupt non-UTF8 binary .docx fails cleanly with error.
+        let corrupt = tmp.path().join("corrupt.docx");
+        std::fs::write(&corrupt, [0xFFu8, 0xFE, 0x00, 0x01, 0xDE, 0xAD]).unwrap();
+        let err = repair_plaintext_docx_if_needed(&corrupt).unwrap_err();
+        assert!(err.to_string().contains("OOXML"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\D:\EAA\report.docx")),
+            PathBuf::from(r"D:\EAA\report.docx")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\report.docx")),
+            PathBuf::from(r"\\server\share\report.docx")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"D:\EAA\report.docx")),
+            PathBuf::from(r"D:\EAA\report.docx")
+        );
     }
 }

@@ -460,7 +460,7 @@ pub fn file_tool_specs(max_chunk_bytes: usize) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "file__write_text".to_string(),
-            description: "Write or append UTF-8 text (.txt, .md, .html, .svg, .csv, .json, .yaml, .xml, .srt) to a file inside the job workspace.".to_string(),
+            description: "Write or append UTF-8 text (.txt, .md, .html, .svg, .csv, .json, .yaml, .xml, .srt) to a file inside the job workspace. When target path ends with `.docx` (append=false), Markdown content is automatically converted into a valid OOXML `.docx` archive. Other binary formats (.xlsx, .pptx, .pdf, images) are rejected — use the matching Craft MCP tool or `image__render_svg`.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -770,6 +770,68 @@ fn execute_write_text(
                 ws_canon.display()
             ));
         }
+    }
+
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "docx" {
+        if append {
+            return Err(
+                "file__write_text cannot append raw text to a binary `.docx` file; overwrite with full Markdown content or use `doc__markdown_to_docx` / WordCraft MCP"
+                    .to_string(),
+            );
+        }
+        let mut opts = crate::md_to_docx::MarkdownToDocxOptions::default();
+        if let Some(stem) = resolved.file_stem().and_then(|s| s.to_str()) {
+            let cleaned = stem.replace(['_', '-'], " ").trim().to_string();
+            if !cleaned.is_empty() {
+                opts.title = Some(cleaned);
+            }
+        }
+        let report = crate::md_to_docx::convert_markdown_to_docx(content, &resolved, &opts)?;
+        return Ok(json!({
+            "ok": true,
+            "path": resolved.to_string_lossy(),
+            "bytes_written": report.bytes_written,
+            "appended": false,
+            "auto_converted_from_markdown": true,
+            "headings": report.headings,
+            "paragraphs": report.paragraphs,
+            "list_items": report.list_items,
+            "tables": report.tables,
+        })
+        .to_string());
+    }
+
+    if matches!(
+        ext.as_str(),
+        "doc"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "xls"
+            | "pptx"
+            | "ppt"
+            | "pdf"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "zip"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+    ) {
+        return Err(format!(
+            "file__write_text cannot write raw text to binary `.{ext}` file `{}`; write `.md`/`.csv`/`.svg` instead or use the matching Craft MCP / `image__render_svg` tool",
+            resolved.display()
+        ));
     }
 
     if append {
@@ -1733,6 +1795,69 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn file_write_text_auto_converts_docx_and_rejects_other_binary_exts() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let md = "# Báo cáo kinh tế\n\nNội dung phân tích mẫu.\n\n| Chỉ tiêu | Giá trị |\n| --- | --- |\n| GDP | 6.5% |\n";
+        let res_str = execute_file_tool_with_workspace(
+            Some(&ws),
+            "file__write_text",
+            &json!({ "path": "Bao_cao.docx", "content": md }),
+            16384,
+        )
+        .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["auto_converted_from_markdown"], true);
+        assert_eq!(res["appended"], false);
+
+        let docx_path = ws.join("Bao_cao.docx");
+        let bytes = fs::read(&docx_path).unwrap();
+        assert!(
+            bytes.starts_with(b"PK\x03\x04"),
+            "auto-converted .docx must be a valid ZIP/OOXML container"
+        );
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(archive.by_name("[Content_Types].xml").is_ok());
+        let mut doc_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc_xml)
+            .unwrap();
+        assert!(doc_xml.contains("Báo cáo kinh tế"));
+        assert!(doc_xml.contains("GDP"));
+
+        // Append to .docx must be rejected
+        assert!(
+            execute_file_tool_with_workspace(
+                Some(&ws),
+                "file__write_text",
+                &json!({ "path": "Bao_cao.docx", "content": "more", "append": true }),
+                16384,
+            )
+            .is_err()
+        );
+
+        // Other binary formats must be rejected without creating corrupt files
+        for bad in ["sheet.xlsx", "slides.pptx", "doc.pdf", "chart.png"] {
+            assert!(
+                execute_file_tool_with_workspace(
+                    Some(&ws),
+                    "file__write_text",
+                    &json!({ "path": bad, "content": "raw text" }),
+                    16384,
+                )
+                .is_err(),
+                "expected error for binary extension {bad}"
+            );
+            assert!(!ws.join(bad).exists(), "{bad} must not be created");
+        }
     }
 
     #[test]

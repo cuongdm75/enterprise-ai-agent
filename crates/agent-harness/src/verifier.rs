@@ -263,6 +263,11 @@ pub(crate) fn validate_binary_office_or_pdf_file(
                     "Valid OOXML `.{ext}` archive ({file_len} bytes; central directory scan skipped above 32 MiB cap)"
                 )));
             }
+            if ext == "docx" {
+                return Err(err(
+                    "File `.docx` is plain text/Markdown instead of a valid OOXML ZIP archive (`PK\\x03\\x04`); convert via `doc__markdown_to_docx` or WordCraft".to_string()
+                ));
+            }
             if read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES)
                 .ok()
                 .flatten()
@@ -399,6 +404,12 @@ pub(crate) fn validate_binary_office_or_pdf(
                 bytes.len(),
                 entries.len()
             )));
+        }
+
+        if ext == "docx" {
+            return Err(err(
+                "File `.docx` is plain text/Markdown instead of a valid OOXML ZIP archive (`PK\\x03\\x04`); convert via `doc__markdown_to_docx` or WordCraft".to_string()
+            ));
         }
 
         if std::str::from_utf8(bytes).is_ok() {
@@ -716,6 +727,12 @@ mod tests {
         let bad_docx_issues = verify_files(&[bad_docx.to_string_lossy().to_string()]);
         assert_eq!(bad_docx_issues.len(), 1);
         assert!(bad_docx_issues[0].message.contains("word/document.xml"));
+
+        let plaintext_docx = tmp.path().join("plaintext.docx");
+        fs::write(&plaintext_docx, "# Báo cáo mẫu\n\nNội dung Markdown thuần.\n").unwrap();
+        let plaintext_docx_issues = verify_files(&[plaintext_docx.to_string_lossy().to_string()]);
+        assert_eq!(plaintext_docx_issues.len(), 1);
+        assert!(plaintext_docx_issues[0].message.contains("OOXML ZIP"));
 
         let bad_pdf_issues = verify_files(&[bad_pdf.to_string_lossy().to_string()]);
         assert_eq!(bad_pdf_issues.len(), 1);
