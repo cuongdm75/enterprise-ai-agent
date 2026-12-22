@@ -160,6 +160,7 @@ struct RenderContext {
     font_name: String,
     half_points: u32,
     line_spacing_twips: u32,
+    is_standalone: bool,
 }
 
 /// Converts a Markdown file on disk into a valid `.docx` document at `output_path`.
@@ -1070,6 +1071,17 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                     out.push_str(&format!("<w:pStyle w:val=\"{style_id}\"/>"));
                 }
                 out.push_str("<w:keepNext/>");
+                if ctx.is_standalone {
+                    match lvl {
+                        1 => out.push_str(
+                            "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"12\" w:space=\"4\" w:color=\"1F3864\"/></w:pBdr>",
+                        ),
+                        2 => out.push_str(
+                            "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"3\" w:color=\"BFDBFE\"/></w:pBdr>",
+                        ),
+                        _ => {}
+                    }
+                }
                 let (before, after, sz_half_pts) = heading_metrics(lvl, ctx.half_points);
                 out.push_str(&format!(
                     "<w:spacing w:before=\"{before}\" w:after=\"{after}\" w:line=\"{}\" w:lineRule=\"auto\"/>",
@@ -1077,8 +1089,19 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                 ));
                 out.push_str(&format!("<w:outlineLvl w:val=\"{}\"/>", lvl - 1));
                 out.push_str("</w:pPr>");
+                let heading_color = if ctx.is_standalone {
+                    match lvl {
+                        1 => Some("1F3864"),
+                        2 => Some("2F5496"),
+                        3 => Some("1F4E79"),
+                        4 => Some("2F5496"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let runs = parse_inline_runs(text);
-                render_runs(&runs, Some(sz_half_pts), true, None, &mut out);
+                render_runs(&runs, Some(sz_half_pts), true, heading_color, &mut out);
                 out.push_str("</w:p>");
             }
             MdBlock::Paragraph { text } => {
@@ -1087,10 +1110,16 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                 if ctx.available_styles.contains("Normal") {
                     out.push_str("<w:pStyle w:val=\"Normal\"/>");
                 }
+                if ctx.is_standalone {
+                    out.push_str("<w:widowControl/>");
+                }
                 out.push_str(&format!(
                     "<w:spacing w:after=\"120\" w:line=\"{}\" w:lineRule=\"auto\"/>",
                     ctx.line_spacing_twips
                 ));
+                if ctx.is_standalone {
+                    out.push_str("<w:jc w:val=\"both\"/>");
+                }
                 out.push_str("</w:pPr>");
                 let runs = parse_inline_runs(text);
                 render_runs(&runs, None, false, None, &mut out);
@@ -1472,14 +1501,34 @@ fn build_standalone_docx(
         font_name: options.font_name.clone(),
         half_points,
         line_spacing_twips,
+        is_standalone: true,
     };
 
     let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx);
 
-    let has_header = options
+    let effective_header: Option<String> = options
         .header_text
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            options
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            blocks.iter().find_map(|b| match b {
+                MdBlock::Heading { level: 1, text } => {
+                    let t = text.trim();
+                    if t.is_empty() { None } else { Some(t) }
+                }
+                _ => None,
+            })
+        })
+        .map(|s| s.chars().take(90).collect::<String>());
+    let has_header = effective_header.is_some();
     let has_footer = options.footer_page_numbers;
 
     let mut sect_pr = String::from("<w:sectPr>");
@@ -1491,9 +1540,12 @@ fn build_standalone_docx(
     }
     sect_pr.push_str(&format!(
         "<w:pgSz w:w=\"{DEFAULT_PAGE_WIDTH_DXA}\" w:h=\"{DEFAULT_PAGE_HEIGHT_DXA}\"/>\
-        <w:pgMar w:top=\"{DEFAULT_MARGIN_DXA}\" w:right=\"{DEFAULT_MARGIN_DXA}\" w:bottom=\"{DEFAULT_MARGIN_DXA}\" w:left=\"{DEFAULT_MARGIN_DXA}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>\
-        </w:sectPr>"
+        <w:pgMar w:top=\"{DEFAULT_MARGIN_DXA}\" w:right=\"{DEFAULT_MARGIN_DXA}\" w:bottom=\"{DEFAULT_MARGIN_DXA}\" w:left=\"{DEFAULT_MARGIN_DXA}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>"
     ));
+    if has_header {
+        sect_pr.push_str("<w:titlePg/>");
+    }
+    sect_pr.push_str("</w:sectPr>");
 
     let document_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -1579,10 +1631,8 @@ fn build_standalone_docx(
         write_zip_entry(&mut zip, "docProps/core.xml", core_xml.as_bytes(), zopts)?;
         write_zip_entry(&mut zip, "docProps/app.xml", app_xml.as_bytes(), zopts)?;
 
-        if let Some(ref hdr) = options.header_text
-            && !hdr.trim().is_empty()
-        {
-            let hdr_xml = build_header_xml(hdr.trim());
+        if let Some(ref hdr) = effective_header {
+            let hdr_xml = build_header_xml(hdr);
             write_zip_entry(&mut zip, "word/header1.xml", hdr_xml.as_bytes(), zopts)?;
         }
         if has_footer {
@@ -1693,6 +1743,7 @@ fn build_docx_from_template(
         font_name: options.font_name.clone(),
         half_points,
         line_spacing_twips,
+        is_standalone: false,
     };
 
     let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx);
@@ -2184,7 +2235,9 @@ fn build_footer_xml() -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <w:ftr xmlns:w=\"{W_NS}\">\
-          <w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:jc w:val=\"right\"/></w:pPr>\
+          <w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:jc w:val=\"right\"/>\
+            <w:pBdr><w:top w:val=\"single\" w:sz=\"4\" w:space=\"4\" w:color=\"CBD5E1\"/></w:pBdr>\
+          </w:pPr>\
             <w:r><w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"64748B\"/></w:rPr><w:t xml:space=\"preserve\">Trang </w:t></w:r>\
             <w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple>\
             <w:r><w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"64748B\"/></w:rPr><w:t xml:space=\"preserve\"> / </w:t></w:r>\
@@ -2341,10 +2394,70 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
             .unwrap();
         assert!(doc_xml.contains("w:pStyle w:val=\"Heading1\""));
         assert!(doc_xml.contains("w:pStyle w:val=\"Heading2\""));
+        assert!(doc_xml.contains("w:color w:val=\"1F3864\""));
+        assert!(doc_xml.contains("w:color w:val=\"2F5496\""));
+        assert!(doc_xml.contains("w:color=\"1F3864\""));
+        assert!(doc_xml.contains("w:color=\"BFDBFE\""));
+        assert!(doc_xml.contains("<w:jc w:val=\"both\"/>"));
+        assert!(doc_xml.contains("<w:titlePg/>"));
         assert!(doc_xml.contains("<w:numPr>"));
         assert!(doc_xml.contains("<w:tbl>"));
         assert!(doc_xml.contains("<w:b/>"));
         assert!(doc_xml.contains("<w:i/>"));
+    }
+
+    #[test]
+    fn standalone_auto_derives_running_header_from_h1_and_template_keeps_own_styling() {
+        let tmp = TempDir::new().unwrap();
+        let md = "# Báo cáo Vĩ mô Quý 4\n\n## 1. Tổng quan\n\nNội dung phân tích chi tiết.\n";
+        let standalone_path = tmp.path().join("auto_header.docx");
+        convert_markdown_to_docx(md, &standalone_path, &MarkdownToDocxOptions::default()).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(&standalone_path).unwrap()).unwrap();
+        let mut hdr_xml = String::new();
+        archive
+            .by_name("word/header1.xml")
+            .unwrap()
+            .read_to_string(&mut hdr_xml)
+            .unwrap();
+        assert!(hdr_xml.contains("Báo cáo Vĩ mô Quý 4"));
+
+        let mut ftr_xml = String::new();
+        archive
+            .by_name("word/footer1.xml")
+            .unwrap()
+            .read_to_string(&mut ftr_xml)
+            .unwrap();
+        assert!(ftr_xml.contains("w:top w:val=\"single\""));
+
+        let mut doc_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc_xml)
+            .unwrap();
+        assert!(doc_xml.contains("<w:titlePg/>"));
+
+        // Template mode must NOT inject standalone heading border/color overrides or justify body.
+        let from_tpl_path = tmp.path().join("from_tpl.docx");
+        convert_markdown_to_docx(
+            md,
+            &from_tpl_path,
+            &MarkdownToDocxOptions {
+                template_path: Some(standalone_path),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut tpl_archive = ZipArchive::new(File::open(&from_tpl_path).unwrap()).unwrap();
+        let mut tpl_doc_xml = String::new();
+        tpl_archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut tpl_doc_xml)
+            .unwrap();
+        assert!(!tpl_doc_xml.contains("w:color=\"BFDBFE\""));
+        assert!(!tpl_doc_xml.contains("<w:jc w:val=\"both\"/>"));
     }
 
     #[test]

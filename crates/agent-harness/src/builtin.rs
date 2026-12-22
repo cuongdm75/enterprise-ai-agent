@@ -561,6 +561,10 @@ pub fn doc_extract_text_tool_spec() -> ToolSpec {
     crate::doc_tools::doc_extract_text_tool_spec()
 }
 
+pub fn doc_markdown_to_docx_tool_spec() -> ToolSpec {
+    crate::doc_tools::doc_markdown_to_docx_tool_spec()
+}
+
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     crate::doc_tools::all_doc_tool_specs()
 }

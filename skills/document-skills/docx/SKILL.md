@@ -1,25 +1,31 @@
 ---
 name: docx
 description: "Tạo, đọc, phân tích, chỉnh sửa và redline tài liệu Word (.docx, .dotx) bằng WordCraft MCP và bộ kiểm tra nội dung/OOXML gốc. Kích hoạt khi xử lý báo cáo, hợp đồng, biên bản, thư, mẫu biểu hoặc tệp .docx."
-allowed-tools: [word__*, doc__extract_text, doc__ooxml_validate, doc__ooxml_read_part, file__inspect, file__list_dir, file__read_chunk]
+allowed-tools: [doc__markdown_to_docx, file__write_text, word__*, doc__extract_text, doc__ooxml_validate, doc__ooxml_read_part, file__inspect, file__list_dir, file__read_chunk]
 argument-hint: "<đường dẫn .docx hoặc yêu cầu tạo tài liệu>"
 tags: [docx, word, document, tai-lieu, hop-dong, redline, ooxml]
-version: 2.2.0
+version: 2.3.0
 enabled: true
 source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-converted)"
 ---
 
 # DOCX Creation, Editing & Redlining (WordCraft)
 
-## 1. Vòng đời, Tham số Chuẩn & Lưu Sớm (Save-Early)
-- **Đọc `.docx`**: `file__inspect` xem kích thước, **`doc__extract_text {path}`** đọc văn bản + bảng (**CẤM** `file__read_chunk` trên `.docx`), `doc__ooxml_read_part {path, part?}` đọc XML (`word/document.xml`, `word/header*.xml`, `word/footer*.xml`, `word/comments.xml`), hoặc `word__open_document {path}`.
-- **Tạo mới & Lưu sớm**: `word__new_document` `{}` hoặc `{"template": "blank"}` (**CẤM** `template: null`) → giữ số nguyên `id`, truyền `doc: <id>` cho lệnh sau (**CẤM** `doc: null`). Xong tiêu đề + mục đầu, gọi ngay `word__save_document {doc, path: "<workspace>/out.docx"}` trước nén ngữ cảnh (`Context compacted`), lưu lại sau mỗi chương.
-- **Sửa / Rework**: Mở tệp sẵn có qua `word__open_document {path}` — **CẤM** `word__new_document` ghi đè khung rỗng lên dữ liệu cũ.
-- **Tra cứu & Lệnh cấm**: `word__list_commands` `<= 2` lần; bỏ `keepGoing` trong `word__batch`. **CẤM** đưa `word__save_document`, `file.saveDocument`, `word.saveDocument`, `view.header`, `header.set`, `footer.set` vào `word__batch`/`word__execute` — luôn lưu qua `word__save_document {doc, path}`.
+## 1. Vòng đời & Lựa chọn Công cụ (Bắt buộc)
+- **Tạo mới báo cáo / tài liệu `.docx` (Ưu tiên số 1 — Markdown → `doc__markdown_to_docx`)**:
+  1. Soạn đầy đủ nội dung theo chuẩn Markdown phân cấp nghiêm ngặt (Mục 2).
+  2. Gọi **`doc__markdown_to_docx {markdown (hoặc markdown_path), output_path: "<workspace>/ten_file.docx", title, header_text, footer_page_numbers: true, template_path?}`** để xuất 1 bước ra OOXML `.docx` chuẩn (font Times New Roman 13pt, A4, Heading màu có đường kẻ nhấn, căn đều hai bên, bảng có header tô nền & cột số căn phải, header chạy từ trang 2, footer `Trang X / Y`). Nếu không thấy `doc__markdown_to_docx`, có thể ghi trực tiếp bằng `file__write_text {path: "<workspace>/ten_file.docx", content: "<markdown>"}` (tự động chuyển sang OOXML).
+- **Chỉnh sửa `.docx` sẵn có / Chèn ảnh / Tracked Changes / Comments**: Mở tệp bằng `word__open_document {path}` → sửa qua `word__batch`/`word__execute` → lưu bằng `word__save_document {doc, path: "<workspace>/out.docx"}`. **CẤM** `word__new_document` ghi đè khung rỗng lên dữ liệu cũ; **CẤM** `template: null` / `doc: null`; giữ số nguyên `id`; `word__list_commands` `<= 2` lần; bỏ `keepGoing`; **CẤM** đưa `word__save_document`, `file.saveDocument`, `word.saveDocument`, `view.header`, `header.set`, `footer.set` vào `word__batch`/`word__execute`.
+- **Đọc `.docx`**: `file__inspect` xem kích thước, **`doc__extract_text {path}`** đọc văn bản + bảng (**CẤM** `file__read_chunk` trên `.docx`), `doc__ooxml_read_part {path, part?}` đọc XML (`word/document.xml`, `word/header*.xml`, `word/footer*.xml`, `word/comments.xml`).
 
-## 2. Chiều sâu & Chất lượng Báo cáo (Bắt buộc)
-- **Cấm khung rỗng / placeholder**: Đưa đủ số liệu và phân tích thực chất từ nguồn nghiên cứu / `.md`/`.csv`. Cấm để `chưa có dữ liệu công bố`, `[Giá]`, `[điền sau]`, `<<...>>`, `DD/MM/YYYY`, `TODO`, `...`.
-- **Cấu trúc**: (1) Tiêu đề & metadata; (2) Tóm tắt điều hành (3–5 kết luận + số liệu); (3) Chương phân tích (`Heading 1`/`Heading 2`) kèm bảng số liệu; (4) Rủi ro & Bảng hành động (Hạng mục, Ưu tiên, Phụ trách, Hạn, KPI). Số liệu văn bản và bảng khớp 100%.
+## 2. Cấu trúc Markdown & Chiều sâu Báo cáo (Bắt buộc)
+- **Phân cấp tiêu đề chuẩn**: Bắt đầu bằng **1 dòng `# TIÊU ĐỀ CHÍNH`**, tiếp theo là dòng metadata (`**Ngày lập:** ... | **Đơn vị:** ...`), sau đó dùng **`## 1. Tóm tắt điều hành`**, **`## 2. ...`**, **`### 2.1 ...`**. **CẤM** viết tiêu đề đánh số trần (`1. Tổng quan`) thiếu `##`.
+- **Trình bày trực quan**:
+  - **Tóm tắt điều hành**: 3–5 gạch đầu dòng có số liệu định lượng cụ thể.
+  - **Bảng GFM chuẩn**: `| Cột 1 | Số liệu | Nguồn |` với dòng căn lề (`| :--- | ---: | :--- |` để căn phải cột số).
+  - **Hộp nhận định**: dùng blockquote `> **Nhận định:** ...` hoặc `> **Lưu ý:** ...`.
+  - **Mục kết**: `## Rủi ro & Kế hoạch hành động` kèm bảng `Hạng mục | Ưu tiên | Phụ trách | Hạn | KPI`.
+- **Cấm khung rỗng / dữ liệu mẫu / placeholder**: Đưa đủ số liệu và phân tích thực chất từ nguồn nghiên cứu / `.md`/`.csv`. Cấm để `Dữ liệu mẫu`, `Vui lòng cập nhật`, `chưa có dữ liệu công bố`, `[Giá]`, `[điền sau]`, `<<...>>`, `DD/MM/YYYY`, `TODO`, `...`. Số liệu văn bản và bảng khớp 100%.
 
 ## 3. Quy tắc Kỹ thuật WordCraft
 - **Thoát bảng sau `word__insert_table` (Bắt buộc)**: Điền bảng xong, con trỏ vẫn ở ô cuối. **Bắt buộc** gọi `caret.docEnd` + `text.newParagraph` qua `word__batch`/`word__execute` trước `Heading`/đoạn văn mới để các chương sau không bị nhốt vào ô bảng!

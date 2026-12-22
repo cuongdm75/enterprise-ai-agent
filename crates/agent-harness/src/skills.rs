@@ -1553,6 +1553,10 @@ version: 1.0.0
 name: executive-word-report
 description: Soạn thảo báo cáo điều hành, tờ trình, biên bản và tài liệu Word (.docx) trình bày chuyên nghiệp bằng WordCraft.
 allowed-tools:
+  - doc__markdown_to_docx
+  - doc__ooxml_validate
+  - doc__extract_text
+  - file__write_text
   - word__*
   - pdf__*
   - note__*
@@ -1565,21 +1569,22 @@ tags:
   - bien ban
   - report
   - executive
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Quy trình Soạn thảo Báo cáo Điều hành (DOCX)
 
 1. **Thu thập ngữ cảnh**:
    - Đọc tài liệu nguồn (`.pdf`, `.txt`, ghi chú) nếu có để trích xuất số liệu thực tế, mốc thời gian và người phụ trách.
-2. **Cấu trúc tài liệu chuẩn doanh nghiệp**:
-   - Tiêu đề chính, ngày lập, người nhận / bộ phận.
-   - **Tóm tắt điều hành (Executive Summary)**: nêu kết luận & kiến nghị cốt lõi trong 3–5 gạch đầu dòng.
-   - **Nội dung chi tiết & Bảng số liệu**: chia mục rõ ràng (`1.`, `1.1`, ...), dùng bảng biểu cho số liệu so sánh hoặc KPI.
-   - **Kiến nghị & Kế hoạch hành động**: bảng `Hạng mục | Người phụ trách | Hạn hoàn thành`.
-3. **Xuất tệp bằng WordCraft (`word__*`)**:
-   - Gọi `word__new_document`, thêm heading/đoạn văn/bảng biểu rõ ràng và gọi `word__save_document` lưu thành `.docx` trong workspace.
-   - Không bịa đặt số liệu ngoài dữ liệu nguồn; ghi rõ các điểm cần xác nhận nếu thiếu thông tin.
+2. **Cấu trúc Markdown chuẩn doanh nghiệp (Bắt buộc)**:
+   - Bắt đầu bằng **1 dòng `# TIÊU ĐỀ CHÍNH`**, tiếp theo là dòng metadata (`**Ngày lập:** ... | **Bộ phận:** ...`).
+   - Dùng `## 1. Tóm tắt điều hành` (3–5 gạch đầu dòng kết luận & số liệu cốt lõi), `## 2. ...`, `### 2.1 ...` (**CẤM** tiêu đề đánh số trần thiếu `##`).
+   - Dùng bảng GFM (`| Cột 1 | Giá trị | Nguồn |` với `---:` căn phải cột số) và hộp nhận định `> **Nhận định:** ...`.
+   - Mục cuối: `## Rủi ro & Kế hoạch hành động` kèm bảng `Hạng mục | Ưu tiên | Phụ trách | Hạn hoàn thành | KPI`.
+3. **Xuất tệp & Kiểm tra chất lượng 2 tầng**:
+   - **Ưu tiên số 1**: Gọi `doc__markdown_to_docx {markdown, output_path: "<workspace>/ten_file.docx", title, header_text, footer_page_numbers: true}` (hoặc `file__write_text` đích `.docx` để tự động chuyển sang OOXML chuẩn).
+   - **Phương án thay thế** (chỉ khi cần sửa file sẵn có / chèn ảnh / tracked changes): dùng `word__open_document` hoặc `word__new_document` → `word__batch` → `word__save_document`.
+   - Sau khi lưu, **bắt buộc** kiểm tra bằng `doc__ooxml_validate` và `doc__extract_text`. Không bịa đặt số liệu hoặc để dữ liệu mẫu / placeholder.
 "#,
         ),
         (
@@ -2159,10 +2164,18 @@ mod tests {
         let store = SkillStore::new(root.to_path_buf());
         store.ensure_seeded_defaults().unwrap();
 
-        // All 4 document skills upgraded to 2.2.0
-        for slug in ["docx", "pdf", "pptx", "xlsx"] {
+        // Document skills upgraded: docx -> 2.3.0, pdf/pptx/xlsx -> 2.2.0
+        for (slug, expected_ver) in [
+            ("docx", "2.3.0"),
+            ("pdf", "2.2.0"),
+            ("pptx", "2.2.0"),
+            ("xlsx", "2.2.0"),
+        ] {
             let doc = store.get_skill(slug).unwrap();
-            assert_eq!(doc.frontmatter.version, "2.2.0", "expected {slug} upgraded to 2.2.0");
+            assert_eq!(
+                doc.frontmatter.version, expected_ver,
+                "expected {slug} upgraded to {expected_ver}"
+            );
         }
 
         // Backups created with original legacy contents
@@ -2200,10 +2213,14 @@ mod tests {
         let manifest_raw = fs::read_to_string(root.join(".seeded_versions.json")).unwrap();
         let manifest: BTreeMap<String, String> = serde_json::from_str(&manifest_raw).unwrap();
         assert_eq!(manifest.len(), 10);
-        assert_eq!(manifest.get("docx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
         assert_eq!(manifest.get("pdf").map(String::as_str), Some("2.2.0"));
         assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.2.0"));
         assert_eq!(manifest.get("xlsx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(
+            manifest.get("executive-word-report").map(String::as_str),
+            Some("1.1.0")
+        );
         assert_eq!(
             manifest.get("visual-card-and-chart").map(String::as_str),
             Some("1.0.0")
@@ -2247,7 +2264,7 @@ mod tests {
         store.ensure_seeded_defaults().unwrap();
 
         let docx = store.get_skill("docx").unwrap();
-        assert_eq!(docx.frontmatter.version, "2.2.0");
+        assert_eq!(docx.frontmatter.version, "2.3.0");
         assert!(!docx.frontmatter.enabled, "enabled: false must be preserved");
         assert!(
             docx.frontmatter.disable_model_invocation,
@@ -2321,13 +2338,13 @@ mod tests {
         // reset_defaults() restores all 10 built-in skills and refreshes .seeded_versions.json
         let reset = store.reset_defaults().unwrap();
         assert_eq!(reset.len(), 10);
-        assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.2.0");
+        assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.3.0");
         assert_eq!(store.get_skill("pdf").unwrap().frontmatter.version, "2.2.0");
         assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.2.0");
         let manifest: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(root.join(".seeded_versions.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest.len(), 10);
-        assert_eq!(manifest.get("docx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
     }
 }

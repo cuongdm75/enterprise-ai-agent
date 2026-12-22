@@ -954,6 +954,10 @@ impl Harness {
             if !doc_specs.iter().any(|s| s.name == extract_spec.name) {
                 doc_specs.insert(0, extract_spec);
             }
+            let md_to_docx_spec = builtin::doc_markdown_to_docx_tool_spec();
+            if !doc_specs.iter().any(|s| s.name == md_to_docx_spec.name) {
+                doc_specs.push(md_to_docx_spec);
+            }
             doc_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
             let mut research_specs = if activate_research_tools || has_research_marker {
@@ -4077,6 +4081,32 @@ fn inject_dynamic_builtins(
         });
     if has_input_or_office {
         try_add(builtin::doc_extract_text_tool_spec(), None);
+    }
+    let query_lower = query.to_lowercase();
+    let wants_docx = mcp_servers
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("word"))
+        || [
+            ".docx",
+            "word",
+            "báo cáo",
+            "bao cao",
+            "tờ trình",
+            "to trinh",
+            "biên bản",
+            "bien ban",
+            "hợp đồng",
+            "hop dong",
+            "soạn thảo",
+            "soan thao",
+            "văn bản",
+            "van ban",
+            "report",
+        ]
+        .iter()
+        .any(|kw| query_lower.contains(kw));
+    if wants_docx {
+        try_add(builtin::doc_markdown_to_docx_tool_spec(), None);
     }
     if checkpoint_state.committed_plan.is_none() {
         try_add(builtin::plan_tool_spec(), None);

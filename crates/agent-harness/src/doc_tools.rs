@@ -64,6 +64,10 @@ pub fn doc_extract_text_tool_spec() -> ToolSpec {
     spec_for_doc_tool("doc__extract_text")
 }
 
+pub fn doc_markdown_to_docx_tool_spec() -> ToolSpec {
+    spec_for_doc_tool("doc__markdown_to_docx")
+}
+
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     [
         "doc__extract_text",

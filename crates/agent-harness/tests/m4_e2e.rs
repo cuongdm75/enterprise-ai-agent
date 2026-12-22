@@ -276,7 +276,7 @@ async fn e2e_lazy_toolset_caps_at_40_reserves_board_and_prioritizes_preferred() 
         .expect("toolset_loaded trace event");
     let dropped = loaded_event["data"]["dropped"].as_array().unwrap();
     assert!(!dropped.is_empty(), "expected non-empty dropped tools");
-    assert_eq!(loaded_event["data"]["available"].as_u64(), Some(52));
+    assert_eq!(loaded_event["data"]["available"].as_u64(), Some(53));
     assert_eq!(loaded_event["data"]["active"].as_u64(), Some(40));
 
     // Run 2: with preferred tool_tiers including mail__send and deck__create_deck (which were at the tail).
