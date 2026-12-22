@@ -155,6 +155,30 @@ pub struct ArtifactInspection {
     pub template_reason: Option<String>,
     pub topic_matches: Vec<(String, bool)>,
     pub content_excerpt: String,
+    #[serde(default)]
+    pub xlsx_audit_errors: usize,
+    #[serde(default)]
+    pub xlsx_empty_sheets: usize,
+    #[serde(default)]
+    pub xlsx_total_sheets: usize,
+    #[serde(default)]
+    pub xlsx_populated_cells: Option<usize>,
+    #[serde(default)]
+    pub xlsx_numbers_as_text: usize,
+    #[serde(default)]
+    pub xlsx_audit_issues: Vec<String>,
+    #[serde(default)]
+    pub pptx_slide_count: Option<usize>,
+    #[serde(default)]
+    pub pptx_empty_slides: usize,
+    #[serde(default)]
+    pub pptx_overflow_risks: usize,
+    #[serde(default)]
+    pub pptx_manual_bullets: usize,
+    #[serde(default)]
+    pub pptx_bullet_only_deck: bool,
+    #[serde(default)]
+    pub pptx_qa_issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1042,6 +1066,46 @@ pub fn inspect_workspace_evidence(
             apply_cap(60);
         }
     }
+    for art in &artifacts {
+        if !art.exists {
+            continue;
+        }
+        let is_primary_office = (required_extensions.contains(&art.extension)
+            || required_extensions.is_empty())
+            && matches!(
+                art.extension.as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm"
+            );
+        if is_primary_office && art.substantive_word_count == 0 {
+            apply_cap(35);
+        } else if is_primary_office
+            && matches!(art.extension.as_str(), "docx" | "docm" | "pptx" | "pptm")
+            && art.substantive_word_count < 18
+            && (topic_coverage_total >= 1 || requirements.len() >= 2)
+        {
+            apply_cap(55);
+        } else if is_primary_office
+            && matches!(art.extension.as_str(), "docx" | "docm")
+            && art.substantive_word_count < 40
+            && topic_coverage_total >= 3
+        {
+            apply_cap(68);
+        }
+        if matches!(art.extension.as_str(), "xlsx" | "xlsm") && art.xlsx_audit_errors > 0 {
+            apply_cap(45);
+        }
+        if matches!(art.extension.as_str(), "pptx" | "pptm") {
+            if art.pptx_empty_slides > 0 {
+                apply_cap(58);
+            }
+            if art.pptx_overflow_risks > 0
+                || art.pptx_manual_bullets >= 3
+                || (art.pptx_bullet_only_deck && art.pptx_slide_count.unwrap_or(0) >= 4)
+            {
+                apply_cap(72);
+            }
+        }
+    }
 
     EvaluationEvidencePacket {
         requirements,
@@ -1182,12 +1246,38 @@ fn inspect_single_artifact(
             }),
             topic_matches: topics.iter().map(|(l, _)| (l.clone(), false)).collect(),
             content_excerpt: String::new(),
+            xlsx_audit_errors: 0,
+            xlsx_empty_sheets: 0,
+            xlsx_total_sheets: 0,
+            xlsx_populated_cells: None,
+            xlsx_numbers_as_text: 0,
+            xlsx_audit_issues: Vec::new(),
+            pptx_slide_count: None,
+            pptx_empty_slides: 0,
+            pptx_overflow_risks: 0,
+            pptx_manual_bullets: 0,
+            pptx_bullet_only_deck: false,
+            pptx_qa_issues: Vec::new(),
         };
     }
 
     let mut ooxml_valid: Option<bool> = None;
     let mut ooxml_errors: Vec<String> = Vec::new();
     let mut extracted_text: Option<String> = None;
+    let mut xlsx_audit_errors = 0usize;
+    let mut xlsx_empty_sheets = 0usize;
+    let mut xlsx_total_sheets = 0usize;
+    let mut xlsx_populated_cells: Option<usize> = None;
+    let mut xlsx_numbers_as_text = 0usize;
+    let mut xlsx_unresolved_placeholders = 0usize;
+    let mut xlsx_audit_issues: Vec<String> = Vec::new();
+    let mut pptx_slide_count: Option<usize> = None;
+    let mut pptx_empty_slides = 0usize;
+    let mut pptx_overflow_risks = 0usize;
+    let mut pptx_manual_bullets = 0usize;
+    let mut pptx_bullet_only_deck = false;
+    let mut pptx_unresolved_placeholders = 0usize;
+    let mut pptx_qa_issues: Vec<String> = Vec::new();
 
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => {
@@ -1214,6 +1304,14 @@ fn inspect_single_artifact(
                 let (valid, errs) = run_ooxml_validate(path);
                 ooxml_valid = Some(valid);
                 ooxml_errors = errs;
+                let xaudit = run_xlsx_audit_for_eval(path);
+                xlsx_audit_errors = xaudit.total_errors;
+                xlsx_empty_sheets = xaudit.empty_sheets;
+                xlsx_total_sheets = xaudit.total_sheets;
+                xlsx_populated_cells = xaudit.populated_cells;
+                xlsx_numbers_as_text = xaudit.numbers_as_text;
+                xlsx_unresolved_placeholders = xaudit.unresolved_placeholders;
+                xlsx_audit_issues = xaudit.issues;
                 match doc_tools::extract_xlsx_plain_text(path) {
                     Ok(txt) => extracted_text = Some(txt),
                     Err(e) => {
@@ -1230,6 +1328,14 @@ fn inspect_single_artifact(
                 let (valid, errs) = run_ooxml_validate(path);
                 ooxml_valid = Some(valid);
                 ooxml_errors = errs;
+                let pinv = run_pptx_inventory_for_eval(path);
+                pptx_slide_count = pinv.slide_count;
+                pptx_empty_slides = pinv.empty_slides;
+                pptx_overflow_risks = pinv.overflow_risks;
+                pptx_manual_bullets = pinv.manual_bullets;
+                pptx_bullet_only_deck = pinv.bullet_only_deck;
+                pptx_unresolved_placeholders = pinv.unresolved_placeholders;
+                pptx_qa_issues = pinv.issues;
                 match doc_tools::extract_pptx_plain_text(path) {
                     Ok(txt) => extracted_text = Some(txt),
                     Err(e) => {
@@ -1280,12 +1386,12 @@ fn inspect_single_artifact(
         context::truncate_for_prompt(text.trim(), excerpt_budget)
     };
 
-    let is_template_only = if is_empty && is_text_inspectable {
+    let mut is_template_only = if is_empty && is_text_inspectable {
         true
     } else {
         analysis.is_template_only
     };
-    let template_reason = if is_empty && is_text_inspectable {
+    let mut template_reason = if is_empty && is_text_inspectable {
         Some(format!(
             "Extracted text is empty (0 characters) despite file size {} bytes",
             size_bytes
@@ -1293,6 +1399,36 @@ fn inspect_single_artifact(
     } else {
         analysis.template_reason
     };
+
+    if matches!(ext.as_str(), "xlsx" | "xlsm") && !is_template_only {
+        if xlsx_total_sheets > 0
+            && (xlsx_populated_cells == Some(0) || xlsx_empty_sheets >= xlsx_total_sheets)
+        {
+            is_template_only = true;
+            template_reason = Some(format!(
+                "Workbook has 0 populated data cells across {} worksheet(s)",
+                xlsx_total_sheets
+            ));
+        } else if xlsx_unresolved_placeholders > 0 && analysis.substantive_word_count < 60 {
+            is_template_only = true;
+            template_reason = Some(format!(
+                "Workbook contains {} unresolved placeholder cell(s) with only {} substantive words",
+                xlsx_unresolved_placeholders, analysis.substantive_word_count
+            ));
+        }
+    }
+    if matches!(ext.as_str(), "pptx" | "pptm") && !is_template_only {
+        if pptx_slide_count == Some(0) {
+            is_template_only = true;
+            template_reason = Some("Presentation has 0 slides".to_string());
+        } else if pptx_unresolved_placeholders > 0 && analysis.substantive_word_count < 90 {
+            is_template_only = true;
+            template_reason = Some(format!(
+                "Presentation contains {} unresolved placeholder shape(s) with only {} substantive words",
+                pptx_unresolved_placeholders, analysis.substantive_word_count
+            ));
+        }
+    }
 
     ArtifactInspection {
         path: path.to_string_lossy().to_string(),
@@ -1316,6 +1452,18 @@ fn inspect_single_artifact(
         template_reason,
         topic_matches: analysis.topic_matches,
         content_excerpt,
+        xlsx_audit_errors,
+        xlsx_empty_sheets,
+        xlsx_total_sheets,
+        xlsx_populated_cells,
+        xlsx_numbers_as_text,
+        xlsx_audit_issues,
+        pptx_slide_count,
+        pptx_empty_slides,
+        pptx_overflow_risks,
+        pptx_manual_bullets,
+        pptx_bullet_only_deck,
+        pptx_qa_issues,
     }
 }
 
@@ -1348,6 +1496,178 @@ fn run_ooxml_validate(path: &Path) -> (bool, Vec<String>) {
         },
         Err(e) => (false, vec![e]),
     }
+}
+
+#[derive(Default)]
+struct XlsxEvalAudit {
+    total_errors: usize,
+    total_sheets: usize,
+    empty_sheets: usize,
+    populated_cells: Option<usize>,
+    numbers_as_text: usize,
+    unresolved_placeholders: usize,
+    issues: Vec<String>,
+}
+
+fn run_xlsx_audit_for_eval(path: &Path) -> XlsxEvalAudit {
+    let args = json!({ "path": path.to_string_lossy().to_string() });
+    let Ok(json_str) = doc_tools::execute_doc_tool("doc__xlsx_audit", &args, 512 * 1024) else {
+        return XlsxEvalAudit::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&json_str) else {
+        return XlsxEvalAudit::default();
+    };
+    let sheets_arr = v.get("sheets").and_then(|s| s.as_array());
+    let mut out = XlsxEvalAudit {
+        total_errors: v.get("totalErrors").and_then(|n| n.as_u64()).unwrap_or(0) as usize,
+        populated_cells: v
+            .get("populatedCells")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as usize),
+        numbers_as_text: v
+            .get("numbersStoredAsText")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize,
+        unresolved_placeholders: v
+            .get("unresolvedPlaceholders")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize,
+        total_sheets: v
+            .get("totalSheets")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as usize)
+            .or_else(|| sheets_arr.map(Vec::len))
+            .unwrap_or(0),
+        empty_sheets: v
+            .get("emptySheets")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or_else(|| {
+                sheets_arr
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|s| {
+                                s.get("empty").and_then(|b| b.as_bool()) == Some(true)
+                                    || s.get("populatedCells")
+                                        .or_else(|| s.get("nonEmptyCells"))
+                                        .and_then(|c| c.as_u64())
+                                        == Some(0)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            }),
+        issues: Vec::new(),
+    };
+
+    if let Some(arr) = sheets_arr {
+        for sh in arr {
+            let sname = sh.get("sheet").and_then(|s| s.as_str()).unwrap_or("Sheet");
+            if let Some(errs) = sh.get("errors").and_then(|e| e.as_array()) {
+                for err in errs.iter().take(6) {
+                    let cell = err.get("cell").and_then(|c| c.as_str()).unwrap_or("?");
+                    let val = err.get("value").and_then(|c| c.as_str()).unwrap_or("ERROR");
+                    out.issues.push(format!("{sname}!{cell}={val}"));
+                }
+            }
+        }
+    }
+    if let Some(samples) = v.get("placeholderSamples").and_then(|a| a.as_array()) {
+        for s in samples.iter().filter_map(|x| x.as_str()).take(4) {
+            out.issues.push(format!("placeholder `{s}`"));
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct PptxEvalInventory {
+    slide_count: Option<usize>,
+    empty_slides: usize,
+    overflow_risks: usize,
+    manual_bullets: usize,
+    bullet_only_deck: bool,
+    unresolved_placeholders: usize,
+    issues: Vec<String>,
+}
+
+fn run_pptx_inventory_for_eval(path: &Path) -> PptxEvalInventory {
+    let args = json!({ "path": path.to_string_lossy().to_string() });
+    let Ok(json_str) = doc_tools::execute_doc_tool("doc__pptx_inventory", &args, 512 * 1024) else {
+        return PptxEvalInventory::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&json_str) else {
+        return PptxEvalInventory::default();
+    };
+    parse_pptx_inventory_json(&v)
+}
+
+fn parse_pptx_inventory_json(v: &Value) -> PptxEvalInventory {
+    let mut out = PptxEvalInventory {
+        slide_count: v
+            .get("slideCount")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as usize),
+        ..Default::default()
+    };
+
+    if let Some(qa) = v.get("qa").and_then(|q| q.as_object()) {
+        out.empty_slides = qa
+            .get("emptySlideCount")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        out.overflow_risks = qa
+            .get("overflowRiskCount")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        out.manual_bullets = qa
+            .get("manualBulletPrefixCount")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        out.bullet_only_deck = qa
+            .get("isBulletOnlyDeck")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        out.unresolved_placeholders = qa
+            .get("unresolvedPlaceholderCount")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        if let Some(issues) = qa.get("issues").and_then(|i| i.as_array()) {
+            for item in issues.iter().take(6) {
+                if let Some(s) = item.as_str() {
+                    out.issues.push(s.to_string());
+                } else if let Some(msg) = item.get("message").and_then(|m| m.as_str()) {
+                    out.issues.push(msg.to_string());
+                }
+            }
+        }
+    } else if let Some(slides) = v.get("slides").and_then(|s| s.as_array()) {
+        for (idx, slide) in slides.iter().enumerate() {
+            let has_text = slide
+                .get("shapes")
+                .and_then(|sh| sh.as_array())
+                .is_some_and(|shapes| {
+                    shapes.iter().any(|shape| {
+                        shape
+                            .get("paragraphs")
+                            .and_then(|p| p.as_array())
+                            .is_some_and(|paras| {
+                                paras.iter().any(|p| {
+                                    p.get("text")
+                                        .and_then(|t| t.as_str())
+                                        .or_else(|| p.as_str())
+                                        .is_some_and(|t| !t.trim().is_empty())
+                                })
+                            })
+                    })
+                });
+            if !has_text {
+                out.empty_slides += 1;
+                out.issues.push(format!("Slide {} has no readable text", idx + 1));
+            }
+        }
+    }
+    out
 }
 
 struct ContentAnalysis {
@@ -1528,6 +1848,24 @@ fn analyze_document_content(
                 (false, None)
             }
         }
+        "xlsx" | "xlsm" => {
+            if total_lines == 0 {
+                (true, Some("Workbook has 0 readable cell lines".to_string()))
+            } else if placeholder_body_lines > 0
+                && (placeholder_body_lines * 2 >= body_lines.max(1)
+                    || (strict_placeholder_count + nodata_hits >= 2 && substantive_word_count < 40))
+            {
+                (
+                    true,
+                    Some(format!(
+                        "Template/stub spreadsheet: {placeholder_body_lines}/{body_lines} cell lines contain placeholders or no-data markers ({})",
+                        placeholder_hits.join(", ")
+                    )),
+                )
+            } else {
+                (false, None)
+            }
+        }
         _ => (false, None),
     };
 
@@ -1622,6 +1960,8 @@ fn find_strict_placeholders(raw_line: &str, folded_line: &str, in_fence: bool) -
         ("ten tai lieu", "Tên tài liệu"),
         ("insert data here", "insert data here"),
         ("insert analysis here", "insert analysis here"),
+        ("click to edit", "Click to edit"),
+        ("click to add title", "Click to add title"),
         ("[gia]", "[Giá]"),
         ("[so lieu]", "[Số liệu]"),
     ];
@@ -1678,6 +2018,8 @@ fn find_nodata_markers(folded_line: &str) -> Vec<String> {
         ("khong co du lieu", "không có dữ liệu"),
         ("can cap nhat du lieu", "cần cập nhật dữ liệu"),
         ("du lieu chua duoc cap nhat", "dữ liệu chưa được cập nhật"),
+        ("du lieu mau", "Dữ liệu mẫu"),
+        ("vui long cap nhat gia thuc te", "vui lòng cập nhật giá thực tế"),
         ("no data available", "no data available"),
         ("data not available", "data not available"),
         ("to be filled", "to be filled"),
@@ -1697,6 +2039,8 @@ fn count_nodata_occurrences(folded_line: &str) -> usize {
         "chua co du lieu",
         "khong co du lieu",
         "can cap nhat du lieu",
+        "du lieu mau",
+        "vui long cap nhat gia thuc te",
         "no data available",
         "data not available",
         "to be filled",
@@ -2039,6 +2383,38 @@ pub fn build_evaluator_prompts(
                 a.literal_escaped_newline_count
             ));
         }
+        if matches!(a.extension.as_str(), "xlsx" | "xlsm") && a.xlsx_total_sheets > 0 {
+            block.push_str(&format!(
+                "\n  xlsx_audit: sheets={} (empty={}) | errors={} | populated_cells={:?} | numbers_as_text={}",
+                a.xlsx_total_sheets,
+                a.xlsx_empty_sheets,
+                a.xlsx_audit_errors,
+                a.xlsx_populated_cells,
+                a.xlsx_numbers_as_text
+            ));
+            if !a.xlsx_audit_issues.is_empty() {
+                block.push_str(&format!(
+                    "\n  xlsx_audit_issues: {}",
+                    a.xlsx_audit_issues.join("; ")
+                ));
+            }
+        }
+        if matches!(a.extension.as_str(), "pptx" | "pptm") && a.pptx_slide_count.is_some() {
+            block.push_str(&format!(
+                "\n  pptx_inventory: slides={} | empty_slides={} | overflow_risks={} | manual_bullets={} | bullet_only={}",
+                a.pptx_slide_count.unwrap_or(0),
+                a.pptx_empty_slides,
+                a.pptx_overflow_risks,
+                a.pptx_manual_bullets,
+                a.pptx_bullet_only_deck
+            ));
+            if !a.pptx_qa_issues.is_empty() {
+                block.push_str(&format!(
+                    "\n  pptx_qa_issues: {}",
+                    a.pptx_qa_issues.join("; ")
+                ));
+            }
+        }
         if !a.topic_matches.is_empty() {
             let cov: Vec<String> = a
                 .topic_matches
@@ -2349,6 +2725,146 @@ pub fn enforce_rubric_and_caps(
         }
     }
 
+    // 4d. Extracted-text volume & format-audit caps (`.docx`, `.xlsx`, `.pptx`)
+    let required_exts: BTreeSet<String> = evidence
+        .requirements
+        .iter()
+        .filter_map(|r| match &r.kind {
+            RequirementKind::DeliverableExtension { extension } => Some(extension.clone()),
+            RequirementKind::ExpectedFile { extension, .. } if !extension.is_empty() => {
+                Some(extension.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for art in &evidence.artifacts {
+        if !art.exists {
+            continue;
+        }
+        let is_primary_office = (required_exts.contains(&art.extension) || required_exts.is_empty())
+            && matches!(
+                art.extension.as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm"
+            );
+        if is_primary_office && art.substantive_word_count == 0 {
+            effective_score = effective_score.min(35);
+            effective_approved = false;
+            caps.push("zero_extracted_text_evidence: capped score <= 35".to_string());
+            push_finding(
+                &mut outcome.findings,
+                format!(
+                    "`{}` contains 0 substantive extracted words on disk.",
+                    art.display_name
+                ),
+            );
+        } else if is_primary_office
+            && matches!(art.extension.as_str(), "docx" | "docm" | "pptx" | "pptm")
+            && art.substantive_word_count < 18
+            && (evidence.topic_coverage_total >= 1 || evidence.requirements.len() >= 2)
+        {
+            effective_score = effective_score.min(55);
+            effective_approved = false;
+            caps.push("thin_extracted_text_evidence: capped score <= 55".to_string());
+            push_finding(
+                &mut outcome.findings,
+                format!(
+                    "`{}` is severely under-developed ({} substantive words extracted).",
+                    art.display_name, art.substantive_word_count
+                ),
+            );
+        } else if is_primary_office
+            && matches!(art.extension.as_str(), "docx" | "docm")
+            && art.substantive_word_count < 40
+            && evidence.topic_coverage_total >= 3
+        {
+            effective_score = effective_score.min(68);
+            effective_approved = false;
+            caps.push("insufficient_report_depth: capped score <= 68".to_string());
+            push_finding(
+                &mut outcome.findings,
+                format!(
+                    "`{}` has insufficient analytical depth ({} substantive words across {} requested topics).",
+                    art.display_name, art.substantive_word_count, evidence.topic_coverage_total
+                ),
+            );
+        }
+
+        if matches!(art.extension.as_str(), "xlsx" | "xlsm") {
+            if art.xlsx_audit_errors > 0 {
+                effective_score = effective_score.min(45);
+                effective_approved = false;
+                caps.push("xlsx_formula_or_cell_errors: capped score <= 45".to_string());
+                push_finding(
+                    &mut outcome.findings,
+                    format!(
+                        "`{}` failed `doc__xlsx_audit` with {} formula/cell error(s) ({})",
+                        art.display_name,
+                        art.xlsx_audit_errors,
+                        art.xlsx_audit_issues.join(", ")
+                    ),
+                );
+            }
+            if art.xlsx_total_sheets > 0
+                && art.xlsx_empty_sheets > 0
+                && art.xlsx_empty_sheets < art.xlsx_total_sheets
+            {
+                effective_score = (effective_score - 8).clamp(0, 78);
+                caps.push("xlsx_empty_worksheets: -8 penalty, capped <= 78".to_string());
+                push_finding(
+                    &mut outcome.findings,
+                    format!(
+                        "`{}` has {}/{} empty worksheet(s)",
+                        art.display_name, art.xlsx_empty_sheets, art.xlsx_total_sheets
+                    ),
+                );
+            }
+            if art.xlsx_numbers_as_text >= 3 {
+                effective_score = (effective_score - 8).clamp(0, 80);
+                caps.push("xlsx_numbers_stored_as_text: -8 penalty, capped <= 80".to_string());
+                push_finding(
+                    &mut outcome.findings,
+                    format!(
+                        "`{}` stores {} numeric values as text strings",
+                        art.display_name, art.xlsx_numbers_as_text
+                    ),
+                );
+            }
+        }
+
+        if matches!(art.extension.as_str(), "pptx" | "pptm") {
+            if art.pptx_empty_slides > 0 {
+                effective_score = effective_score.min(58);
+                effective_approved = false;
+                caps.push("pptx_empty_slides: capped score <= 58".to_string());
+                push_finding(
+                    &mut outcome.findings,
+                    format!(
+                        "`{}` contains {} empty slide(s) with no readable text",
+                        art.display_name, art.pptx_empty_slides
+                    ),
+                );
+            }
+            if art.pptx_overflow_risks > 0
+                || art.pptx_manual_bullets >= 3
+                || (art.pptx_bullet_only_deck && art.pptx_slide_count.unwrap_or(0) >= 4)
+            {
+                effective_score = effective_score.min(72);
+                effective_approved = false;
+                caps.push("pptx_qa_layout_defects: capped score <= 72".to_string());
+                push_finding(
+                    &mut outcome.findings,
+                    format!(
+                        "`{}` flagged `doc__pptx_inventory` layout/QA defects (overflow_risks={}, manual_bullets={}, bullet_only={})",
+                        art.display_name,
+                        art.pptx_overflow_risks,
+                        art.pptx_manual_bullets,
+                        art.pptx_bullet_only_deck
+                    ),
+                );
+            }
+        }
+    }
+
     // 5. Substantive content coverage cap against explicit user prompt topics
     if evidence.topic_coverage_total >= 2 && !evidence.artifacts.is_empty() {
         if evidence.topic_coverage_met == 0 {
@@ -2476,21 +2992,40 @@ pub fn enforce_rubric_and_caps(
 }
 
 fn has_quoted_evidence(outcome: &EvaluationOutcome, evidence: &EvaluationEvidencePacket) -> bool {
-    if outcome
+    let combined_extracted: String = evidence
+        .artifacts
+        .iter()
+        .filter(|a| a.exists && !a.content_excerpt.trim().is_empty())
+        .map(|a| a.content_excerpt.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let has_verifiable_text = evidence
+        .artifacts
+        .iter()
+        .any(|a| a.exists && a.substantive_word_count >= 12 && !a.content_excerpt.trim().is_empty());
+
+    let candidate_quotes: Vec<&str> = outcome
         .quoted_evidence
         .iter()
-        .any(|q| q.trim().len() >= 12)
-    {
+        .map(String::as_str)
+        .chain(outcome.requirement_checks.iter().map(|rc| rc.evidence.as_str()))
+        .filter(|q| q.trim().len() >= 12)
+        .collect();
+
+    if has_verifiable_text {
+        // When extracted artifact text exists, at least one quoted evidence string must
+        // corroborate against the actual extracted artifact text (never pass uncorroborated/invented quotes).
+        return candidate_quotes
+            .iter()
+            .any(|q| quote_corroborates_extracted_text(q, &combined_extracted));
+    }
+
+    if !candidate_quotes.is_empty() {
         return true;
     }
-    if outcome
-        .requirement_checks
-        .iter()
-        .any(|rc| rc.evidence.trim().len() >= 12)
-    {
-        return true;
-    }
-    // Check if findings or summary explicitly cite an inspected artifact filename.
+
+    // Fallback for binary-only deliverables without extractable text (e.g. `.dwg`, `.png`):
+    // check if findings or summary explicitly cite an inspected artifact filename.
     let combined = format!(
         "{}\n{}",
         outcome.summary,
@@ -2505,6 +3040,58 @@ fn has_quoted_evidence(outcome: &EvaluationOutcome, evidence: &EvaluationEvidenc
             .to_ascii_lowercase();
         !base.is_empty() && combined.contains(&base)
     })
+}
+
+fn quote_corroborates_extracted_text(quote_entry: &str, extracted_text: &str) -> bool {
+    let folded_corpus = normalize_ws(&fold_vietnamese_ascii(extracted_text));
+    if folded_corpus.is_empty() {
+        return false;
+    }
+
+    // Prefer inner quoted span `'...'` or `"..."` if present, otherwise text after `:`
+    let payload = extract_inner_quote_span(quote_entry).unwrap_or_else(|| {
+        quote_entry
+            .split_once(':')
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or(quote_entry.trim())
+    });
+    let folded_payload = normalize_ws(&fold_vietnamese_ascii(payload));
+    if folded_payload.len() >= 12 && folded_corpus.contains(&folded_payload) {
+        return true;
+    }
+
+    let tokens: Vec<&str> = folded_payload
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !matches!(*t, "docx" | "xlsx" | "pptx" | "file" | "words" | "bytes"))
+        .collect();
+    if tokens.len() < 2 {
+        return false;
+    }
+    let matched = tokens
+        .iter()
+        .filter(|tok| folded_corpus.contains(**tok))
+        .count();
+    matched >= 2 && matched * 2 >= tokens.len()
+}
+
+fn extract_inner_quote_span(s: &str) -> Option<&str> {
+    for quote_ch in ['\'', '"', '“'] {
+        let close_ch = if quote_ch == '“' { '”' } else { quote_ch };
+        if let Some(start) = s.find(quote_ch) {
+            let rest = &s[start + quote_ch.len_utf8()..];
+            if let Some(end) = rest.rfind(close_ch) {
+                let inner = rest[..end].trim();
+                if inner.len() >= 10 {
+                    return Some(inner);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn build_deterministic_requirement_checks(
@@ -3466,5 +4053,311 @@ mod tests {
             "stale downstream deckmaker must be targeted for rework: {:?}",
             enforced.rework_targets
         );
+    }
+
+    fn make_xlsx_with_cells(path: &Path, cells: &[(&str, &str, &str)]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Forecast" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        )
+        .unwrap();
+
+        let mut sheet_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">"#,
+        );
+        for (cell_ref, cell_type, val) in cells {
+            if *cell_type == "inlineStr" {
+                sheet_xml.push_str(&format!(
+                    r#"<c r="{cell_ref}" t="inlineStr"><is><t>{val}</t></is></c>"#
+                ));
+            } else if *cell_type == "e" {
+                sheet_xml.push_str(&format!(
+                    r#"<c r="{cell_ref}" t="e"><f>A1/0</f><v>{val}</v></c>"#
+                ));
+            } else {
+                sheet_xml.push_str(&format!(r#"<c r="{cell_ref}"><v>{val}</v></c>"#));
+            }
+        }
+        sheet_xml.push_str("</row></sheetData></worksheet>");
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(sheet_xml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn fabricated_quote_and_xlsx_or_pptx_audit_defects_cap_evaluator_scores() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Fabricated quote that does NOT match extracted text must cap high score <= 75.
+        let docx_path = tmp.path().join("report.docx");
+        make_docx(
+            &docx_path,
+            &[
+                "BÁO CÁO DOANH THU QUÝ 4",
+                "Doanh thu thuần mảng phần mềm doanh nghiệp đạt 128 tỷ đồng, tăng 19% so với cùng kỳ năm trước nhờ nhóm khách hàng ngân hàng thương mại.",
+                "Biên lợi nhuận gộp duy trì ở mức 64% và chi phí vận hành giảm 4% nhờ tự động hóa quy trình triển khai.",
+            ],
+        );
+        let plan = make_plan(vec!["report.docx".to_string()]);
+        let workers = vec![make_worker(
+            "report-writer",
+            SwarmAgentStatus::Completed,
+            "Saved report.docx",
+            vec![docx_path.to_string_lossy().to_string()],
+        )];
+        let evidence = inspect_workspace_evidence(
+            "Soạn báo cáo doanh thu quý 4 ra file report.docx",
+            &tmp.path().to_string_lossy(),
+            None,
+            &plan,
+            &workers,
+            &[],
+        );
+        let hallucinated_quote_llm = EvaluationOutcome {
+            approved: true,
+            score: 94,
+            summary: "report.docx is thorough.".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: vec![
+                "report.docx: 'Mars colony division grew 999% with zero churn in 2035'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced_fake_quote =
+            enforce_rubric_and_caps(hallucinated_quote_llm, &evidence, &workers);
+        assert!(
+            enforced_fake_quote.score <= 75,
+            "hallucinated quote uncorroborated by extracted text must cap score <= 75, got {}",
+            enforced_fake_quote.score
+        );
+        assert!(
+            enforced_fake_quote
+                .applied_caps
+                .iter()
+                .any(|c| c.contains("missing_quoted_evidence"))
+        );
+
+        // 2. `.xlsx` with formula error `#DIV/0!` is caught via `doc__xlsx_audit` and capped <= 45.
+        let tmp_xlsx = TempDir::new().unwrap();
+        let xlsx_path = tmp_xlsx.path().join("budget.xlsx");
+        make_xlsx_with_cells(
+            &xlsx_path,
+            &[
+                ("A1", "inlineStr", "Doanh thu Q4"),
+                ("B1", "n", "1250000"),
+                ("C1", "e", "#DIV/0!"),
+            ],
+        );
+        let xlsx_plan = make_plan(vec!["budget.xlsx".to_string()]);
+        let xlsx_workers = vec![make_worker(
+            "report-writer",
+            SwarmAgentStatus::Completed,
+            "Created budget.xlsx",
+            vec![xlsx_path.to_string_lossy().to_string()],
+        )];
+        let xlsx_ev = inspect_workspace_evidence(
+            "Lập bảng tính Excel budget.xlsx",
+            &tmp_xlsx.path().to_string_lossy(),
+            None,
+            &xlsx_plan,
+            &xlsx_workers,
+            &[],
+        );
+        let inflated_xlsx = EvaluationOutcome {
+            approved: true,
+            score: 90,
+            summary: "budget.xlsx complete".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: vec!["budget.xlsx: 'Doanh thu Q4 1250000'".to_string()],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced_xlsx = enforce_rubric_and_caps(inflated_xlsx, &xlsx_ev, &xlsx_workers);
+        assert!(!enforced_xlsx.approved);
+        assert!(
+            enforced_xlsx.score <= 45,
+            "xlsx with #DIV/0! must be capped <= 45, got {}",
+            enforced_xlsx.score
+        );
+
+        // 3. `.pptx` with an empty slide is caught via `doc__pptx_inventory` and capped <= 58.
+        let tmp_pptx = TempDir::new().unwrap();
+        let pptx_path = tmp_pptx.path().join("pitch.pptx");
+        make_pptx(
+            &pptx_path,
+            &[
+                &[
+                    "Chiến lược tăng trưởng 2027",
+                    "Tăng tốc chuyển đổi số và tối ưu biên lợi nhuận trên toàn hệ thống bán lẻ toàn quốc.",
+                ],
+                &[],
+            ],
+        );
+        let pptx_plan = make_plan(vec!["pitch.pptx".to_string()]);
+        let pptx_workers = vec![make_worker(
+            "report-writer",
+            SwarmAgentStatus::Completed,
+            "Created pitch.pptx",
+            vec![pptx_path.to_string_lossy().to_string()],
+        )];
+        let pptx_ev = inspect_workspace_evidence(
+            "Thiết kế bài thuyết trình PowerPoint pitch.pptx",
+            &tmp_pptx.path().to_string_lossy(),
+            None,
+            &pptx_plan,
+            &pptx_workers,
+            &[],
+        );
+        let inflated_pptx = EvaluationOutcome {
+            approved: true,
+            score: 89,
+            summary: "pitch.pptx looks great".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: vec![
+                "pitch.pptx: 'Tăng tốc chuyển đổi số và tối ưu biên lợi nhuận'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced_pptx = enforce_rubric_and_caps(inflated_pptx, &pptx_ev, &pptx_workers);
+        assert!(!enforced_pptx.approved);
+        assert!(
+            enforced_pptx.score <= 58,
+            "pptx with empty slide must be capped <= 58, got {}",
+            enforced_pptx.score
+        );
+    }
+
+    #[test]
+    fn valid_non_empty_pptx_deck_has_zero_empty_slides_with_and_without_qa_block() {
+        let tmp = TempDir::new().unwrap();
+        let pptx_path = tmp.path().join("strategy_2027.pptx");
+        make_pptx(
+            &pptx_path,
+            &[
+                &[
+                    "Chiến lược Kinh doanh Năm 2027",
+                    "Tăng trưởng doanh thu hợp nhất 22% và mở rộng thị phần mảng giải pháp đám mây doanh nghiệp.",
+                ],
+                &[
+                    "Động lực Tăng trưởng Cốt lõi",
+                    "Tối ưu biên lợi nhuận gộp lên 66% thông qua tự động hóa triển khai và giảm chi phí hạ tầng.",
+                ],
+                &[
+                    "Kế hoạch Phân bổ Nguồn lực",
+                    "Tập trung 55% ngân sách R&D cho nền tảng AI doanh nghiệp và 45% cho mở rộng kênh đối tác.",
+                ],
+            ],
+        );
+
+        let plan = make_plan(vec!["strategy_2027.pptx".to_string()]);
+        let workers = vec![make_worker(
+            "deck-writer",
+            SwarmAgentStatus::Completed,
+            "Đã tạo và lưu strategy_2027.pptx thành công.",
+            vec![pptx_path.to_string_lossy().to_string()],
+        )];
+        let ev = inspect_workspace_evidence(
+            "Thiết kế bài thuyết trình PowerPoint strategy_2027.pptx",
+            &tmp.path().to_string_lossy(),
+            None,
+            &plan,
+            &workers,
+            &[],
+        );
+
+        let pptx_art = ev
+            .artifacts
+            .iter()
+            .find(|a| a.extension == "pptx")
+            .expect("inspected pptx artifact");
+        assert_eq!(pptx_art.pptx_slide_count, Some(3));
+        assert_eq!(
+            pptx_art.pptx_empty_slides, 0,
+            "non-empty doc__pptx_inventory paragraph objects must NOT be miscounted as empty slides"
+        );
+        assert!(ev.template_only_deliverables.is_empty());
+
+        let good_llm = EvaluationOutcome {
+            approved: true,
+            score: 90,
+            summary: "strategy_2027.pptx covers 2027 strategy across 3 populated slides.".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: vec![
+                "strategy_2027.pptx: 'Tăng trưởng doanh thu hợp nhất 22% và mở rộng thị phần'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced = enforce_rubric_and_caps(good_llm, &ev, &workers);
+        assert!(enforced.approved, "valid pptx must be approved, caps={:?}", enforced.applied_caps);
+        assert_eq!(enforced.score, 90);
+        assert!(enforced.applied_caps.is_empty());
+
+        // Explicitly verify `parse_pptx_inventory_json` on BOTH without-`qa` (object paragraphs)
+        // and with-`qa` inventory payloads.
+        let without_qa = json!({
+            "slideCount": 2,
+            "slides": [
+                {
+                    "index": 1,
+                    "shapes": [{
+                        "paragraphs": [{ "text": "Slide 1 Title", "fontSizePt": 28.0, "bullet": false }]
+                    }]
+                },
+                {
+                    "index": 2,
+                    "shapes": [{
+                        "paragraphs": [{ "text": "Key bullet item", "fontSizePt": 18.0, "bullet": true }]
+                    }]
+                }
+            ]
+        });
+        let inv_no_qa = parse_pptx_inventory_json(&without_qa);
+        assert_eq!(inv_no_qa.slide_count, Some(2));
+        assert_eq!(inv_no_qa.empty_slides, 0);
+
+        let with_qa = json!({
+            "slideCount": 2,
+            "qa": {
+                "status": "ok",
+                "emptySlideCount": 0,
+                "overflowRiskCount": 0,
+                "manualBulletPrefixCount": 0,
+                "isBulletOnlyDeck": false,
+                "unresolvedPlaceholderCount": 0,
+                "issues": []
+            }
+        });
+        let inv_with_qa = parse_pptx_inventory_json(&with_qa);
+        assert_eq!(inv_with_qa.slide_count, Some(2));
+        assert_eq!(inv_with_qa.empty_slides, 0);
     }
 }
