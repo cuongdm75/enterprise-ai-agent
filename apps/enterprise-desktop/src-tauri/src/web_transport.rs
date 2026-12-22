@@ -321,6 +321,45 @@ fn url_matches_any_pattern(url_str: &str, patterns: &[String]) -> bool {
         .any(|p| !p.trim().is_empty() && lower.contains(&p.trim().to_ascii_lowercase()))
 }
 
+fn is_auth_gate_url(url_str: &str, login_patterns: &[String]) -> bool {
+    let lower = url_str.to_ascii_lowercase();
+    url_matches_any_pattern(url_str, login_patterns)
+        || lower.contains("challenges.cloudflare.com")
+        || lower.contains("consent.google.com")
+        || lower.contains("/sorry/")
+}
+
+fn classify_stream_error_event(err_msg: &str) -> WebStreamEvent {
+    let upper = err_msg.to_ascii_uppercase();
+    if upper.starts_with("RATE_LIMITED") || upper.contains("HTTP 429") {
+        WebStreamEvent::RateLimited {
+            retry_after_secs: None,
+        }
+    } else if upper.starts_with("AUTH_REQUIRED")
+        || upper.contains("HTTP 401")
+        || upper.contains("HTTP 403")
+    {
+        WebStreamEvent::AuthRequired
+    } else {
+        WebStreamEvent::Error(err_msg.to_string())
+    }
+}
+
+fn build_send_prompt_eval_script(
+    request_id: &str,
+    prompt: &str,
+    is_new_chat: bool,
+    model_variant: Option<&str>,
+) -> String {
+    let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
+    let prompt_json = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".to_string());
+    let model_json =
+        serde_json::to_string(&model_variant).unwrap_or_else(|_| "null".to_string());
+    format!(
+        "(function(){{try{{if(window.__EAA_BRIDGE__&&typeof window.__EAA_BRIDGE__.sendPrompt==='function'){{window.__EAA_BRIDGE__.sendPrompt({req_json},{prompt_json},{is_new_chat},{model_json});}}else{{var inv=(window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.core.invoke)||(window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke);if(typeof inv==='function'){{inv('plugin:web-bridge|on_web_stream_chunk',{{requestId:{req_json},delta:'',isDone:true,error:'BRIDGE_NOT_READY'}}).catch(function(){{}});}}}}}}catch(e){{var inv2=(window.__TAURI__&&window.__TAURI__.core&&window.__TAURI__.core.invoke)||(window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke);if(typeof inv2==='function'){{inv2('plugin:web-bridge|on_web_stream_chunk',{{requestId:{req_json},delta:'',isDone:true,error:'BRIDGE_EVAL_ERROR: '+String(e)}}).catch(function(){{}});}}}}}})();"
+    )
+}
+
 fn provider_index(provider: WebProviderKind) -> usize {
     match provider {
         WebProviderKind::ChatGptWeb => 0,
@@ -919,14 +958,13 @@ impl TauriWebSessionTransport {
                 let url_str = nav_url.as_str();
                 if let Some(win) = app_for_nav.get_webview_window(&label_owned) {
                     let is_hidden = !win.is_visible().unwrap_or(true);
-                    let looks_like_auth_gate = url_matches_any_pattern(url_str, &login_patterns)
-                        || url_str.contains("challenges.cloudflare.com");
+                    let looks_like_auth_gate = is_auth_gate_url(url_str, &login_patterns);
 
                     if is_hidden && looks_like_auth_gate {
                         tracing::warn!(
                             provider = provider.as_str(),
                             url = url_str,
-                            "hidden web provider redirected to login/CAPTCHA; surfacing window"
+                            "hidden web provider redirected to login/consent/CAPTCHA; surfacing window"
                         );
                         if let Ok(mut guard) = account_cache_for_nav[provider_index(provider)].lock() {
                             *guard = Some(WebAccountInfo {
@@ -938,6 +976,12 @@ impl TauriWebSessionTransport {
                         }
                         let sync = &syncs_for_nav[provider_index(provider)];
                         sync.ready.store(false, Ordering::Release);
+                        if let Ok(mut err_guard) = sync.last_unready_error.lock() {
+                            *err_guard = Some(format!(
+                                "Phiên {} chuyển hướng tới trang xác minh/đăng nhập ({url_str}).",
+                                provider.display_label()
+                            ));
+                        }
                         sync.notify.notify_waiters();
                         let _ = win.show();
                         let _ = win.set_focus();
@@ -1068,7 +1112,7 @@ impl TauriWebSessionTransport {
             if let Ok(url) = win.url() {
                 let (_, adapter) = self.adapter_for(provider);
                 let url_str = url.as_str();
-                let on_login = url_matches_any_pattern(url_str, &adapter.login_url_patterns);
+                let on_login = is_auth_gate_url(url_str, &adapter.login_url_patterns);
                 let on_ready = adapter
                     .ready_url_prefixes
                     .iter()
@@ -1312,21 +1356,7 @@ impl TauriWebSessionTransport {
         let mut should_remove = is_done;
         if let Some(err_msg) = error.filter(|s| !s.trim().is_empty()) {
             should_remove = true;
-            let upper = err_msg.to_ascii_uppercase();
-            if upper.starts_with("RATE_LIMITED") || upper.contains("429") {
-                let _ = tx
-                    .send(WebStreamEvent::RateLimited {
-                        retry_after_secs: None,
-                    })
-                    .await;
-            } else if upper.starts_with("AUTH_REQUIRED")
-                || upper.contains("401")
-                || upper.contains("403")
-            {
-                let _ = tx.send(WebStreamEvent::AuthRequired).await;
-            } else {
-                let _ = tx.send(WebStreamEvent::Error(err_msg)).await;
-            }
+            let _ = tx.send(classify_stream_error_event(&err_msg)).await;
         } else {
             if !delta.is_empty() {
                 let _ = tx.send(WebStreamEvent::Delta(delta)).await;
@@ -1635,12 +1665,11 @@ impl WebSessionTransport for TauriWebSessionTransport {
                     })
             });
 
-        let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
-        let prompt_json = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".to_string());
-        let model_json = serde_json::to_string(&effective_variant)
-            .unwrap_or_else(|_| "null".to_string());
-        let eval_script = format!(
-            "if (window.__EAA_BRIDGE__ && typeof window.__EAA_BRIDGE__.sendPrompt === 'function') {{ window.__EAA_BRIDGE__.sendPrompt({req_json}, {prompt_json}, {is_new_chat}, {model_json}); }} else if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {{ window.__TAURI_INTERNALS__.invoke('plugin:web-bridge|on_web_stream_chunk', {{ requestId: {req_json}, delta: '', isDone: true, error: 'BRIDGE_NOT_READY' }}); }}"
+        let eval_script = build_send_prompt_eval_script(
+            request_id,
+            prompt,
+            is_new_chat,
+            effective_variant.as_deref(),
         );
 
         if let Err(err) = win.eval(&eval_script) {
@@ -1648,7 +1677,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
                 streams.remove(request_id);
             }
             if let Ok(mut active) = self.active_requests_by_provider.lock() {
-                active.remove(&provider);
+                active.retain(|_, rid| rid != request_id);
             }
             return Err(GatewayError::Api {
                 provider: provider.as_str().to_string(),
@@ -1916,5 +1945,76 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert_eq!(windows, vec!["web-chatgpt", "web-claude", "web-gemini"]);
+    }
+
+    #[test]
+    fn auth_gate_url_detects_login_consent_captcha_and_allows_gemini_chat() {
+        let login_patterns = vec![
+            "accounts.google.com".to_string(),
+            "servicelogin".to_string(),
+            "signin".to_string(),
+        ];
+        assert!(is_auth_gate_url(
+            "https://accounts.google.com/v3/signin/identifier",
+            &login_patterns
+        ));
+        assert!(is_auth_gate_url(
+            "https://consent.google.com/m?continue=https://gemini.google.com/app",
+            &login_patterns
+        ));
+        assert!(is_auth_gate_url(
+            "https://www.google.com/sorry/index?continue=https://gemini.google.com/app",
+            &login_patterns
+        ));
+        assert!(is_auth_gate_url(
+            "https://challenges.cloudflare.com/turnstile/v0",
+            &login_patterns
+        ));
+        assert!(!is_auth_gate_url(
+            "https://gemini.google.com/app",
+            &login_patterns
+        ));
+    }
+
+    #[test]
+    fn stream_error_classification_avoids_bare_digit_false_positives() {
+        assert!(matches!(
+            classify_stream_error_event("RATE_LIMITED: HTTP 429"),
+            WebStreamEvent::RateLimited {
+                retry_after_secs: None
+            }
+        ));
+        assert!(matches!(
+            classify_stream_error_event("RATE_LIMITED: Gemini RPC error code 8 (RESOURCE_EXHAUSTED)"),
+            WebStreamEvent::RateLimited {
+                retry_after_secs: None
+            }
+        ));
+        assert!(matches!(
+            classify_stream_error_event("AUTH_REQUIRED: HTTP 401"),
+            WebStreamEvent::AuthRequired
+        ));
+        assert!(matches!(
+            classify_stream_error_event("HTTP 403 forbidden"),
+            WebStreamEvent::AuthRequired
+        ));
+        assert!(matches!(
+            classify_stream_error_event("STREAM_START_TIMEOUT: input_not_cleared=403"),
+            WebStreamEvent::Error(_)
+        ));
+        assert!(matches!(
+            classify_stream_error_event("STREAM_START_TIMEOUT: No matching gemini_web stream started [input_not_cleared=429]"),
+            WebStreamEvent::Error(_)
+        ));
+    }
+
+    #[test]
+    fn send_prompt_eval_script_wraps_try_catch_and_uses_plugin_namespace() {
+        let script = build_send_prompt_eval_script("req-1", "hello", true, Some("4-neon"));
+        assert!(script.contains("window.__EAA_BRIDGE__.sendPrompt(\"req-1\",\"hello\",true,\"4-neon\")"));
+        assert!(script.contains("plugin:web-bridge|on_web_stream_chunk"));
+        assert!(script.contains("BRIDGE_NOT_READY"));
+        assert!(script.contains("BRIDGE_EVAL_ERROR"));
+        assert!(script.contains("window.__TAURI__.core.invoke"));
     }
 }
