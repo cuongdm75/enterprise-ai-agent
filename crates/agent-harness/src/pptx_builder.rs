@@ -782,25 +782,24 @@ fn parse_deck_from_text_or_json_str(raw: &str) -> Result<DeckOutline, String> {
     if cleaned.is_empty() {
         return Err("outline content is empty; refusing to build an empty .pptx".to_string());
     }
-    if (cleaned.starts_with('{') && cleaned.ends_with('}'))
-        || (cleaned.starts_with('[') && cleaned.ends_with(']'))
+    if ((cleaned.starts_with('{') && cleaned.ends_with('}'))
+        || (cleaned.starts_with('[') && cleaned.ends_with(']')))
+        && let Ok(val) = serde_json::from_str::<Value>(cleaned)
     {
-        if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
-            return match val {
-                Value::Object(_) => parse_deck_from_json_object(&val),
-                Value::Array(arr) => {
-                    let mut slides = Vec::with_capacity(arr.len());
-                    for (i, item) in arr.iter().enumerate() {
-                        slides.push(parse_slide_spec_json(item, i)?);
-                    }
-                    Ok(DeckOutline {
-                        slides,
-                        ..DeckOutline::default()
-                    })
+        return match val {
+            Value::Object(_) => parse_deck_from_json_object(&val),
+            Value::Array(arr) => {
+                let mut slides = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    slides.push(parse_slide_spec_json(item, i)?);
                 }
-                _ => Err("parsed JSON outline must be an object or array".to_string()),
-            };
-        }
+                Ok(DeckOutline {
+                    slides,
+                    ..DeckOutline::default()
+                })
+            }
+            _ => Err("parsed JSON outline must be an object or array".to_string()),
+        };
     }
     parse_markdown_outline(cleaned)
 }
@@ -1011,10 +1010,8 @@ fn parse_slide_spec_json(item: &Value, idx: usize) -> Result<SlideSpec, String> 
                         parse_bullets_array(lm.get("bullets").or_else(|| lm.get("items")).or_else(|| lm.get("body")))?;
                 }
             }
-            Value::Array(_) | Value::String(_) => {
-                if left_bullets.is_empty() {
-                    left_bullets = parse_bullets_array(Some(left_val))?;
-                }
+            Value::Array(_) | Value::String(_) if left_bullets.is_empty() => {
+                left_bullets = parse_bullets_array(Some(left_val))?;
             }
             _ => {}
         }
@@ -1034,10 +1031,8 @@ fn parse_slide_spec_json(item: &Value, idx: usize) -> Result<SlideSpec, String> 
                         parse_bullets_array(rm.get("bullets").or_else(|| rm.get("items")).or_else(|| rm.get("body")))?;
                 }
             }
-            Value::Array(_) | Value::String(_) => {
-                if right_bullets.is_empty() {
-                    right_bullets = parse_bullets_array(Some(right_val))?;
-                }
+            Value::Array(_) | Value::String(_) if right_bullets.is_empty() => {
+                right_bullets = parse_bullets_array(Some(right_val))?;
             }
             _ => {}
         }
@@ -1277,11 +1272,11 @@ pub fn parse_markdown_outline(markdown: &str) -> Result<DeckOutline, String> {
 
             // Explicit metadata directives at top of slide
             if !in_notes {
-                if let Some(rest) = strip_case_insensitive_prefix(t, "layout:") {
-                    if let Some(lk) = SlideLayoutKind::parse_str(rest) {
-                        spec.layout = Some(lk);
-                        continue;
-                    }
+                if let Some(rest) = strip_case_insensitive_prefix(t, "layout:")
+                    && let Some(lk) = SlideLayoutKind::parse_str(rest)
+                {
+                    spec.layout = Some(lk);
+                    continue;
                 }
                 if let Some(rest) = strip_case_insensitive_prefix(t, "notes:")
                     .or_else(|| strip_case_insensitive_prefix(t, "speaker notes:"))
@@ -1435,15 +1430,18 @@ pub fn parse_markdown_outline(markdown: &str) -> Result<DeckOutline, String> {
         }
 
         if !quote_lines.is_empty() {
-            let joined = quote_lines.join(" ");
-            if spec.layout.is_none()
-                && spec.bullets.is_empty()
-                && spec.table_headers.is_empty()
-                && spec.image_path.is_none()
+            let is_quote_layout = spec.layout == Some(SlideLayoutKind::BigNumberOrQuote)
+                && spec.big_number.is_none();
+            if is_quote_layout
+                || (spec.layout.is_none()
+                    && spec.bullets.is_empty()
+                    && spec.table_headers.is_empty()
+                    && spec.image_path.is_none()
+                    && spec.big_number.is_none())
             {
-                spec.quote = Some(joined);
+                spec.quote = Some(quote_lines.join("\n"));
             } else if spec.callout_body.is_none() {
-                spec.callout_body = Some(joined);
+                spec.callout_body = Some(quote_lines.join(" "));
             }
         }
 
@@ -2145,26 +2143,50 @@ fn finalize_and_split_slides(
                         }
                     }
                 } else {
-                    let quote_text = spec
+                    let raw_quote = spec
                         .quote
                         .clone()
-                        .or_else(|| (!spec.body.is_empty()).then(|| spec.body.join(" ")))
+                        .or_else(|| (!spec.body.is_empty()).then(|| spec.body.join("\n")))
                         .or_else(|| {
                             (!spec.bullets.is_empty()).then(|| {
                                 spec.bullets
                                     .iter()
                                     .map(|b| b.text.as_str())
                                     .collect::<Vec<_>>()
-                                    .join(" ")
+                                    .join("\n")
                             })
                         })
+                        .or_else(|| spec.callout_body.clone())
                         .or_else(|| spec.subtitle.clone())
-                        .unwrap_or_else(|| base_title.clone());
-                    let q_pt = [22.0, 20.0, 18.0, 16.0, MIN_BODY_FONT_PT]
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!(
+                                "quote slide `{base_title}` is missing `quote` text (or `>` blockquote lines); refusing to duplicate the slide title as quote body"
+                            )
+                        })?;
+                    if raw_quote.eq_ignore_ascii_case(base_title.trim()) {
+                        return Err(format!(
+                            "quote slide `{base_title}` quote body duplicates the slide title; provide real quotation text"
+                        ));
+                    }
+                    let quote_lines_vec: Vec<String> = raw_quote
+                        .split('\n')
+                        .flat_map(|line| line.split(" / "))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let quote_text = if quote_lines_vec.is_empty() {
+                        raw_quote
+                    } else {
+                        quote_lines_vec.join("\n")
+                    };
+                    let q_pt = [22.0, 20.0, 18.0, 16.0, 15.0, MIN_BODY_FONT_PT]
                         .into_iter()
                         .find(|&pt| {
-                            (estimate_wrapped_lines(&quote_text, pt, 720.0) as f64) * (pt * 1.35)
-                                <= 220.0
+                            (estimate_wrapped_lines(&quote_text, pt, 720.0) as f64) * (pt * 1.32)
+                                <= 228.0
                         })
                         .unwrap_or(MIN_BODY_FONT_PT);
 
@@ -2920,6 +2942,7 @@ fn render_bullet_paragraphs_xml(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_plain_paragraphs_xml(
     lines: &[String],
     font_face: &str,
@@ -3023,7 +3046,7 @@ fn render_table_graphic_frame(
 
     // Determine numeric columns (where >=60% of non-empty data cells are numeric)
     let mut numeric_col = vec![false; col_count];
-    for c in 0..col_count {
+    for (c, is_num) in numeric_col.iter_mut().enumerate().take(col_count) {
         let mut non_empty = 0usize;
         let mut num_hits = 0usize;
         for r in rows {
@@ -3037,7 +3060,7 @@ fn render_table_graphic_frame(
             }
         }
         if non_empty > 0 && num_hits * 5 >= non_empty * 3 {
-            numeric_col[c] = true;
+            *is_num = true;
         }
     }
 
@@ -3073,9 +3096,9 @@ fn render_table_graphic_frame(
         let h_pt = estimate_table_row_height_pt(headers, &col_widths, font_pt).max(32.0);
         total_h_pt += h_pt;
         rows_xml.push_str(&format!("<a:tr h=\"{}\">", pt_to_emu(h_pt)));
-        for c in 0..col_count {
+        for (c, &is_num) in numeric_col.iter().enumerate().take(col_count) {
             let txt = headers.get(c).map(String::as_str).unwrap_or("");
-            let align = if numeric_col[c] { "r" } else { "l" };
+            let align = if is_num { "r" } else { "l" };
             let runs = parse_inline_runs(txt, false);
             let runs_xml =
                 render_a_runs(&runs, &theme.body_font, font_pt, true, false, &theme.on_primary);
@@ -3096,9 +3119,9 @@ fn render_table_graphic_frame(
             theme.secondary.as_str()
         };
         rows_xml.push_str(&format!("<a:tr h=\"{}\">", pt_to_emu(h_pt)));
-        for c in 0..col_count {
+        for (c, &is_num) in numeric_col.iter().enumerate().take(col_count) {
             let txt = row.get(c).map(String::as_str).unwrap_or("");
-            let align = if numeric_col[c] || is_numeric_like_cell(txt) {
+            let align = if is_num || is_numeric_like_cell(txt) {
                 "r"
             } else {
                 "l"
@@ -3123,6 +3146,7 @@ fn render_table_graphic_frame(
     (xml, total_h_pt)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_picture_xml(
     shape_id: u32,
     rel_id: &str,
@@ -3180,27 +3204,19 @@ fn render_slide_xml(
 
     match slide.layout {
         SlideLayoutKind::Title => {
-            // Circular accent badge motif (no bars/stripes)
-            let badge_txt = slide
-                .kicker
-                .as_deref()
-                .and_then(|k| k.chars().next())
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "01".to_string());
-            shapes.push_str(&render_card_shape(
-                alloc_id(),
-                "Motif Badge",
-                "ellipse",
-                64.0,
-                96.0,
-                46.0,
-                46.0,
-                &theme.accent,
-                None,
-                Some((&badge_txt, &theme.body_font, 15.0, true, &theme.on_primary)),
-            ));
-
             if let Some(ref kicker) = slide.kicker {
+                shapes.push_str(&render_card_shape(
+                    alloc_id(),
+                    "Motif Dot",
+                    "ellipse",
+                    64.0,
+                    112.0,
+                    14.0,
+                    14.0,
+                    &theme.accent,
+                    None,
+                    None,
+                ));
                 let p_xml = render_plain_paragraphs_xml(
                     std::slice::from_ref(kicker),
                     &theme.body_font,
@@ -3215,12 +3231,25 @@ fn render_slide_xml(
                     alloc_id(),
                     "Kicker",
                     None,
-                    124.0,
+                    90.0,
                     104.0,
-                    760.0,
+                    794.0,
                     30.0,
                     "ctr",
                     &p_xml,
+                ));
+            } else {
+                shapes.push_str(&render_card_shape(
+                    alloc_id(),
+                    "Motif Badge",
+                    "ellipse",
+                    64.0,
+                    96.0,
+                    46.0,
+                    46.0,
+                    &theme.accent,
+                    None,
+                    Some(("01", &theme.body_font, 15.0, true, &theme.on_primary)),
                 ));
             }
 
@@ -3418,14 +3447,26 @@ fn render_slide_xml(
             match slide.layout {
                 SlideLayoutKind::TitleAndContent => {
                     if let Some(ref callout) = slide.callout_body {
+                        let est_left_h = estimate_bullets_height_pt(
+                            &slide.bullets,
+                            &slide.body,
+                            slide.body_font_pt,
+                            536.0,
+                            8.0,
+                        ) + 48.0;
+                        let est_right_h =
+                            (estimate_wrapped_lines(callout, 15.0, 224.0) as f64) * 20.0 + 96.0;
+                        let card_h = est_left_h.max(est_right_h).clamp(256.0, 370.0);
+                        let card_y = 108.0 + ((370.0 - card_h) * 0.30).round();
+
                         shapes.push_str(&render_card_shape(
                             alloc_id(),
                             "Content Card",
                             "roundRect",
                             44.0,
-                            108.0,
+                            card_y,
                             584.0,
-                            370.0,
+                            card_h,
                             &theme.secondary,
                             Some(&theme.card_border),
                             None,
@@ -3443,10 +3484,10 @@ fn render_slide_xml(
                             "Content Body",
                             None,
                             68.0,
-                            128.0,
+                            card_y + 20.0,
                             536.0,
-                            330.0,
-                            "t",
+                            card_h - 40.0,
+                            "ctr",
                             &b_xml,
                         ));
 
@@ -3456,9 +3497,9 @@ fn render_slide_xml(
                             "Takeaway Card",
                             "roundRect",
                             652.0,
-                            108.0,
+                            card_y,
                             264.0,
-                            370.0,
+                            card_h,
                             &theme.primary,
                             None,
                             None,
@@ -3482,14 +3523,14 @@ fn render_slide_xml(
                             "Takeaway Heading",
                             None,
                             672.0,
-                            132.0,
+                            card_y + 24.0,
                             224.0,
                             36.0,
                             "t",
                             &hdr_p,
                         ));
                         let c_body_p = render_plain_paragraphs_xml(
-                            &[callout.clone()],
+                            std::slice::from_ref(callout),
                             &theme.body_font,
                             15.0,
                             false,
@@ -3503,10 +3544,10 @@ fn render_slide_xml(
                             "Takeaway Body",
                             None,
                             672.0,
-                            178.0,
+                            card_y + 70.0,
                             224.0,
-                            276.0,
-                            "t",
+                            card_h - 94.0,
+                            "ctr",
                             &c_body_p,
                         ));
                     } else {
@@ -3857,15 +3898,22 @@ fn render_slide_xml(
                             Some(("\"", &theme.heading_font, 24.0, true, &theme.on_primary)),
                         ));
                         let q_txt = slide.quote.as_deref().unwrap_or("");
+                        let q_lines: Vec<String> = q_txt
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        let q_spc_after = if q_lines.len() >= 5 { 220 } else { 400 };
                         let q_p = render_plain_paragraphs_xml(
-                            &[q_txt.to_string()],
+                            &q_lines,
                             &theme.heading_font,
                             slide.body_font_pt,
                             false,
                             true,
                             "l",
                             &theme.text,
-                            0,
+                            q_spc_after,
                         );
                         shapes.push_str(&render_text_shape(
                             alloc_id(),
@@ -3920,7 +3968,7 @@ fn render_slide_xml(
                             44.0,
                             108.0,
                             372.0,
-                            370.0,
+                            322.0,
                             &theme.secondary,
                             Some(&theme.card_border),
                             None,
@@ -3938,10 +3986,10 @@ fn render_slide_xml(
                             "Commentary Body",
                             None,
                             64.0,
-                            128.0,
+                            126.0,
                             332.0,
-                            330.0,
-                            "t",
+                            286.0,
+                            "ctr",
                             &b_xml,
                         ));
                         (440.0, 108.0, 476.0, 322.0)
@@ -4575,6 +4623,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(esc.contains("sandbox violation"), "got: {esc}");
+
+        // Quote layout without quote text must error rather than falling back to duplicating title
+        let empty_quote_err = execute_outline_to_pptx_tool(
+            Some(tmp.path()),
+            &json!({
+                "output_path": "bad_quote.pptx",
+                "markdown": "## Tiêu đề Trích dẫn Rỗng [layout: quote]\n\nNotes: Không có nội dung trích dẫn."
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            empty_quote_err.contains("missing `quote` text"),
+            "got: {empty_quote_err}"
+        );
+        assert!(!tmp.path().join("bad_quote.pptx").exists());
     }
 
     #[test]
@@ -4918,5 +4981,66 @@ Notes: Đối chiếu trực tiếp từng chữ thứ 2, 4, 6 của 8 câu thơ
                 sample_path
             );
         }
+
+        // Content & anti-regression assertions on generated samples
+        let exec_ext: Value = serde_json::from_str(
+            &execute_doc_tool("doc__extract_text", &json!({ "path": json_out }), 32_768).unwrap(),
+        )
+        .unwrap();
+        let exec_text = exec_ext["content"].as_str().unwrap_or("");
+        assert!(exec_text.contains("$27.8B"), "missing stat in exec deck");
+        assert!(
+            exec_text.contains("Tăng trưởng GDP thực"),
+            "missing table cell in exec deck"
+        );
+        assert!(
+            exec_text.contains("Kỷ luật phân bổ vốn và quản trị thanh khoản ngoại tệ"),
+            "missing quote body in exec deck"
+        );
+
+        let md_ext: Value = serde_json::from_str(
+            &execute_doc_tool("doc__extract_text", &json!({ "path": md_out }), 32_768).unwrap(),
+        )
+        .unwrap();
+        let md_text = md_ext["content"].as_str().unwrap_or("");
+        assert!(
+            md_text.contains("Xuân về rạng rỡ khắp muôn nơi"),
+            "missing poem opening verse in markdown deck: {md_text}"
+        );
+        assert!(
+            md_text.contains("An khang thịnh vượng phúc dâng đời"),
+            "missing poem closing verse in markdown deck: {md_text}"
+        );
+
+        let md_inv: Value = serde_json::from_str(
+            &execute_doc_tool(
+                "doc__pptx_inventory",
+                &json!({ "path": md_out, "include_notes": true }),
+                65_536,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let quote_slide_shapes = md_inv["slides"][2]["shapes"].as_array().unwrap();
+        let quote_body_shape = quote_slide_shapes
+            .iter()
+            .find(|sh| sh["name"].as_str() == Some("Quote Body"))
+            .expect("expected Quote Body shape on slide 3");
+        let quote_paras = quote_body_shape["paragraphs"].as_array().unwrap();
+        assert_eq!(
+            quote_paras.len(),
+            8,
+            "expected 8 poem lines split on ` / `, got: {quote_paras:?}"
+        );
+        assert_ne!(
+            quote_paras[0]["text"].as_str().unwrap_or(""),
+            "Xuân Đinh Mùi Khai Bút"
+        );
+        assert!(
+            quote_paras[0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Xuân về rạng rỡ khắp muôn nơi")
+        );
     }
 }

@@ -2060,6 +2060,7 @@ fn audit_pptx_inventory_qa(slides: &[Value], slide_size_pt: Option<&Value>) -> V
     let mut empty_slide_count = 0usize;
     let mut empty_placeholder_count = 0usize;
     let mut unresolved_placeholder_count = 0usize;
+    let mut duplicated_title_count = 0usize;
     let mut manual_bullet_prefix_count = 0usize;
     let mut overflow_risk_count = 0usize;
     let mut notes_slide_count = 0usize;
@@ -2106,7 +2107,36 @@ fn audit_pptx_inventory_qa(slides: &[Value], slide_size_pt: Option<&Value>) -> V
 
         let mut slide_has_visible_content = t_cnt > 0 || c_cnt > 0;
 
-        for sh in &shapes {
+        let slide_title_opt: Option<(usize, String)> =
+            shapes.iter().enumerate().find_map(|(s_idx, sh)| {
+                let kind = sh.get("kind").and_then(|v| v.as_str()).unwrap_or("shape");
+                if kind != "shape" {
+                    return None;
+                }
+                let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let ph_type = sh.get("placeholderType").and_then(|v| v.as_str());
+                let is_title = matches!(ph_type, Some("title" | "ctrTitle"))
+                    || sh_name.eq_ignore_ascii_case("Title 1")
+                    || sh_name.starts_with("Title ");
+                if !is_title {
+                    return None;
+                }
+                let joined = sh
+                    .get("paragraphs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                (joined.chars().count() >= 3).then_some((s_idx, joined))
+            });
+
+        for (sh_idx, sh) in shapes.iter().enumerate() {
             let kind = sh.get("kind").and_then(|v| v.as_str()).unwrap_or("shape");
             let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("shape");
             let ph_type = sh.get("placeholderType").and_then(|v| v.as_str());
@@ -2185,6 +2215,32 @@ fn audit_pptx_inventory_qa(slides: &[Value], slide_size_pt: Option<&Value>) -> V
                         "slideIndex": idx,
                         "kind": "unresolved_placeholder",
                         "message": format!("Slide {idx} shape `{sh_name}` contains unresolved placeholder `{tok}`"),
+                    }));
+                }
+            }
+
+            // Duplicated-title body/quote placeholder detection
+            if kind == "shape"
+                && shape_non_empty_chars > 0
+                && !matches!(ph_type, Some("dt" | "ftr" | "sldNum" | "hdr"))
+                && let Some((title_idx, ref title_txt)) = slide_title_opt
+                && sh_idx != title_idx
+            {
+                let shape_joined = paras
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if shape_joined.eq_ignore_ascii_case(title_txt) {
+                    duplicated_title_count += 1;
+                    issues.push(json!({
+                        "slideIndex": idx,
+                        "kind": "duplicated_title_body",
+                        "message": format!(
+                            "Slide {idx} shape `{sh_name}` duplicates the slide title `{title_txt}`; replace with real body/quote content"
+                        ),
                     }));
                 }
             }
@@ -2310,6 +2366,7 @@ fn audit_pptx_inventory_qa(slides: &[Value], slide_size_pt: Option<&Value>) -> V
         "emptySlideCount": empty_slide_count,
         "emptyPlaceholderCount": empty_placeholder_count,
         "unresolvedPlaceholderCount": unresolved_placeholder_count,
+        "duplicatedTitleCount": duplicated_title_count,
         "manualBulletPrefixCount": manual_bullet_prefix_count,
         "overflowRiskCount": overflow_risk_count,
         "isBulletOnlyDeck": is_bullet_only_deck,
@@ -3598,7 +3655,7 @@ mod tests {
                 ),
                 (
                     "ppt/slides/slide2.xml",
-                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Cramped Box"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="508000" y="508000"/><a:ext cx="1524000" cy="381000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr sz="2400"/><a:t>Đoạn văn rất dài vượt quá khung chữ nhỏ hẹp trên slide thuyết trình này chắc chắn bị tràn khung nghiêm trọng</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="10" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Xuân Đinh Mùi Khai Bút</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="Quote Body"/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Xuân Đinh Mùi Khai Bút</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Cramped Box"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="508000" y="508000"/><a:ext cx="1524000" cy="381000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr sz="2400"/><a:t>Đoạn văn rất dài vượt quá khung chữ nhỏ hẹp trên slide thuyết trình này chắc chắn bị tràn khung nghiêm trọng</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
                 ),
                 (
                     "ppt/slides/slide3.xml",
@@ -3616,6 +3673,7 @@ mod tests {
         assert_eq!(res["qa"]["status"], "issues_found");
         assert_eq!(res["qa"]["manualBulletPrefixCount"], 2);
         assert_eq!(res["qa"]["unresolvedPlaceholderCount"], 1);
+        assert_eq!(res["qa"]["duplicatedTitleCount"], 1);
         assert_eq!(res["qa"]["emptyPlaceholderCount"], 1);
         assert_eq!(res["qa"]["emptySlideCount"], 1);
         assert!(res["qa"]["overflowRiskCount"].as_u64().unwrap() >= 1);
