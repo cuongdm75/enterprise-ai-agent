@@ -968,7 +968,7 @@ pub fn build_provider_for_profile(
     cfg: &AppConfig,
     profile: &LlmModelProfile,
 ) -> Result<Arc<dyn LlmProvider>> {
-    build_provider_for_profile_with_web_transport(cfg, profile, None)
+    build_provider_for_profile_with_options(cfg, profile, None, None)
 }
 
 pub fn build_provider_for_profile_with_web_transport(
@@ -976,17 +976,26 @@ pub fn build_provider_for_profile_with_web_transport(
     profile: &LlmModelProfile,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
 ) -> Result<Arc<dyn LlmProvider>> {
+    build_provider_for_profile_with_options(cfg, profile, web_transport, None)
+}
+
+pub fn build_provider_for_profile_with_options(
+    cfg: &AppConfig,
+    profile: &LlmModelProfile,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
+) -> Result<Arc<dyn LlmProvider>> {
     let model = profile.model.trim();
     if model.is_empty() {
         anyhow::bail!("model profile `{}` has an empty model name", profile.id);
     }
 
-    let mode = profile
+    let explicit_provider = profile
         .provider
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cfg.llm.provider.as_str());
+        .filter(|s| !s.is_empty());
+    let mode = explicit_provider.unwrap_or(cfg.llm.provider.as_str());
     if mode.eq_ignore_ascii_case("scripted") {
         return Ok(Arc::new(ScriptedProvider::new(scripted_chat_echo(model))));
     }
@@ -1028,7 +1037,26 @@ pub fn build_provider_for_profile_with_web_transport(
                 app_cfg.gateway.fallback_routes.clear();
             }
         }
-        let gateway = build_gateway_with_web_transport(&app_cfg, gw_override, web_transport)?;
+        // Never inherit a consumer WebAccount provider for a non-web model profile (e.g.
+        // `vision = gemma4:31b` or `fast = qwen3:8b`) when no matching route exists.
+        if gw_override.is_some()
+            && explicit_provider.is_none()
+            && !is_web_model_alias(model)
+            && ProviderKind::parse(mode) == Some(ProviderKind::WebAccount)
+        {
+            let url_lower = app_cfg.llm.base_url.to_ascii_lowercase();
+            let fallback_kind = if url_lower.contains("api.openai.com")
+                || url_lower.contains("openrouter.ai")
+            {
+                "openai"
+            } else {
+                "ollama"
+            };
+            app_cfg.llm.provider = fallback_kind.to_string();
+            gw_override = Some(fallback_kind);
+        }
+        let gateway =
+            build_gateway_with_options(&app_cfg, gw_override, web_transport, on_fallback)?;
         return Ok(gateway as Arc<dyn LlmProvider>);
     }
 
@@ -1048,13 +1076,22 @@ pub fn build_provider_for_model_name(
     cfg: &AppConfig,
     model_name: &str,
 ) -> Option<Arc<dyn LlmProvider>> {
-    build_provider_for_model_name_with_web_transport(cfg, model_name, None)
+    build_provider_for_model_name_with_options(cfg, model_name, None, None)
 }
 
 pub fn build_provider_for_model_name_with_web_transport(
     cfg: &AppConfig,
     model_name: &str,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Option<Arc<dyn LlmProvider>> {
+    build_provider_for_model_name_with_options(cfg, model_name, web_transport, None)
+}
+
+pub fn build_provider_for_model_name_with_options(
+    cfg: &AppConfig,
+    model_name: &str,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
 ) -> Option<Arc<dyn LlmProvider>> {
     if cfg.llm.provider.trim().eq_ignore_ascii_case("scripted") {
         return None;
@@ -1070,7 +1107,7 @@ pub fn build_provider_for_model_name_with_web_transport(
     {
         let mut model_cfg = cfg.clone();
         model_cfg.llm.model = trimmed.to_string();
-        let gw_override = if is_web_model_alias(trimmed) {
+        let mut gw_override = if is_web_model_alias(trimmed) {
             Some(trimmed)
         } else {
             None
@@ -1098,15 +1135,41 @@ pub fn build_provider_for_model_name_with_web_transport(
             {
                 model_cfg.gateway.primary_route = Some(matched.id.clone());
             } else {
+                let mut selected_non_web: Option<String> = None;
                 for r in &mut model_cfg.gateway.routes {
                     if r.enabled && ProviderKind::parse(&r.provider) != Some(ProviderKind::WebAccount) {
                         r.model = trimmed.to_string();
+                        selected_non_web = Some(r.id.clone());
                         break;
                     }
                 }
+                if let Some(route_id) = selected_non_web {
+                    // Explicitly point primary_route at the non-web route and drop WebAccount
+                    // routes from this lookup so a consumer web tab never hijacks or breaks
+                    // non-web model lookups (e.g. vision or fast models).
+                    model_cfg.gateway.routes.retain(|r| {
+                        ProviderKind::parse(&r.provider) != Some(ProviderKind::WebAccount)
+                            && !is_web_model_alias(&r.model)
+                    });
+                    model_cfg.gateway.fallback_routes.retain(|fid| {
+                        model_cfg.gateway.routes.iter().any(|r| r.id == *fid)
+                    });
+                    model_cfg.gateway.primary_route = Some(route_id);
+                } else if ProviderKind::parse(&model_cfg.llm.provider) == Some(ProviderKind::WebAccount) {
+                    model_cfg.gateway.routes.clear();
+                    model_cfg.gateway.primary_route = None;
+                    model_cfg.gateway.fallback_routes.clear();
+                    model_cfg.llm.provider = "ollama".to_string();
+                    gw_override = Some("ollama");
+                }
             }
+        } else if !is_web_model_alias(trimmed)
+            && ProviderKind::parse(&model_cfg.llm.provider) == Some(ProviderKind::WebAccount)
+        {
+            model_cfg.llm.provider = "ollama".to_string();
+            gw_override = Some("ollama");
         }
-        return build_gateway_with_web_transport(&model_cfg, gw_override, web_transport)
+        return build_gateway_with_options(&model_cfg, gw_override, web_transport, on_fallback)
             .ok()
             .map(|g| g as Arc<dyn LlmProvider>);
     }
@@ -1183,13 +1246,14 @@ pub fn build_model_pool_with_options(
     for mut profile in profiles {
         let is_primary_or_reasoning = profile.id.eq_ignore_ascii_case("primary")
             || profile.role.eq_ignore_ascii_case("reasoning");
-        let is_vision_slot = profile.role.eq_ignore_ascii_case("vision") || profile.supports_vision;
+        let is_dedicated_vision_slot = profile.role.eq_ignore_ascii_case("vision");
 
         // When the user's active primary route is a Web LLM (e.g. `web/gemini/4-hydrogen`),
         // rebind the `primary` / `reasoning` slot to `default_provider` instead of letting
-        // a stale API entry in `[[llm.models]]` (e.g. `deepseek-v4.1-flash`) hijack swarm
-        // workers and reasoning turns back to paid API routes.
-        if is_web_primary && is_primary_or_reasoning && !is_vision_slot {
+        // a stale API entry in `[[llm.models]]` (e.g. `deepseek-v4.1-flash` or even a legacy
+        // vision-capable primary like `gpt-4o`) hijack swarm workers and reasoning turns back
+        // to paid API routes. Dedicated `role = "vision"` slots remain preserved.
+        if is_web_primary && is_primary_or_reasoning && !is_dedicated_vision_slot {
             has_primary_slot = true;
             profile.model = default_model.clone();
             profile.provider = Some(cfg.llm.provider.clone());
@@ -1208,7 +1272,12 @@ pub fn build_model_pool_with_options(
         profile.supports_vision = profile.supports_vision
             || profile.role.eq_ignore_ascii_case("vision")
             || infer_vision_support(&profile.model);
-        match build_provider_for_profile_with_web_transport(cfg, &profile, web_transport.clone()) {
+        match build_provider_for_profile_with_options(
+            cfg,
+            &profile,
+            web_transport.clone(),
+            on_fallback.clone(),
+        ) {
             Ok(provider) => entries.push(ModelPoolEntry { profile, provider }),
             Err(err) => {
                 tracing::warn!(
@@ -1243,8 +1312,14 @@ pub fn build_model_pool_with_options(
 
     let cfg_clone = cfg.clone();
     let wt_clone = web_transport.clone();
+    let fb_clone = on_fallback.clone();
     let factory: ModelFactory = Arc::new(move |name: &str| {
-        build_provider_for_model_name_with_web_transport(&cfg_clone, name, wt_clone.clone())
+        build_provider_for_model_name_with_options(
+            &cfg_clone,
+            name,
+            wt_clone.clone(),
+            fb_clone.clone(),
+        )
     });
 
     if let Ok(mut guard) = model_pool_cache().write() {
@@ -1258,12 +1333,20 @@ pub fn build_model_pool_with_options(
 }
 
 pub fn build_vision_provider(cfg: &AppConfig) -> Option<Arc<dyn LlmProvider>> {
-    build_vision_provider_with_web_transport(cfg, None)
+    build_vision_provider_with_options(cfg, None, None)
 }
 
 pub fn build_vision_provider_with_web_transport(
     cfg: &AppConfig,
     web_transport: Option<Arc<dyn WebSessionTransport>>,
+) -> Option<Arc<dyn LlmProvider>> {
+    build_vision_provider_with_options(cfg, web_transport, None)
+}
+
+pub fn build_vision_provider_with_options(
+    cfg: &AppConfig,
+    web_transport: Option<Arc<dyn WebSessionTransport>>,
+    on_fallback: Option<FallbackEventCallback>,
 ) -> Option<Arc<dyn LlmProvider>> {
     let vm = cfg
         .harness
@@ -1271,7 +1354,7 @@ pub fn build_vision_provider_with_web_transport(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    build_provider_for_model_name_with_web_transport(cfg, vm, web_transport)
+    build_provider_for_model_name_with_options(cfg, vm, web_transport, on_fallback)
 }
 
 /// Builds a lightweight provider for background tasks (e.g. title summary, keyword extraction)
@@ -2334,5 +2417,137 @@ mod tests {
         // Vision slot must remain available for dedicated image/PDF inspection.
         let vision = pool.vision_provider().expect("vision provider preserved");
         assert_eq!(vision.model_name(), "gemma4:31b");
+    }
+
+    #[test]
+    fn non_web_profile_and_model_lookup_never_inherit_web_account_provider() {
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "gemini_web".to_string();
+        cfg.llm.base_url = "http://127.0.0.1:11434".to_string();
+        cfg.llm.model = "web/gemini-default".to_string();
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "web/gemini-default".to_string(),
+                provider: "gemini_web".to_string(),
+                model: "web/gemini-default".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+            GatewayRouteConfig {
+                id: "ollama-backup".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("http://127.0.0.1:11434".to_string()),
+                model: "qwen3:8b".to_string(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Profile with provider=None and unmatched non-web model must NOT route to gemini_web.
+        let unmatched_profile = LlmModelProfile {
+            id: "vision".to_string(),
+            label: "Vision".to_string(),
+            model: "gemma4:31b".to_string(),
+            provider: None,
+            base_url: None,
+            role: "vision".to_string(),
+            strengths: "Image inspection".to_string(),
+            supports_vision: true,
+        };
+        let p = build_provider_for_profile_with_options(&cfg, &unmatched_profile, None, None)
+            .expect("build unmatched non-web profile");
+        assert_eq!(p.model_name(), "gemma4:31b");
+
+        // 2. Model-name lookup must rebind primary_route to the non-web route instead of keeping web/gemini-default.
+        let m = build_provider_for_model_name_with_options(&cfg, "gemma4:12b", None, None)
+            .expect("build non-web model lookup");
+        assert_eq!(m.model_name(), "gemma4:12b");
+    }
+
+    #[tokio::test]
+    async fn web_primary_rebinds_vision_capable_primary_profile_while_preserving_vision_role() {
+        use llm_gateway::web_transport::{WebAccountInfo, WebProviderStatus, WebStreamEvent};
+        use tokio::sync::mpsc;
+
+        struct StubWebTransport;
+        #[async_trait::async_trait]
+        impl WebSessionTransport for StubWebTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> llm_gateway::GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let (tx, rx) = mpsc::channel(2);
+                tokio::spawn(async move {
+                    let _ = tx.send(WebStreamEvent::Delta("ok".into())).await;
+                    let _ = tx.send(WebStreamEvent::Done).await;
+                });
+                Ok(rx)
+            }
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: None,
+                    last_verified_at: None,
+                }
+            }
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "gemini_web".to_string();
+        cfg.llm.base_url = "http://127.0.0.1:11434".to_string();
+        cfg.llm.model = "web/gemini-default".to_string();
+        cfg.llm.models = vec![
+            LlmModelProfile {
+                id: "primary".to_string(),
+                label: "Legacy Vision Primary".to_string(),
+                model: "gpt-4o".to_string(),
+                provider: Some("openai".to_string()),
+                base_url: None,
+                role: "reasoning".to_string(),
+                strengths: "Reasoning".to_string(),
+                supports_vision: true,
+            },
+            LlmModelProfile {
+                id: "vision".to_string(),
+                label: "Dedicated Vision".to_string(),
+                model: "gemma4:31b".to_string(),
+                provider: Some("ollama".to_string()),
+                base_url: Some("http://127.0.0.1:11434".to_string()),
+                role: "vision".to_string(),
+                strengths: "Vision".to_string(),
+                supports_vision: true,
+            },
+        ];
+
+        let transport: Arc<dyn WebSessionTransport> = Arc::new(StubWebTransport);
+        let default_provider = build_provider_with_options(
+            &cfg,
+            ProviderPurpose::Chat { prompt: "hi".into() },
+            None,
+            Some(Arc::clone(&transport)),
+            None,
+        )
+        .expect("default web provider");
+        let fb_cb: FallbackEventCallback = Arc::new(|_| {});
+        let pool = build_model_pool_with_options(
+            &cfg,
+            Arc::clone(&default_provider),
+            Some(transport),
+            Some(fb_cb),
+        );
+
+        let (p_model, p_prov) = pool.resolve("primary").expect("resolve primary");
+        assert_eq!(p_model, "web/gemini-default");
+        assert!(Arc::ptr_eq(&p_prov, &default_provider));
+        assert_eq!(
+            pool.vision_provider().expect("dedicated vision").model_name(),
+            "gemma4:31b"
+        );
     }
 }

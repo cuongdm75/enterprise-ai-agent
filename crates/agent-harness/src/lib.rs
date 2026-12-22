@@ -78,6 +78,72 @@ pub enum HarnessError {
 
 pub type Result<T> = std::result::Result<T, HarnessError>;
 
+/// Appends concise, actionable Vietnamese troubleshooting hints to known LLM/gateway errors
+/// while preserving the original technical error message verbatim.
+pub fn format_actionable_error(err_msg: &str) -> String {
+    let trimmed = err_msg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut hints: Vec<&'static str> = Vec::new();
+
+    if lower.contains("web/")
+        && (lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("not ready")
+            || lower.contains("circuit breaker"))
+    {
+        hints.push(
+            "Kiểm tra tab Web LLM đã đăng nhập, không bị CAPTCHA/chặn, hoặc chuyển sang API/Ollama nội bộ trong Cài đặt.",
+        );
+    }
+
+    if lower.contains("ollama.com")
+        && (lower.contains("error sending request")
+            || lower.contains("timed out")
+            || lower.contains("connect")
+            || lower.contains("dns")
+            || lower.contains("401")
+            || lower.contains("unauthorized")
+            || lower.contains("missing api key"))
+    {
+        hints.push(
+            "Route Ollama Cloud (`https://ollama.com`) không truy cập được hoặc thiếu `OLLAMA_API_KEY`; kiểm tra mạng/khóa API hoặc chuyển fallback sang Ollama cục bộ (`http://127.0.0.1:11434`).",
+        );
+    } else if lower.contains("api error (429)") || lower.contains("rate limit") {
+        hints.push("Provider đang giới hạn tần suất (429); đợi vài giây rồi thử lại hoặc đổi route.");
+    } else if lower.contains("api error (401)") || lower.contains("api error (403)") {
+        hints.push("Khóa API không hợp lệ hoặc hết quyền; kiểm tra cấu hình provider/secret.");
+    }
+
+    if hints.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}\nGợi ý khắc phục: {}", hints.join(" "))
+    }
+}
+
+/// Returns `true` when an error represents a provider-level outage or gateway exhaustion
+/// (so sibling workers targeting the same consumer web tab should fail fast instead of
+/// retrying behind dead 90s timeouts).
+pub fn is_provider_unavailable_error(err: &HarnessError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("all gateway providers failed")
+        || lower.contains("timed out after")
+        || lower.contains("circuit breaker")
+        || lower.contains("api error (503)")
+        || lower.contains("api error (502)")
+        || lower.contains("api error (504)")
+        || lower.contains("api error (429)")
+        || lower.contains("api error (401)")
+        || lower.contains("api error (403)")
+        || lower.contains("error sending request")
+        || lower.contains("not signed in")
+        || lower.contains("login required")
+        || lower.contains("captcha")
+}
+
 pub type ModelFactory = Arc<dyn Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send + Sync>;
 
 #[derive(Clone)]
@@ -8965,5 +9031,26 @@ mod tests {
         assert!(processed.text.len() <= 2_400);
         assert!(processed.text.contains("filter.gaussianBlur"));
         assert!(processed.text.contains("Sub-domains:"));
+    }
+
+    #[test]
+    fn actionable_error_and_provider_outage_classification() {
+        let raw = "llm error: api error (503): all gateway providers failed: web/gemini-default: provider `web/gemini-default` timed out after 90s; ollama-fallback: http request error: error sending request for url (https://ollama.com/api/chat)";
+        let formatted = format_actionable_error(raw);
+        assert!(formatted.contains(raw), "must preserve original error verbatim");
+        assert!(formatted.contains("Gợi ý khắc phục:"));
+        assert!(formatted.contains("Web LLM"));
+        assert!(formatted.contains("OLLAMA_API_KEY"));
+
+        let outage_err = HarnessError::Llm(LlmError::Api {
+            status: 503,
+            body: "all gateway providers failed: web/gemini-default timed out after 90s".into(),
+        });
+        assert!(is_provider_unavailable_error(&outage_err));
+
+        let local_err = HarnessError::Io(std::io::Error::other(
+            "Worker `writer` completed without producing expected output artifact",
+        ));
+        assert!(!is_provider_unavailable_error(&local_err));
     }
 }

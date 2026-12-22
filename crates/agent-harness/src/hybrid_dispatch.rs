@@ -576,7 +576,7 @@ pub fn plan_turn_routing(
         .and_then(|a| a.cli_path.as_deref())
         .is_some_and(|p| !p.trim().is_empty());
 
-    let lower = query.to_ascii_lowercase();
+    let lower = query.to_lowercase();
     let interactive_mcp = contains_any(
         &lower,
         &[

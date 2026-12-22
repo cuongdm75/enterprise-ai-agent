@@ -549,6 +549,7 @@ impl SwarmOrchestrator {
         match run_result {
             Ok(detail) => Ok(detail),
             Err(err) => {
+                let err_msg = crate::format_actionable_error(&err.to_string());
                 if let Ok(mut run) = self.storage.get_swarm_run(swarm_id)
                     && run.status != SwarmStatus::Cancelled
                 {
@@ -567,7 +568,7 @@ impl SwarmOrchestrator {
                             ) {
                                 agent.status = SwarmAgentStatus::Failed;
                                 if agent.error.is_none() {
-                                    agent.error = Some(err.to_string());
+                                    agent.error = Some(err_msg.clone());
                                 }
                                 if agent.finished_at.is_none() {
                                     agent.finished_at = Some(now);
@@ -581,12 +582,12 @@ impl SwarmOrchestrator {
                         "orchestrator",
                         "all",
                         SwarmMessageKind::Error,
-                        &format!("Swarm execution failed: {err}"),
+                        &format!("Swarm execution failed: {err_msg}"),
                         None,
                     );
                     if let Ok(mut job) = self.storage.get_job(&run.job_id) {
                         job.status = JobStatus::Failed;
-                        job.last_error = Some(err.to_string());
+                        job.last_error = Some(err_msg.clone());
                         let _ = self.storage.update_job(&job);
                     }
                     self.event_sink
@@ -965,13 +966,54 @@ impl SwarmOrchestrator {
                 join_set.spawn(async move {
                     llm_gateway::scope_job_id(scoped_jid, async move {
                         let mut first_err: Option<HarnessError> = None;
-                        for (worker, upstream_outputs) in web_serial_queue {
-                            if let Err(err) =
-                                run_worker_task(Arc::clone(&ctx), worker, upstream_outputs, None)
-                                    .await
-                                && first_err.is_none()
+                        let mut outage_reason: Option<String> = None;
+                        let mut iter = web_serial_queue.into_iter();
+                        while let Some((mut worker, upstream_outputs)) = iter.next() {
+                            if let Some(ref reason) = outage_reason {
+                                worker.status = SwarmAgentStatus::Skipped;
+                                worker.error = Some(format!(
+                                    "Skipped because Web LLM provider became unavailable: {reason}"
+                                ));
+                                worker.finished_at = Some(Utc::now());
+                                let _ = ctx.storage.upsert_swarm_agent(&worker);
+                                let _ = ctx.storage.append_swarm_message(
+                                    &ctx.swarm_id,
+                                    "orchestrator",
+                                    &worker.agent_key,
+                                    SwarmMessageKind::Error,
+                                    &format!(
+                                        "Bỏ qua `{}` do Web LLM gặp sự cố ở subagent trước đó.",
+                                        worker.agent_key
+                                    ),
+                                    None,
+                                );
+                                continue;
+                            }
+                            match run_worker_task_checked(
+                                Arc::clone(&ctx),
+                                worker,
+                                upstream_outputs,
+                                None,
+                            )
+                            .await
                             {
-                                first_err = Some(err);
+                                Ok(Some(provider_err)) => {
+                                    outage_reason = Some(provider_err.clone());
+                                    if first_err.is_none() {
+                                        first_err = Some(HarnessError::Io(std::io::Error::other(
+                                            provider_err,
+                                        )));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    if crate::is_provider_unavailable_error(&err) {
+                                        outage_reason = Some(err.to_string());
+                                    }
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
                             }
                         }
                         if let Some(err) = first_err {
@@ -1259,17 +1301,53 @@ impl SwarmOrchestrator {
                         join_set.spawn(async move {
                             llm_gateway::scope_job_id(scoped_jid, async move {
                                 let mut first_err: Option<HarnessError> = None;
-                                for (worker, upstream_outputs, feedback) in web_rework_queue {
-                                    if let Err(err) = run_worker_task(
+                                let mut outage_reason: Option<String> = None;
+                                for (mut worker, upstream_outputs, feedback) in web_rework_queue {
+                                    if let Some(ref reason) = outage_reason {
+                                        worker.status = SwarmAgentStatus::Skipped;
+                                        worker.error = Some(format!(
+                                            "Skipped rework because Web LLM provider became unavailable: {reason}"
+                                        ));
+                                        worker.finished_at = Some(Utc::now());
+                                        let _ = ctx.storage.upsert_swarm_agent(&worker);
+                                        let _ = ctx.storage.append_swarm_message(
+                                            &ctx.swarm_id,
+                                            "orchestrator",
+                                            &worker.agent_key,
+                                            SwarmMessageKind::Error,
+                                            &format!(
+                                                "Bỏ qua chỉnh sửa `{}` do Web LLM gặp sự cố ở subagent trước đó.",
+                                                worker.agent_key
+                                            ),
+                                            None,
+                                        );
+                                        continue;
+                                    }
+                                    match run_worker_task_checked(
                                         Arc::clone(&ctx),
                                         worker,
                                         upstream_outputs,
                                         Some(feedback),
                                     )
                                     .await
-                                        && first_err.is_none()
                                     {
-                                        first_err = Some(err);
+                                        Ok(Some(provider_err)) => {
+                                            outage_reason = Some(provider_err.clone());
+                                            if first_err.is_none() {
+                                                first_err = Some(HarnessError::Io(
+                                                    std::io::Error::other(provider_err),
+                                                ));
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            if crate::is_provider_unavailable_error(&err) {
+                                                outage_reason = Some(err.to_string());
+                                            }
+                                            if first_err.is_none() {
+                                                first_err = Some(err);
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(err) = first_err {
@@ -1546,7 +1624,16 @@ impl SwarmOrchestrator {
             return Ok((plan, 90, 45));
         }
 
-        let catalog = format_skills_catalog(all_skills);
+        let is_web_planner = is_web_account_model(planner_llm.model_name());
+        let catalog_skills = if is_web_planner
+            && all_skills.len() > 8
+            && !candidate_skills.is_empty()
+        {
+            candidate_skills
+        } else {
+            all_skills
+        };
+        let catalog = format_skills_catalog(catalog_skills);
         let candidate_names: Vec<String> = candidate_skills.iter().map(|s| s.id.clone()).collect();
         let servers_list = if !has_explicit_mcp_server_list(enabled_servers) {
             "pdf, grid, word, mail, cad, vector, photo, film, deck, board".to_string()
@@ -1623,7 +1710,8 @@ impl SwarmOrchestrator {
             job.input_path.as_deref().unwrap_or("none")
         );
         if !kb_block.is_empty() {
-            let capped_kb = context::truncate_for_prompt(kb_block, 6000);
+            let kb_limit = if is_web_planner { 2500 } else { 6000 };
+            let capped_kb = context::truncate_for_prompt(kb_block, kb_limit);
             user_msg.push_str(&format!("\n\n<knowledge>\n{capped_kb}</knowledge>"));
         }
 
@@ -2185,10 +2273,23 @@ fn resolve_model_for(
 
 async fn run_worker_task(
     ctx: Arc<WorkerExecContext>,
-    mut worker: SwarmAgentNode,
+    worker: SwarmAgentNode,
     upstream_outputs: Vec<(String, String, Vec<String>)>,
     rework_feedback: Option<String>,
 ) -> Result<()> {
+    let _ = run_worker_task_checked(ctx, worker, upstream_outputs, rework_feedback).await?;
+    Ok(())
+}
+
+/// Executes a single swarm worker and returns `Ok(Some(err_msg))` if it failed specifically
+/// because the LLM provider/gateway became unavailable (allowing serialized web queues to
+/// fail fast and skip remaining queued workers instead of chaining 90s timeouts).
+async fn run_worker_task_checked(
+    ctx: Arc<WorkerExecContext>,
+    mut worker: SwarmAgentNode,
+    upstream_outputs: Vec<(String, String, Vec<String>)>,
+    rework_feedback: Option<String>,
+) -> Result<Option<String>> {
     if ctx
         .storage
         .get_swarm_run(&ctx.swarm_id)
@@ -2197,7 +2298,7 @@ async fn run_worker_task(
         worker.status = SwarmAgentStatus::Skipped;
         worker.finished_at = Some(Utc::now());
         ctx.storage.upsert_swarm_agent(&worker)?;
-        return Ok(());
+        return Ok(None);
     }
 
     let worker_skills = resolve_worker_skills(&ctx.all_skills, &worker.assigned_skills);
@@ -2259,7 +2360,7 @@ async fn run_worker_task(
         worker.status = SwarmAgentStatus::Skipped;
         worker.finished_at = Some(Utc::now());
         ctx.storage.upsert_swarm_agent(&worker)?;
-        return Ok(());
+        return Ok(None);
     }
 
     match outcome {
@@ -2290,10 +2391,12 @@ async fn run_worker_task(
             ctx.event_sink
                 .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
 
-            Ok(())
+            Ok(None)
         }
         Err(err) => {
-            let err_msg = err.to_string();
+            let provider_outage = crate::is_provider_unavailable_error(&err);
+            let raw_msg = err.to_string();
+            let err_msg = crate::format_actionable_error(&raw_msg);
             refresh_worker_tokens_from_db(&ctx, &mut worker)?;
             worker.status = SwarmAgentStatus::Failed;
             worker.error = Some(err_msg.clone());
@@ -2311,7 +2414,11 @@ async fn run_worker_task(
             ctx.event_sink
                 .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
 
-            Ok(())
+            if provider_outage {
+                Ok(Some(raw_msg))
+            } else {
+                Ok(None)
+            }
         }
     }
 }
@@ -7592,5 +7699,133 @@ mod tests {
             ],
             "worker A must finish all incremental turns before worker B starts to avoid sync_state thrash"
         );
+    }
+
+    #[tokio::test]
+    async fn web_serial_wave_aborts_remaining_workers_on_provider_outage() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailingWebLlm {
+            worker_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for FailingWebLlm {
+            fn model_name(&self) -> &str {
+                "web/gemini-default"
+            }
+
+            async fn chat(&self, req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+                let user_text = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::User)
+                    .map(|m| m.content.as_str())
+                    .unwrap_or_default();
+                let sys_text = req
+                    .messages
+                    .first()
+                    .map(|m| m.content.as_str())
+                    .unwrap_or_default();
+                if sys_text.contains("Swarm Orchestrator Planner") {
+                    let plan_json = serde_json::json!({
+                        "goal": "Fail-fast test",
+                        "analysis": "Two web workers in wave 1",
+                        "selectedSkills": [],
+                        "tasks": [
+                            {
+                                "agentKey": "web-worker-1",
+                                "name": "Web 1",
+                                "objective": "First task",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": [],
+                                "expectedOutputs": []
+                            },
+                            {
+                                "agentKey": "web-worker-2",
+                                "name": "Web 2",
+                                "objective": "Second task",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": [],
+                                "expectedOutputs": []
+                            }
+                        ]
+                    });
+                    return Ok(ChatResponse {
+                        content: plan_json.to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                if user_text.contains("First task") || user_text.contains("Second task") {
+                    self.worker_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(LlmError::Api {
+                        status: 503,
+                        body: "all gateway providers failed: web/gemini-default: provider `web/gemini-default` timed out after 90s; ollama-fallback: http request error: error sending request for url (https://ollama.com/api/chat)".into(),
+                    });
+                }
+                Ok(ChatResponse {
+                    content: "ok".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws_outage");
+        fs::create_dir_all(&ws).unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let cfg = AppConfig::default();
+        let mcp = Arc::new(McpSupervisor::new(
+            Default::default(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+        let llm = Arc::new(FailingWebLlm {
+            worker_calls: AtomicUsize::new(0),
+        });
+        let orch = SwarmOrchestrator::new(
+            storage.clone(),
+            knowledge,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths,
+            &cfg,
+        );
+        let run = orch
+            .create_run(CreateSwarmRequest {
+                prompt: "Two web workers hitting outage".into(),
+                input_path: None,
+                workspace: ws.to_string_lossy().to_string(),
+                max_rework_rounds: 0,
+                skill_hints: Vec::new(),
+                auto_apply_skill_improvements: false,
+            })
+            .unwrap();
+        let err = orch.execute_run(&run.id, &[], false).await.unwrap_err();
+        assert!(err.to_string().contains("all gateway providers failed"));
+        assert_eq!(
+            llm.worker_calls.load(Ordering::SeqCst),
+            1,
+            "second queued web worker must NOT call the dead Web LLM after provider outage"
+        );
+        let agents = storage.list_swarm_agents(&run.id).unwrap();
+        let w1 = agents.iter().find(|a| a.agent_key == "web-worker-1").unwrap();
+        let w2 = agents.iter().find(|a| a.agent_key == "web-worker-2").unwrap();
+        assert_eq!(w1.status, SwarmAgentStatus::Failed);
+        assert!(
+            w1.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Gợi ý khắc phục:"))
+        );
+        assert_eq!(w2.status, SwarmAgentStatus::Skipped);
     }
 }
