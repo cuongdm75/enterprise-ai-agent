@@ -339,3 +339,185 @@ async fn standalone_auth_required_without_fallback_returns_authentication_requir
     // Also verify LlmProvider trait works cleanly on gateway with web provider
     assert_eq!(gateway.model_name(), WEB_CLAUDE_MODEL_ALIAS);
 }
+
+struct RecoveringMockTransport {
+    scripted: Mutex<VecDeque<Vec<WebStreamEvent>>>,
+    calls: Mutex<Vec<RecordedCall>>,
+    recover_calls: Mutex<Vec<(WebProviderKind, String)>>,
+    recover_result: bool,
+}
+
+impl RecoveringMockTransport {
+    fn new(scripted: Vec<Vec<WebStreamEvent>>, recover_result: bool) -> Self {
+        Self {
+            scripted: Mutex::new(scripted.into()),
+            calls: Mutex::new(Vec::new()),
+            recover_calls: Mutex::new(Vec::new()),
+            recover_result,
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn recover_calls(&self) -> Vec<(WebProviderKind, String)> {
+        self.recover_calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl WebSessionTransport for RecoveringMockTransport {
+    async fn send_prompt(
+        &self,
+        provider: WebProviderKind,
+        _request_id: &str,
+        prompt: &str,
+        is_new_chat: bool,
+    ) -> llm_gateway::GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+        self.calls.lock().unwrap().push(RecordedCall {
+            provider,
+            prompt: prompt.to_string(),
+            is_new_chat,
+        });
+
+        let events = self
+            .scripted
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![WebStreamEvent::Delta("default".into()), WebStreamEvent::Done]);
+
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            for ev in events {
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn recover_session(&self, provider: WebProviderKind, reason: &str) -> bool {
+        self.recover_calls
+            .lock()
+            .unwrap()
+            .push((provider, reason.to_string()));
+        self.recover_result
+    }
+
+    async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+        WebAccountInfo {
+            provider,
+            status: WebProviderStatus::Connected,
+            display_name: Some("enterprise-user@corp.com".into()),
+            last_verified_at: Some(1_735_000_000),
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_pre_first_token_stream_start_timeout_recovers_and_succeeds() {
+    let transport = Arc::new(RecoveringMockTransport::new(
+        vec![
+            vec![WebStreamEvent::Delta("turn1 ok".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Error("STREAM_START_TIMEOUT".into())],
+            vec![
+                WebStreamEvent::Heartbeat,
+                WebStreamEvent::Delta("recovered answer".into()),
+                WebStreamEvent::Done,
+            ],
+        ],
+        true,
+    ));
+
+    let gateway = LlmGateway::builder()
+        .add_web_provider(WebProviderKind::GeminiWeb, transport.clone())
+        .primary_route(WEB_GEMINI_MODEL_ALIAS)
+        .build()
+        .unwrap();
+
+    let mut messages = vec![Message::system("You are EAA"), Message::user("turn 1")];
+    let turn1 = gateway
+        .chat_gateway(
+            ChatRequest {
+                messages: messages.clone(),
+                tools: vec![],
+            },
+            GatewayRequestOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn1.response.content, "turn1 ok");
+
+    messages.push(Message::assistant(turn1.response.content, vec![]));
+    messages.push(Message::user("turn 2 triggers recovery"));
+    let turn2 = gateway
+        .chat_gateway(
+            ChatRequest {
+                messages,
+                tools: vec![],
+            },
+            GatewayRequestOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn2.response.content, "recovered answer");
+
+    let recover_calls = transport.recover_calls();
+    assert_eq!(recover_calls.len(), 1);
+    assert_eq!(recover_calls[0].0, WebProviderKind::GeminiWeb);
+    assert!(recover_calls[0].1.contains("STREAM_START_TIMEOUT"));
+
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].is_new_chat);
+    assert!(!calls[1].is_new_chat);
+    assert!(calls[2].is_new_chat, "recovery retry must start a fresh chat");
+    assert!(calls[2].prompt.contains("turn 1"));
+    assert!(calls[2].prompt.contains("turn 2 triggers recovery"));
+}
+
+#[tokio::test]
+async fn e2e_auth_rate_limit_and_mid_stream_errors_never_trigger_recovery() {
+    for (events, expected_label) in [
+        (vec![WebStreamEvent::AuthRequired], "auth"),
+        (
+            vec![WebStreamEvent::RateLimited {
+                retry_after_secs: Some(15),
+            }],
+            "rate_limit",
+        ),
+        (
+            vec![
+                WebStreamEvent::Delta("partial".into()),
+                WebStreamEvent::Error("STREAM_START_TIMEOUT".into()),
+            ],
+            "mid_stream",
+        ),
+    ] {
+        let transport = Arc::new(RecoveringMockTransport::new(vec![events], true));
+        let gateway = LlmGateway::builder()
+            .add_web_provider(WebProviderKind::ChatGptWeb, transport.clone())
+            .primary_route(WEB_CHATGPT_MODEL_ALIAS)
+            .build()
+            .unwrap();
+
+        let res = gateway
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: vec![],
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await;
+        assert!(res.is_err(), "{expected_label} case must return error");
+        assert!(
+            transport.recover_calls().is_empty(),
+            "{expected_label} case must never invoke recover_session"
+        );
+        assert_eq!(transport.calls().len(), 1);
+    }
+}

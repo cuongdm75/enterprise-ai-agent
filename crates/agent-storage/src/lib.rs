@@ -608,6 +608,7 @@ impl Storage {
                 status TEXT NOT NULL DEFAULT 'disconnected',
                 display_name TEXT,
                 last_verified_at INTEGER,
+                last_account_url TEXT,
                 updated_at TEXT NOT NULL
             );
             "#,
@@ -641,6 +642,21 @@ impl Storage {
 
         if !swarm_cols.contains("model") {
             conn.execute("ALTER TABLE swarm_agents ADD COLUMN model TEXT", [])?;
+        }
+
+        // Migrate legacy `web_provider_accounts` table if `last_account_url` column is missing.
+        let mut web_acct_stmt = conn.prepare("PRAGMA table_info(web_provider_accounts)")?;
+        let web_acct_cols: HashSet<String> = web_acct_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(web_acct_stmt);
+
+        if !web_acct_cols.contains("last_account_url") {
+            conn.execute(
+                "ALTER TABLE web_provider_accounts ADD COLUMN last_account_url TEXT",
+                [],
+            )?;
         }
 
         // Backfill `chat_sessions` for any legacy `chat_logs` rows imported from `state.db`.

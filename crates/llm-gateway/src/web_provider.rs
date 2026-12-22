@@ -33,6 +33,35 @@ pub const DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS: u64 = 600;
 /// GPT-5 Thinking, o3) can legitimately exceed 45s before output begins streaming.
 pub const DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS: u64 = 45;
+const MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET: Duration = Duration::from_secs(20);
+const RECOVERABLE_BRIDGE_ERROR_CODES: &[&str] = &[
+    "STREAM_START_TIMEOUT",
+    "BRIDGE_NOT_READY",
+    "BRIDGE_EVAL_ERROR",
+    "XHR_NETWORK_ERROR",
+    "XHR_ERROR",
+    "XHR_TIMEOUT",
+    "FETCH_ERROR",
+    "EMPTY_STREAM_RESPONSE",
+];
+
+fn is_recoverable_pre_first_token_error(err: &GatewayError) -> bool {
+    match err {
+        GatewayError::Timeout { .. } => true,
+        GatewayError::TimeoutDetail { phase, .. } => {
+            !phase.to_ascii_lowercase().contains("queue")
+        }
+        GatewayError::Api {
+            status: 500..=599,
+            body,
+            ..
+        } => RECOVERABLE_BRIDGE_ERROR_CODES
+            .iter()
+            .any(|code| body.contains(code)),
+        GatewayError::AuthenticationRequired { .. } | GatewayError::RateLimited { .. } => false,
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ConversationSyncState {
@@ -476,130 +505,121 @@ impl WebAccountProvider {
             .to_string();
         let model_variant = WebProviderKind::extract_model_variant(&effective_model);
 
-        let (is_new_chat, prompt, tool_hashes) =
+        let (mut is_new_chat, mut prompt, mut tool_hashes) =
             self.prepare_prompt_for_model(&req, model_variant.as_deref());
-        let request_id = format!("web_{}", Uuid::new_v4().simple());
-        let prompt_chars = prompt.chars().count();
-        let prompt_tokens = estimate_tokens_local(&prompt);
 
-        let remaining_for_send = overall_deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| GatewayError::TimeoutDetail {
+        for attempt in 0u8..=1 {
+            let request_id = format!("web_{}", Uuid::new_v4().simple());
+            let prompt_chars = prompt.chars().count();
+            let prompt_tokens = estimate_tokens_local(&prompt);
+
+            let remaining_for_send = overall_deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| GatewayError::TimeoutDetail {
+                    provider: self.id.clone(),
+                    timeout_secs: self.timeout_secs,
+                    phase: "turn deadline expired before sending prompt to WebView".to_string(),
+                })?;
+
+            let send_started = Instant::now();
+            let send_res = tokio::time::timeout(
+                remaining_for_send,
+                self.transport.send_prompt_with_model(
+                    self.web_kind,
+                    &request_id,
+                    &prompt,
+                    is_new_chat,
+                    model_variant.as_deref(),
+                ),
+            )
+            .await
+            .map_err(|_| GatewayError::TimeoutDetail {
                 provider: self.id.clone(),
                 timeout_secs: self.timeout_secs,
-                phase: "turn deadline expired before sending prompt to WebView".to_string(),
-            })?;
-
-        let send_started = Instant::now();
-        let send_res = tokio::time::timeout(
-            remaining_for_send,
-            self.transport.send_prompt_with_model(
-                self.web_kind,
-                &request_id,
-                &prompt,
-                is_new_chat,
-                model_variant.as_deref(),
-            ),
-        )
-        .await
-        .map_err(|_| GatewayError::TimeoutDetail {
-            provider: self.id.clone(),
-            timeout_secs: self.timeout_secs,
-            phase: "sending prompt to WebView bridge".to_string(),
-        });
-        let send_ms = send_started.elapsed().as_millis() as u64;
-        let mut rx = match send_res {
-            Ok(Ok(rx)) => rx,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    provider = %self.id,
-                    model = %effective_model,
-                    lock_wait_ms,
-                    send_ms,
-                    error = %err,
-                    "web account transport send_prompt failed"
-                );
-                self.reset_conversation_state();
-                return Err(err);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    provider = %self.id,
-                    model = %effective_model,
-                    lock_wait_ms,
-                    send_ms,
-                    error = %err,
-                    "web account transport send_prompt timed out"
-                );
-                self.reset_conversation_state();
-                return Err(err);
-            }
-        };
-
-        let mut parser = StreamXmlToolParser::new();
-        let mut full_content = String::new();
-        let mut completion_token_counter = LocalTokenCounter::default();
-        let mut tool_calls: Vec<ToolCall> = Vec::new();
-        let mut saw_first_chunk = false;
-        let mut ttft_ms: Option<u64> = None;
-
-        let stream_result: GatewayResult<()> = async {
-            loop {
-                let remaining = overall_deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or_else(|| GatewayError::TimeoutDetail {
-                        provider: self.id.clone(),
-                        timeout_secs: self.timeout_secs,
-                        phase: "overall turn deadline expired".to_string(),
-                    })?;
-                let per_step_cap = if saw_first_chunk {
-                    idle_timeout_dur
-                } else {
-                    first_token_timeout_dur
-                };
-                let step_timeout = remaining.min(per_step_cap);
-                let next_event = tokio::time::timeout(step_timeout, rx.recv())
-                    .await
-                    .map_err(|_| GatewayError::TimeoutDetail {
-                        provider: self.id.clone(),
-                        timeout_secs: step_timeout.as_secs().max(1),
-                        phase: if saw_first_chunk {
-                            "mid-stream chunk idle timeout".to_string()
-                        } else {
-                            "waiting for first token (TTFT) from WebView tab".to_string()
-                        },
-                    })?;
-
-                let Some(event) = next_event else {
-                    // Channel closed cleanly -> flush parser.
-                    for parsed in parser.finish() {
-                        dispatch_parser_event(
-                            parsed,
-                            &mut full_content,
-                            &mut tool_calls,
-                            on_event.as_ref(),
+                phase: "sending prompt to WebView bridge".to_string(),
+            });
+            let send_ms = send_started.elapsed().as_millis() as u64;
+            let mut rx = match send_res.and_then(|r| r) {
+                Ok(rx) => rx,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = %self.id,
+                        model = %effective_model,
+                        attempt,
+                        lock_wait_ms,
+                        send_ms,
+                        error = %err,
+                        "web account transport send_prompt failed"
+                    );
+                    self.reset_conversation_state();
+                    let remaining = overall_deadline
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or_default();
+                    if attempt == 0
+                        && is_recoverable_pre_first_token_error(&err)
+                        && remaining >= MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET
+                    {
+                        tracing::warn!(
+                            provider = %self.id,
+                            model = %effective_model,
+                            remaining_secs = remaining.as_secs(),
+                            error = %err,
+                            "attempting automatic WebView session recovery after pre-first-token send failure"
                         );
+                        if self
+                            .transport
+                            .recover_session(self.web_kind, &err.to_string())
+                            .await
+                        {
+                            self.reset_conversation_state();
+                            is_new_chat = true;
+                            prompt = compose_full_context_prompt(&req.messages, &req.tools);
+                            let (_, fresh_tool_hashes) =
+                                compute_tool_hashes_and_diff(&req.tools, None);
+                            tool_hashes = fresh_tool_hashes;
+                            continue;
+                        }
                     }
-                    break;
-                };
+                    return Err(err);
+                }
+            };
 
-                match event {
-                    WebStreamEvent::Delta(chunk) => {
-                        if !saw_first_chunk {
-                            saw_first_chunk = true;
-                            ttft_ms = Some(send_started.elapsed().as_millis() as u64);
-                        }
-                        completion_token_counter.push_str(&chunk);
-                        for parsed in parser.push_chunk(&chunk) {
-                            dispatch_parser_event(
-                                parsed,
-                                &mut full_content,
-                                &mut tool_calls,
-                                on_event.as_ref(),
-                            );
-                        }
-                    }
-                    WebStreamEvent::Done => {
+            let mut parser = StreamXmlToolParser::new();
+            let mut full_content = String::new();
+            let mut completion_token_counter = LocalTokenCounter::default();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut saw_first_chunk = false;
+            let mut ttft_ms: Option<u64> = None;
+
+            let stream_result: GatewayResult<()> = async {
+                loop {
+                    let remaining = overall_deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(|| GatewayError::TimeoutDetail {
+                            provider: self.id.clone(),
+                            timeout_secs: self.timeout_secs,
+                            phase: "overall turn deadline expired".to_string(),
+                        })?;
+                    let per_step_cap = if saw_first_chunk {
+                        idle_timeout_dur
+                    } else {
+                        first_token_timeout_dur
+                    };
+                    let step_timeout = remaining.min(per_step_cap);
+                    let next_event = tokio::time::timeout(step_timeout, rx.recv())
+                        .await
+                        .map_err(|_| GatewayError::TimeoutDetail {
+                            provider: self.id.clone(),
+                            timeout_secs: step_timeout.as_secs().max(1),
+                            phase: if saw_first_chunk {
+                                "mid-stream chunk idle timeout".to_string()
+                            } else {
+                                "waiting for first token (TTFT) from WebView tab".to_string()
+                            },
+                        })?;
+
+                    let Some(event) = next_event else {
+                        // Channel closed cleanly -> flush parser.
                         for parsed in parser.finish() {
                             dispatch_parser_event(
                                 parsed,
@@ -609,43 +629,136 @@ impl WebAccountProvider {
                             );
                         }
                         break;
-                    }
-                    WebStreamEvent::RateLimited { retry_after_secs } => {
-                        return Err(GatewayError::RateLimited {
-                            provider: self.id.clone(),
-                            retry_after_secs,
-                            message: format!(
-                                "{} web session rate limited",
-                                self.web_kind.display_label()
-                            ),
-                        });
-                    }
-                    WebStreamEvent::AuthRequired => {
-                        return Err(GatewayError::AuthenticationRequired {
-                            provider: self.id.clone(),
-                            message: format!(
-                                "{} web session requires re-authentication or CAPTCHA verification",
-                                self.web_kind.display_label()
-                            ),
-                        });
-                    }
-                    WebStreamEvent::Error(msg) => {
-                        return Err(GatewayError::Api {
-                            provider: self.id.clone(),
-                            status: 502,
-                            body: msg,
-                        });
+                    };
+
+                    match event {
+                        WebStreamEvent::Delta(chunk) => {
+                            if !saw_first_chunk {
+                                saw_first_chunk = true;
+                                ttft_ms = Some(send_started.elapsed().as_millis() as u64);
+                            }
+                            completion_token_counter.push_str(&chunk);
+                            for parsed in parser.push_chunk(&chunk) {
+                                dispatch_parser_event(
+                                    parsed,
+                                    &mut full_content,
+                                    &mut tool_calls,
+                                    on_event.as_ref(),
+                                );
+                            }
+                        }
+                        WebStreamEvent::Heartbeat => {
+                            tracing::trace!(
+                                provider = %self.id,
+                                request_id = %request_id,
+                                elapsed_ms = send_started.elapsed().as_millis() as u64,
+                                saw_first_chunk,
+                                "web account stream heartbeat received"
+                            );
+                            continue;
+                        }
+                        WebStreamEvent::Done => {
+                            for parsed in parser.finish() {
+                                dispatch_parser_event(
+                                    parsed,
+                                    &mut full_content,
+                                    &mut tool_calls,
+                                    on_event.as_ref(),
+                                );
+                            }
+                            break;
+                        }
+                        WebStreamEvent::RateLimited { retry_after_secs } => {
+                            return Err(GatewayError::RateLimited {
+                                provider: self.id.clone(),
+                                retry_after_secs,
+                                message: format!(
+                                    "{} web session rate limited",
+                                    self.web_kind.display_label()
+                                ),
+                            });
+                        }
+                        WebStreamEvent::AuthRequired => {
+                            return Err(GatewayError::AuthenticationRequired {
+                                provider: self.id.clone(),
+                                message: format!(
+                                    "{} web session requires re-authentication or CAPTCHA verification",
+                                    self.web_kind.display_label()
+                                ),
+                            });
+                        }
+                        WebStreamEvent::Error(msg) => {
+                            return Err(GatewayError::Api {
+                                provider: self.id.clone(),
+                                status: 502,
+                                body: msg,
+                            });
+                        }
                     }
                 }
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
+            .await;
 
-        if let Err(err) = stream_result {
-            tracing::warn!(
+            // Drop rx explicitly before any recovery call so transport drop guards release
+            // any per-tab semaphore permit.
+            drop(rx);
+
+            if let Err(err) = stream_result {
+                tracing::warn!(
+                    provider = %self.id,
+                    model = %effective_model,
+                    attempt,
+                    is_new_chat,
+                    prompt_chars,
+                    lock_wait_ms,
+                    send_ms,
+                    ttft_ms = ?ttft_ms,
+                    turn_ms = turn_started.elapsed().as_millis() as u64,
+                    total_ms = request_started.elapsed().as_millis() as u64,
+                    error = %err,
+                    "web account stream failed"
+                );
+                // Reset sync_state on any failure (both new chat and incremental turn) so the
+                // next turn does not assume the web tab DOM stayed in sync.
+                self.reset_conversation_state();
+                let remaining = overall_deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_default();
+                if attempt == 0
+                    && !saw_first_chunk
+                    && is_recoverable_pre_first_token_error(&err)
+                    && remaining >= MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET
+                {
+                    tracing::warn!(
+                        provider = %self.id,
+                        model = %effective_model,
+                        remaining_secs = remaining.as_secs(),
+                        error = %err,
+                        "attempting automatic WebView session recovery after pre-first-token stream failure"
+                    );
+                    if self
+                        .transport
+                        .recover_session(self.web_kind, &err.to_string())
+                        .await
+                    {
+                        self.reset_conversation_state();
+                        is_new_chat = true;
+                        prompt = compose_full_context_prompt(&req.messages, &req.tools);
+                        let (_, fresh_tool_hashes) =
+                            compute_tool_hashes_and_diff(&req.tools, None);
+                        tool_hashes = fresh_tool_hashes;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+
+            let completion_tokens = completion_token_counter.finish();
+            tracing::info!(
                 provider = %self.id,
                 model = %effective_model,
+                attempt,
                 is_new_chat,
                 prompt_chars,
                 lock_wait_ms,
@@ -653,79 +766,66 @@ impl WebAccountProvider {
                 ttft_ms = ?ttft_ms,
                 turn_ms = turn_started.elapsed().as_millis() as u64,
                 total_ms = request_started.elapsed().as_millis() as u64,
-                error = %err,
-                "web account stream failed"
+                completion_tokens,
+                tool_calls = tool_calls.len(),
+                "web account turn completed"
             );
-            // Reset sync_state on any failure (both new chat and incremental turn) so the
-            // next turn does not assume the web tab DOM stayed in sync.
-            self.reset_conversation_state();
-            return Err(err);
-        }
-
-        let completion_tokens = completion_token_counter.finish();
-        tracing::info!(
-            provider = %self.id,
-            model = %effective_model,
-            is_new_chat,
-            prompt_chars,
-            lock_wait_ms,
-            send_ms,
-            ttft_ms = ?ttft_ms,
-            turn_ms = turn_started.elapsed().as_millis() as u64,
-            total_ms = request_started.elapsed().as_millis() as u64,
-            completion_tokens,
-            tool_calls = tool_calls.len(),
-            "web account turn completed"
-        );
-        let usage = UsageStats {
-            prompt_tokens,
-            completion_tokens,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-        };
-        let finish_reason = if !tool_calls.is_empty() {
-            Some("tool_calls".to_string())
-        } else {
-            Some("stop".to_string())
-        };
-
-        if let Some(ref cb) = on_event {
-            cb(StreamEvent::Usage(usage));
-            cb(StreamEvent::Done {
-                finish_reason: finish_reason.clone(),
-            });
-        }
-
-        // Persist stateful conversation sync snapshot in-place (single lock, zero HashMap clones).
-        let (last_system_hash, last_conversation_hash) = compute_split_hashes(&req.messages);
-        let last_assistant_hash = hash_assistant_reply(&full_content, &tool_calls);
-        let has_tools = !req.tools.is_empty();
-        if let Ok(mut guard) = self.sync_state.lock() {
-            let (mut known_tool_hashes, prev_has_sent_protocol) = if is_new_chat {
-                (HashMap::with_capacity(tool_hashes.len()), false)
-            } else if let Some(prev) = guard.take() {
-                (prev.known_tool_hashes, prev.has_sent_tool_protocol)
-            } else {
-                (HashMap::with_capacity(tool_hashes.len()), false)
+            let usage = UsageStats {
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             };
-            known_tool_hashes.extend(tool_hashes);
-            *guard = Some(ConversationSyncState {
-                last_system_hash,
-                last_conversation_hash,
-                last_input_len: req.messages.len(),
-                last_assistant_hash,
-                known_tool_hashes,
-                has_sent_tool_protocol: prev_has_sent_protocol || has_tools,
-                last_model_variant: model_variant,
+            let finish_reason = if !tool_calls.is_empty() {
+                Some("tool_calls".to_string())
+            } else {
+                Some("stop".to_string())
+            };
+
+            if let Some(ref cb) = on_event {
+                cb(StreamEvent::Usage(usage));
+                cb(StreamEvent::Done {
+                    finish_reason: finish_reason.clone(),
+                });
+            }
+
+            // Persist stateful conversation sync snapshot in-place (single lock, zero HashMap clones).
+            let (last_system_hash, last_conversation_hash) = compute_split_hashes(&req.messages);
+            let last_assistant_hash = hash_assistant_reply(&full_content, &tool_calls);
+            let has_tools = !req.tools.is_empty();
+            if let Ok(mut guard) = self.sync_state.lock() {
+                let (mut known_tool_hashes, prev_has_sent_protocol) = if is_new_chat {
+                    (HashMap::with_capacity(tool_hashes.len()), false)
+                } else if let Some(prev) = guard.take() {
+                    (prev.known_tool_hashes, prev.has_sent_tool_protocol)
+                } else {
+                    (HashMap::with_capacity(tool_hashes.len()), false)
+                };
+                known_tool_hashes.extend(tool_hashes);
+                *guard = Some(ConversationSyncState {
+                    last_system_hash,
+                    last_conversation_hash,
+                    last_input_len: req.messages.len(),
+                    last_assistant_hash,
+                    known_tool_hashes,
+                    has_sent_tool_protocol: prev_has_sent_protocol || has_tools,
+                    last_model_variant: model_variant,
+                });
+            }
+
+            return Ok(NormalizedChatResponse {
+                content: full_content,
+                tool_calls,
+                usage,
+                finish_reason,
+                model: effective_model,
             });
         }
 
-        Ok(NormalizedChatResponse {
-            content: full_content,
-            tool_calls,
-            usage,
-            finish_reason,
-            model: effective_model,
+        Err(GatewayError::Api {
+            provider: self.id.clone(),
+            status: 502,
+            body: "web account retry loop exited unexpectedly".to_string(),
         })
     }
 }
@@ -1301,5 +1401,339 @@ mod tests {
             msg.contains("first token (TTFT)"),
             "expected TTFT phase diagnostic, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_turn_alive_past_ttft_without_polluting_content() {
+        struct HeartbeatTransport {
+            heartbeats_before_delta: usize,
+            interval_ms: u64,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for HeartbeatTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let count = self.heartbeats_before_delta;
+                let interval_ms = self.interval_ms;
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for _ in 0..count {
+                        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                        if tx.send(WebStreamEvent::Heartbeat).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(WebStreamEvent::Delta("final thought".into())).await;
+                    let _ = tx.send(WebStreamEvent::Done).await;
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        // Total wait ~1600ms (4 * 400ms) exceeds first_token_timeout_secs (1s),
+        // but stays within overall timeout_secs (5s).
+        let transport = Arc::new(HeartbeatTransport {
+            heartbeats_before_delta: 4,
+            interval_ms: 400,
+        });
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, transport)
+            .with_timeout_secs(5)
+            .with_first_token_timeout_secs(1)
+            .with_chunk_idle_timeout_secs(1);
+
+        let resp = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("think")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .expect("heartbeats should keep turn alive past TTFT timeout");
+        assert_eq!(resp.content, "final thought");
+        assert_eq!(resp.usage.completion_tokens, estimate_tokens_local("final thought"));
+
+        // Infinite heartbeats must still fail at overall_deadline.
+        let infinite_transport = Arc::new(HeartbeatTransport {
+            heartbeats_before_delta: 50,
+            interval_ms: 300,
+        });
+        let bounded = WebAccountProvider::new(WebProviderKind::GeminiWeb, infinite_transport)
+            .with_timeout_secs(2)
+            .with_first_token_timeout_secs(1)
+            .with_chunk_idle_timeout_secs(1);
+        let err = bounded
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("stuck thinking")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::TimeoutDetail { .. }),
+            "expected TimeoutDetail when overall_deadline expires, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recoverable_pre_first_token_error_triggers_single_recovery_and_retries_fresh_chat() {
+        struct RecoveryMockTransport {
+            scripted: StdMutex<Vec<Vec<WebStreamEvent>>>,
+            calls: StdMutex<Vec<(WebProviderKind, String, bool)>>,
+            recover_calls: AtomicUsize,
+            recover_ok: bool,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for RecoveryMockTransport {
+            async fn send_prompt(
+                &self,
+                provider: WebProviderKind,
+                _request_id: &str,
+                prompt: &str,
+                is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((provider, prompt.to_string(), is_new_chat));
+                let events = {
+                    let mut guard = self.scripted.lock().unwrap();
+                    if guard.is_empty() {
+                        vec![WebStreamEvent::Delta("ok".into()), WebStreamEvent::Done]
+                    } else {
+                        guard.remove(0)
+                    }
+                };
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for ev in events {
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(rx)
+            }
+
+            async fn recover_session(&self, _provider: WebProviderKind, _reason: &str) -> bool {
+                self.recover_calls.fetch_add(1, Ordering::SeqCst);
+                self.recover_ok
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        // Case (b): Turn 1 succeeds, Turn 2 hits STREAM_START_TIMEOUT before first chunk ->
+        // triggers exactly 1 recover_session call and retries with is_new_chat = true.
+        let transport = Arc::new(RecoveryMockTransport {
+            scripted: StdMutex::new(vec![
+                vec![WebStreamEvent::Delta("turn1".into()), WebStreamEvent::Done],
+                vec![WebStreamEvent::Error("STREAM_START_TIMEOUT".into())],
+                vec![
+                    WebStreamEvent::Delta("recovered".into()),
+                    WebStreamEvent::Done,
+                ],
+            ]),
+            calls: StdMutex::new(Vec::new()),
+            recover_calls: AtomicUsize::new(0),
+            recover_ok: true,
+        });
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, transport.clone())
+            .with_timeout_secs(30);
+
+        let mut msgs = vec![Message::system("sys"), Message::user("q1")];
+        let r1 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs.clone(),
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        msgs.push(Message::assistant(r1.content, vec![]));
+        msgs.push(Message::user("q2"));
+
+        let r2 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: msgs,
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.content, "recovered");
+        assert_eq!(transport.recover_calls.load(Ordering::SeqCst), 1);
+        {
+            let calls = transport.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(calls[0].2);
+            assert!(!calls[1].2);
+            assert!(calls[2].2, "retry after recovery must use is_new_chat = true");
+            assert!(calls[2].1.contains("q1"));
+            assert!(calls[2].1.contains("q2"));
+        }
+
+        // If recover_session returns false, do not retry.
+        let no_recover = Arc::new(RecoveryMockTransport {
+            scripted: StdMutex::new(vec![vec![WebStreamEvent::Error(
+                "STREAM_START_TIMEOUT".into(),
+            )]]),
+            calls: StdMutex::new(Vec::new()),
+            recover_calls: AtomicUsize::new(0),
+            recover_ok: false,
+        });
+        let p_no_recover =
+            WebAccountProvider::new(WebProviderKind::GeminiWeb, no_recover.clone())
+                .with_timeout_secs(30);
+        let err = p_no_recover
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("q")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::Api { .. }));
+        assert_eq!(no_recover.recover_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(no_recover.calls.lock().unwrap().len(), 1);
+
+        // Case (c): AuthRequired and RateLimited NEVER trigger recover_session.
+        for ev in [
+            WebStreamEvent::AuthRequired,
+            WebStreamEvent::RateLimited {
+                retry_after_secs: Some(30),
+            },
+        ] {
+            let t = Arc::new(RecoveryMockTransport {
+                scripted: StdMutex::new(vec![vec![ev]]),
+                calls: StdMutex::new(Vec::new()),
+                recover_calls: AtomicUsize::new(0),
+                recover_ok: true,
+            });
+            let p = WebAccountProvider::new(WebProviderKind::ChatGptWeb, t.clone())
+                .with_timeout_secs(30);
+            let _ = p
+                .chat_normalized(
+                    ChatRequest {
+                        messages: vec![Message::user("q")],
+                        tools: vec![],
+                    },
+                    &GatewayRequestOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(t.recover_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(t.calls.lock().unwrap().len(), 1);
+        }
+
+        // Case (d): Mid-stream errors AFTER first token NEVER trigger recover_session.
+        let mid = Arc::new(RecoveryMockTransport {
+            scripted: StdMutex::new(vec![vec![
+                WebStreamEvent::Delta("first chunk".into()),
+                WebStreamEvent::Error("STREAM_START_TIMEOUT".into()),
+            ]]),
+            calls: StdMutex::new(Vec::new()),
+            recover_calls: AtomicUsize::new(0),
+            recover_ok: true,
+        });
+        let p_mid = WebAccountProvider::new(WebProviderKind::ClaudeWeb, mid.clone())
+            .with_timeout_secs(30);
+        let _ = p_mid
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("q")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mid.recover_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mid.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recoverable_error_classifier_respects_error_variants_and_codes() {
+        assert!(is_recoverable_pre_first_token_error(&GatewayError::Timeout {
+            provider: "web".into(),
+            timeout_secs: 90,
+        }));
+        assert!(is_recoverable_pre_first_token_error(
+            &GatewayError::TimeoutDetail {
+                provider: "web".into(),
+                timeout_secs: 90,
+                phase: "waiting for first token (TTFT) from WebView tab".into(),
+            }
+        ));
+        assert!(!is_recoverable_pre_first_token_error(
+            &GatewayError::TimeoutDetail {
+                provider: "web".into(),
+                timeout_secs: 600,
+                phase: "waiting in per-tab queue behind another active turn".into(),
+            }
+        ));
+        for code in RECOVERABLE_BRIDGE_ERROR_CODES {
+            assert!(is_recoverable_pre_first_token_error(&GatewayError::Api {
+                provider: "web".into(),
+                status: 502,
+                body: format!("bridge failed: {code}"),
+            }));
+        }
+        assert!(!is_recoverable_pre_first_token_error(&GatewayError::Api {
+            provider: "web".into(),
+            status: 400,
+            body: "STREAM_START_TIMEOUT".into(),
+        }));
+        assert!(!is_recoverable_pre_first_token_error(&GatewayError::Api {
+            provider: "web".into(),
+            status: 502,
+            body: "some non-recoverable backend error".into(),
+        }));
+        assert!(!is_recoverable_pre_first_token_error(
+            &GatewayError::AuthenticationRequired {
+                provider: "web".into(),
+                message: "login".into(),
+            }
+        ));
+        assert!(!is_recoverable_pre_first_token_error(
+            &GatewayError::RateLimited {
+                provider: "web".into(),
+                retry_after_secs: Some(10),
+                message: "limit".into(),
+            }
+        ));
     }
 }

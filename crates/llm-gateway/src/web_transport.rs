@@ -234,6 +234,9 @@ pub struct WebDiscoveredModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebStreamEvent {
     Delta(String),
+    /// Non-content keepalive emitted while a web model is thinking/generating before
+    /// the next visible text delta arrives.
+    Heartbeat,
     Done,
     RateLimited { retry_after_secs: Option<u64> },
     AuthRequired,
@@ -267,6 +270,13 @@ pub trait WebSessionTransport: Send + Sync {
     ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
         self.send_prompt(provider, request_id, prompt, is_new_chat)
             .await
+    }
+
+    /// Attempts to recover/reload the underlying WebView session after a recoverable
+    /// pre-first-token error. Returns `true` if the session was recovered and the caller
+    /// may safely retry once with a fresh chat.
+    async fn recover_session(&self, _provider: WebProviderKind, _reason: &str) -> bool {
+        false
     }
 
     async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo;
