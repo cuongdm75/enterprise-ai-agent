@@ -63,7 +63,7 @@ impl fmt::Display for ProviderKind {
 
 #[derive(Debug, Error)]
 pub enum GatewayError {
-    #[error("http request error: {0}")]
+    #[error("http request error: {}", agent_llm::format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("provider `{provider}` api error ({status}): {body}")]
     Api {
@@ -95,6 +95,12 @@ pub enum GatewayError {
     AuthenticationRequired { provider: String, message: String },
     #[error("provider `{provider}` timed out after {timeout_secs}s")]
     Timeout { provider: String, timeout_secs: u64 },
+    #[error("provider `{provider}` timed out after {timeout_secs}s ({phase})")]
+    TimeoutDetail {
+        provider: String,
+        timeout_secs: u64,
+        phase: String,
+    },
     #[error("upstream llm error: {0}")]
     Upstream(#[from] LlmError),
 }
@@ -122,10 +128,12 @@ impl From<GatewayError> for LlmError {
                 status: 401,
                 body: other.to_string(),
             },
-            other @ GatewayError::Timeout { .. } => LlmError::Api {
-                status: 408,
-                body: other.to_string(),
-            },
+            other @ (GatewayError::Timeout { .. } | GatewayError::TimeoutDetail { .. }) => {
+                LlmError::Api {
+                    status: 408,
+                    body: other.to_string(),
+                }
+            }
             other @ GatewayError::NoHealthyProvider { .. } => LlmError::Api {
                 status: 503,
                 body: other.to_string(),

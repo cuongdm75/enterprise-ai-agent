@@ -116,7 +116,7 @@ fn uses_max_completion_tokens(model: &str) -> bool {
 
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("http request error: {0}")]
+    #[error("http request error: {}", format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("api error ({status}): {body}")]
     Api { status: u16, body: String },
@@ -209,11 +209,65 @@ fn is_local_url(base_url: &str) -> bool {
 }
 
 static REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static REMOTE_HTTP_CLIENT_V4: OnceLock<reqwest::Client> = OnceLock::new();
 static LOCAL_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_HTTP_READ_TIMEOUT_SECS: u64 = 45;
 
-fn build_pooled_http_client(is_local: bool) -> reqwest::Client {
+/// Formats a `reqwest::Error` including its source error chain and failure class
+/// so callers see actionable root causes (DNS failure, connection reset, connect timeout,
+/// TLS error) instead of only `error sending request for url (...)`.
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let base = err.to_string();
+    let mut details = Vec::new();
+    let mut cur = err.source();
+    let mut depth = 0usize;
+    while let Some(src) = cur
+        && depth < 6
+    {
+        let msg = src.to_string();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() && trimmed != base && !details.iter().any(|d: &String| d == trimmed)
+        {
+            details.push(trimmed.to_string());
+        }
+        cur = src.source();
+        depth += 1;
+    }
+
+    let kind = if err.is_connect() {
+        if err.is_timeout() {
+            Some("connect timeout")
+        } else {
+            Some("connect error")
+        }
+    } else if err.is_timeout() {
+        Some("timeout")
+    } else if err.is_body() || err.is_decode() {
+        Some("response body error")
+    } else {
+        None
+    };
+
+    match (kind, details.is_empty()) {
+        (Some(k), false) => format!("{base} [{k}: {}]", details.join(" -> ")),
+        (Some(k), true) => format!("{base} [{k}]"),
+        (None, false) => format!("{base} [{}]", details.join(" -> ")),
+        (None, true) => base,
+    }
+}
+
+/// Returns `true` when a failed remote request should be retried once over IPv4
+/// (protects against broken IPv6/NAT64 routes on dual-stack hosts such as Windows
+/// mobile hotspots where IPv6 stalls/resets while IPv4 connects immediately).
+pub fn should_retry_with_ipv4(err: &reqwest::Error, url: &str) -> bool {
+    !is_local_url(url) && (err.is_connect() || err.is_request())
+}
+
+fn build_pooled_http_client(is_local: bool, ipv4_only: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(16)
@@ -221,13 +275,16 @@ fn build_pooled_http_client(is_local: bool) -> reqwest::Client {
         .tcp_nodelay(true)
         .http2_keep_alive_interval(Duration::from_secs(30))
         .http2_keep_alive_while_idle(true)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(DEFAULT_HTTP_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(DEFAULT_HTTP_READ_TIMEOUT_SECS));
     if is_local {
         builder = builder.no_proxy();
     }
+    if ipv4_only {
+        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
     builder.build().unwrap_or_else(|err| {
-        tracing::warn!(error = %err, is_local, "failed to build pooled reqwest client; falling back to default");
+        tracing::warn!(error = %err, is_local, ipv4_only, "failed to build pooled reqwest client; falling back to default");
         reqwest::Client::new()
     })
 }
@@ -236,10 +293,16 @@ fn build_pooled_http_client(is_local: bool) -> reqwest::Client {
 /// and `.no_proxy()` for local endpoints. Callers set per-request `.timeout(...)`.
 pub fn shared_http_client(is_local: bool) -> &'static reqwest::Client {
     if is_local {
-        LOCAL_HTTP_CLIENT.get_or_init(|| build_pooled_http_client(true))
+        LOCAL_HTTP_CLIENT.get_or_init(|| build_pooled_http_client(true, false))
     } else {
-        REMOTE_HTTP_CLIENT.get_or_init(|| build_pooled_http_client(false))
+        REMOTE_HTTP_CLIENT.get_or_init(|| build_pooled_http_client(false, false))
     }
+}
+
+/// Returns a process-wide pooled IPv4-only `reqwest::Client` for remote endpoints,
+/// used as an immediate fallback when dual-stack/IPv6 connections fail or time out.
+pub fn shared_http_client_ipv4() -> &'static reqwest::Client {
+    REMOTE_HTTP_CLIENT_V4.get_or_init(|| build_pooled_http_client(false, true))
 }
 
 /// Returns the shared pooled `reqwest::Client` appropriate for `base_url`.
@@ -304,9 +367,11 @@ async fn send_response_with_retry(
     retry_base_ms: u64,
 ) -> Result<reqwest::Response> {
     let retry_timeout_ref = timeout.unwrap_or(Duration::from_secs(DEFAULT_HTTP_READ_TIMEOUT_SECS));
+    let mut active_client = client;
+    let mut tried_ipv4 = false;
     let mut attempt = 0usize;
     loop {
-        let mut builder = client
+        let mut builder = active_client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body_bytes.clone());
@@ -342,11 +407,21 @@ async fn send_response_with_retry(
                 return Err(LlmError::Api { status: code, body });
             }
             Err(err) => {
+                if !tried_ipv4 && should_retry_with_ipv4(&err, url) {
+                    tracing::warn!(
+                        url = %url,
+                        error = %format_reqwest_error(&err),
+                        "retrying remote LLM request over IPv4 after dual-stack transport error"
+                    );
+                    active_client = shared_http_client_ipv4();
+                    tried_ipv4 = true;
+                    continue;
+                }
                 if attempt < max_retries && is_retryable_reqwest(&err, retry_timeout_ref) {
                     let delay = retry_delay(attempt, retry_base_ms, None);
                     tracing::warn!(
                         url = %url,
-                        error = %err,
+                        error = %format_reqwest_error(&err),
                         attempt = attempt + 1,
                         delay_ms = delay.as_millis() as u64,
                         "retrying transient LLM transport error"
@@ -3402,5 +3477,38 @@ mod tests {
         assert_eq!(oai_resp.usage.prompt_tokens, 20);
         assert_eq!(oai_resp.usage.completion_tokens, 8);
         assert_eq!(*oai_chunks.lock().unwrap(), vec!["Hi "]);
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_exposes_root_cause_and_ipv4_retry_skips_localhost() {
+        // Bind and immediately drop a local listener so the port refuses connections reliably.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let local_url = format!("http://{addr}/api/chat");
+        let err = shared_http_client(true)
+            .post(&local_url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap_err();
+        let formatted = format_reqwest_error(&err);
+        assert!(
+            formatted.contains("connect error") || formatted.contains("connect timeout"),
+            "expected connect error classification, got: {formatted}"
+        );
+        assert!(
+            formatted.contains('[') && formatted.contains(']'),
+            "expected root source chain in formatted error, got: {formatted}"
+        );
+        assert!(
+            !should_retry_with_ipv4(&err, &local_url),
+            "localhost errors must not trigger remote IPv4 fallback"
+        );
+        assert!(
+            should_retry_with_ipv4(&err, "https://ollama.com/api/chat"),
+            "remote connect errors should trigger IPv4 fallback"
+        );
     }
 }

@@ -31,6 +31,13 @@ pub trait GatewayBackend: Send + Sync {
     fn kind(&self) -> ProviderKind;
     fn model_name(&self) -> &str;
 
+    /// Returns `false` when the backend is statically known to lack required configuration
+    /// (such as a missing API key for a remote endpoint), allowing the router to skip it
+    /// gracefully when configured fallback routes exist.
+    fn is_configured(&self) -> bool {
+        true
+    }
+
     fn effective_max_output_tokens(&self) -> Option<u64> {
         Some(agent_llm::effective_max_output_tokens(self.model_name()) as u64)
     }
@@ -204,6 +211,8 @@ pub(crate) async fn send_request_with_retry(
     let fast_failover = has_healthy_fallback();
     let retry_timeout_ref =
         timeout.unwrap_or(Duration::from_secs(agent_llm::DEFAULT_HTTP_READ_TIMEOUT_SECS));
+    let mut active_client = client;
+    let mut tried_ipv4 = false;
     let mut attempt = 0usize;
     loop {
         let mut req_headers = headers.clone();
@@ -211,7 +220,7 @@ pub(crate) async fn send_request_with_retry(
             req_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
 
-        let mut builder = client
+        let mut builder = active_client
             .post(url)
             .headers(req_headers)
             .body(body_bytes.clone());
@@ -257,6 +266,24 @@ pub(crate) async fn send_request_with_retry(
                 });
             }
             Err(err) => {
+                // Retry remote connect/reset errors once over IPv4 without backoff to bypass
+                // broken dual-stack/NAT64 IPv6 paths (e.g., Windows hotspots -> ollama.com).
+                // When another healthy route exists, only attempt IPv4 immediately on non-timeout
+                // errors so failovers stay fast.
+                if !tried_ipv4
+                    && agent_llm::should_retry_with_ipv4(&err, url)
+                    && (!fast_failover || !err.is_timeout())
+                {
+                    tracing::warn!(
+                        provider = %provider_id,
+                        url = %url,
+                        error = %agent_llm::format_reqwest_error(&err),
+                        "retrying remote gateway request over IPv4 after dual-stack transport error"
+                    );
+                    active_client = agent_llm::shared_http_client_ipv4();
+                    tried_ipv4 = true;
+                    continue;
+                }
                 if !fast_failover
                     && attempt < retry.max_retries
                     && is_retryable_reqwest(&err, retry_timeout_ref)
@@ -265,7 +292,7 @@ pub(crate) async fn send_request_with_retry(
                     tracing::warn!(
                         provider = %provider_id,
                         url = %url,
-                        error = %err,
+                        error = %agent_llm::format_reqwest_error(&err),
                         attempt = attempt + 1,
                         delay_ms = delay.as_millis() as u64,
                         "retrying transient gateway transport error"
@@ -278,7 +305,7 @@ pub(crate) async fn send_request_with_retry(
                     tracing::warn!(
                         provider = %provider_id,
                         url = %url,
-                        error = %err,
+                        error = %agent_llm::format_reqwest_error(&err),
                         "fast-failing over transport/timeout error to healthy fallback route"
                     );
                 }
