@@ -40,7 +40,51 @@
     currentModelSelectors: [],
     knownModels: [],
     maxInlineChars: 32000,
+    keepAwakeWhenHidden: false,
   };
+
+  const BRIDGE_VERSION = "1.3.0";
+
+  // Capture native Document.prototype visibility getters before any keep-awake override.
+  const nativeHiddenGetter = (() => {
+    try {
+      const desc =
+        typeof Document !== "undefined" && Document.prototype
+          ? Object.getOwnPropertyDescriptor(Document.prototype, "hidden")
+          : null;
+      return desc && typeof desc.get === "function" ? desc.get : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  const nativeVisibilityStateGetter = (() => {
+    try {
+      const desc =
+        typeof Document !== "undefined" && Document.prototype
+          ? Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState")
+          : null;
+      return desc && typeof desc.get === "function" ? desc.get : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  function isNativeDocumentHidden() {
+    try {
+      if (nativeHiddenGetter) {
+        if (nativeHiddenGetter.call(document)) return true;
+      } else if (document.hidden) {
+        return true;
+      }
+      if (nativeVisibilityStateGetter) {
+        return nativeVisibilityStateGetter.call(document) === "hidden";
+      }
+      return document.visibilityState === "hidden";
+    } catch (_) {
+      return false;
+    }
+  }
 
   let cachedAdapter = null;
   let cachedRawAdapter = undefined;
@@ -54,6 +98,38 @@
     cachedAdapter = Object.assign({}, DEFAULT_ADAPTER, raw || {});
     return cachedAdapter;
   }
+
+  function installKeepAwakeShield() {
+    try {
+      if (!getAdapter().keepAwakeWhenHidden) return;
+      try {
+        Object.defineProperty(document, "hidden", {
+          configurable: true,
+          enumerable: true,
+          get: () => false,
+        });
+      } catch (_) {}
+      try {
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          enumerable: true,
+          get: () => "visible",
+        });
+      } catch (_) {}
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener(
+          "visibilitychange",
+          (ev) => {
+            if (isNativeDocumentHidden()) {
+              ev.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      }
+    } catch (_) {}
+  }
+  installKeepAwakeShield();
 
   const CMD_WEB_STREAM_CHUNK = "plugin:web-bridge|on_web_stream_chunk";
   const CMD_WEB_BRIDGE_EVENT = "plugin:web-bridge|on_web_bridge_event";
@@ -208,6 +284,29 @@
         }
       }, 16);
     }
+  }
+
+  function emitHeartbeat(requestId, streamCtx) {
+    if (!requestId) return;
+    const reqId = String(requestId);
+    if (state.activeRequestId !== reqId) return;
+    const now = Date.now();
+    if (streamCtx && streamCtx.lastHeartbeatAt && now - streamCtx.lastHeartbeatAt < 3000) {
+      return;
+    }
+    if (streamCtx) {
+      streamCtx.lastHeartbeatAt = now;
+    }
+    const payload = {
+      requestId: reqId,
+      delta: "",
+      isDone: false,
+      error: null,
+      heartbeat: true,
+    };
+    state.ipcChain = state.ipcChain
+      .then(() => tauriInvoke(CMD_WEB_STREAM_CHUNK, payload))
+      .catch(() => {});
   }
 
   function emitBridgeEvent(eventName, detail) {
@@ -399,13 +498,33 @@
     return "GEMINI_RPC_ERROR: code " + String(code);
   }
 
+  function extractGeminiCandidateText(candidate) {
+    if (!Array.isArray(candidate)) return "";
+    if (Array.isArray(candidate[1])) {
+      const parts = candidate[1].filter((p) => typeof p === "string");
+      return parts.length > 0 ? parts.join("") : "";
+    }
+    if (typeof candidate[1] === "string") {
+      return candidate[1];
+    }
+    return "";
+  }
+
+  function hasNonEmptyThinkingField(candidate) {
+    if (!Array.isArray(candidate) || candidate.length <= 37) return false;
+    const val = candidate[37];
+    if (val === null || val === undefined || val === false || val === "") return false;
+    if (Array.isArray(val)) return val.length > 0;
+    return true;
+  }
+
   function parseGeminiEnvelope(line) {
     // Gemini StreamGenerate returns lines starting with `[[` containing:
     // - `["wrb.fr", null, "<inner_json>"]` (cumulative response)
     // - `["wrb.fr", null, null, null, null, [code, ...]]` (RPC error)
     // - `["er", ...]` (transport/RPC error)
     // - `["e", ...]` (end-of-stream summary frame)
-    const result = { text: null, done: false, error: null };
+    const result = { text: null, thinking: false, done: false, error: null };
     try {
       const outer = JSON.parse(line);
       if (!Array.isArray(outer)) return result;
@@ -424,16 +543,30 @@
         } else if (tag === "wrb.fr") {
           if (typeof item[2] === "string") {
             const inner = JSON.parse(item[2]);
-            // Common path: inner[4][0][1][0] holds the cumulative assistant response string
-            if (Array.isArray(inner) && Array.isArray(inner[4]) && Array.isArray(inner[4][0])) {
-              const candidate = inner[4][0];
-              if (Array.isArray(candidate[1])) {
-                const parts = candidate[1].filter((p) => typeof p === "string");
-                if (parts.length > 0) {
-                  result.text = parts.join("");
+            if (Array.isArray(inner)) {
+              let extractedText = null;
+              let hasThinkingPayload = false;
+              // Primary path: inner[4][0][1], with fallback scan across inner[4] candidates
+              if (Array.isArray(inner[4])) {
+                for (let i = 0; i < inner[4].length; i++) {
+                  const candidate = inner[4][i];
+                  if (!Array.isArray(candidate)) continue;
+                  if (hasNonEmptyThinkingField(candidate)) {
+                    hasThinkingPayload = true;
+                  }
+                  if (extractedText === null || extractedText.length === 0) {
+                    const text = extractGeminiCandidateText(candidate);
+                    if (text.length > 0) {
+                      extractedText = text;
+                    }
+                  }
                 }
-              } else if (typeof candidate[1] === "string") {
-                result.text = candidate[1];
+              }
+              if (extractedText !== null) {
+                result.text = extractedText;
+              }
+              if (hasThinkingPayload || !result.text) {
+                result.thinking = true;
               }
             }
           } else if (item[2] === null && Array.isArray(item[5]) && item[5].length > 0) {
@@ -493,6 +626,9 @@
         }
         return true;
       }
+      if (env.thinking && (!streamCtx || !streamCtx.hasExtractedText)) {
+        emitHeartbeat(requestId, streamCtx);
+      }
       return false;
     }
 
@@ -533,6 +669,7 @@
       lastChatGptPointer: "",
       sawResponseBytes: false,
       hasExtractedText: false,
+      lastHeartbeatAt: 0,
     };
     clearStreamStartWatchdog();
 
@@ -754,6 +891,7 @@
         lastChatGptPointer: "",
         sawResponseBytes: false,
         hasExtractedText: false,
+        lastHeartbeatAt: 0,
       };
       let processedLen = 0;
       let lineBuffer = "";
@@ -935,7 +1073,7 @@
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
     // Hidden background WebViews on Windows WebView2 can report 0x0 bounding rects
     // even when the SPA chat input is mounted and interactive.
-    if (document.hidden || document.visibilityState === "hidden") {
+    if (isNativeDocumentHidden()) {
       return !el.hasAttribute("hidden");
     }
     const rect = el.getBoundingClientRect();
@@ -1262,6 +1400,47 @@
       // ContentEditable (ProseMirror / Quill / ChatGPT div#prompt-textarea):
       // Place selection inside `el` before dispatching paste/insertText so Angular/Quill
       // (Gemini) and React/ProseMirror (ChatGPT/Claude) register the text change immediately.
+      const isQuill = Boolean(el.classList && el.classList.contains("ql-editor"));
+      const populateQuillFragment = (str) => {
+        const frag = document.createDocumentFragment();
+        const lines = String(str || "").split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const p = document.createElement("p");
+          if (lines[i].length > 0) {
+            p.textContent = lines[i];
+          } else {
+            p.appendChild(document.createElement("br"));
+          }
+          frag.appendChild(p);
+        }
+        if (typeof el.replaceChildren === "function") {
+          el.replaceChildren(frag);
+        } else {
+          el.textContent = "";
+          el.appendChild(frag);
+        }
+        if (el.classList && el.classList.contains("ql-blank")) {
+          el.classList.remove("ql-blank");
+        }
+        try {
+          el.dispatchEvent(
+            new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" })
+          );
+        } catch (_) {}
+        try {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        } catch (_) {}
+        try {
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
+        } catch (_) {}
+      };
+
+      if (isQuill && text.length > 8000) {
+        populateQuillFragment(text);
+        return;
+      }
+
       el.textContent = "";
       try {
         const sel = window.getSelection && window.getSelection();
@@ -1299,13 +1478,20 @@
       }
 
       if (!inserted) {
-        el.textContent = text;
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-        try {
-          el.dispatchEvent(new Event("change", { bubbles: true }));
-          el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
-        } catch (_) {}
+        if (isQuill) {
+          populateQuillFragment(text);
+        } else {
+          el.textContent = text;
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+          try {
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
+          } catch (_) {}
+        }
       } else {
+        if (isQuill && el.classList && el.classList.contains("ql-blank")) {
+          el.classList.remove("ql-blank");
+        }
         try {
           el.dispatchEvent(new Event("input", { bubbles: true }));
         } catch (_) {}
@@ -1314,6 +1500,10 @@
   }
 
   const ATTACHMENT_SELECTORS = [
+    "uploader-file-preview",
+    "file-preview-chip",
+    "[data-test-id*='file-preview']",
+    ".file-preview-container",
     "button[aria-label*='Remove']",
     "[data-testid*='attachment']",
     ".file-attachment",
@@ -1321,13 +1511,32 @@
     "[aria-label*='context.txt']",
   ];
 
+  function queryAllAttachments() {
+    const out = [];
+    for (const sel of ATTACHMENT_SELECTORS) {
+      try {
+        const nodes = document.querySelectorAll(sel);
+        for (const node of nodes) {
+          out.push(node);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
   async function attachContextFile(inputEl, promptText, adapter) {
     const file = new File([promptText], "context.txt", { type: "text/plain" });
     const dt = new DataTransfer();
     dt.items.add(file);
 
+    // Snapshot existing attachment nodes before upload so we only trust genuinely new nodes.
+    const existingNodes = new WeakSet();
+    for (const node of queryAllAttachments()) {
+      existingNodes.add(node);
+    }
+
     // Dispatch ONLY a single primary upload mechanism to avoid duplicate attachments:
-    // dedicated file input if present, otherwise a single paste event onto the editor.
+    // fileInput change -> paste -> drop fallback.
     let dispatched = false;
     const fileInput = queryFirst(adapter.fileInputSelectors);
     if (fileInput) {
@@ -1351,18 +1560,44 @@
     }
 
     if (!dispatched) {
+      try {
+        const dropEvent = new DragEvent("drop", {
+          bubbles: true,
+          cancelable: true,
+          dataTransfer: dt,
+        });
+        inputEl.dispatchEvent(dropEvent);
+        dispatched = true;
+      } catch (_) {}
+    }
+
+    if (!dispatched) {
       setInputText(inputEl, promptText);
       return;
     }
 
+    const findNewAttachment = () => {
+      for (const node of queryAllAttachments()) {
+        if (!existingNodes.has(node)) {
+          return node;
+        }
+        const aria = (node.getAttribute && node.getAttribute("aria-label")) || "";
+        const txt = node.textContent || "";
+        if (aria.includes("context.txt") || txt.includes("context.txt")) {
+          return node;
+        }
+      }
+      return null;
+    };
+
     const attached = await waitForCondition(
-      () => Boolean(queryFirst(ATTACHMENT_SELECTORS)),
-      600,
+      () => Boolean(findNewAttachment()),
+      1200,
       {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["disabled", "aria-disabled", "class"],
+        attributeFilter: ["disabled", "aria-disabled", "class", "aria-label"],
       }
     );
     if (attached) {
@@ -1458,9 +1693,7 @@
       }
 
       const maxInline = Number(adapter.maxInlineChars || 32000);
-      const supportsUpload =
-        adapter.supportsFileUpload !== false &&
-        adapter.provider !== "gemini_web";
+      const supportsUpload = adapter.supportsFileUpload !== false;
       const promptStr = String(promptText || "");
       const readInputText = (el) => {
         const tag = (el.tagName || "").toUpperCase();
@@ -1532,7 +1765,7 @@
       }
 
       // Event-driven stream-start watchdog: if no fetch/XHR stream endpoint matched within
-      // 12s after submit, inspect page state and fail fast with diagnostics instead of hanging
+      // 15s after submit, inspect page state and fail fast with diagnostics instead of hanging
       // until the gateway's 90s first-token timeout.
       const submittedReqId = String(requestId);
       clearStreamStartWatchdog();
@@ -1587,11 +1820,11 @@
             true,
             "STREAM_START_TIMEOUT: No matching " +
               adapter.provider +
-              " stream started within 12s" +
+              " stream started within 15s" +
               (diagParts.length > 0 ? " [" + diagParts.join("; ") + "]" : "")
           );
         }
-      }, 12000);
+      }, 15000);
       return true;
     } catch (err) {
       emitChunk(requestId, "", true, "BRIDGE_ERROR: " + (err && err.message ? err.message : String(err)));
@@ -1711,14 +1944,27 @@
     startDomWatcher();
   }
 
+  function ping() {
+    const adapter = getAdapter();
+    return {
+      ok: true,
+      provider: adapter.provider,
+      href: String(window.location.href || ""),
+      status: state.lastReportedStatus,
+      activeModel: readCurrentModelLabel(adapter),
+      version: BRIDGE_VERSION,
+    };
+  }
+
   window.__EAA_BRIDGE__ = {
+    ping,
     sendPrompt,
     abortRequest,
     detectPageState,
     discoverModels,
     selectModel,
     getActiveModel: () => readCurrentModelLabel(getAdapter()),
-    version: "1.2.1",
+    version: BRIDGE_VERSION,
   };
   } catch (err) {
     console.warn("[EAA Bridge] initialization error:", err);

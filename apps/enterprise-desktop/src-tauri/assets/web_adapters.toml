@@ -231,25 +231,45 @@ stream_endpoint_patterns = [
   "BardFrontendService/StreamGenerate",
 ]
 stream_format = "gemini_batch"
+keep_awake_when_hidden = true
+additional_browser_args = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling"
 input_selectors = [
   "rich-textarea div.ql-editor[contenteditable='true']",
+  "rich-textarea [contenteditable='true']",
   "div.ql-editor[contenteditable='true']",
   "div[contenteditable='true'][role='textbox']",
   "textarea[aria-label*='prompt']",
 ]
 send_button_selectors = [
   "button.send-button",
+  "button.submit",
+  "button[data-test-id='send-button']",
+  ".send-button-container button",
   "button[aria-label='Send message']",
   "button[aria-label*='Send']",
+  "button[aria-label*='Gửi']",
   "button[mattooltip*='Send']",
+  "button[mattooltip*='Gửi']",
 ]
 new_chat_selectors = [
+  "button[data-test-id='new-chat-button']",
+  "side-nav-action-button[data-test-id='new-chat-button'] button",
+  "a[data-test-id='new-chat-button']",
   "button[aria-label*='New chat']",
   "a[aria-label*='New chat']",
+  "button[aria-label*='Cuộc trò chuyện mới']",
+  "a[aria-label*='Cuộc trò chuyện mới']",
+  "button[aria-label*='Trò chuyện mới']",
+  "a[aria-label*='Trò chuyện mới']",
   "a[href='/app']",
+  "a[href$='/app']",
 ]
-file_input_selectors = []
-supports_file_upload = false
+file_input_selectors = [
+  "input[type='file'][aria-label*='Upload']",
+  "input[type='file'][aria-label*='Tải']",
+  "input[type='file']",
+]
+supports_file_upload = true
 captcha_selectors = [
   "iframe[src*='recaptcha']",
   "#captcha-form",
@@ -266,6 +286,9 @@ model_picker_selectors = [
   "button[aria-label*='mode picker']",
   "button[aria-label*='Choose your model']",
   "button[aria-label*='Switch model']",
+  "button[aria-label*='Chọn mô hình']",
+  "button[aria-label*='Chuyển đổi mô hình']",
+  "button[aria-label*='Chế độ']",
   "button[aria-haspopup='menu'][data-test-id*='mode']",
 ]
 model_option_selectors = [
@@ -311,10 +334,10 @@ match_patterns = ["2.5 pro", "3 pro", "pro"]
 id = "thinking"
 label = "Gemini Thinking"
 tier = "thinking"
-match_patterns = ["thinking", "deep think", "reason"]
+match_patterns = ["thinking", "deep think", "reason", "tư duy", "suy luận"]
 
 [[providers.gemini_web.known_models]]
 id = "flash"
 label = "Gemini Flash"
 tier = "fast"
-match_patterns = ["2.5 flash", "3 flash", "flash", "fast"]
+match_patterns = ["2.5 flash", "3 flash", "flash", "fast", "nhanh"]
