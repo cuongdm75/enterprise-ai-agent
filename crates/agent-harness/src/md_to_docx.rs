@@ -1,20 +1,35 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use agent_types::ToolSpec;
+use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const DEFAULT_PAGE_WIDTH_DXA: u32 = 11_906; // A4 width (210 mm)
-const DEFAULT_PAGE_HEIGHT_DXA: u32 = 16_838; // A4 height (297 mm)
+use crate::docx_template::{
+    apply_placeholders_to_markdown, coalesce_and_replace_story_xml, expand_placeholder_pairs,
+    extract_story_plain_text, fill_docx_template_file, is_replaceable_story_part,
+    validate_no_unresolved_placeholders, write_atomic_docx,
+};
+
+const A4_WIDTH_DXA: u32 = 11_906; // 210 mm
+const A4_HEIGHT_DXA: u32 = 16_838; // 297 mm
+const LETTER_WIDTH_DXA: u32 = 12_240; // 8.5 in
+const LETTER_HEIGHT_DXA: u32 = 15_840; // 11 in
 const DEFAULT_MARGIN_DXA: u32 = 1_440; // 1 inch
-const DEFAULT_CONTENT_WIDTH_DXA: u32 = DEFAULT_PAGE_WIDTH_DXA - 2 * DEFAULT_MARGIN_DXA; // 9026 DXA
+const DEFAULT_CONTENT_WIDTH_DXA: u32 = A4_WIDTH_DXA - 2 * DEFAULT_MARGIN_DXA; // 9026 DXA
+
+const AUTO_TOC_MIN_CHARS: usize = 3_000;
+const AUTO_TOC_MIN_SECTION_HEADINGS: usize = 4;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const REL_NUMBERING_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+const REL_HYPERLINK_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const CT_NUMBERING: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 const CT_DOCUMENT_MAIN: &str =
@@ -22,19 +37,73 @@ const CT_DOCUMENT_MAIN: &str =
 const CT_TEMPLATE_MAIN: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
 
+/// Controls Table of Contents (`MỤC LỤC` / `TABLE OF CONTENTS`) generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TocMode {
+    /// Emit a TOC automatically on long multi-section documents (`>= 3,000` chars and `>= 4`
+    /// section headings) or when an explicit `[TOC]` / `[[TOC]]` marker appears in Markdown.
+    #[default]
+    Auto,
+    /// Always emit a TOC when at least one heading exists.
+    Always,
+    /// Never emit an automatic TOC.
+    Never,
+}
+
+/// Page paper size in standalone `.docx` generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageSize {
+    #[default]
+    A4,
+    Letter,
+}
+
+/// Page orientation in standalone `.docx` generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageOrientation {
+    #[default]
+    Portrait,
+    Landscape,
+}
+
+/// How `template_path` is used during `doc__markdown_to_docx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TemplateMode {
+    /// Keep template styles, theme, fonts, settings, headers/footers, and page layout while
+    /// replacing template skeleton body paragraphs/tables with converted Markdown content
+    /// (and applying `placeholders` to headers/footers/Markdown if supplied).
+    #[default]
+    Style,
+    /// Preserve the template body, tables, headers, and footers intact, coalescing fragmented
+    /// `<w:r>` runs and replacing `placeholders` (`{{KEY}}`, `<<KEY>>`, `${KEY}`, `[KEY]`) in-place.
+    Fill,
+}
+
 /// Options controlling Markdown-to-DOCX conversion.
 #[derive(Debug, Clone)]
 pub struct MarkdownToDocxOptions {
-    /// Optional `.docx` or `.dotx` template file used strictly for styling (styles, theme,
-    /// fonts, settings, headers/footers, and `<w:sectPr>` page layout). All placeholder body
-    /// content in the template is discarded and replaced with the converted Markdown content.
+    /// Optional `.docx` or `.dotx` template file.
     pub template_path: Option<PathBuf>,
-    /// Optional document title metadata stored in `docProps/core.xml`.
+    /// Template usage mode (`Style` default when converting Markdown; `Fill` for pure placeholder substitution).
+    pub template_mode: TemplateMode,
+    /// Optional key-value placeholder substitutions applied across Markdown and/or template XML stories.
+    pub placeholders: BTreeMap<String, String>,
+    /// Optional document title metadata stored in `docProps/core.xml` (and fallback running header).
     pub title: Option<String>,
+    /// Optional subtitle / metadata line rendered immediately under the top document title.
+    pub subtitle: Option<String>,
     /// Optional header text when generating standalone documents without a template header.
     pub header_text: Option<String>,
+    /// Optional left-side footer label paired with right-aligned page numbers via a right tab stop.
+    pub footer_text: Option<String>,
     /// Whether to add a `Trang PAGE / NUMPAGES` footer in standalone mode (default: true).
     pub footer_page_numbers: bool,
+    /// Table of contents behavior (default: `TocMode::Auto`).
+    pub toc: TocMode,
+    /// Paper size in standalone mode (default: `PageSize::A4`).
+    pub page_size: PageSize,
+    /// Page orientation in standalone mode (default: `PageOrientation::Portrait`).
+    pub orientation: PageOrientation,
     /// Base font name in standalone mode (default: `"Times New Roman"`).
     pub font_name: String,
     /// Base font size in points in standalone mode (default: `13.0`).
@@ -47,9 +116,16 @@ impl Default for MarkdownToDocxOptions {
     fn default() -> Self {
         Self {
             template_path: None,
+            template_mode: TemplateMode::Style,
+            placeholders: BTreeMap::new(),
             title: None,
+            subtitle: None,
             header_text: None,
+            footer_text: None,
             footer_page_numbers: true,
+            toc: TocMode::Auto,
+            page_size: PageSize::A4,
+            orientation: PageOrientation::Portrait,
             font_name: "Times New Roman".to_string(),
             font_size_pt: 13.0,
             line_spacing: 1.15,
@@ -68,6 +144,9 @@ pub struct MarkdownToDocxReport {
     pub tables: usize,
     pub code_blocks: usize,
     pub blockquotes: usize,
+    pub toc_entries: usize,
+    pub hyperlinks: usize,
+    pub placeholders_replaced: usize,
     pub used_template: bool,
 }
 
@@ -106,6 +185,8 @@ enum MdBlock {
         lines: Vec<String>,
     },
     HorizontalRule,
+    PageBreak,
+    TocMarker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +196,7 @@ struct InlineRun {
     italic: bool,
     code: bool,
     strike: bool,
-    is_link: bool,
+    link_url: Option<String>,
     is_break: bool,
 }
 
@@ -127,18 +208,18 @@ impl InlineRun {
             italic: false,
             code: false,
             strike: false,
-            is_link: false,
+            link_url: None,
             is_break: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct InlineStyle {
     bold: bool,
     italic: bool,
     strike: bool,
-    is_link: bool,
+    link_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,6 +230,8 @@ struct RenderCounts {
     tables: usize,
     code_blocks: usize,
     blockquotes: usize,
+    toc_entries: usize,
+    hyperlinks: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -156,11 +239,385 @@ struct RenderContext {
     bullet_num_id: u32,
     ordered_num_id: u32,
     content_width_dxa: u32,
+    printable_height_dxa: u32,
     available_styles: HashSet<String>,
     font_name: String,
     half_points: u32,
     line_spacing_twips: u32,
     is_standalone: bool,
+    subtitle: Option<String>,
+    emit_toc: bool,
+    is_vietnamese: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TocEntry {
+    toc_level: u8, // 1..=3
+    title_plain: String,
+    anchor: String,
+    est_page: u32,
+}
+
+#[derive(Debug)]
+struct HyperlinkRegistry {
+    next_id: u32,
+    by_url: HashMap<String, String>,
+    ordered: Vec<(String, String)>, // (rId, url)
+}
+
+impl HyperlinkRegistry {
+    fn new(start_rid_num: u32) -> Self {
+        Self {
+            next_id: start_rid_num.max(10),
+            by_url: HashMap::new(),
+            ordered: Vec::new(),
+        }
+    }
+
+    fn register(&mut self, raw_url: &str) -> Option<String> {
+        let trimmed = raw_url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:"))
+        {
+            return None;
+        }
+        if let Some(existing) = self.by_url.get(trimmed) {
+            return Some(existing.clone());
+        }
+        let rid = format!("rId{}", self.next_id);
+        self.next_id += 1;
+        self.by_url.insert(trimmed.to_string(), rid.clone());
+        self.ordered.push((rid.clone(), trimmed.to_string()));
+        Some(rid)
+    }
+}
+
+/// Returns the canonical [`ToolSpec`] for `doc__markdown_to_docx`.
+pub fn markdown_to_docx_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "doc__markdown_to_docx".to_string(),
+        description: "Default 1-step high-quality Word `.docx` builder & template filler. Converts Markdown (`markdown` or `markdown_path`) into a complete, styled `.docx` (`output_path`) with A4/Letter/landscape geometry, styled headings & numbering, dual-DXA Word tables (auto right-aligned numeric columns & total rows), header + `Trang X / Y` footer on all pages, clickable hyperlinks, and automatic Table of Contents (`MỤC LỤC`) when long. Also supports `template_path` (.docx/.dotx) in `\"style\"` mode (inherit template styles/headers/footers, replace body) or `\"fill\"` mode (run-coalesced `{{KEY}}`/`<<KEY>>`/`${KEY}`/`[KEY]` placeholder replacement across body/tables/headers/footers via `placeholders`). Rejects unresolved skeleton/placeholder text.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "output_path": {
+                    "type": "string",
+                    "description": "Destination `.docx` path inside `<workspace>` (alias: `path`)"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Alias for `output_path` (destination `.docx` path inside `<workspace>`)"
+                },
+                "markdown_path": {
+                    "type": "string",
+                    "description": "Path to a source Markdown (.md) file to convert (provide `markdown_path` or `markdown`, unless filling `template_path` with `placeholders`)"
+                },
+                "markdown": {
+                    "type": "string",
+                    "description": "Inline Markdown content to convert into `.docx`"
+                },
+                "template_path": {
+                    "type": "string",
+                    "description": "Optional `.docx`/`.dotx` reference template path"
+                },
+                "template_mode": {
+                    "type": "string",
+                    "enum": ["style", "fill"],
+                    "description": "`\"style\"` (default with Markdown: inherit template styles/theme/header/footer/page setup, replace body) or `\"fill\"` (default when only `template_path` + `placeholders` given: coalesce split XML runs and replace placeholders in-place)"
+                },
+                "placeholders": {
+                    "type": "object",
+                    "additionalProperties": { "type": ["string", "number", "boolean"] },
+                    "description": "Optional key-value map for placeholder replacement (matches `{{KEY}}`, `<<KEY>>`, `${KEY}`, `[KEY]` across body, tables, headers & footers)"
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional document title metadata (also used as running header fallback)"
+                },
+                "subtitle": {
+                    "type": "string",
+                    "description": "Optional subtitle or metadata line rendered under the main title"
+                },
+                "header_text": {
+                    "type": "string",
+                    "description": "Optional running header text in standalone mode"
+                },
+                "footer_text": {
+                    "type": "string",
+                    "description": "Optional left-side footer label paired with right-aligned page numbers"
+                },
+                "footer_page_numbers": {
+                    "type": "boolean",
+                    "description": "Whether to include `Trang PAGE / NUMPAGES` footer in standalone mode (default: true)"
+                },
+                "toc": {
+                    "type": ["string", "boolean"],
+                    "description": "Table of contents mode: `\"auto\"` (default: included when long or `[TOC]` marker present), `\"always\"`/`true`, or `\"never\"`/`false`"
+                },
+                "page_size": {
+                    "type": "string",
+                    "enum": ["A4", "Letter"],
+                    "description": "Paper size in standalone mode (default: `\"A4\"`)"
+                },
+                "orientation": {
+                    "type": "string",
+                    "enum": ["portrait", "landscape"],
+                    "description": "Page orientation in standalone mode (default: `\"portrait\"`)"
+                },
+                "font_name": {
+                    "type": "string",
+                    "description": "Base font family in standalone mode (default: `\"Times New Roman\"`)"
+                },
+                "font_size_pt": {
+                    "type": "number",
+                    "description": "Base font size in points in standalone mode (default: 13)"
+                },
+                "line_spacing": {
+                    "type": "number",
+                    "description": "Line spacing multiplier in standalone mode (default: 1.15)"
+                }
+            }
+        }),
+    }
+}
+
+fn resolve_tool_path(workspace: Option<&Path>, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(ws) = workspace {
+        ws.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Executes a `doc__markdown_to_docx` tool invocation from JSON arguments.
+pub fn execute_markdown_to_docx_tool_call(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let raw_out = args
+        .get("output_path")
+        .or_else(|| args.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "missing `output_path` (or `path`) argument for `doc__markdown_to_docx`".to_string()
+        })?;
+    let out_path = resolve_tool_path(workspace, raw_out);
+
+    let md_path = args
+        .get("markdown_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_tool_path(workspace, raw));
+
+    let inline_md = args
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+
+    let template_path = args
+        .get("template_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| resolve_tool_path(workspace, raw));
+
+    let placeholders = parse_placeholders_arg(args.get("placeholders"))?;
+
+    let explicit_mode = match args.get("template_mode").and_then(|v| v.as_str()) {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "style" | "style_only" => Some(TemplateMode::Style),
+            "fill" | "replace" | "replace_placeholders" => Some(TemplateMode::Fill),
+            other => {
+                return Err(format!(
+                    "invalid `template_mode` `{other}`; expected `\"style\"` or `\"fill\"`"
+                ));
+            }
+        },
+    };
+
+    let has_markdown = md_path.is_some() || inline_md.is_some();
+    let effective_mode = match explicit_mode {
+        Some(mode) => mode,
+        None if !has_markdown && template_path.is_some() && !placeholders.is_empty() => {
+            TemplateMode::Fill
+        }
+        None => TemplateMode::Style,
+    };
+
+    if effective_mode == TemplateMode::Fill && !has_markdown {
+        let tpl = template_path.as_ref().ok_or_else(|| {
+            "`template_mode: \"fill\"` requires `template_path` pointing to an existing `.docx`/`.dotx` file"
+                .to_string()
+        })?;
+        let fill_report = fill_docx_template_file(tpl, &out_path, &placeholders)?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "template_fill",
+            "output_path": fill_report.output_path.to_string_lossy(),
+            "bytes_written": fill_report.bytes_written,
+            "used_template": true,
+            "placeholders_replaced": fill_report.replacements_applied,
+            "parts_modified": fill_report.parts_modified,
+        })
+        .to_string());
+    }
+
+    if !has_markdown {
+        return Err(
+            "provide either `markdown_path` (path to .md file) or `markdown` (inline Markdown string), or pass `template_path` + `placeholders` for template filling"
+                .to_string(),
+        );
+    }
+
+    let toc = match args.get("toc") {
+        None | Some(Value::Null) => TocMode::Auto,
+        Some(Value::Bool(true)) => TocMode::Always,
+        Some(Value::Bool(false)) => TocMode::Never,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => TocMode::Auto,
+            "always" | "true" | "yes" | "on" => TocMode::Always,
+            "never" | "false" | "no" | "off" => TocMode::Never,
+            other => {
+                return Err(format!(
+                    "invalid `toc` mode `{other}`; expected `\"auto\"`, `\"always\"`, `\"never\"`, or boolean"
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(
+                "`toc` must be a boolean or one of `\"auto\"`, `\"always\"`, `\"never\"`"
+                    .to_string(),
+            );
+        }
+    };
+
+    let page_size = match args.get("page_size").and_then(|v| v.as_str()) {
+        None => PageSize::A4,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "a4" => PageSize::A4,
+            "letter" | "us_letter" | "us-letter" => PageSize::Letter,
+            other => {
+                return Err(format!(
+                    "invalid `page_size` `{other}`; expected `\"A4\"` or `\"Letter\"`"
+                ));
+            }
+        },
+    };
+
+    let orientation = match args.get("orientation").and_then(|v| v.as_str()) {
+        None => PageOrientation::Portrait,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "portrait" => PageOrientation::Portrait,
+            "landscape" => PageOrientation::Landscape,
+            other => {
+                return Err(format!(
+                    "invalid `orientation` `{other}`; expected `\"portrait\"` or `\"landscape\"`"
+                ));
+            }
+        },
+    };
+
+    let mut opts = MarkdownToDocxOptions {
+        template_path,
+        template_mode: effective_mode,
+        placeholders,
+        title: non_empty_trimmed_str(args.get("title")),
+        subtitle: non_empty_trimmed_str(args.get("subtitle")),
+        header_text: non_empty_trimmed_str(args.get("header_text")),
+        footer_text: non_empty_trimmed_str(args.get("footer_text")),
+        footer_page_numbers: args
+            .get("footer_page_numbers")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        toc,
+        page_size,
+        orientation,
+        ..Default::default()
+    };
+    if let Some(font) = non_empty_trimmed_str(args.get("font_name")) {
+        opts.font_name = font;
+    }
+    if let Some(sz) = args.get("font_size_pt").and_then(|v| v.as_f64()) {
+        opts.font_size_pt = sz as f32;
+    }
+    if let Some(ls) = args.get("line_spacing").and_then(|v| v.as_f64()) {
+        opts.line_spacing = ls as f32;
+    }
+
+    let report = if let Some(ref mp) = md_path {
+        convert_markdown_file_to_docx(mp, &out_path, &opts)?
+    } else if let Some(md) = inline_md {
+        convert_markdown_to_docx(md, &out_path, &opts)?
+    } else {
+        return Err("missing markdown input".to_string());
+    };
+
+    Ok(json!({
+        "ok": true,
+        "output_path": report.output_path.to_string_lossy(),
+        "bytes_written": report.bytes_written,
+        "headings": report.headings,
+        "paragraphs": report.paragraphs,
+        "list_items": report.list_items,
+        "tables": report.tables,
+        "code_blocks": report.code_blocks,
+        "blockquotes": report.blockquotes,
+        "toc_entries": report.toc_entries,
+        "hyperlinks": report.hyperlinks,
+        "placeholders_replaced": report.placeholders_replaced,
+        "used_template": report.used_template,
+    })
+    .to_string())
+}
+
+fn non_empty_trimmed_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_placeholders_arg(val: Option<&Value>) -> std::result::Result<BTreeMap<String, String>, String> {
+    let Some(v) = val else {
+        return Ok(BTreeMap::new());
+    };
+    if v.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let obj = v.as_object().ok_or_else(|| {
+        "`placeholders` must be a JSON object mapping placeholder keys to replacement strings"
+            .to_string()
+    })?;
+    let mut map = BTreeMap::new();
+    for (k, raw_v) in obj {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val_str = match raw_v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => continue,
+            _ => {
+                return Err(format!(
+                    "`placeholders[\"{key}\"]` must be a string, number, or boolean"
+                ));
+            }
+        };
+        map.insert(key.to_string(), val_str);
+    }
+    Ok(map)
 }
 
 /// Converts a Markdown file on disk into a valid `.docx` document at `output_path`.
@@ -186,21 +643,46 @@ pub fn convert_markdown_file_to_docx(
 
 /// Converts Markdown text into a valid `.docx` document at `output_path`.
 ///
-/// When `options.template_path` is provided, the template `.docx`/`.dotx` is used strictly
-/// for styling (styles, theme, fonts, settings, headers/footers, and page geometry); its
-/// placeholder body paragraphs/tables are discarded and replaced with the full Markdown content.
+/// When `options.template_path` is provided, the template `.docx`/`.dotx` is used for styling
+/// (styles, theme, fonts, settings, headers/footers, and page geometry); its placeholder body
+/// paragraphs/tables are replaced with the converted Markdown content, and any `options.placeholders`
+/// are applied across both Markdown and template headers/footers.
 pub fn convert_markdown_to_docx(
     markdown: &str,
     output_path: &Path,
     options: &MarkdownToDocxOptions,
 ) -> std::result::Result<MarkdownToDocxReport, String> {
-    let cleaned = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    if cleaned.trim().is_empty() {
+    let stripped = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    if stripped.trim().is_empty() {
         return Err("markdown content is empty; refusing to generate an empty .docx".to_string());
     }
 
-    let blocks = parse_markdown_blocks(cleaned);
-    if blocks.is_empty() {
+    let pre_normalized = normalize_llm_markdown(stripped);
+    let (substituted_md, md_replacements) = if options.placeholders.is_empty() {
+        (pre_normalized, 0usize)
+    } else {
+        apply_placeholders_to_markdown(&pre_normalized, &options.placeholders)
+    };
+
+    // Enforce anti-skeleton / unresolved placeholder gate before writing any bytes.
+    validate_no_unresolved_placeholders(&substituted_md, true)?;
+    for meta_opt in [
+        options.title.as_deref(),
+        options.subtitle.as_deref(),
+        options.header_text.as_deref(),
+        options.footer_text.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_no_unresolved_placeholders(meta_opt, false)?;
+    }
+
+    let blocks = parse_markdown_blocks(&substituted_md);
+    let has_renderable_block = blocks
+        .iter()
+        .any(|b| !matches!(b, MdBlock::TocMarker | MdBlock::PageBreak));
+    if !has_renderable_block {
         return Err(
             "markdown parsed to zero content blocks; refusing to generate an empty .docx"
                 .to_string(),
@@ -218,15 +700,18 @@ pub fn convert_markdown_to_docx(
         })?;
     }
 
-    let (bytes, counts, used_template) = if let Some(ref tpl_path) = options.template_path {
-        let (buf, cnt) = build_docx_from_template(&blocks, tpl_path, options)?;
-        (buf, cnt, true)
-    } else {
-        let (buf, cnt) = build_standalone_docx(&blocks, options)?;
-        (buf, cnt, false)
-    };
+    let cleaned_chars = substituted_md.chars().count();
+    let (bytes, counts, tpl_replacements, used_template) =
+        if let Some(ref tpl_path) = options.template_path {
+            let (buf, cnt, rep) =
+                build_docx_from_template(&blocks, cleaned_chars, tpl_path, options)?;
+            (buf, cnt, rep, true)
+        } else {
+            let (buf, cnt) = build_standalone_docx(&blocks, cleaned_chars, options)?;
+            (buf, cnt, 0usize, false)
+        };
 
-    write_atomic(output_path, &bytes)?;
+    write_atomic_docx(output_path, &bytes)?;
 
     Ok(MarkdownToDocxReport {
         output_path: output_path.to_path_buf(),
@@ -237,47 +722,98 @@ pub fn convert_markdown_to_docx(
         tables: counts.tables,
         code_blocks: counts.code_blocks,
         blockquotes: counts.blockquotes,
+        toc_entries: counts.toc_entries,
+        hyperlinks: counts.hyperlinks,
+        placeholders_replaced: md_replacements + tpl_replacements,
         used_template,
     })
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output.docx");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut f = File::create(&tmp_path)
-        .map_err(|e| format!("failed to create temp file `{}`: {e}", tmp_path.display()))?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write temp docx `{}`: {e}", tmp_path.display()));
+/// Normalizes common LLM Markdown serialization artifacts:
+/// 1. Unwraps a single outer ```` ```markdown ... ``` ```` fence wrapping the whole document.
+/// 2. Converts double-escaped `\n` sequences (`\\n`) into real newlines when an entire document
+///    or prose list/heading block was serialized with literal `\n` characters outside code spans.
+fn normalize_llm_markdown(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let unwrapped = unwrap_outer_markdown_fence(&lf);
+
+    let real_newlines = unwrapped.bytes().filter(|&b| b == b'\n').count();
+    if real_newlines <= 1 && unwrapped.matches("\\n").count() >= 2 {
+        return unwrapped.replace("\\n", "\n").replace("\\t", "\t");
     }
-    drop(f);
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // On Windows, renaming over an existing file can fail if target exists; remove then rename.
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            if let Err(e2) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "failed to move generated docx into `{}`: {e2} (initial: {rename_err})",
-                    path.display()
-                ));
+
+    // Line-level recovery for paragraphs like `"Strengths:\n- Item 1\n- Item 2"` outside fences.
+    let mut out = String::with_capacity(unwrapped.len() + 32);
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+
+    for (idx, line) in unwrapped.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if !in_fence {
+            if let Some((fc, fl, _)) = parse_fence_open(trimmed) {
+                in_fence = true;
+                fence_char = fc;
+                fence_len = fl;
+                out.push_str(line);
+                continue;
             }
         } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed to move generated docx into `{}`: {rename_err}",
-                path.display()
-            ));
+            if is_fence_close(trimmed, fence_char, fence_len) {
+                in_fence = false;
+            }
+            out.push_str(line);
+            continue;
+        }
+
+        // Preserve GFM table rows untouched here (cell-level `\n` is turned into `<br/>` inside cells).
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            out.push_str(line);
+            continue;
+        }
+
+        if line.contains("\\n") && !line.contains('`') && has_escaped_structural_newline(line) {
+            out.push_str(&line.replace("\\n", "\n"));
+        } else {
+            out.push_str(line);
         }
     }
-    Ok(())
+
+    out
+}
+
+fn has_escaped_structural_newline(line: &str) -> bool {
+    for pat in [
+        "\\n- ", "\\n* ", "\\n+ ", "\\n• ", "\\n# ", "\\n## ", "\\n### ", "\\n| ", "\\n> ",
+        "\\n1. ", "\\n2. ", "\\n3. ", "\\n\\n",
+    ] {
+        if line.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn unwrap_outer_markdown_fence(s: &str) -> String {
+    let trimmed = s.trim();
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() >= 3
+        && let Some((fc, fl, Some(lang))) = parse_fence_open(lines[0].trim())
+        && matches!(lang.to_ascii_lowercase().as_str(), "markdown" | "md")
+        && is_fence_close(lines[lines.len() - 1].trim(), fc, fl)
+    {
+        // Only unwrap if no matching closing fence appears earlier inside the body.
+        let inner_closes = lines[1..lines.len() - 1]
+            .iter()
+            .any(|l| is_fence_close(l.trim(), fc, fl));
+        if !inner_closes {
+            return lines[1..lines.len() - 1].join("\n");
+        }
+    }
+    s.to_string()
 }
 
 // ============================================================================
@@ -286,8 +822,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
 
 fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     let raw_lines: Vec<&str> = input.lines().collect();
-    let mut i = skip_yaml_frontmatter(&raw_lines);
+    let start_idx = skip_yaml_frontmatter(&raw_lines);
+    let has_any_explicit_heading = detect_any_explicit_heading(&raw_lines[start_idx..]);
+    let mut i = start_idx;
     let mut blocks = Vec::new();
+    let mut seen_first_content_line = false;
 
     while i < raw_lines.len() {
         let line = raw_lines[i];
@@ -298,7 +837,29 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // 1. Fenced code block (``` or ~~~)
+        let prev_is_blank = i == start_idx || raw_lines[i - 1].trim().is_empty();
+        let next_is_blank_or_rule = i + 1 >= raw_lines.len()
+            || raw_lines[i + 1].trim().is_empty()
+            || is_horizontal_rule(raw_lines[i + 1].trim());
+        let is_very_first = !seen_first_content_line;
+        seen_first_content_line = true;
+
+        // 0. Explicit TOC or PageBreak markers
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "[toc]" | "[[toc]]" | "{:toc}"
+        ) {
+            blocks.push(MdBlock::TocMarker);
+            i += 1;
+            continue;
+        }
+        if is_page_break_marker(trimmed) {
+            blocks.push(MdBlock::PageBreak);
+            i += 1;
+            continue;
+        }
+
+        // 1. Fenced code block (``` or ~~~) — auto-unwraps GFM pipe tables mistakenly fenced by LLMs
         if let Some((fence_char, fence_len, lang)) = parse_fence_open(trimmed) {
             i += 1;
             let mut code_lines = Vec::new();
@@ -311,10 +872,14 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 code_lines.push(raw_lines[i].to_string());
                 i += 1;
             }
-            blocks.push(MdBlock::CodeBlock {
-                lang,
-                lines: code_lines,
-            });
+            if let Some(tbl_block) = try_parse_fenced_pipe_table(lang.as_deref(), &code_lines) {
+                blocks.push(tbl_block);
+            } else {
+                blocks.push(MdBlock::CodeBlock {
+                    lang,
+                    lines: code_lines,
+                });
+            }
             continue;
         }
 
@@ -328,7 +893,7 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // 3. Horizontal rule (---, ***, ___) — only when not a Setext underline for previous text
+        // 3. Horizontal rule (---, ***, ___)
         if is_horizontal_rule(trimmed) {
             blocks.push(MdBlock::HorizontalRule);
             i += 1;
@@ -399,11 +964,39 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // 6. List item (unordered or ordered)
+        // 6. Setext heading (single text line followed by === or ---)
+        if i + 1 < raw_lines.len()
+            && parse_list_item(line).is_none()
+            && let Some(level) = parse_setext_underline(raw_lines[i + 1].trim())
+        {
+            blocks.push(MdBlock::Heading {
+                level,
+                text: trimmed.to_string(),
+            });
+            i += 2;
+            continue;
+        }
+
+        // 6b. Bare heading recovery for LLM outputs that omit `#`/`##`/`###`:
+        // - Isolated numbered subsections (`3.1 Giá dầu`, `II. PHÂN TÍCH VĨ MÔ`) surrounded by blank lines.
+        // - Very first standalone title line when the entire document lacks `#`/Setext headings.
+        if prev_is_blank
+            && next_is_blank_or_rule
+            && let Some((lvl, htext)) =
+                recover_bare_heading(trimmed, is_very_first, has_any_explicit_heading)
+        {
+            blocks.push(MdBlock::Heading {
+                level: lvl,
+                text: htext,
+            });
+            i += 1;
+            continue;
+        }
+
+        // 7. List item (unordered `-`/`*`/`+`/`•` or ordered `1.`/`1)`)
         if let Some((ordered, level, first_text)) = parse_list_item(line) {
             let mut text = first_text;
             i += 1;
-            // Attach indented continuation lines that are not new list items / blocks.
             while i < raw_lines.len() {
                 let next = raw_lines[i];
                 let next_trim = next.trim();
@@ -434,18 +1027,6 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // 7. Setext heading (single text line followed by === or ---)
-        if i + 1 < raw_lines.len()
-            && let Some(level) = parse_setext_underline(raw_lines[i + 1].trim())
-        {
-            blocks.push(MdBlock::Heading {
-                level,
-                text: trimmed.to_string(),
-            });
-            i += 2;
-            continue;
-        }
-
         // 8. Paragraph (collect contiguous prose lines until blank line or next block construct)
         let mut para_lines: Vec<String> = Vec::new();
         while i < raw_lines.len() {
@@ -460,6 +1041,11 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                     || cur_trim.starts_with('>')
                     || parse_list_item(cur).is_some()
                     || is_horizontal_rule(cur_trim)
+                    || is_page_break_marker(cur_trim)
+                    || matches!(
+                        cur_trim.to_ascii_lowercase().as_str(),
+                        "[toc]" | "[[toc]]" | "{:toc}"
+                    )
                 {
                     break;
                 }
@@ -505,6 +1091,159 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     blocks
 }
 
+fn detect_any_explicit_heading(lines: &[&str]) -> bool {
+    let mut in_fence = false;
+    let mut fc = '`';
+    let mut fl = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !in_fence {
+            if let Some((c, l, _)) = parse_fence_open(t) {
+                in_fence = true;
+                fc = c;
+                fl = l;
+                continue;
+            }
+            if parse_atx_heading(t).is_some() {
+                return true;
+            }
+            if !t.is_empty()
+                && idx + 1 < lines.len()
+                && parse_setext_underline(lines[idx + 1].trim()).is_some()
+            {
+                return true;
+            }
+        } else if is_fence_close(t, fc, fl) {
+            in_fence = false;
+        }
+    }
+    false
+}
+
+fn is_page_break_marker(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "\\newpage"
+        || lower == "\\pagebreak"
+        || lower == "<!-- pagebreak -->"
+        || lower == "<!-- page-break -->"
+        || (lower.starts_with("<div") && lower.contains("page-break"))
+}
+
+fn try_parse_fenced_pipe_table(lang: Option<&str>, lines: &[String]) -> Option<MdBlock> {
+    if let Some(l) = lang {
+        let lower = l.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "markdown" | "md" | "table" | "text" | "txt") {
+            return None;
+        }
+    }
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.len() < 3 || !non_empty.iter().all(|l| l.contains('|')) {
+        return None;
+    }
+    let alignments = parse_table_separator(non_empty[1])?;
+    let headers = parse_table_row(non_empty[0], alignments.len())?;
+    let mut rows = Vec::with_capacity(non_empty.len() - 2);
+    for &row_line in &non_empty[2..] {
+        rows.push(parse_table_row(row_line, headers.len())?);
+    }
+    Some(MdBlock::Table {
+        headers,
+        alignments,
+        rows,
+    })
+}
+
+fn recover_bare_heading(
+    trimmed: &str,
+    is_very_first: bool,
+    has_any_explicit_heading: bool,
+) -> Option<(u8, String)> {
+    let char_len = trimmed.chars().count();
+    if char_len == 0 || char_len > 140 || trimmed.contains('|') {
+        return None;
+    }
+    let clean = trimmed
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+        .unwrap_or(trimmed)
+        .trim();
+    if clean.ends_with('.') || clean.ends_with(',') || clean.ends_with(';') {
+        return None;
+    }
+
+    // Hierarchical dotted numbers (`3.1 Giá dầu`, `3.1.2 Chính sách tỷ giá`)
+    if let Some((depth, rest)) = parse_dotted_section_prefix(clean)
+        && rest.chars().next().is_some_and(char::is_uppercase)
+    {
+        let lvl = if depth >= 3 { 4 } else { 3 };
+        return Some((lvl, clean.to_string()));
+    }
+
+    // Roman numeral chapter headings (`I. TỔNG QUAN`, `II. Phân tích SWOT`)
+    if let Some(rest) = strip_roman_heading_prefix(clean)
+        && rest.chars().next().is_some_and(char::is_uppercase)
+    {
+        return Some((2, clean.to_string()));
+    }
+
+    // Document lacks any `#` headings: promote top title line & standalone `1. TỔNG QUAN` chapter headers.
+    if !has_any_explicit_heading {
+        if is_very_first && parse_list_item(clean).is_none() && char_len <= 160 {
+            return Some((1, clean.to_string()));
+        }
+        let d = clean.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=2).contains(&d)
+            && let Some(rest) = clean[d..].strip_prefix(". ")
+            && rest.chars().count() <= 80
+            && rest.chars().next().is_some_and(char::is_uppercase)
+            && !rest.contains(": ")
+        {
+            return Some((2, clean.to_string()));
+        }
+    }
+
+    None
+}
+
+fn parse_dotted_section_prefix(s: &str) -> Option<(usize, &str)> {
+    let first_space = s.find(char::is_whitespace)?;
+    let prefix = s[..first_space].trim_end_matches('.');
+    let parts: Vec<&str> = prefix.split('.').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let rest = s[first_space..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((parts.len(), rest))
+}
+
+fn strip_roman_heading_prefix(s: &str) -> Option<&str> {
+    let (roman, rest) = s.split_once(". ")?;
+    if matches!(
+        roman,
+        "I" | "II" | "III" | "IV" | "V" | "VI" | "VII" | "VIII" | "IX" | "X" | "XI" | "XII"
+    ) {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
 fn skip_yaml_frontmatter(lines: &[&str]) -> usize {
     if lines.len() < 3 || lines[0].trim() != "---" {
         return 0;
@@ -512,7 +1251,6 @@ fn skip_yaml_frontmatter(lines: &[&str]) -> usize {
     for (idx, line) in lines.iter().enumerate().skip(1).take(40) {
         let t = line.trim();
         if t == "---" || t == "..." {
-            // Confirm at least one key: value line existed inside frontmatter.
             let has_kv = lines[1..idx].iter().any(|l| {
                 let lt = l.trim();
                 !lt.is_empty()
@@ -566,7 +1304,6 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
         return None;
     }
     let mut text = rest.trim();
-    // Strip optional closing ATX hashes preceded by whitespace.
     let trimmed_end = text.trim_end_matches('#');
     if trimmed_end.len() < text.len()
         && (trimmed_end.is_empty() || trimmed_end.ends_with(' ') || trimmed_end.ends_with('\t'))
@@ -621,11 +1358,12 @@ fn parse_list_item(line: &str) -> Option<(bool, u8, String)> {
     let trimmed = line.trim_start();
     let level = ((indent / 2).min(8)) as u8;
 
-    // Unordered: `- `, `* `, `+ `
+    // Unordered: `- `, `* `, `+ `, `• `
     if let Some(rest) = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("• "))
     {
         let text = normalize_task_checkbox(rest.trim());
         return Some((false, level, text));
@@ -678,19 +1416,23 @@ fn split_pipe_cells(line: &str) -> Vec<String> {
             current.push('|');
             chars.next();
         } else if ch == '|' {
-            cells.push(current.trim().to_string());
+            cells.push(current.trim().replace("\\n", "<br/>"));
             current.clear();
         } else {
             current.push(ch);
         }
     }
-    cells.push(current.trim().to_string());
+    cells.push(current.trim().replace("\\n", "<br/>"));
     cells
+}
+
+fn is_separator_dash(ch: char) -> bool {
+    matches!(ch, '-' | '\u{2013}' | '\u{2014}' | '\u{2500}')
 }
 
 fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
     let trimmed = line.trim();
-    if !trimmed.contains('|') && !trimmed.contains('-') {
+    if !trimmed.contains('|') && !trimmed.chars().any(is_separator_dash) {
         return None;
     }
     let cells = split_pipe_cells(trimmed);
@@ -706,7 +1448,7 @@ fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
         let left_colon = c.starts_with(':');
         let right_colon = c.ends_with(':');
         let inner = c.trim_matches(':');
-        if inner.len() < 2 || !inner.chars().all(|ch| ch == '-') {
+        if inner.chars().count() < 2 || !inner.chars().all(is_separator_dash) {
             return None;
         }
         let align = match (left_colon, right_colon) {
@@ -743,16 +1485,26 @@ fn parse_table_row(line: &str, expected_cols: usize) -> Option<Vec<String>> {
 
 fn parse_inline_runs(text: &str) -> Vec<InlineRun> {
     let mut out = Vec::new();
-    parse_inline_rec(text, InlineStyle::default(), &mut out);
+    parse_inline_rec(text, &InlineStyle::default(), &mut out);
     merge_adjacent_runs(out)
 }
 
-fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
+fn strip_inline_markdown_plain(text: &str) -> String {
+    parse_inline_runs(text)
+        .into_iter()
+        .map(|r| if r.is_break { " ".to_string() } else { r.text })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_inline_rec(input: &str, style: &InlineStyle, out: &mut Vec<InlineRun>) {
     let mut i = 0usize;
     let bytes = input.as_bytes();
     let mut buf = String::new();
 
-    let flush = |buf: &mut String, style: InlineStyle, out: &mut Vec<InlineRun>| {
+    let flush = |buf: &mut String, style: &InlineStyle, out: &mut Vec<InlineRun>| {
         if !buf.is_empty() {
             out.push(InlineRun {
                 text: std::mem::take(buf),
@@ -760,7 +1512,7 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
                 italic: style.italic,
                 code: false,
                 strike: style.strike,
-                is_link: style.is_link,
+                link_url: style.link_url.clone(),
                 is_break: false,
             });
         }
@@ -769,7 +1521,6 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
     while i < input.len() {
         let rest = &input[i..];
 
-        // Hard newline inside paragraph
         if bytes[i] == b'\n' {
             flush(&mut buf, style, out);
             out.push(InlineRun::line_break());
@@ -777,7 +1528,6 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
             continue;
         }
 
-        // HTML line break tag <br> / <br/> / <br />
         if let Some(br_len) = match_html_br(rest) {
             flush(&mut buf, style, out);
             out.push(InlineRun::line_break());
@@ -785,7 +1535,6 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
             continue;
         }
 
-        // Backslash escape
         if bytes[i] == b'\\' && i + 1 < input.len() {
             let next_ch = rest[1..].chars().next();
             if let Some(ch) = next_ch
@@ -800,7 +1549,6 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
             }
         }
 
-        // Inline code (`...` or ``...``)
         if bytes[i] == b'`' {
             let tick_count = rest.bytes().take_while(|&b| b == b'`').count();
             let delim = &rest[..tick_count];
@@ -813,7 +1561,7 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
                     italic: style.italic,
                     code: true,
                     strike: style.strike,
-                    is_link: style.is_link,
+                    link_url: style.link_url.clone(),
                     is_break: false,
                 });
                 i += tick_count + close_rel + tick_count;
@@ -821,12 +1569,11 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
             }
         }
 
-        // Image ![alt](url) -> render alt text cleanly
         if rest.starts_with("![")
             && let Some((label, _url, consumed)) = parse_md_link(&rest[1..])
         {
             let display = if label.is_empty() {
-                "[Image]".to_string()
+                "[Hình minh họa]".to_string()
             } else {
                 label
             };
@@ -836,78 +1583,62 @@ fn parse_inline_rec(input: &str, style: InlineStyle, out: &mut Vec<InlineRun>) {
             continue;
         }
 
-        // Link [label](url)
         if bytes[i] == b'['
             && let Some((label, url, consumed)) = parse_md_link(rest)
         {
             flush(&mut buf, style, out);
-            let link_style = InlineStyle {
-                is_link: true,
-                ..style
-            };
-            let display = if label.trim().is_empty() {
-                url
-            } else {
-                label
-            };
-            parse_inline_rec(&display, link_style, out);
+            let mut next_style = style.clone();
+            next_style.link_url = Some(url.clone());
+            let display = if label.trim().is_empty() { url } else { label };
+            parse_inline_rec(&display, &next_style, out);
             i += consumed;
             continue;
         }
 
-        // Bold + Italic (***...*** or ___...___)
         if (rest.starts_with("***") || (rest.starts_with("___") && is_underscore_opener(input, i)))
-            && let Some((inner, consumed)) = find_delimited_span(rest, &rest[..3], rest.starts_with("___"))
+            && let Some((inner, consumed)) =
+                find_delimited_span(rest, &rest[..3], rest.starts_with("___"))
         {
             flush(&mut buf, style, out);
-            let next_style = InlineStyle {
-                bold: true,
-                italic: true,
-                ..style
-            };
-            parse_inline_rec(inner, next_style, out);
+            let mut next_style = style.clone();
+            next_style.bold = true;
+            next_style.italic = true;
+            parse_inline_rec(inner, &next_style, out);
             i += consumed;
             continue;
         }
 
-        // Bold (**...** or __...__)
         if (rest.starts_with("**") || (rest.starts_with("__") && is_underscore_opener(input, i)))
-            && let Some((inner, consumed)) = find_delimited_span(rest, &rest[..2], rest.starts_with("__"))
+            && let Some((inner, consumed)) =
+                find_delimited_span(rest, &rest[..2], rest.starts_with("__"))
         {
             flush(&mut buf, style, out);
-            let next_style = InlineStyle {
-                bold: true,
-                ..style
-            };
-            parse_inline_rec(inner, next_style, out);
+            let mut next_style = style.clone();
+            next_style.bold = true;
+            parse_inline_rec(inner, &next_style, out);
             i += consumed;
             continue;
         }
 
-        // Strikethrough (~~...~~)
         if rest.starts_with("~~")
             && let Some((inner, consumed)) = find_delimited_span(rest, "~~", false)
         {
             flush(&mut buf, style, out);
-            let next_style = InlineStyle {
-                strike: true,
-                ..style
-            };
-            parse_inline_rec(inner, next_style, out);
+            let mut next_style = style.clone();
+            next_style.strike = true;
+            parse_inline_rec(inner, &next_style, out);
             i += consumed;
             continue;
         }
 
-        // Italic (*...* or _..._)
         if (bytes[i] == b'*' || (bytes[i] == b'_' && is_underscore_opener(input, i)))
-            && let Some((inner, consumed)) = find_delimited_span(rest, &rest[..1], bytes[i] == b'_')
+            && let Some((inner, consumed)) =
+                find_delimited_span(rest, &rest[..1], bytes[i] == b'_')
         {
             flush(&mut buf, style, out);
-            let next_style = InlineStyle {
-                italic: true,
-                ..style
-            };
-            parse_inline_rec(inner, next_style, out);
+            let mut next_style = style.clone();
+            next_style.italic = true;
+            parse_inline_rec(inner, &next_style, out);
             i += consumed;
             continue;
         }
@@ -952,7 +1683,6 @@ fn find_delimited_span<'a>(
         return None;
     }
     let after_open = &rest[dlen..];
-    // Opening delimiter must not be immediately followed by whitespace.
     if after_open.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
@@ -968,9 +1698,7 @@ fn find_delimited_span<'a>(
                 .chars()
                 .next()
                 .is_none_or(|c| !c.is_alphanumeric());
-        // Avoid matching the start of a longer delimiter run (e.g., `*` matching `**`).
-        let not_longer_delim =
-            !(dlen == 1 && after_close.starts_with(delim));
+        let not_longer_delim = !(dlen == 1 && after_close.starts_with(delim));
         if valid_close_inner && valid_boundary && not_longer_delim {
             return Some((inner, dlen + close_pos + dlen));
         }
@@ -1042,7 +1770,7 @@ fn merge_adjacent_runs(runs: Vec<InlineRun>) -> Vec<InlineRun> {
             && prev.italic == run.italic
             && prev.code == run.code
             && prev.strike == run.strike
-            && prev.is_link == run.is_link
+            && prev.link_url == run.link_url
         {
             prev.text.push_str(&run.text);
             continue;
@@ -1053,17 +1781,273 @@ fn merge_adjacent_runs(runs: Vec<InlineRun>) -> Vec<InlineRun> {
 }
 
 // ============================================================================
-// OOXML Body Rendering
+// TOC Planning & OOXML Body Rendering
 // ============================================================================
 
-fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, RenderCounts) {
-    let mut out = String::with_capacity(blocks.len() * 256);
+fn detect_vietnamese_content(blocks: &[MdBlock]) -> bool {
+    let is_vn_char = |c: char| {
+        matches!(
+            c,
+            'ă' | 'Ă'
+                | 'â'
+                | 'Â'
+                | 'đ'
+                | 'Đ'
+                | 'ê'
+                | 'Ê'
+                | 'ô'
+                | 'Ô'
+                | 'ơ'
+                | 'Ơ'
+                | 'ư'
+                | 'Ư'
+                | '\u{1EA0}'..='\u{1EF9}'
+        )
+    };
+    blocks.iter().any(|b| match b {
+        MdBlock::Heading { text, .. } | MdBlock::Paragraph { text } | MdBlock::ListItem { text, .. } => {
+            text.chars().any(is_vn_char)
+        }
+        MdBlock::Table { headers, .. } => headers.iter().any(|h| h.chars().any(is_vn_char)),
+        MdBlock::Blockquote { paragraphs } => paragraphs.iter().any(|p| p.chars().any(is_vn_char)),
+        _ => false,
+    })
+}
+
+fn should_render_toc(blocks: &[MdBlock], cleaned_chars: usize, mode: TocMode) -> bool {
+    let has_marker = blocks.iter().any(|b| matches!(b, MdBlock::TocMarker));
+    let total_headings = blocks
+        .iter()
+        .filter(|b| matches!(b, MdBlock::Heading { .. }))
+        .count();
+    let section_headings = blocks
+        .iter()
+        .filter(|b| matches!(b, MdBlock::Heading { level, .. } if *level >= 2 && *level <= 4))
+        .count();
+
+    match mode {
+        TocMode::Never => false,
+        TocMode::Always => total_headings >= 1,
+        TocMode::Auto => {
+            has_marker
+                || (cleaned_chars >= AUTO_TOC_MIN_CHARS
+                    && (section_headings >= AUTO_TOC_MIN_SECTION_HEADINGS || total_headings >= 5))
+        }
+    }
+}
+
+fn plan_toc_entries_and_bookmarks(
+    blocks: &[MdBlock],
+    ctx: &RenderContext,
+) -> (Vec<(u32, String)>, Vec<TocEntry>, Option<usize>) {
+    let h1_count = blocks
+        .iter()
+        .filter(|b| matches!(b, MdBlock::Heading { level: 1, .. }))
+        .count();
+    let first_heading_is_h1 = blocks
+        .iter()
+        .find_map(|b| match b {
+            MdBlock::Heading { level, .. } => Some(*level == 1),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let single_doc_title_h1 = h1_count == 1 && first_heading_is_h1;
+
+    // Assign deterministic `_Toc1001..` bookmarks to every heading in document order.
+    let mut heading_bookmarks: Vec<(u32, String)> = Vec::new();
+    let mut next_bkmk_id = 1u32;
+    for b in blocks {
+        if matches!(b, MdBlock::Heading { .. }) {
+            let anchor = format!("_Toc{}", 1000 + next_bkmk_id);
+            heading_bookmarks.push((next_bkmk_id, anchor));
+            next_bkmk_id += 1;
+        }
+    }
+
+    if !ctx.emit_toc {
+        return (heading_bookmarks, Vec::new(), None);
+    }
+
+    // Determine auto TOC insertion index when no explicit `[TOC]` marker exists:
+    // place right before the first `##` section heading (after `# Title` + metadata/callout intro).
+    let has_explicit_marker = blocks.iter().any(|b| matches!(b, MdBlock::TocMarker));
+    let auto_insert_before = if has_explicit_marker {
+        None
+    } else if single_doc_title_h1 {
+        blocks
+            .iter()
+            .position(|b| matches!(b, MdBlock::Heading { level, .. } if *level >= 2))
+            .or(Some(1))
+    } else {
+        Some(0)
+    };
+
+    // Count eligible TOC headings first so TOC vertical height is accounted for in pagination.
+    let mut eligible_count = 0usize;
+    let mut seen_h_idx = 0usize;
+    for b in blocks {
+        if let MdBlock::Heading { level, .. } = b {
+            let skip = single_doc_title_h1 && seen_h_idx == 0 && *level == 1;
+            seen_h_idx += 1;
+            if skip {
+                continue;
+            }
+            let mapped = if single_doc_title_h1 {
+                level.saturating_sub(1)
+            } else {
+                *level
+            };
+            if (1..=3).contains(&mapped) {
+                eligible_count += 1;
+            }
+        }
+    }
+
+    // If a single `# Title` document had zero H2..H4 headings (e.g. `toc: true` on a tiny doc),
+    // include H1 so `TocMode::Always` still produces a non-empty TOC.
+    let include_h1_fallback = eligible_count == 0;
+    let est_toc_twips = ((eligible_count.max(1) as u32) + 1) * 320 + 360;
+    let page_cap = ctx.printable_height_dxa.max(7_200);
+
+    let mut cur_page = 1u32;
+    let mut cur_y = 0u32;
+    let advance = |twips: u32, cur_page: &mut u32, cur_y: &mut u32| {
+        if *cur_y + twips > page_cap && *cur_y > 0 {
+            *cur_page += 1;
+            *cur_y = twips.min(page_cap);
+        } else {
+            *cur_y += twips;
+        }
+    };
+
+    let mut entries = Vec::new();
+    let mut h_idx = 0usize;
+    for (b_idx, block) in blocks.iter().enumerate() {
+        if auto_insert_before == Some(b_idx) {
+            advance(est_toc_twips, &mut cur_page, &mut cur_y);
+        }
+        match block {
+            MdBlock::TocMarker => {
+                advance(est_toc_twips, &mut cur_page, &mut cur_y);
+            }
+            MdBlock::PageBreak => {
+                if cur_y > 0 {
+                    cur_page += 1;
+                    cur_y = 0;
+                }
+            }
+            MdBlock::Heading { level, text } => {
+                let (_, ref anchor) = heading_bookmarks[h_idx];
+                let is_top_title = single_doc_title_h1 && h_idx == 0 && *level == 1;
+                h_idx += 1;
+
+                advance(620, &mut cur_page, &mut cur_y);
+                if is_top_title && ctx.subtitle.is_some() {
+                    advance(360, &mut cur_page, &mut cur_y);
+                }
+
+                if is_top_title && !include_h1_fallback {
+                    continue;
+                }
+                let toc_level = if single_doc_title_h1 && !include_h1_fallback {
+                    level.saturating_sub(1)
+                } else {
+                    *level
+                };
+                if (1..=3).contains(&toc_level) {
+                    entries.push(TocEntry {
+                        toc_level,
+                        title_plain: strip_inline_markdown_plain(text),
+                        anchor: anchor.clone(),
+                        est_page: cur_page,
+                    });
+                }
+            }
+            MdBlock::Paragraph { text } => {
+                let lines = (text.chars().count() as u32 / 80) + 1;
+                advance(lines * ctx.line_spacing_twips + 140, &mut cur_page, &mut cur_y);
+            }
+            MdBlock::ListItem { text, .. } => {
+                let lines = (text.chars().count() as u32 / 74) + 1;
+                advance(lines * ctx.line_spacing_twips + 80, &mut cur_page, &mut cur_y);
+            }
+            MdBlock::Table { rows, .. } => {
+                let mut table_twips = 520u32; // header row + margins
+                for r in rows {
+                    let max_cell_lines = r
+                        .iter()
+                        .map(|c| {
+                            let segs = split_cell_lines(c);
+                            segs.iter()
+                                .map(|s| (s.chars().count() as u32 / 28) + 1)
+                                .sum::<u32>()
+                                .max(1)
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    table_twips += max_cell_lines * 280 + 200;
+                }
+                advance(table_twips + 200, &mut cur_page, &mut cur_y);
+            }
+            MdBlock::Blockquote { paragraphs } => {
+                let h = (paragraphs.len() as u32) * (ctx.line_spacing_twips * 2 + 160);
+                advance(h.max(360), &mut cur_page, &mut cur_y);
+            }
+            MdBlock::CodeBlock { lines, .. } => {
+                let h = (lines.len().max(1) as u32) * 260 + 200;
+                advance(h, &mut cur_page, &mut cur_y);
+            }
+            MdBlock::HorizontalRule => {
+                advance(240, &mut cur_page, &mut cur_y);
+            }
+        }
+    }
+
+    (heading_bookmarks, entries, auto_insert_before)
+}
+
+fn render_blocks_to_ooxml(
+    blocks: &[MdBlock],
+    ctx: &RenderContext,
+    links: &mut HyperlinkRegistry,
+) -> (String, RenderCounts) {
+    let mut out = String::with_capacity(blocks.len() * 320);
     let mut counts = RenderCounts::default();
 
-    for block in blocks {
+    let (heading_bookmarks, toc_entries, auto_toc_before) =
+        plan_toc_entries_and_bookmarks(blocks, ctx);
+    let mut toc_emitted = false;
+    let mut heading_idx = 0usize;
+
+    let h1_count = blocks
+        .iter()
+        .filter(|b| matches!(b, MdBlock::Heading { level: 1, .. }))
+        .count();
+
+    for (b_idx, block) in blocks.iter().enumerate() {
+        if !toc_emitted && auto_toc_before == Some(b_idx) && !toc_entries.is_empty() {
+            render_toc_sdt_ooxml(&toc_entries, ctx, &mut out);
+            counts.toc_entries = toc_entries.len();
+            toc_emitted = true;
+        }
+
         match block {
+            MdBlock::TocMarker => {
+                if !toc_emitted && !toc_entries.is_empty() {
+                    render_toc_sdt_ooxml(&toc_entries, ctx, &mut out);
+                    counts.toc_entries = toc_entries.len();
+                    toc_emitted = true;
+                }
+            }
+            MdBlock::PageBreak => {
+                out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+            }
             MdBlock::Heading { level, text } => {
                 counts.headings += 1;
+                let (bkmk_id, ref anchor) = heading_bookmarks[heading_idx];
+                let is_main_doc_title = heading_idx == 0 && *level == 1 && h1_count == 1;
+                heading_idx += 1;
+
                 let lvl = (*level).clamp(1, 6);
                 let style_id = format!("Heading{lvl}");
                 out.push_str("<w:p><w:pPr>");
@@ -1089,6 +2073,10 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                 ));
                 out.push_str(&format!("<w:outlineLvl w:val=\"{}\"/>", lvl - 1));
                 out.push_str("</w:pPr>");
+
+                out.push_str(&format!(
+                    "<w:bookmarkStart w:id=\"{bkmk_id}\" w:name=\"{anchor}\"/>"
+                ));
                 let heading_color = if ctx.is_standalone {
                     match lvl {
                         1 => Some("1F3864"),
@@ -1101,8 +2089,42 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                     None
                 };
                 let runs = parse_inline_runs(text);
-                render_runs(&runs, Some(sz_half_pts), true, heading_color, &mut out);
+                render_runs(
+                    &runs,
+                    Some(sz_half_pts),
+                    true,
+                    heading_color,
+                    &ctx.available_styles,
+                    links,
+                    &mut out,
+                );
+                out.push_str(&format!("<w:bookmarkEnd w:id=\"{bkmk_id}\"/>"));
                 out.push_str("</w:p>");
+
+                if is_main_doc_title && let Some(ref sub) = ctx.subtitle {
+                    out.push_str("<w:p><w:pPr>");
+                    if ctx.available_styles.contains("Subtitle") {
+                        out.push_str("<w:pStyle w:val=\"Subtitle\"/>");
+                    }
+                    out.push_str("<w:keepNext/>");
+                    out.push_str(&format!(
+                        "<w:spacing w:before=\"0\" w:after=\"180\" w:line=\"{}\" w:lineRule=\"auto\"/>",
+                        ctx.line_spacing_twips
+                    ));
+                    out.push_str("</w:pPr>");
+                    let sub_runs = parse_inline_runs(sub);
+                    let sub_sz = ctx.half_points.saturating_sub(2).max(22);
+                    render_runs(
+                        &sub_runs,
+                        Some(sub_sz),
+                        false,
+                        Some("475569"),
+                        &ctx.available_styles,
+                        links,
+                        &mut out,
+                    );
+                    out.push_str("</w:p>");
+                }
             }
             MdBlock::Paragraph { text } => {
                 counts.paragraphs += 1;
@@ -1122,7 +2144,7 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                 }
                 out.push_str("</w:pPr>");
                 let runs = parse_inline_runs(text);
-                render_runs(&runs, None, false, None, &mut out);
+                render_runs(&runs, None, false, None, &ctx.available_styles, links, &mut out);
                 out.push_str("</w:p>");
             }
             MdBlock::ListItem {
@@ -1154,7 +2176,7 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                 ));
                 out.push_str("</w:pPr>");
                 let runs = parse_inline_runs(text);
-                render_runs(&runs, None, false, None, &mut out);
+                render_runs(&runs, None, false, None, &ctx.available_styles, links, &mut out);
                 out.push_str("</w:p>");
             }
             MdBlock::Table {
@@ -1163,7 +2185,7 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                 rows,
             } => {
                 counts.tables += 1;
-                render_table_ooxml(headers, alignments, rows, ctx, &mut out);
+                render_table_ooxml(headers, alignments, rows, ctx, links, &mut out);
             }
             MdBlock::Blockquote { paragraphs } => {
                 counts.blockquotes += 1;
@@ -1183,7 +2205,15 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                     out.push_str("<w:ind w:left=\"420\" w:right=\"240\"/>");
                     out.push_str("</w:pPr>");
                     let runs = parse_inline_runs(qtext);
-                    render_runs(&runs, None, false, Some("334155"), &mut out);
+                    render_runs(
+                        &runs,
+                        None,
+                        false,
+                        Some("334155"),
+                        &ctx.available_styles,
+                        links,
+                        &mut out,
+                    );
                     out.push_str("</w:p>");
                 }
             }
@@ -1208,7 +2238,7 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
                     out.push_str("<w:ind w:left=\"240\" w:right=\"240\"/>");
                     out.push_str("</w:pPr>");
                     out.push_str(
-                        "<w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:cs=\"Consolas\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"1E293B\"/></w:rPr>",
+                        "<w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:cs=\"Consolas\"/><w:color w:val=\"1E293B\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>",
                     );
                     out.push_str("<w:t xml:space=\"preserve\">");
                     out.push_str(&escape_xml_text(line));
@@ -1223,7 +2253,107 @@ fn render_blocks_to_ooxml(blocks: &[MdBlock], ctx: &RenderContext) -> (String, R
         }
     }
 
+    if !toc_emitted && !toc_entries.is_empty() {
+        let mut toc_xml = String::new();
+        render_toc_sdt_ooxml(&toc_entries, ctx, &mut toc_xml);
+        out.insert_str(0, &toc_xml);
+        counts.toc_entries = toc_entries.len();
+    }
+
+    counts.hyperlinks = links.ordered.len();
     (out, counts)
+}
+
+fn render_toc_sdt_ooxml(entries: &[TocEntry], ctx: &RenderContext, out: &mut String) {
+    let toc_title = if ctx.is_vietnamese {
+        "MỤC LỤC"
+    } else {
+        "TABLE OF CONTENTS"
+    };
+    let right_tab_pos = ctx.content_width_dxa;
+    let entry_sz = ctx.half_points.saturating_sub(2).max(22);
+    let title_sz = (ctx.half_points + 4).max(28);
+
+    out.push_str(
+        "<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val=\"Table of Contents\"/><w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtContent>",
+    );
+
+    // TOC Header paragraph
+    out.push_str("<w:p><w:pPr>");
+    if ctx.available_styles.contains("TOCHeading") {
+        out.push_str("<w:pStyle w:val=\"TOCHeading\"/>");
+    }
+    out.push_str("<w:keepNext/>");
+    if ctx.is_standalone {
+        out.push_str(
+            "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"3\" w:color=\"BFDBFE\"/></w:pBdr>",
+        );
+    }
+    out.push_str("<w:spacing w:before=\"200\" w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/>");
+    out.push_str("</w:pPr>");
+    out.push_str(&format!(
+        "<w:r><w:rPr><w:b/><w:bCs/><w:color w:val=\"1F3864\"/><w:sz w:val=\"{title_sz}\"/><w:szCs w:val=\"{title_sz}\"/></w:rPr><w:t>{toc_title}</w:t></w:r></w:p>"
+    ));
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let lvl = entry.toc_level.clamp(1, 3);
+        let style_id = format!("TOC{lvl}");
+        let indent_left = ((lvl - 1) as u32) * 320;
+        let is_lvl1 = lvl == 1;
+        let before = if is_lvl1 { 80 } else { 20 };
+        let after = if idx + 1 == entries.len() { 140 } else { 40 };
+
+        out.push_str("<w:p><w:pPr>");
+        if ctx.available_styles.contains(&style_id) {
+            out.push_str(&format!("<w:pStyle w:val=\"{style_id}\"/>"));
+        }
+        out.push_str(&format!(
+            "<w:tabs><w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"{right_tab_pos}\"/></w:tabs>"
+        ));
+        out.push_str(&format!(
+            "<w:spacing w:before=\"{before}\" w:after=\"{after}\" w:line=\"260\" w:lineRule=\"auto\"/>"
+        ));
+        if indent_left > 0 {
+            out.push_str(&format!("<w:ind w:left=\"{indent_left}\"/>"));
+        }
+        out.push_str("</w:pPr>");
+
+        if idx == 0 {
+            out.push_str(
+                "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
+                <w:r><w:instrText xml:space=\"preserve\"> TOC \\o &quot;1-3&quot; \\h \\z \\u </w:instrText></w:r>\
+                <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
+            );
+        }
+
+        let bold_tags = if is_lvl1 { "<w:b/><w:bCs/>" } else { "" };
+        let text_color = if is_lvl1 { "1F3864" } else { "1E293B" };
+        out.push_str(&format!(
+            "<w:hyperlink w:anchor=\"{}\" w:history=\"1\">",
+            escape_xml_attr(&entry.anchor)
+        ));
+        out.push_str(&format!(
+            "<w:r><w:rPr>{bold_tags}<w:noProof/><w:color w:val=\"{text_color}\"/><w:sz w:val=\"{entry_sz}\"/><w:szCs w:val=\"{entry_sz}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            escape_xml_text(&entry.title_plain)
+        ));
+        out.push_str(&format!(
+            "<w:r><w:rPr><w:noProof/><w:color w:val=\"94A3B8\"/><w:sz w:val=\"{entry_sz}\"/><w:szCs w:val=\"{entry_sz}\"/></w:rPr><w:tab/></w:r>"
+        ));
+        out.push_str(&format!(
+            "<w:r><w:rPr>{bold_tags}<w:noProof/><w:color w:val=\"{text_color}\"/><w:sz w:val=\"{entry_sz}\"/><w:szCs w:val=\"{entry_sz}\"/></w:rPr><w:t>{}</w:t></w:r>",
+            entry.est_page
+        ));
+        out.push_str("</w:hyperlink>");
+
+        if idx + 1 == entries.len() {
+            out.push_str("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>");
+        }
+
+        out.push_str("</w:p>");
+    }
+
+    out.push_str("</w:sdtContent></w:sdt>");
+    out.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\"/></w:pPr></w:p>");
 }
 
 fn heading_metrics(level: u8, base_half_pts: u32) -> (u32, u32, u32) {
@@ -1236,23 +2366,45 @@ fn heading_metrics(level: u8, base_half_pts: u32) -> (u32, u32, u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_runs(
     runs: &[InlineRun],
     force_sz_half_pts: Option<u32>,
     force_bold: bool,
     force_color: Option<&str>,
+    available_styles: &HashSet<String>,
+    links: &mut HyperlinkRegistry,
     out: &mut String,
 ) {
+    let mut open_link_rid: Option<String> = None;
+
     for run in runs {
+        let run_rid = if run.is_break {
+            None
+        } else {
+            run.link_url.as_deref().and_then(|u| links.register(u))
+        };
+
+        if open_link_rid != run_rid {
+            if open_link_rid.is_some() {
+                out.push_str("</w:hyperlink>");
+            }
+            if let Some(ref rid) = run_rid {
+                out.push_str(&format!("<w:hyperlink r:id=\"{rid}\" w:history=\"1\">"));
+            }
+            open_link_rid = run_rid;
+        }
+
         if run.is_break {
             out.push_str("<w:r><w:br/></w:r>");
             continue;
         }
+
         let bold = force_bold || run.bold;
         let italic = run.italic;
         let strike = run.strike;
         let code = run.code;
-        let is_link = run.is_link;
+        let is_link = run.link_url.is_some();
 
         out.push_str("<w:r>");
         let has_rpr = bold
@@ -1264,6 +2416,9 @@ fn render_runs(
             || force_color.is_some();
         if has_rpr {
             out.push_str("<w:rPr>");
+            if is_link && open_link_rid.is_some() && available_styles.contains("Hyperlink") {
+                out.push_str("<w:rStyle w:val=\"Hyperlink\"/>");
+            }
             if code {
                 out.push_str(
                     "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:cs=\"Consolas\"/>",
@@ -1279,7 +2434,7 @@ fn render_runs(
                 out.push_str("<w:strike/>");
             }
             if is_link {
-                out.push_str("<w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/>");
+                out.push_str("<w:color w:val=\"0563C1\"/>");
             } else if let Some(color) = force_color {
                 out.push_str(&format!("<w:color w:val=\"{color}\"/>"));
             }
@@ -1287,6 +2442,9 @@ fn render_runs(
                 out.push_str(&format!("<w:sz w:val=\"{sz}\"/><w:szCs w:val=\"{sz}\"/>"));
             } else if code {
                 out.push_str("<w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/>");
+            }
+            if is_link {
+                out.push_str("<w:u w:val=\"single\"/>");
             }
             if code {
                 out.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>");
@@ -1297,6 +2455,88 @@ fn render_runs(
         out.push_str(&escape_xml_text(&run.text));
         out.push_str("</w:t></w:r>");
     }
+
+    if open_link_rid.is_some() {
+        out.push_str("</w:hyperlink>");
+    }
+}
+
+fn infer_effective_table_alignments(
+    headers: &[String],
+    alignments: &[TableAlign],
+    rows: &[Vec<String>],
+) -> Vec<TableAlign> {
+    let col_count = headers.len().max(1);
+    let mut effective = Vec::with_capacity(col_count);
+
+    for c in 0..col_count {
+        let explicit = alignments.get(c).copied().unwrap_or(TableAlign::Default);
+        if explicit != TableAlign::Default || c == 0 || rows.is_empty() {
+            effective.push(explicit);
+            continue;
+        }
+        let mut non_empty = 0usize;
+        let mut numeric_like = 0usize;
+        for row in rows {
+            if let Some(cell) = row.get(c) {
+                let plain = strip_inline_markdown_plain(cell);
+                let trimmed = plain.trim();
+                if !trimmed.is_empty() && trimmed != "-" && trimmed != "—" && trimmed != "N/A" {
+                    non_empty += 1;
+                    if is_numeric_or_metric_cell(trimmed) {
+                        numeric_like += 1;
+                    }
+                }
+            }
+        }
+        if non_empty > 0 && numeric_like * 5 >= non_empty * 3 {
+            effective.push(TableAlign::Right);
+        } else {
+            effective.push(TableAlign::Default);
+        }
+    }
+
+    effective
+}
+
+fn is_numeric_or_metric_cell(s: &str) -> bool {
+    let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
+    if digit_count == 0 {
+        return false;
+    }
+    let first_non_sign = s
+        .trim_start_matches(['+', '-', '\u{2212}', '~', '≈', '>', '<', '≥', '≤', '(', '$', '€', '₫', ' '])
+        .chars()
+        .next();
+    let starts_numeric_or_currency = first_non_sign.is_some_and(|c| c.is_ascii_digit())
+        || s.starts_with("US$")
+        || s.starts_with("USD")
+        || s.starts_with("VNĐ")
+        || s.starts_with("VND");
+    if !starts_numeric_or_currency {
+        return false;
+    }
+    let alpha_words = s
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .count();
+    alpha_words <= 3 && s.chars().count() <= 32
+}
+
+fn is_summary_total_row(row: &[String]) -> bool {
+    let Some(first) = row.first() else {
+        return false;
+    };
+    let plain = strip_inline_markdown_plain(first).to_lowercase();
+    let t = plain.trim();
+    t == "tổng"
+        || t.starts_with("tổng cộng")
+        || t.starts_with("tổng số")
+        || t == "total"
+        || t.starts_with("total ")
+        || t.starts_with("grand total")
+        || t.starts_with("bình quân")
+        || t.starts_with("trung bình")
 }
 
 fn render_table_ooxml(
@@ -1304,28 +2544,30 @@ fn render_table_ooxml(
     alignments: &[TableAlign],
     rows: &[Vec<String>],
     ctx: &RenderContext,
+    links: &mut HyperlinkRegistry,
     out: &mut String,
 ) {
     let col_count = headers.len().max(1);
     let col_widths = compute_table_column_widths(headers, rows, ctx.content_width_dxa);
     let total_w: u32 = col_widths.iter().sum();
+    let effective_aligns = infer_effective_table_alignments(headers, alignments, rows);
 
     out.push_str("<w:tbl><w:tblPr>");
     if ctx.available_styles.contains("TableGrid") {
         out.push_str("<w:tblStyle w:val=\"TableGrid\"/>");
     }
     out.push_str(&format!("<w:tblW w:w=\"{total_w}\" w:type=\"dxa\"/>"));
-    out.push_str("<w:tblLayout w:type=\"fixed\"/>");
     out.push_str(
         "<w:tblBorders>\
-        <w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"94A3B8\"/>\
+        <w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"1F3864\"/>\
         <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>\
-        <w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"94A3B8\"/>\
+        <w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"1F3864\"/>\
         <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>\
         <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>\
         <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"CBD5E1\"/>\
         </w:tblBorders>",
     );
+    out.push_str("<w:tblLayout w:type=\"fixed\"/>");
     out.push_str(
         "<w:tblCellMar>\
         <w:top w:w=\"80\" w:type=\"dxa\"/>\
@@ -1346,54 +2588,150 @@ fn render_table_ooxml(
     out.push_str("<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>");
     for c in 0..col_count {
         let cell_text = headers.get(c).map(String::as_str).unwrap_or("");
-        let align = alignments.get(c).copied().unwrap_or(TableAlign::Default);
+        let align = effective_aligns.get(c).copied().unwrap_or(TableAlign::Default);
         let w = col_widths[c];
         out.push_str(&format!(
-            "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"D9E2F3\"/><w:vAlign w:val=\"center\"/></w:tcPr>"
+            "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"1F3864\"/><w:vAlign w:val=\"center\"/></w:tcPr>"
         ));
-        out.push_str("<w:p><w:pPr>");
-        push_table_jc(align, out);
-        out.push_str("<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>");
-        out.push_str("</w:pPr>");
-        let runs = parse_inline_runs(cell_text);
-        render_runs(&runs, Some(cell_sz), true, Some("0F172A"), out);
-        out.push_str("</w:p></w:tc>");
+        render_table_cell_paragraphs(cell_text, align, cell_sz, true, Some("FFFFFF"), ctx, links, out);
+        out.push_str("</w:tc>");
     }
     out.push_str("</w:tr>");
 
     // Data rows
     for (r_idx, row) in rows.iter().enumerate() {
+        let is_total = is_summary_total_row(row);
         out.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
-        let fill = if r_idx % 2 == 1 { Some("F8FAFC") } else { None };
+        let fill = if is_total {
+            Some("E8EEF7")
+        } else if r_idx % 2 == 1 {
+            Some("F8FAFC")
+        } else {
+            None
+        };
         for c in 0..col_count {
             let cell_text = row.get(c).map(String::as_str).unwrap_or("");
-            let align = alignments.get(c).copied().unwrap_or(TableAlign::Default);
+            let align = effective_aligns.get(c).copied().unwrap_or(TableAlign::Default);
             let w = col_widths[c];
-            out.push_str(&format!(
-                "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>"
-            ));
+            out.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>"));
+            if is_total {
+                out.push_str(
+                    "<w:tcBorders><w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"64748B\"/></w:tcBorders>",
+                );
+            }
             if let Some(bg) = fill {
                 out.push_str(&format!(
                     "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{bg}\"/>"
                 ));
             }
             out.push_str("<w:vAlign w:val=\"top\"/></w:tcPr>");
-            out.push_str("<w:p><w:pPr>");
-            push_table_jc(align, out);
-            out.push_str(
-                "<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>",
+            let text_color = if is_total { Some("0F172A") } else { None };
+            render_table_cell_paragraphs(
+                cell_text,
+                align,
+                cell_sz,
+                is_total,
+                text_color,
+                ctx,
+                links,
+                out,
             );
-            out.push_str("</w:pPr>");
-            let runs = parse_inline_runs(cell_text);
-            render_runs(&runs, Some(cell_sz), false, None, out);
-            out.push_str("</w:p></w:tc>");
+            out.push_str("</w:tc>");
         }
         out.push_str("</w:tr>");
     }
 
     out.push_str("</w:tbl>");
-    // Trailing spacer paragraph after table so Word keeps spacing clean and avoids adjacent tables merging.
     out.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\"/></w:pPr></w:p>");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table_cell_paragraphs(
+    raw_cell: &str,
+    align: TableAlign,
+    cell_sz: u32,
+    force_bold: bool,
+    force_color: Option<&str>,
+    ctx: &RenderContext,
+    links: &mut HyperlinkRegistry,
+    out: &mut String,
+) {
+    // Split multi-line cells (`<br>`, `<br/>`, `<br />`, `\n`) into clean separate `<w:p>` elements
+    // and convert any manual `- ` / `• ` cell bullets into real OOXML `<w:numPr>` bullet paragraphs.
+    let segments = split_cell_lines(raw_cell);
+    for seg in segments {
+        let trimmed = seg.trim();
+        let bullet_stripped = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("• "))
+            .or_else(|| trimmed.strip_prefix("* "));
+
+        out.push_str("<w:p><w:pPr>");
+        if bullet_stripped.is_some() {
+            if ctx.available_styles.contains("ListParagraph") {
+                out.push_str("<w:pStyle w:val=\"ListParagraph\"/>");
+            }
+            out.push_str(&format!(
+                "<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"{}\"/></w:numPr>",
+                ctx.bullet_num_id
+            ));
+        }
+        out.push_str("<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>");
+        if bullet_stripped.is_some() {
+            out.push_str("<w:ind w:left=\"320\" w:hanging=\"200\"/>");
+        } else {
+            push_table_jc(align, out);
+        }
+        out.push_str("</w:pPr>");
+
+        let content = bullet_stripped.unwrap_or(trimmed);
+        let runs = parse_inline_runs(content);
+        render_runs(
+            &runs,
+            Some(cell_sz),
+            force_bold,
+            force_color,
+            &ctx.available_styles,
+            links,
+            out,
+        );
+        out.push_str("</w:p>");
+    }
+}
+
+fn split_cell_lines(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        if rest.starts_with('\n') {
+            parts.push(std::mem::take(&mut current));
+            i += 1;
+            continue;
+        }
+        if let Some(br_len) = match_html_br(rest) {
+            parts.push(std::mem::take(&mut current));
+            i += br_len;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        current.push(ch);
+        i += ch.len_utf8();
+    }
+    parts.push(current);
+    let non_empty: Vec<String> = parts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        vec![String::new()]
+    } else {
+        non_empty
+    }
 }
 
 fn push_table_jc(align: TableAlign, out: &mut String) {
@@ -1413,33 +2751,57 @@ fn compute_table_column_widths(
     let n = headers.len().max(1);
     let mut weights = vec![6usize; n];
     for (c, h) in headers.iter().enumerate() {
-        weights[c] = weights[c].max(h.chars().count().min(48));
+        weights[c] = weights[c].max(strip_inline_markdown_plain(h).chars().count().min(48));
     }
     for row in rows {
         for (c, cell) in row.iter().enumerate().take(n) {
-            weights[c] = weights[c].max(cell.chars().count().min(64));
+            let max_line = split_cell_lines(cell)
+                .into_iter()
+                .map(|l| strip_inline_markdown_plain(&l).chars().count())
+                .max()
+                .unwrap_or(0);
+            weights[c] = weights[c].max(max_line.min(64));
         }
     }
     let total_weight: usize = weights.iter().sum::<usize>().max(1);
+    let floor_col = (total_dxa / (n as u32)).min(360).max(120);
     let min_col = (total_dxa / (n as u32 * 3)).max(720).min(total_dxa / n as u32);
     let mut widths: Vec<u32> = weights
         .iter()
         .map(|&w| (((w as u64) * (total_dxa as u64)) / (total_weight as u64)) as u32)
         .map(|w| w.max(min_col))
         .collect();
-    // Normalize exact sum to total_dxa
+
     let current_sum: u32 = widths.iter().sum();
-    if current_sum != total_dxa && !widths.is_empty() {
+    if current_sum != total_dxa && !widths.is_empty() && current_sum > 0 {
         let mut adjusted = Vec::with_capacity(n);
         let mut running = 0u32;
         for (idx, &w) in widths.iter().enumerate() {
             if idx + 1 == n {
-                adjusted.push(total_dxa.saturating_sub(running).max(360));
+                adjusted.push(total_dxa.saturating_sub(running).max(floor_col));
             } else {
                 let scaled = (((w as u64) * (total_dxa as u64)) / (current_sum as u64)) as u32;
-                let clamped = scaled.max(360);
+                let max_allowed = total_dxa
+                    .saturating_sub(running)
+                    .saturating_sub(((n - idx - 1) as u32) * floor_col);
+                let clamped = scaled.max(floor_col).min(max_allowed.max(floor_col));
                 running = running.saturating_add(clamped);
                 adjusted.push(clamped);
+            }
+        }
+        // Guarantee exact sum == total_dxa by absorbing any residual delta in the widest column.
+        let adj_sum: u32 = adjusted.iter().sum();
+        if adj_sum != total_dxa
+            && let Some((widest_idx, _)) = adjusted
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &val)| val)
+        {
+            if adj_sum < total_dxa {
+                adjusted[widest_idx] += total_dxa - adj_sum;
+            } else {
+                let excess = adj_sum - total_dxa;
+                adjusted[widest_idx] = adjusted[widest_idx].saturating_sub(excess).max(120);
             }
         }
         widths = adjusted;
@@ -1457,23 +2819,42 @@ fn escape_xml_text(input: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             '\t' | '\n' | '\r' => out.push(' '),
-            c if (c as u32) < 0x20 => {} // strip illegal XML 1.0 control chars
+            c if (c as u32) < 0x20 => {}
             c => out.push(c),
         }
     }
     out
 }
 
+fn escape_xml_attr(input: &str) -> String {
+    escape_xml_text(input)
+}
+
 // ============================================================================
 // Standalone DOCX Builder
 // ============================================================================
 
+fn compute_standalone_page_geometry(options: &MarkdownToDocxOptions) -> (u32, u32, bool) {
+    let (portrait_w, portrait_h) = match options.page_size {
+        PageSize::A4 => (A4_WIDTH_DXA, A4_HEIGHT_DXA),
+        PageSize::Letter => (LETTER_WIDTH_DXA, LETTER_HEIGHT_DXA),
+    };
+    match options.orientation {
+        PageOrientation::Portrait => (portrait_w, portrait_h, false),
+        PageOrientation::Landscape => (portrait_h, portrait_w, true),
+    }
+}
+
 fn build_standalone_docx(
     blocks: &[MdBlock],
+    cleaned_chars: usize,
     options: &MarkdownToDocxOptions,
 ) -> std::result::Result<(Vec<u8>, RenderCounts), String> {
     let half_points = ((options.font_size_pt.clamp(8.0, 36.0)) * 2.0).round() as u32;
     let line_spacing_twips = ((options.line_spacing.clamp(1.0, 2.5)) * 240.0).round() as u32;
+    let (page_w_dxa, page_h_dxa, is_landscape) = compute_standalone_page_geometry(options);
+    let content_width_dxa = page_w_dxa.saturating_sub(2 * DEFAULT_MARGIN_DXA);
+    let printable_height_dxa = page_h_dxa.saturating_sub(2 * DEFAULT_MARGIN_DXA);
 
     let mut available_styles = HashSet::new();
     for s in [
@@ -1484,27 +2865,41 @@ fn build_standalone_docx(
         "Heading4",
         "Heading5",
         "Heading6",
+        "Subtitle",
         "ListParagraph",
         "Quote",
         "TableGrid",
         "Header",
         "Footer",
+        "TOCHeading",
+        "TOC1",
+        "TOC2",
+        "TOC3",
+        "Hyperlink",
     ] {
         available_styles.insert(s.to_string());
     }
 
+    let emit_toc = should_render_toc(blocks, cleaned_chars, options.toc);
+    let is_vietnamese = detect_vietnamese_content(blocks);
+
     let ctx = RenderContext {
         bullet_num_id: 1,
         ordered_num_id: 2,
-        content_width_dxa: DEFAULT_CONTENT_WIDTH_DXA,
+        content_width_dxa,
+        printable_height_dxa,
         available_styles,
         font_name: options.font_name.clone(),
         half_points,
         line_spacing_twips,
         is_standalone: true,
+        subtitle: options.subtitle.clone(),
+        emit_toc,
+        is_vietnamese,
     };
 
-    let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx);
+    let mut links = HyperlinkRegistry::new(10);
+    let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx, &mut links);
 
     let effective_header: Option<String> = options
         .header_text
@@ -1527,9 +2922,15 @@ fn build_standalone_docx(
                 _ => None,
             })
         })
+        .map(strip_inline_markdown_plain)
         .map(|s| s.chars().take(90).collect::<String>());
     let has_header = effective_header.is_some();
-    let has_footer = options.footer_page_numbers;
+    let footer_label = options
+        .footer_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_footer = options.footer_page_numbers || footer_label.is_some();
 
     let mut sect_pr = String::from("<w:sectPr>");
     if has_header {
@@ -1537,10 +2938,23 @@ fn build_standalone_docx(
     }
     if has_footer {
         sect_pr.push_str("<w:footerReference w:type=\"default\" r:id=\"rId7\"/>");
+        if has_header {
+            // Keep footer/page numbers visible on Page 1 even when `<w:titlePg/>` suppresses
+            // the redundant running header above the main title on Page 1.
+            sect_pr.push_str("<w:footerReference w:type=\"first\" r:id=\"rId7\"/>");
+        }
+    }
+    if is_landscape {
+        sect_pr.push_str(&format!(
+            "<w:pgSz w:w=\"{page_w_dxa}\" w:h=\"{page_h_dxa}\" w:orient=\"landscape\"/>"
+        ));
+    } else {
+        sect_pr.push_str(&format!(
+            "<w:pgSz w:w=\"{page_w_dxa}\" w:h=\"{page_h_dxa}\"/>"
+        ));
     }
     sect_pr.push_str(&format!(
-        "<w:pgSz w:w=\"{DEFAULT_PAGE_WIDTH_DXA}\" w:h=\"{DEFAULT_PAGE_HEIGHT_DXA}\"/>\
-        <w:pgMar w:top=\"{DEFAULT_MARGIN_DXA}\" w:right=\"{DEFAULT_MARGIN_DXA}\" w:bottom=\"{DEFAULT_MARGIN_DXA}\" w:left=\"{DEFAULT_MARGIN_DXA}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>"
+        "<w:pgMar w:top=\"{DEFAULT_MARGIN_DXA}\" w:right=\"{DEFAULT_MARGIN_DXA}\" w:bottom=\"{DEFAULT_MARGIN_DXA}\" w:left=\"{DEFAULT_MARGIN_DXA}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>"
     ));
     if has_header {
         sect_pr.push_str("<w:titlePg/>");
@@ -1606,13 +3020,25 @@ fn build_standalone_docx(
             "<Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>",
         );
     }
+    for (rid, url) in &links.ordered {
+        doc_rels.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"{REL_HYPERLINK_TYPE}\" Target=\"{}\" TargetMode=\"External\"/>",
+            escape_xml_attr(url)
+        ));
+    }
     doc_rels.push_str("</Relationships>");
 
-    let styles_xml = build_default_styles_xml(&ctx.font_name, ctx.half_points, ctx.line_spacing_twips);
+    let styles_xml =
+        build_default_styles_xml(&ctx.font_name, ctx.half_points, ctx.line_spacing_twips);
     let numbering_xml = build_default_numbering_xml(1, 2, 1, 2);
-    let settings_xml = build_default_settings_xml();
+    let settings_xml = build_default_settings_xml(counts.toc_entries > 0);
     let font_table_xml = build_default_font_table_xml(&ctx.font_name);
-    let core_xml = build_core_props_xml(options.title.as_deref().unwrap_or(""));
+    let effective_title = options
+        .title
+        .as_deref()
+        .or(effective_header.as_deref())
+        .unwrap_or("");
+    let core_xml = build_core_props_xml(effective_title);
     let app_xml = build_app_props_xml();
 
     let mut cursor = std::io::Cursor::new(Vec::new());
@@ -1620,14 +3046,39 @@ fn build_standalone_docx(
         let mut zip = ZipWriter::new(&mut cursor);
         let zopts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        write_zip_entry(&mut zip, "[Content_Types].xml", content_types.as_bytes(), zopts)?;
+        write_zip_entry(
+            &mut zip,
+            "[Content_Types].xml",
+            content_types.as_bytes(),
+            zopts,
+        )?;
         write_zip_entry(&mut zip, "_rels/.rels", root_rels.as_bytes(), zopts)?;
         write_zip_entry(&mut zip, "word/document.xml", document_xml.as_bytes(), zopts)?;
-        write_zip_entry(&mut zip, "word/_rels/document.xml.rels", doc_rels.as_bytes(), zopts)?;
+        write_zip_entry(
+            &mut zip,
+            "word/_rels/document.xml.rels",
+            doc_rels.as_bytes(),
+            zopts,
+        )?;
         write_zip_entry(&mut zip, "word/styles.xml", styles_xml.as_bytes(), zopts)?;
-        write_zip_entry(&mut zip, "word/numbering.xml", numbering_xml.as_bytes(), zopts)?;
-        write_zip_entry(&mut zip, "word/settings.xml", settings_xml.as_bytes(), zopts)?;
-        write_zip_entry(&mut zip, "word/fontTable.xml", font_table_xml.as_bytes(), zopts)?;
+        write_zip_entry(
+            &mut zip,
+            "word/numbering.xml",
+            numbering_xml.as_bytes(),
+            zopts,
+        )?;
+        write_zip_entry(
+            &mut zip,
+            "word/settings.xml",
+            settings_xml.as_bytes(),
+            zopts,
+        )?;
+        write_zip_entry(
+            &mut zip,
+            "word/fontTable.xml",
+            font_table_xml.as_bytes(),
+            zopts,
+        )?;
         write_zip_entry(&mut zip, "docProps/core.xml", core_xml.as_bytes(), zopts)?;
         write_zip_entry(&mut zip, "docProps/app.xml", app_xml.as_bytes(), zopts)?;
 
@@ -1636,7 +3087,12 @@ fn build_standalone_docx(
             write_zip_entry(&mut zip, "word/header1.xml", hdr_xml.as_bytes(), zopts)?;
         }
         if has_footer {
-            let ftr_xml = build_footer_xml();
+            let ftr_xml = build_footer_xml(
+                footer_label,
+                options.footer_page_numbers,
+                content_width_dxa,
+                is_vietnamese,
+            );
             write_zip_entry(&mut zip, "word/footer1.xml", ftr_xml.as_bytes(), zopts)?;
         }
 
@@ -1648,26 +3104,23 @@ fn build_standalone_docx(
 }
 
 // ============================================================================
-// Template-Styled DOCX Builder (Template Used Strictly as Styling)
+// Template-Styled DOCX Builder
 // ============================================================================
 
 fn build_docx_from_template(
     blocks: &[MdBlock],
+    cleaned_chars: usize,
     template_path: &Path,
     options: &MarkdownToDocxOptions,
-) -> std::result::Result<(Vec<u8>, RenderCounts), String> {
+) -> std::result::Result<(Vec<u8>, RenderCounts, usize), String> {
     if !template_path.is_file() {
         return Err(format!(
             "template file not found: `{}`",
             template_path.display()
         ));
     }
-    let file = File::open(template_path).map_err(|e| {
-        format!(
-            "failed to open template `{}`: {e}",
-            template_path.display()
-        )
-    })?;
+    let file = File::open(template_path)
+        .map_err(|e| format!("failed to open template `{}`: {e}", template_path.display()))?;
     let mut archive = ZipArchive::new(file).map_err(|e| {
         format!(
             "template `{}` is not a valid .docx/.dotx ZIP archive: {e}",
@@ -1675,7 +3128,6 @@ fn build_docx_from_template(
         )
     })?;
 
-    // Read all non-directory entries from the template archive.
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -1703,26 +3155,24 @@ fn build_docx_from_template(
             )
         })?;
 
-    // Inspect template styles.xml to discover valid style IDs so we never dangle REF-STYLE.
     let available_styles = entries
         .iter()
         .find(|(n, _)| n == "word/styles.xml")
         .map(|(_, b)| extract_style_ids(&String::from_utf8_lossy(b)))
         .unwrap_or_default();
 
-    // Extract template `<w:document ...>` opening tag and `<w:sectPr>...</w:sectPr>` page setup.
     let doc_open_tag = extract_document_open_tag(&doc_xml_raw);
     let sect_pr = extract_body_sect_pr(&doc_xml_raw).unwrap_or_else(|| {
         format!(
-            "<w:sectPr><w:pgSz w:w=\"{DEFAULT_PAGE_WIDTH_DXA}\" w:h=\"{DEFAULT_PAGE_HEIGHT_DXA}\"/><w:pgMar w:top=\"{DEFAULT_MARGIN_DXA}\" w:right=\"{DEFAULT_MARGIN_DXA}\" w:bottom=\"{DEFAULT_MARGIN_DXA}\" w:left=\"{DEFAULT_MARGIN_DXA}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>"
+            "<w:sectPr><w:pgSz w:w=\"{A4_WIDTH_DXA}\" w:h=\"{A4_HEIGHT_DXA}\"/><w:pgMar w:top=\"{DEFAULT_MARGIN_DXA}\" w:right=\"{DEFAULT_MARGIN_DXA}\" w:bottom=\"{DEFAULT_MARGIN_DXA}\" w:left=\"{DEFAULT_MARGIN_DXA}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>"
         )
     });
     let content_width_dxa = compute_content_width_from_sect_pr(&sect_pr);
+    let printable_height_dxa = compute_printable_height_from_sect_pr(&sect_pr);
 
-    // Prepare numbering.xml (preserve existing template numbering and append non-colliding list defs,
-    // or inject a fresh numbering.xml + relationship + content type if template lacks one).
     let (bullet_num_id, ordered_num_id, updated_numbering, injected_new_numbering) =
-        if let Some((_, existing_num_bytes)) = entries.iter().find(|(n, _)| n == "word/numbering.xml")
+        if let Some((_, existing_num_bytes)) =
+            entries.iter().find(|(n, _)| n == "word/numbering.xml")
         {
             let existing_xml = String::from_utf8_lossy(existing_num_bytes);
             let (b_id, o_id, merged_xml) = append_numbering_definitions(&existing_xml);
@@ -1732,28 +3182,44 @@ fn build_docx_from_template(
             (1, 2, fresh, true)
         };
 
+    let existing_rels_raw = entries
+        .iter()
+        .find(|(n, _)| n == "word/_rels/document.xml.rels")
+        .map(|(_, b)| String::from_utf8_lossy(b).to_string())
+        .unwrap_or_default();
+    let start_rid = next_unused_rid(&existing_rels_raw).saturating_add(4).max(12);
+
     let half_points = ((options.font_size_pt.clamp(8.0, 36.0)) * 2.0).round() as u32;
     let line_spacing_twips = ((options.line_spacing.clamp(1.0, 2.5)) * 240.0).round() as u32;
+    let emit_toc = should_render_toc(blocks, cleaned_chars, options.toc);
+    let is_vietnamese = detect_vietnamese_content(blocks);
 
     let ctx = RenderContext {
         bullet_num_id,
         ordered_num_id,
         content_width_dxa,
+        printable_height_dxa,
         available_styles,
         font_name: options.font_name.clone(),
         half_points,
         line_spacing_twips,
         is_standalone: false,
+        subtitle: options.subtitle.clone(),
+        emit_toc,
+        is_vietnamese,
     };
 
-    let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx);
+    let mut links = HyperlinkRegistry::new(start_rid);
+    let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx, &mut links);
 
     let new_document_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         {doc_open_tag}<w:body>{body_xml}{sect_pr}</w:body></w:document>"
     );
 
-    // Build final ZIP preserving all template styling assets and replacing only document body.
+    let placeholder_pairs = expand_placeholder_pairs(&options.placeholders);
+    let mut tpl_replacements = 0usize;
+
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
@@ -1770,11 +3236,12 @@ fn build_docx_from_template(
                 wrote_numbering = true;
             } else if name == "word/_rels/document.xml.rels" {
                 let rels_str = String::from_utf8_lossy(&bytes);
-                let final_rels = if injected_new_numbering {
+                let mut final_rels = if injected_new_numbering {
                     ensure_numbering_relationship(&rels_str)
                 } else {
                     rels_str.to_string()
                 };
+                final_rels = append_hyperlink_relationships(&final_rels, &links.ordered);
                 write_zip_entry(&mut zip, &name, final_rels.as_bytes(), zopts)?;
                 wrote_doc_rels = true;
             } else if name == "[Content_Types].xml" {
@@ -1785,6 +3252,21 @@ fn build_docx_from_template(
                 }
                 write_zip_entry(&mut zip, &name, final_ct.as_bytes(), zopts)?;
                 wrote_content_types = true;
+            } else if is_replaceable_story_part(&name) {
+                let raw_story = String::from_utf8_lossy(&bytes);
+                let final_story = if placeholder_pairs.is_empty() {
+                    raw_story.to_string()
+                } else {
+                    let (rep_xml, cnt) =
+                        coalesce_and_replace_story_xml(&raw_story, &placeholder_pairs);
+                    tpl_replacements += cnt;
+                    rep_xml
+                };
+                let plain = extract_story_plain_text(&final_story);
+                if !plain.trim().is_empty() {
+                    validate_no_unresolved_placeholders(&plain, false)?;
+                }
+                write_zip_entry(&mut zip, &name, final_story.as_bytes(), zopts)?;
             } else {
                 write_zip_entry(&mut zip, &name, &bytes, zopts)?;
             }
@@ -1799,13 +3281,19 @@ fn build_docx_from_template(
             )?;
         }
         if !wrote_doc_rels {
-            let rels = format!(
+            let base_rels = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
                 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
                 <Relationship Id=\"rId1\" Type=\"{REL_NUMBERING_TYPE}\" Target=\"numbering.xml\"/>\
                 </Relationships>"
             );
-            write_zip_entry(&mut zip, "word/_rels/document.xml.rels", rels.as_bytes(), zopts)?;
+            let final_rels = append_hyperlink_relationships(&base_rels, &links.ordered);
+            write_zip_entry(
+                &mut zip,
+                "word/_rels/document.xml.rels",
+                final_rels.as_bytes(),
+                zopts,
+            )?;
         }
         if !wrote_content_types {
             let ct = format!(
@@ -1824,7 +3312,7 @@ fn build_docx_from_template(
             .map_err(|e| format!("failed to finalize template-styled docx zip: {e}"))?;
     }
 
-    Ok((cursor.into_inner(), counts))
+    Ok((cursor.into_inner(), counts, tpl_replacements))
 }
 
 fn write_zip_entry<W: Write + std::io::Seek>(
@@ -1874,7 +3362,6 @@ fn extract_body_sect_pr(doc_xml: &str) -> Option<String> {
     let before_body_end = &doc_xml[..body_end];
     let sect_start = before_body_end.rfind("<w:sectPr")?;
     let slice = &before_body_end[sect_start..];
-    // Handle self-closing `<w:sectPr .../>` or paired `<w:sectPr ...>...</w:sectPr>`
     if let Some(close_rel) = slice.find("</w:sectPr>") {
         Some(slice[..close_rel + "</w:sectPr>".len()].to_string())
     } else if let Some(gt_rel) = slice.find("/>") {
@@ -1885,14 +3372,27 @@ fn extract_body_sect_pr(doc_xml: &str) -> Option<String> {
 }
 
 fn compute_content_width_from_sect_pr(sect_pr: &str) -> u32 {
-    let page_w = extract_xml_attr_u32(sect_pr, "<w:pgSz", "w:w").unwrap_or(DEFAULT_PAGE_WIDTH_DXA);
+    let page_w = extract_xml_attr_u32(sect_pr, "<w:pgSz", "w:w").unwrap_or(A4_WIDTH_DXA);
     let left = extract_xml_attr_u32(sect_pr, "<w:pgMar", "w:left").unwrap_or(DEFAULT_MARGIN_DXA);
     let right = extract_xml_attr_u32(sect_pr, "<w:pgMar", "w:right").unwrap_or(DEFAULT_MARGIN_DXA);
     let usable = page_w.saturating_sub(left.saturating_add(right));
-    if usable >= 3_600 && usable <= 20_000 {
+    if (3_600..=20_000).contains(&usable) {
         usable
     } else {
         DEFAULT_CONTENT_WIDTH_DXA
+    }
+}
+
+fn compute_printable_height_from_sect_pr(sect_pr: &str) -> u32 {
+    let page_h = extract_xml_attr_u32(sect_pr, "<w:pgSz", "w:h").unwrap_or(A4_HEIGHT_DXA);
+    let top = extract_xml_attr_u32(sect_pr, "<w:pgMar", "w:top").unwrap_or(DEFAULT_MARGIN_DXA);
+    let bottom =
+        extract_xml_attr_u32(sect_pr, "<w:pgMar", "w:bottom").unwrap_or(DEFAULT_MARGIN_DXA);
+    let usable = page_h.saturating_sub(top.saturating_add(bottom));
+    if (5_000..=24_000).contains(&usable) {
+        usable
+    } else {
+        A4_HEIGHT_DXA - 2 * DEFAULT_MARGIN_DXA
     }
 }
 
@@ -1935,7 +3435,6 @@ fn append_numbering_definitions(existing_xml: &str) -> (u32, u32, String) {
     let abs_xml = build_abstract_num_fragments(bullet_abs, ordered_abs);
     let num_xml = build_num_fragments(bullet_num, bullet_abs, ordered_num, ordered_abs);
 
-    // Maintain strict WordprocessingML order: `<w:abstractNum>*` BEFORE `<w:num>*`.
     let with_abs = if let Some(first_num) = existing_xml.find("<w:num ") {
         format!(
             "{}{}{}",
@@ -1951,11 +3450,7 @@ fn append_numbering_definitions(existing_xml: &str) -> (u32, u32, String) {
             &existing_xml[close_pos..]
         )
     } else {
-        return (
-            1,
-            2,
-            build_default_numbering_xml(1, 2, 1, 2),
-        );
+        return (1, 2, build_default_numbering_xml(1, 2, 1, 2));
     };
 
     let merged = if let Some(close_pos) = with_abs.rfind("</w:numbering>") {
@@ -1992,6 +3487,28 @@ fn ensure_numbering_relationship(rels_xml: &str) -> String {
     }
 }
 
+fn append_hyperlink_relationships(rels_xml: &str, hyperlinks: &[(String, String)]) -> String {
+    if hyperlinks.is_empty() {
+        return rels_xml.to_string();
+    }
+    let Some(close_pos) = rels_xml.rfind("</Relationships>") else {
+        return rels_xml.to_string();
+    };
+    let mut tags = String::new();
+    for (rid, url) in hyperlinks {
+        tags.push_str(&format!(
+            "<Relationship Id=\"{rid}\" Type=\"{REL_HYPERLINK_TYPE}\" Target=\"{}\" TargetMode=\"External\"/>",
+            escape_xml_attr(url)
+        ));
+    }
+    format!(
+        "{}{}{}",
+        &rels_xml[..close_pos],
+        tags,
+        &rels_xml[close_pos..]
+    )
+}
+
 fn next_unused_rid(rels_xml: &str) -> u32 {
     let pat = "Id=\"rId";
     let mut max_id = 0u32;
@@ -2014,9 +3531,8 @@ fn ensure_numbering_content_type(ct_xml: &str) -> String {
     if ct_xml.contains("/word/numbering.xml") {
         return ct_xml.to_string();
     }
-    let override_tag = format!(
-        "<Override PartName=\"/word/numbering.xml\" ContentType=\"{CT_NUMBERING}\"/>"
-    );
+    let override_tag =
+        format!("<Override PartName=\"/word/numbering.xml\" ContentType=\"{CT_NUMBERING}\"/>");
     if let Some(close_pos) = ct_xml.rfind("</Types>") {
         format!(
             "{}{}{}",
@@ -2035,19 +3551,24 @@ fn ensure_numbering_content_type(ct_xml: &str) -> String {
 
 fn build_default_styles_xml(font_name: &str, half_points: u32, line_spacing_twips: u32) -> String {
     let font = escape_xml_text(font_name);
+    let rfonts = format!(
+        "<w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:cs=\"{font}\" w:eastAsia=\"{font}\"/>"
+    );
     let h1_sz = (half_points + 10).max(32);
     let h2_sz = (half_points + 6).max(28);
     let h3_sz = (half_points + 2).max(26);
     let h4_sz = half_points.max(24);
     let h5_sz = half_points.max(22);
     let h6_sz = half_points.max(22);
+    let sub_sz = half_points.saturating_sub(2).max(22);
+    let toc_sz = half_points.saturating_sub(2).max(22);
 
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <w:styles xmlns:w=\"{W_NS}\">\
         <w:docDefaults>\
           <w:rPrDefault><w:rPr>\
-            <w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:cs=\"{font}\" w:eastAsia=\"{font}\"/>\
+            {rfonts}\
             <w:sz w:val=\"{half_points}\"/><w:szCs w:val=\"{half_points}\"/>\
             <w:lang w:val=\"vi-VN\" w:eastAsia=\"vi-VN\" w:bidi=\"ar-SA\"/>\
           </w:rPr></w:rPrDefault>\
@@ -2061,32 +3582,37 @@ fn build_default_styles_xml(font_name: &str, half_points: u32, line_spacing_twip
         <w:style w:type=\"paragraph\" w:styleId=\"Heading1\">\
           <w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
           <w:pPr><w:keepNext/><w:spacing w:before=\"280\" w:after=\"140\"/><w:outlineLvl w:val=\"0\"/></w:pPr>\
-          <w:rPr><w:b/><w:bCs/><w:color w:val=\"1F3864\"/><w:sz w:val=\"{h1_sz}\"/><w:szCs w:val=\"{h1_sz}\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:color w:val=\"1F3864\"/><w:sz w:val=\"{h1_sz}\"/><w:szCs w:val=\"{h1_sz}\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Heading2\">\
           <w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
           <w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"100\"/><w:outlineLvl w:val=\"1\"/></w:pPr>\
-          <w:rPr><w:b/><w:bCs/><w:color w:val=\"2F5496\"/><w:sz w:val=\"{h2_sz}\"/><w:szCs w:val=\"{h2_sz}\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:color w:val=\"2F5496\"/><w:sz w:val=\"{h2_sz}\"/><w:szCs w:val=\"{h2_sz}\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Heading3\">\
           <w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
           <w:pPr><w:keepNext/><w:spacing w:before=\"180\" w:after=\"80\"/><w:outlineLvl w:val=\"2\"/></w:pPr>\
-          <w:rPr><w:b/><w:bCs/><w:color w:val=\"1F4E79\"/><w:sz w:val=\"{h3_sz}\"/><w:szCs w:val=\"{h3_sz}\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:color w:val=\"1F4E79\"/><w:sz w:val=\"{h3_sz}\"/><w:szCs w:val=\"{h3_sz}\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Heading4\">\
           <w:name w:val=\"heading 4\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
           <w:pPr><w:keepNext/><w:spacing w:before=\"140\" w:after=\"60\"/><w:outlineLvl w:val=\"3\"/></w:pPr>\
-          <w:rPr><w:b/><w:bCs/><w:color w:val=\"2F5496\"/><w:sz w:val=\"{h4_sz}\"/><w:szCs w:val=\"{h4_sz}\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:color w:val=\"2F5496\"/><w:sz w:val=\"{h4_sz}\"/><w:szCs w:val=\"{h4_sz}\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Heading5\">\
           <w:name w:val=\"heading 5\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
           <w:pPr><w:keepNext/><w:spacing w:before=\"120\" w:after=\"60\"/><w:outlineLvl w:val=\"4\"/></w:pPr>\
-          <w:rPr><w:b/><w:bCs/><w:sz w:val=\"{h5_sz}\"/><w:szCs w:val=\"{h5_sz}\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:sz w:val=\"{h5_sz}\"/><w:szCs w:val=\"{h5_sz}\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Heading6\">\
           <w:name w:val=\"heading 6\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
           <w:pPr><w:keepNext/><w:spacing w:before=\"120\" w:after=\"60\"/><w:outlineLvl w:val=\"5\"/></w:pPr>\
-          <w:rPr><w:b/><w:bCs/><w:i/><w:sz w:val=\"{h6_sz}\"/><w:szCs w:val=\"{h6_sz}\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:i/><w:sz w:val=\"{h6_sz}\"/><w:szCs w:val=\"{h6_sz}\"/></w:rPr>\
+        </w:style>\
+        <w:style w:type=\"paragraph\" w:styleId=\"Subtitle\">\
+          <w:name w:val=\"Subtitle\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
+          <w:pPr><w:keepNext/><w:spacing w:before=\"0\" w:after=\"180\"/></w:pPr>\
+          <w:rPr>{rfonts}<w:i/><w:color w:val=\"475569\"/><w:sz w:val=\"{sub_sz}\"/><w:szCs w:val=\"{sub_sz}\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"ListParagraph\">\
           <w:name w:val=\"List Paragraph\"/><w:basedOn w:val=\"Normal\"/><w:qFormat/>\
@@ -2094,15 +3620,39 @@ fn build_default_styles_xml(font_name: &str, half_points: u32, line_spacing_twip
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Quote\">\
           <w:name w:val=\"Quote\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
-          <w:rPr><w:i/><w:color w:val=\"334155\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:i/><w:color w:val=\"334155\"/></w:rPr>\
+        </w:style>\
+        <w:style w:type=\"paragraph\" w:styleId=\"TOCHeading\">\
+          <w:name w:val=\"TOC Heading\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>\
+          <w:pPr><w:keepNext/><w:spacing w:before=\"200\" w:after=\"120\"/></w:pPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:color w:val=\"1F3864\"/><w:sz w:val=\"{h2_sz}\"/><w:szCs w:val=\"{h2_sz}\"/></w:rPr>\
+        </w:style>\
+        <w:style w:type=\"paragraph\" w:styleId=\"TOC1\">\
+          <w:name w:val=\"toc 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>\
+          <w:pPr><w:spacing w:before=\"80\" w:after=\"40\"/></w:pPr>\
+          <w:rPr>{rfonts}<w:b/><w:bCs/><w:sz w:val=\"{toc_sz}\"/><w:szCs w:val=\"{toc_sz}\"/></w:rPr>\
+        </w:style>\
+        <w:style w:type=\"paragraph\" w:styleId=\"TOC2\">\
+          <w:name w:val=\"toc 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>\
+          <w:pPr><w:spacing w:before=\"20\" w:after=\"40\"/><w:ind w:left=\"320\"/></w:pPr>\
+          <w:rPr>{rfonts}<w:sz w:val=\"{toc_sz}\"/><w:szCs w:val=\"{toc_sz}\"/></w:rPr>\
+        </w:style>\
+        <w:style w:type=\"paragraph\" w:styleId=\"TOC3\">\
+          <w:name w:val=\"toc 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>\
+          <w:pPr><w:spacing w:before=\"20\" w:after=\"40\"/><w:ind w:left=\"640\"/></w:pPr>\
+          <w:rPr>{rfonts}<w:sz w:val=\"{toc_sz}\"/><w:szCs w:val=\"{toc_sz}\"/></w:rPr>\
+        </w:style>\
+        <w:style w:type=\"character\" w:styleId=\"Hyperlink\">\
+          <w:name w:val=\"Hyperlink\"/>\
+          <w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Header\">\
           <w:name w:val=\"header\"/><w:basedOn w:val=\"Normal\"/>\
-          <w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"64748B\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:color w:val=\"64748B\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"paragraph\" w:styleId=\"Footer\">\
           <w:name w:val=\"footer\"/><w:basedOn w:val=\"Normal\"/>\
-          <w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"64748B\"/></w:rPr>\
+          <w:rPr>{rfonts}<w:color w:val=\"64748B\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>\
         </w:style>\
         <w:style w:type=\"table\" w:styleId=\"TableGrid\">\
           <w:name w:val=\"Table Grid\"/>\
@@ -2124,7 +3674,6 @@ fn build_default_styles_xml(font_name: &str, half_points: u32, line_spacing_twip
 fn build_abstract_num_fragments(bullet_abs: u32, ordered_abs: u32) -> String {
     let mut out = String::new();
 
-    // Unordered bullets (levels 0..8)
     out.push_str(&format!(
         "<w:abstractNum w:abstractNumId=\"{bullet_abs}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>"
     ));
@@ -2143,7 +3692,6 @@ fn build_abstract_num_fragments(bullet_abs: u32, ordered_abs: u32) -> String {
     }
     out.push_str("</w:abstractNum>");
 
-    // Ordered decimal list (levels 0..8)
     out.push_str(&format!(
         "<w:abstractNum w:abstractNumId=\"{ordered_abs}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>"
     ));
@@ -2195,12 +3743,18 @@ fn build_default_numbering_xml(
     )
 }
 
-fn build_default_settings_xml() -> String {
+fn build_default_settings_xml(has_toc: bool) -> String {
+    let update_fields = if has_toc {
+        "<w:updateFields w:val=\"true\"/>"
+    } else {
+        ""
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <w:settings xmlns:w=\"{W_NS}\">\
           <w:zoom w:percent=\"100\"/>\
           <w:defaultTabStop w:val=\"720\"/>\
+          {update_fields}\
           <w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat>\
         </w:settings>"
     )
@@ -2222,29 +3776,71 @@ fn build_header_xml(header_text: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <w:hdr xmlns:w=\"{W_NS}\">\
-          <w:p><w:pPr><w:pStyle w:val=\"Header\"/><w:jc w:val=\"center\"/>\
+          <w:p><w:pPr><w:pStyle w:val=\"Header\"/>\
             <w:pBdr><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"4\" w:color=\"CBD5E1\"/></w:pBdr>\
+            <w:jc w:val=\"center\"/>\
           </w:pPr>\
-          <w:r><w:rPr><w:b/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"475569\"/></w:rPr>\
+          <w:r><w:rPr><w:b/><w:color w:val=\"475569\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>\
             <w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>\
         </w:hdr>"
     )
 }
 
-fn build_footer_xml() -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-        <w:ftr xmlns:w=\"{W_NS}\">\
-          <w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:jc w:val=\"right\"/>\
-            <w:pBdr><w:top w:val=\"single\" w:sz=\"4\" w:space=\"4\" w:color=\"CBD5E1\"/></w:pBdr>\
-          </w:pPr>\
-            <w:r><w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"64748B\"/></w:rPr><w:t xml:space=\"preserve\">Trang </w:t></w:r>\
-            <w:fldSimple w:instr=\" PAGE \"><w:r><w:t>1</w:t></w:r></w:fldSimple>\
-            <w:r><w:rPr><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:color w:val=\"64748B\"/></w:rPr><w:t xml:space=\"preserve\"> / </w:t></w:r>\
-            <w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:t>1</w:t></w:r></w:fldSimple>\
-          </w:p>\
-        </w:ftr>"
-    )
+fn build_footer_xml(
+    footer_text: Option<&str>,
+    include_page_numbers: bool,
+    content_width_dxa: u32,
+    is_vietnamese: bool,
+) -> String {
+    let page_prefix = if is_vietnamese { "Trang " } else { "Page " };
+    let rpr = "<w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>";
+    let page_fields = if include_page_numbers {
+        format!(
+            "<w:r>{rpr}<w:t xml:space=\"preserve\">{page_prefix}</w:t></w:r>\
+            <w:fldSimple w:instr=\" PAGE \"><w:r>{rpr}<w:t>1</w:t></w:r></w:fldSimple>\
+            <w:r>{rpr}<w:t xml:space=\"preserve\"> / </w:t></w:r>\
+            <w:fldSimple w:instr=\" NUMPAGES \"><w:r>{rpr}<w:t>1</w:t></w:r></w:fldSimple>"
+        )
+    } else {
+        String::new()
+    };
+
+    if let Some(label) = footer_text {
+        let escaped_label = escape_xml_text(label);
+        let tab_stop = format!(
+            "<w:tabs><w:tab w:val=\"right\" w:pos=\"{content_width_dxa}\"/></w:tabs>"
+        );
+        let tab_run = if include_page_numbers {
+            format!("<w:r>{rpr}<w:tab/></w:r>")
+        } else {
+            String::new()
+        };
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+            <w:ftr xmlns:w=\"{W_NS}\">\
+              <w:p><w:pPr><w:pStyle w:val=\"Footer\"/>\
+                <w:pBdr><w:top w:val=\"single\" w:sz=\"4\" w:space=\"4\" w:color=\"CBD5E1\"/></w:pBdr>\
+                {tab_stop}\
+              </w:pPr>\
+                <w:r>{rpr}<w:t xml:space=\"preserve\">{escaped_label}</w:t></w:r>\
+                {tab_run}\
+                {page_fields}\
+              </w:p>\
+            </w:ftr>"
+        )
+    } else {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+            <w:ftr xmlns:w=\"{W_NS}\">\
+              <w:p><w:pPr><w:pStyle w:val=\"Footer\"/>\
+                <w:pBdr><w:top w:val=\"single\" w:sz=\"4\" w:space=\"4\" w:color=\"CBD5E1\"/></w:pBdr>\
+                <w:jc w:val=\"right\"/>\
+              </w:pPr>\
+                {page_fields}\
+              </w:p>\
+            </w:ftr>"
+        )
+    }
 }
 
 fn build_core_props_xml(title: &str) -> String {
@@ -2289,7 +3885,9 @@ mod tests {
         assert!(runs.iter().any(|r| r.bold && r.italic && r.text == "both styles"));
         assert!(runs.iter().any(|r| r.code && r.text == "inline_code"));
         assert!(runs.iter().any(|r| !r.italic && r.text.contains("my_var_name")));
-        assert!(runs.iter().any(|r| r.is_link && r.text == "CafeF"));
+        assert!(runs.iter().any(|r| {
+            r.link_url.as_deref() == Some("https://cafef.vn") && r.text == "CafeF"
+        }));
     }
 
     #[test]
@@ -2345,8 +3943,8 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
         assert_eq!(report.list_items, 5);
         assert_eq!(report.code_blocks, 1);
         assert_eq!(report.blockquotes, 1);
+        assert_eq!(report.hyperlinks, 1);
 
-        // Validate OOXML package integrity via doc__ooxml_validate
         let val_raw = execute_doc_tool(
             "doc__ooxml_validate",
             &json!({ "path": out_docx, "check_redlining": false }),
@@ -2358,7 +3956,6 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
         assert_eq!(val["errors"].as_array().unwrap().len(), 0);
         assert_eq!(val["warnings"].as_array().unwrap().len(), 0);
 
-        // Extract plain text via doc__extract_text and assert all sections exist
         let ext_raw = execute_doc_tool(
             "doc__extract_text",
             &json!({ "path": out_docx, "max_chars": 32_000 }),
@@ -2384,7 +3981,6 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
             );
         }
 
-        // Inspect word/document.xml directly for Heading styles, lists, tables, bold, italic
         let mut archive = ZipArchive::new(File::open(&out_docx).unwrap()).unwrap();
         let mut doc_xml = String::new();
         archive
@@ -2400,6 +3996,8 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
         assert!(doc_xml.contains("w:color=\"BFDBFE\""));
         assert!(doc_xml.contains("<w:jc w:val=\"both\"/>"));
         assert!(doc_xml.contains("<w:titlePg/>"));
+        assert!(doc_xml.contains("w:footerReference w:type=\"first\""));
+        assert!(doc_xml.contains("<w:hyperlink r:id=\"rId10\""));
         assert!(doc_xml.contains("<w:numPr>"));
         assert!(doc_xml.contains("<w:tbl>"));
         assert!(doc_xml.contains("<w:b/>"));
@@ -2438,7 +4036,6 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
             .unwrap();
         assert!(doc_xml.contains("<w:titlePg/>"));
 
-        // Template mode must NOT inject standalone heading border/color overrides or justify body.
         let from_tpl_path = tmp.path().join("from_tpl.docx");
         convert_markdown_to_docx(
             md,
@@ -2465,14 +4062,14 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
         let tmp = TempDir::new().unwrap();
         let tpl_path = tmp.path().join("corp_template.docx");
 
-        // Build a template .docx with custom style marker, custom header/footer, and placeholder body text.
         let tpl_opts = MarkdownToDocxOptions {
             header_text: Some("CUSTOM TEMPLATE HEADER STYLING".to_string()),
             footer_page_numbers: true,
             font_name: "Georgia".to_string(),
             ..Default::default()
         };
-        let placeholder_md = "# TEMPLATE PLACEHOLDER SKELETON\n\nDO NOT KEEP THIS SKELETON TEXT.\n";
+        let placeholder_md =
+            "# TEMPLATE PLACEHOLDER SKELETON\n\nDO NOT KEEP THIS SKELETON TEXT.\n";
         convert_markdown_to_docx(placeholder_md, &tpl_path, &tpl_opts).unwrap();
 
         let real_md = "# Báo cáo thực tế\n\n## Phân tích chi tiết\n\nNội dung **quan trọng** và *đầy đủ*.\n\n- Mục 1\n- Mục 2\n";
@@ -2488,7 +4085,6 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
         .unwrap();
         assert!(report.used_template);
 
-        // Validate OOXML structure
         let val_raw = execute_doc_tool(
             "doc__ooxml_validate",
             &json!({ "path": out_path, "check_redlining": false }),
@@ -2518,12 +4114,9 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
             .read_to_string(&mut header_xml)
             .unwrap();
 
-        // Template styling preserved
         assert!(styles_xml.contains("Georgia"));
         assert!(header_xml.contains("CUSTOM TEMPLATE HEADER STYLING"));
         assert!(doc_xml.contains("<w:headerReference"));
-
-        // Template placeholder body completely replaced by real Markdown content
         assert!(!doc_xml.contains("TEMPLATE PLACEHOLDER SKELETON"));
         assert!(!doc_xml.contains("DO NOT KEEP THIS SKELETON TEXT"));
         assert!(doc_xml.contains("Báo cáo thực tế"));

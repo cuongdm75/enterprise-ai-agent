@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod hybrid_dispatch;
 pub mod image_tools;
 pub mod loop_detector;
+pub mod docx_template;
 pub mod md_to_docx;
 pub mod policy;
 pub mod research_tools;

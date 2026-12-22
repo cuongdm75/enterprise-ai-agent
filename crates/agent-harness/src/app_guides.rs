@@ -72,7 +72,7 @@ pub fn build_ecosystem_overview(configured_servers: &[String]) -> String {
     }
 
     let catalog = [
-        ("word", "WordCraft (`word__*`)", "Create/edit/export `.docx`/`.pdf`/`.md` (`word__new_document` + `word__batch`/`word__type_text` + `word__save_document`; QA: `doc__ooxml_validate`, `doc__ooxml_read_part`)."),
+        ("word", "WordCraft (`word__*`)", "Build `.docx` in 1 step via `doc__markdown_to_docx` (styles/TOC/tables/template placeholders), then open/polish/redline/export PDF via `word__open_document` + `word__batch` + `word__save_document` (QA: `doc__ooxml_validate`, `doc__extract_text`, `doc__ooxml_read_part`)."),
         ("grid", "GridCraft (`grid__*`)", "Spreadsheets (A1, `=` formulas) to `.xlsx`/`.csv` (`grid__write_range`, `grid__execute_command`; QA: `doc__xlsx_audit`, `doc__ooxml_validate`)."),
         ("deck", "DeckCraft (`deck__*`)", "Presentations (960x540 pt, y-down) to `.pptx` (`deck__new_presentation`, `deck__add_slide`, `deck__run_command`/`deck__batch`, `deck__save_presentation`; QA: `doc__pptx_inventory`, `doc__ooxml_validate`)."),
         ("pdf", "PdfCraft (`pdf__*`)", "Inspect, OCR, redact, sign, split/combine, `doc_extract_vectors`, `doc_export_dxf` (`pdf__tool_search`+`pdf__tool_call` or `pdf__command_run`; QA: `doc__pdf_check_bboxes`)."),
@@ -145,16 +145,14 @@ fn playbook_for_server(server: &str, compact_pdf: bool) -> Option<String> {
     let text = match server {
         "word" => concat!(
             "### WordCraft (`word__*`) & Markdown-to-DOCX (`doc__markdown_to_docx`)\n",
-            "- **Preferred 1-step path for full `.docx` reports**: Write/read Markdown and call `doc__markdown_to_docx {markdown_path (or markdown), output_path:\"<workspace>/out.docx\", template_path?, header_text?, footer_page_numbers?:true}` to export all headings, lists, pipe tables, and bold/italic cleanly in one step (using optional `template_path` strictly for styling).\n",
-            "- **Interactive WordCraft (`doc` param & 2-4 step path)**: `word__new_document {template?}` returns integer `id`. `doc` (integer `id`, NEVER a path) is optional on `type_text`/`batch`/`execute`/`save_document`/`inspect_document`. Simple `.docx` takes **2-4 steps**: `word__new_document` -> ONE `word__batch` (or `word__type_text {text, paragraphs:true}`) -> `word__save_document {path:\"<workspace>/out.docx\"}`.\n",
-            "- **NEVER call `word__list_commands` more than once**: Common commands below; call `word__list_commands {query}` at most **1 time** only for unlisted commands (e.g. redlining/comments).\n",
-            "- **Cheat-Sheet (`word__execute {command, params?, doc?}` / `word__batch {commands:[{command, params?}], doc?, keepGoing?}`)**:\n",
-            "  - Page: `layout.size {\"name\":\"A4\"|\"Letter\"}`, `layout.margins {\"preset\":\"normal\"|\"narrow\"|\"moderate\"|\"wide\"}`.\n",
-            "  - Char: `format.font {\"name\":\"Times New Roman\"}`, `format.size {\"size\":13}`, `format.bold {\"value\":bool}`, `format.italic {\"value\":bool}`.\n",
-            "  - Para: `para.alignCenter {}` (`para.alignLeft`/`para.alignRight`/`para.align`), `para.lineSpacing {\"value\":1.15}`, `para.spacing {\"before\"?:pt,\"after\"?:pt}`, `para.style {\"style\":\"Heading 1\"}`.\n",
-            "  - Text (**Hazards!**): `text.insert {\"text\":\"...\", \"paragraphs\"?:true}`, `text.newParagraph {}`, `caret.docEnd {}`. `text.insert`/`word__type_text` replace active selection — run `caret.docEnd {}` first. After `insert.createHeader`/`insert.createFooter`, ALWAYS call `insert.closeHeader {}` before inserting body text.\n",
-            "  - Save/PDF: `word__save_document {path:\"<workspace>/out.docx\"}` or `word__execute {command:\"file.exportPdf\", params:{path:\"<workspace>/out.pdf\"}}` (`export_pdf`).\n",
-            "- **QA (read-only)**: `doc__ooxml_validate`, `doc__ooxml_read_part`, and `doc__extract_text` are read-only QA tools; run `doc__ooxml_validate` + `doc__extract_text` after saving `.docx` to confirm non-empty body content."
+            "- **Default 1-step path**: Write complete Markdown (0 placeholders like `[Giá]`/`DD/MM/YYYY`/`<<...>>`) and call `doc__markdown_to_docx {markdown_path|markdown, output_path:\"<workspace>/out.docx\", title?, subtitle?, header_text?, footer_text?, toc?:\"auto\", template_path?, template_mode?:\"style\"|\"fill\", placeholders?}`.\n",
+            "- **Safe Open-and-Polish (`2-4 steps`)**: Open existing `.docx` via `word__open_document {path}` (NEVER `word__new_document` over existing files; use `word__new_document` + `word__type_text` only for scratch docs) -> `word__batch`/`word__execute` -> **save early & after edits** via `word__save_document {doc, path:\"<workspace>/out.docx\"}`. Pass integer `doc` id (no `null` or `keepGoing`).\n",
+            "- **NEVER call `word__list_commands` more than once**: Query at most **1 time** only for unlisted commands.\n",
+            "- **Verified Commands (`word__execute {command, params?, doc?}` / `word__batch {commands:[{command, params?}], doc?}`)**:\n",
+            "  - Style: `layout.size {\"name\":\"A4\"|\"Letter\"}`, `layout.margins {\"preset\":\"normal\"}`, `format.font {\"name\":\"Times New Roman\"}`, `format.size {\"size\":13}`, `format.bold {\"value\":true}`, `format.italic {\"value\":true}`, `para.alignCenter {}`, `para.lineSpacing {\"value\":1.15}`, `para.style {\"style\":\"Heading 1\"}`.\n",
+            "  - Table/Caret (**Hazards!**): `text.insert {\"text\":\"...\", \"paragraphs\"?:true}`, `text.newParagraph {}`, `caret.docEnd {}`. After `word__insert_table`/`insert.table`, ALWAYS run `caret.docEnd {}` + `text.newParagraph {}` so sections never trap in cells! After `insert.createHeader`, call `insert.closeHeader {}`. Or `insert.header {text}`, `insert.footer {text}`, `insert.pageNumber {position:\"bottom\", align:\"right\", format:\"x of y\"}`, `references.toc {levels:3}`, `edit.replaceAll {text, with}`.\n",
+            "  - Redline/PDF: `review.trackChanges {value:true}`, `review.newComment {text}`, `word__save_document {path:\"<workspace>/out.docx\"}`, `word__execute {command:\"file.exportPdf\", params:{path:\"<workspace>/out.pdf\"}}` (`export_pdf`).\n",
+            "- **2-Stage QA (read-only)**: Run `doc__ooxml_validate` + `doc__extract_text` (`doc__ooxml_read_part` for header/footer) to confirm real content."
         ),
         "grid" => concat!(
             "### GridCraft (`grid__*`)\n",
