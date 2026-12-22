@@ -12,6 +12,7 @@ pub mod image_tools;
 pub mod loop_detector;
 pub mod md_to_docx;
 pub mod policy;
+pub mod pptx_builder;
 pub mod research_tools;
 pub use research_tools::ResearchToolExecutor;
 pub mod skills;
@@ -957,6 +958,30 @@ impl Harness {
             let md_to_docx_spec = builtin::doc_markdown_to_docx_tool_spec();
             if !doc_specs.iter().any(|s| s.name == md_to_docx_spec.name) {
                 doc_specs.push(md_to_docx_spec);
+            }
+            let wants_pptx_builtin = self.active_skills.iter().any(|sk| sk.id == "pptx")
+                || messages.iter().filter(|m| m.role == MessageRole::User).any(|m| {
+                    let lower = m.content.to_lowercase();
+                    [
+                        ".pptx",
+                        ".potx",
+                        "powerpoint",
+                        "deckcraft",
+                        "presentation",
+                        "slide",
+                        "thuyết trình",
+                        "thuyet trinh",
+                        "trình chiếu",
+                        "trinh chieu",
+                    ]
+                    .iter()
+                    .any(|kw| lower.contains(kw))
+                });
+            if wants_pptx_builtin {
+                let outline_to_pptx_spec = builtin::doc_outline_to_pptx_tool_spec();
+                if !doc_specs.iter().any(|s| s.name == outline_to_pptx_spec.name) {
+                    doc_specs.push(outline_to_pptx_spec);
+                }
             }
             doc_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
