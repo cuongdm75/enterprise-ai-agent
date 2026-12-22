@@ -50,6 +50,7 @@ pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
         push_unique("doc__ooxml_read_part");
     }
     if active.contains("deck") {
+        push_unique("doc__outline_to_pptx");
         push_unique("doc__pptx_inventory");
         push_unique("doc__ooxml_validate");
         push_unique("doc__ooxml_read_part");
@@ -73,10 +74,15 @@ pub fn doc_spec_to_xlsx_tool_spec() -> ToolSpec {
     spec_for_doc_tool("doc__spec_to_xlsx")
 }
 
+pub fn doc_outline_to_pptx_tool_spec() -> ToolSpec {
+    spec_for_doc_tool("doc__outline_to_pptx")
+}
+
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     [
         "doc__extract_text",
         "doc__markdown_to_docx",
+        "doc__outline_to_pptx",
         "doc__ooxml_validate",
         "doc__ooxml_read_part",
         "doc__spec_to_xlsx",
@@ -180,9 +186,61 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
                 "required": ["path"]
             }),
         },
+        "doc__outline_to_pptx" => ToolSpec {
+            name: "doc__outline_to_pptx".to_string(),
+            description: "Deterministically compile a JSON or Markdown presentation outline into a valid 16:9 (960x540 pt) `.pptx` deck (`output_path`) in one step with a coherent theme (palette + QA-safe fonts), varied layouts (`title`, `section`, `title_and_content`, `two_column`, `table`, `big_number`, `quote`, `image_with_caption`), real OOXML bullets (no manual `- ` prefixes), embedded images/SVGs, speaker notes, and >=14pt auto-split overflow protection.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination `.pptx` path inside `<workspace>` (alias: `path`)"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Alias for `output_path` (destination `.pptx` path inside `<workspace>`)"
+                    },
+                    "outline": {
+                        "description": "Inline JSON deck object `{title?, subtitle?, author?, footer?, theme?, slides:[...]}`, JSON slide array, JSON string, or Markdown outline"
+                    },
+                    "outline_path": {
+                        "type": "string",
+                        "description": "Optional path to a `.json` or `.md` presentation outline file (aliases: `markdown_path`, `source`)"
+                    },
+                    "markdown": {
+                        "type": "string",
+                        "description": "Optional inline Markdown outline string (`# Title`, `## Slide`, `- ` bullets, GFM pipe tables, `> Quote`, `![caption](img)`, `Notes: ...`)"
+                    },
+                    "slides": {
+                        "type": "array",
+                        "description": "Top-level array of slide objects (`layout`, `title`, `subtitle?`, `bullets?`, `body?`, `callout?`, `left_title?`, `left_bullets?`, `right_title?`, `right_bullets?`, `headers?`, `rows?`, `big_number?`, `stat_label?`, `quote?`, `attribution?`, `image_path?`, `svg?`, `caption?`, `notes?`)",
+                        "items": { "type": "object" }
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional presentation title override"
+                    },
+                    "subtitle": {
+                        "type": "string",
+                        "description": "Optional presentation cover subtitle override"
+                    },
+                    "author": {
+                        "type": "string",
+                        "description": "Optional author/department metadata"
+                    },
+                    "footer": {
+                        "type": "string",
+                        "description": "Optional subtle footer label shown on content slides"
+                    },
+                    "theme": {
+                        "description": "Theme preset (`midnight_executive`, `forest_moss`, `warm_terracotta`, `ocean_teal`, `charcoal_minimal`, `cherry_editorial`) or custom `{name?, primary?, secondary?, accent?, background?, text?, heading_font?, body_font?}`"
+                    }
+                }
+            }),
+        },
         "doc__pptx_inventory" => ToolSpec {
             name: "doc__pptx_inventory".to_string(),
-            description: "Extract ordered slide inventory from a .pptx/.potx deck: slide dimensions (pt), theme fonts/colors, shapes (excluding sldNum) with pt bounding boxes and paragraph formatting, table/chart counts, and optional speaker notes.".to_string(),
+            description: "Extract ordered slide inventory and semantic QA audit from a .pptx/.potx deck: slide dimensions (pt), theme fonts/colors, slide layouts, shapes (excluding sldNum) with pt bounding boxes and paragraph formatting, table/chart counts, optional speaker notes, and `qa` checks (empty slides/placeholders, unresolved placeholders, manual `- `/`• ` bullet prefixes, text overflow risks, and bullet-only monotony).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -282,6 +340,7 @@ pub fn execute_doc_tool_with_workspace(
             let path = require_existing_file_in_workspace(workspace, args)?;
             xlsx_audit(&path)
         }
+        "doc__outline_to_pptx" => execute_outline_to_pptx_doc_tool(workspace, args),
         "doc__pptx_inventory" => {
             let path = require_existing_file_in_workspace(workspace, args)?;
             let include_notes = args
@@ -1697,8 +1756,29 @@ fn extract_trailing_number(path: &str) -> usize {
 }
 
 // ============================================================================
-// 4. doc__pptx_inventory
+// 4. doc__outline_to_pptx & doc__pptx_inventory
 // ============================================================================
+
+fn execute_outline_to_pptx_doc_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let report = crate::pptx_builder::execute_outline_to_pptx_tool(workspace, args)?;
+    Ok(json!({
+        "ok": true,
+        "output_path": report.output_path.to_string_lossy(),
+        "bytes_written": report.bytes_written,
+        "slide_count": report.slide_count,
+        "input_slide_count": report.input_slide_count,
+        "overflow_splits": report.overflow_splits,
+        "notes_count": report.notes_count,
+        "table_count": report.table_count,
+        "image_count": report.image_count,
+        "layouts_used": report.layouts_used,
+        "theme": report.theme_name,
+    })
+    .to_string())
+}
 
 fn pptx_inventory(path: &Path, include_notes: bool) -> std::result::Result<String, String> {
     let mut archive = open_zip_archive(path)?;
@@ -1792,6 +1872,20 @@ fn pptx_inventory(path: &Path, include_notes: bool) -> std::result::Result<Strin
             HashMap::new()
         };
 
+        let layout_name = find_slide_layout_path(&slide_rels).and_then(|layout_path| {
+            if !entry_names.contains(&layout_path) {
+                return None;
+            }
+            let bytes = read_zip_entry_bytes(&mut archive, &layout_path).ok()?;
+            let xml = strip_utf8_bom(std::str::from_utf8(&bytes).ok()?);
+            let root = parse_xml_tree(xml).ok()?;
+            root.find_child_local("cSld")
+                .and_then(|cs| cs.attr_local("name"))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| root.attr_local("type").map(str::to_string))
+        });
+
         let mut shapes_out = Vec::new();
         let mut table_count = 0usize;
         let mut chart_count = 0usize;
@@ -1805,40 +1899,44 @@ fn pptx_inventory(path: &Path, include_notes: bool) -> std::result::Result<Strin
             );
         }
 
-        let notes_text = if include_notes {
-            find_notes_slide_path(&slide_rels).and_then(|notes_path| {
-                if !entry_names.contains(&notes_path) {
-                    return None;
-                }
-                let bytes = read_zip_entry_bytes(&mut archive, &notes_path).ok()?;
-                let xml = strip_utf8_bom(std::str::from_utf8(&bytes).ok()?);
-                let root = parse_xml_tree(xml).ok()?;
-                let text = extract_notes_text(&root);
-                (!text.is_empty()).then_some(text)
-            })
-        } else {
-            None
-        };
+        let notes_opt = find_notes_slide_path(&slide_rels).and_then(|notes_path| {
+            if !entry_names.contains(&notes_path) {
+                return None;
+            }
+            let bytes = read_zip_entry_bytes(&mut archive, &notes_path).ok()?;
+            let xml = strip_utf8_bom(std::str::from_utf8(&bytes).ok()?);
+            let root = parse_xml_tree(xml).ok()?;
+            let text = extract_notes_text(&root);
+            (!text.is_empty()).then_some(text)
+        });
 
         let mut slide_obj = serde_json::Map::new();
         slide_obj.insert("id".to_string(), json!(format!("slide-{idx}")));
         slide_obj.insert("index".to_string(), json!(idx));
         slide_obj.insert("path".to_string(), json!(slide_path));
+        if let Some(ref ln) = layout_name {
+            slide_obj.insert("layout".to_string(), json!(ln));
+        }
         slide_obj.insert("shapeCount".to_string(), json!(shapes_out.len()));
         slide_obj.insert("tableCount".to_string(), json!(table_count));
         slide_obj.insert("chartCount".to_string(), json!(chart_count));
         slide_obj.insert("shapes".to_string(), Value::Array(shapes_out));
         if include_notes {
-            slide_obj.insert("notes".to_string(), json!(notes_text));
+            slide_obj.insert("notes".to_string(), json!(notes_opt));
+        } else if notes_opt.is_some() {
+            slide_obj.insert("hasNotes".to_string(), json!(true));
         }
         slides_out.push(Value::Object(slide_obj));
     }
+
+    let qa = audit_pptx_inventory_qa(&slides_out, slide_size_pt.as_ref());
 
     Ok(json!({
         "slideSizePt": slide_size_pt,
         "theme": theme,
         "slideCount": slides_out.len(),
         "slides": slides_out,
+        "qa": qa,
     })
     .to_string())
 }
@@ -1882,6 +1980,358 @@ fn find_notes_slide_path(slide_rels: &HashMap<String, String>) -> Option<String>
             lower.contains("notesslides/notesslide") && lower.ends_with(".xml")
         })
         .cloned()
+}
+
+fn find_slide_layout_path(slide_rels: &HashMap<String, String>) -> Option<String> {
+    slide_rels
+        .values()
+        .find(|target| {
+            let lower = target.to_ascii_lowercase();
+            lower.contains("slidelayouts/slidelayout") && lower.ends_with(".xml")
+        })
+        .cloned()
+}
+
+fn has_manual_bullet_glyph_prefix(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("- ")
+        || t.starts_with("• ")
+        || t.starts_with("* ")
+        || t.starts_with("◦ ")
+        || t.starts_with("▪ ")
+        || t.starts_with("➢ ")
+}
+
+fn audit_pptx_inventory_qa(slides: &[Value], slide_size_pt: Option<&Value>) -> Value {
+    let slide_w = slide_size_pt
+        .and_then(|s| s.get("width"))
+        .and_then(|v| v.as_f64())
+        .filter(|&w| w > 0.0)
+        .unwrap_or(960.0);
+    let slide_h = slide_size_pt
+        .and_then(|s| s.get("height"))
+        .and_then(|v| v.as_f64())
+        .filter(|&h| h > 0.0)
+        .unwrap_or(540.0);
+
+    let mut issues: Vec<Value> = Vec::new();
+    let mut empty_slide_count = 0usize;
+    let mut empty_placeholder_count = 0usize;
+    let mut unresolved_placeholder_count = 0usize;
+    let mut duplicated_title_count = 0usize;
+    let mut manual_bullet_prefix_count = 0usize;
+    let mut overflow_risk_count = 0usize;
+    let mut notes_slide_count = 0usize;
+
+    let mut total_tables = 0usize;
+    let mut total_charts = 0usize;
+    let mut total_pictures = 0usize;
+    let mut total_non_ph_visual_shapes = 0usize;
+    let mut distinct_signatures: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, slide) in slides.iter().enumerate() {
+        let has_notes = slide
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+            || slide
+                .get("hasNotes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if has_notes {
+            notes_slide_count += 1;
+        }
+
+        let t_cnt = slide
+            .get("tableCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let c_cnt = slide
+            .get("chartCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        total_tables += t_cnt;
+        total_charts += c_cnt;
+
+        if let Some(layout) = slide.get("layout").and_then(|v| v.as_str()) {
+            distinct_signatures.insert(format!("layout:{layout}"));
+        }
+
+        let shapes = slide
+            .get("shapes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut slide_has_visible_content = t_cnt > 0 || c_cnt > 0;
+
+        let slide_title_opt: Option<(usize, String)> =
+            shapes.iter().enumerate().find_map(|(s_idx, sh)| {
+                let kind = sh.get("kind").and_then(|v| v.as_str()).unwrap_or("shape");
+                if kind != "shape" {
+                    return None;
+                }
+                let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let ph_type = sh.get("placeholderType").and_then(|v| v.as_str());
+                let is_title = matches!(ph_type, Some("title" | "ctrTitle"))
+                    || sh_name.eq_ignore_ascii_case("Title 1")
+                    || sh_name.starts_with("Title ");
+                if !is_title {
+                    return None;
+                }
+                let joined = sh
+                    .get("paragraphs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                (joined.chars().count() >= 3).then_some((s_idx, joined))
+            });
+
+        for (sh_idx, sh) in shapes.iter().enumerate() {
+            let kind = sh.get("kind").and_then(|v| v.as_str()).unwrap_or("shape");
+            let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("shape");
+            let ph_type = sh.get("placeholderType").and_then(|v| v.as_str());
+
+            if kind == "picture" {
+                total_pictures += 1;
+                slide_has_visible_content = true;
+                distinct_signatures.insert("kind:picture".to_string());
+            } else if kind == "table" {
+                distinct_signatures.insert("kind:table".to_string());
+            } else if kind == "chart" {
+                distinct_signatures.insert("kind:chart".to_string());
+            }
+
+            let is_decorative_or_card = ph_type.is_none()
+                && kind == "shape"
+                && sh
+                    .get("hasVisualFill")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            if is_decorative_or_card {
+                total_non_ph_visual_shapes += 1;
+                distinct_signatures.insert("kind:visual_card".to_string());
+            }
+
+            // Audit table cell text for unresolved placeholders & manual bullet glyphs
+            if let Some(cells) = sh.get("tableCells").and_then(|v| v.as_array()) {
+                for cell_val in cells {
+                    if let Some(cell_txt) = cell_val.as_str() {
+                        if !cell_txt.trim().is_empty() {
+                            slide_has_visible_content = true;
+                        }
+                        if let Some(tok) =
+                            crate::pptx_builder::find_unresolved_pptx_placeholder(cell_txt)
+                        {
+                            unresolved_placeholder_count += 1;
+                            issues.push(json!({
+                                "slideIndex": idx,
+                                "kind": "unresolved_placeholder",
+                                "message": format!("Slide {idx} table `{sh_name}` contains unresolved placeholder `{tok}`"),
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let paras = sh
+                .get("paragraphs")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut shape_non_empty_chars = 0usize;
+            for p in &paras {
+                let txt = p.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let trimmed = txt.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                shape_non_empty_chars += trimmed.chars().count();
+                slide_has_visible_content = true;
+
+                if has_manual_bullet_glyph_prefix(trimmed) {
+                    manual_bullet_prefix_count += 1;
+                    let snippet: String = trimmed.chars().take(48).collect();
+                    issues.push(json!({
+                        "slideIndex": idx,
+                        "kind": "manual_bullet_prefix",
+                        "message": format!("Slide {idx} shape `{sh_name}` paragraph uses manual bullet prefix `{snippet}` instead of OOXML <a:buChar>/<a:buAutoNum>"),
+                    }));
+                }
+
+                if let Some(tok) = crate::pptx_builder::find_unresolved_pptx_placeholder(trimmed) {
+                    unresolved_placeholder_count += 1;
+                    issues.push(json!({
+                        "slideIndex": idx,
+                        "kind": "unresolved_placeholder",
+                        "message": format!("Slide {idx} shape `{sh_name}` contains unresolved placeholder `{tok}`"),
+                    }));
+                }
+            }
+
+            // Duplicated-title body/quote placeholder detection
+            if kind == "shape"
+                && shape_non_empty_chars > 0
+                && !matches!(ph_type, Some("dt" | "ftr" | "sldNum" | "hdr"))
+                && let Some((title_idx, ref title_txt)) = slide_title_opt
+                && sh_idx != title_idx
+            {
+                let shape_joined = paras
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if shape_joined.eq_ignore_ascii_case(title_txt) {
+                    duplicated_title_count += 1;
+                    issues.push(json!({
+                        "slideIndex": idx,
+                        "kind": "duplicated_title_body",
+                        "message": format!(
+                            "Slide {idx} shape `{sh_name}` duplicates the slide title `{title_txt}`; replace with real body/quote content"
+                        ),
+                    }));
+                }
+            }
+
+            // Empty placeholder detection (excluding footer/date/header/slideNumber metadata slots)
+            if let Some(ph) = ph_type
+                && !matches!(ph, "dt" | "ftr" | "sldNum" | "hdr")
+                && kind == "shape"
+                && shape_non_empty_chars == 0
+            {
+                empty_placeholder_count += 1;
+                issues.push(json!({
+                    "slideIndex": idx,
+                    "kind": "empty_placeholder",
+                    "message": format!("Slide {idx} has empty `{ph}` placeholder `{sh_name}`; populate or delete unused template slots"),
+                }));
+            }
+
+            // Bounding-box bounds & text-overflow heuristic
+            if let Some(bbox) = sh.get("bboxPt")
+                && !bbox.is_null()
+            {
+                let x = bbox.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = bbox.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let w = bbox.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let h = bbox.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+                if w > 0.0
+                    && h > 0.0
+                    && (x < -4.0 || y < -4.0 || x + w > slide_w + 4.0 || y + h > slide_h + 4.0)
+                {
+                    overflow_risk_count += 1;
+                    issues.push(json!({
+                        "slideIndex": idx,
+                        "kind": "out_of_bounds",
+                        "message": format!(
+                            "Slide {idx} shape `{sh_name}` bbox ({x:.1}, {y:.1}, {w:.1}x{h:.1} pt) exceeds slide bounds ({slide_w:.0}x{slide_h:.0} pt)"
+                        ),
+                    }));
+                }
+
+                if kind == "shape" && shape_non_empty_chars > 0 && w >= 40.0 && h >= 20.0 {
+                    let default_pt = match ph_type {
+                        Some("title" | "ctrTitle") => 32.0,
+                        Some("subTitle") => 18.0,
+                        _ => 16.0,
+                    };
+                    let mut est_h = 0.0f64;
+                    let mut non_empty_p = 0usize;
+                    for p in &paras {
+                        let txt = p.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        non_empty_p += 1;
+                        let fs = p
+                            .get("fontSizePt")
+                            .and_then(|v| v.as_f64())
+                            .filter(|&v| v > 0.0)
+                            .unwrap_or(default_pt);
+                        let is_bul = p.get("bullet").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let eff_w = if is_bul { (w - 18.0).max(32.0) } else { w };
+                        let chars_per_line = ((eff_w / (fs * 0.52).max(4.0)).floor() as usize).max(6);
+                        let lines: usize = txt
+                            .split('\n')
+                            .map(|l| l.trim().chars().count().max(1).div_ceil(chars_per_line))
+                            .sum();
+                        est_h += (lines as f64) * (fs * 1.22);
+                    }
+                    if non_empty_p > 1 {
+                        est_h += ((non_empty_p - 1) as f64) * 5.0;
+                    }
+                    if est_h > h * 1.32 && est_h - h > 14.0 {
+                        overflow_risk_count += 1;
+                        issues.push(json!({
+                            "slideIndex": idx,
+                            "kind": "text_overflow_risk",
+                            "message": format!(
+                                "Slide {idx} shape `{sh_name}` estimated text height ({est_h:.0} pt) overflows container height ({h:.0} pt); split across slides or shorten text"
+                            ),
+                        }));
+                    }
+                }
+            }
+        }
+
+        if !slide_has_visible_content {
+            empty_slide_count += 1;
+            issues.push(json!({
+                "slideIndex": idx,
+                "kind": "empty_slide",
+                "message": format!("Slide {idx} has no visible text, picture, table, or chart"),
+            }));
+        }
+    }
+
+    let is_bullet_only_deck = slides.len() >= 3
+        && total_tables == 0
+        && total_charts == 0
+        && total_pictures == 0
+        && total_non_ph_visual_shapes == 0
+        && distinct_signatures.len() <= 1;
+
+    if is_bullet_only_deck {
+        issues.push(json!({
+            "slideIndex": 0,
+            "kind": "bullet_only_deck",
+            "message": format!(
+                "Presentation has {} monotonous text/bullet-only slides with zero tables, charts, pictures, visual cards, or layout variety",
+                slides.len()
+            ),
+        }));
+    }
+
+    let status = if issues.is_empty() {
+        "ok"
+    } else {
+        "issues_found"
+    };
+
+    json!({
+        "status": status,
+        "emptySlideCount": empty_slide_count,
+        "emptyPlaceholderCount": empty_placeholder_count,
+        "unresolvedPlaceholderCount": unresolved_placeholder_count,
+        "duplicatedTitleCount": duplicated_title_count,
+        "manualBulletPrefixCount": manual_bullet_prefix_count,
+        "overflowRiskCount": overflow_risk_count,
+        "isBulletOnlyDeck": is_bullet_only_deck,
+        "notesSlideCount": notes_slide_count,
+        "distinctLayoutsOrVisualKinds": distinct_signatures.len(),
+        "issues": issues,
+    })
 }
 
 fn extract_notes_text(root: &XmlNode) -> String {
@@ -1976,10 +2426,15 @@ fn collect_slide_shapes(
                     .and_then(|nv| nv.find_child_local("cNvPr"))
                     .and_then(|c| c.attr_local("name"));
 
-                let bbox = child
-                    .find_child_local("spPr")
-                    .and_then(|sp_pr| sp_pr.find_child_local("xfrm"))
+                let sp_pr = child.find_child_local("spPr");
+                let bbox = sp_pr
+                    .and_then(|pr| pr.find_child_local("xfrm"))
                     .and_then(extract_xfrm_pt);
+                let has_visual_fill = sp_pr.is_some_and(|pr| {
+                    pr.find_child_local("solidFill").is_some()
+                        || pr.find_child_local("gradFill").is_some()
+                        || pr.find_child_local("blipFill").is_some()
+                });
 
                 let paragraphs = child
                     .find_child_local("txBody")
@@ -1993,14 +2448,20 @@ fn collect_slide_shapes(
                     .unwrap_or_default();
 
                 let idx = shapes_out.len();
-                shapes_out.push(json!({
+                let mut shape_json = json!({
                     "id": format!("shape-{idx}"),
                     "kind": "shape",
                     "name": name,
                     "placeholderType": ph_type,
                     "bboxPt": bbox,
                     "paragraphs": paragraphs,
-                }));
+                });
+                if has_visual_fill
+                    && let Some(obj) = shape_json.as_object_mut()
+                {
+                    obj.insert("hasVisualFill".to_string(), json!(true));
+                }
+                shapes_out.push(shape_json);
             }
             "pic" => {
                 let name = child
@@ -2051,15 +2512,39 @@ fn collect_slide_shapes(
                 } else {
                     "graphic"
                 };
+                let table_cells: Vec<String> = if has_table {
+                    child
+                        .find_descendants_local("tc")
+                        .into_iter()
+                        .map(|tc| {
+                            tc.find_descendants_local("p")
+                                .into_iter()
+                                .map(collect_paragraph_text)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let idx = shapes_out.len();
-                shapes_out.push(json!({
+                let mut frame_json = json!({
                     "id": format!("shape-{idx}"),
                     "kind": frame_kind,
                     "name": name,
                     "placeholderType": null,
                     "bboxPt": bbox,
                     "paragraphs": [],
-                }));
+                });
+                if !table_cells.is_empty()
+                    && let Some(obj) = frame_json.as_object_mut()
+                {
+                    obj.insert("tableCells".to_string(), json!(table_cells));
+                }
+                shapes_out.push(frame_json);
             }
             "grpSp" => {
                 collect_slide_shapes(child, shapes_out, table_count, chart_count);
@@ -2790,6 +3275,7 @@ mod tests {
                 "doc__ooxml_read_part",
                 "doc__spec_to_xlsx",
                 "doc__xlsx_audit",
+                "doc__outline_to_pptx",
                 "doc__pptx_inventory",
                 "doc__pdf_check_bboxes",
             ]
@@ -3158,6 +3644,57 @@ mod tests {
             res["slides"][1]["shapes"][0]["paragraphs"][0]["level"],
             1
         );
+    }
+
+    #[test]
+    fn pptx_inventory_qa_flags_manual_bullets_placeholders_overflow_and_bullet_only_decks() {
+        let tmp = TempDir::new().unwrap();
+        let bad_pptx = write_zip_file(
+            tmp.path(),
+            "bad_deck.pptx",
+            &[
+                ("[Content_Types].xml", b"<Types/>"),
+                (
+                    "ppt/presentation.xml",
+                    br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldSz cx="12192000" cy="6858000"/><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    br#"<Relationships>
+                        <Relationship Id="rId1" Target="slides/slide1.xml"/>
+                        <Relationship Id="rId2" Target="slides/slide2.xml"/>
+                        <Relationship Id="rId3" Target="slides/slide3.xml"/>
+                    </Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p/></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Content 2"/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>- Năm mới xuân sang rực rỡ Đông</a:t></a:r></a:p><a:p><a:r><a:t>• Đào hồng thắm &lt;&lt;TODO&gt;&gt;</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+                ),
+                (
+                    "ppt/slides/slide2.xml",
+                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="10" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Xuân Đinh Mùi Khai Bút</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="11" name="Quote Body"/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Xuân Đinh Mùi Khai Bút</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Cramped Box"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="508000" y="508000"/><a:ext cx="1524000" cy="381000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr sz="2400"/><a:t>Đoạn văn rất dài vượt quá khung chữ nhỏ hẹp trên slide thuyết trình này chắc chắn bị tràn khung nghiêm trọng</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+                ),
+                (
+                    "ppt/slides/slide3.xml",
+                    br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>"#,
+                ),
+            ],
+        );
+
+        let res: Value = serde_json::from_str(
+            &execute_doc_tool("doc__pptx_inventory", &json!({ "path": bad_pptx }), 16_384)
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(res["qa"]["status"], "issues_found");
+        assert_eq!(res["qa"]["manualBulletPrefixCount"], 2);
+        assert_eq!(res["qa"]["unresolvedPlaceholderCount"], 1);
+        assert_eq!(res["qa"]["duplicatedTitleCount"], 1);
+        assert_eq!(res["qa"]["emptyPlaceholderCount"], 1);
+        assert_eq!(res["qa"]["emptySlideCount"], 1);
+        assert!(res["qa"]["overflowRiskCount"].as_u64().unwrap() >= 1);
+        assert_eq!(res["qa"]["isBulletOnlyDeck"], true);
     }
 
     #[test]

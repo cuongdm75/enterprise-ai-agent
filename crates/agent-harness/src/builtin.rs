@@ -569,6 +569,10 @@ pub fn doc_spec_to_xlsx_tool_spec() -> ToolSpec {
     crate::doc_tools::doc_spec_to_xlsx_tool_spec()
 }
 
+pub fn doc_outline_to_pptx_tool_spec() -> ToolSpec {
+    crate::doc_tools::doc_outline_to_pptx_tool_spec()
+}
+
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     crate::doc_tools::all_doc_tool_specs()
 }

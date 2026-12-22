@@ -2164,11 +2164,11 @@ mod tests {
         let store = SkillStore::new(root.to_path_buf());
         store.ensure_seeded_defaults().unwrap();
 
-        // Document skills upgraded: docx -> 2.3.0, pdf/pptx/xlsx -> 2.2.0
+        // Document skills upgraded: docx/pptx/xlsx -> 2.3.0, pdf -> 2.2.0
         for (slug, expected_ver) in [
             ("docx", "2.3.0"),
             ("pdf", "2.2.0"),
-            ("pptx", "2.2.0"),
+            ("pptx", "2.3.0"),
             ("xlsx", "2.3.0"),
         ] {
             let doc = store.get_skill(slug).unwrap();
@@ -2215,7 +2215,7 @@ mod tests {
         assert_eq!(manifest.len(), 10);
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
         assert_eq!(manifest.get("pdf").map(String::as_str), Some("2.2.0"));
-        assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.3.0"));
         assert_eq!(manifest.get("xlsx").map(String::as_str), Some("2.3.0"));
         assert_eq!(
             manifest.get("executive-word-report").map(String::as_str),
@@ -2340,7 +2340,7 @@ mod tests {
         assert_eq!(reset.len(), 10);
         assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.3.0");
         assert_eq!(store.get_skill("pdf").unwrap().frontmatter.version, "2.2.0");
-        assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.2.0");
+        assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.3.0");
         let manifest: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(root.join(".seeded_versions.json")).unwrap())
                 .unwrap();

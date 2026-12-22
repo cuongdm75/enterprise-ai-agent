@@ -74,7 +74,7 @@ pub fn build_ecosystem_overview(configured_servers: &[String]) -> String {
     let catalog = [
         ("word", "WordCraft (`word__*`)", "Build `.docx` in 1 step via `doc__markdown_to_docx` (styles/TOC/tables/template placeholders), then open/polish/redline/export PDF via `word__open_document` + `word__batch` + `word__save_document` (QA: `doc__ooxml_validate`, `doc__extract_text`, `doc__ooxml_read_part`)."),
         ("grid", "GridCraft (`grid__*`)", "Create/edit spreadsheets to `.xlsx`/`.csv` (`doc__spec_to_xlsx` 1-step builder; `grid__open_workbook`, `grid__write_range`, `grid__execute_command`; QA: `doc__xlsx_audit`, `doc__ooxml_validate`)."),
-        ("deck", "DeckCraft (`deck__*`)", "Presentations (960x540 pt, y-down) to `.pptx` (`deck__new_presentation`, `deck__add_slide`, `deck__run_command`/`deck__batch`, `deck__save_presentation`; QA: `doc__pptx_inventory`, `doc__ooxml_validate`)."),
+        ("deck", "DeckCraft (`deck__*`)", "Create 16:9 `.pptx` in 1 step via `doc__outline_to_pptx`, then open/polish/render-preview in DeckCraft (`deck__open_presentation`, `deck__add_slide`, `deck__run_command`/`deck__batch`, `deck__render_slide`, `deck__save_presentation`; QA: `doc__pptx_inventory`, `doc__ooxml_validate`)."),
         ("pdf", "PdfCraft (`pdf__*`)", "Inspect, OCR, redact, sign, split/combine, `doc_extract_vectors`, `doc_export_dxf` (`pdf__tool_search`+`pdf__tool_call` or `pdf__command_run`; QA: `doc__pdf_check_bboxes`)."),
         ("cad", "CADCraft (`cad__*`)", "2D/3D CAD (y-up); `cad__open`, `cad__command_line`/`cad__execute`, `cad__render`, `cad__save` (`.dwg`/`.dxf`/`.pdf`/`.svg`; converts PdfCraft DXF to DWG)."),
         ("fig", "FigCraft (`fig__*`)", "UI/UX vector design (y-down px); `fig__batch` (`$ref`/`$step`), `design.audit`/`fix`/`assert`, `fig__save_file`/`fig__export`."),
@@ -163,10 +163,15 @@ fn playbook_for_server(server: &str, compact_pdf: bool) -> Option<String> {
             "- **QA (top-level tools)**: `doc__xlsx_audit {path}` (`status:\"success\"`, `totalErrors:0`, `uncachedFormulas:0`, `emptySheets:0`, `numbersStoredAsText:0`), `doc__ooxml_validate {path}`, `doc__extract_text {path}`."
         ),
         "deck" => concat!(
-            "### DeckCraft (`deck__*`)\n",
-            "- **Coordinates**: Points on current slide, **y down**, 0-based slide index (`deck__go_to_slide {index}`, `deck__inspect_slide {index?}`, `deck__render_slide {slide?, scale?}`). Default 16:9 = **960x540 pt**.\n",
-            "- **Recipe & Meta**: `deck__new_presentation {blank?, theme?}` / `deck__open_presentation {path}` (+ `doc__pptx_inventory`) -> `deck__add_slide {layout?, title?, body?}` / `deck__add_shape {preset, x, y, w, h, text?}` / `deck__add_text_box {x, y, w, text, size?, color?}` / `deck__set_text {id, text}` / `deck__insert_picture {path?, x?, y?, w?, h?}` / `deck__insert_table {rows, cols, data?}` / `deck__insert_chart {type?, categories?, series?}` -> `deck__save_presentation {path:\"<workspace>/out.pptx\"}` / `deck__export {path, format?}`.\n",
-            "- **Commands (`deck__list_commands {filter?}` at most once -> `deck__run_command {command, params?}` / `deck__batch {commands:[{command, params?}], keepGoing?}`)**: `slide.new {layout?}`, `shape.insert {preset, rect:[x,y,w,h], text?}`, `insert.textBox {rect?, text?}`, `design.theme {name}`, `edit.select`. QA: `doc__ooxml_validate`, `doc__ooxml_read_part`."
+            "### DeckCraft (`deck__*`) & Outline-to-PPTX (`doc__outline_to_pptx`)\n",
+            "- **Preferred 1-step path for new `.pptx` decks**: Call `doc__outline_to_pptx {output_path:\"<workspace>/out.pptx\", theme?:\"midnight_executive\"|\"forest_moss\"|\"warm_terracotta\"|\"ocean_teal\"|\"charcoal_minimal\"|\"cherry_editorial\", title?, subtitle?, footer?, slides:[...] (or outline/markdown/outline_path)}` to build a 16:9 (`960x540 pt`) `.pptx` with varied layouts (`title`, `section`, `title_and_content`, `two_column`, `table`, `big_number`, `quote`, `image_with_caption`), real OOXML bullets (never manual `- `/`• `), speaker notes, and >=14pt auto-split fitting. Then open in DeckCraft only for native charts, polish, or visual preview (`deck__open_presentation {path}` -> `deck__render_slide`).\n",
+            "- **Coordinates & Stateful Lifecycle**: Points on `960x540 pt` 16:9 slide, **y down**, `rect:[x,y,w,h]`, **0-based** slide index (`deck__go_to_slide {index}`, `deck__inspect_slide {index?}`, `deck__render_slide {slide?, scale?}`). High-level MCP tools: `deck__new_presentation {blank?, theme?}` / `deck__open_presentation {path}` -> `deck__add_slide {layout?, title?, body?}` / `deck__add_shape {preset, x, y, w, h, text?}` / `deck__add_text_box {x, y, w, text, size?, color?}` / `deck__set_text {id, text}` / `deck__insert_picture {path, x?, y?, w?, h?}` / `deck__insert_table {rows, cols, data?}` / `deck__insert_chart {type?, categories?, series?}` -> **Save-Early** `deck__save_presentation {path:\"<workspace>/out.pptx\"}` / `deck__export {path, format?}`.\n",
+            "- **Verified Commands (`deck__list_commands {filter?}` <= 1x/turn -> `deck__run_command {command, params?}` / `deck__batch {commands:[{command, params?}]}` — OMIT `keepGoing`, unsupported by `deckcraft-cli`)**:\n",
+            "  - Slides & Notes: `slide.new {layout?:\"title\"|\"sectionHeader\"|\"titleAndContent\"|\"twoContent\"|\"comparison\"|\"titleOnly\"|\"blank\"|\"pictureWithCaption\", at?, title?, body?}`, `slide.go {index}`, `slide.duplicate {index?}`, `slide.delete {index?}`, `slide.move {from?, to}`, `slide.notes {text, index?}`.\n",
+            "  - Shapes, Text & Tables: `shape.insert {preset:\"rect\"|\"roundRect\"|\"ellipse\", rect:[x,y,w,h], text?}`, `shape.fill {color, ids?}`, `shape.line {color?, none?:true, width?, ids?}`, `insert.textBox {rect:[x,y,w,h], text?}`, `insert.table {rows, cols, rect:[x,y,w,h]}`, `text.set {id?, text, cell?:[r,c]}`, `edit.select {ids:[id]}`.\n",
+            "  - Typography & Theme: `format.font {family}`, `format.size {size}`, `format.bold {on?:true}`, `format.color {color:\"#RRGGBB\"}`, `format.align {align:\"left\"|\"center\"|\"right\"}`, `format.bullets {on:true, char?:\"•\"}`, `design.theme {name}`, `design.colors {colors:{dk1,lt1,dk2,lt2,accent1..6}}`, `design.fonts {major, minor}`, `design.background {color:\"#RRGGBB\", all?:bool}`.\n",
+            "  - Inspect & Banned Fake IDs: Real inspect IDs are `file.info`, `document.inspect` (ONLY after opening/creating a deck), `slide.inspect {index?}`, `shape.inspect {id}`, `commands.list {filter?}`, `file.render {slide?}`. **NEVER** pass fake/UI IDs (`command.list`, `app.info`, `batch`, `file.inspect`, `slide.render`) to `deck__run_command`!\n",
+            "- **Mandatory QA**: Run `doc__ooxml_validate {path}` (`valid:true`) + `doc__pptx_inventory {path, include_notes:true}` (`qa.status == \"ok\"`, 0 manual bullets/placeholders/overflow) + `deck__render_slide`."
         ),
         "pdf" => {
             if compact_pdf {
@@ -476,6 +481,32 @@ mod tests {
             grid_pb.len() < 2_200,
             "grid playbook should remain concise, got {} chars",
             grid_pb.len()
+        );
+    }
+
+    #[test]
+    fn deck_playbook_promotes_outline_to_pptx_omits_keep_going_and_bans_hallucinated_ids() {
+        let deck_pb = build_app_playbooks(&["deck".into()], &[], false);
+        for needle in [
+            "doc__outline_to_pptx",
+            "doc__pptx_inventory",
+            "doc__ooxml_validate",
+            "slide.notes",
+            "format.bullets",
+            "text.set",
+            "commands.list",
+            "document.inspect",
+            "OMIT `keepGoing`",
+            "qa.status == \"ok\"",
+        ] {
+            assert!(
+                deck_pb.contains(needle),
+                "missing `{needle}` in deck playbook"
+            );
+        }
+        assert!(
+            !deck_pb.contains("keepGoing?"),
+            "deck__batch signature must not advertise unsupported `keepGoing?` CLI flag"
         );
     }
 }
