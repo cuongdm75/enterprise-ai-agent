@@ -21,6 +21,7 @@ pub mod toolset;
 pub mod trace;
 pub mod verifier;
 pub mod visual_verifier;
+pub mod xlsx_builder;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;

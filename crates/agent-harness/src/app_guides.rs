@@ -73,7 +73,7 @@ pub fn build_ecosystem_overview(configured_servers: &[String]) -> String {
 
     let catalog = [
         ("word", "WordCraft (`word__*`)", "Build `.docx` in 1 step via `doc__markdown_to_docx` (styles/TOC/tables/template placeholders), then open/polish/redline/export PDF via `word__open_document` + `word__batch` + `word__save_document` (QA: `doc__ooxml_validate`, `doc__extract_text`, `doc__ooxml_read_part`)."),
-        ("grid", "GridCraft (`grid__*`)", "Spreadsheets (A1, `=` formulas) to `.xlsx`/`.csv` (`grid__write_range`, `grid__execute_command`; QA: `doc__xlsx_audit`, `doc__ooxml_validate`)."),
+        ("grid", "GridCraft (`grid__*`)", "Create/edit spreadsheets to `.xlsx`/`.csv` (`doc__spec_to_xlsx` 1-step builder; `grid__open_workbook`, `grid__write_range`, `grid__execute_command`; QA: `doc__xlsx_audit`, `doc__ooxml_validate`)."),
         ("deck", "DeckCraft (`deck__*`)", "Presentations (960x540 pt, y-down) to `.pptx` (`deck__new_presentation`, `deck__add_slide`, `deck__run_command`/`deck__batch`, `deck__save_presentation`; QA: `doc__pptx_inventory`, `doc__ooxml_validate`)."),
         ("pdf", "PdfCraft (`pdf__*`)", "Inspect, OCR, redact, sign, split/combine, `doc_extract_vectors`, `doc_export_dxf` (`pdf__tool_search`+`pdf__tool_call` or `pdf__command_run`; QA: `doc__pdf_check_bboxes`)."),
         ("cad", "CADCraft (`cad__*`)", "2D/3D CAD (y-up); `cad__open`, `cad__command_line`/`cad__execute`, `cad__render`, `cad__save` (`.dwg`/`.dxf`/`.pdf`/`.svg`; converts PdfCraft DXF to DWG)."),
@@ -155,10 +155,12 @@ fn playbook_for_server(server: &str, compact_pdf: bool) -> Option<String> {
             "- **2-Stage QA (read-only)**: Run `doc__ooxml_validate` + `doc__extract_text` (`doc__ooxml_read_part` for header/footer) to confirm real content."
         ),
         "grid" => concat!(
-            "### GridCraft (`grid__*`)\n",
-            "- **Coordinates**: A1 notation (`\"B2\"`, `\"A1:D10\"`, `\"Sheet2!A1:B3\"`). Leading `=` strings in `grid__write_range`/`grid__set_cell` are formulas (`parse:false` avoids coercion).\n",
-            "- **Recipe & Meta**: `grid__new_workbook {sample?}` / `grid__open_workbook {path}` -> `grid__write_range {range, values, parse?}` / `grid__set_cell {cell, input}` / `grid__format_range {range, bold?, numberFormat?, ...}` / `grid__create_table {range, header?}` / `grid__insert_chart {range, type, title?}` / `grid__sort_range {keys, range?}` / `grid__filter {column, values?}` -> `grid__read_range {range?, sheet?, formulas?}` / `grid__get_cell {cell}` / `grid__evaluate_formula {formula}` / `grid__inspect_workbook` -> `grid__save_workbook {path:\"<workspace>/out.xlsx\"}`.\n",
-            "- **Commands (`grid__list_commands {search?}` at most once -> `grid__execute_command {command, params?, doc?, window?}`; `grid__list_functions {category?, search?}`)**: `cell.set {cell?, input, sheet?}`, `range.setValues {range?, values, parse?}`, `sheet.rename {sheet?, name}`, `insert.table`, `insert.chart`, `data.sort`, `file.saveAs {path}` (`.xlsx`/`.csv`/`.pdf`). QA: `doc__xlsx_audit`, `doc__ooxml_validate`."
+            "### GridCraft (`grid__*`) & Deterministic XLSX Builder (`doc__spec_to_xlsx`)\n",
+            "- **Preferred 1-step path for new `.xlsx`**: Call `doc__spec_to_xlsx {output_path:\"<workspace>/out.xlsx\", spec:{title?, table_style?:\"financial\"|\"navy\", sheets:[{name, title?, columns:[{header, number_format?, width?}], rows:[...]}]}}` (or `spec_path`/`csv_path`) to emit a multi-sheet, typed, formula-cached, styled `.xlsx` (bold headers, auto-widths, freeze panes, autofilter) in one step.\n",
+            "- **Interactive GridCraft (`grid__*` for editing `.xlsx`, charts & recalc)**: `grid__open_workbook {path}` / `grid__new_workbook {sample?}` returns integer `id` >= 1 (omit `doc` for active workbook; **NEVER pass `doc: 0` or `doc: null`**). Save early directly in `<workspace>/out.xlsx` via `grid__save_workbook`.\n",
+            "- **`grid__write_range {range, values, doc?, parse?}` hazards**: **NO `sheet` argument** (encode sheet in A1 `range`: `\"Summary!A1:E12\"` or `\"'Assumptions Inputs'!A1:D20\"`). `values` is a 2D array of scalars (`string|number|boolean|null`, NEVER 3D nested arrays). Leading `=` parses as formula (ASCII `-`/`\"` only, no `–`/`’`; pass `parse:false` for literal `=`/`+`/`-`; ban `XLOOKUP`/`SEQUENCE` — use `INDEX`/`MATCH`).\n",
+            "- **Commands (`grid__list_commands` <= 1x -> `grid__execute_command {command, params?, doc?}`)**: `home.insertSheet {name}`, `sheet.rename {sheet?, name}`, `sheet.activate {sheet}`, `home.deleteSheet {sheet?}`, `home.numberFormat {range?, code}`, `home.autofitColumnWidth {sheet?}`, `home.borders {range?, preset}`, `insert.table`, `insert.chart {range?, type?, title?, at?}`, `data.filter`, `file.saveAs {path}`. **NEVER** guess `workbook.new`, `sheet.insert`, `insert.sheet`, `sheet.delete`, `sheet.list`, `commands.list`, or pass `doc__xlsx_audit` inside `grid__execute_command`.\n",
+            "- **QA (top-level tools)**: `doc__xlsx_audit {path}` (`status:\"success\"`, `totalErrors:0`, `uncachedFormulas:0`, `emptySheets:0`, `numbersStoredAsText:0`), `doc__ooxml_validate {path}`, `doc__extract_text {path}`."
         ),
         "deck" => concat!(
             "### DeckCraft (`deck__*`)\n",
@@ -450,5 +452,30 @@ mod tests {
         assert!(mail_pb.contains("file.export*"));
         assert!(mail_pb.contains("AlreadyExists"));
         assert!(mail_pb.contains("mail_export_v1"));
+    }
+
+    #[test]
+    fn grid_playbook_promotes_spec_to_xlsx_and_bans_audit_failure_traps() {
+        let grid_pb = build_app_playbooks(&["grid".into()], &[], false);
+        for needle in [
+            "doc__spec_to_xlsx",
+            "NO `sheet` argument",
+            "NEVER pass `doc: 0`",
+            "home.insertSheet",
+            "home.deleteSheet",
+            "sheet.rename",
+            "doc__xlsx_audit",
+            "numbersStoredAsText:0",
+        ] {
+            assert!(
+                grid_pb.contains(needle),
+                "missing `{needle}` in grid playbook"
+            );
+        }
+        assert!(
+            grid_pb.len() < 2_200,
+            "grid playbook should remain concise, got {} chars",
+            grid_pb.len()
+        );
     }
 }

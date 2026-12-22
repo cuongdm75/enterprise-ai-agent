@@ -44,6 +44,7 @@ pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
         push_unique("doc__ooxml_read_part");
     }
     if active.contains("grid") {
+        push_unique("doc__spec_to_xlsx");
         push_unique("doc__xlsx_audit");
         push_unique("doc__ooxml_validate");
         push_unique("doc__ooxml_read_part");
@@ -68,12 +69,17 @@ pub fn doc_markdown_to_docx_tool_spec() -> ToolSpec {
     spec_for_doc_tool("doc__markdown_to_docx")
 }
 
+pub fn doc_spec_to_xlsx_tool_spec() -> ToolSpec {
+    spec_for_doc_tool("doc__spec_to_xlsx")
+}
+
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     [
         "doc__extract_text",
         "doc__markdown_to_docx",
         "doc__ooxml_validate",
         "doc__ooxml_read_part",
+        "doc__spec_to_xlsx",
         "doc__xlsx_audit",
         "doc__pptx_inventory",
         "doc__pdf_check_bboxes",
@@ -159,9 +165,10 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
                 "required": ["path"]
             }),
         },
+        "doc__spec_to_xlsx" => crate::xlsx_builder::spec_to_xlsx_tool_spec(),
         "doc__xlsx_audit" => ToolSpec {
             name: "doc__xlsx_audit".to_string(),
-            description: "Audit an Excel workbook (.xlsx/.xlsm) for formula error cells (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!), uncached formulas, unportable spill functions (XLOOKUP/XMATCH/SORT/FILTER/UNIQUE/SEQUENCE), and external workbook links.".to_string(),
+            description: "Audit an Excel workbook (.xlsx/.xlsm) for formula error cells (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!), uncached formulas, empty worksheets, numbers stored as text, unresolved placeholders, unportable spill functions (XLOOKUP/XMATCH/SORT/FILTER/UNIQUE/SEQUENCE), and external workbook links.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -270,6 +277,7 @@ pub fn execute_doc_tool_with_workspace(
                 .unwrap_or_else(|| DEFAULT_READ_PART_BYTES.min(cap));
             ooxml_read_part(&path, part, offset, req_max)
         }
+        "doc__spec_to_xlsx" => crate::xlsx_builder::execute_spec_to_xlsx_tool(workspace, args),
         "doc__xlsx_audit" => {
             let path = require_existing_file_in_workspace(workspace, args)?;
             xlsx_audit(&path)
@@ -1400,6 +1408,12 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
     let mut total_formulas = 0usize;
     let mut total_errors = 0usize;
     let mut uncached_formulas = 0usize;
+    let mut total_populated_cells = 0usize;
+    let mut empty_sheet_names: Vec<String> = Vec::new();
+    let mut numbers_stored_as_text = 0usize;
+    let mut numbers_as_text_samples: Vec<String> = Vec::new();
+    let mut unresolved_placeholders = 0usize;
+    let mut placeholder_samples: Vec<String> = Vec::new();
     let mut sheets_out = Vec::with_capacity(sheet_targets.len());
     let mut error_summary: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
 
@@ -1417,9 +1431,12 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
         );
         let sh_root = parse_xml_tree(sh_xml)?;
 
+        let row_count = sh_root.find_descendants_local("row").len();
         let mut sheet_formulas = 0usize;
         let mut sheet_uncached = 0usize;
         let mut sheet_errors = 0usize;
+        let mut sheet_populated = 0usize;
+        let mut sheet_num_as_text = 0usize;
 
         for cell in sh_root.find_descendants_local("c") {
             let cell_ref = cell.attr_local("r").unwrap_or("?");
@@ -1468,6 +1485,30 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
             };
 
             let trimmed_val = resolved_val.trim();
+            if f_node.is_some() || !trimmed_val.is_empty() {
+                sheet_populated += 1;
+                total_populated_cells += 1;
+            }
+
+            let is_string_cell =
+                f_node.is_none() && matches!(cell_type, "s" | "inlineStr" | "str");
+            if is_string_cell && crate::xlsx_builder::is_number_stored_as_text(trimmed_val) {
+                numbers_stored_as_text += 1;
+                sheet_num_as_text += 1;
+                if numbers_as_text_samples.len() < MAX_ERROR_CELL_SAMPLES {
+                    numbers_as_text_samples
+                        .push(format!("{sheet_name}!{cell_ref} (\"{trimmed_val}\")"));
+                }
+            }
+            if !trimmed_val.is_empty()
+                && let Some(ph) = crate::xlsx_builder::find_unresolved_placeholder(trimmed_val)
+            {
+                unresolved_placeholders += 1;
+                if placeholder_samples.len() < MAX_ERROR_CELL_SAMPLES {
+                    placeholder_samples.push(format!("{sheet_name}!{cell_ref} ({ph})"));
+                }
+            }
+
             let is_excel_err_token = EXCEL_ERROR_TOKENS.contains(&trimmed_val);
             if cell_type == "e" || is_excel_err_token {
                 let code = if trimmed_val.is_empty() {
@@ -1487,13 +1528,51 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
             }
         }
 
+        let is_empty_sheet = sheet_populated == 0;
+        if is_empty_sheet {
+            empty_sheet_names.push(sheet_name.clone());
+            warnings.push(format!(
+                "Worksheet `{sheet_name}` is empty (0 populated cells)"
+            ));
+        }
+
         sheets_out.push(json!({
             "name": sheet_name,
             "path": sheet_path,
+            "rows": row_count,
+            "populatedCells": sheet_populated,
+            "empty": is_empty_sheet,
             "formulas": sheet_formulas,
             "uncachedFormulas": sheet_uncached,
             "errors": sheet_errors,
+            "numbersStoredAsText": sheet_num_as_text,
         }));
+    }
+
+    if numbers_stored_as_text > 0 {
+        warnings.push(format!(
+            "Found {numbers_stored_as_text} number(s) stored as text (e.g. {})",
+            numbers_as_text_samples
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if unresolved_placeholders > 0 {
+        warnings.push(format!(
+            "Found {unresolved_placeholders} unresolved placeholder(s) (e.g. {})",
+            placeholder_samples
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if total_populated_cells == 0 {
+        warnings.push("Workbook contains zero populated cells across all worksheets".to_string());
     }
 
     let mut summary_map = serde_json::Map::new();
@@ -1507,7 +1586,7 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
         );
     }
 
-    let status = if total_errors > 0 {
+    let status = if total_errors > 0 || total_populated_cells == 0 {
         "errors_found"
     } else {
         "success"
@@ -1515,9 +1594,17 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
 
     Ok(json!({
         "status": status,
+        "totalSheets": sheets_out.len(),
+        "populatedCells": total_populated_cells,
+        "emptySheets": empty_sheet_names.len(),
+        "emptySheetNames": empty_sheet_names,
         "totalFormulas": total_formulas,
         "totalErrors": total_errors,
         "uncachedFormulas": uncached_formulas,
+        "numbersStoredAsText": numbers_stored_as_text,
+        "numbersStoredAsTextSamples": numbers_as_text_samples,
+        "unresolvedPlaceholders": unresolved_placeholders,
+        "placeholderSamples": placeholder_samples,
         "sheets": sheets_out,
         "errorSummary": Value::Object(summary_map),
         "warnings": warnings,
@@ -2701,6 +2788,7 @@ mod tests {
                 "doc__markdown_to_docx",
                 "doc__ooxml_validate",
                 "doc__ooxml_read_part",
+                "doc__spec_to_xlsx",
                 "doc__xlsx_audit",
                 "doc__pptx_inventory",
                 "doc__pdf_check_bboxes",
@@ -2905,6 +2993,64 @@ mod tests {
         let warnings_str = res["warnings"].to_string();
         assert!(warnings_str.contains("XLOOKUP"));
         assert!(warnings_str.contains("external workbook reference"));
+    }
+
+    #[test]
+    fn xlsx_audit_detects_empty_sheets_numbers_as_text_and_placeholders() {
+        let tmp = TempDir::new().unwrap();
+        let xlsx = write_zip_file(
+            tmp.path(),
+            "quality_issues.xlsx",
+            &[
+                ("[Content_Types].xml", b"<Types/>"),
+                (
+                    "xl/workbook.xml",
+                    br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="BlankTab" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    br#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#,
+                ),
+                (
+                    "xl/sharedStrings.xml",
+                    r#"<sst><si><t>2026</t></si><si><t>1250.75</t></si><si><t>[Giá] USD</t></si></sst>"#.as_bytes(),
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    br#"<worksheet><sheetData>
+                        <row r="1">
+                            <c r="A1" t="s"><v>0</v></c>
+                            <c r="B1" t="s"><v>1</v></c>
+                            <c r="C1" t="s"><v>2</v></c>
+                        </row>
+                    </sheetData></worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/sheet2.xml",
+                    br#"<worksheet><sheetData/></worksheet>"#,
+                ),
+            ],
+        );
+
+        let res: Value = serde_json::from_str(
+            &execute_doc_tool("doc__xlsx_audit", &json!({ "path": xlsx }), 8192).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["totalSheets"], 2);
+        assert_eq!(res["populatedCells"], 3);
+        assert_eq!(res["emptySheets"], 1);
+        assert_eq!(res["emptySheetNames"][0], "BlankTab");
+        // "2026" (year) is NOT flagged; "1250.75" IS flagged as number stored as text
+        assert_eq!(res["numbersStoredAsText"], 1);
+        assert!(res["numbersStoredAsTextSamples"][0]
+            .as_str()
+            .unwrap()
+            .contains("Data!B1"));
+        assert_eq!(res["unresolvedPlaceholders"], 1);
+        assert!(res["placeholderSamples"][0]
+            .as_str()
+            .unwrap()
+            .contains("Data!C1"));
     }
 
     #[test]
