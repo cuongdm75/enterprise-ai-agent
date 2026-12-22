@@ -336,10 +336,10 @@ fn generate_deterministic_quality_xlsx_samples_and_verify_all_ooxml_invariants()
                             ],
                             [
                                 "Tra cứu NPV Kịch bản Cơ sở (INDEX/MATCH)",
-                                0,
-                                0,
-                                0,
-                                0,
+                                null,
+                                null,
+                                null,
+                                null,
                                 "=INDEX(F3:F5, MATCH(\"Kịch bản Cơ sở (Base)\", A3:A5, 0))",
                                 "=INDEX(G3:G5, MATCH(\"Kịch bản Cơ sở (Base)\", A3:A5, 0))",
                                 "=AVERAGE(H3:H5)"
@@ -562,7 +562,7 @@ fn generate_deterministic_quality_xlsx_samples_and_verify_all_ooxml_invariants()
                                 "",
                                 "",
                                 "",
-                                0.08,
+                                { "value": 0.08, "number_format": "percent", "role": "input" },
                                 "=ROUND(H11*G12, 0)",
                                 ""
                             ],
@@ -636,10 +636,10 @@ fn generate_deterministic_quality_xlsx_samples_and_verify_all_ooxml_invariants()
         &[
             "BOQ Thiết bị Chính",
             "Tổng hợp Nhóm Thiết bị",
-            "992145000",  // Pre-tax subtotal = 370M + 87M + 39.6M + 139.425M + 23.52M + 92M + 35.6M + 215M - wait: let's check exact sum!
-        ]
-        .split_at(2)
-        .0, // verify exact subtotal dynamically below
+            "1002145000",
+            "80171600",
+            "1082316600",
+        ],
     );
 
     // Confirm exact subtotal & grand total in Sample 3 via doc__extract_text
@@ -653,6 +653,38 @@ fn generate_deterministic_quality_xlsx_samples_and_verify_all_ooxml_invariants()
     assert!(body3.contains("1002145000"), "missing subtotal 1002145000:\n{body3}");
     assert!(body3.contains("80171600"), "missing VAT 80171600:\n{body3}");
     assert!(body3.contains("1082316600"), "missing GRAND TOTAL 1082316600:\n{body3}");
+
+    // Verify cell G12 (VAT 8% = 0.08 inside VND column G) uses explicit percentage numFmt `0.0%`, not VND `₫`
+    let mut z3 = ZipArchive::new(File::open(&sample_3).unwrap()).unwrap();
+    let mut sh3_xml = String::new();
+    z3.by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut sh3_xml)
+        .unwrap();
+    let mut st3_xml = String::new();
+    z3.by_name("xl/styles.xml")
+        .unwrap()
+        .read_to_string(&mut st3_xml)
+        .unwrap();
+    let g12_pos = sh3_xml.find("<c r=\"G12\" s=\"").expect("G12 cell with style");
+    let after_s = &sh3_xml[g12_pos + "<c r=\"G12\" s=\"".len()..];
+    let xf_idx: usize = after_s[..after_s.find('"').unwrap()].parse().unwrap();
+    let cell_xfs_sec = st3_xml
+        .split("<cellXfs")
+        .nth(1)
+        .unwrap()
+        .split("</cellXfs>")
+        .next()
+        .unwrap();
+    let xf_tags: Vec<&str> = cell_xfs_sec.split("<xf ").skip(1).collect();
+    let g12_xf = xf_tags[xf_idx];
+    let nf_after = &g12_xf[g12_xf.find("numFmtId=\"").unwrap() + "numFmtId=\"".len()..];
+    let g12_num_fmt_id = &nf_after[..nf_after.find('"').unwrap()];
+    let expected_nf_tag = format!("<numFmt numFmtId=\"{g12_num_fmt_id}\" formatCode=\"0.0%\"/>");
+    assert!(
+        st3_xml.contains(&expected_nf_tag),
+        "expected G12 style index {xf_idx} (numFmtId={g12_num_fmt_id}) to map to `0.0%`, styles.xml:\n{st3_xml}"
+    );
 
     // =========================================================================
     // Sample 4: Direct CSV -> Styled XLSX Conversion (`csv_path`)

@@ -1790,7 +1790,10 @@ fn validate_formula_text(formula_no_eq: &str, loc: &str) -> std::result::Result<
     }
 
     // Check banned dynamic-array spill functions outside string/sheet quotes
-    for banned in find_called_functions(trimmed, BANNED_SPILL_FUNCTIONS) {
+    if let Some(banned) = find_called_functions(trimmed, BANNED_SPILL_FUNCTIONS)
+        .into_iter()
+        .next()
+    {
         return Err(format!(
             "unportable dynamic-array function `{banned}` in formula `={trimmed}` at `{loc}`; use portable Excel 2007+ functions (`INDEX`/`MATCH`, `SUMIFS`, `COUNTIFS`, `IFERROR`) or pre-sort/filter rows in the spec"
         ));
@@ -3517,10 +3520,11 @@ impl<'t, 'a> FormulaParser<'t, 'a> {
                     return Err("#VALUE!");
                 }
                 let mut matched = None;
-                for pair in args.chunks_exact(2) {
-                    let c = self.node_to_scalar(pair[0].clone()).as_bool_coerced()?;
+                let mut pair_it = args.iter();
+                while let (Some(cond_arg), Some(val_arg)) = (pair_it.next(), pair_it.next()) {
+                    let c = self.node_to_scalar(cond_arg.clone()).as_bool_coerced()?;
                     if c {
-                        matched = Some(self.node_to_scalar(pair[1].clone()));
+                        matched = Some(self.node_to_scalar(val_arg.clone()));
                         break;
                     }
                 }
@@ -3560,12 +3564,13 @@ impl<'t, 'a> FormulaParser<'t, 'a> {
                 let len = first_cells.len();
                 let first_crit = self.node_to_scalar(args[1].clone());
                 let mut pairs = vec![(first_cells, first_crit)];
-                for chunk in args[2..].chunks_exact(2) {
-                    let cells = flatten_2d(self.expand_range_2d(&chunk[0])?);
+                let mut rem_it = args[2..].iter();
+                while let (Some(range_arg), Some(crit_arg)) = (rem_it.next(), rem_it.next()) {
+                    let cells = flatten_2d(self.expand_range_2d(range_arg)?);
                     if cells.len() != len {
                         return Ok(ExprVal::Scalar(EvalVal::Error("#VALUE!")));
                     }
-                    let crit = self.node_to_scalar(chunk[1].clone());
+                    let crit = self.node_to_scalar(crit_arg.clone());
                     pairs.push((cells, crit));
                 }
                 let mut cnt = 0usize;
@@ -3618,12 +3623,13 @@ impl<'t, 'a> FormulaParser<'t, 'a> {
                 let target_cells = flatten_2d(self.expand_range_2d(&args[0])?);
                 let len = target_cells.len();
                 let mut crit_pairs = Vec::new();
-                for chunk in args[1..].chunks_exact(2) {
-                    let cells = flatten_2d(self.expand_range_2d(&chunk[0])?);
+                let mut rem_it = args[1..].iter();
+                while let (Some(range_arg), Some(crit_arg)) = (rem_it.next(), rem_it.next()) {
+                    let cells = flatten_2d(self.expand_range_2d(range_arg)?);
                     if cells.len() != len {
                         return Ok(ExprVal::Scalar(EvalVal::Error("#VALUE!")));
                     }
-                    let crit = self.node_to_scalar(chunk[1].clone());
+                    let crit = self.node_to_scalar(crit_arg.clone());
                     crit_pairs.push((cells, crit));
                 }
                 let mut matched_nums = Vec::new();
@@ -4566,7 +4572,7 @@ pub fn build_xlsx_from_spec(
 
                 let effective_role = cell_spec
                     .role
-                    .or_else(|| if row_is_auto_total { Some(CellRole::Total) } else { None })
+                    .or(row_is_auto_total.then_some(CellRole::Total))
                     .or_else(|| col_spec.and_then(|cs| cs.role))
                     .unwrap_or_else(|| infer_default_role(&cell_spec.payload, &sh.name, c, col_spec, spec));
 
@@ -4621,7 +4627,7 @@ pub fn build_xlsx_from_spec(
                     .align
                     .or_else(|| col_spec.and_then(|cs| cs.align))
                     .and_then(HAlign::xml_str)
-                    .or_else(|| match &cell_spec.payload {
+                    .or(match &cell_spec.payload {
                         CellPayload::Number(_) | CellPayload::Formula(_) => Some("right"),
                         CellPayload::DateSerial(_, _) | CellPayload::Bool(_) => Some("center"),
                         CellPayload::Text(_) => None,
@@ -4676,8 +4682,8 @@ pub fn build_xlsx_from_spec(
     let mut eval_engine = WorkbookEvalEngine::new(&positioned_sheets);
     let mut cached_results: HashMap<(usize, usize, usize), EvalVal> = HashMap::new();
 
-    for sh_idx in 0..positioned_sheets.len() {
-        let coords: Vec<(usize, usize, String)> = positioned_sheets[sh_idx]
+    for (sh_idx, pos_sheet) in positioned_sheets.iter().enumerate() {
+        let coords: Vec<(usize, usize, String)> = pos_sheet
             .grid
             .iter()
             .filter_map(|(&(r, c), cell)| match &cell.payload {
@@ -4693,7 +4699,7 @@ pub fn build_xlsx_from_spec(
                 let a1 = format!("{}{}", col_index_to_letters(c), r + 1);
                 return Err(format!(
                     "formula error `{code}` in `{}`!{a1} (`={f_text}`) — guard zero denominators with `IFERROR` / `IF(den=0,0,...)` and verify cell/sheet references",
-                    positioned_sheets[sh_idx].name
+                    pos_sheet.name
                 ));
             }
             cached_results.insert((sh_idx, r, c), val);
@@ -4894,9 +4900,9 @@ fn render_worksheet_xml(
 
     // Compute auto-fitted column widths considering headers, values, and cached formula outputs
     let mut col_widths = vec![10.0f64; pos_sh.total_cols];
-    for c in 0..pos_sh.total_cols {
+    for (c, col_w) in col_widths.iter_mut().enumerate() {
         if let Some(explicit_w) = sh_spec.columns.get(c).and_then(|cs| cs.width) {
-            col_widths[c] = explicit_w.clamp(4.0, 120.0);
+            *col_w = explicit_w.clamp(4.0, 120.0);
             continue;
         }
         let mut max_chars = 10usize;
@@ -4911,7 +4917,7 @@ fn render_worksheet_xml(
                 }
             }
         }
-        col_widths[c] = (max_chars as f64 * 1.12 + 2.0).clamp(10.0, 56.0);
+        *col_w = (max_chars as f64 * 1.12 + 2.0).clamp(10.0, 56.0);
     }
 
     let mut xml = String::with_capacity(pos_sh.grid.len() * 64 + 1024);
