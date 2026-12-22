@@ -84,7 +84,7 @@ impl HierarchicalRouter {
 
     /// Routes a user query (with optional input file paths) through Tier 1 -> Tier 2.
     pub async fn route(&self, query: &str, input_paths: &[&Path]) -> Result<RoutingDecision> {
-        let lower = query.to_ascii_lowercase();
+        let lower = query.to_lowercase();
         let (domain_scope, inferred_app) = infer_domain_and_app(&lower, input_paths);
         let action_group = ActionGroup::infer_from_query(query).unwrap_or(ActionGroup::Inspect);
 
@@ -893,5 +893,26 @@ mod tests {
             .expect("route office");
         assert_eq!(office.domain_scope, "office.document");
         assert_eq!(office.app_name.as_deref(), Some("word"));
+    }
+
+    #[tokio::test]
+    async fn uppercase_vietnamese_queries_hit_tier1_deterministic_fast_path() {
+        let (_dir, _storage, router) = setup_router();
+
+        let pdf_merge = router
+            .route("GỘP PDF hợp đồng quý 1", &[])
+            .await
+            .expect("route uppercase Vietnamese pdf merge");
+        assert_eq!(pdf_merge.tier, RoutingTier::Tier1Deterministic);
+        assert_eq!(pdf_merge.domain_scope, "office.pdf");
+        assert_eq!(pdf_merge.suggested_command.as_deref(), Some("combine"));
+
+        let word_conv = router
+            .route("CHUYỂN ĐỔI báo cáo Word sang docx", &[])
+            .await
+            .expect("route uppercase Vietnamese word convert");
+        assert_eq!(word_conv.tier, RoutingTier::Tier1Deterministic);
+        assert_eq!(word_conv.domain_scope, "office.document");
+        assert_eq!(word_conv.suggested_command.as_deref(), Some("convert"));
     }
 }

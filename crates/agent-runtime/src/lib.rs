@@ -64,12 +64,13 @@ pub use llm::{
     ProviderPurpose, VisionStatusDto, build_gateway, build_gateway_with_options,
     build_gateway_with_override, build_gateway_with_web_transport, build_model_pool,
     build_model_pool_with_options, build_model_pool_with_web_transport, build_provider,
-    build_provider_for_model_name, build_provider_for_model_name_with_web_transport,
-    build_provider_for_profile, build_provider_for_profile_with_web_transport,
-    build_provider_with_options, build_vision_provider, build_vision_provider_with_web_transport,
-    check_vision_status, latest_served_route_for, ping_llm, ping_llm_with_web_transport,
-    purpose_for_flow, reset_gateway_route_circuit, resolve_ollama_api_key,
-    resolve_provider_api_key,
+    build_provider_for_model_name, build_provider_for_model_name_with_options,
+    build_provider_for_model_name_with_web_transport, build_provider_for_profile,
+    build_provider_for_profile_with_options, build_provider_for_profile_with_web_transport,
+    build_provider_with_options, build_vision_provider, build_vision_provider_with_options,
+    build_vision_provider_with_web_transport, check_vision_status, latest_served_route_for,
+    latest_served_route_for_job, ping_llm, ping_llm_with_web_transport, purpose_for_flow,
+    reset_gateway_route_circuit, resolve_ollama_api_key, resolve_provider_api_key,
 };
 pub use mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 pub use paths::{default_mcp_servers, resolve_data_dir, resolve_mock_craft_mcp};

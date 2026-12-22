@@ -87,7 +87,7 @@ use crate::knowledge_service::{
 };
 use crate::llm::{
     ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool_with_options,
-    build_provider, build_provider_with_options, build_vision_provider_with_web_transport,
+    build_provider, build_provider_with_options, build_vision_provider_with_options,
     check_vision_status, latest_served_route_for, latest_served_route_for_job, purpose_for_flow,
     reset_gateway_route_circuit,
 };
@@ -1877,7 +1877,11 @@ impl AgentRuntime {
             self.paths.clone(),
             cfg,
         )
-        .with_vision_llm(build_vision_provider_with_web_transport(cfg, web_transport))
+        .with_vision_llm(build_vision_provider_with_options(
+            cfg,
+            web_transport,
+            Some(Arc::clone(&self.fallback_callback)),
+        ))
         .with_model_pool(pool)
         .with_user_rules(rules)
         .with_tool_registry(Arc::clone(&self.tool_registry))
@@ -2573,6 +2577,13 @@ impl AgentRuntime {
         event_sink: Arc<dyn SwarmEventSink>,
         llm_override: Option<&str>,
     ) -> Result<(SwarmRun, Arc<SwarmOrchestrator>)> {
+        let has_input_path = input
+            .input_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if input.prompt.trim().is_empty() && !has_input_path {
+            anyhow::bail!("Nội dung yêu cầu không được để trống.");
+        }
         self.paths.ensure_dirs()?;
         let cfg = self.config_snapshot();
         let target_conversation_id = input
@@ -2583,6 +2594,11 @@ impl AgentRuntime {
             .map(str::to_string);
 
         let ws_canon = if let Some(ref conv_id) = target_conversation_id {
+            if self.is_job_locked(conv_id) {
+                anyhow::bail!(
+                    "Phiên làm việc `{conv_id}` đang chạy hoặc đang chờ xử lý; vui lòng đợi lượt hiện tại hoàn tất."
+                );
+            }
             let existing_job = self.storage.get_job(conv_id)?;
             Self::ensure_chat_turn_mutable(&existing_job)?;
             if let Some(existing_swarm) = self.storage.get_swarm_run_by_job(conv_id)?
@@ -2628,7 +2644,11 @@ impl AgentRuntime {
                 self.paths.clone(),
                 &cfg,
             )
-            .with_vision_llm(build_vision_provider_with_web_transport(&cfg, web_transport))
+            .with_vision_llm(build_vision_provider_with_options(
+                &cfg,
+                web_transport,
+                Some(Arc::clone(&self.fallback_callback)),
+            ))
             .with_model_pool(pool)
             .with_user_rules(user_rules)
             .with_event_sink(event_sink)
@@ -2978,16 +2998,11 @@ impl AgentRuntime {
         input_path: Option<&Path>,
         llm_override: Option<&str>,
     ) -> Result<(String, JobRunGuard)> {
+        if text.trim().is_empty() && input_path.is_none() {
+            anyhow::bail!("Nội dung tin nhắn không được để trống.");
+        }
         self.ensure_dirs_cached()?;
         let cfg = self.config_snapshot();
-
-        let provider = self.build_runtime_provider(
-            &cfg,
-            ProviderPurpose::Chat {
-                prompt: text.to_string(),
-            },
-            llm_override,
-        )?;
 
         if let Some(conv_id) = conversation_id {
             let guard = self.try_acquire_job_guard(conv_id)?;
@@ -3003,6 +3018,13 @@ impl AgentRuntime {
                     sw.status.as_str()
                 );
             }
+            let provider = self.build_runtime_provider(
+                &cfg,
+                ProviderPurpose::Chat {
+                    prompt: text.to_string(),
+                },
+                llm_override,
+            )?;
             seed_chat_logs_from_job_messages(&self.storage, &job);
 
             let (input_canon, staged) = self.prepare_staged_input(
@@ -3143,6 +3165,13 @@ impl AgentRuntime {
             return Ok((job.id, guard));
         }
 
+        let provider = self.build_runtime_provider(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: text.to_string(),
+            },
+            llm_override,
+        )?;
         let ws_canon = self.new_job_workspace("chat")?;
         let ws_str = ws_canon.to_string_lossy().to_string();
         let (input_canon, staged) =
@@ -3506,7 +3535,7 @@ impl AgentRuntime {
             )
         {
             job.status = JobStatus::Failed;
-            job.last_error = Some(err_msg.to_string());
+            job.last_error = Some(agent_harness::format_actionable_error(err_msg));
             let _ = self.storage.update_job(&job);
         }
     }
@@ -3879,7 +3908,12 @@ impl AgentRuntime {
                 return Err(e);
             }
         };
-        match harness.retry_job(job_id, flow.as_ref()).await {
+        match llm_gateway::scope_job_id(
+            job_id.to_string(),
+            harness.retry_job(job_id, flow.as_ref()),
+        )
+        .await
+        {
             Ok(j) => {
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
@@ -9194,5 +9228,33 @@ done
         assert!(rt.list_conversations().unwrap().is_empty());
         assert!(rt.list_swarm_runs().unwrap().is_empty());
         assert!(rt.storage().list_chat_sessions(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn intake_rejects_empty_chat_and_swarm_prompts_without_input() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().to_path_buf())).unwrap();
+
+        let chat_err = rt
+            .chat_send_for_run("   \n\t  ", None, None, Some("scripted"))
+            .unwrap_err();
+        assert!(chat_err.to_string().contains("không được để trống"));
+
+        let swarm_err = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "   ".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: None,
+                    skill_hints: None,
+                    auto_apply_skill_improvements: None,
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .err()
+            .expect("empty swarm prompt should fail");
+        assert!(swarm_err.to_string().contains("không được để trống"));
     }
 }
