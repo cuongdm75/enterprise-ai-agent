@@ -76,6 +76,13 @@ struct CircuitBreakerState {
 }
 
 impl CircuitBreakerState {
+    fn can_attempt(&self, cooldown: Duration) -> bool {
+        let Some(opened_at) = self.opened_at else {
+            return true;
+        };
+        opened_at.elapsed() >= cooldown && !self.half_open_in_flight
+    }
+
     fn try_acquire(&mut self, cooldown: Duration) -> AcquireOutcome {
         let Some(opened_at) = self.opened_at else {
             return AcquireOutcome::AllowedClosed;
@@ -171,6 +178,13 @@ impl RouteEntry {
             in_active_chain,
             circuit: Mutex::new(CircuitBreakerState::default()),
         }
+    }
+
+    fn can_attempt_request(&self, cooldown: Duration) -> bool {
+        self.circuit
+            .lock()
+            .map(|g| g.can_attempt(cooldown))
+            .unwrap_or(true)
     }
 
     fn try_acquire_request(&self, cooldown: Duration) -> Option<HalfOpenProbeGuard<'_>> {
@@ -573,7 +587,7 @@ impl LlmGateway {
         req: EmbeddingRequest,
         opts: GatewayRequestOptions,
     ) -> GatewayResult<EmbeddingResponse> {
-        let (candidates, _, skipped_unconfigured) =
+        let (candidates, _, skipped_unconfigured, enforce_circuit) =
             self.select_candidates_with_circuit_info(opts.provider_id.as_deref())?;
         let total_candidates = candidates.len();
         let skipped_count = skipped_unconfigured.len();
@@ -581,10 +595,27 @@ impl LlmGateway {
         let mut attempts = 0usize;
 
         let mut pending_req = Some(req);
-        for (idx, (route, mut probe_guard)) in candidates.into_iter().enumerate() {
+        for (idx, route) in candidates.into_iter().enumerate() {
+            let has_more = idx + 1 < total_candidates;
+            let mut probe_guard = if enforce_circuit {
+                match route.try_acquire_request(self.circuit_cooldown) {
+                    Some(guard) => guard,
+                    None => {
+                        if has_more || attempts > 0 {
+                            attempt_errors.push(format!(
+                                "{}: skipped (circuit breaker open or half-open probe in flight)",
+                                route.backend.id()
+                            ));
+                            continue;
+                        }
+                        HalfOpenProbeGuard::none()
+                    }
+                }
+            } else {
+                HalfOpenProbeGuard::none()
+            };
             attempts += 1;
             let fallback_used = idx > 0;
-            let has_more = idx + 1 < total_candidates;
             let started = Instant::now();
 
             let mut effective_req = if has_more {
@@ -676,7 +707,15 @@ impl LlmGateway {
                     }
                     probe_guard.disarm();
 
-                    if !has_more || !self.should_fallback(&err) {
+                    if !self.should_fallback(&err) {
+                        if attempts <= 1 {
+                            return Err(err);
+                        }
+                        return Err(GatewayError::NoHealthyProvider {
+                            attempts: attempt_errors,
+                        });
+                    }
+                    if !has_more {
                         if attempts <= 1 && skipped_count == 0 {
                             return Err(err);
                         }
@@ -705,7 +744,7 @@ impl LlmGateway {
         opts: GatewayRequestOptions,
         on_event: Option<StreamEventCallback>,
     ) -> GatewayResult<GatewayChatResponse> {
-        let (candidates, skipped_primary_circuit, skipped_unconfigured) =
+        let (candidates, skipped_primary_circuit, skipped_unconfigured, enforce_circuit) =
             self.select_candidates_with_circuit_info(opts.provider_id.as_deref())?;
         let total_candidates = candidates.len();
         let skipped_count = skipped_unconfigured.len();
@@ -730,10 +769,27 @@ impl LlmGateway {
         });
 
         let mut pending_req = Some(req);
-        for (idx, (route, mut probe_guard)) in candidates.into_iter().enumerate() {
+        for (idx, route) in candidates.into_iter().enumerate() {
+            let has_more = idx + 1 < total_candidates;
+            let mut probe_guard = if enforce_circuit {
+                match route.try_acquire_request(self.circuit_cooldown) {
+                    Some(guard) => guard,
+                    None => {
+                        if has_more || attempts > 0 {
+                            attempt_errors.push(format!(
+                                "{}: skipped (circuit breaker open or half-open probe in flight)",
+                                route.backend.id()
+                            ));
+                            continue;
+                        }
+                        HalfOpenProbeGuard::none()
+                    }
+                }
+            } else {
+                HalfOpenProbeGuard::none()
+            };
             attempts += 1;
             let fallback_used = idx > 0 || pending_fallback_origin.is_some();
-            let has_more = idx + 1 < total_candidates;
             let started = Instant::now();
 
             let attempt_req = if has_more {
@@ -1023,7 +1079,7 @@ impl LlmGateway {
                             error = %err_msg,
                             "streaming route failed after emitting deltas; aborting fallback to avoid stream corruption"
                         );
-                        if attempts <= 1 && skipped_count == 0 {
+                        if attempts <= 1 {
                             return Err(err);
                         }
                         return Err(GatewayError::NoHealthyProvider {
@@ -1031,7 +1087,15 @@ impl LlmGateway {
                         });
                     }
 
-                    if !has_more || !self.should_fallback(&err) {
+                    if !self.should_fallback(&err) {
+                        if attempts <= 1 {
+                            return Err(err);
+                        }
+                        return Err(GatewayError::NoHealthyProvider {
+                            attempts: attempt_errors,
+                        });
+                    }
+                    if !has_more {
                         if attempts <= 1 && skipped_count == 0 {
                             return Err(err);
                         }
@@ -1075,9 +1139,10 @@ impl LlmGateway {
         &self,
         pinned_provider: Option<&str>,
     ) -> GatewayResult<(
-        Vec<(&RouteEntry, HalfOpenProbeGuard<'_>)>,
+        Vec<&RouteEntry>,
         Option<(String, ProviderKind, String, u64)>,
         Vec<String>,
+        bool,
     )> {
         if let Some(target) = pinned_provider.map(str::trim).filter(|s| !s.is_empty()) {
             let route = self
@@ -1085,7 +1150,7 @@ impl LlmGateway {
                 .iter()
                 .find(|r| r.enabled && r.backend.id() == target)
                 .ok_or_else(|| GatewayError::ProviderNotFound(target.to_string()))?;
-            return Ok((vec![(route, HalfOpenProbeGuard::none())], None, Vec::new()));
+            return Ok((vec![route], None, Vec::new(), false));
         }
 
         let enabled: Vec<&RouteEntry> = self
@@ -1124,11 +1189,7 @@ impl LlmGateway {
         };
 
         if active.len() == 1 {
-            return Ok((
-                vec![(active[0], HalfOpenProbeGuard::none())],
-                None,
-                skipped_unconfigured,
-            ));
+            return Ok((vec![active[0]], None, skipped_unconfigured, false));
         }
 
         let primary_open_info = active.first().and_then(|primary| {
@@ -1144,28 +1205,21 @@ impl LlmGateway {
                 })
         });
 
-        let available: Vec<(&RouteEntry, HalfOpenProbeGuard<'_>)> = active
+        let available: Vec<&RouteEntry> = active
             .iter()
             .copied()
-            .filter_map(|r| r.try_acquire_request(self.circuit_cooldown).map(|g| (r, g)))
+            .filter(|r| r.can_attempt_request(self.circuit_cooldown))
             .collect();
         if available.is_empty() {
-            return Ok((
-                active
-                    .into_iter()
-                    .map(|r| (r, HalfOpenProbeGuard::none()))
-                    .collect(),
-                None,
-                skipped_unconfigured,
-            ));
+            return Ok((active, None, skipped_unconfigured, false));
         }
         let skipped_primary = match (&primary_open_info, available.first()) {
-            (Some((pid, _, _, _)), Some((first_avail, _))) if first_avail.backend.id() != pid => {
+            (Some((pid, _, _, _)), Some(first_avail)) if first_avail.backend.id() != pid => {
                 primary_open_info
             }
             _ => None,
         };
-        Ok((available, skipped_primary, skipped_unconfigured))
+        Ok((available, skipped_primary, skipped_unconfigured, true))
     }
 
     fn should_fallback(&self, err: &GatewayError) -> bool {
@@ -2880,5 +2934,171 @@ mod tests {
         assert_eq!(r3.provider_id, "primary");
         assert_eq!(r3.response.content, "recovered after cancel");
         assert!(!gw.is_route_circuit_open("primary"));
+    }
+
+    #[tokio::test]
+    async fn non_fallbackable_error_is_preserved_when_unconfigured_fallback_is_skipped() {
+        let missing_key_cfg = GatewayProviderConfig::new(
+            "ollama-cloud-no-key",
+            ProviderKind::Ollama,
+            "https://ollama.com",
+            "gpt-oss:120b",
+        );
+        let primary = FakeBackend::new(
+            "primary",
+            ProviderKind::OpenAiCompatible,
+            "gpt-4o",
+            vec![Err(GatewayError::Api {
+                provider: "primary".into(),
+                status: 400,
+                body: "bad request".into(),
+            })],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_provider(missing_key_cfg)
+            .primary_route("primary")
+            .fallback_routes(vec!["ollama-cloud-no-key".into()])
+            .build()
+            .unwrap();
+
+        let err = gw
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("hi")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            GatewayError::Api {
+                provider, status, ..
+            } => {
+                assert_eq!(provider, "primary");
+                assert_eq!(status, 400);
+            }
+            other => panic!("expected GatewayError::Api(400), got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn healthy_primary_does_not_reserve_half_open_probe_on_fallback() {
+        struct ControlledPrimary {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl GatewayBackend for ControlledPrimary {
+            fn id(&self) -> &str {
+                "primary"
+            }
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Ollama
+            }
+            fn model_name(&self) -> &str {
+                "primary-model"
+            }
+            async fn chat_normalized(
+                &self,
+                _req: ChatRequest,
+                _opts: &GatewayRequestOptions,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(NormalizedChatResponse {
+                    content: "primary ok".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "primary-model".into(),
+                })
+            }
+            async fn chat_stream_normalized(
+                &self,
+                req: ChatRequest,
+                opts: &GatewayRequestOptions,
+                _on_event: Option<StreamEventCallback>,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                self.chat_normalized(req, opts).await
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let primary = Arc::new(ControlledPrimary {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let fallback = FakeBackend::new(
+            "fallback",
+            ProviderKind::Ollama,
+            "fallback-model",
+            vec![Ok(NormalizedChatResponse {
+                content: "fb".into(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                finish_reason: Some("stop".into()),
+                model: "fallback-model".into(),
+            })],
+        );
+
+        let cooldown = Duration::from_millis(40);
+        let gw = Arc::new(
+            LlmGateway::builder()
+                .add_backend(primary, None)
+                .add_backend(fallback, None)
+                .primary_route("primary")
+                .fallback_routes(vec!["fallback".into()])
+                .circuit_breaker(1, cooldown)
+                .build()
+                .unwrap(),
+        );
+
+        // Put fallback's circuit into open state, then wait past cooldown so it is half-open ready.
+        let fb_route = gw
+            .routes
+            .iter()
+            .find(|r| r.backend.id() == "fallback")
+            .unwrap();
+        assert!(fb_route.record_failure(1, cooldown));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(fb_route.can_attempt_request(cooldown));
+
+        let gw_task = Arc::clone(&gw);
+        let handle = tokio::spawn(async move {
+            gw_task
+                .chat_gateway(
+                    ChatRequest {
+                        messages: vec![Message::user("hi")],
+                        tools: Vec::new(),
+                    },
+                    GatewayRequestOptions::default(),
+                )
+                .await
+        });
+
+        started.notified().await;
+        // While primary is in flight, fallback's half-open probe slot must NOT be reserved.
+        assert!(
+            fb_route.can_attempt_request(cooldown),
+            "fallback half-open probe slot must remain free while primary is running"
+        );
+        {
+            let guard = fb_route.circuit.lock().unwrap();
+            assert!(!guard.half_open_in_flight);
+        }
+
+        release.notify_one();
+        let resp = handle.await.unwrap().unwrap();
+        assert_eq!(resp.provider_id, "primary");
+        assert_eq!(resp.response.content, "primary ok");
+        assert!(
+            fb_route.can_attempt_request(cooldown),
+            "fallback half-open probe slot must still be free after primary succeeds"
+        );
     }
 }
