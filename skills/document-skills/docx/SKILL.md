@@ -4,7 +4,7 @@ description: "Tạo, đọc, phân tích, chỉnh sửa và redline tài liệu 
 allowed-tools: [word__*, doc__extract_text, doc__ooxml_validate, doc__ooxml_read_part, file__inspect, file__list_dir, file__read_chunk]
 argument-hint: "<đường dẫn .docx hoặc yêu cầu tạo tài liệu>"
 tags: [docx, word, document, tai-lieu, hop-dong, redline, ooxml]
-version: 2.1.0
+version: 2.2.0
 enabled: true
 source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-converted)"
 ---

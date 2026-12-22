@@ -4,7 +4,7 @@ description: "Đọc, trích xuất bảng/vector, gộp, tách, OCR, ký số, 
 allowed-tools: [pdf__*, doc__pdf_check_bboxes, file__inspect, file__list_dir, file__read_chunk]
 argument-hint: "<đường dẫn .pdf và tác vụ (trích xuất, điền form, OCR, xuất DXF...)>"
 tags: [pdf, form, ocr, extract, dxf, bieu-mau, tai-lieu]
-version: 2.1.0
+version: 2.2.0
 enabled: true
 source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-converted)"
 ---

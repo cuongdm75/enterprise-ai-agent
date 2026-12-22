@@ -4,7 +4,7 @@ description: "Thiết kế mới, chỉnh sửa theo template, tái cấu trúc 
 allowed-tools: [deck__*, doc__extract_text, doc__pptx_inventory, doc__ooxml_validate, doc__ooxml_read_part, file__inspect, file__list_dir, file__read_chunk]
 argument-hint: "<đường dẫn .pptx/.potx hoặc chủ đề slide cần tạo>"
 tags: [pptx, potx, slides, presentation, thuyet-trinh, deckcraft, ooxml]
-version: 2.1.0
+version: 2.2.0
 enabled: true
 source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-converted)"
 ---

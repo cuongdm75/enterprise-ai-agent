@@ -4,7 +4,7 @@ description: "Tạo, chỉnh sửa, phân tích và kiểm toán bảng tính Ex
 allowed-tools: [grid__*, doc__extract_text, doc__xlsx_audit, doc__ooxml_validate, doc__ooxml_read_part, file__inspect, file__list_dir, file__read_chunk]
 argument-hint: "<đường dẫn .xlsx/.csv hoặc yêu cầu lập bảng/mô hình tài chính>"
 tags: [xlsx, excel, spreadsheet, bang-tinh, tai-chinh, gridcraft, formula]
-version: 2.1.0
+version: 2.2.0
 enabled: true
 source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-converted)"
 ---

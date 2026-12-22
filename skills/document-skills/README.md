@@ -8,10 +8,10 @@ All external Python/Node/CLI/LibreOffice/Poppler dependencies have been replaced
 
 | Skill | Version | `allowed-tools` | Primary Craft MCP | Native Verification / Inspection Tools |
 |---|---|---|---|---|
-| [`docx`](docx/SKILL.md) | `2.1.0` | `word__*`, `doc__extract_text`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | WordCraft (`word__*`) | `doc__extract_text`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
-| [`pdf`](pdf/SKILL.md) | `2.1.0` | `pdf__*`, `doc__pdf_check_bboxes`, `file__inspect`, `file__list_dir`, `file__read_chunk` | PdfCraft (`pdf__*`, `--compact`) | `doc__pdf_check_bboxes`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
-| [`pptx`](pptx/SKILL.md) | `2.1.0` | `deck__*`, `doc__extract_text`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | DeckCraft (`deck__*`) | `doc__extract_text`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
-| [`xlsx`](xlsx/SKILL.md) | `2.1.0` | `grid__*`, `doc__extract_text`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | GridCraft (`grid__*`) | `doc__extract_text`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`docx`](docx/SKILL.md) | `2.2.0` | `word__*`, `doc__extract_text`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | WordCraft (`word__*`) | `doc__extract_text`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`pdf`](pdf/SKILL.md) | `2.2.0` | `pdf__*`, `doc__pdf_check_bboxes`, `file__inspect`, `file__list_dir`, `file__read_chunk` | PdfCraft (`pdf__*`, `--compact`) | `doc__pdf_check_bboxes`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`pptx`](pptx/SKILL.md) | `2.2.0` | `deck__*`, `doc__extract_text`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | DeckCraft (`deck__*`) | `doc__extract_text`, `doc__pptx_inventory`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
+| [`xlsx`](xlsx/SKILL.md) | `2.2.0` | `grid__*`, `doc__extract_text`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` | GridCraft (`grid__*`) | `doc__extract_text`, `doc__xlsx_audit`, `doc__ooxml_validate`, `doc__ooxml_read_part`, `file__inspect`, `file__list_dir`, `file__read_chunk` |
 
 ## 2. Complete Conversion Matrix: 18 Original Scripts → EAA Native & Craft MCP Tools
 

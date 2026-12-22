@@ -1,14 +1,131 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use agent_types::{SaveSkillInput, SkillDocument, SkillFrontmatter};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_yaml::{Mapping, Value as YamlValue};
-use tracing::warn;
+use tracing::{info, warn};
 
 const DEFAULT_VERSION: &str = "1.0.0";
+const SEEDED_VERSIONS_FILE: &str = ".seeded_versions.json";
+const BACKUPS_DIR_NAME: &str = ".backups";
+
+/// Compare two version strings by dotted numeric segments (missing trailing
+/// segments default to `0`), falling back to lexical ordering if non-numeric.
+pub fn compare_semver(a: &str, b: &str) -> Ordering {
+    fn parse_numeric_segments(version: &str) -> Option<Vec<u64>> {
+        let trimmed = version.trim();
+        let normalized = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .unwrap_or(trimmed);
+        if normalized.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in normalized.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            parts.push(seg.parse::<u64>().ok()?);
+        }
+        Some(parts)
+    }
+
+    match (parse_numeric_segments(a), parse_numeric_segments(b)) {
+        (Some(pa), Some(pb)) => {
+            let max_len = pa.len().max(pb.len());
+            for i in 0..max_len {
+                let va = pa.get(i).copied().unwrap_or(0);
+                let vb = pb.get(i).copied().unwrap_or(0);
+                match va.cmp(&vb) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            Ordering::Equal
+        }
+        _ => a.trim().cmp(b.trim()),
+    }
+}
+
+fn is_dot_prefixed(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'))
+}
+
+fn sanitize_version_for_filename(version: &str) -> String {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = if file_name.starts_with('.') {
+        format!("{file_name}.{}.tmp", uuid::Uuid::new_v4().simple())
+    } else {
+        format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple())
+    };
+    let tmp_path = parent.join(tmp_name);
+
+    let mut f = File::create(&tmp_path)
+        .with_context(|| format!("Failed to create temp file {}", tmp_path.display()))?;
+    if let Err(err) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Failed to write temp file {}", tmp_path.display()));
+    }
+    drop(f);
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            if let Err(e2) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                bail!(
+                    "Failed to atomically replace {}: {e2} (initial error: {rename_err})",
+                    path.display()
+                );
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "Failed to atomically rename {} to {}: {rename_err}",
+                tmp_path.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Fold Vietnamese and common Latin diacritics into lowercase ASCII.
 pub fn fold_vietnamese_ascii(input: &str) -> String {
@@ -414,6 +531,90 @@ impl SkillStore {
         slug
     }
 
+    fn seeded_versions_path(&self) -> PathBuf {
+        self.skills_dir.join(SEEDED_VERSIONS_FILE)
+    }
+
+    fn load_seeded_versions(&self) -> BTreeMap<String, String> {
+        let path = self.seeded_versions_path();
+        if !path.is_file() {
+            return BTreeMap::new();
+        }
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                Ok(map) => map,
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "Invalid .seeded_versions.json manifest; treating as empty"
+                    );
+                    BTreeMap::new()
+                }
+            },
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to read .seeded_versions.json manifest; treating as empty"
+                );
+                BTreeMap::new()
+            }
+        }
+    }
+
+    fn save_seeded_versions(&self, manifest: &BTreeMap<String, String>) -> Result<()> {
+        let mut json = serde_json::to_string_pretty(manifest)
+            .context("Failed to serialize .seeded_versions.json manifest")?;
+        json.push('\n');
+        write_file_atomic(&self.seeded_versions_path(), json.as_bytes())
+    }
+
+    fn embedded_version_for_slug(slug: &str) -> Option<String> {
+        default_enterprise_skills()
+            .into_iter()
+            .find(|(s, _)| *s == slug)
+            .map(|(s, raw)| {
+                parse_skill_markdown(raw, Some(s))
+                    .map(|(fm, _)| fm.version.trim().to_string())
+                    .unwrap_or_else(|_| DEFAULT_VERSION.to_string())
+            })
+    }
+
+    fn default_seeded_versions_manifest() -> BTreeMap<String, String> {
+        let mut manifest = BTreeMap::new();
+        for (slug, raw) in default_enterprise_skills() {
+            let ver = parse_skill_markdown(raw, Some(slug))
+                .map(|(fm, _)| fm.version.trim().to_string())
+                .unwrap_or_else(|_| DEFAULT_VERSION.to_string());
+            manifest.insert(slug.to_string(), ver);
+        }
+        manifest
+    }
+
+    fn backup_skill_file(&self, slug: &str, disk_version: &str, disk_raw: &str) {
+        let backups_dir = self.skills_dir.join(BACKUPS_DIR_NAME);
+        if let Err(err) = fs::create_dir_all(&backups_dir) {
+            warn!(
+                slug = %slug,
+                dir = %backups_dir.display(),
+                error = %err,
+                "Best-effort creation of skill backups directory failed"
+            );
+            return;
+        }
+        let sanitized = sanitize_version_for_filename(disk_version);
+        let backup_path = backups_dir.join(format!("{slug}-v{sanitized}.SKILL.md"));
+        if let Err(err) = fs::write(&backup_path, disk_raw) {
+            warn!(
+                slug = %slug,
+                path = %backup_path.display(),
+                error = %err,
+                "Best-effort backup of previous built-in skill failed"
+            );
+        }
+    }
+
     fn has_any_skill_files(&self) -> Result<bool> {
         if !self.skills_dir.exists() {
             return Ok(false);
@@ -421,6 +622,9 @@ impl SkillStore {
         for entry in fs::read_dir(&self.skills_dir)? {
             let entry = entry?;
             let path = entry.path();
+            if is_dot_prefixed(&path) {
+                continue;
+            }
             if path.is_dir() && path.join("SKILL.md").is_file() {
                 return Ok(true);
             }
@@ -439,10 +643,96 @@ impl SkillStore {
 
     pub fn ensure_seeded_defaults(&self) -> Result<()> {
         fs::create_dir_all(&self.skills_dir)?;
-        if self.has_any_skill_files()? {
+        if !self.has_any_skill_files()? {
+            self.write_default_skills()?;
+            let manifest = Self::default_seeded_versions_manifest();
+            self.save_seeded_versions(&manifest)?;
             return Ok(());
         }
-        self.write_default_skills()
+
+        let mut manifest = self.load_seeded_versions();
+        let mut manifest_changed = false;
+
+        for (slug, embedded_raw) in default_enterprise_skills() {
+            let (embedded_fm, embedded_body) = match parse_skill_markdown(embedded_raw, Some(slug)) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warn!(slug = %slug, error = %err, "Failed to parse embedded default skill");
+                    continue;
+                }
+            };
+            let embedded_ver = embedded_fm.version.trim().to_string();
+
+            if let Some(handled_ver) = manifest.get(slug)
+                && compare_semver(handled_ver, &embedded_ver) != Ordering::Less
+            {
+                continue;
+            }
+
+            let skill_path = self.skills_dir.join(slug).join("SKILL.md");
+            if !skill_path.is_file() {
+                // Do not resurrect user-deleted built-in skills; record this embedded version as handled.
+                manifest.insert(slug.to_string(), embedded_ver);
+                manifest_changed = true;
+                continue;
+            }
+
+            match fs::read_to_string(&skill_path) {
+                Ok(disk_raw) => match parse_skill_markdown(&disk_raw, Some(slug)) {
+                    Ok((disk_fm, _)) => {
+                        if compare_semver(&disk_fm.version, &embedded_ver) == Ordering::Less {
+                            self.backup_skill_file(slug, &disk_fm.version, &disk_raw);
+
+                            let upgraded_content =
+                                if !disk_fm.enabled || disk_fm.disable_model_invocation {
+                                    let mut merged_fm = embedded_fm;
+                                    if !disk_fm.enabled {
+                                        merged_fm.enabled = false;
+                                    }
+                                    if disk_fm.disable_model_invocation {
+                                        merged_fm.disable_model_invocation = true;
+                                    }
+                                    render_skill_markdown(&merged_fm, &embedded_body)?
+                                } else {
+                                    embedded_raw.to_string()
+                                };
+
+                            write_file_atomic(&skill_path, upgraded_content.as_bytes())?;
+                            info!(
+                                slug = %slug,
+                                from_version = %disk_fm.version,
+                                to_version = %embedded_ver,
+                                "Upgraded built-in skill to embedded version"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            slug = %slug,
+                            path = %skill_path.display(),
+                            error = %err,
+                            "Skipping built-in skill upgrade because on-disk SKILL.md failed to parse"
+                        );
+                    }
+                },
+                Err(err) => {
+                    warn!(
+                        slug = %slug,
+                        path = %skill_path.display(),
+                        error = %err,
+                        "Skipping built-in skill upgrade because on-disk SKILL.md could not be read"
+                    );
+                }
+            }
+
+            manifest.insert(slug.to_string(), embedded_ver);
+            manifest_changed = true;
+        }
+
+        if manifest_changed {
+            self.save_seeded_versions(&manifest)?;
+        }
+        Ok(())
     }
 
     fn write_default_skills(&self) -> Result<()> {
@@ -488,6 +778,9 @@ impl SkillStore {
         for entry in fs::read_dir(&self.skills_dir)? {
             let entry = entry?;
             let path = entry.path();
+            if is_dot_prefixed(&path) {
+                continue;
+            }
             if path.is_dir() {
                 let skill_file = path.join("SKILL.md");
                 if skill_file.is_file() {
@@ -599,6 +892,19 @@ impl SkillStore {
             }
         }
 
+        // Record built-in slugs in `.seeded_versions.json` at the current embedded version so
+        // explicitly saved/imported overrides are never overwritten by the same release.
+        if let Some(embedded_ver) = Self::embedded_version_for_slug(&slug) {
+            let mut manifest = self.load_seeded_versions();
+            let needs_update = manifest
+                .get(&slug)
+                .is_none_or(|existing| compare_semver(existing, &embedded_ver) == Ordering::Less);
+            if needs_update {
+                manifest.insert(slug.clone(), embedded_ver);
+                self.save_seeded_versions(&manifest)?;
+            }
+        }
+
         self.load_skill_file(&target_file, &slug, "directory")
     }
 
@@ -657,6 +963,8 @@ impl SkillStore {
 
     pub fn reset_defaults(&self) -> Result<Vec<SkillDocument>> {
         self.write_default_skills()?;
+        let manifest = Self::default_seeded_versions_manifest();
+        self.save_seeded_versions(&manifest)?;
         self.list_skills()
     }
 
@@ -1808,5 +2116,218 @@ mod tests {
             3,
         );
         assert!(pure_text.is_empty());
+    }
+
+    #[test]
+    fn compare_semver_handles_numeric_missing_segments_and_lexical_fallback() {
+        assert_eq!(compare_semver("2.0.4", "2.2.0"), Ordering::Less);
+        assert_eq!(compare_semver("1.0.0", "2.2.0"), Ordering::Less);
+        assert_eq!(compare_semver("2.1.0", "2.2.0"), Ordering::Less);
+        assert_eq!(compare_semver("2.2.0", "2.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("2.2", "2.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("2", "2.0.0"), Ordering::Equal);
+        assert_eq!(compare_semver("2.10.0", "2.2.0"), Ordering::Greater);
+        assert_eq!(compare_semver("2.5.0", "2.2.0"), Ordering::Greater);
+        assert_eq!(compare_semver("v2.1.0", "2.2.0"), Ordering::Less);
+        assert_eq!(compare_semver("alpha", "beta"), Ordering::Less);
+        assert_eq!(compare_semver("2.2.0-beta", "2.2.0-alpha"), Ordering::Greater);
+    }
+
+    #[test]
+    fn ensure_seeded_defaults_upgrades_legacy_install_with_backups_and_idempotency() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        let write_skill = |slug: &str, ver: &str, body: &str| {
+            let d = root.join(slug);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("SKILL.md"),
+                format!("---\nname: {slug}\ndescription: Legacy {slug}\nversion: {ver}\n---\n\n{body}\n"),
+            )
+            .unwrap();
+        };
+
+        // Simulate legacy populated data/skills without `.seeded_versions.json`
+        write_skill("docx", "2.0.4", "Legacy docx body v2.0.4");
+        write_skill("pdf", "1.0.0", "Legacy pdf Python pypdf guide");
+        write_skill("pptx", "2.0.0", "Legacy pptx body v2.0.0");
+        write_skill("xlsx", "2.1.0", "Legacy xlsx body v2.1.0");
+        write_skill("my-custom", "1.0.0", "Custom user workflow body");
+        // Intentionally omit `visual-card-and-chart` (deleted by user)
+
+        let store = SkillStore::new(root.to_path_buf());
+        store.ensure_seeded_defaults().unwrap();
+
+        // All 4 document skills upgraded to 2.2.0
+        for slug in ["docx", "pdf", "pptx", "xlsx"] {
+            let doc = store.get_skill(slug).unwrap();
+            assert_eq!(doc.frontmatter.version, "2.2.0", "expected {slug} upgraded to 2.2.0");
+        }
+
+        // Backups created with original legacy contents
+        let backups = root.join(".backups");
+        assert!(backups.join("docx-v2.0.4.SKILL.md").is_file());
+        assert!(
+            fs::read_to_string(backups.join("docx-v2.0.4.SKILL.md"))
+                .unwrap()
+                .contains("Legacy docx body v2.0.4")
+        );
+        assert!(backups.join("pdf-v1.0.0.SKILL.md").is_file());
+        assert!(
+            fs::read_to_string(backups.join("pdf-v1.0.0.SKILL.md"))
+                .unwrap()
+                .contains("Legacy pdf Python pypdf guide")
+        );
+        assert!(backups.join("pptx-v2.0.0.SKILL.md").is_file());
+        assert!(backups.join("xlsx-v2.1.0.SKILL.md").is_file());
+
+        // Custom skill untouched
+        let custom = store.get_skill("my-custom").unwrap();
+        assert_eq!(custom.frontmatter.version, "1.0.0");
+        assert!(custom.body.contains("Custom user workflow body"));
+
+        // Deleted built-in NOT resurrected
+        assert!(!root.join("visual-card-and-chart").exists());
+        assert!(store.get_skill("visual-card-and-chart").is_err());
+
+        // Dot-prefixed files/dirs (.seeded_versions.json, .backups) ignored in list_skills
+        let listed = store.list_skills().unwrap();
+        let listed_ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(listed_ids, vec!["docx", "my-custom", "pdf", "pptx", "xlsx"]);
+
+        // Manifest written with all 10 built-in slugs
+        let manifest_raw = fs::read_to_string(root.join(".seeded_versions.json")).unwrap();
+        let manifest: BTreeMap<String, String> = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.len(), 10);
+        assert_eq!(manifest.get("docx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("pdf").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("xlsx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(
+            manifest.get("visual-card-and-chart").map(String::as_str),
+            Some("1.0.0")
+        );
+
+        // Idempotent on 2nd call: even if user edits docx back to a custom body afterwards,
+        // same embedded release does not overwrite it again.
+        let before_manifest_mtime = fs::metadata(root.join(".seeded_versions.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        store.ensure_seeded_defaults().unwrap();
+        let after_manifest_mtime = fs::metadata(root.join(".seeded_versions.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before_manifest_mtime, after_manifest_mtime);
+        assert!(!root.join("visual-card-and-chart").exists());
+    }
+
+    #[test]
+    fn ensure_seeded_defaults_preserves_disabled_and_manual_only_flags_on_upgrade() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("docx")).unwrap();
+        fs::write(
+            root.join("docx").join("SKILL.md"),
+            "---\nname: docx\ndescription: Old docx\nversion: 2.0.4\nenabled: false\ndisable-model-invocation: true\n---\n\nOld body\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("pdf")).unwrap();
+        fs::write(
+            root.join("pdf").join("SKILL.md"),
+            "---\nname: pdf\ndescription: Old pdf\nversion: 1.0.0\nenabled: false\n---\n\nOld pdf body\n",
+        )
+        .unwrap();
+
+        let store = SkillStore::new(root.to_path_buf());
+        store.ensure_seeded_defaults().unwrap();
+
+        let docx = store.get_skill("docx").unwrap();
+        assert_eq!(docx.frontmatter.version, "2.2.0");
+        assert!(!docx.frontmatter.enabled, "enabled: false must be preserved");
+        assert!(
+            docx.frontmatter.disable_model_invocation,
+            "disable-model-invocation: true must be preserved"
+        );
+        assert!(docx.body.contains("WordCraft"));
+
+        let pdf = store.get_skill("pdf").unwrap();
+        assert_eq!(pdf.frontmatter.version, "2.2.0");
+        assert!(!pdf.frontmatter.enabled, "enabled: false must be preserved");
+        assert!(!pdf.frontmatter.disable_model_invocation);
+        assert!(pdf.body.contains("PdfCraft"));
+    }
+
+    #[test]
+    fn ensure_seeded_defaults_respects_newer_disk_version_and_user_saved_or_imported_skills() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // 1) Built-in slug with higher disk version (2.5.0 > 2.2.0) must NOT be overwritten
+        fs::create_dir_all(root.join("docx")).unwrap();
+        fs::write(
+            root.join("docx").join("SKILL.md"),
+            "---\nname: docx\ndescription: Custom enterprise docx\nversion: 2.5.0\n---\n\nCustom v2.5.0 instructions\n",
+        )
+        .unwrap();
+
+        let store = SkillStore::new(root.to_path_buf());
+
+        // 2) Explicitly saved built-in slug at version 1.0.0 via save_skill must NOT be overwritten
+        store
+            .save_skill(SaveSkillInput {
+                id: None,
+                raw_markdown: Some(
+                    "---\nname: pdf\ndescription: User saved PDF\nversion: 1.0.0\n---\n\nUser saved pdf body\n"
+                        .to_string(),
+                ),
+                frontmatter: None,
+                body: None,
+            })
+            .unwrap();
+
+        // 3) Explicitly imported built-in slug at version 1.0.0 via import_from_path must NOT be overwritten
+        let import_dir = tempdir().unwrap();
+        let import_file = import_dir.path().join("pptx.md");
+        fs::write(
+            &import_file,
+            "---\nname: pptx\ndescription: Imported PPTX\nversion: 1.0.0\n---\n\nImported pptx body\n",
+        )
+        .unwrap();
+        store.import_from_path(&import_file).unwrap();
+
+        // Now run ensure_seeded_defaults() (also called inside list_skills())
+        store.ensure_seeded_defaults().unwrap();
+
+        let docx = store.get_skill("docx").unwrap();
+        assert_eq!(docx.frontmatter.version, "2.5.0");
+        assert!(docx.body.contains("Custom v2.5.0 instructions"));
+
+        let pdf = store.get_skill("pdf").unwrap();
+        assert_eq!(pdf.frontmatter.version, "1.0.0");
+        assert!(pdf.body.contains("User saved pdf body"));
+
+        let pptx = store.get_skill("pptx").unwrap();
+        assert_eq!(pptx.frontmatter.version, "1.0.0");
+        assert!(pptx.body.contains("Imported pptx body"));
+
+        // No backups should have been created since nothing was overwritten
+        assert!(!root.join(".backups").exists());
+
+        // reset_defaults() restores all 10 built-in skills and refreshes .seeded_versions.json
+        let reset = store.reset_defaults().unwrap();
+        assert_eq!(reset.len(), 10);
+        assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.2.0");
+        assert_eq!(store.get_skill("pdf").unwrap().frontmatter.version, "2.2.0");
+        assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.2.0");
+        let manifest: BTreeMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(root.join(".seeded_versions.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest.len(), 10);
+        assert_eq!(manifest.get("docx").map(String::as_str), Some("2.2.0"));
     }
 }
