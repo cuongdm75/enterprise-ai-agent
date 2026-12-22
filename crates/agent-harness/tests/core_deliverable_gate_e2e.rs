@@ -15,7 +15,7 @@ use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
 use agent_mcp::McpSupervisor;
 use agent_storage::Storage;
 use agent_types::{
-    AppConfig, DataPaths, JobStatus, McpServerConfig, SwarmAgentStatus, ToolCall,
+    AppConfig, DataPaths, JobStatus, McpServerConfig, SwarmAgentStatus, SwarmStatus, ToolCall,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -468,7 +468,7 @@ async fn swarm_step_promising_xlsx_is_blocked_on_audit_error_and_evaluator_caps_
         worker_calls: Mutex::new(0),
     });
 
-    let orch = SwarmOrchestrator::new(storage, kb, mcp, llm, paths, &cfg);
+    let orch = SwarmOrchestrator::new(storage.clone(), kb, mcp, llm, paths, &cfg);
     let req = CreateSwarmRequest {
         prompt: "Lập bảng tính dự báo doanh thu và xuất file forecast.xlsx".to_string(),
         input_path: None,
@@ -506,6 +506,27 @@ async fn swarm_step_promising_xlsx_is_blocked_on_audit_error_and_evaluator_caps_
                 .contains("doc__xlsx_audit"),
         "worker error must cite Deliverable Gate / doc__xlsx_audit: {:?}",
         excel_worker.error
+    );
+
+    assert_eq!(
+        detail.run.status,
+        SwarmStatus::Failed,
+        "swarm run must be blocked from completing when Deliverable Gate fails"
+    );
+    let parent_job = storage.get_job(&detail.run.job_id).unwrap();
+    assert_eq!(
+        parent_job.status,
+        JobStatus::Failed,
+        "parent job of failed Deliverable Gate swarm run must also be JobStatus::Failed"
+    );
+    assert!(
+        parent_job
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Deliverable Gate"),
+        "parent job last_error must cite Deliverable Gate: {:?}",
+        parent_job.last_error
     );
 
     let score = detail

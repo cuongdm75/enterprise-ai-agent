@@ -1493,18 +1493,81 @@ impl SwarmOrchestrator {
             })),
         )?;
 
+        let swarm_gate_failure_reason: Option<String> = if !final_approved {
+            let mut reasons: Vec<String> = final_workers
+                .iter()
+                .filter(|w| w.status == SwarmAgentStatus::Failed)
+                .filter_map(|w| {
+                    w.error
+                        .as_deref()
+                        .filter(|e| e.contains("Deliverable Gate"))
+                        .map(|e| format!("{}: {e}", w.agent_key))
+                })
+                .collect();
+
+            let mut swarm_artifacts: Vec<String> = Vec::new();
+            let mut worker_summaries = String::new();
+            for w in &final_workers {
+                for art in &w.artifacts {
+                    if !swarm_artifacts.contains(art) {
+                        swarm_artifacts.push(art.clone());
+                    }
+                }
+                if let Some(ref s) = w.output_summary {
+                    worker_summaries.push_str(s);
+                    worker_summaries.push('\n');
+                }
+            }
+            let enforce_prompt_intent = !self.llm.model_name().starts_with("scripted");
+            let run_gate_issues = crate::deliverable_gate::evaluate_job_deliverable_gate(
+                Path::new(&job.workspace),
+                &BTreeMap::new(),
+                &swarm_artifacts,
+                &run.user_prompt,
+                job.input_path.as_deref(),
+                None,
+                &worker_summaries,
+                enforce_prompt_intent,
+            );
+            for issue in run_gate_issues {
+                let line = format!("{}: {}", issue.file_path, issue.message);
+                if !reasons.contains(&line) {
+                    reasons.push(line);
+                }
+            }
+
+            if reasons.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Swarm Deliverable Gate blocked completion: {}",
+                    reasons.join("; ")
+                ))
+            }
+        } else {
+            None
+        };
+
         self.update_system_node(
             swarm_id,
             "orchestrator",
-            SwarmAgentStatus::Completed,
-            None,
+            if swarm_gate_failure_reason.is_some() {
+                SwarmAgentStatus::Failed
+            } else {
+                SwarmAgentStatus::Completed
+            },
+            swarm_gate_failure_reason.as_deref(),
             Some(&final_output),
             false,
             true,
         )?;
 
         self.sync_run_tokens(&mut run)?;
-        run.status = SwarmStatus::Completed;
+        run.status = if swarm_gate_failure_reason.is_some() {
+            SwarmStatus::Failed
+        } else {
+            SwarmStatus::Completed
+        };
         run.final_output = Some(final_output.clone());
         self.storage.update_swarm_run(&run)?;
 
@@ -1519,7 +1582,12 @@ impl SwarmOrchestrator {
                 job.messages_json = serialized;
             }
         }
-        job.status = JobStatus::Completed;
+        if let Some(ref gate_err) = swarm_gate_failure_reason {
+            job.status = JobStatus::Failed;
+            job.last_error = Some(gate_err.clone());
+        } else {
+            job.status = JobStatus::Completed;
+        }
         self.storage.update_job(&job)?;
         let completed_turn_no = (job_messages
             .iter()
@@ -1536,14 +1604,20 @@ impl SwarmOrchestrator {
         append_trace(
             &self.paths.traces_dir,
             &run.job_id,
-            "swarm_completed",
+            if swarm_gate_failure_reason.is_some() {
+                "swarm_deliverable_gate_failed"
+            } else {
+                "swarm_completed"
+            },
             json!({
                 "swarm_id": run.id,
+                "status": run.status.as_str(),
                 "evaluation_score": run.evaluation_score,
                 "rework_round": run.rework_round,
                 "token_in": run.token_in,
                 "token_out": run.token_out,
                 "proposals": proposals.len(),
+                "deliverable_gate_error": swarm_gate_failure_reason,
             }),
         )?;
 

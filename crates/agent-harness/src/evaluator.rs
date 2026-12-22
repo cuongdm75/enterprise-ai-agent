@@ -1546,7 +1546,13 @@ fn run_xlsx_audit_for_eval(path: &Path) -> XlsxEvalAudit {
                 sheets_arr
                     .map(|arr| {
                         arr.iter()
-                            .filter(|s| s.get("nonEmptyCells").and_then(|c| c.as_u64()) == Some(0))
+                            .filter(|s| {
+                                s.get("empty").and_then(|b| b.as_bool()) == Some(true)
+                                    || s.get("populatedCells")
+                                        .or_else(|| s.get("nonEmptyCells"))
+                                        .and_then(|c| c.as_u64())
+                                        == Some(0)
+                            })
                             .count()
                     })
                     .unwrap_or(0)
@@ -1593,6 +1599,10 @@ fn run_pptx_inventory_for_eval(path: &Path) -> PptxEvalInventory {
     let Ok(v) = serde_json::from_str::<Value>(&json_str) else {
         return PptxEvalInventory::default();
     };
+    parse_pptx_inventory_json(&v)
+}
+
+fn parse_pptx_inventory_json(v: &Value) -> PptxEvalInventory {
     let mut out = PptxEvalInventory {
         slide_count: v
             .get("slideCount")
@@ -1642,10 +1652,12 @@ fn run_pptx_inventory_for_eval(path: &Path) -> PptxEvalInventory {
                             .get("paragraphs")
                             .and_then(|p| p.as_array())
                             .is_some_and(|paras| {
-                                paras
-                                    .iter()
-                                    .filter_map(|p| p.as_str())
-                                    .any(|t| !t.trim().is_empty())
+                                paras.iter().any(|p| {
+                                    p.get("text")
+                                        .and_then(|t| t.as_str())
+                                        .or_else(|| p.as_str())
+                                        .is_some_and(|t| !t.trim().is_empty())
+                                })
                             })
                     })
                 });
@@ -4238,5 +4250,114 @@ mod tests {
             "pptx with empty slide must be capped <= 58, got {}",
             enforced_pptx.score
         );
+    }
+
+    #[test]
+    fn valid_non_empty_pptx_deck_has_zero_empty_slides_with_and_without_qa_block() {
+        let tmp = TempDir::new().unwrap();
+        let pptx_path = tmp.path().join("strategy_2027.pptx");
+        make_pptx(
+            &pptx_path,
+            &[
+                &[
+                    "Chiến lược Kinh doanh Năm 2027",
+                    "Tăng trưởng doanh thu hợp nhất 22% và mở rộng thị phần mảng giải pháp đám mây doanh nghiệp.",
+                ],
+                &[
+                    "Động lực Tăng trưởng Cốt lõi",
+                    "Tối ưu biên lợi nhuận gộp lên 66% thông qua tự động hóa triển khai và giảm chi phí hạ tầng.",
+                ],
+                &[
+                    "Kế hoạch Phân bổ Nguồn lực",
+                    "Tập trung 55% ngân sách R&D cho nền tảng AI doanh nghiệp và 45% cho mở rộng kênh đối tác.",
+                ],
+            ],
+        );
+
+        let plan = make_plan(vec!["strategy_2027.pptx".to_string()]);
+        let workers = vec![make_worker(
+            "deck-writer",
+            SwarmAgentStatus::Completed,
+            "Đã tạo và lưu strategy_2027.pptx thành công.",
+            vec![pptx_path.to_string_lossy().to_string()],
+        )];
+        let ev = inspect_workspace_evidence(
+            "Thiết kế bài thuyết trình PowerPoint strategy_2027.pptx",
+            &tmp.path().to_string_lossy(),
+            None,
+            &plan,
+            &workers,
+            &[],
+        );
+
+        let pptx_art = ev
+            .artifacts
+            .iter()
+            .find(|a| a.extension == "pptx")
+            .expect("inspected pptx artifact");
+        assert_eq!(pptx_art.pptx_slide_count, Some(3));
+        assert_eq!(
+            pptx_art.pptx_empty_slides, 0,
+            "non-empty doc__pptx_inventory paragraph objects must NOT be miscounted as empty slides"
+        );
+        assert!(ev.template_only_deliverables.is_empty());
+
+        let good_llm = EvaluationOutcome {
+            approved: true,
+            score: 90,
+            summary: "strategy_2027.pptx covers 2027 strategy across 3 populated slides.".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: vec![
+                "strategy_2027.pptx: 'Tăng trưởng doanh thu hợp nhất 22% và mở rộng thị phần'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        };
+        let enforced = enforce_rubric_and_caps(good_llm, &ev, &workers);
+        assert!(enforced.approved, "valid pptx must be approved, caps={:?}", enforced.applied_caps);
+        assert_eq!(enforced.score, 90);
+        assert!(enforced.applied_caps.is_empty());
+
+        // Explicitly verify `parse_pptx_inventory_json` on BOTH without-`qa` (object paragraphs)
+        // and with-`qa` inventory payloads.
+        let without_qa = json!({
+            "slideCount": 2,
+            "slides": [
+                {
+                    "index": 1,
+                    "shapes": [{
+                        "paragraphs": [{ "text": "Slide 1 Title", "fontSizePt": 28.0, "bullet": false }]
+                    }]
+                },
+                {
+                    "index": 2,
+                    "shapes": [{
+                        "paragraphs": [{ "text": "Key bullet item", "fontSizePt": 18.0, "bullet": true }]
+                    }]
+                }
+            ]
+        });
+        let inv_no_qa = parse_pptx_inventory_json(&without_qa);
+        assert_eq!(inv_no_qa.slide_count, Some(2));
+        assert_eq!(inv_no_qa.empty_slides, 0);
+
+        let with_qa = json!({
+            "slideCount": 2,
+            "qa": {
+                "status": "ok",
+                "emptySlideCount": 0,
+                "overflowRiskCount": 0,
+                "manualBulletPrefixCount": 0,
+                "isBulletOnlyDeck": false,
+                "unresolvedPlaceholderCount": 0,
+                "issues": []
+            }
+        });
+        let inv_with_qa = parse_pptx_inventory_json(&with_qa);
+        assert_eq!(inv_with_qa.slide_count, Some(2));
+        assert_eq!(inv_with_qa.empty_slides, 0);
     }
 }

@@ -360,11 +360,11 @@ pub fn evaluate_swarm_step_deliverable_gate(
         validate_promised_against_files(workspace, &promised, &candidate_files)
     };
 
-    // Run format QA on every Office artifact explicitly written by this worker step.
+    // Run format QA on every Office artifact explicitly written inside workspace (excluding `inputs/`).
     let explicit_office_artifacts: Vec<String> = worker_artifacts
         .iter()
-        .map(|a| resolve_in_ws(workspace, a))
-        .filter(|p| p.is_file() && is_office_path(p) && !p.starts_with(&inputs_dir))
+        .filter_map(|a| resolve_deliverable_in_ws(workspace, a))
+        .filter(|p| p.is_file() && is_office_path(p))
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     for qa_issue in verify_files(&explicit_office_artifacts) {
@@ -396,21 +396,20 @@ fn validate_promised_against_files(
         let ext = office_ext_of(Path::new(exp)).unwrap_or_default();
         let (builder, auditor) = builder_and_auditor_for_ext(&ext);
 
-        let direct = resolve_in_ws(workspace, exp);
-        let matched = if direct.is_file() && fs::metadata(&direct).is_ok_and(|m| m.len() > 0) {
-            Some(direct)
-        } else {
-            candidate_files
-                .iter()
-                .find(|p| {
-                    p.is_file()
-                        && fs::metadata(p).is_ok_and(|m| m.len() > 0)
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case(exp_base))
-                })
-                .cloned()
-        };
+        let matched = resolve_deliverable_in_ws(workspace, exp)
+            .filter(|direct| direct.is_file() && fs::metadata(direct).is_ok_and(|m| m.len() > 0))
+            .or_else(|| {
+                candidate_files
+                    .iter()
+                    .find(|p| {
+                        p.is_file()
+                            && fs::metadata(p).is_ok_and(|m| m.len() > 0)
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(exp_base))
+                    })
+                    .cloned()
+            });
 
         match matched {
             Some(path) => {
@@ -447,21 +446,20 @@ fn validate_promised_against_files(
         }
         let ext = office_ext_of(Path::new(claimed)).unwrap_or_default();
         let (builder, auditor) = builder_and_auditor_for_ext(&ext);
-        let direct = resolve_in_ws(workspace, claimed);
-        let matched = if direct.is_file() && fs::metadata(&direct).is_ok_and(|m| m.len() > 0) {
-            Some(direct)
-        } else {
-            candidate_files
-                .iter()
-                .find(|p| {
-                    p.is_file()
-                        && fs::metadata(p).is_ok_and(|m| m.len() > 0)
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case(claimed_base))
-                })
-                .cloned()
-        };
+        let matched = resolve_deliverable_in_ws(workspace, claimed)
+            .filter(|direct| direct.is_file() && fs::metadata(direct).is_ok_and(|m| m.len() > 0))
+            .or_else(|| {
+                candidate_files
+                    .iter()
+                    .find(|p| {
+                        p.is_file()
+                            && fs::metadata(p).is_ok_and(|m| m.len() > 0)
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(claimed_base))
+                    })
+                    .cloned()
+            });
         match matched {
             Some(path) => {
                 let s = path.to_string_lossy().to_string();
@@ -624,6 +622,29 @@ fn resolve_in_ws(workspace: &Path, raw: &str) -> PathBuf {
     } else {
         workspace.join(p)
     }
+}
+
+/// Resolves `raw` only if it stays strictly inside `workspace` and outside `workspace/inputs/*`.
+fn resolve_deliverable_in_ws(workspace: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let ws_canon = normalize_absolute_path(workspace).ok()?;
+    let inputs_dir = ws_canon.join("inputs");
+    let candidate = resolve_in_ws(&ws_canon, trimmed);
+    let norm = normalize_absolute_path(&candidate).ok()?;
+    if !norm.starts_with(&ws_canon) || norm.starts_with(&inputs_dir) {
+        return None;
+    }
+    Some(norm)
 }
 
 fn office_ext_of(path: &Path) -> Option<String> {
@@ -1028,5 +1049,34 @@ mod tests {
             true,
         );
         assert!(non_create.is_empty());
+
+        // Paths outside workspace or inside `inputs/` must never satisfy a deliverable expectation.
+        let outside_docx = tmp.path().join("outside_ws.docx");
+        let child_ws = ws.join("sub_ws");
+        fs::create_dir_all(child_ws.join("inputs")).unwrap();
+        crate::md_to_docx::convert_markdown_to_docx(
+            "# Outside\n\nReal body text outside workspace.\n",
+            &outside_docx,
+            &Default::default(),
+        )
+        .unwrap();
+        let staged_input = child_ws.join("inputs").join("staged.docx");
+        crate::md_to_docx::convert_markdown_to_docx(
+            "# Staged Input\n\nReal body text inside inputs dir.\n",
+            &staged_input,
+            &Default::default(),
+        )
+        .unwrap();
+
+        let escape_issues = evaluate_swarm_step_deliverable_gate(
+            &child_ws,
+            &[],
+            &["../outside_ws.docx".to_string(), staged_input.to_string_lossy().to_string()],
+            "Đã lưu ../outside_ws.docx.",
+        );
+        assert!(
+            !escape_issues.is_empty(),
+            "outside-workspace or inputs/ files must never satisfy deliverable gate"
+        );
     }
 }
