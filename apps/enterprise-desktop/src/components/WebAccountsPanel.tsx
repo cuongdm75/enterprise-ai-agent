@@ -143,6 +143,19 @@ function formatVerifiedAt(ts: number | null): string | null {
   });
 }
 
+function formatAccountUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+    return path || parsed.host;
+  } catch {
+    return trimmed;
+  }
+}
+
 interface WebAccountsPanelProps {
   onAccountsChange?: (accounts: WebAccountInfo[]) => void;
 }
@@ -153,6 +166,7 @@ export default function WebAccountsPanel({
   const [accounts, setAccounts] = useState<WebAccountInfo[]>(DEFAULT_WEB_ACCOUNTS);
   const [loading, setLoading] = useState(true);
   const [busyProvider, setBusyProvider] = useState<WebProviderId | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -276,6 +290,28 @@ export default function WebAccountsPanel({
     }
   };
 
+  const handleRecoverSession = async (provider: WebProviderId) => {
+    setBusyProvider(provider);
+    setBusyAction("recover");
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.recoverWebProviderSession(provider);
+      setAccounts((prev) => {
+        const next = upsertWebAccount(prev, updated);
+        onAccountsChange?.(next);
+        return next;
+      });
+      const meta = getWebProviderMeta(provider);
+      setNotice(`Đã kết nối lại phiên WebView nền của ${meta.name}.`);
+    } catch (e) {
+      setError(`Không thể kết nối lại phiên WebView: ${String(e)}`);
+    } finally {
+      setBusyProvider(null);
+      setBusyAction(null);
+    }
+  };
+
   const handleSelectModel = async (provider: WebProviderId, modelAlias: string) => {
     setBusyProvider(provider);
     setError(null);
@@ -343,7 +379,9 @@ export default function WebAccountsPanel({
           const meta = getWebProviderMeta(acc.provider);
           const statusUi = getWebStatusPresentation(acc.status);
           const busy = busyProvider === acc.provider;
+          const recovering = busy && busyAction === "recover";
           const verifiedLabel = formatVerifiedAt(acc.lastVerifiedAt);
+          const accountUrlLabel = formatAccountUrl(acc.lastAccountUrl);
 
           return (
             <div
@@ -376,11 +414,16 @@ export default function WebAccountsPanel({
                 <span className="web-cost-badge">Gói Web • $0</span>
               </div>
 
-              {(acc.displayName || verifiedLabel || acc.activeModel) && (
+              {(acc.displayName || verifiedLabel || acc.activeModel || accountUrlLabel) && (
                 <div className="web-account-details">
                   {acc.displayName && (
                     <div>
                       Tài khoản: <strong>{acc.displayName}</strong>
+                    </div>
+                  )}
+                  {accountUrlLabel && (
+                    <div>
+                      URL tài khoản: <code>{accountUrlLabel}</code>
                     </div>
                   )}
                   {acc.activeModel && (
@@ -481,11 +524,19 @@ export default function WebAccountsPanel({
                     </button>
                     <button
                       type="button"
+                      disabled={busy}
+                      onClick={() => void handleRecoverSession(acc.provider)}
+                      title="Tải lại cửa sổ WebView nền và giữ nguyên phiên đăng nhập"
+                    >
+                      {recovering ? "Đang kết nối lại..." : "↻ Kết nối lại"}
+                    </button>
+                    <button
+                      type="button"
                       className="danger"
                       disabled={busy}
                       onClick={() => void handleDisconnect(acc.provider)}
                     >
-                      {busy ? "Đang xử lý..." : "Đăng xuất"}
+                      {busy && !recovering ? "Đang xử lý..." : "Đăng xuất"}
                     </button>
                   </>
                 )}

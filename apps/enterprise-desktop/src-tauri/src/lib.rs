@@ -57,7 +57,8 @@ use tauri::{Emitter, Manager};
 use web_transport::{
     TauriWebSessionTransport, complete_web_login_manually, disconnect_web_provider,
     discover_web_provider_models, get_all_web_providers_status, on_web_bridge_event,
-    on_web_stream_chunk, open_web_login_window, select_web_provider_model, web_bridge_plugin,
+    on_web_stream_chunk, open_web_login_window, recover_web_provider_session,
+    select_web_provider_model, web_bridge_plugin,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -410,6 +411,7 @@ pub fn run() {
             get_all_web_providers_status,
             discover_web_provider_models,
             select_web_provider_model,
+            recover_web_provider_session,
             on_web_stream_chunk,
             on_web_bridge_event,
             eaa_get_update_status,

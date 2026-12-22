@@ -329,6 +329,7 @@ export interface WebAccountInfo {
   activeModel?: string | null;
   selectedModel?: string | null;
   availableModels?: WebDiscoveredModel[];
+  lastAccountUrl?: string | null;
 }
 
 export interface WebProviderAttentionEvent {
@@ -1750,6 +1751,8 @@ export const api = {
     invoke<WebAccountInfo>("discover_web_provider_models", { provider }),
   selectWebProviderModel: (provider: WebProviderId, model: string) =>
     invoke<WebAccountInfo>("select_web_provider_model", { provider, model }),
+  recoverWebProviderSession: (provider: WebProviderId) =>
+    invoke<WebAccountInfo>("recover_web_provider_session", { provider }),
 
   // ---- EAA Desktop Self-Updater Commands ----
   eaaGetUpdateStatus: () => invoke<EaaUpdateEvent>("eaa_get_update_status"),
