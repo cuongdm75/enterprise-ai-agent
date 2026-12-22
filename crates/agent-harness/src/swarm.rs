@@ -2654,6 +2654,23 @@ async fn execute_worker_body(
         file_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
         let mut doc_specs = builtin::doc_tool_specs_for_servers(&mcp_servers);
+        let extract_spec = builtin::doc_extract_text_tool_spec();
+        if !doc_specs.iter().any(|s| s.name == extract_spec.name) {
+            doc_specs.insert(0, extract_spec);
+        }
+        let md_to_docx_spec = builtin::doc_markdown_to_docx_tool_spec();
+        if !doc_specs.iter().any(|s| s.name == md_to_docx_spec.name) {
+            doc_specs.push(md_to_docx_spec);
+        }
+        for spec in crate::deliverable_gate::priority_doc_tools_for_intent(
+            &format!("{} {}", worker.objective, ctx.user_prompt),
+            &worker.servers,
+            &mcp_servers,
+        ) {
+            if !doc_specs.iter().any(|s| s.name == spec.name) {
+                doc_specs.push(spec);
+            }
+        }
         doc_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
         let total_cap = ctx
@@ -2768,12 +2785,20 @@ async fn execute_worker_body(
     let max_turns = ctx.app_config.harness.max_worker_tool_turns.max(1);
     let mut empty_reply_retries: u8 = 0;
     let mut deliverable_nudge_sent = false;
+    let mut worker_qa_retries: usize = 0;
     let mut save_early_nudge_sent = false;
+    let mut craft_tracker = crate::craft_session::CraftSessionTracker::new();
     let expected_outputs_for_turn: Vec<String> = ctx
         .expected_outputs_by_key
         .get(&worker.agent_key)
         .cloned()
         .unwrap_or_default();
+    let worker_promised_files =
+        crate::deliverable_gate::extract_swarm_step_promised_office_deliverables(
+            &expected_outputs_for_turn,
+            "",
+        )
+        .candidate_filenames();
     let allowed_server_set: BTreeSet<String> = mcp_servers
         .iter()
         .map(|s| s.to_ascii_lowercase())
@@ -2852,7 +2877,9 @@ async fn execute_worker_body(
             inject_worker_dynamic_builtins(
                 &mut selected,
                 &policy,
+                &worker.servers,
                 &mcp_servers,
+                &turn_query,
                 has_board,
                 activate_research,
                 has_scratch_offload,
@@ -2899,6 +2926,36 @@ async fn execute_worker_body(
             }
         }
 
+        if craft_tracker.has_dirty_handles() {
+            let est_before = context::estimate_messages_tokens(&messages)
+                + context::estimate_tools_tokens(&tools);
+            let compact_budget = ((ctx.app_config.harness.context_window_tokens.max(1) as f64)
+                * ctx.app_config.harness.compact_trigger_ratio.clamp(0.4, 0.92))
+                as usize;
+            if est_before >= compact_budget {
+                let flushed = crate::flush_dirty_craft_handles(
+                    &mut craft_tracker,
+                    &ctx.storage,
+                    &ctx.mcp,
+                    &ctx.hybrid_executor,
+                    ctx.research_executor.as_deref(),
+                    &ctx.paths.scratch_dir,
+                    &ctx.paths.traces_dir,
+                    Path::new(&ctx.workspace),
+                    &ctx.job_id,
+                    ctx.app_config.harness.max_file_chunk_bytes,
+                    &worker_promised_files,
+                    "worker_pre_compaction",
+                )
+                .await;
+                for p in flushed {
+                    let s = p.to_string_lossy().to_string();
+                    if !artifacts.contains(&s) {
+                        artifacts.push(s);
+                    }
+                }
+            }
+        }
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, true)?;
         const MAX_WORKER_OVERFLOW_RETRIES: u8 = 2;
         let mut overflow_attempt: u8 = 0;
@@ -2918,6 +2975,29 @@ async fn execute_worker_body(
                         && overflow_attempt < MAX_WORKER_OVERFLOW_RETRIES =>
                 {
                     overflow_attempt += 1;
+                    if craft_tracker.has_dirty_handles() {
+                        let flushed = crate::flush_dirty_craft_handles(
+                            &mut craft_tracker,
+                            &ctx.storage,
+                            &ctx.mcp,
+                            &ctx.hybrid_executor,
+                            ctx.research_executor.as_deref(),
+                            &ctx.paths.scratch_dir,
+                            &ctx.paths.traces_dir,
+                            Path::new(&ctx.workspace),
+                            &ctx.job_id,
+                            ctx.app_config.harness.max_file_chunk_bytes,
+                            &worker_promised_files,
+                            "worker_emergency_overflow_compaction",
+                        )
+                        .await;
+                        for p in flushed {
+                            let s = p.to_string_lossy().to_string();
+                            if !artifacts.contains(&s) {
+                                artifacts.push(s);
+                            }
+                        }
+                    }
                     let report = ContextManager::new(
                         &ctx.app_config.harness,
                         &ctx.paths.scratch_dir,
@@ -2999,6 +3079,41 @@ async fn execute_worker_body(
                 resp.tool_calls.clone(),
             ));
 
+            if craft_tracker.has_dirty_handles() {
+                let mut promised_now = worker_promised_files.clone();
+                for claimed in
+                    crate::deliverable_gate::extract_claimed_office_filenames(&final_text)
+                {
+                    if !promised_now
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&claimed))
+                    {
+                        promised_now.push(claimed);
+                    }
+                }
+                let flushed = crate::flush_dirty_craft_handles(
+                    &mut craft_tracker,
+                    &ctx.storage,
+                    &ctx.mcp,
+                    &ctx.hybrid_executor,
+                    ctx.research_executor.as_deref(),
+                    &ctx.paths.scratch_dir,
+                    &ctx.paths.traces_dir,
+                    Path::new(&ctx.workspace),
+                    &ctx.job_id,
+                    ctx.app_config.harness.max_file_chunk_bytes,
+                    &promised_now,
+                    "worker_pre_completion_autosave",
+                )
+                .await;
+                for p in flushed {
+                    let s = p.to_string_lossy().to_string();
+                    if !artifacts.contains(&s) {
+                        artifacts.push(s);
+                    }
+                }
+            }
+
             let expected_outputs = ctx
                 .expected_outputs_by_key
                 .get(&worker.agent_key)
@@ -3024,6 +3139,29 @@ async fn execute_worker_body(
                     )));
                     continue;
                 }
+            }
+
+            let step_gate_issues = crate::deliverable_gate::evaluate_swarm_step_deliverable_gate(
+                Path::new(&ctx.workspace),
+                &artifacts,
+                expected_outputs,
+                &final_text,
+            );
+            if !step_gate_issues.is_empty()
+                && !tools.is_empty()
+                && worker_qa_retries < ctx.app_config.harness.max_verify_retries
+                && turn + 1 < max_turns
+            {
+                worker_qa_retries += 1;
+                let details: Vec<String> = step_gate_issues
+                    .iter()
+                    .map(|i| format!("- {}: {}", i.file_path, i.message))
+                    .collect();
+                messages.push(Message::user(format!(
+                    "[Deliverable QA Gate] Cannot complete step yet — fix the following deliverable/format QA issues before concluding:\n{}",
+                    details.join("\n")
+                )));
+                continue;
             }
 
             break;
@@ -3136,7 +3274,13 @@ async fn execute_worker_body(
                     && let Ok(mcp_router::ValidationOutcome::Invalid(fb)) =
                         preflight.validate(&tc.name, schema, &tc.arguments)
                 {
-                    let err_msg = fb.to_error_message();
+                    let err_msg = crate::schema_assist::format_enriched_preflight_error(
+                        &tc.name,
+                        &tc.arguments,
+                        &fb,
+                        schema,
+                        dynamic_subtool_snapshot.as_deref(),
+                    );
                     tool_errors.push(format!("{}: {err_msg}", tc.name));
                     messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
                     if let LoopAction::Fail(reason) =
@@ -3220,7 +3364,13 @@ async fn execute_worker_body(
                 && let Ok(mcp_router::ValidationOutcome::Invalid(fb)) =
                     preflight.validate(&tc.name, schema, &tc.arguments)
             {
-                let err_msg = fb.to_error_message();
+                let err_msg = crate::schema_assist::format_enriched_preflight_error(
+                    &tc.name,
+                    &tc.arguments,
+                    &fb,
+                    schema,
+                    dynamic_subtool_snapshot.as_deref(),
+                );
                 tool_errors.push(format!("{}: {err_msg}", tc.name));
                 messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
                 if let LoopAction::Fail(reason) =
@@ -3351,6 +3501,17 @@ async fn execute_worker_body(
                 Ok(mut res) => {
                     crate::promote_batch_failure_if_needed(&tc.name, &mut res);
                     if res.is_error {
+                        if !crate::is_builtin_tool(&tc.name) {
+                            res.text = crate::schema_assist::format_enriched_mcp_error(
+                                &tc.name,
+                                &normalized_args,
+                                &res.text,
+                                normal_tool_schema.as_ref(),
+                                &tools,
+                                dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                                dynamic_subtool_snapshot.as_deref(),
+                            );
+                        }
                         let summary = format!("{}: {}", tc.name, res.text);
                         tool_errors.push(summary.clone());
                         if is_save_or_export_tool(&tc.name) {
@@ -3360,6 +3521,13 @@ async fn execute_worker_body(
                         if is_save_or_export_tool(&tc.name) {
                             unrecovered_save_error = None;
                         }
+                        craft_tracker.record_tool_success(
+                            &tc.name,
+                            &normalized_args,
+                            &res.text,
+                            swarm_is_read_only,
+                            Path::new(&ctx.workspace),
+                        );
                         if let Some((_, _, ref mut sticky)) = dynamic_router {
                             sticky.record_used(&tc.name);
                         }
@@ -3410,6 +3578,14 @@ async fn execute_worker_body(
                         );
                     }
                     let mut result_for_llm = processed.text;
+                    if !res.is_error
+                        && let Some(reminder) = craft_tracker.take_save_early_reminder(
+                            Path::new(&ctx.workspace),
+                            &worker_promised_files,
+                        )
+                    {
+                        result_for_llm.push_str(&format!("\n\n{reminder}"));
+                    }
                     let attached_images = crate::route_tool_images(
                         &mut result_for_llm,
                         &res.images,
@@ -3442,7 +3618,16 @@ async fn execute_worker_body(
                     }
                 }
                 Err(err) => {
-                    let err_str = format!("MCP call failed: {err}");
+                    let raw_err = format!("MCP call failed: {err}");
+                    let err_str = crate::schema_assist::format_enriched_mcp_error(
+                        &tc.name,
+                        &normalized_args,
+                        &raw_err,
+                        normal_tool_schema.as_ref(),
+                        &tools,
+                        dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                        dynamic_subtool_snapshot.as_deref(),
+                    );
                     tool_errors.push(format!("{}: {err_str}", tc.name));
                     if is_save_or_export_tool(&tc.name) {
                         unrecovered_save_error = Some(format!("{}: {err_str}", tc.name));
@@ -3457,6 +3642,30 @@ async fn execute_worker_body(
                         return Err(HarnessError::Io(std::io::Error::other(reason)));
                     }
                 }
+            }
+        }
+    }
+
+    if craft_tracker.has_dirty_handles() {
+        let flushed = crate::flush_dirty_craft_handles(
+            &mut craft_tracker,
+            &ctx.storage,
+            &ctx.mcp,
+            &ctx.hybrid_executor,
+            ctx.research_executor.as_deref(),
+            &ctx.paths.scratch_dir,
+            &ctx.paths.traces_dir,
+            Path::new(&ctx.workspace),
+            &ctx.job_id,
+            ctx.app_config.harness.max_file_chunk_bytes,
+            &worker_promised_files,
+            "worker_turn_limit_autosave",
+        )
+        .await;
+        for p in flushed {
+            let s = p.to_string_lossy().to_string();
+            if !artifacts.contains(&s) {
+                artifacts.push(s);
             }
         }
     }
@@ -3534,6 +3743,24 @@ async fn execute_worker_body(
         ))));
     }
 
+    let final_gate_issues = crate::deliverable_gate::evaluate_swarm_step_deliverable_gate(
+        Path::new(&ctx.workspace),
+        &artifacts,
+        expected_outputs,
+        &final_text,
+    );
+    if !final_gate_issues.is_empty() {
+        let details: Vec<String> = final_gate_issues
+            .iter()
+            .map(|i| format!("{}: {}", i.file_path, i.message))
+            .collect();
+        return Err(HarnessError::Io(std::io::Error::other(format!(
+            "Deliverable Gate blocked swarm step `{}` from completing: {}",
+            worker.agent_key,
+            details.join("; ")
+        ))));
+    }
+
     Ok((final_text, artifacts, tok_in, tok_out))
 }
 
@@ -3598,7 +3825,9 @@ fn worker_domain_hints(query: &str, mcp_servers: &[String]) -> Vec<mcp_router::A
 fn inject_worker_dynamic_builtins(
     selected: &mut Vec<ToolSpec>,
     policy: &PolicyEngine,
+    worker_servers: &[String],
     mcp_servers: &[String],
+    turn_query: &str,
     has_board: bool,
     activate_research: bool,
     has_scratch_offload: bool,
@@ -3633,6 +3862,23 @@ fn inject_worker_dynamic_builtins(
         try_add(builtin::read_temp_slice_tool_spec(), Some(meta_tool_count));
     }
 
+    if activate_research {
+        for spec in builtin::research_tool_specs() {
+            try_add(spec, None);
+        }
+    }
+
+    // Inject deterministic Office builders (`doc__markdown_to_docx`, `doc__spec_to_xlsx`,
+    // `doc__outline_to_pptx`) and paired format QA auditors ahead of low-priority workspace
+    // navigation tools so swarm workers never lose them at `dynamic_cap = 12`.
+    for spec in crate::deliverable_gate::priority_doc_tools_for_intent(
+        turn_query,
+        worker_servers,
+        mcp_servers,
+    ) {
+        try_add(spec, None);
+    }
+
     let file_specs = builtin::file_tool_specs(max_file_chunk_bytes);
     let find_file = |name: &str| file_specs.iter().find(|s| s.name == name).cloned();
     if let Some(write_spec) = find_file("file__write_text") {
@@ -3650,11 +3896,6 @@ fn inject_worker_dynamic_builtins(
 
     if has_board {
         for spec in builtin::board_tool_specs() {
-            try_add(spec, None);
-        }
-    }
-    if activate_research {
-        for spec in builtin::research_tool_specs() {
             try_add(spec, None);
         }
     }
@@ -5679,6 +5920,10 @@ fn is_save_or_export_tool(tool_name: &str) -> bool {
     raw.contains("save")
         || raw.contains("export")
         || raw.starts_with("write_")
+        || raw == "markdown_to_docx"
+        || raw == "spec_to_xlsx"
+        || raw == "outline_to_pptx"
+        || raw == "render_svg"
         || raw == "doc_combine"
         || raw == "doc_split"
         || raw == "create_banner"
@@ -5734,7 +5979,9 @@ fn collect_written_artifacts(
     let mut extract_from_obj = |obj: &serde_json::Map<String, Value>| {
         for key in [
             "output",
+            "output_path",
             "out",
+            "out_path",
             "out_dir",
             "dir",
             "path",
@@ -5744,6 +5991,7 @@ fn collect_written_artifacts(
             "destination",
             "target",
             "save_path",
+            "save_svg_path",
         ] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
                 let trimmed = s.trim();

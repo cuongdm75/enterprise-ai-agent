@@ -23,6 +23,9 @@ pub const PATH_ARG_KEYS: &[&str] = &[
     "template",
     "template_path",
     "markdown_path",
+    "spec_path",
+    "outline_path",
+    "image_path",
     "dictionariesFolder",
     "customDictionary",
     "userTemplatesFolder",
@@ -70,6 +73,9 @@ const READ_ONLY_KEYS: &[&str] = &[
     "template",
     "template_path",
     "markdown_path",
+    "spec_path",
+    "outline_path",
+    "image_path",
     "directories",
     "table_path",
     "dictionariesFolder",
@@ -266,6 +272,8 @@ impl PolicyEngine {
                 | "file__write_text"
                 | "image__render_svg"
                 | "doc__markdown_to_docx"
+                | "doc__spec_to_xlsx"
+                | "doc__outline_to_pptx"
                 | "commit_execution_plan"
         ) {
             return PermissionTier::DraftWrite;
@@ -1508,6 +1516,7 @@ struct ValidationCtx<'a> {
     input_canon: Option<&'a Path>,
     dirs_canon: &'a [PathBuf],
     allow_external_read: bool,
+    auto_create_write_parents: bool,
     snapshot_paths: Vec<PathBuf>,
 }
 
@@ -1536,6 +1545,7 @@ pub fn extract_and_validate_paths_for_tool(
         input_canon: input_canon.as_deref(),
         dirs_canon: &dirs_canon,
         allow_external_read,
+        auto_create_write_parents: tier == PermissionTier::DraftWrite,
         snapshot_paths: Vec::new(),
     };
 
@@ -1809,7 +1819,7 @@ fn validate_value_for_tool(
     }
 
     // 5. Recursively validate any nested sub-objects or arrays of objects (e.g. inside meta-tools)
-    let skip_recurse = ["graphic", "files", "pictures"];
+    let skip_recurse = ["graphic", "files", "pictures", "placeholders"];
     let nested_keys: Vec<String> = obj
         .iter()
         .filter(|(k, v)| {
@@ -2173,8 +2183,17 @@ fn validate_and_normalize_single(
     }
 
     // Never snapshot read-only inputs or output directories into touched_files.
-    if in_workspace && !is_read_arg && !is_dir_output && !ctx.snapshot_paths.contains(&resolved) {
-        ctx.snapshot_paths.push(resolved.clone());
+    if in_workspace && !is_read_arg {
+        if ctx.auto_create_write_parents {
+            if is_dir_output {
+                let _ = std::fs::create_dir_all(&resolved);
+            } else if let Some(parent) = resolved.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if !is_dir_output && !ctx.snapshot_paths.contains(&resolved) {
+            ctx.snapshot_paths.push(resolved.clone());
+        }
     }
 
     Ok(format!("{}{}", resolved.to_string_lossy(), fragment))

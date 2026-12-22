@@ -1,0 +1,668 @@
+//! Tracks open stateful Craft MCP document handles (`word`, `grid`, `deck`) and guarantees
+//! save-early reminders plus automatic checkpoint saves before context compaction, context
+//! handoff, step/turn exhaustion, or final verification.
+
+use std::path::{Path, PathBuf};
+
+use agent_storage::normalize_absolute_path;
+use serde_json::{Value, json};
+
+/// Metadata for a live open Craft document/workbook/presentation handle.
+#[derive(Debug, Clone)]
+pub struct OpenCraftHandle {
+    pub server: String,
+    pub handle: Value,
+    pub backing_path: Option<PathBuf>,
+    pub dirty: bool,
+    pub mutations_since_save: usize,
+    pub saved_at_least_once: bool,
+    pub save_early_reminded: bool,
+}
+
+/// Planned MCP save invocation for an unsaved dirty Craft document.
+#[derive(Debug, Clone)]
+pub struct CraftAutosavePlan {
+    pub server: String,
+    pub save_tool: String,
+    pub args: Value,
+    pub target_path: PathBuf,
+}
+
+/// Per-job / per-worker tracker for stateful Craft MCP document sessions (`word`, `grid`, `deck`).
+#[derive(Debug, Clone, Default)]
+pub struct CraftSessionTracker {
+    handles: Vec<OpenCraftHandle>,
+}
+
+impl CraftSessionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_dirty_handles(&self) -> bool {
+        self.handles.iter().any(|h| h.dirty)
+    }
+
+    pub fn open_handles(&self) -> &[OpenCraftHandle] {
+        &self.handles
+    }
+
+    /// Updates tracked Craft document handles after a successful tool call.
+    pub fn record_tool_success(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+        result_text: &str,
+        is_read_only: bool,
+        workspace: &Path,
+    ) {
+        let Some((raw_srv, raw_tool)) = tool_name.split_once("__") else {
+            return;
+        };
+        let srv = raw_srv.trim().to_ascii_lowercase();
+        if !matches!(srv.as_str(), "word" | "grid" | "deck") {
+            return;
+        }
+        let tool = raw_tool.trim().to_ascii_lowercase();
+
+        if is_craft_close_call(&tool, args) {
+            if let Some(h) = extract_handle_from_args(args) {
+                self.handles
+                    .retain(|entry| !(entry.server == srv && handles_match(&entry.handle, &h)));
+            } else if let Some(pos) = self.handles.iter().rposition(|entry| entry.server == srv) {
+                self.handles.remove(pos);
+            }
+            return;
+        }
+
+        if is_craft_open_or_new_call(&tool, args) {
+            let parsed_handle = extract_handle_from_result(result_text)
+                .or_else(|| extract_handle_from_args(args))
+                .unwrap_or(Value::Null);
+            let opened_path = extract_path_from_args(args)
+                .and_then(|raw| resolve_writable_workspace_path(workspace, &raw));
+
+            if let Some(existing) = self
+                .handles
+                .iter_mut()
+                .find(|e| e.server == srv && handles_match(&e.handle, &parsed_handle))
+            {
+                if opened_path.is_some() {
+                    existing.backing_path = opened_path;
+                    existing.saved_at_least_once = true;
+                }
+                existing.dirty = false;
+                existing.mutations_since_save = 0;
+                existing.save_early_reminded = false;
+            } else {
+                let has_writable_backing = opened_path.is_some();
+                self.handles.push(OpenCraftHandle {
+                    server: srv,
+                    handle: parsed_handle,
+                    backing_path: opened_path,
+                    dirty: false,
+                    mutations_since_save: 0,
+                    saved_at_least_once: has_writable_backing,
+                    save_early_reminded: false,
+                });
+            }
+            return;
+        }
+
+        if is_craft_save_call(&tool, args) {
+            let saved_path = extract_path_from_args(args)
+                .or_else(|| extract_path_from_result(result_text))
+                .and_then(|raw| resolve_writable_workspace_path(workspace, &raw));
+            let target_handle = extract_handle_from_args(args);
+            let entry_opt = if let Some(ref h) = target_handle {
+                self.handles
+                    .iter_mut()
+                    .rfind(|e| e.server == srv && handles_match(&e.handle, h))
+            } else {
+                self.handles.iter_mut().rfind(|e| e.server == srv)
+            };
+            if let Some(entry) = entry_opt {
+                if saved_path.is_some() {
+                    entry.backing_path = saved_path;
+                }
+                entry.dirty = false;
+                entry.mutations_since_save = 0;
+                entry.saved_at_least_once = true;
+            } else if let Some(path) = saved_path {
+                self.handles.push(OpenCraftHandle {
+                    server: srv,
+                    handle: target_handle.unwrap_or_else(|| json!(1)),
+                    backing_path: Some(path),
+                    dirty: false,
+                    mutations_since_save: 0,
+                    saved_at_least_once: true,
+                    save_early_reminded: false,
+                });
+            }
+            return;
+        }
+
+        if is_read_only || is_craft_readonly_inspection(&tool, args) {
+            return;
+        }
+
+        // Mutating call on `word` / `grid` / `deck`.
+        let target_handle = extract_handle_from_args(args);
+        let entry_opt = if let Some(ref h) = target_handle {
+            self.handles
+                .iter_mut()
+                .rfind(|e| e.server == srv && handles_match(&e.handle, h))
+        } else {
+            self.handles.iter_mut().rfind(|e| e.server == srv)
+        };
+        if let Some(entry) = entry_opt {
+            entry.dirty = true;
+            entry.mutations_since_save += 1;
+        } else if let Some(h) = target_handle {
+            self.handles.push(OpenCraftHandle {
+                server: srv,
+                handle: h,
+                backing_path: None,
+                dirty: true,
+                mutations_since_save: 1,
+                saved_at_least_once: false,
+                save_early_reminded: false,
+            });
+        }
+    }
+
+    /// Emits a one-time save-early reminder once an open Craft document accumulates >= 3
+    /// mutations without having been checkpoint-saved to disk yet.
+    pub fn take_save_early_reminder(
+        &mut self,
+        workspace: &Path,
+        promised_files: &[String],
+    ) -> Option<String> {
+        let promised: Vec<String> = promised_files.to_vec();
+        for idx in 0..self.handles.len() {
+            if self.handles[idx].dirty
+                && !self.handles[idx].saved_at_least_once
+                && !self.handles[idx].save_early_reminded
+                && self.handles[idx].mutations_since_save >= 3
+            {
+                self.handles[idx].save_early_reminded = true;
+                let server = self.handles[idx].server.clone();
+                let mutations = self.handles[idx].mutations_since_save;
+                let save_tool = save_tool_for_server(&server);
+                let suggested = self.resolve_checkpoint_path(&self.handles[idx], workspace, &promised);
+                return Some(format!(
+                    "[Save-Early Guarantee] You have made {} in-memory edits on `{}` without saving to disk yet. Call `{}` with `{{\"path\": \"{}\"}}` promptly so progress is never lost on context compaction or step limits.",
+                    mutations,
+                    server,
+                    save_tool,
+                    suggested.display()
+                ));
+            }
+        }
+        None
+    }
+
+    /// Plans deterministic save calls for every dirty open Craft handle so they can be
+    /// flushed to `<workspace>` prior to context compaction, handoff, verification, or step cap.
+    pub fn plan_autosave_calls(
+        &self,
+        workspace: &Path,
+        promised_files: &[String],
+    ) -> Vec<CraftAutosavePlan> {
+        let mut plans = Vec::new();
+        for entry in &self.handles {
+            if !entry.dirty {
+                continue;
+            }
+            let target_path = self.resolve_checkpoint_path(entry, workspace, promised_files);
+            let save_tool = save_tool_for_server(&entry.server).to_string();
+            let path_str = target_path.to_string_lossy().to_string();
+            let args = if entry.server == "deck" || entry.handle.is_null() {
+                json!({ "path": path_str })
+            } else {
+                json!({ "doc": entry.handle, "path": path_str })
+            };
+            plans.push(CraftAutosavePlan {
+                server: entry.server.clone(),
+                save_tool,
+                args,
+                target_path,
+            });
+        }
+        plans
+    }
+
+    /// Marks a handle clean and records its persisted `target_path` once an autosave succeeds.
+    pub fn mark_autosaved(&mut self, server: &str, handle: Option<&Value>, target_path: PathBuf) {
+        let entry_opt = if let Some(h) = handle {
+            self.handles
+                .iter_mut()
+                .rfind(|e| e.server == server && handles_match(&e.handle, h))
+        } else {
+            self.handles.iter_mut().rfind(|e| e.server == server)
+        };
+        if let Some(entry) = entry_opt {
+            entry.backing_path = Some(target_path);
+            entry.dirty = false;
+            entry.mutations_since_save = 0;
+            entry.saved_at_least_once = true;
+        }
+    }
+
+    fn resolve_checkpoint_path(
+        &self,
+        entry: &OpenCraftHandle,
+        workspace: &Path,
+        promised_files: &[String],
+    ) -> PathBuf {
+        if let Some(ref existing) = entry.backing_path {
+            return existing.clone();
+        }
+        let expected_ext = default_extension_for_server(&entry.server);
+        for cand in promised_files {
+            let trimmed = cand.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ext = Path::new(trimmed)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == expected_ext
+                && let Some(resolved) = resolve_writable_workspace_path(workspace, trimmed)
+            {
+                return resolved;
+            }
+        }
+        let fallback_name = match entry.server.as_str() {
+            "word" => "draft_document.docx",
+            "grid" => "draft_workbook.xlsx",
+            "deck" => "draft_presentation.pptx",
+            _ => "draft_output.bin",
+        };
+        workspace.join(fallback_name)
+    }
+}
+
+pub fn save_tool_for_server(server: &str) -> &'static str {
+    match server {
+        "word" => "word__save_document",
+        "grid" => "grid__save_workbook",
+        "deck" => "deck__save_presentation",
+        _ => "file__write_text",
+    }
+}
+
+pub fn default_extension_for_server(server: &str) -> &'static str {
+    match server {
+        "word" => "docx",
+        "grid" => "xlsx",
+        "deck" => "pptx",
+        _ => "dat",
+    }
+}
+
+fn handles_match(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (value_to_handle_str(a), value_to_handle_str(b)) {
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    }
+}
+
+fn value_to_handle_str(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+fn resolve_writable_workspace_path(workspace: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ws_canon = normalize_absolute_path(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let candidate = Path::new(trimmed);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        ws_canon.join(candidate)
+    };
+    let norm = normalize_absolute_path(&joined).unwrap_or(joined);
+    if !norm.starts_with(&ws_canon) {
+        return None;
+    }
+    // Never treat read-only staged inputs (`<workspace>/inputs/...`) as writable autosave targets.
+    let inputs_dir = ws_canon.join("inputs");
+    if norm.starts_with(&inputs_dir) {
+        return None;
+    }
+    Some(norm)
+}
+
+fn extract_subcommand(args: &Value) -> Option<&str> {
+    args.get("command")
+        .or_else(|| args.get("id"))
+        .or_else(|| args.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_craft_open_or_new_call(raw_tool: &str, args: &Value) -> bool {
+    if matches!(
+        raw_tool,
+        "new_document"
+            | "open_document"
+            | "new_workbook"
+            | "open_workbook"
+            | "new_presentation"
+            | "open_presentation"
+            | "doc_new"
+            | "doc_open"
+    ) {
+        return true;
+    }
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+        && let Some(cmd) = extract_subcommand(args)
+    {
+        let lc = cmd.to_ascii_lowercase();
+        return matches!(lc.as_str(), "file.new" | "file.open" | "file.newfromtemplate");
+    }
+    false
+}
+
+fn is_craft_save_call(raw_tool: &str, args: &Value) -> bool {
+    if matches!(
+        raw_tool,
+        "save_document" | "save_workbook" | "save_presentation" | "doc_save" | "export"
+    ) || raw_tool.starts_with("save_")
+    {
+        return true;
+    }
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+        && let Some(cmd) = extract_subcommand(args)
+    {
+        let lc = cmd.to_ascii_lowercase();
+        return matches!(lc.as_str(), "file.save" | "file.saveas" | "file.export");
+    }
+    if raw_tool == "batch"
+        && let Some(arr) = args.get("commands").and_then(Value::as_array)
+    {
+        return arr.iter().any(|item| {
+            item.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| {
+                    let lc = c.trim().to_ascii_lowercase();
+                    matches!(lc.as_str(), "file.save" | "file.saveas" | "file.export")
+                })
+        });
+    }
+    false
+}
+
+fn is_craft_close_call(raw_tool: &str, args: &Value) -> bool {
+    if matches!(
+        raw_tool,
+        "close_document" | "close_workbook" | "close_presentation" | "doc_close" | "close"
+    ) {
+        return true;
+    }
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+        && let Some(cmd) = extract_subcommand(args)
+    {
+        let lc = cmd.to_ascii_lowercase();
+        return matches!(lc.as_str(), "file.close" | "file.closedocument");
+    }
+    false
+}
+
+fn is_craft_readonly_inspection(raw_tool: &str, args: &Value) -> bool {
+    if raw_tool.starts_with("inspect")
+        || raw_tool.starts_with("list_")
+        || raw_tool.starts_with("read_")
+        || raw_tool.starts_with("get_")
+        || raw_tool.starts_with("render_")
+        || raw_tool == "evaluate_formula"
+    {
+        return true;
+    }
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+        && let Some(cmd) = extract_subcommand(args)
+    {
+        let lc = cmd.to_ascii_lowercase();
+        return lc.ends_with(".inspect")
+            || lc.ends_with(".info")
+            || lc.ends_with(".list")
+            || lc.starts_with("view.");
+    }
+    false
+}
+
+fn extract_handle_from_args(args: &Value) -> Option<Value> {
+    let obj = args.as_object()?;
+    for key in [
+        "doc",
+        "docId",
+        "doc_id",
+        "document",
+        "workbook",
+        "workbookId",
+        "presentation",
+        "presentationId",
+    ] {
+        if let Some(val) = obj.get(key)
+            && matches!(val, Value::Number(_) | Value::String(_))
+            && value_to_handle_str(val).is_some()
+        {
+            return Some(val.clone());
+        }
+    }
+    if let Some(params) = obj.get("params") {
+        return extract_handle_from_args(params);
+    }
+    None
+}
+
+fn extract_handle_from_result(result_text: &str) -> Option<Value> {
+    let trimmed = result_text.trim();
+    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        let start = trimmed.find('{')?;
+        let end = trimmed.rfind('}')?;
+        (end > start)
+            .then(|| serde_json::from_str::<Value>(&trimmed[start..=end]).ok())
+            .flatten()
+    })?;
+    let obj = parsed.as_object()?;
+    for key in [
+        "doc",
+        "docId",
+        "doc_id",
+        "document",
+        "documentId",
+        "workbook",
+        "workbookId",
+        "workbook_id",
+        "presentation",
+        "presentationId",
+        "presentation_id",
+        "id",
+    ] {
+        if let Some(val) = obj.get(key)
+            && matches!(val, Value::Number(_) | Value::String(_))
+            && value_to_handle_str(val).is_some()
+        {
+            return Some(val.clone());
+        }
+    }
+    None
+}
+
+fn extract_path_from_args(args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in [
+        "path",
+        "output_path",
+        "output",
+        "out_path",
+        "save_path",
+        "file_path",
+        "file",
+    ] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    if let Some(params) = obj.get("params") {
+        return extract_path_from_args(params);
+    }
+    if let Some(arr) = obj.get("commands").and_then(Value::as_array) {
+        for item in arr.iter().rev() {
+            if let Some(p) = item.get("params").and_then(extract_path_from_args) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn extract_path_from_result(result_text: &str) -> Option<String> {
+    let trimmed = result_text.trim();
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    let obj = parsed.as_object()?;
+    for key in ["path", "output_path", "saved_path", "file"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn tracks_dirty_handles_emits_save_early_and_plans_compaction_autosave() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let mut tracker = CraftSessionTracker::new();
+
+        tracker.record_tool_success(
+            "word__new_document",
+            &json!({}),
+            r#"{"doc": 2, "ok": true}"#,
+            false,
+            ws,
+        );
+        assert!(
+            !tracker.has_dirty_handles(),
+            "untouched new_document buffer should not be marked dirty before edits"
+        );
+
+        for i in 0..3 {
+            tracker.record_tool_success(
+                "word__type_text",
+                &json!({ "doc": 2, "text": format!("Paragraph {i}") }),
+                r#"{"ok": true}"#,
+                false,
+                ws,
+            );
+        }
+        assert!(tracker.has_dirty_handles());
+
+        let promised = vec!["Market_Analysis_Vietnam.docx".to_string()];
+        let reminder = tracker
+            .take_save_early_reminder(ws, &promised)
+            .expect("should emit save-early reminder after 3 unsaved mutations");
+        assert!(reminder.contains("word__save_document"));
+        assert!(reminder.contains("Market_Analysis_Vietnam.docx"));
+        // Only fires once per handle
+        assert!(tracker.take_save_early_reminder(ws, &promised).is_none());
+
+        let plans = tracker.plan_autosave_calls(ws, &promised);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].save_tool, "word__save_document");
+        assert_eq!(plans[0].args["doc"], json!(2));
+        assert!(
+            plans[0]
+                .target_path
+                .to_string_lossy()
+                .ends_with("Market_Analysis_Vietnam.docx")
+        );
+
+        tracker.mark_autosaved("word", Some(&json!(2)), plans[0].target_path.clone());
+        assert!(!tracker.has_dirty_handles());
+
+        // Subsequent rework edit marks the existing backing path dirty again (`fa9da519` scenario)
+        tracker.record_tool_success(
+            "word__batch",
+            &json!({
+                "doc": 2,
+                "commands": [{ "command": "insert.header", "params": { "text": "Vietnam Macro" } }]
+            }),
+            r#"{"ok": true}"#,
+            false,
+            ws,
+        );
+        assert!(tracker.has_dirty_handles());
+        let rework_plans = tracker.plan_autosave_calls(ws, &[]);
+        assert_eq!(rework_plans.len(), 1);
+        assert!(
+            rework_plans[0]
+                .target_path
+                .to_string_lossy()
+                .ends_with("Market_Analysis_Vietnam.docx")
+        );
+    }
+
+    #[test]
+    fn never_overwrites_staged_inputs_dir_on_autosave() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let inputs = ws.join("inputs");
+        std::fs::create_dir_all(&inputs).unwrap();
+        let staged = inputs.join("source.xlsx");
+        std::fs::write(&staged, b"PK").unwrap();
+
+        let mut tracker = CraftSessionTracker::new();
+        tracker.record_tool_success(
+            "grid__open_workbook",
+            &json!({ "path": staged.to_string_lossy() }),
+            r#"{"workbookId": 1}"#,
+            false,
+            ws,
+        );
+        assert!(!tracker.has_dirty_handles());
+
+        tracker.record_tool_success(
+            "grid__set_cell",
+            &json!({ "doc": 1, "cell": "B2", "value": 42 }),
+            r#"{"ok": true}"#,
+            false,
+            ws,
+        );
+        let plans = tracker.plan_autosave_calls(ws, &[]);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].save_tool, "grid__save_workbook");
+        assert!(!plans[0].target_path.starts_with(&inputs));
+        assert!(
+            plans[0]
+                .target_path
+                .to_string_lossy()
+                .ends_with("draft_workbook.xlsx")
+        );
+    }
+}

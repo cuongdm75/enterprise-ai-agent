@@ -291,7 +291,15 @@ pub(crate) fn validate_binary_office_or_pdf_file(
         {
             return Ok(None);
         }
-        return validate_binary_office_or_pdf(raw, ext, &bytes);
+        let res = validate_binary_office_or_pdf(raw, ext, &bytes)?;
+        if res.is_some() {
+            if ext == "xlsx" {
+                verify_xlsx_with_audit(raw, path)?;
+            } else if ext == "pptx" {
+                verify_pptx_with_inventory(raw, path)?;
+            }
+        }
+        return Ok(res);
     }
 
     Ok(None)
@@ -441,10 +449,11 @@ fn check_ooxml_part_xml(ext: &str, entry_name: &str, xml_str: &str) -> Result<()
                 ));
             }
         }
-        if ext == "docx" && entry_name == "word/document.xml" {
-            if let Some(issue_msg) = inspect_docx_body_xml(xml_str) {
-                return Err(issue_msg);
-            }
+        if ext == "docx"
+            && entry_name == "word/document.xml"
+            && let Some(issue_msg) = inspect_docx_body_xml(xml_str)
+        {
+            return Err(issue_msg);
         }
     }
     Ok(())
@@ -452,7 +461,14 @@ fn check_ooxml_part_xml(ext: &str, entry_name: &str, xml_str: &str) -> Result<()
 
 fn inspect_docx_body_xml(xml: &str) -> Option<String> {
     let body_start = xml.find("<w:body")?;
-    let body_open_end = xml[body_start..].find('>')? + body_start + 1;
+    let body_open_rel = xml[body_start..].find('>')?;
+    let body_open_end = body_start + body_open_rel + 1;
+    if xml[body_start..body_open_end].trim_end().ends_with("/>") {
+        return Some(
+            "OOXML `.docx` `word/document.xml` body is empty (self-closing `<w:body/>`)"
+                .to_string(),
+        );
+    }
     let body_end = xml.rfind("</w:body>").unwrap_or(xml.len());
     if body_open_end > body_end {
         return None;
@@ -499,32 +515,366 @@ fn inspect_docx_body_xml(xml: &str) -> Option<String> {
         );
     }
 
-    // Catch unresolved template placeholder tags such as `<<Giá WTI>>` or `[điền sau]`
-    if let Some(open_idx) = decoded.find("<<")
-        && let Some(close_rel) = decoded[open_idx + 2..].find(">>")
+    if let Some(placeholder_err) = detect_office_text_placeholder_issue("docx", &decoded) {
+        return Some(placeholder_err);
+    }
+
+    if decoded.matches("\\n").count() >= 2 {
+        return Some(
+            "OOXML `.docx` body contains literal `\\n` escape sequences instead of real Word paragraphs; generate via `doc__markdown_to_docx`"
+                .to_string(),
+        );
+    }
+
+    // Catch raw unparsed Markdown pipe-table separator lines dumped directly into `<w:t>`.
+    if decoded.contains("| ---") || decoded.contains("|---") {
+        return Some(
+            "OOXML `.docx` body contains raw unparsed Markdown pipe-table syntax (`| --- |`); convert Markdown tables via `doc__markdown_to_docx`"
+                .to_string(),
+        );
+    }
+
+    // Catch heading-only skeleton `.docx` (2+ non-empty paragraphs, 0 tables, 100% heading/title styles).
+    if !body.contains("<w:tbl") && is_heading_only_docx_body(body) {
+        return Some(
+            "OOXML `.docx` body contains only section headings with zero body paragraphs or tables"
+                .to_string(),
+        );
+    }
+
+    None
+}
+
+fn is_heading_only_docx_body(body_xml: &str) -> bool {
+    let mut non_empty_paras = 0usize;
+    let mut heading_paras = 0usize;
+    let mut cursor = 0usize;
+    while let Some(rel) = body_xml[cursor..].find("<w:p") {
+        let p_start = cursor + rel;
+        let next_b = body_xml.as_bytes().get(p_start + 4).copied();
+        if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            cursor = p_start + 4;
+            continue;
+        }
+        let Some(gt_rel) = body_xml[p_start..].find('>') else {
+            break;
+        };
+        let open_end = p_start + gt_rel + 1;
+        if body_xml[p_start..open_end].ends_with("/>") {
+            cursor = open_end;
+            continue;
+        }
+        let Some(close_rel) = body_xml[open_end..].find("</w:p>") else {
+            break;
+        };
+        let p_inner = &body_xml[open_end..open_end + close_rel];
+        cursor = open_end + close_rel + "</w:p>".len();
+
+        if !p_inner.contains("<w:t") {
+            continue;
+        }
+        non_empty_paras += 1;
+        let p_lower = p_inner.to_ascii_lowercase();
+        let is_heading = p_lower.contains("w:pstyle")
+            && (p_lower.contains("heading")
+                || p_lower.contains("\"title\"")
+                || p_lower.contains("\"subtitle\"")
+                || p_lower.contains("tieude"));
+        if is_heading {
+            heading_paras += 1;
+        }
+    }
+    non_empty_paras >= 2 && heading_paras == non_empty_paras
+}
+
+pub(crate) fn detect_office_text_placeholder_issue(ext: &str, text: &str) -> Option<String> {
+    if let Some(open_idx) = text.find("<<")
+        && let Some(close_rel) = text[open_idx + 2..].find(">>")
         && close_rel > 0
         && close_rel <= 80
     {
-        let token = &decoded[open_idx..open_idx + 2 + close_rel + 2];
+        let token = &text[open_idx..open_idx + 2 + close_rel + 2];
         return Some(format!(
-            "OOXML `.docx` body contains unresolved template placeholder `{token}`"
+            "OOXML `.{ext}` body contains unresolved template placeholder `{token}`"
         ));
     }
 
     for marker in [
+        "[TODO]",
+        "[TBD]",
+        "[PLACEHOLDER]",
         "[điền sau]",
         "[Giá]",
         "[Lãi suất]",
+        "[Số liệu]",
         "Tiêu đề bài – ngày đăng DD/MM/YYYY",
     ] {
-        if decoded.contains(marker) {
+        if text.contains(marker) {
             return Some(format!(
-                "OOXML `.docx` body contains unresolved skeleton placeholder `{marker}`"
+                "OOXML `.{ext}` body contains unresolved skeleton placeholder `{marker}`"
             ));
         }
     }
 
+    let folded = crate::skills::fold_vietnamese_ascii(text);
+    for (needle, label) in [
+        ("chua co du lieu cong bo", "chưa có dữ liệu công bố"),
+        ("chua co du lieu", "chưa có dữ liệu"),
+        ("khong co du lieu", "không có dữ liệu"),
+        ("can cap nhat du lieu", "cần cập nhật dữ liệu"),
+        ("du lieu mau", "Dữ liệu mẫu"),
+        ("vui long cap nhat gia thuc te", "vui lòng cập nhật giá thực tế"),
+        ("click to edit master", "Click to edit Master"),
+        ("click to add title", "Click to add title"),
+        ("click to add text", "Click to add text"),
+        ("lorem ipsum", "lorem ipsum"),
+        ("[dien ", "[Điền ...]"),
+        ("[nhap ", "[Nhập ...]"),
+        ("[insert ", "[Insert ...]"),
+        ("[fill ", "[Fill ...]"),
+    ] {
+        if folded.contains(needle) {
+            return Some(format!(
+                "OOXML `.{ext}` body contains unresolved placeholder/no-data stub `{label}`"
+            ));
+        }
+    }
+
+    for date_pat in ["dd/mm/yyyy", "mm/dd/yyyy"] {
+        if let Some(pos) = folded.find(date_pat) {
+            let wrapped_in_parens = pos > 0
+                && folded.as_bytes().get(pos - 1) == Some(&b'(')
+                && folded.as_bytes().get(pos + date_pat.len()) == Some(&b')');
+            if !wrapped_in_parens {
+                return Some(format!(
+                    "OOXML `.{ext}` body contains unfilled date placeholder `{}`",
+                    date_pat.to_ascii_uppercase()
+                ));
+            }
+        }
+    }
+
     None
+}
+
+fn verify_xlsx_with_audit(raw: &str, path: &Path) -> Result<(), VerificationIssue> {
+    let err = |message: String| VerificationIssue {
+        file_path: raw.to_string(),
+        message,
+    };
+
+    // Skip audit on synthetic stored-ZIP unit test fixtures that have no worksheet entries.
+    let Ok(file) = File::open(path) else {
+        return Ok(());
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Ok(());
+    };
+    let mut has_worksheet_part = false;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i)
+            && entry.name().starts_with("xl/worksheets/sheet")
+            && entry.name().ends_with(".xml")
+        {
+            has_worksheet_part = true;
+            break;
+        }
+    }
+    if !has_worksheet_part {
+        return Ok(());
+    }
+
+    if let Ok(audit_json) = crate::doc_tools::execute_doc_tool(
+        "doc__xlsx_audit",
+        &serde_json::json!({ "path": path.to_string_lossy() }),
+        65_536,
+    ) && let Ok(v) = serde_json::from_str::<serde_json::Value>(&audit_json)
+    {
+        let total_errors = v
+            .get("totalErrors")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        if total_errors > 0 || v.get("status").and_then(|s| s.as_str()) == Some("errors_found") {
+            let mut codes = Vec::new();
+            if let Some(map) = v.get("errorSummary").and_then(|m| m.as_object()) {
+                for (code, info) in map {
+                    let cells: Vec<&str> = info
+                        .get("cells")
+                        .and_then(|c| c.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).take(4).collect())
+                        .unwrap_or_default();
+                    if cells.is_empty() {
+                        codes.push(code.clone());
+                    } else {
+                        codes.push(format!("{code} at {}", cells.join(", ")));
+                    }
+                }
+            }
+            let detail = if codes.is_empty() {
+                format!("{total_errors} error cell(s)")
+            } else {
+                codes.join("; ")
+            };
+            return Err(err(format!(
+                "`doc__xlsx_audit` failed: workbook contains formula/cell errors ({detail})"
+            )));
+        }
+
+        if let Some(ph_cnt) = v.get("unresolvedPlaceholders").and_then(|x| x.as_u64())
+            && ph_cnt > 0
+        {
+            let samples: Vec<&str> = v
+                .get("placeholderSamples")
+                .and_then(|a| a.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).take(3).collect())
+                .unwrap_or_default();
+            return Err(err(format!(
+                "`doc__xlsx_audit` failed: workbook contains {ph_cnt} unresolved placeholder cell(s) ({})",
+                samples.join(", ")
+            )));
+        }
+
+        if let Some(pop) = v.get("populatedCells").and_then(|x| x.as_u64())
+            && pop == 0
+        {
+            return Err(err(
+                "`doc__xlsx_audit` failed: workbook has 0 populated cells (empty sheets)".to_string(),
+            ));
+        }
+    }
+
+    if let Ok(plain) = crate::doc_tools::extract_xlsx_plain_text(path) {
+        let has_data_cell = plain
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("## Sheet:"))
+            .any(|l| {
+                l.trim_matches('|')
+                    .split('|')
+                    .any(|c| !c.trim().is_empty())
+            });
+        if !has_data_cell {
+            return Err(err(
+                "`doc__xlsx_audit` failed: Excel workbook contains only empty worksheet(s) with no cell data"
+                    .to_string(),
+            ));
+        }
+        if let Some(ph_issue) = detect_office_text_placeholder_issue("xlsx", &plain) {
+            return Err(err(ph_issue));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_pptx_with_inventory(raw: &str, path: &Path) -> Result<(), VerificationIssue> {
+    let err = |message: String| VerificationIssue {
+        file_path: raw.to_string(),
+        message,
+    };
+
+    let Ok(file) = File::open(path) else {
+        return Ok(());
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Ok(());
+    };
+    let mut has_pres_part = false;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i)
+            && entry.name() == "ppt/presentation.xml"
+        {
+            has_pres_part = true;
+            break;
+        }
+    }
+    if !has_pres_part {
+        return Ok(());
+    }
+
+    if let Ok(inv_json) = crate::doc_tools::execute_doc_tool(
+        "doc__pptx_inventory",
+        &serde_json::json!({ "path": path.to_string_lossy(), "include_notes": true }),
+        65_536,
+    ) && let Ok(v) = serde_json::from_str::<serde_json::Value>(&inv_json)
+    {
+        let slide_count = v
+            .get("slideCount")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as usize;
+        if slide_count == 0 {
+            return Err(err(
+                "`doc__pptx_inventory` failed: presentation `.pptx` contains 0 slides".to_string(),
+            ));
+        }
+
+        if let Some(qa) = v.get("qa").and_then(|q| q.as_object()) {
+            let ph_cnt = qa
+                .get("unresolvedPlaceholderCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            if ph_cnt > 0 {
+                return Err(err(format!(
+                    "`doc__pptx_inventory` failed: deck contains {ph_cnt} unresolved placeholder(s)"
+                )));
+            }
+            let empty_slides = qa
+                .get("emptySlideCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize;
+            if empty_slides >= slide_count {
+                return Err(err(
+                    "`doc__pptx_inventory` failed: all slides in `.pptx` are empty".to_string(),
+                ));
+            }
+            let manual_bullets = qa
+                .get("manualBulletPrefixCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            if manual_bullets >= 3 {
+                return Err(err(format!(
+                    "`doc__pptx_inventory` failed: slides contain {manual_bullets} manual `- `/`• ` bullet text prefixes instead of native PowerPoint bullets; rebuild via `doc__outline_to_pptx`"
+                )));
+            }
+        }
+    }
+
+    if let Ok(plain) = crate::doc_tools::extract_pptx_plain_text(path) {
+        let mut body_lines = 0usize;
+        let mut manual_dash_lines = 0usize;
+        for line in plain.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("## Slide ") {
+                continue;
+            }
+            body_lines += 1;
+            if t.starts_with("- ") || t.starts_with("* ") {
+                manual_dash_lines += 1;
+            }
+        }
+        if body_lines == 0 {
+            return Err(err(
+                "`doc__pptx_inventory` failed: presentation `.pptx` contains 0 readable text lines across slides"
+                    .to_string(),
+            ));
+        }
+        if let Some(ph_issue) = detect_office_text_placeholder_issue("pptx", &plain) {
+            return Err(err(ph_issue));
+        }
+        if body_lines >= 4 && manual_dash_lines * 2 >= body_lines {
+            return Err(err(format!(
+                "`doc__pptx_inventory` failed: {manual_dash_lines}/{body_lines} slide lines use raw Markdown `- `/`* ` bullet prefixes; rebuild with native bullets via `doc__outline_to_pptx`"
+            )));
+        }
+        if plain.matches("\\n").count() >= 2 {
+            return Err(err(
+                "`doc__pptx_inventory` failed: slides contain literal `\\n` escape sequences instead of real slide paragraphs"
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 struct ZipEntryMeta {

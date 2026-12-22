@@ -1,6 +1,8 @@
 pub mod app_guides;
 pub mod builtin;
 pub mod context;
+pub mod craft_session;
+pub mod deliverable_gate;
 pub mod doc_tools;
 pub mod domain_verifier;
 pub mod evaluator;
@@ -14,6 +16,7 @@ pub mod md_to_docx;
 pub mod policy;
 pub mod research_tools;
 pub use research_tools::ResearchToolExecutor;
+pub mod schema_assist;
 pub mod skills;
 pub mod swarm;
 pub mod toolset;
@@ -727,7 +730,12 @@ impl Harness {
             && job.input_path.is_none()
             && flow.is_none()
             && initial_workspace_files.is_empty()
-            && !prompt_indicates_workspace_or_file_work(&latest_user_intent);
+            && !prompt_indicates_workspace_or_file_work(&latest_user_intent)
+            && deliverable_gate::detect_prompt_created_office_extensions(
+                &latest_user_intent,
+                job.input_path.as_deref(),
+            )
+            .is_empty();
 
         let dynamic_snapshot: Option<Arc<mcp_router::ToolRegistry>> =
             if self.config.dynamic_routing_enabled && !mcp_servers.is_empty() {
@@ -957,6 +965,15 @@ impl Harness {
             let md_to_docx_spec = builtin::doc_markdown_to_docx_tool_spec();
             if !doc_specs.iter().any(|s| s.name == md_to_docx_spec.name) {
                 doc_specs.push(md_to_docx_spec);
+            }
+            for spec in deliverable_gate::priority_doc_tools_for_intent(
+                &latest_user_intent,
+                &servers,
+                &mcp_servers,
+            ) {
+                if !doc_specs.iter().any(|s| s.name == spec.name) {
+                    doc_specs.push(spec);
+                }
             }
             doc_specs.retain(|t| policy.classify(&t.name) != PermissionTier::Disabled);
 
@@ -1242,6 +1259,15 @@ impl Harness {
         let mut llm_turn_index: usize = 0;
         let mut empty_reply_retries: u8 = 0;
         let mut deliverable_nudge_retries: u8 = 0;
+        let mut craft_tracker = craft_session::CraftSessionTracker::new();
+        let job_promised_files = deliverable_gate::extract_job_promised_office_deliverables(
+            &latest_user_intent,
+            job.input_path.as_deref(),
+            flow,
+            "",
+            true,
+        )
+        .candidate_filenames();
 
         if let Some(last_user) = messages.last()
             && last_user.role == MessageRole::User
@@ -1294,6 +1320,23 @@ impl Harness {
                 pending_batch
             } else {
                 if turn_steps >= self.config.max_steps {
+                    if craft_tracker.has_dirty_handles() {
+                        let _ = flush_dirty_craft_handles(
+                            &mut craft_tracker,
+                            &self.storage,
+                            &self.mcp,
+                            &self.hybrid_executor,
+                            self.research_executor.as_deref(),
+                            &self.paths.scratch_dir,
+                            &self.paths.traces_dir,
+                            Path::new(&job.workspace),
+                            &job.id,
+                            self.config.max_file_chunk_bytes,
+                            &job_promised_files,
+                            "max_steps_exhausted",
+                        )
+                        .await;
+                    }
                     if routing_cache_dirty
                         && let Some(ref cache) = routing_cache
                     {
@@ -1483,6 +1526,33 @@ impl Harness {
                         }),
                     )?;
                 }
+                if craft_tracker.has_dirty_handles() {
+                    let est_before = context::estimate_messages_tokens(&messages)
+                        + context::estimate_tools_tokens(&tools);
+                    let compact_budget = ((self.config.context_window_tokens.max(1) as f64)
+                        * self.config.compact_trigger_ratio.clamp(0.4, 0.92))
+                        as usize;
+                    if est_before >= compact_budget {
+                        let flushed = flush_dirty_craft_handles(
+                            &mut craft_tracker,
+                            &self.storage,
+                            &self.mcp,
+                            &self.hybrid_executor,
+                            self.research_executor.as_deref(),
+                            &self.paths.scratch_dir,
+                            &self.paths.traces_dir,
+                            Path::new(&job.workspace),
+                            &job.id,
+                            self.config.max_file_chunk_bytes,
+                            &job_promised_files,
+                            "pre_context_compaction",
+                        )
+                        .await;
+                        if !flushed.is_empty() {
+                            turn_saved_output = true;
+                        }
+                    }
+                }
                 let compaction = ctx_mgr.prepare_messages(&mut messages, &tools);
                 let mut added_scratch_tool = false;
                 if compaction.compacted {
@@ -1516,6 +1586,26 @@ impl Harness {
                     && post_prune_tokens.saturating_mul(100)
                         > window_tokens.saturating_mul(handoff_pct);
                 if should_handoff {
+                    if craft_tracker.has_dirty_handles() {
+                        let flushed = flush_dirty_craft_handles(
+                            &mut craft_tracker,
+                            &self.storage,
+                            &self.mcp,
+                            &self.hybrid_executor,
+                            self.research_executor.as_deref(),
+                            &self.paths.scratch_dir,
+                            &self.paths.traces_dir,
+                            Path::new(&job.workspace),
+                            &job.id,
+                            self.config.max_file_chunk_bytes,
+                            &job_promised_files,
+                            "pre_context_handoff",
+                        )
+                        .await;
+                        if !flushed.is_empty() {
+                            turn_saved_output = true;
+                        }
+                    }
                     let snapshot_paths: Vec<String> = self
                         .storage
                         .list_snapshots(&job.id)?
@@ -1588,6 +1678,23 @@ impl Harness {
                                 && overflow_attempt < MAX_CONTEXT_OVERFLOW_RETRIES =>
                         {
                             overflow_attempt += 1;
+                            if craft_tracker.has_dirty_handles() {
+                                let _ = flush_dirty_craft_handles(
+                                    &mut craft_tracker,
+                                    &self.storage,
+                                    &self.mcp,
+                                    &self.hybrid_executor,
+                                    self.research_executor.as_deref(),
+                                    &self.paths.scratch_dir,
+                                    &self.paths.traces_dir,
+                                    Path::new(&job.workspace),
+                                    &job.id,
+                                    self.config.max_file_chunk_bytes,
+                                    &job_promised_files,
+                                    "emergency_overflow_compaction",
+                                )
+                                .await;
+                            }
                             let report = ctx_mgr.emergency_compact(
                                 &mut messages,
                                 &mut tools,
@@ -1735,6 +1842,38 @@ impl Harness {
                     job.status = JobStatus::Verifying;
                     self.storage.update_job(&job)?;
 
+                    if craft_tracker.has_dirty_handles() {
+                        let mut promised_now = job_promised_files.clone();
+                        for claimed in
+                            deliverable_gate::extract_claimed_office_filenames(&resp.content)
+                        {
+                            if !promised_now
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(&claimed))
+                            {
+                                promised_now.push(claimed);
+                            }
+                        }
+                        let flushed = flush_dirty_craft_handles(
+                            &mut craft_tracker,
+                            &self.storage,
+                            &self.mcp,
+                            &self.hybrid_executor,
+                            self.research_executor.as_deref(),
+                            &self.paths.scratch_dir,
+                            &self.paths.traces_dir,
+                            Path::new(&job.workspace),
+                            &job.id,
+                            self.config.max_file_chunk_bytes,
+                            &promised_now,
+                            "pre_verification_autosave",
+                        )
+                        .await;
+                        if !flushed.is_empty() {
+                            turn_saved_output = true;
+                        }
+                    }
+
                     let input_canon = job
                         .input_path
                         .as_deref()
@@ -1853,10 +1992,13 @@ impl Harness {
                     };
                     if needs_deliverable_check && !workspace_changed {
                         deliverable_nudge_retries += 1;
-                        let preferred_tool = if tools.iter().any(|t| t.name == "image__render_svg")
-                            && prompt_mentions_image_output(&latest_real_user_prompt(
-                                &messages, &job,
-                            ))
+                        let latest_prompt = latest_real_user_prompt(&messages, &job);
+                        let builder_hint =
+                            deliverable_gate::preferred_deliverable_tool_hint(&latest_prompt, &tools);
+                        let preferred_tool = if let Some(ref hint) = builder_hint {
+                            hint.as_str()
+                        } else if tools.iter().any(|t| t.name == "image__render_svg")
+                            && prompt_mentions_image_output(&latest_prompt)
                         {
                             "`image__render_svg` (or `photo__*`)"
                         } else if tools.iter().any(|t| t.name == "file__write_text") {
@@ -1880,6 +2022,48 @@ impl Harness {
                             job.workspace, preferred_tool
                         )));
                         continue;
+                    }
+
+                    // Deliverable QA Gate: any job that promised a `.docx`, `.xlsx`, or `.pptx`
+                    // CANNOT finish `Completed` unless a non-empty matching file exists inside
+                    // `<workspace>` and passes full format QA (`verify_files` + `doc__xlsx_audit`
+                    // + `doc__pptx_inventory`).
+                    let gate_prompt = latest_real_user_prompt(&messages, &job);
+                    let enforce_prompt_intent = !effective_llm.model_name().starts_with("scripted")
+                        || !deliverable_gate::detect_prompt_created_office_extensions(
+                            &gate_prompt,
+                            job.input_path.as_deref(),
+                        )
+                        .is_empty();
+                    {
+                        let gate_ws = PathBuf::from(&job.workspace);
+                        let gate_initial = initial_workspace_files.clone();
+                        let gate_touched = touched_files.clone();
+                        let gate_input = job.input_path.clone();
+                        let gate_flow = flow.cloned();
+                        let gate_reply = resp.content.clone();
+                        let gate_issues = tokio::task::spawn_blocking(move || {
+                            deliverable_gate::evaluate_job_deliverable_gate(
+                                &gate_ws,
+                                &gate_initial,
+                                &gate_touched,
+                                &gate_prompt,
+                                gate_input.as_deref(),
+                                gate_flow.as_ref(),
+                                &gate_reply,
+                                enforce_prompt_intent,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for gi in gate_issues {
+                            if !issues
+                                .iter()
+                                .any(|e| e.file_path == gi.file_path && e.message == gi.message)
+                            {
+                                issues.push(gi);
+                            }
+                        }
                     }
 
                     if self.config.enable_visual_verifier && !touched_files.is_empty() {
@@ -2288,7 +2472,13 @@ impl Harness {
                             preflight.validate(&tc.name, schema, &tc.arguments)
                     {
                         let latency = started.elapsed().as_millis() as i64;
-                        let err_msg = fb.to_error_message();
+                        let err_msg = schema_assist::format_enriched_preflight_error(
+                            &tc.name,
+                            &tc.arguments,
+                            &fb,
+                            schema,
+                            dynamic_subtool_snapshot.as_deref(),
+                        );
                         self.storage.insert_step(&Step {
                             id: step_id,
                             job_id: job.id.clone(),
@@ -2496,7 +2686,13 @@ impl Harness {
                         Ok(mcp_router::ValidationOutcome::Invalid(fb)) => {
                             friction_tracker.record_validation_failure(&tc.name, &fb);
                             let latency = started.elapsed().as_millis() as i64;
-                            let err_msg = fb.to_error_message();
+                            let err_msg = schema_assist::format_enriched_preflight_error(
+                                &tc.name,
+                                &tc.arguments,
+                                &fb,
+                                schema,
+                                dynamic_subtool_snapshot.as_deref(),
+                            );
                             self.storage.insert_step(&Step {
                                 id: step_id,
                                 job_id: job.id.clone(),
@@ -3015,10 +3211,14 @@ impl Harness {
                             friction_tracker.record_execution_failure(&tc.name, &res.text);
                         }
                         if res.is_error && !is_builtin_tool(&tc.name) {
-                            res.text = mcp_router::format_mcp_execution_error(
+                            res.text = schema_assist::format_enriched_mcp_error(
                                 &tc.name,
+                                &normalized_args,
                                 &res.text,
                                 tool_schema.as_ref(),
+                                &tools,
+                                dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                                dynamic_subtool_snapshot.as_deref(),
                             );
                         }
                         if let Some((completed_cnt, failed_cnt)) = batch_failure {
@@ -3145,6 +3345,29 @@ impl Harness {
                             if is_save_or_output_tool(&tc.name, &normalized_args) {
                                 turn_saved_output = true;
                             }
+                            craft_tracker.record_tool_success(
+                                &tc.name,
+                                &normalized_args,
+                                &res.text,
+                                is_read_only,
+                                Path::new(&job.workspace),
+                            );
+                            if let Some(reminder) = craft_tracker.take_save_early_reminder(
+                                Path::new(&job.workspace),
+                                &job_promised_files,
+                            ) {
+                                result_for_llm.push_str(&format!("\n\n{reminder}"));
+                                append_trace(
+                                    &self.paths.traces_dir,
+                                    &job.id,
+                                    "craft_save_early_reminder",
+                                    json!({
+                                        "step_no": step_no,
+                                        "tool": tc.name,
+                                        "reminder": reminder,
+                                    }),
+                                )?;
+                            }
                             if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
                                 sticky.record_used(&tc.name);
                                 if reg.index_of(&tc.name).is_some()
@@ -3261,10 +3484,14 @@ impl Harness {
                     Err(err) => {
                         let raw_err = format!("MCP call failed: {err}");
                         friction_tracker.record_execution_failure(&tc.name, &raw_err);
-                        let err_msg = mcp_router::format_mcp_execution_error(
+                        let err_msg = schema_assist::format_enriched_mcp_error(
                             &tc.name,
+                            &normalized_args,
                             &raw_err,
                             tool_schema.as_ref(),
+                            &tools,
+                            dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                            dynamic_subtool_snapshot.as_deref(),
                         );
                         self.storage.insert_step(&Step {
                             id: step_id,
@@ -3594,10 +3821,22 @@ impl Harness {
                     .ok()
                     .and_then(|g| g.parse_input_schema(&pending.tool_name).ok())
             });
-            res.text = mcp_router::format_mcp_execution_error(
+            let sub_guard = self
+                .subtool_index
+                .as_ref()
+                .and_then(|l| l.read().ok().filter(|g| !g.is_empty()).map(|g| g.clone()));
+            let reg_guard = self
+                .tool_registry
+                .as_ref()
+                .and_then(|l| l.read().ok().filter(|g| !g.is_empty()).map(|g| g.clone()));
+            res.text = schema_assist::format_enriched_mcp_error(
                 &pending.tool_name,
+                &exec_args,
                 &res.text,
                 schema.as_ref(),
+                &[],
+                reg_guard.as_ref(),
+                sub_guard.as_ref(),
             );
         }
         let latency = started.elapsed().as_millis() as i64;
@@ -4049,17 +4288,25 @@ fn inject_dynamic_builtins(
         }
     }
 
-    // Priority 2: Visual & file authoring builtins
+    // Priority 2: Visual, file authoring, and deterministic Office builders + paired format QA auditors
     let is_visual_context = mcp_servers.iter().any(|s| {
         matches!(
             s.to_ascii_lowercase().as_str(),
-            "photo" | "vector" | "fig" | "deck"
+            "photo" | "vector" | "fig"
         )
     }) || prompt_mentions_image_output(query);
     if is_visual_context {
         for spec in builtin::image_tool_specs() {
             try_add(spec, None);
         }
+    }
+
+    // Deterministic OOXML builders (`doc__markdown_to_docx`, `doc__spec_to_xlsx`,
+    // `doc__outline_to_pptx`) and paired QA tools (`doc__ooxml_validate`, `doc__xlsx_audit`,
+    // `doc__pptx_inventory`, `doc__extract_text`) get high priority ahead of navigation/plan
+    // builtins so they are never evicted at `dynamic_cap = 12`.
+    for spec in deliverable_gate::priority_doc_tools_for_intent(query, servers, mcp_servers) {
+        try_add(spec, None);
     }
 
     let file_specs = builtin::file_tool_specs(max_file_chunk_bytes);
@@ -4071,42 +4318,13 @@ fn inject_dynamic_builtins(
         try_add(read_spec, None);
     }
 
-    // Priority 3: Attached file / office reader & execution plan
-    let has_input_or_office = job.input_path.is_some()
-        || mcp_servers.iter().any(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "word" | "grid" | "deck" | "pdf"
-            )
-        });
-    if has_input_or_office {
+    // Priority 3: Attached file reader & execution plan
+    if job.input_path.is_some()
+        || mcp_servers
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("pdf"))
+    {
         try_add(builtin::doc_extract_text_tool_spec(), None);
-    }
-    let query_lower = query.to_lowercase();
-    let wants_docx = mcp_servers
-        .iter()
-        .any(|s| s.trim().eq_ignore_ascii_case("word"))
-        || [
-            ".docx",
-            "word",
-            "báo cáo",
-            "bao cao",
-            "tờ trình",
-            "to trinh",
-            "biên bản",
-            "bien ban",
-            "hợp đồng",
-            "hop dong",
-            "soạn thảo",
-            "soan thao",
-            "văn bản",
-            "van ban",
-            "report",
-        ]
-        .iter()
-        .any(|kw| query_lower.contains(kw));
-    if wants_docx {
-        try_add(builtin::doc_markdown_to_docx_tool_spec(), None);
     }
     if checkpoint_state.committed_plan.is_none() {
         try_add(builtin::plan_tool_spec(), None);
@@ -5046,6 +5264,9 @@ fn is_save_or_output_tool(tool_name: &str, args: &Value) -> bool {
         || raw_l == "write_text"
         || raw_l == "write"
         || raw_l == "render_svg"
+        || raw_l == "markdown_to_docx"
+        || raw_l == "spec_to_xlsx"
+        || raw_l == "outline_to_pptx"
         || raw_l.starts_with("create_doc")
         || raw_l.starts_with("create_xlsx")
         || raw_l.starts_with("create_pptx")
@@ -5153,6 +5374,93 @@ fn collect_scannable_text(messages: &[Message], tool_args: &Value) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn flush_dirty_craft_handles(
+    tracker: &mut craft_session::CraftSessionTracker,
+    storage: &Storage,
+    mcp: &McpSupervisor,
+    hybrid_executor: &hybrid_dispatch::HybridExecutor,
+    research_executor: Option<&dyn ResearchToolExecutor>,
+    scratch_dir: &Path,
+    traces_dir: &Path,
+    workspace: &Path,
+    job_id: &str,
+    max_file_chunk_bytes: usize,
+    promised_files: &[String],
+    reason: &str,
+) -> Vec<PathBuf> {
+    let plans = tracker.plan_autosave_calls(workspace, promised_files);
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let mut saved = Vec::new();
+    for plan in plans {
+        if let Some(parent) = plan.target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = storage.snapshot_file(job_id, &plan.target_path);
+        let handle_opt = plan.args.get("doc").cloned();
+        let mut res = dispatch_tool_call(
+            storage,
+            mcp,
+            hybrid_executor,
+            research_executor,
+            scratch_dir,
+            Some(workspace),
+            job_id,
+            max_file_chunk_bytes,
+            &plan.save_tool,
+            &plan.args,
+            false,
+        )
+        .await;
+
+        // If passing `doc` failed because the Craft server expects active-doc save without `doc`,
+        // retry once with `{"path": ...}`.
+        if res.as_ref().map(|r| r.is_error).unwrap_or(true) && handle_opt.is_some() {
+            let fallback_args = json!({
+                "path": plan.target_path.to_string_lossy().to_string()
+            });
+            res = dispatch_tool_call(
+                storage,
+                mcp,
+                hybrid_executor,
+                research_executor,
+                scratch_dir,
+                Some(workspace),
+                job_id,
+                max_file_chunk_bytes,
+                &plan.save_tool,
+                &fallback_args,
+                false,
+            )
+            .await;
+        }
+
+        let succeeded = matches!(res, Ok(ref r) if !r.is_error)
+            && fs::metadata(&plan.target_path).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if succeeded {
+            tracker.mark_autosaved(&plan.server, handle_opt.as_ref(), plan.target_path.clone());
+            saved.push(plan.target_path.clone());
+        }
+        let _ = append_trace(
+            traces_dir,
+            job_id,
+            "craft_autosave_checkpoint",
+            json!({
+                "reason": reason,
+                "server": plan.server,
+                "tool": plan.save_tool,
+                "path": plan.target_path.to_string_lossy(),
+                "succeeded": succeeded,
+            }),
+        );
+    }
+    saved
+}
+
 pub fn build_artcraft_system_guide(
     workspace: &str,
     allow_external_read: bool,
@@ -5217,7 +5525,7 @@ fn build_artcraft_system_guide_inner(
         {ecosystem}\n\n\
         Rules for using ArtCraft tools:\n\
         1. Always respond in the same language as the user (e.g. Vietnamese if the user writes in Vietnamese).\n\
-        2. When asked to create, edit, or export files (.docx, .xlsx, .pptx, .pdf, .dwg/.dxf, Figma, PNG/SVG, SRT), ALWAYS invoke matching tools from `<active_tools>`.\n\
+        2. When asked to create, edit, or export files (.docx, .xlsx, .pptx, .pdf, .dwg/.dxf, Figma, PNG/SVG, SRT), ALWAYS invoke matching tools from `<active_tools>`. For creating new `.docx`/`.xlsx`/`.pptx` deliverables, prefer deterministic builders first (`doc__markdown_to_docx`, `doc__spec_to_xlsx`, `doc__outline_to_pptx`) and verify with `doc__ooxml_validate` / `doc__xlsx_audit` / `doc__pptx_inventory`, then use WordCraft/GridCraft/DeckCraft for open/polish/charts/render-preview (and checkpoint-save early).\n\
         3. Follow `<server_instructions>` and `<app_playbooks>`. Save outputs inside `{workspace}` with the exact requested filename (e.g. `word__save_document` for `.docx`, `image__render_svg` or `photo__doc_export` for `.png`) and report the exact saved path.\n\
         4. If a Craft App tool is not in `<active_tools>`, check its meta-command (`*_list_commands`+`execute`/`run_command`, `pdf__tool_search`+`pdf__tool_call`, `cad__command_line`, `craft__craft_find_tools`+`craft__craft_call_tool`) or use built-in workspace tools (`image__render_svg`, `file__write_text`, `doc__extract_text`); never invent tool names.\n\
         5. Inspect directories/files with `file__list_dir` or `file__inspect`, read slices with `file__read_chunk`, extract Office text with `doc__extract_text`, write `.txt`/`.md`/`.html`/`.svg`/`.csv`/`.json`/`.yaml`/`.xml`/`.srt` via `file__write_text`, and render crisp PNG/SVG images (poem cards, câu đối, posters, charts, diagrams) via `image__render_svg`.\n\

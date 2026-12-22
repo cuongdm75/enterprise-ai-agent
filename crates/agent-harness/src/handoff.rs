@@ -718,7 +718,23 @@ fn extract_handles_from_json(
     match val {
         Value::Object(obj) => {
             let obj_path = extract_any_path(val).or_else(|| arg_path.map(String::from));
-            for key in ["doc", "docId", "document", "workbook", "presentation", "drawing"] {
+            for key in [
+                "doc",
+                "docId",
+                "doc_id",
+                "document",
+                "documentId",
+                "document_id",
+                "workbook",
+                "workbookId",
+                "workbook_id",
+                "presentation",
+                "presentationId",
+                "presentation_id",
+                "drawing",
+                "drawingId",
+                "drawing_id",
+            ] {
                 if let Some(v) = obj.get(key)
                     && let Some(rendered) = render_handle_value(v)
                 {
@@ -814,7 +830,12 @@ fn is_write_or_save_tool(tool_name: &str, args: &Value) -> bool {
     if raw.contains("save")
         || raw.contains("export")
         || raw == "write_file"
+        || raw == "write_text"
         || raw == "write"
+        || raw == "render_svg"
+        || raw == "markdown_to_docx"
+        || raw == "spec_to_xlsx"
+        || raw == "outline_to_pptx"
         || raw.starts_with("create_doc")
         || raw.starts_with("create_xlsx")
         || raw.starts_with("create_pptx")
@@ -835,7 +856,15 @@ fn is_write_or_save_tool(tool_name: &str, args: &Value) -> bool {
 
 fn extract_output_path(args: &Value) -> Option<String> {
     let obj = args.as_object()?;
-    for key in ["path", "output", "out_path", "file_path", "target"] {
+    for key in [
+        "output_path",
+        "path",
+        "output",
+        "out_path",
+        "save_path",
+        "file_path",
+        "target",
+    ] {
         if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
             let t = s.trim();
             if !t.is_empty() {
