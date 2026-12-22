@@ -139,6 +139,12 @@ Báo cáo tổng hợp diễn biến **Dầu thô Brent/WTI, Vàng quốc tế &
 | Kiểm định sức chịu đựng thanh khoản (Stress Test) | Trung bình | Khối Quản trị Rủi ro | 20/01/2027 | Báo cáo VaR 99% duy trì dưới ngưỡng 3,5% NAV |
 | Đánh giá định kỳ danh mục đầu tư công & KCN | Trung bình | Bộ phận Phân tích Ngành | 31/01/2027 | Cập nhật tiến độ giải ngân 12 dự án trọng điểm |
 
+### 5.1. Thứ tự ưu tiên triển khai giải ngân Q1/2027
+
+1. **Giải ngân nhóm Ngân hàng thương mại đầu ngành**: Ưu tiên tích lũy trước kỳ công bố kết quả kinh doanh kiểm toán năm 2026 với biên NIM phục hồi lên 3,65%.
+2. **Gia tăng tỷ trọng Công nghệ thông tin & Bán dẫn**: Tập trung doanh nghiệp xuất khẩu phần mềm thị trường Nhật Bản – Hoa Kỳ có tăng trưởng backlog trên 25%/năm.
+3. **Khóa lợi suất Trái phiếu AAA & phòng vệ FX**: Duy trì đệm thanh khoản tối thiểu 15% NAV để chủ động trước các nhịp rung lắc vĩ mô quốc tế.
+
 ## 6. Phụ lục nguồn dữ liệu đối soát
 
 - [Ngân hàng Nhà nước Việt Nam – Thông cáo điều hành tỷ giá & thị trường mở tháng 12/2026](https://www.sbv.gov.vn)
@@ -960,6 +966,160 @@ fn recovers_llm_markdown_quirks_escaped_newlines_fenced_tables_bare_headings_and
     assert!(doc_xml.contains("<w:jc w:val=\"right\"/>"));
     assert!(doc_xml.contains("w:fill=\"E8EEF7\"")); // Bold highlighted Tổng cộng row
     assert!(!doc_xml.contains("\\n-"));
+}
+
+#[test]
+fn separated_ordered_lists_emit_distinct_num_ids_with_start_override_one() {
+    let tmp = TempDir::new().unwrap();
+    let md = r#"# BÁO CÁO KỊCH BẢN & KHUYẾN NGHỊ ĐẦU TƯ
+
+## 1. Kịch bản thị trường
+
+1. **Kịch bản cơ sở (60%)**: VN-Index tích lũy quanh 1.635 điểm.
+   - Dòng tiền nội duy trì trên 20.000 tỷ đồng/phiên.
+   - Tỷ giá liên ngân hàng ổn định quanh 25.410 VND/USD.
+2. **Kịch bản tích cực (25%)**: Bứt phá vùng 1.680 điểm nhờ khối ngoại mua ròng.
+3. **Kịch bản thận trọng (15%)**: Kiểm định lại mốc hỗ trợ 1.600 điểm.
+
+## 2. Khuyến nghị hành động
+
+1. **Quản trị đòn bẩy**: Duy trì tỷ lệ margin dưới 30% NAV.
+2. **Cơ cấu danh mục**: Ưu tiên nhóm Ngân hàng và Công nghệ đầu ngành.
+3. **Theo dõi biến số vĩ mô**: Giám sát lợi suất DXY và giá dầu Brent hàng tuần.
+"#;
+
+    let extract_ordered_paragraph_num_ids = |doc_xml: &str, needle: &str| -> u32 {
+        let pos = doc_xml
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing `{needle}` in document.xml"));
+        let p_start = doc_xml[..pos]
+            .rfind("<w:p>")
+            .expect("enclosing <w:p> for list item");
+        let p_slice = &doc_xml[p_start..pos];
+        let num_pat = "<w:numId w:val=\"";
+        let n_start = p_slice
+            .find(num_pat)
+            .expect("<w:numId> inside ordered list item")
+            + num_pat.len();
+        let n_end = p_slice[n_start..].find('"').unwrap();
+        p_slice[n_start..n_start + n_end].parse::<u32>().unwrap()
+    };
+
+    // 1. Standalone generation
+    let out_standalone = tmp.path().join("ordered_lists_standalone.docx");
+    let raw_res = execute_doc_tool_with_workspace(
+        Some(tmp.path()),
+        "doc__markdown_to_docx",
+        &json!({
+            "markdown": md,
+            "output_path": "ordered_lists_standalone.docx"
+        }),
+        32_768,
+    )
+    .unwrap();
+    let res: Value = serde_json::from_str(&raw_res).unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["list_items"].as_u64().unwrap(), 8);
+
+    let val: Value = serde_json::from_str(
+        &execute_doc_tool(
+            "doc__ooxml_validate",
+            &json!({ "path": out_standalone, "check_redlining": false }),
+            16_384,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(val["valid"], true, "ooxml_validate failed: {val}");
+    assert_eq!(val["errors"].as_array().unwrap().len(), 0);
+    assert_eq!(val["warnings"].as_array().unwrap().len(), 0);
+
+    let mut archive = ZipArchive::new(File::open(&out_standalone).unwrap()).unwrap();
+    let mut doc_xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+    let mut num_xml = String::new();
+    archive
+        .by_name("word/numbering.xml")
+        .unwrap()
+        .read_to_string(&mut num_xml)
+        .unwrap();
+
+    let list1_item1 = extract_ordered_paragraph_num_ids(&doc_xml, "Kịch bản cơ sở");
+    let list1_item2 = extract_ordered_paragraph_num_ids(&doc_xml, "Kịch bản tích cực");
+    let list1_item3 = extract_ordered_paragraph_num_ids(&doc_xml, "Kịch bản thận trọng");
+    assert_eq!(
+        list1_item1, list1_item2,
+        "nested unordered sub-bullets must not break parent ordered list numId"
+    );
+    assert_eq!(list1_item2, list1_item3);
+
+    let list2_item1 = extract_ordered_paragraph_num_ids(&doc_xml, "Quản trị đòn bẩy");
+    let list2_item2 = extract_ordered_paragraph_num_ids(&doc_xml, "Cơ cấu danh mục");
+    let list2_item3 = extract_ordered_paragraph_num_ids(&doc_xml, "Theo dõi biến số vĩ mô");
+    assert_eq!(list2_item1, list2_item2);
+    assert_eq!(list2_item2, list2_item3);
+    assert_ne!(
+        list1_item1, list2_item1,
+        "separated top-level `1.` ordered lists must get distinct w:numId instances"
+    );
+
+    for num_id in [list1_item1, list2_item1] {
+        let expected_num = format!(
+            "<w:num w:numId=\"{num_id}\"><w:abstractNumId w:val=\"2\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride></w:num>"
+        );
+        assert!(
+            num_xml.contains(&expected_num),
+            "numbering.xml missing startOverride=1 definition for numId={num_id}:\n{num_xml}"
+        );
+    }
+
+    // 2. Template-styled generation (appending onto an existing template numbering.xml)
+    let out_from_tpl = tmp.path().join("ordered_lists_from_tpl.docx");
+    execute_doc_tool_with_workspace(
+        Some(tmp.path()),
+        "doc__markdown_to_docx",
+        &json!({
+            "markdown": md,
+            "template_path": "ordered_lists_standalone.docx",
+            "output_path": "ordered_lists_from_tpl.docx"
+        }),
+        32_768,
+    )
+    .unwrap();
+    let tpl_val: Value = serde_json::from_str(
+        &execute_doc_tool(
+            "doc__ooxml_validate",
+            &json!({ "path": out_from_tpl, "check_redlining": false }),
+            16_384,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tpl_val["valid"], true, "template ooxml_validate failed: {tpl_val}");
+    assert_eq!(tpl_val["warnings"].as_array().unwrap().len(), 0);
+
+    let mut tpl_archive = ZipArchive::new(File::open(&out_from_tpl).unwrap()).unwrap();
+    let mut tpl_doc_xml = String::new();
+    tpl_archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut tpl_doc_xml)
+        .unwrap();
+    let mut tpl_num_xml = String::new();
+    tpl_archive
+        .by_name("word/numbering.xml")
+        .unwrap()
+        .read_to_string(&mut tpl_num_xml)
+        .unwrap();
+    let tpl_l1 = extract_ordered_paragraph_num_ids(&tpl_doc_xml, "Kịch bản cơ sở");
+    let tpl_l2 = extract_ordered_paragraph_num_ids(&tpl_doc_xml, "Quản trị đòn bẩy");
+    assert_ne!(tpl_l1, tpl_l2);
+    assert!(tpl_num_xml.contains(&format!("<w:num w:numId=\"{tpl_l1}\">")));
+    assert!(tpl_num_xml.contains(&format!("<w:num w:numId=\"{tpl_l2}\">")));
 }
 
 #[test]

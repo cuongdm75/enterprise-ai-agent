@@ -222,6 +222,12 @@ struct InlineStyle {
     link_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrderedNumInstance {
+    num_id: u32,
+    root_ilvl: u8,
+}
+
 #[derive(Debug, Clone, Default)]
 struct RenderCounts {
     headings: usize,
@@ -232,6 +238,7 @@ struct RenderCounts {
     blockquotes: usize,
     toc_entries: usize,
     hyperlinks: usize,
+    ordered_nums: Vec<OrderedNumInstance>,
 }
 
 #[derive(Debug, Clone)]
@@ -2024,11 +2031,19 @@ fn render_blocks_to_ooxml(
         .filter(|b| matches!(b, MdBlock::Heading { level: 1, .. }))
         .count();
 
+    let mut active_ordered: Option<OrderedNumInstance> = None;
+    let mut next_ordered_num_id = ctx.ordered_num_id;
+
     for (b_idx, block) in blocks.iter().enumerate() {
         if !toc_emitted && auto_toc_before == Some(b_idx) && !toc_entries.is_empty() {
+            active_ordered = None;
             render_toc_sdt_ooxml(&toc_entries, ctx, &mut out);
             counts.toc_entries = toc_entries.len();
             toc_emitted = true;
+        }
+
+        if !matches!(block, MdBlock::ListItem { .. }) {
+            active_ordered = None;
         }
 
         match block {
@@ -2153,12 +2168,30 @@ fn render_blocks_to_ooxml(
                 text,
             } => {
                 counts.list_items += 1;
+                let ilvl = (*level).min(8);
                 let num_id = if *ordered {
-                    ctx.ordered_num_id
+                    match active_ordered {
+                        Some(inst) if ilvl >= inst.root_ilvl => inst.num_id,
+                        _ => {
+                            let allocated = next_ordered_num_id;
+                            next_ordered_num_id = next_ordered_num_id.saturating_add(1);
+                            let inst = OrderedNumInstance {
+                                num_id: allocated,
+                                root_ilvl: ilvl,
+                            };
+                            counts.ordered_nums.push(inst);
+                            active_ordered = Some(inst);
+                            allocated
+                        }
+                    }
                 } else {
+                    if let Some(inst) = active_ordered
+                        && ilvl <= inst.root_ilvl
+                    {
+                        active_ordered = None;
+                    }
                     ctx.bullet_num_id
                 };
-                let ilvl = (*level).min(8);
                 let indent_left = 720 + (ilvl as u32) * 360;
                 out.push_str("<w:p><w:pPr>");
                 if ctx.available_styles.contains("ListParagraph") {
@@ -2586,10 +2619,9 @@ fn render_table_ooxml(
 
     // Header row
     out.push_str("<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>");
-    for c in 0..col_count {
+    for (c, &w) in col_widths.iter().enumerate().take(col_count) {
         let cell_text = headers.get(c).map(String::as_str).unwrap_or("");
         let align = effective_aligns.get(c).copied().unwrap_or(TableAlign::Default);
-        let w = col_widths[c];
         out.push_str(&format!(
             "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"1F3864\"/><w:vAlign w:val=\"center\"/></w:tcPr>"
         ));
@@ -2609,10 +2641,9 @@ fn render_table_ooxml(
         } else {
             None
         };
-        for c in 0..col_count {
+        for (c, &w) in col_widths.iter().enumerate().take(col_count) {
             let cell_text = row.get(c).map(String::as_str).unwrap_or("");
             let align = effective_aligns.get(c).copied().unwrap_or(TableAlign::Default);
-            let w = col_widths[c];
             out.push_str(&format!("<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>"));
             if is_total {
                 out.push_str(
@@ -2764,7 +2795,7 @@ fn compute_table_column_widths(
         }
     }
     let total_weight: usize = weights.iter().sum::<usize>().max(1);
-    let floor_col = (total_dxa / (n as u32)).min(360).max(120);
+    let floor_col = (total_dxa / (n as u32)).clamp(120, 360);
     let min_col = (total_dxa / (n as u32 * 3)).max(720).min(total_dxa / n as u32);
     let mut widths: Vec<u32> = weights
         .iter()
@@ -3030,7 +3061,7 @@ fn build_standalone_docx(
 
     let styles_xml =
         build_default_styles_xml(&ctx.font_name, ctx.half_points, ctx.line_spacing_twips);
-    let numbering_xml = build_default_numbering_xml(1, 2, 1, 2);
+    let numbering_xml = build_default_numbering_xml(1, 2, 1, 2, &counts.ordered_nums);
     let settings_xml = build_default_settings_xml(counts.toc_entries > 0);
     let font_table_xml = build_default_font_table_xml(&ctx.font_name);
     let effective_title = options
@@ -3170,17 +3201,17 @@ fn build_docx_from_template(
     let content_width_dxa = compute_content_width_from_sect_pr(&sect_pr);
     let printable_height_dxa = compute_printable_height_from_sect_pr(&sect_pr);
 
-    let (bullet_num_id, ordered_num_id, updated_numbering, injected_new_numbering) =
-        if let Some((_, existing_num_bytes)) =
-            entries.iter().find(|(n, _)| n == "word/numbering.xml")
-        {
-            let existing_xml = String::from_utf8_lossy(existing_num_bytes);
-            let (b_id, o_id, merged_xml) = append_numbering_definitions(&existing_xml);
-            (b_id, o_id, merged_xml, false)
-        } else {
-            let fresh = build_default_numbering_xml(1, 2, 1, 2);
-            (1, 2, fresh, true)
-        };
+    let existing_numbering_xml = entries
+        .iter()
+        .find(|(n, _)| n == "word/numbering.xml")
+        .map(|(_, b)| String::from_utf8_lossy(b).to_string());
+    let (bullet_num_id, ordered_num_id) = match existing_numbering_xml.as_deref() {
+        Some(xml) if xml.contains("</w:numbering>") => {
+            let max_num = max_attr_u32(xml, "w:numId");
+            (max_num.saturating_add(1), max_num.saturating_add(2))
+        }
+        _ => (1, 2),
+    };
 
     let existing_rels_raw = entries
         .iter()
@@ -3211,6 +3242,22 @@ fn build_docx_from_template(
 
     let mut links = HyperlinkRegistry::new(start_rid);
     let (body_xml, counts) = render_blocks_to_ooxml(blocks, &ctx, &mut links);
+
+    let (updated_numbering, injected_new_numbering) = match existing_numbering_xml.as_deref() {
+        Some(existing_xml) => (
+            append_numbering_definitions(
+                existing_xml,
+                bullet_num_id,
+                ordered_num_id,
+                &counts.ordered_nums,
+            ),
+            false,
+        ),
+        None => (
+            build_default_numbering_xml(1, 2, 1, 2, &counts.ordered_nums),
+            true,
+        ),
+    };
 
     let new_document_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -3364,10 +3411,8 @@ fn extract_body_sect_pr(doc_xml: &str) -> Option<String> {
     let slice = &before_body_end[sect_start..];
     if let Some(close_rel) = slice.find("</w:sectPr>") {
         Some(slice[..close_rel + "</w:sectPr>".len()].to_string())
-    } else if let Some(gt_rel) = slice.find("/>") {
-        Some(slice[..gt_rel + 2].to_string())
     } else {
-        None
+        slice.find("/>").map(|gt_rel| slice[..gt_rel + 2].to_string())
     }
 }
 
@@ -3424,16 +3469,24 @@ fn max_attr_u32(xml: &str, attr: &str) -> u32 {
     max_val
 }
 
-fn append_numbering_definitions(existing_xml: &str) -> (u32, u32, String) {
+fn append_numbering_definitions(
+    existing_xml: &str,
+    bullet_num: u32,
+    fallback_ordered_num: u32,
+    ordered_nums: &[OrderedNumInstance],
+) -> String {
     let max_abs = max_attr_u32(existing_xml, "w:abstractNumId");
-    let max_num = max_attr_u32(existing_xml, "w:numId");
     let bullet_abs = max_abs.saturating_add(1);
     let ordered_abs = max_abs.saturating_add(2);
-    let bullet_num = max_num.saturating_add(1);
-    let ordered_num = max_num.saturating_add(2);
 
     let abs_xml = build_abstract_num_fragments(bullet_abs, ordered_abs);
-    let num_xml = build_num_fragments(bullet_num, bullet_abs, ordered_num, ordered_abs);
+    let num_xml = build_num_fragments(
+        bullet_num,
+        bullet_abs,
+        fallback_ordered_num,
+        ordered_abs,
+        ordered_nums,
+    );
 
     let with_abs = if let Some(first_num) = existing_xml.find("<w:num ") {
         format!(
@@ -3450,10 +3503,10 @@ fn append_numbering_definitions(existing_xml: &str) -> (u32, u32, String) {
             &existing_xml[close_pos..]
         )
     } else {
-        return (1, 2, build_default_numbering_xml(1, 2, 1, 2));
+        return build_default_numbering_xml(1, 2, 1, 2, ordered_nums);
     };
 
-    let merged = if let Some(close_pos) = with_abs.rfind("</w:numbering>") {
+    if let Some(close_pos) = with_abs.rfind("</w:numbering>") {
         format!(
             "{}{}{}",
             &with_abs[..close_pos],
@@ -3461,10 +3514,8 @@ fn append_numbering_definitions(existing_xml: &str) -> (u32, u32, String) {
             &with_abs[close_pos..]
         )
     } else {
-        return (1, 2, build_default_numbering_xml(1, 2, 1, 2));
-    };
-
-    (bullet_num, ordered_num, merged)
+        build_default_numbering_xml(1, 2, 1, 2, ordered_nums)
+    }
 }
 
 fn ensure_numbering_relationship(rels_xml: &str) -> String {
@@ -3717,26 +3768,63 @@ fn build_abstract_num_fragments(bullet_abs: u32, ordered_abs: u32) -> String {
     out
 }
 
+fn format_ordered_num_xml(inst: OrderedNumInstance, ordered_abs: u32) -> String {
+    let mut overrides = String::from(
+        "<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride>",
+    );
+    if inst.root_ilvl > 0 {
+        overrides.push_str(&format!(
+            "<w:lvlOverride w:ilvl=\"{}\"><w:startOverride w:val=\"1\"/></w:lvlOverride>",
+            inst.root_ilvl
+        ));
+    }
+    format!(
+        "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{ordered_abs}\"/>{overrides}</w:num>",
+        inst.num_id
+    )
+}
+
 fn build_num_fragments(
     bullet_num: u32,
     bullet_abs: u32,
-    ordered_num: u32,
+    fallback_ordered_num: u32,
     ordered_abs: u32,
+    ordered_nums: &[OrderedNumInstance],
 ) -> String {
-    format!(
-        "<w:num w:numId=\"{bullet_num}\"><w:abstractNumId w:val=\"{bullet_abs}\"/></w:num>\
-        <w:num w:numId=\"{ordered_num}\"><w:abstractNumId w:val=\"{ordered_abs}\"/></w:num>"
-    )
+    let mut out = format!(
+        "<w:num w:numId=\"{bullet_num}\"><w:abstractNumId w:val=\"{bullet_abs}\"/></w:num>"
+    );
+    if ordered_nums.is_empty() {
+        out.push_str(&format_ordered_num_xml(
+            OrderedNumInstance {
+                num_id: fallback_ordered_num,
+                root_ilvl: 0,
+            },
+            ordered_abs,
+        ));
+    } else {
+        for &inst in ordered_nums {
+            out.push_str(&format_ordered_num_xml(inst, ordered_abs));
+        }
+    }
+    out
 }
 
 fn build_default_numbering_xml(
     bullet_abs: u32,
     ordered_abs: u32,
     bullet_num: u32,
-    ordered_num: u32,
+    fallback_ordered_num: u32,
+    ordered_nums: &[OrderedNumInstance],
 ) -> String {
     let abs_frag = build_abstract_num_fragments(bullet_abs, ordered_abs);
-    let num_frag = build_num_fragments(bullet_num, bullet_abs, ordered_num, ordered_abs);
+    let num_frag = build_num_fragments(
+        bullet_num,
+        bullet_abs,
+        fallback_ordered_num,
+        ordered_abs,
+        ordered_nums,
+    );
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <w:numbering xmlns:w=\"{W_NS}\">{abs_frag}{num_frag}</w:numbering>"
