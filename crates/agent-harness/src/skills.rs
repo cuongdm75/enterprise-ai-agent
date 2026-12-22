@@ -2169,7 +2169,7 @@ mod tests {
             ("docx", "2.3.0"),
             ("pdf", "2.2.0"),
             ("pptx", "2.2.0"),
-            ("xlsx", "2.2.0"),
+            ("xlsx", "2.3.0"),
         ] {
             let doc = store.get_skill(slug).unwrap();
             assert_eq!(
@@ -2216,7 +2216,7 @@ mod tests {
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
         assert_eq!(manifest.get("pdf").map(String::as_str), Some("2.2.0"));
         assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.2.0"));
-        assert_eq!(manifest.get("xlsx").map(String::as_str), Some("2.2.0"));
+        assert_eq!(manifest.get("xlsx").map(String::as_str), Some("2.3.0"));
         assert_eq!(
             manifest.get("executive-word-report").map(String::as_str),
             Some("1.1.0")
