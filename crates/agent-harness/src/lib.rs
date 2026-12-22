@@ -965,9 +965,48 @@ impl Harness {
             if !doc_specs.iter().any(|s| s.name == extract_spec.name) {
                 doc_specs.insert(0, extract_spec);
             }
-            let md_to_docx_spec = builtin::doc_markdown_to_docx_tool_spec();
-            if !doc_specs.iter().any(|s| s.name == md_to_docx_spec.name) {
-                doc_specs.push(md_to_docx_spec);
+            let wants_docx_builtin = !servers.is_empty()
+                || self
+                    .active_skills
+                    .iter()
+                    .any(|sk| sk.id == "docx" || sk.id == "executive-word-report")
+                || messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User)
+                    .any(|m| {
+                        let lower = m.content.to_lowercase();
+                        [
+                            ".docx",
+                            ".dotx",
+                            "word",
+                            "docx",
+                            "markdown_to_docx",
+                            "document",
+                            "report",
+                            "contract",
+                            "memo",
+                            "template",
+                            "báo cáo",
+                            "bao cao",
+                            "văn bản",
+                            "van ban",
+                            "tài liệu",
+                            "tai lieu",
+                            "hợp đồng",
+                            "hop dong",
+                            "tờ trình",
+                            "to trinh",
+                            "biên bản",
+                            "bien ban",
+                        ]
+                        .iter()
+                        .any(|kw| lower.contains(kw))
+                    });
+            if wants_docx_builtin {
+                let md_to_docx_spec = builtin::doc_markdown_to_docx_tool_spec();
+                if !doc_specs.iter().any(|s| s.name == md_to_docx_spec.name) {
+                    doc_specs.push(md_to_docx_spec);
+                }
             }
             let wants_pptx_builtin = self.active_skills.iter().any(|sk| sk.id == "pptx")
                 || messages.iter().filter(|m| m.role == MessageRole::User).any(|m| {
@@ -2054,7 +2093,20 @@ impl Harness {
                     // Deliverable QA Gate: any job that promised a `.docx`, `.xlsx`, or `.pptx`
                     // CANNOT finish `Completed` unless a non-empty matching file exists inside
                     // `<workspace>` and passes full format QA (`verify_files` + `doc__xlsx_audit`
-                    // + `doc__pptx_inventory`).
+                    // + `doc__pptx_inventory`). Skip disk-existence check only when an executed
+                    // `--dry-run` schema-validation MCP server explicitly returned
+                    // `{"dry_run": true, "validated": true}` without touching disk.
+                    let is_validated_dry_run = !touched_files.is_empty()
+                        && messages.iter().any(|m| {
+                            m.role == MessageRole::Tool
+                                && serde_json::from_str::<Value>(&m.content).ok().is_some_and(
+                                    |v| {
+                                        v.get("dry_run").and_then(|b| b.as_bool()) == Some(true)
+                                            && v.get("validated").and_then(|b| b.as_bool())
+                                                == Some(true)
+                                    },
+                                )
+                        });
                     let gate_prompt = latest_real_user_prompt(&messages, &job);
                     let enforce_prompt_intent = !effective_llm.model_name().starts_with("scripted")
                         || !deliverable_gate::detect_prompt_created_office_extensions(
@@ -2062,7 +2114,7 @@ impl Harness {
                             job.input_path.as_deref(),
                         )
                         .is_empty();
-                    {
+                    if !is_validated_dry_run {
                         let gate_ws = PathBuf::from(&job.workspace);
                         let gate_initial = initial_workspace_files.clone();
                         let gate_touched = touched_files.clone();
