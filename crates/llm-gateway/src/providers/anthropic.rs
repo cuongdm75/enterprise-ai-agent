@@ -113,6 +113,10 @@ impl GatewayBackend for AnthropicProvider {
         &self.model
     }
 
+    fn is_configured(&self) -> bool {
+        !self.requires_api_key
+    }
+
     fn effective_max_output_tokens(&self) -> Option<u64> {
         Some(
             self.max_output_tokens

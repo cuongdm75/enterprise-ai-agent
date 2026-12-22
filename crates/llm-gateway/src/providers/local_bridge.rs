@@ -197,6 +197,10 @@ impl GatewayBackend for LocalBridgeProvider {
         &self.model
     }
 
+    fn is_configured(&self) -> bool {
+        !self.requires_api_key
+    }
+
     fn effective_max_output_tokens(&self) -> Option<u64> {
         match &self.protocol {
             LocalBridgeProtocol::WrappedProvider(inner) => {

@@ -457,9 +457,10 @@ impl WebAccountProvider {
         // queued behind an active turn do not lose their per-turn execution deadline.
         let _guard = tokio::time::timeout(queue_wait_dur, self.request_lock.lock())
             .await
-            .map_err(|_| GatewayError::Timeout {
+            .map_err(|_| GatewayError::TimeoutDetail {
                 provider: self.id.clone(),
                 timeout_secs: queue_wait_dur.as_secs(),
+                phase: "waiting in per-tab queue behind another active turn".to_string(),
             })?;
         let lock_wait_ms = request_started.elapsed().as_millis() as u64;
         // Start the per-turn execution deadline only after acquiring the per-tab lock.
@@ -483,9 +484,10 @@ impl WebAccountProvider {
 
         let remaining_for_send = overall_deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| GatewayError::Timeout {
+            .ok_or_else(|| GatewayError::TimeoutDetail {
                 provider: self.id.clone(),
                 timeout_secs: self.timeout_secs,
+                phase: "turn deadline expired before sending prompt to WebView".to_string(),
             })?;
 
         let send_started = Instant::now();
@@ -500,9 +502,10 @@ impl WebAccountProvider {
             ),
         )
         .await
-        .map_err(|_| GatewayError::Timeout {
+        .map_err(|_| GatewayError::TimeoutDetail {
             provider: self.id.clone(),
             timeout_secs: self.timeout_secs,
+            phase: "sending prompt to WebView bridge".to_string(),
         });
         let send_ms = send_started.elapsed().as_millis() as u64;
         let mut rx = match send_res {
@@ -544,9 +547,10 @@ impl WebAccountProvider {
             loop {
                 let remaining = overall_deadline
                     .checked_duration_since(Instant::now())
-                    .ok_or_else(|| GatewayError::Timeout {
+                    .ok_or_else(|| GatewayError::TimeoutDetail {
                         provider: self.id.clone(),
                         timeout_secs: self.timeout_secs,
+                        phase: "overall turn deadline expired".to_string(),
                     })?;
                 let per_step_cap = if saw_first_chunk {
                     idle_timeout_dur
@@ -556,9 +560,14 @@ impl WebAccountProvider {
                 let step_timeout = remaining.min(per_step_cap);
                 let next_event = tokio::time::timeout(step_timeout, rx.recv())
                     .await
-                    .map_err(|_| GatewayError::Timeout {
+                    .map_err(|_| GatewayError::TimeoutDetail {
                         provider: self.id.clone(),
                         timeout_secs: step_timeout.as_secs().max(1),
+                        phase: if saw_first_chunk {
+                            "mid-stream chunk idle timeout".to_string()
+                        } else {
+                            "waiting for first token (TTFT) from WebView tab".to_string()
+                        },
                     })?;
 
                 let Some(event) = next_event else {
@@ -1235,5 +1244,62 @@ mod tests {
             .await
             .expect("thinking model should not prematurely time out before first token");
         assert_eq!(resp.content, "thought complete");
+    }
+
+    #[tokio::test]
+    async fn first_token_timeout_reports_ttft_phase_in_error_message() {
+        struct SilentWebTransport;
+
+        #[async_trait]
+        impl WebSessionTransport for SilentWebTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    drop(tx);
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, Arc::new(SilentWebTransport))
+            .with_timeout_secs(3)
+            .with_first_token_timeout_secs(1)
+            .with_chunk_idle_timeout_secs(1);
+
+        let err = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("hello")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, GatewayError::TimeoutDetail { timeout_secs: 1, .. }),
+            "expected TimeoutDetail, got: {err:?}"
+        );
+        assert!(
+            msg.contains("first token (TTFT)"),
+            "expected TTFT phase diagnostic, got: {msg}"
+        );
     }
 }
