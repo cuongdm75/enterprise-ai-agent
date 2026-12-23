@@ -136,6 +136,7 @@ async fn hot_install_watcher_activates_dormant_app_selectively_invalidates_cache
             is_core: Some(true),
             is_destructive: None,
             domain: Some(AppDomain::Excel),
+            exposure_tier: None,
             dormant: true,
         },
     );
@@ -149,6 +150,7 @@ async fn hot_install_watcher_activates_dormant_app_selectively_invalidates_cache
             is_core: Some(true),
             is_destructive: None,
             domain: Some(AppDomain::Word),
+            exposure_tier: None,
             dormant: false,
         },
     );

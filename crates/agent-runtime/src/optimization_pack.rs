@@ -895,6 +895,7 @@ mod tests {
                 is_core: None,
                 is_destructive: None,
                 domain: Some(AppDomain::Word),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1114,6 +1115,7 @@ mod tests {
                 is_core: None,
                 is_destructive: None,
                 domain: Some(AppDomain::AutoCad),
+                exposure_tier: None,
                 dormant: false,
             },
         );
