@@ -1800,12 +1800,11 @@ fn concise_wordcraft_guide_and_system_prompt_size_e2e() {
         "layout.margins",
         "format.font",
         "format.size",
-        "format.bold",
-        "format.italic",
-        "para.alignCenter",
+        "para.style",
         "text.insert",
         "text.newParagraph",
-        "NEVER call `word__list_commands` more than once",
+        "caret.docEnd",
+        "word__list_commands <= 1",
         "doc__ooxml_validate",
     ] {
         assert!(sys.contains(required), "missing `{required}` in system prompt");
