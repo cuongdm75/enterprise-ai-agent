@@ -257,6 +257,7 @@ async fn session10_cross_machine_optimization_pack_export_preview_import_and_rev
             is_destructive: None,
             domain: Some(AppDomain::Word),
             dormant: false,
+            exposure_tier: None,
         },
     );
     local_overrides

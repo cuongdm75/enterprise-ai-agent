@@ -1328,6 +1328,7 @@ impl Harness {
         let mut empty_reply_retries: u8 = 0;
         let mut deliverable_nudge_retries: u8 = 0;
         let mut craft_tracker = craft_session::CraftSessionTracker::new();
+        let mut retry_budget = tool_retry::ToolRetryBudget::new();
         let job_promised_files = deliverable_gate::extract_job_promised_office_deliverables(
             &latest_user_intent,
             job.input_path.as_deref(),
@@ -1481,8 +1482,20 @@ impl Harness {
                     if routing_cache.is_some() && !query.trim().is_empty() {
                         routing_cache_dirty = true;
                     }
-                    let (subtool_hits, subtool_latency_us) = if (!domain_hints.is_empty()
-                        || !effective_mcp_servers.is_empty())
+                    let unlocked_escape_hatch: BTreeSet<String> = sticky
+                        .unlocked_escape_hatch_servers()
+                        .iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                    let subtool_servers: Vec<String> = effective_mcp_servers
+                        .iter()
+                        .filter(|s| {
+                            !is_office_escape_hatch_server(s)
+                                || unlocked_escape_hatch.contains(&s.to_ascii_lowercase())
+                        })
+                        .cloned()
+                        .collect();
+                    let (mut subtool_hits, subtool_latency_us) = if !subtool_servers.is_empty()
                         && let Some(ref sub_idx) = dynamic_subtool_snapshot
                     {
                         let sub_started = Instant::now();
@@ -1493,7 +1506,7 @@ impl Harness {
                                 domain: primary_domain_hint,
                                 domains: domain_hints.clone(),
                                 subdomain: None,
-                                servers: effective_mcp_servers.clone(),
+                                servers: subtool_servers,
                                 strict_domain_filter: !domain_hints.is_empty(),
                                 include_destructive: true,
                             },
@@ -1503,6 +1516,10 @@ impl Harness {
                     } else {
                         (Vec::new(), 0)
                     };
+                    subtool_hits.retain(|h| {
+                        !is_office_escape_hatch_server(&h.server_id)
+                            || unlocked_escape_hatch.contains(&h.server_id.to_ascii_lowercase())
+                    });
                     let subtools_block =
                         mcp_router::format_relevant_subtools_block(&subtool_hits, 1_200);
                     let subtool_hit_ids: Vec<String> = subtool_hits
@@ -1521,10 +1538,21 @@ impl Harness {
                         if mcp_router::is_meta_tool(&t.name) || is_builtin_tool(&t.name) {
                             return true;
                         }
-                        t.name
-                            .split_once("__")
-                            .map(|(srv, _)| allowed_server_set.contains(&srv.to_ascii_lowercase()))
-                            .unwrap_or(false)
+                        if let Some((srv, _)) = t.name.split_once("__") {
+                            let srv_lower = srv.to_ascii_lowercase();
+                            if !allowed_server_set.contains(&srv_lower) {
+                                return false;
+                            }
+                            if is_office_escape_hatch_server(&srv_lower)
+                                && !unlocked_escape_hatch.contains(&srv_lower)
+                                && !sticky.is_active(&t.name)
+                            {
+                                return false;
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     });
                     let candidate_reg_tools: Vec<String> = selected
                         .iter()
@@ -1541,8 +1569,10 @@ impl Harness {
                         &policy,
                         &servers,
                         &mcp_servers,
+                        &unlocked_escape_hatch,
                         has_board,
                         self.research_executor.is_some(),
+                        self.config.max_parallel_subagents > 1,
                         &query,
                         &job,
                         &checkpoint_state,
@@ -1554,12 +1584,34 @@ impl Harness {
                     selected.truncate(dynamic_cap);
                     let selected_names: Vec<String> =
                         selected.iter().map(|t| t.name.clone()).collect();
+                    let pinned_unminified_names: BTreeSet<String> = selected
+                        .iter()
+                        .filter(|t| sticky.is_pinned_unminified(&t.name))
+                        .map(|t| t.name.clone())
+                        .collect();
                     tools = if self.config.enable_schema_minification || routing_plan.cli_preferred {
-                        let compressed = hybrid_dispatch::compress_turn_tools(selected, true);
-                        if self.config.enable_schema_minification {
+                        let compressed = hybrid_dispatch::compress_turn_tools(selected.clone(), true);
+                        let minified = if self.config.enable_schema_minification {
                             mcp_router::minify_tool_specs(&compressed)
                         } else {
                             compressed
+                        };
+                        if pinned_unminified_names.is_empty() {
+                            minified
+                        } else {
+                            minified
+                                .into_iter()
+                                .map(|t| {
+                                    if pinned_unminified_names.contains(&t.name)
+                                        && let Some(raw) =
+                                            selected.iter().find(|orig| orig.name == t.name)
+                                    {
+                                        raw.clone()
+                                    } else {
+                                        t
+                                    }
+                                })
+                                .collect()
                         }
                     } else {
                         toolset::prune_tool_schemas(selected)
@@ -2272,6 +2324,135 @@ impl Harness {
                 resp.tool_calls
             };
 
+            // Batch Preflight Gate *before* parallel ReadOnly prefetch or any side effects:
+            // If any call in this assistant turn fails preflight (hidden Tier-3 Craft tool,
+            // unknown tool, wrong file type, schema/arg trap, invalid subcommand) and budget
+            // allows, rewind the assistant turn cleanly without burning `turn_steps`.
+            if self.config.enable_preflight_validation && dynamic_router.is_some() {
+                let mut rewind_trigger: Option<(
+                    String,
+                    Value,
+                    tool_retry::WrongToolKind,
+                    String,
+                    Vec<String>,
+                    Vec<String>,
+                    Option<mcp_router::ValidationFeedback>,
+                )> = None;
+                for tc in &tool_calls_to_run {
+                    let cand_schema = resolve_tool_schema(
+                        &tc.name,
+                        dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                        &schema_map,
+                        &tools,
+                    )
+                    .or_else(|| {
+                        self.tool_registry
+                            .as_ref()
+                            .and_then(|l| l.read().ok())
+                            .and_then(|g| g.parse_input_schema(&tc.name).ok())
+                    });
+                    let verdict = tool_retry::classify_preflight_call(
+                        &tc.name,
+                        &tc.arguments,
+                        &tools,
+                        &effective_mcp_servers,
+                        is_direct_text,
+                        cand_schema.as_ref(),
+                        &preflight,
+                        dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                        dynamic_router.as_ref().map(|(_, _, st)| st),
+                        dynamic_subtool_snapshot.as_deref(),
+                    );
+                    if let tool_retry::ToolCallVerdict::RetryRewind {
+                        kind,
+                        reason,
+                        suggested_tools,
+                        pin_unminified,
+                    } = verdict
+                        && retry_budget.can_rewind(&tc.name)
+                    {
+                        let fb = if kind == tool_retry::WrongToolKind::SchemaOrArgTrap {
+                            cand_schema.as_ref().and_then(|s| {
+                                match preflight.validate(&tc.name, s, &tc.arguments) {
+                                    Ok(mcp_router::ValidationOutcome::Invalid(f)) => Some(f),
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        rewind_trigger = Some((
+                            tc.name.clone(),
+                            tc.arguments.clone(),
+                            kind,
+                            reason,
+                            suggested_tools,
+                            pin_unminified,
+                            fb,
+                        ));
+                        break;
+                    }
+                }
+                if let Some((bad_tool, bad_args, kind, reason, mut suggested, pin_unminified, fb_opt)) =
+                    rewind_trigger
+                {
+                    if let Some(ref fb) = fb_opt {
+                        friction_tracker.record_validation_failure(&bad_tool, fb);
+                    }
+                    retry_budget.record_rewind(&bad_tool);
+                    if messages
+                        .last()
+                        .is_some_and(|m| m.role == MessageRole::Assistant)
+                    {
+                        messages.pop();
+                    }
+                    let extra_unlocks = tool_retry::compute_reroute_unlocks(
+                        kind,
+                        &bad_tool,
+                        &bad_args,
+                        &tools,
+                        dynamic_router.as_ref().map(|(_, ret, _)| ret.as_ref()),
+                    );
+                    for u in extra_unlocks {
+                        if !suggested.contains(&u) {
+                            suggested.push(u);
+                        }
+                    }
+                    if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
+                        for u in &suggested {
+                            if reg.index_of(u).is_some() {
+                                sticky.unlock(u);
+                            }
+                        }
+                        for p in &pin_unminified {
+                            sticky.unlock_pinned_unminified(p);
+                        }
+                    }
+                    messages.retain(|m| !is_ephemeral_tool_retry_nudge(m));
+                    messages.push(Message::user(tool_retry::build_retry_nudge(
+                        &bad_tool,
+                        kind,
+                        &reason,
+                        &suggested,
+                    )));
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "tool_preflight_rewind",
+                        json!({
+                            "tool": bad_tool,
+                            "kind": format!("{kind:?}"),
+                            "reason": reason,
+                            "suggested_tools": suggested,
+                            "pin_unminified": pin_unminified,
+                            "turn_rewinds_used": retry_budget.turn_rewinds_used(),
+                        }),
+                    )?;
+                    continue;
+                }
+            }
+            retry_budget.begin_new_turn();
+
             let mut turn_used_reg_tools: Vec<String> = Vec::new();
             let mut prefetched_ro_results: HashMap<usize, (agent_mcp::Result<agent_mcp::McpCallResult>, i64)> =
                 HashMap::new();
@@ -2677,12 +2858,14 @@ impl Harness {
                         };
 
                     let latency = started.elapsed().as_millis() as i64;
-                    friction_tracker.record_discovery_meta_tool(
-                        &tc.name,
-                        &tc.arguments,
-                        &unlocked_tools,
-                        is_err,
-                    );
+                    if tc.name != mcp_router::META_TOOL_UNLOCK_RAW {
+                        friction_tracker.record_discovery_meta_tool(
+                            &tc.name,
+                            &tc.arguments,
+                            &unlocked_tools,
+                            is_err,
+                        );
+                    }
                     let status = if is_err { "validation_error" } else { "ok" };
                     self.storage.insert_step(&Step {
                         id: step_id,
@@ -2708,6 +2891,19 @@ impl Harness {
                             "latency_ms": latency,
                         }),
                     )?;
+                    if tc.name == mcp_router::META_TOOL_UNLOCK_RAW && !is_err {
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "raw_escape_hatch_unlocked",
+                            json!({
+                                "step_no": step_no,
+                                "domain": tc.arguments.get("domain").and_then(|v| v.as_str()).unwrap_or(""),
+                                "reason": tc.arguments.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+                                "unlocked_tools": unlocked_tools,
+                            }),
+                        )?;
+                    }
                     best_effort_append_chat_log(
                         &self.storage,
                         &NewChatLogEntry::tool_call(
@@ -3267,6 +3463,14 @@ impl Harness {
 
                 let (call_res, latency) = if let Some(prefetched) = prefetched_ro_results.remove(&tc_idx) {
                     prefetched
+                } else if tc.name == parallel_dag::ORCHESTRATOR_SPAWN_SUBAGENTS_TOOL {
+                    let res = self
+                        .execute_spawn_subagents_tool(
+                            &job,
+                            &normalized_args,
+                        )
+                        .await;
+                    (Ok(res), started.elapsed().as_millis() as i64)
                 } else {
                     let res = dispatch_tool_call(
                         &self.storage,
@@ -3532,6 +3736,49 @@ impl Harness {
                             .with_latency_ms(latency),
                         );
 
+                        let mut post_call_loop_action: Option<LoopAction> = None;
+                        if let tool_retry::ToolCallVerdict::ContinueWithHint {
+                            kind,
+                            hint,
+                            suggested_tools,
+                        } = tool_retry::classify_post_call_result(
+                            &tc.name,
+                            &normalized_args,
+                            &res.text,
+                            res.is_error,
+                        ) {
+                            if !result_for_llm.contains(&hint) {
+                                result_for_llm.push_str(&format!("\n\n[Hint: {hint}]"));
+                            }
+                            if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
+                                for s in &suggested_tools {
+                                    if reg.index_of(s).is_some() {
+                                        sticky.unlock(s);
+                                    }
+                                }
+                            }
+                            if kind == tool_retry::WrongToolKind::SemanticEmptyOrWrongTool {
+                                post_call_loop_action =
+                                    Some(loop_detector.record_semantic_noop(&tc.name, &hint));
+                            }
+                        }
+                        if tc.name == "pdf__render_preview" && !res.is_error {
+                            let noop_act = loop_detector.record_semantic_noop(
+                                &tc.name,
+                                "Repeated `pdf__render_preview` calls waste turns; use `doc__pdf_extract` or 1x `ocr_recognize` instead.",
+                            );
+                            if !matches!(noop_act, LoopAction::Continue) {
+                                post_call_loop_action = Some(noop_act);
+                            }
+                        }
+                        let loop_action = match post_call_loop_action {
+                            Some(LoopAction::Fail(reason)) => LoopAction::Fail(reason),
+                            Some(LoopAction::Warn(w)) => {
+                                result_for_llm.push_str(&format!("\n\n[System Warning: {w}]"));
+                                loop_action
+                            }
+                            _ => loop_action,
+                        };
                         let mut tool_msg =
                             Message::tool_result(&tc.name, tc.id.clone(), result_for_llm);
                         if !attached_images.is_empty() {
@@ -4066,6 +4313,121 @@ impl Harness {
         self.run_job(job_id, flow).await
     }
 
+    async fn execute_spawn_subagents_tool(
+        &self,
+        job: &Job,
+        args: &Value,
+    ) -> agent_mcp::McpCallResult {
+        let parsed = match parallel_dag::parse_spawn_subagents_args(args) {
+            Ok(p) => p,
+            Err(err) => {
+                return agent_mcp::McpCallResult {
+                    text: format!("ERROR: {err}"),
+                    structured: None,
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
+        };
+
+        let pool = parallel_dag::ProviderConcurrencyPool::from_harness_config(&self.config);
+        let specs: Vec<parallel_dag::DagTaskSpec> = parsed
+            .tasks
+            .iter()
+            .map(|t| {
+                let model = t.model.as_deref().unwrap_or("default");
+                let (kind, key) = parallel_dag::ProviderConcurrencyPool::concurrency_key_for_model(
+                    model, None,
+                );
+                let use_staging = !t.write_scope.is_empty();
+                parallel_dag::DagTaskSpec {
+                    agent_key: t.agent_key.clone(),
+                    depends_on: t.depends_on.clone(),
+                    write_scope: t.write_scope.clone(),
+                    concurrency_hint: t.concurrency_hint.clone(),
+                    provider_kind: kind,
+                    provider_key: key,
+                    use_staging,
+                }
+            })
+            .collect();
+
+        let task_map: HashMap<String, agent_types::SwarmPlanTask> = parsed
+            .tasks
+            .into_iter()
+            .map(|t| (t.agent_key.clone(), t))
+            .collect();
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let executor = parallel_dag::ParallelDagExecutor::new(pool)
+            .with_workspace(PathBuf::from(&job.workspace));
+        let llm = Arc::clone(&self.llm);
+        let job_id = job.id.clone();
+
+        let report = executor
+            .execute(specs, cancel_rx, move |ctx| {
+                let llm = Arc::clone(&llm);
+                let task = task_map.get(&ctx.agent_key).cloned();
+                let job_id = job_id.clone();
+                async move {
+                    let Some(task) = task else {
+                        return Err(format!("missing sub-agent task `{}`", ctx.agent_key));
+                    };
+                    let sys = format!(
+                        "You are parallel sub-agent `{}` ({}). Workspace: {}. Deliver a concise, factual result for your assigned slice.",
+                        task.agent_key,
+                        task.name,
+                        ctx.stage_dir
+                            .as_ref()
+                            .or(ctx.workspace.as_ref())
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| ".".to_string())
+                    );
+                    let req = ChatRequest {
+                        messages: vec![Message::system(sys), Message::user(task.objective)],
+                        tools: Vec::new(),
+                    };
+                    let resp = llm_gateway::scope_job_id(job_id, llm.chat(req))
+                        .await
+                        .map_err(|e| format!("sub-agent LLM call failed: {e}"))?;
+                    Ok(resp.content)
+                }
+            })
+            .await;
+
+        let summary_outcomes: BTreeMap<String, Value> = report
+            .outcomes
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    json!({
+                        "status": v.status,
+                        "output": v.output,
+                        "merged_files": v.merged_files,
+                        "error": v.error,
+                    }),
+                )
+            })
+            .collect();
+        let any_failed = report
+            .outcomes
+            .values()
+            .any(|o| matches!(o.status, parallel_dag::DagTaskStatus::Failed));
+        let payload = json!({
+            "outcomes": summary_outcomes,
+            "merged_artifacts": report.merged_artifacts,
+            "implicit_conflict_edges": report.implicit_conflict_edges,
+            "cancelled": report.cancelled,
+        });
+        agent_mcp::McpCallResult {
+            text: serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
+            structured: Some(payload),
+            is_error: any_failed && report.outcomes.values().all(|o| !matches!(o.status, parallel_dag::DagTaskStatus::Completed)),
+            images: Vec::new(),
+        }
+    }
+
     pub fn reject_job(&self, job_id: &str, note: Option<String>) -> Result<Job> {
         let job = self.storage.get_job(job_id)?;
         if job.status != JobStatus::WaitingApproval {
@@ -4318,8 +4680,10 @@ fn inject_dynamic_builtins(
     policy: &PolicyEngine,
     servers: &[String],
     mcp_servers: &[String],
+    unlocked_escape_hatch: &BTreeSet<String>,
     has_board: bool,
     has_research_executor: bool,
+    enable_spawn_subagents: bool,
     query: &str,
     job: &Job,
     checkpoint_state: &CheckpointState,
@@ -4328,14 +4692,19 @@ fn inject_dynamic_builtins(
     protected_prefix: usize,
     meta_tool_count: usize,
 ) {
-    // Always preserve meta-tools + sticky/unlocked MCP tools, plus at least 3 top retrieved MCP tools
-    // whenever MCP tools are present so MCP servers are never starved by builtins.
+    // Always preserve meta-tools + sticky/unlocked MCP tools, plus up to 3 top retrieved MCP tools
+    // ONLY when non-hidden MCP servers (or unlocked escape-hatch servers) are active so hidden
+    // Tier-3 raw Craft tools (`word`/`grid`/`deck`/`pdf`) are never forced into Turn 1.
     let mcp_count = selected
         .iter()
         .filter(|t| !mcp_router::is_meta_tool(&t.name) && !is_builtin_tool(&t.name))
         .count();
-    let min_mcp_keep = if mcp_servers.is_empty() {
-        0
+    let has_visible_mcp_server = mcp_servers.iter().any(|s| {
+        !is_office_escape_hatch_server(s)
+            || unlocked_escape_hatch.contains(&s.to_ascii_lowercase())
+    });
+    let min_mcp_keep = if mcp_servers.is_empty() || !has_visible_mcp_server {
+        protected_prefix.saturating_sub(meta_tool_count).min(mcp_count)
     } else {
         let sticky_mcp = protected_prefix.saturating_sub(meta_tool_count);
         sticky_mcp.max(3).min(mcp_count)
@@ -4410,6 +4779,9 @@ fn inject_dynamic_builtins(
     if checkpoint_state.committed_plan.is_none() {
         try_add(builtin::plan_tool_spec(), None);
     }
+    if enable_spawn_subagents {
+        try_add(builtin::orchestrator_spawn_subagents_tool_spec(), None);
+    }
 
     // Priority 4: Workspace navigation & inspection + QA / board tools if cap permits
     if let Some(list_spec) = find_file("file__list_dir") {
@@ -4438,8 +4810,19 @@ fn inject_dynamic_builtins(
     }
 }
 
+fn is_office_escape_hatch_server(server: &str) -> bool {
+    matches!(
+        server.trim().to_ascii_lowercase().as_str(),
+        "word" | "grid" | "deck" | "pdf"
+    )
+}
+
 fn is_ephemeral_turn_context(msg: &Message) -> bool {
     msg.role == MessageRole::User && msg.content.trim_start().starts_with("[Turn Context]")
+}
+
+fn is_ephemeral_tool_retry_nudge(msg: &Message) -> bool {
+    msg.role == MessageRole::User && msg.content.trim_start().starts_with("<tool_correction_retry")
 }
 
 fn is_ephemeral_harness_nudge(msg: &Message) -> bool {
@@ -4451,6 +4834,7 @@ fn is_ephemeral_harness_nudge(msg: &Message) -> bool {
         || trimmed.starts_with("Thinking budget exhausted before producing output")
         || trimmed.starts_with("[System Deliverable Check]")
         || trimmed.starts_with("[Turn Context]")
+        || trimmed.starts_with("<tool_correction_retry")
 }
 
 fn strip_ephemeral_nudges(messages: &[Message]) -> Vec<Message> {
@@ -5815,7 +6199,20 @@ fn refresh_active_tools_block_impl(
     let compact_pdf = tools
         .iter()
         .any(|t| t.name == "pdf__tool_search" || t.name == "pdf__tool_call");
-    let playbooks = app_guides::build_app_playbooks(active_servers, tools, compact_pdf);
+    let unlocked_raw_servers: BTreeSet<String> = tools
+        .iter()
+        .filter_map(|t| {
+            t.name
+                .split_once("__")
+                .map(|(srv, _)| srv.to_ascii_lowercase())
+        })
+        .collect();
+    let playbooks = app_guides::build_app_playbooks_with_unlocked(
+        active_servers,
+        tools,
+        compact_pdf,
+        &unlocked_raw_servers,
+    );
     if !playbooks.trim().is_empty() {
         block.push_str("\n<app_playbooks>\n");
         block.push_str(&playbooks);
@@ -6500,6 +6897,7 @@ pub(crate) fn is_builtin_tool(tool_name: &str) -> bool {
             | "read_temp_slice"
             | "commit_execution_plan"
             | "request_user_checkpoint"
+            | parallel_dag::ORCHESTRATOR_SPAWN_SUBAGENTS_TOOL
     ) || tool_name.starts_with("file__")
         || tool_name.starts_with("image__")
         || tool_name.starts_with("doc__")
@@ -8476,6 +8874,18 @@ mod tests {
         let llm2 = Arc::new(ScriptedCapturingLlm {
             turns: Mutex::new(VecDeque::from(vec![
                 ChatResponse {
+                    content: "Unlocking raw grid tools".into(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("uc0".into()),
+                        name: mcp_router::META_TOOL_UNLOCK_RAW.into(),
+                        arguments: json!({
+                            "domain": "grid",
+                            "reason": "Direct range write requested by user correction"
+                        }),
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                ChatResponse {
                     content: "Switching to grid__write_range".into(),
                     tool_calls: vec![ToolCall {
                         id: Some("uc1".into()),
@@ -9348,14 +9758,14 @@ mod tests {
 
         let job = harness
             .create_job(CreateJobRequest {
-                title: "Word report and Excel table".into(),
+                title: "Photo blur and CAD drawing".into(),
                 source: "test".into(),
                 flow: None,
                 workspace: ws.to_string_lossy().to_string(),
                 input_path: None,
                 tainted: false,
-                servers: vec!["word".into(), "grid".into()],
-                user_prompt: "Soạn báo cáo Word và bảng tính Excel công thức SUM".into(),
+                servers: vec!["photo".into(), "cad".into()],
+                user_prompt: "Làm mờ ảnh chân dung và vẽ mặt bằng CAD layer".into(),
             })
             .unwrap();
 
@@ -9381,11 +9791,11 @@ mod tests {
         let block = &turn1_ctx[start..end];
         assert!(block.chars().count() <= 1200);
         assert!(
-            block.contains("[word]") || block.contains("[grid]"),
-            "expected word/grid subtools in Turn 1: {block}"
+            block.contains("[photo]") || block.contains("[cad]"),
+            "expected photo/cad subtools in Turn 1: {block}"
         );
         assert!(
-            !block.contains("[photo]") && !block.contains("[fig]") && !block.contains("[cad]"),
+            !block.contains("[word]") && !block.contains("[fig]") && !block.contains("[grid]"),
             "unexpected off-domain subtool leak in Turn 1: {block}"
         );
 

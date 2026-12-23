@@ -891,164 +891,181 @@ impl SwarmOrchestrator {
             .into_iter()
             .filter(|a| a.role == SwarmAgentRole::Subagent)
             .collect();
-        let waves = build_execution_waves(&workers_initial);
+        let plan_tasks_by_key: HashMap<String, &SwarmPlanTask> = plan
+            .tasks
+            .iter()
+            .map(|t| (t.agent_key.clone(), t))
+            .collect();
 
-        let mut remaining_keys: HashSet<String> =
-            workers_initial.iter().map(|w| w.agent_key.clone()).collect();
+        let live_pre = self.storage.get_swarm_run(swarm_id)?;
+        if live_pre.status == SwarmStatus::Cancelled {
+            let remaining_keys: HashSet<String> =
+                workers_initial.iter().map(|w| w.agent_key.clone()).collect();
+            self.mark_remaining_workers_skipped(swarm_id, &remaining_keys)?;
+            return Ok(self.storage.get_swarm_detail(swarm_id)?);
+        }
 
-        for wave in waves {
-            let live = self.storage.get_swarm_run(swarm_id)?;
-            if live.status == SwarmStatus::Cancelled {
-                self.mark_remaining_workers_skipped(swarm_id, &remaining_keys)?;
-                return Ok(self.storage.get_swarm_detail(swarm_id)?);
-            }
+        let dag_pool =
+            crate::parallel_dag::ProviderConcurrencyPool::from_harness_config(&self.app_config.harness);
+        let dag_specs: Vec<crate::parallel_dag::DagTaskSpec> = workers_initial
+            .iter()
+            .map(|w| {
+                let (provider_kind, provider_key) = worker_concurrency_key(w, &worker_ctx);
+                let plan_task = plan_tasks_by_key.get(&w.agent_key).copied();
+                let write_scope = plan_task
+                    .map(|t| {
+                        if !t.write_scope.is_empty() {
+                            t.write_scope.clone()
+                        } else {
+                            t.expected_outputs.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                let concurrency_hint = plan_task.and_then(|t| t.concurrency_hint.clone());
+                crate::parallel_dag::DagTaskSpec {
+                    agent_key: w.agent_key.clone(),
+                    depends_on: w.depends_on.clone(),
+                    write_scope,
+                    concurrency_hint,
+                    provider_kind,
+                    provider_key,
+                    use_staging: false,
+                }
+            })
+            .collect();
 
-            let current_agents = self.storage.list_swarm_agents(swarm_id)?;
-            let mut join_set: JoinSet<Result<()>> = JoinSet::new();
-            let mut web_serial_queue: Vec<(SwarmAgentNode, Vec<(String, String, Vec<String>)>)> =
-                Vec::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_tx = Arc::new(cancel_tx);
+        let first_err_slot: Arc<std::sync::Mutex<Option<HarnessError>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let workers_by_key: Arc<HashMap<String, SwarmAgentNode>> = Arc::new(
+            workers_initial
+                .iter()
+                .map(|w| (w.agent_key.clone(), w.clone()))
+                .collect(),
+        );
 
-            for key in &wave {
-                remaining_keys.remove(key);
-                if let Some(mut worker) = current_agents
-                    .iter()
-                    .find(|a| a.agent_key == *key && a.role == SwarmAgentRole::Subagent)
-                    .cloned()
-                {
+        let dag_executor = crate::parallel_dag::ParallelDagExecutor::new(dag_pool);
+        let ctx_for_dag = Arc::clone(&worker_ctx);
+        let cancel_for_dag = Arc::clone(&cancel_tx);
+        let err_for_dag = Arc::clone(&first_err_slot);
+        let workers_map_for_dag = Arc::clone(&workers_by_key);
+
+        let dag_report = dag_executor
+            .execute(dag_specs, cancel_rx, move |task_ctx| {
+                let ctx = Arc::clone(&ctx_for_dag);
+                let cancel_tx = Arc::clone(&cancel_for_dag);
+                let err_slot = Arc::clone(&err_for_dag);
+                let workers_map = Arc::clone(&workers_map_for_dag);
+                async move {
+                    if ctx
+                        .storage
+                        .get_swarm_run(&ctx.swarm_id)
+                        .is_ok_and(|r| r.status == SwarmStatus::Cancelled)
+                    {
+                        let _ = cancel_tx.send(true);
+                        return Err("Swarm cancelled".to_string());
+                    }
+                    let Some(worker) = workers_map.get(&task_ctx.agent_key).cloned() else {
+                        return Err(format!("missing worker `{}`", task_ctx.agent_key));
+                    };
+                    let current_agents = ctx
+                        .storage
+                        .list_swarm_agents(&ctx.swarm_id)
+                        .map_err(|e| e.to_string())?;
                     if let Some(dep_key) = first_failed_dependency(&worker, &current_agents) {
-                        worker.status = SwarmAgentStatus::Skipped;
-                        worker.error = Some(format!(
+                        let mut skipped = worker;
+                        skipped.status = SwarmAgentStatus::Skipped;
+                        skipped.error = Some(format!(
                             "Skipped because upstream dependency `{dep_key}` did not complete."
                         ));
-                        worker.finished_at = Some(Utc::now());
-                        self.storage.upsert_swarm_agent(&worker)?;
-                        let _ = self.storage.append_swarm_message(
-                            swarm_id,
+                        skipped.finished_at = Some(Utc::now());
+                        let _ = ctx.storage.upsert_swarm_agent(&skipped);
+                        let _ = ctx.storage.append_swarm_message(
+                            &ctx.swarm_id,
                             "orchestrator",
-                            &worker.agent_key,
+                            &skipped.agent_key,
                             SwarmMessageKind::Error,
                             &format!(
                                 "Bỏ qua `{}` do subagent tuyến trước `{dep_key}` thất bại.",
-                                worker.agent_key
+                                skipped.agent_key
                             ),
                             None,
                         );
-                        continue;
+                        return Err(format!("upstream dependency `{dep_key}` failed"));
                     }
                     let upstream_outputs =
                         collect_upstream_outputs(&current_agents, &worker.depends_on);
-                    if worker_targets_web_account(&worker, &worker_ctx) {
-                        web_serial_queue.push((worker, upstream_outputs));
-                    } else {
-                        let ctx = Arc::clone(&worker_ctx);
-                        let scoped_jid = ctx.job_id.clone();
-                        join_set.spawn(async move {
-                            llm_gateway::scope_job_id(
-                                scoped_jid,
-                                run_worker_task(ctx, worker, upstream_outputs, None),
-                            )
-                            .await
-                        });
-                    }
-                }
-            }
-
-            if !web_serial_queue.is_empty() {
-                if web_serial_queue.len() > 1 {
-                    tracing::info!(
-                        swarm_id = %swarm_id,
-                        web_workers = web_serial_queue.len(),
-                        "serializing swarm wave workers targeting consumer web LLM to preserve incremental session sync"
-                    );
-                }
-                let ctx = Arc::clone(&worker_ctx);
-                let scoped_jid = ctx.job_id.clone();
-                join_set.spawn(async move {
-                    llm_gateway::scope_job_id(scoped_jid, async move {
-                        let mut first_err: Option<HarnessError> = None;
-                        let mut outage_reason: Option<String> = None;
-                        let mut iter = web_serial_queue.into_iter();
-                        while let Some((mut worker, upstream_outputs)) = iter.next() {
-                            if let Some(ref reason) = outage_reason {
-                                worker.status = SwarmAgentStatus::Skipped;
-                                worker.error = Some(format!(
-                                    "Skipped because Web LLM provider became unavailable: {reason}"
-                                ));
-                                worker.finished_at = Some(Utc::now());
-                                let _ = ctx.storage.upsert_swarm_agent(&worker);
-                                let _ = ctx.storage.append_swarm_message(
-                                    &ctx.swarm_id,
-                                    "orchestrator",
-                                    &worker.agent_key,
-                                    SwarmMessageKind::Error,
-                                    &format!(
-                                        "Bỏ qua `{}` do Web LLM gặp sự cố ở subagent trước đó.",
-                                        worker.agent_key
-                                    ),
-                                    None,
-                                );
-                                continue;
-                            }
-                            match run_worker_task_checked(
-                                Arc::clone(&ctx),
-                                worker,
-                                upstream_outputs,
-                                None,
-                            )
-                            .await
+                    let scoped_jid = ctx.job_id.clone();
+                    let res = llm_gateway::scope_job_id(
+                        scoped_jid,
+                        run_worker_task_checked(Arc::clone(&ctx), worker, upstream_outputs, None),
+                    )
+                    .await;
+                    match res {
+                        Ok(None) => Ok(()),
+                        Ok(Some(provider_err)) => {
+                            let _ = cancel_tx.send(true);
+                            if let Ok(mut g) = err_slot.lock()
+                                && g.is_none()
                             {
-                                Ok(Some(provider_err)) => {
-                                    outage_reason = Some(provider_err.clone());
-                                    if first_err.is_none() {
-                                        first_err = Some(HarnessError::Io(std::io::Error::other(
-                                            provider_err,
-                                        )));
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    if crate::is_provider_unavailable_error(&err) {
-                                        outage_reason = Some(err.to_string());
-                                    }
-                                    if first_err.is_none() {
-                                        first_err = Some(err);
-                                    }
-                                }
+                                *g = Some(HarnessError::Io(std::io::Error::other(
+                                    provider_err.clone(),
+                                )));
                             }
+                            Err(provider_err)
                         }
-                        if let Some(err) = first_err {
-                            Err(err)
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .await
-                });
-            }
-
-            // Drain all wave tasks before returning an error so sibling workers never get
-            // aborted mid-write or left stuck in `Running` status in SQLite.
-            let mut wave_first_err: Option<HarnessError> = None;
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok(Ok(_res)) => {}
-                    Ok(Err(err)) => {
-                        if wave_first_err.is_none() {
-                            wave_first_err = Some(err);
-                        }
-                    }
-                    Err(join_err) => {
-                        if wave_first_err.is_none() {
-                            wave_first_err = Some(HarnessError::Io(std::io::Error::other(format!(
-                                "Worker task join failed: {join_err}"
-                            ))));
+                        Err(err) => {
+                            if crate::is_provider_unavailable_error(&err) {
+                                let _ = cancel_tx.send(true);
+                            }
+                            let msg = err.to_string();
+                            if let Ok(mut g) = err_slot.lock()
+                                && g.is_none()
+                            {
+                                *g = Some(err);
+                            }
+                            Err(msg)
                         }
                     }
                 }
+            })
+            .await;
+
+        // Persist Skipped status in SQLite for any worker skipped or cancelled by the DAG engine.
+        let post_agents = self.storage.list_swarm_agents(swarm_id)?;
+        for (agent_key, outcome) in &dag_report.outcomes {
+            if matches!(outcome.status, crate::parallel_dag::DagTaskStatus::Skipped)
+                && let Some(mut w) = post_agents
+                    .iter()
+                    .find(|a| a.agent_key == *agent_key && a.role == SwarmAgentRole::Subagent)
+                    .cloned()
+                && !matches!(
+                    w.status,
+                    SwarmAgentStatus::Completed | SwarmAgentStatus::Failed | SwarmAgentStatus::Skipped
+                )
+            {
+                w.status = SwarmAgentStatus::Skipped;
+                w.error = outcome.error.clone().or_else(|| {
+                    Some("Skipped by ParallelDagExecutor due to upstream failure or cancellation.".to_string())
+                });
+                w.finished_at = Some(Utc::now());
+                let _ = self.storage.upsert_swarm_agent(&w);
+                let _ = self.storage.append_swarm_message(
+                    swarm_id,
+                    "orchestrator",
+                    &w.agent_key,
+                    SwarmMessageKind::Error,
+                    &format!("Bỏ qua `{}` do tuyến trước hoặc provider gặp sự cố.", w.agent_key),
+                    None,
+                );
             }
-            if let Some(err) = wave_first_err {
-                return Err(err);
-            }
+        }
+
+        if let Ok(mut g) = first_err_slot.lock()
+            && let Some(err) = g.take()
+        {
+            return Err(err);
         }
 
         // ---------------------------------------------------------------------
@@ -1942,7 +1959,12 @@ impl SwarmOrchestrator {
         let server_instrs = self.mcp.server_instructions(&mcp_used).await;
         let compact_pdf = is_compact_pdf(&self.app_config, &[]);
         let ecosystem = app_guides::build_active_ecosystem_overview(&used_servers);
-        let playbooks = app_guides::build_app_playbooks(&used_servers, &[], compact_pdf);
+        let playbooks = app_guides::build_app_playbooks_with_unlocked(
+            &used_servers,
+            &[],
+            compact_pdf,
+            &BTreeSet::new(),
+        );
 
         let (sys, user_msg) = evaluator::build_evaluator_prompts(
             run,
@@ -2023,7 +2045,12 @@ impl SwarmOrchestrator {
             let server_instrs = self.mcp.server_instructions(&mcp_used).await;
             let compact_pdf = is_compact_pdf(&self.app_config, &[]);
             let ecosystem = app_guides::build_active_ecosystem_overview(&used_servers);
-            let playbooks = app_guides::build_app_playbooks(&used_servers, &[], compact_pdf);
+            let playbooks = app_guides::build_app_playbooks_with_unlocked(
+            &used_servers,
+            &[],
+            compact_pdf,
+            &BTreeSet::new(),
+        );
 
             let mut sys = format!(
                 "You are the Swarm Skill-Improver Agent. Review the swarm execution messages, evaluation outcome, and active Claude Skills (.md). \
@@ -2316,6 +2343,20 @@ fn is_web_account_model(model: &str) -> bool {
                 | "web_account"
                 | "web-account"
         )
+}
+
+fn worker_concurrency_key(
+    worker: &SwarmAgentNode,
+    ctx: &WorkerExecContext,
+) -> (llm_gateway::ProviderKind, String) {
+    let worker_skills = resolve_worker_skills(&ctx.all_skills, &worker.assigned_skills);
+    let (effective_model, _) = resolve_model_for(
+        ctx.model_pool.as_ref(),
+        &ctx.llm,
+        &worker_skills,
+        worker.model.as_deref(),
+    );
+    crate::parallel_dag::ProviderConcurrencyPool::concurrency_key_for_model(&effective_model, None)
 }
 
 fn worker_targets_web_account(worker: &SwarmAgentNode, ctx: &WorkerExecContext) -> bool {
@@ -2854,6 +2895,8 @@ async fn execute_worker_body(
     let mut unrecovered_save_error: Option<String> = None;
     let mut worker_tainted = false;
     let mut loop_detector = LoopDetector::new(ctx.app_config.harness.loop_repeat_threshold);
+    let mut friction_tracker = crate::friction::FrictionTracker::from_messages(&ctx.job_id, &messages);
+    let mut retry_budget = crate::tool_retry::ToolRetryBudget::new();
     let mut discovery_guard = crate::guard::DiscoveryLoopGuard::default_turn();
     let preflight = mcp_router::PreflightValidator::new();
     let max_turns = ctx.app_config.harness.max_worker_tool_turns.max(1);
@@ -2933,6 +2976,11 @@ async fn execute_worker_body(
             )?;
             let sel = hybrid_sel.selection;
 
+            let unlocked_escape_hatch: BTreeSet<String> = sticky
+                .unlocked_escape_hatch_servers()
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
             let mut selected = sel.tools;
             selected.retain(|t| {
                 if policy.classify(&t.name) == PermissionTier::Disabled {
@@ -2941,10 +2989,21 @@ async fn execute_worker_body(
                 if mcp_router::is_meta_tool(&t.name) || crate::is_builtin_tool(&t.name) {
                     return true;
                 }
-                t.name
-                    .split_once("__")
-                    .map(|(srv, _)| allowed_server_set.contains(&srv.to_ascii_lowercase()))
-                    .unwrap_or(false)
+                if let Some((srv, _)) = t.name.split_once("__") {
+                    let srv_lower = srv.to_ascii_lowercase();
+                    if !allowed_server_set.contains(&srv_lower) {
+                        return false;
+                    }
+                    if crate::is_office_escape_hatch_server(&srv_lower)
+                        && !unlocked_escape_hatch.contains(&srv_lower)
+                        && !sticky.is_active(&t.name)
+                    {
+                        return false;
+                    }
+                    true
+                } else {
+                    false
+                }
             });
 
             let protected_prefix = (sel.meta_tool_count + sel.sticky_count).min(selected.len());
@@ -2953,6 +3012,7 @@ async fn execute_worker_body(
                 &policy,
                 &worker.servers,
                 &mcp_servers,
+                &unlocked_escape_hatch,
                 &turn_query,
                 has_board,
                 activate_research,
@@ -2964,7 +3024,15 @@ async fn execute_worker_body(
             );
             selected.truncate(dynamic_cap);
 
-            let subtool_hits = if (!domain_hints.is_empty() || !mcp_servers.is_empty())
+            let subtool_servers: Vec<String> = mcp_servers
+                .iter()
+                .filter(|s| {
+                    !crate::is_office_escape_hatch_server(s)
+                        || unlocked_escape_hatch.contains(&s.to_ascii_lowercase())
+                })
+                .cloned()
+                .collect();
+            let mut subtool_hits = if !subtool_servers.is_empty()
                 && let Some(ref sub_idx) = dynamic_subtool_snapshot
             {
                 sub_idx.search(
@@ -2974,7 +3042,7 @@ async fn execute_worker_body(
                         domain: primary_domain_hint,
                         domains: domain_hints.clone(),
                         subdomain: None,
-                        servers: mcp_servers.clone(),
+                        servers: subtool_servers,
                         strict_domain_filter: !domain_hints.is_empty(),
                         include_destructive: true,
                     },
@@ -2982,10 +3050,36 @@ async fn execute_worker_body(
             } else {
                 Vec::new()
             };
+            subtool_hits.retain(|h| {
+                !crate::is_office_escape_hatch_server(&h.server_id)
+                    || unlocked_escape_hatch.contains(&h.server_id.to_ascii_lowercase())
+            });
             let subtools_block = mcp_router::format_relevant_subtools_block(&subtool_hits, 1_200);
 
+            let pinned_unminified_names: HashSet<String> = selected
+                .iter()
+                .filter(|t| sticky.is_pinned_unminified(&t.name))
+                .map(|t| t.name.clone())
+                .collect();
             tools = if ctx.app_config.harness.enable_schema_minification {
-                mcp_router::minify_tool_specs(&selected)
+                let minified = mcp_router::minify_tool_specs(&selected);
+                if pinned_unminified_names.is_empty() {
+                    minified
+                } else {
+                    minified
+                        .into_iter()
+                        .map(|t| {
+                            if pinned_unminified_names.contains(&t.name)
+                                && let Some(raw) =
+                                    selected.iter().find(|orig| orig.name == t.name)
+                            {
+                                raw.clone()
+                            } else {
+                                t
+                            }
+                        })
+                        .collect()
+                }
             } else {
                 toolset::prune_tool_schemas(selected)
             };
@@ -3247,6 +3341,116 @@ async fn execute_worker_body(
             resp.tool_calls.clone(),
         ));
 
+        // Batch Preflight Gate *before* parallel ReadOnly prefetch or any side effects.
+        if ctx.app_config.harness.enable_preflight_validation && dynamic_router.is_some() {
+            let mut rewind_trigger: Option<(
+                String,
+                Value,
+                crate::tool_retry::WrongToolKind,
+                String,
+                Vec<String>,
+                Vec<String>,
+            )> = None;
+            for tc in &resp.tool_calls {
+                let cand_schema = crate::resolve_tool_schema(
+                    &tc.name,
+                    dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                    &HashMap::new(),
+                    &tools,
+                )
+                .or_else(|| {
+                    ctx.tool_registry
+                        .as_ref()
+                        .and_then(|l| l.read().ok())
+                        .and_then(|g| g.parse_input_schema(&tc.name).ok())
+                });
+                let verdict = crate::tool_retry::classify_preflight_call(
+                    &tc.name,
+                    &tc.arguments,
+                    &tools,
+                    &mcp_servers,
+                    false,
+                    cand_schema.as_ref(),
+                    &preflight,
+                    dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
+                    dynamic_router.as_ref().map(|(_, _, st)| st),
+                    dynamic_subtool_snapshot.as_deref(),
+                );
+                if let crate::tool_retry::ToolCallVerdict::RetryRewind {
+                    kind,
+                    reason,
+                    suggested_tools,
+                    pin_unminified,
+                } = verdict
+                    && retry_budget.can_rewind(&tc.name)
+                {
+                    rewind_trigger = Some((
+                        tc.name.clone(),
+                        tc.arguments.clone(),
+                        kind,
+                        reason,
+                        suggested_tools,
+                        pin_unminified,
+                    ));
+                    break;
+                }
+            }
+            if let Some((bad_tool, bad_args, kind, reason, mut suggested, pin_unminified)) =
+                rewind_trigger
+            {
+                retry_budget.record_rewind(&bad_tool);
+                if messages
+                    .last()
+                    .is_some_and(|m| m.role == MessageRole::Assistant)
+                {
+                    messages.pop();
+                }
+                let extra_unlocks = crate::tool_retry::compute_reroute_unlocks(
+                    kind,
+                    &bad_tool,
+                    &bad_args,
+                    &tools,
+                    dynamic_router.as_ref().map(|(_, ret, _)| ret.as_ref()),
+                );
+                for u in extra_unlocks {
+                    if !suggested.contains(&u) {
+                        suggested.push(u);
+                    }
+                }
+                if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
+                    for u in &suggested {
+                        if reg.index_of(u).is_some() {
+                            sticky.unlock(u);
+                        }
+                    }
+                    for p in &pin_unminified {
+                        sticky.unlock_pinned_unminified(p);
+                    }
+                }
+                messages.retain(|m| !crate::is_ephemeral_tool_retry_nudge(m));
+                messages.push(Message::user(crate::tool_retry::build_retry_nudge(
+                    &bad_tool,
+                    kind,
+                    &reason,
+                    &suggested,
+                )));
+                let _ = append_trace(
+                    &ctx.paths.traces_dir,
+                    &ctx.job_id,
+                    "worker_tool_preflight_rewind",
+                    json!({
+                        "agent_key": worker.agent_key,
+                        "tool": bad_tool,
+                        "kind": format!("{kind:?}"),
+                        "reason": reason,
+                        "suggested_tools": suggested,
+                    }),
+                );
+                continue;
+            }
+        }
+        retry_budget.begin_new_turn();
+
         let mut prefetched_ro_results: HashMap<
             usize,
             agent_mcp::Result<agent_mcp::McpCallResult>,
@@ -3365,7 +3569,7 @@ async fn execute_worker_body(
                     continue;
                 }
 
-                let (meta_res_text, is_err) =
+                let (meta_res_text, is_err, unlocked_tools) =
                     if let Some((_, ref retriever, ref mut sticky)) = dynamic_router {
                         match mcp_router::meta_tools::execute_meta_tool_with_subtools_for_servers(
                             &tc.name,
@@ -3376,11 +3580,12 @@ async fn execute_worker_body(
                             sticky,
                         ) {
                             Ok(out) => {
+                                let unlocked = out.unlocked_tools.clone();
                                 let text = serde_json::to_string(&out)
                                     .unwrap_or_else(|_| out.message.clone());
-                                (text, false)
+                                (text, false, unlocked)
                             }
-                            Err(err) => (format!("ERROR: {err}"), true),
+                            Err(err) => (format!("ERROR: {err}"), true, Vec::new()),
                         }
                     } else {
                         (
@@ -3389,8 +3594,30 @@ async fn execute_worker_body(
                                 tc.name
                             ),
                             true,
+                            Vec::new(),
                         )
                     };
+                if tc.name != mcp_router::META_TOOL_UNLOCK_RAW {
+                    friction_tracker.record_discovery_meta_tool(
+                        &tc.name,
+                        &tc.arguments,
+                        &unlocked_tools,
+                        is_err,
+                    );
+                }
+                if tc.name == mcp_router::META_TOOL_UNLOCK_RAW && !is_err {
+                    let _ = append_trace(
+                        &ctx.paths.traces_dir,
+                        &ctx.job_id,
+                        "raw_escape_hatch_unlocked",
+                        json!({
+                            "agent_key": worker.agent_key,
+                            "domain": tc.arguments.get("domain").and_then(|v| v.as_str()).unwrap_or(""),
+                            "reason": tc.arguments.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+                            "unlocked_tools": unlocked_tools,
+                        }),
+                    );
+                }
                 let args_preview = context::truncate_for_prompt(&tc.arguments.to_string(), 512);
                 let _ = ctx.storage.append_swarm_message(
                     &ctx.swarm_id,
@@ -3681,6 +3908,57 @@ async fn execute_worker_body(
                     if let LoopAction::Warn(ref warn_msg) = loop_action {
                         result_for_llm.push_str(&format!("\n\n[System Warning: {warn_msg}]"));
                     }
+                    if res.is_error {
+                        friction_tracker.record_execution_failure(&tc.name, &res.text);
+                    } else {
+                        let in_registry = dynamic_router
+                            .as_ref()
+                            .is_some_and(|(reg, _, _)| reg.index_of(&tc.name).is_some());
+                        let _ = friction_tracker.on_tool_success(&tc.name, in_registry);
+                    }
+                    let mut post_call_loop_action: Option<LoopAction> = None;
+                    if let crate::tool_retry::ToolCallVerdict::ContinueWithHint {
+                        kind,
+                        hint,
+                        suggested_tools,
+                    } = crate::tool_retry::classify_post_call_result(
+                        &tc.name,
+                        &normalized_args,
+                        &res.text,
+                        res.is_error,
+                    ) {
+                        if !result_for_llm.contains(&hint) {
+                            result_for_llm.push_str(&format!("\n\n[Hint: {hint}]"));
+                        }
+                        if let Some((ref reg, _, ref mut sticky)) = dynamic_router {
+                            for s in &suggested_tools {
+                                if reg.index_of(s).is_some() {
+                                    sticky.unlock(s);
+                                }
+                            }
+                        }
+                        if kind == crate::tool_retry::WrongToolKind::SemanticEmptyOrWrongTool {
+                            post_call_loop_action =
+                                Some(loop_detector.record_semantic_noop(&tc.name, &hint));
+                        }
+                    }
+                    if tc.name == "pdf__render_preview" && !res.is_error {
+                        let noop_act = loop_detector.record_semantic_noop(
+                            &tc.name,
+                            "Repeated `pdf__render_preview` calls waste turns; use `doc__pdf_extract` or 1x `ocr_recognize` instead.",
+                        );
+                        if !matches!(noop_act, LoopAction::Continue) {
+                            post_call_loop_action = Some(noop_act);
+                        }
+                    }
+                    let loop_action = match post_call_loop_action {
+                        Some(LoopAction::Fail(reason)) => LoopAction::Fail(reason),
+                        Some(LoopAction::Warn(w)) => {
+                            result_for_llm.push_str(&format!("\n\n[System Warning: {w}]"));
+                            loop_action
+                        }
+                        _ => loop_action,
+                    };
                     let mut tool_msg = Message::tool_result(&tc.name, tc.id.clone(), result_for_llm);
                     if !attached_images.is_empty() {
                         tool_msg.images = attached_images;
@@ -3901,6 +4179,7 @@ fn inject_worker_dynamic_builtins(
     policy: &PolicyEngine,
     worker_servers: &[String],
     mcp_servers: &[String],
+    unlocked_escape_hatch: &BTreeSet<String>,
     turn_query: &str,
     has_board: bool,
     activate_research: bool,
@@ -3914,8 +4193,12 @@ fn inject_worker_dynamic_builtins(
         .iter()
         .filter(|t| !mcp_router::is_meta_tool(&t.name) && !crate::is_builtin_tool(&t.name))
         .count();
-    let min_mcp_keep = if mcp_servers.is_empty() {
-        0
+    let has_visible_mcp_server = mcp_servers.iter().any(|s| {
+        !crate::is_office_escape_hatch_server(s)
+            || unlocked_escape_hatch.contains(&s.to_ascii_lowercase())
+    });
+    let min_mcp_keep = if mcp_servers.is_empty() || !has_visible_mcp_server {
+        protected_prefix.saturating_sub(meta_tool_count).min(mcp_count)
     } else {
         let sticky_mcp = protected_prefix.saturating_sub(meta_tool_count);
         sticky_mcp.max(3).min(mcp_count)

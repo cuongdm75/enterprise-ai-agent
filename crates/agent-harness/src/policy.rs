@@ -248,6 +248,7 @@ impl PolicyEngine {
                 | "doc__xlsx_audit"
                 | "doc__pptx_inventory"
                 | "doc__pdf_check_bboxes"
+                | "doc__pdf_extract"
                 | "research__web_search"
                 | "web_search"
                 | "research__web_read_urls"
@@ -274,6 +275,11 @@ impl PolicyEngine {
                 | "doc__markdown_to_docx"
                 | "doc__spec_to_xlsx"
                 | "doc__outline_to_pptx"
+                | "doc__docx_patch"
+                | "doc__xlsx_patch"
+                | "doc__pptx_patch"
+                | "doc__pdf_transform"
+                | "orchestrator__spawn_subagents"
                 | "commit_execution_plan"
         ) {
             return PermissionTier::DraftWrite;

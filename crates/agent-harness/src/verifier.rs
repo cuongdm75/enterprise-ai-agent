@@ -610,7 +610,7 @@ fn inspect_docx_body_xml(xml: &str) -> Option<String> {
 }
 
 /// Detects Word heading styles (`Heading1`..`Heading6`) trapped inside `<w:tc>...</w:tc>` table cells.
-pub(crate) fn detect_docx_heading_in_table_cell(body_xml: &str) -> Option<String> {
+pub fn detect_docx_heading_in_table_cell(body_xml: &str) -> Option<String> {
     let mut cursor = 0usize;
     while let Some(rel) = body_xml[cursor..].find("<w:tc") {
         let tc_start = cursor + rel;

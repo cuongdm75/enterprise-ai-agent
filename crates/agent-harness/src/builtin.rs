@@ -231,6 +231,10 @@ pub fn request_user_checkpoint_tool_spec() -> ToolSpec {
     }
 }
 
+pub fn orchestrator_spawn_subagents_tool_spec() -> ToolSpec {
+    crate::parallel_dag::orchestrator_spawn_subagents_tool_spec()
+}
+
 pub fn parse_request_user_checkpoint(
     args: &Value,
 ) -> std::result::Result<UserCheckpointRequest, String> {

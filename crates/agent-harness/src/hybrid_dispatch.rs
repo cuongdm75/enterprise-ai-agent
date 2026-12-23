@@ -1,14 +1,14 @@
 //! Wave 2b: Hybrid Execution Dispatch, Scoped Turn Tool Selection, Pre-Exec Snapshotting,
 //! Post-Exec File Diff Summary, Automatic CLI -> MCP Fallback, and SQLite Routing Telemetry.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use agent_mcp::{FileHandoffGuard, FileLockHandoff, McpCallResult, McpError, McpSupervisor};
-use agent_storage::{InstalledApp, InstalledAppStatus, NewRoutingTelemetry, Storage};
+use agent_storage::{CommandIndexEntry, InstalledApp, InstalledAppStatus, NewRoutingTelemetry, Storage};
 use agent_types::ToolSpec;
 use mcp_router::{
     ActionGroup, AppDomain, ExecutionMode, HybridRetriever, SCOPED_TURN_MAX_TOOLS,
@@ -91,6 +91,22 @@ pub struct PostExecDiffSummary {
     pub summary_text: String,
 }
 
+/// TTL for cached `installed_apps` + `command_index` + binary `is_file()` probes.
+const CLI_PLAN_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
+struct CachedAppCliInfo {
+    fetched_at: Instant,
+    entry: Option<CachedAppCliEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAppCliEntry {
+    app: InstalledApp,
+    binary_path: PathBuf,
+    commands: Vec<CommandIndexEntry>,
+}
+
 /// Hybrid CLI/MCP dispatcher with dual semaphore pools and Windows-safe [`FileLockHandoff`].
 #[derive(Clone)]
 pub struct HybridExecutor {
@@ -98,6 +114,7 @@ pub struct HybridExecutor {
     io_pool: Arc<Semaphore>,
     cpu_pool: Arc<Semaphore>,
     timeout: Duration,
+    cli_plan_cache: Arc<RwLock<HashMap<String, CachedAppCliInfo>>>,
 }
 
 impl Default for HybridExecutor {
@@ -113,6 +130,14 @@ impl HybridExecutor {
             io_pool: Arc::new(Semaphore::new(DEFAULT_CLI_IO_PERMITS)),
             cpu_pool: Arc::new(Semaphore::new(DEFAULT_CLI_CPU_PERMITS)),
             timeout: DEFAULT_CLI_TIMEOUT,
+            cli_plan_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Invalidates cached CLI dispatch metadata (e.g. after app discovery refresh).
+    pub fn invalidate_cli_plan_cache(&self) {
+        if let Ok(mut guard) = self.cli_plan_cache.write() {
+            guard.clear();
         }
     }
 
@@ -152,8 +177,9 @@ impl HybridExecutor {
         let started = Instant::now();
         let is_mutating = !is_read_only;
 
+        let candidate_paths = extract_candidate_file_paths(normalized_args, workspace);
         let mutated_paths = if is_mutating {
-            extract_candidate_file_paths(normalized_args, workspace)
+            candidate_paths.clone()
         } else {
             Vec::new()
         };
@@ -172,9 +198,16 @@ impl HybridExecutor {
             Vec::new()
         };
 
-        if let Some(plan) = resolve_cli_dispatch_plan(storage, tool_name, normalized_args) {
+        if let Some(plan) =
+            self.resolve_cli_dispatch_plan_cached(storage, tool_name, normalized_args)
+        {
+            let cli_paths = if is_mutating {
+                mutated_paths.as_slice()
+            } else {
+                candidate_paths.as_slice()
+            };
             let cli_outcome = self
-                .execute_cli_plan(&plan, scratch_dir, workspace, &mutated_paths, mcp)
+                .execute_cli_plan(&plan, scratch_dir, workspace, cli_paths, is_read_only, mcp)
                 .await;
 
             match cli_outcome {
@@ -402,12 +435,64 @@ impl HybridExecutor {
         guards
     }
 
+    fn resolve_cli_dispatch_plan_cached(
+        &self,
+        storage: &Storage,
+        tool_name: &str,
+        args: &Value,
+    ) -> Option<CliDispatchPlan> {
+        let (raw_app, raw_action) = tool_name.split_once("__")?;
+        let app_name = raw_app.trim().to_ascii_lowercase();
+        let action_name = raw_action.trim().to_ascii_lowercase();
+        if app_name.is_empty() || action_name.is_empty() {
+            return None;
+        }
+        if is_policy_blocked_cli_action(&app_name, &action_name) {
+            return None;
+        }
+
+        let cached_entry = {
+            let now = Instant::now();
+            let hit = self
+                .cli_plan_cache
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard.get(&app_name).and_then(|c| {
+                        if now.duration_since(c.fetched_at) < CLI_PLAN_CACHE_TTL {
+                            Some(c.entry.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+            if let Some(entry) = hit {
+                entry
+            } else {
+                let fresh = load_app_cli_entry(storage, &app_name);
+                if let Ok(mut guard) = self.cli_plan_cache.write() {
+                    guard.insert(
+                        app_name.clone(),
+                        CachedAppCliInfo {
+                            fetched_at: now,
+                            entry: fresh.clone(),
+                        },
+                    );
+                }
+                fresh
+            }
+        }?;
+
+        build_cli_dispatch_plan_from_entry(&cached_entry, &app_name, &action_name, args)
+    }
+
     async fn execute_cli_plan(
         &self,
         plan: &CliDispatchPlan,
         scratch_dir: &Path,
         workspace: Option<&Path>,
-        mutated_paths: &[PathBuf],
+        target_paths: &[PathBuf],
+        is_read_only: bool,
         mcp: &McpSupervisor,
     ) -> std::result::Result<String, String> {
         // Acquire concurrency permit from I/O or CPU pool.
@@ -421,14 +506,23 @@ impl HybridExecutor {
             .await
             .map_err(|e| format!("cli concurrency pool closed: {e}"))?;
 
-        // Acquire Windows-safe CLI file-lock handoff guards (drains conflicting MCP servers).
-        let mut handoff_guards = Vec::with_capacity(mutated_paths.len());
-        for p in mutated_paths {
-            let guard = self
-                .file_lock_handoff
-                .acquire_for_cli(p, &plan.app_name, mcp)
-                .await
-                .map_err(|e| format!("file lock handoff failed for {}: {e}", p.display()))?;
+        // Acquire Windows-safe CLI file-lock handoff guards:
+        // - Read-only CLI actions (`info`/`inspect`/`extract`) use `acquire_for_cli_readonly`
+        //   so live MCP servers are NOT killed.
+        // - Mutating CLI actions drain conflicting MCP servers via `acquire_for_cli`.
+        let readonly_handoff = is_read_only || is_readonly_cli_action(&plan.action_name);
+        let mut handoff_guards = Vec::with_capacity(target_paths.len());
+        for p in target_paths {
+            let guard = if readonly_handoff {
+                self.file_lock_handoff
+                    .acquire_for_cli_readonly(p, &plan.app_name)
+                    .await
+            } else {
+                self.file_lock_handoff
+                    .acquire_for_cli(p, &plan.app_name, mcp)
+                    .await
+            }
+            .map_err(|e| format!("file lock handoff failed for {}: {e}", p.display()))?;
             handoff_guards.push(guard);
         }
 
@@ -447,6 +541,7 @@ impl HybridExecutor {
 
         let mut cmd = tokio::process::Command::new(&plan.binary_path);
         cmd.args(&final_args)
+            .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .stdin(if plan.stdin_payload.is_some() {
@@ -454,6 +549,11 @@ impl HybridExecutor {
             } else {
                 std::process::Stdio::null()
             });
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Some(ws) = workspace {
             cmd.current_dir(ws);
         }
@@ -1036,6 +1136,7 @@ pub fn compute_post_exec_diff(pre_states: &[FilePreState]) -> PostExecDiffSummar
 #[derive(Debug, Clone)]
 struct CliDispatchPlan {
     app_name: String,
+    action_name: String,
     domain_scope: String,
     binary_path: PathBuf,
     args: Vec<String>,
@@ -1047,39 +1148,49 @@ struct CliDispatchPlan {
     is_cpu_heavy: bool,
 }
 
-fn resolve_cli_dispatch_plan(
-    storage: &Storage,
-    tool_name: &str,
-    args: &Value,
-) -> Option<CliDispatchPlan> {
-    let (raw_app, raw_action) = tool_name.split_once("__")?;
-    let app_name = raw_app.trim().to_ascii_lowercase();
-    let action_name = raw_action.trim().to_ascii_lowercase();
-    if app_name.is_empty() || action_name.is_empty() {
-        return None;
-    }
-
-    // Safety & policy guards:
+fn is_policy_blocked_cli_action(app_name: &str, action_name: &str) -> bool {
     // - MailCraft destructive/external actions MUST use MCP HITL flow.
     if app_name == "mail"
         && matches!(
-            action_name.as_str(),
+            action_name,
             "send_message" | "send" | "reply" | "forward" | "delete_message" | "delete" | "accounts"
         )
     {
-        return None;
+        return true;
     }
     // - NoteCraft stateful page editing prefers MCP.
     if app_name == "note"
         && matches!(
-            action_name.as_str(),
+            action_name,
             "read_page" | "write_page" | "create_page" | "update_page" | "delete_page"
         )
     {
-        return None;
+        return true;
     }
+    false
+}
 
-    let app = storage.get_installed_app(&app_name).ok()??;
+fn is_readonly_cli_action(action_name: &str) -> bool {
+    matches!(
+        action_name,
+        "info"
+            | "inspect"
+            | "validate"
+            | "check"
+            | "audit"
+            | "extract"
+            | "text"
+            | "vectors"
+            | "cat"
+            | "diff"
+            | "probe"
+            | "triage"
+            | "report"
+    )
+}
+
+fn load_app_cli_entry(storage: &Storage, app_name: &str) -> Option<CachedAppCliEntry> {
+    let app = storage.get_installed_app(app_name).ok()??;
     if app.status != InstalledAppStatus::Active {
         return None;
     }
@@ -1091,24 +1202,31 @@ fn resolve_cli_dispatch_plan(
     if !binary_path.is_file() {
         return None;
     }
+    let commands = storage.list_app_commands(Some(app_name)).unwrap_or_default();
+    Some(CachedAppCliEntry {
+        app,
+        binary_path,
+        commands,
+    })
+}
 
-    // Check command_index for explicit CLI-eligible command entry.
-    let indexed_cmd = storage
-        .list_app_commands(Some(&app_name))
-        .ok()
-        .and_then(|cmds| {
-            cmds.into_iter().find(|c| {
-                let norm_cmd = c.command_name.to_ascii_lowercase().replace('-', "_");
-                (norm_cmd == action_name || c.command_name.eq_ignore_ascii_case(&action_name))
-                    && matches!(
-                        c.execution_mode.as_str(),
-                        "cli_direct" | "cli_batch" | "hybrid"
-                    )
-            })
-        });
+fn build_cli_dispatch_plan_from_entry(
+    entry: &CachedAppCliEntry,
+    app_name: &str,
+    action_name: &str,
+    args: &Value,
+) -> Option<CliDispatchPlan> {
+    let indexed_cmd = entry.commands.iter().find(|c| {
+        let norm_cmd = c.command_name.to_ascii_lowercase().replace('-', "_");
+        (norm_cmd == action_name || c.command_name.eq_ignore_ascii_case(action_name))
+            && matches!(
+                c.execution_mode.as_str(),
+                "cli_direct" | "cli_batch" | "hybrid"
+            )
+    });
 
     let is_known_cli_action = matches!(
-        action_name.as_str(),
+        action_name,
         "info"
             | "inspect"
             | "convert"
@@ -1142,12 +1260,11 @@ fn resolve_cli_dispatch_plan(
     }
 
     let subcommand = indexed_cmd
-        .as_ref()
         .map(|c| c.command_name.clone())
         .unwrap_or_else(|| action_name.replace('_', "-"));
 
     let (cli_args, stdin_payload, temp_file_payload, execution_mode) =
-        build_cli_invocation(&app, &subcommand, args)?;
+        build_cli_invocation(&entry.app, &subcommand, args)?;
 
     let routing_tier = if matches!(execution_mode, ExecutionMode::CliDirect | ExecutionMode::CliBatch) {
         "tier1_deterministic"
@@ -1155,14 +1272,15 @@ fn resolve_cli_dispatch_plan(
         "tier2_intent_complexity"
     };
 
-    let is_cpu_heavy = matches!(app_name.as_str(), "cad" | "film" | "photo" | "pdf")
-        || matches!(action_name.as_str(), "render" | "convert" | "export");
+    let is_cpu_heavy = matches!(app_name, "cad" | "film" | "photo" | "pdf")
+        || matches!(action_name, "render" | "convert" | "export");
 
     Some(CliDispatchPlan {
-        domain_scope: app.domain.clone(),
-        est_tokens_saved: estimated_cli_tokens_saved(&app_name),
-        app_name,
-        binary_path,
+        domain_scope: entry.app.domain.clone(),
+        est_tokens_saved: estimated_cli_tokens_saved(app_name),
+        app_name: app_name.to_string(),
+        action_name: action_name.to_string(),
+        binary_path: entry.binary_path.clone(),
         args: cli_args,
         stdin_payload,
         temp_file_payload,
@@ -1170,6 +1288,25 @@ fn resolve_cli_dispatch_plan(
         routing_tier,
         is_cpu_heavy,
     })
+}
+
+#[allow(dead_code)]
+fn resolve_cli_dispatch_plan(
+    storage: &Storage,
+    tool_name: &str,
+    args: &Value,
+) -> Option<CliDispatchPlan> {
+    let (raw_app, raw_action) = tool_name.split_once("__")?;
+    let app_name = raw_app.trim().to_ascii_lowercase();
+    let action_name = raw_action.trim().to_ascii_lowercase();
+    if app_name.is_empty() || action_name.is_empty() {
+        return None;
+    }
+    if is_policy_blocked_cli_action(&app_name, &action_name) {
+        return None;
+    }
+    let entry = load_app_cli_entry(storage, &app_name)?;
+    build_cli_dispatch_plan_from_entry(&entry, &app_name, &action_name, args)
 }
 
 #[allow(clippy::type_complexity)]
