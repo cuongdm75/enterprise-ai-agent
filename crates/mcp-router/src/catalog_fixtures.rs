@@ -343,6 +343,7 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "output": { "type": "string" },
                 "layer": { "type": "string" },
                 "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
                 "closed": { "type": "boolean" }
@@ -389,6 +390,7 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "output": { "type": "string" },
                 "layer": { "type": "string" }
             },
             "required": ["path", "layer"]

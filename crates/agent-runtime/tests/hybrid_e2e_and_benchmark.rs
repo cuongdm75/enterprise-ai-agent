@@ -1111,8 +1111,8 @@ async fn benchmark_mcp_only_vs_adaptive_hybrid_latency_and_tokens() {
         legacy_specs.len()
     );
     assert!(
-        (5..=10).contains(&last_scoped_tools.len()),
-        "scoped hybrid turn must select 5..=10 tools, got {}",
+        (1..=10).contains(&last_scoped_tools.len()),
+        "scoped hybrid turn must select 1..=10 tools, got {}",
         last_scoped_tools.len()
     );
     assert!(

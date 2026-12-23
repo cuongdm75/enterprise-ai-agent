@@ -815,28 +815,17 @@ async fn dynamic_routing_preserves_doc_builders_and_enriches_craft_schema_errors
         "doc__extract_text must survive dynamic_cap=12: {turn1_tool_names:?}"
     );
 
-    // Inspect Turn 2 request messages to verify enriched error feedback was delivered to the LLM!
+    // Inspect Turn 2 request messages to verify preflight Tier-3 redirect feedback was delivered to the LLM!
     let turn2_msgs = &reqs[1].messages;
-    let preflight_tool_msg = turn2_msgs
+    let retry_hint_msg = turn2_msgs
         .iter()
-        .find(|m| m.tool_call_id.as_deref() == Some("bad_preflight"))
-        .expect("bad_preflight tool result");
+        .find(|m| m.content.contains("<tool_correction_retry"))
+        .expect("ephemeral tool_correction_retry message for Tier-3 word__save_document redirect");
     assert!(
-        preflight_tool_msg.content.contains("Do NOT pass `null`")
-            && preflight_tool_msg
-                .content
-                .contains("Exact `word__save_document` argument schema"),
-        "preflight error must inject null-key trap fix + exact schema, got:\n{}",
-        preflight_tool_msg.content
-    );
-
-    let unknown_tool_msg = turn2_msgs
-        .iter()
-        .find(|m| m.tool_call_id.as_deref() == Some("bad_tool"))
-        .expect("bad_tool tool result");
-    assert!(
-        unknown_tool_msg.content.contains("Valid `word__*` tools"),
-        "unknown tool error must inject valid word__* tools list, got:\n{}",
-        unknown_tool_msg.content
+        retry_hint_msg.content.contains("word__save_document")
+            && retry_hint_msg.content.contains("doc__markdown_to_docx")
+            && retry_hint_msg.content.contains("unlock_raw_craft_tools"),
+        "Tier-3 redirect hint must guide model to doc__markdown_to_docx or unlock_raw_craft_tools, got:\n{}",
+        retry_hint_msg.content
     );
 }

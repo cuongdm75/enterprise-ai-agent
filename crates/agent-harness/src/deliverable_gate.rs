@@ -825,10 +825,12 @@ pub fn detect_prompt_created_office_extensions(
         .any(|kw| folded.contains(kw))
         && !(input_ext.as_deref() == Some("dxf") && !has_explicit_export_cue(&folded, "dxf", "dxf"));
 
+    let input_is_dwg = input_ext.as_deref() == Some("dwg")
+        || input_path.is_some_and(|p| p.to_ascii_lowercase().contains(".dwg"));
     let is_dwg_output = [".dwg", "file dwg", "xuat dwg", "export dwg", "sang dwg", "to dwg"]
         .iter()
         .any(|kw| folded.contains(kw))
-        && !(input_ext.as_deref() == Some("dwg") && !has_explicit_export_cue(&folded, "dwg", "dwg"));
+        && !(input_is_dwg && !has_explicit_export_cue(&folded, "dwg", "dwg"));
 
     if is_docx_output {
         out.insert("docx".to_string());

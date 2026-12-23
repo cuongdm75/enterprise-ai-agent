@@ -288,6 +288,18 @@ pub fn classify_preflight_call(
         } else {
             Vec::new()
         };
+        // If `server` is an explicitly allowed/configured MCP server (e.g., a custom business
+        // MCP server like `jira` or `erp`) that has not been indexed into `ToolRegistry` or
+        // loaded into `active_tools` yet (`valid_siblings.is_empty()`), allow lazy dispatch
+        // instead of falsely rejecting its tools as unknown.
+        if !server.is_empty()
+            && valid_siblings.is_empty()
+            && effective_mcp_servers
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(server))
+        {
+            return ToolCallVerdict::Proceed;
+        }
         let reason = if !valid_siblings.is_empty() {
             format!(
                 "Tool `{tool_name}` does not exist. Valid `{server}__*` tools: {}",

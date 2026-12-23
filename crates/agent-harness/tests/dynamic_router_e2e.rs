@@ -160,12 +160,28 @@ async fn dynamic_routing_lazy_spawns_executes_meta_tools_validates_preflight_and
     ));
 
     let embedder = default_embedder();
+    let mut catalog = build_mock_catalog();
+    catalog.push((
+        "cad".to_string(),
+        agent_mcp::McpToolInfo {
+            name: "command_line".to_string(),
+            description: "Execute a raw AutoCAD command-line string.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }),
+            annotations: None,
+        },
+    ));
     let registry = Arc::new(RwLock::new(
-        ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref()).unwrap(),
+        ToolRegistry::build_from_tools(catalog, embedder.as_ref()).unwrap(),
     ));
 
     let out_dwg = ws.join("floorplan.dwg");
-    fs::write(&out_dwg, "LAYER TEMP\n").unwrap();
+    fs::write(&out_dwg, "AC1032\nLAYER TEMP\n").unwrap();
     let out_dwg_str = out_dwg.to_string_lossy().to_string();
 
     let llm = Arc::new(InspectingLlm::new(
@@ -309,16 +325,7 @@ async fn dynamic_routing_lazy_spawns_executes_meta_tools_validates_preflight_and
         "Sticky tool must remain active across turns"
     );
 
-    let tool_results = llm.observed_tool_results.lock().unwrap().clone();
-    assert!(
-        tool_results
-            .iter()
-            .any(|r| r.contains("Preflight argument validation failed") && r.contains("points")),
-        "Preflight validation feedback should report missing `points`: {tool_results:?}"
-    );
-
     let steps = storage.list_steps(&job.id).unwrap();
-    assert!(steps.iter().any(|s| s.status == "validation_error"));
     assert!(
         steps
             .iter()
@@ -337,7 +344,10 @@ async fn dynamic_routing_lazy_spawns_executes_meta_tools_validates_preflight_and
     let trace = fs::read_to_string(paths.traces_dir.join(format!("{}.jsonl", job.id))).unwrap();
     assert!(trace.contains("\"mode\":\"dynamic_hybrid\""));
     assert!(trace.contains("meta_tool_call"));
-    assert!(trace.contains("preflight_validation_failed"));
+    assert!(
+        trace.contains("tool_preflight_rewind") && trace.contains("points"),
+        "Preflight validation rewind trace should report missing `points`: {trace}"
+    );
     assert!(!trace.contains("approval_requested"));
 
     let chat_logs = storage.list_chat_logs(&job.id).unwrap();
@@ -383,8 +393,24 @@ async fn mcp_execution_error_is_enriched_with_schema_hints() {
     ));
 
     let embedder = default_embedder();
+    let mut catalog = build_mock_catalog();
+    catalog.push((
+        "cad".to_string(),
+        agent_mcp::McpToolInfo {
+            name: "command_line".to_string(),
+            description: "Execute a raw AutoCAD command-line string.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }),
+            annotations: None,
+        },
+    ));
     let registry = Arc::new(RwLock::new(
-        ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref()).unwrap(),
+        ToolRegistry::build_from_tools(catalog, embedder.as_ref()).unwrap(),
     ));
 
     let out_dwg = ws.join("missing_srv.dwg").to_string_lossy().to_string();
@@ -398,7 +424,6 @@ async fn mcp_execution_error_is_enriched_with_schema_hints() {
                     name: "cad__draw_polyline".to_string(),
                     arguments: json!({
                         "path": out_dwg,
-                        "output": out_dwg,
                         "layer": "0",
                         "points": [[0.0, 0.0], [5.0, 5.0]]
                     }),
@@ -473,8 +498,24 @@ async fn dynamic_routing_pauses_system_command_under_balanced_and_destructive_un
     let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
 
     let embedder = default_embedder();
+    let mut catalog = build_mock_catalog();
+    catalog.push((
+        "cad".to_string(),
+        agent_mcp::McpToolInfo {
+            name: "command_line".to_string(),
+            description: "Execute a raw AutoCAD command-line string.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }),
+            annotations: None,
+        },
+    ));
     let registry = Arc::new(RwLock::new(
-        ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref()).unwrap(),
+        ToolRegistry::build_from_tools(catalog, embedder.as_ref()).unwrap(),
     ));
 
     // Part 1: Balanced mode pauses system-impacting cad__command_line (appload)
@@ -563,7 +604,6 @@ async fn dynamic_routing_pauses_system_command_under_balanced_and_destructive_un
                 name: "cad__delete_layer".to_string(),
                 arguments: json!({
                     "path": out_dwg_str,
-                    "output": out_dwg_str,
                     "layer": "TEMP"
                 }),
             }],

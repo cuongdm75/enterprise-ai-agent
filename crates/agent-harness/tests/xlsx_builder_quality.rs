@@ -758,7 +758,7 @@ fn upgraded_xlsx_skill_v230_fits_context_cap_and_maps_anthropic_rules_to_eaa_too
         "Source:",
         "XLOOKUP",
         "INDEX",
-        "home.insertSheet",
+        "unlock_raw_craft_tools",
         "numbersStoredAsText",
     ] {
         assert!(body.contains(required), "xlsx SKILL.md missing `{required}`");

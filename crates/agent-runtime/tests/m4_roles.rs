@@ -141,6 +141,10 @@ async fn engineer_and_designer_packs_install_seed_knowledge_and_run_cad_qto() {
     let media_hits = rt.knowledge_search("brand guideline", 5).unwrap();
     assert!(!media_hits.is_empty(), "expected Designer knowledge hit");
 
+    rt.update_config(|cfg| {
+        cfg.harness.dynamic_routing_enabled = false;
+    })
+    .unwrap();
     let cad_sample = sample_path("samples/cad/nha_xuong_A.dwg.txt");
     let job_id = rt
         .start_custom_flow("cad-qto", Some(&cad_sample), None, Some("scripted"))

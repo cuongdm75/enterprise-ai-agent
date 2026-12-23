@@ -132,11 +132,11 @@ async fn chat_send_poem_to_docx_keeps_system_prompt_compact_and_caps_output_toke
         sys_t2.len()
     );
     assert!(sys_t2.contains("WordCraft (`word__*`)"));
-    assert!(sys_t2.contains("word__new_document"));
+    assert!(sys_t2.contains("doc__markdown_to_docx"));
     assert!(sys_t2.contains("word__save_document"));
     assert!(
-        sys_t2.contains("NEVER call `word__list_commands` more than once"),
-        "missing word playbook warning in sys_t2:\n{sys_t2}"
+        sys_t2.contains("unlock_raw_craft_tools"),
+        "missing Tier-3 escape hatch guidance in sys_t2:\n{sys_t2}"
     );
     assert!(sys_t2.contains("doc__ooxml_validate"));
     assert!(!sys_t2.contains("FilmCraft (`film__*`)"));
