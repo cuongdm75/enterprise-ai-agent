@@ -175,15 +175,72 @@ impl IngestionWorker {
         Ok(self.ingest_batch(jobs).await)
     }
 
-    /// Drains all `pending_cli` / queued documents for `app_name` under the worker's semaphore.
+    /// Drains all `pending_cli` / queued documents for `app_name` concurrently via
+    /// [`Self::ingest_batch`] under the worker's bounded semaphore.
     pub async fn drain_pending_for_app(&self, app_name: &str) -> Result<DrainReport> {
-        let _permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| KnowledgeError::CliExecution("ingestion semaphore closed".to_string()))?;
-        self.ingestor.drain_pending_for_app(app_name).await
+        let mut report = DrainReport {
+            app_name: app_name.to_string(),
+            ..Default::default()
+        };
+
+        let pending = self.ingestor.store().list_pending_queue(Some(app_name))?;
+        let active_items: Vec<_> = pending
+            .into_iter()
+            .filter(|item| item.status == "blocked_missing_cli" || item.status == "pending")
+            .collect();
+
+        if active_items.is_empty() {
+            return Ok(report);
+        }
+
+        let mut jobs = Vec::with_capacity(active_items.len());
+        for item in &active_items {
+            let doc_tag: String = self.ingestor.store().with_conn(|conn| {
+                use rusqlite::{OptionalExtension, params};
+                let t: Option<String> = conn
+                    .query_row(
+                        "SELECT tag FROM documents WHERE workspace_id = ?1 AND file_path = ?2",
+                        params![&item.workspace_id, &item.file_path],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(t.unwrap_or_else(|| "SOP".to_string()))
+            })?;
+            jobs.push(IngestionJob::new(&item.workspace_id, &item.file_path, doc_tag));
+        }
+
+        report.attempted = active_items.len();
+        let outcomes = self.ingest_batch(jobs).await;
+
+        for (item, (_, res)) in active_items.into_iter().zip(outcomes.into_iter()) {
+            match res {
+                Ok(IngestOutcome::Indexed { .. }) => {
+                    report.indexed += 1;
+                }
+                Ok(IngestOutcome::Unchanged { .. }) => {
+                    let _ = self
+                        .ingestor
+                        .remove_queue_entry(&item.workspace_id, &item.file_path);
+                    report.unchanged += 1;
+                }
+                Ok(IngestOutcome::QueuedMissingCli { .. }) => {
+                    report.still_blocked += 1;
+                }
+                Ok(IngestOutcome::UnsupportedExtension { .. }) => {
+                    let _ = self
+                        .ingestor
+                        .remove_queue_entry(&item.workspace_id, &item.file_path);
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    let _ = self
+                        .ingestor
+                        .mark_queue_failed(item.id, &err.to_string());
+                }
+            }
+        }
+
+        Ok(report)
     }
 
     /// Spawns a persistent background worker loop consuming jobs from a bounded `mpsc` channel.

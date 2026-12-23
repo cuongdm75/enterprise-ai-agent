@@ -115,7 +115,7 @@ impl FileLockHandoff {
         )
     }
 
-    /// Acquire exclusive handoff ownership of `path` for a CLI invocation (`app_name`).
+    /// Acquire exclusive handoff ownership of `path` for a mutating CLI invocation (`app_name`).
     ///
     /// If an MCP server previously owned or last wrote this canonical path, this method
     /// gracefully drains and shuts down that MCP server via `supervisor` before returning
@@ -126,6 +126,69 @@ impl FileLockHandoff {
         app_name: &str,
         supervisor: &McpSupervisor,
     ) -> anyhow::Result<FileHandoffGuard> {
+        self.acquire_for_cli_with_mode(path, app_name, supervisor, true)
+            .await
+    }
+
+    /// Acquire a read-only CLI guard for `path` (`info`/`inspect`/`extract`) without killing
+    /// any live MCP server that previously touched `path`.
+    pub async fn acquire_for_cli_readonly(
+        &self,
+        path: &Path,
+        app_name: &str,
+    ) -> anyhow::Result<FileHandoffGuard> {
+        let canonical_path = canonicalize_handoff_path(path);
+        let key = path_lock_key(&canonical_path);
+        let mutex = self.path_mutex(&key);
+        let path_lock = mutex.lock_owned().await;
+
+        let new_owner = FileExecutionOwner::Cli(app_name.to_string());
+        {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .entry(key.clone())
+                .or_insert_with(|| FileOwnershipRecord {
+                    canonical_path: canonical_path.clone(),
+                    current_owner: None,
+                    last_owner: None,
+                    last_handoff_at_ms: None,
+                    handoff_count: 0,
+                });
+            entry.canonical_path = canonical_path.clone();
+            entry.current_owner = Some(new_owner.clone());
+            // Preserve any prior MCP `last_owner` so a future mutating CLI call still triggers handoff.
+            if entry.last_owner.is_none() {
+                entry.last_owner = Some(new_owner.clone());
+            }
+        }
+
+        Ok(FileHandoffGuard {
+            key,
+            canonical_path,
+            owner: new_owner,
+            handoff_triggered: false,
+            shutdown_mcp_server: None,
+            records: Arc::clone(&self.records),
+            _path_lock: path_lock,
+        })
+    }
+
+    /// Acquire handoff ownership of `path` for a CLI invocation (`app_name`).
+    ///
+    /// When `mutating` is `false` (read-only CLI commands such as `info`/`inspect`/`extract`),
+    /// any live MCP server that previously owned `path` is left running to avoid cold-start
+    /// respawn churn. When `mutating` is `true`, a conflicting MCP server is gracefully
+    /// drained and shut down so Windows releases OS file handles.
+    pub async fn acquire_for_cli_with_mode(
+        &self,
+        path: &Path,
+        app_name: &str,
+        supervisor: &McpSupervisor,
+        mutating: bool,
+    ) -> anyhow::Result<FileHandoffGuard> {
+        if !mutating {
+            return self.acquire_for_cli_readonly(path, app_name).await;
+        }
         let canonical_path = canonicalize_handoff_path(path);
         let key = path_lock_key(&canonical_path);
         let mutex = self.path_mutex(&key);
@@ -411,5 +474,87 @@ fn path_lock_key(canonical: &Path) -> String {
     #[cfg(not(windows))]
     {
         raw.into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use agent_types::McpServerConfig;
+    use async_trait::async_trait;
+    use serde_json::Value;
+
+    use crate::{McpCallResult, McpToolInfo, McpTransport, Result as McpResult};
+
+    struct AliveMockTransport {
+        alive: AtomicBool,
+    }
+
+    #[async_trait]
+    impl McpTransport for AliveMockTransport {
+        async fn list_tools(&self) -> McpResult<Vec<McpToolInfo>> {
+            Ok(Vec::new())
+        }
+        async fn call_tool(&self, _name: &str, _arguments: Value) -> McpResult<McpCallResult> {
+            Ok(McpCallResult::default())
+        }
+        async fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+        async fn shutdown(&self) -> McpResult<()> {
+            self.alive.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_cli_handoff_does_not_kill_live_mcp_server() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("report.docx");
+        std::fs::write(&target, b"hello").expect("write");
+
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "word".to_string(),
+            McpServerConfig::stdio("mock-word".to_string(), Vec::new()),
+        );
+        let sup = McpSupervisor::new(configs, Duration::from_secs(5), 32);
+        let transport = Arc::new(AliveMockTransport {
+            alive: AtomicBool::new(true),
+        });
+        let tr_clone = Arc::clone(&transport);
+        sup.register_mock_transport_factory("word", move || Arc::clone(&tr_clone) as Arc<dyn McpTransport>)
+            .await;
+        // Spawn mock MCP server via call_tool
+        let _ = sup.call_tool("word__noop", Value::Null).await.expect("spawn");
+        assert!(sup.is_server_running("word").await);
+
+        let handoff = FileLockHandoff::new();
+        // 1. MCP acquires ownership of `report.docx`
+        let mcp_guard = handoff.acquire_for_mcp(&target, "word").await.expect("mcp");
+        drop(mcp_guard);
+
+        // 2. Read-only CLI call (`mutating: false`) must NOT shut down the live MCP server
+        let ro_guard = handoff
+            .acquire_for_cli_with_mode(&target, "word", &sup, false)
+            .await
+            .expect("readonly cli");
+        assert!(!ro_guard.handoff_triggered());
+        assert!(ro_guard.shutdown_mcp_server().is_none());
+        assert!(sup.is_server_running("word").await);
+        drop(ro_guard);
+
+        // 3. Subsequent mutating CLI call (`mutating: true`) MUST still trigger handoff and shut down MCP
+        let rw_guard = handoff
+            .acquire_for_cli(&target, "word", &sup)
+            .await
+            .expect("mutating cli");
+        assert!(rw_guard.handoff_triggered());
+        assert_eq!(rw_guard.shutdown_mcp_server(), Some("word"));
+        assert!(!sup.is_server_running("word").await);
     }
 }

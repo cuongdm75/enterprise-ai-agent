@@ -3,7 +3,8 @@
 //! Temp-File & Stdin Batch Transports, Actionable `stderr` Diagnostics, and `PostExecDiffSummary`.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,9 @@ pub const DEFAULT_CPU_POOL_PERMITS: usize = 2;
 
 /// Default per-command execution timeout.
 pub const DEFAULT_CLI_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum bytes hashed with streaming BLAKE3 for pre/post CLI file diff snapshots (64 MiB).
+pub const MAX_SNAPSHOT_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Concurrency pool selection for [`CliExecutionRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,12 +294,16 @@ impl CliExecutor {
             }
         }
 
-        // 4. Snapshot pre-execution BLAKE3 & byte size for each mutated file.
-        let pre_snapshots: Vec<PreFileSnapshot> = req
-            .mutated_files
-            .iter()
-            .map(|p| snapshot_file_state(p))
-            .collect();
+        // 4. Snapshot pre-execution BLAKE3 & byte size off the async executor thread.
+        let mutated_for_snap = req.mutated_files.clone();
+        let pre_snapshots: Vec<PreFileSnapshot> = tokio::task::spawn_blocking(move || {
+            mutated_for_snap
+                .iter()
+                .map(|p| snapshot_file_state(p))
+                .collect()
+        })
+        .await
+        .context("pre-exec snapshot task join error")?;
 
         // 5. Build command arguments and prepare StdinPipe or TempFileBatch.
         let mut args = req.base_args.clone();
@@ -312,23 +320,35 @@ impl CliExecutor {
                 flag,
                 payload,
             } => {
-                fs::create_dir_all(&self.scratch_dir).with_context(|| {
-                    format!(
-                        "failed to create CLI scratch dir {}",
-                        self.scratch_dir.display()
-                    )
-                })?;
+                let scratch_dir = self.scratch_dir.clone();
+                let app_name = req.app_name.clone();
                 let ext_clean = extension.trim().trim_start_matches('.');
-                let ext = if ext_clean.is_empty() { "txt" } else { ext_clean };
-                let temp_path = self.scratch_dir.join(format!(
-                    "batch_{}_{}.{}",
-                    req.app_name,
-                    Uuid::new_v4().simple(),
-                    ext
-                ));
-                fs::write(&temp_path, payload.as_bytes()).with_context(|| {
-                    format!("failed to write temp batch script {}", temp_path.display())
-                })?;
+                let ext = if ext_clean.is_empty() {
+                    "txt".to_string()
+                } else {
+                    ext_clean.to_string()
+                };
+                let payload_bytes = payload.as_bytes().to_vec();
+                let temp_path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                    fs::create_dir_all(&scratch_dir).with_context(|| {
+                        format!(
+                            "failed to create CLI scratch dir {}",
+                            scratch_dir.display()
+                        )
+                    })?;
+                    let path = scratch_dir.join(format!(
+                        "batch_{}_{}.{}",
+                        app_name,
+                        Uuid::new_v4().simple(),
+                        ext
+                    ));
+                    fs::write(&path, &payload_bytes).with_context(|| {
+                        format!("failed to write temp batch script {}", path.display())
+                    })?;
+                    Ok(path)
+                })
+                .await
+                .context("temp batch file write task join error")??;
                 if let Some(f) = flag
                     && !f.trim().is_empty()
                 {
@@ -424,8 +444,11 @@ impl CliExecutor {
             ),
         };
 
-        // 7. Compute PostExecDiffSummary (BLAKE3 delta, size delta, structural summary).
-        let diff_summary = build_post_exec_diff_summary(&pre_snapshots);
+        // 7. Compute PostExecDiffSummary (BLAKE3 delta, size delta, structural summary) off-thread.
+        let diff_summary =
+            tokio::task::spawn_blocking(move || build_post_exec_diff_summary(&pre_snapshots))
+                .await
+                .context("post-exec diff task join error")?;
 
         // 8. Parse actionable stderr diagnostics if command failed.
         let actionable_error = if !success {
@@ -548,7 +571,15 @@ pub fn parse_actionable_stderr(
 }
 
 fn snapshot_file_state(path: &Path) -> PreFileSnapshot {
-    if !path.is_file() {
+    let Ok(meta) = fs::metadata(path) else {
+        return PreFileSnapshot {
+            path: path.to_path_buf(),
+            existed: false,
+            blake3: None,
+            size_bytes: 0,
+        };
+    };
+    if !meta.is_file() {
         return PreFileSnapshot {
             path: path.to_path_buf(),
             existed: false,
@@ -556,23 +587,37 @@ fn snapshot_file_state(path: &Path) -> PreFileSnapshot {
             size_bytes: 0,
         };
     }
-    match fs::read(path) {
-        Ok(bytes) => {
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            PreFileSnapshot {
-                path: path.to_path_buf(),
-                existed: true,
-                blake3: Some(hash),
-                size_bytes: bytes.len() as u64,
-            }
-        }
-        Err(_) => PreFileSnapshot {
+    let size_bytes = meta.len();
+    if size_bytes > MAX_SNAPSHOT_HASH_BYTES {
+        return PreFileSnapshot {
             path: path.to_path_buf(),
             existed: true,
             blake3: None,
-            size_bytes: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-        },
+            size_bytes,
+        };
     }
+    let blake3 = stream_blake3_capped(path, MAX_SNAPSHOT_HASH_BYTES);
+    PreFileSnapshot {
+        path: path.to_path_buf(),
+        existed: true,
+        blake3,
+        size_bytes,
+    }
+}
+
+fn stream_blake3_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = file.take(max_bytes);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 fn build_post_exec_diff_summary(pre_snapshots: &[PreFileSnapshot]) -> PostExecDiffSummary {
@@ -751,5 +796,25 @@ mod tests {
             .flatten()
             .collect();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn snapshot_file_state_streams_blake3_and_respects_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("sample.bin");
+        let payload = vec![0x5Au8; 200_000];
+        fs::write(&f, &payload).expect("write");
+
+        let snap = snapshot_file_state(&f);
+        assert!(snap.existed);
+        assert_eq!(snap.size_bytes, payload.len() as u64);
+        assert_eq!(
+            snap.blake3.as_deref(),
+            Some(blake3::hash(&payload).to_hex().as_str())
+        );
+
+        // Verify streaming helper respects explicit cap
+        let capped = stream_blake3_capped(&f, 1024).expect("capped hash");
+        assert_eq!(capped, blake3::hash(&payload[..1024]).to_hex().as_str());
     }
 }

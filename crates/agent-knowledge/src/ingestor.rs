@@ -5,11 +5,11 @@
 //! `deckcraft-cli`) verified through [`ActiveCliLookup`].
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_storage::{InstalledAppStatus, Storage};
 use chrono::Utc;
@@ -17,6 +17,9 @@ use llm_gateway::{DEFAULT_EMBEDDING_BATCH_SIZE, EmbeddingRequest, EmbeddingServi
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::chunker::{
@@ -324,7 +327,8 @@ impl CraftDocumentIngestor {
             });
         }
 
-        // Resolve required Craft CLI if applicable
+        // Resolve required Craft CLI if applicable (preserves `pending_cli` deferred queue
+        // when the required Craft app is not yet active in `installed_apps`).
         let cli_binary = if let Some(app_name) = source_kind.required_craft_app() {
             match self.cli_lookup.lookup_active_cli(app_name)? {
                 Some(bin) => Some(bin),
@@ -350,14 +354,34 @@ impl CraftDocumentIngestor {
             None
         };
 
-        // Extract structured chunks (run blocking subprocess/file I/O off async executor thread)
-        let abs_clone = abs.clone();
-        let config_clone = self.chunker_config.clone();
-        let chunks = tokio::task::spawn_blocking(move || {
-            extract_structured_chunks(&abs_clone, source_kind, cli_binary.as_deref(), &config_clone)
-        })
-        .await
-        .map_err(|e| KnowledgeError::CliExecution(format!("extraction task join error: {e}")))??;
+        // Fast-path: Pure-Rust OOXML extraction for `.docx`, `.xlsx`, `.pptx` (0 process spawns).
+        // Falls back to Craft CLIs only for legacy binary formats (`.doc`/`.rtf`/`.odt`), `.pdf`,
+        // encrypted archives, or parse errors.
+        let fast_ooxml_chunks = if crate::ooxml_fast::is_ooxml_fast_path_eligible(&abs, source_kind)
+        {
+            let abs_fast = abs.clone();
+            let cfg_fast = self.chunker_config.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::ooxml_fast::try_extract_ooxml_chunks(&abs_fast, source_kind, &cfg_fast)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
+        let chunks = if let Some(fast_chunks) = fast_ooxml_chunks {
+            fast_chunks
+        } else {
+            extract_structured_chunks(
+                &abs,
+                source_kind,
+                cli_binary.as_deref(),
+                &self.chunker_config,
+            )
+            .await?
+        };
 
         let doc_id = existing
             .as_ref()
@@ -488,41 +512,54 @@ impl CraftDocumentIngestor {
             return Ok(report);
         }
 
+        let sem = Arc::new(Semaphore::new(4));
+        let mut join_set = tokio::task::JoinSet::new();
+
         for item in active_items {
             report.attempted += 1;
-            let doc_tag: String = self
-                .store
-                .with_conn(|conn| {
-                    let t: Option<String> = conn
-                        .query_row(
-                            "SELECT tag FROM documents WHERE workspace_id = ?1 AND file_path = ?2",
-                            params![&item.workspace_id, &item.file_path],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    Ok(t.unwrap_or_else(|| "SOP".to_string()))
-                })?;
+            let doc_tag: String = self.store.with_conn(|conn| {
+                let t: Option<String> = conn
+                    .query_row(
+                        "SELECT tag FROM documents WHERE workspace_id = ?1 AND file_path = ?2",
+                        params![&item.workspace_id, &item.file_path],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(t.unwrap_or_else(|| "SOP".to_string()))
+            })?;
 
-            match self
-                .ingest_file(&item.workspace_id, Path::new(&item.file_path), &doc_tag)
-                .await
-            {
-                Ok(IngestOutcome::Indexed { .. }) => {
+            let ingestor = self.clone();
+            let sem_clone = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem_clone.acquire_owned().await.ok();
+                let res = ingestor
+                    .ingest_file(&item.workspace_id, Path::new(&item.file_path), &doc_tag)
+                    .await;
+                (item, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(IngestOutcome::Indexed { .. }))) => {
                     report.indexed += 1;
                 }
-                Ok(IngestOutcome::Unchanged { .. }) => {
+                Ok((item, Ok(IngestOutcome::Unchanged { .. }))) => {
                     let _ = self.remove_queue_entry(&item.workspace_id, &item.file_path);
                     report.unchanged += 1;
                 }
-                Ok(IngestOutcome::QueuedMissingCli { .. }) => {
+                Ok((_, Ok(IngestOutcome::QueuedMissingCli { .. }))) => {
                     report.still_blocked += 1;
                 }
-                Ok(IngestOutcome::UnsupportedExtension { .. }) => {
+                Ok((item, Ok(IngestOutcome::UnsupportedExtension { .. }))) => {
                     let _ = self.remove_queue_entry(&item.workspace_id, &item.file_path);
                 }
-                Err(err) => {
+                Ok((item, Err(err))) => {
                     report.failed += 1;
                     let _ = self.mark_queue_failed(item.id, &err.to_string());
+                }
+                Err(_) => {
+                    report.failed += 1;
                 }
             }
         }
@@ -822,7 +859,7 @@ impl CraftDocumentIngestor {
         Ok((embedded_count, reused_count))
     }
 
-    fn remove_queue_entry(&self, workspace_id: &str, file_path: &str) -> Result<()> {
+    pub(crate) fn remove_queue_entry(&self, workspace_id: &str, file_path: &str) -> Result<()> {
         self.store.with_conn(|conn| {
             conn.execute(
                 "DELETE FROM indexing_queue WHERE workspace_id = ?1 AND file_path = ?2",
@@ -832,7 +869,7 @@ impl CraftDocumentIngestor {
         })
     }
 
-    fn mark_queue_failed(&self, queue_id: i64, error_msg: &str) -> Result<()> {
+    pub(crate) fn mark_queue_failed(&self, queue_id: i64, error_msg: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.store.with_conn(|conn| {
             conn.execute(
@@ -855,7 +892,7 @@ impl CraftDocumentIngestor {
 // Exact Craft CLI Subprocess Extraction Routines (Per Board #4)
 // ============================================================================
 
-fn extract_structured_chunks(
+async fn extract_structured_chunks(
     file_path: &Path,
     kind: DocumentSourceKind,
     cli_bin: Option<&Path>,
@@ -863,48 +900,66 @@ fn extract_structured_chunks(
 ) -> Result<Vec<StructuredChunk>> {
     match kind {
         DocumentSourceKind::NativeMarkdown | DocumentSourceKind::NativeText => {
-            let text = read_knowledge_file_bounded(file_path)?;
-            Ok(chunk_markdown(&text, config))
+            let p = file_path.to_path_buf();
+            let cfg = config.clone();
+            tokio::task::spawn_blocking(move || {
+                let text = read_knowledge_file_bounded(&p)?;
+                Ok(chunk_markdown(&text, &cfg))
+            })
+            .await
+            .map_err(|e| KnowledgeError::CliExecution(format!("text extraction join error: {e}")))?
         }
         DocumentSourceKind::NativeCsv => {
-            let text = read_knowledge_file_bounded(file_path)?;
-            let sheet_name = file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("CSV");
-            Ok(chunk_delimited_sheet(sheet_name, &text, ',', None, config))
+            let p = file_path.to_path_buf();
+            let cfg = config.clone();
+            tokio::task::spawn_blocking(move || {
+                let text = read_knowledge_file_bounded(&p)?;
+                let sheet_name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("CSV");
+                Ok(chunk_delimited_sheet(sheet_name, &text, ',', None, &cfg))
+            })
+            .await
+            .map_err(|e| KnowledgeError::CliExecution(format!("csv extraction join error: {e}")))?
         }
         DocumentSourceKind::NativeTsv => {
-            let text = read_knowledge_file_bounded(file_path)?;
-            let sheet_name = file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("TSV");
-            Ok(chunk_delimited_sheet(sheet_name, &text, '\t', None, config))
+            let p = file_path.to_path_buf();
+            let cfg = config.clone();
+            tokio::task::spawn_blocking(move || {
+                let text = read_knowledge_file_bounded(&p)?;
+                let sheet_name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("TSV");
+                Ok(chunk_delimited_sheet(sheet_name, &text, '\t', None, &cfg))
+            })
+            .await
+            .map_err(|e| KnowledgeError::CliExecution(format!("tsv extraction join error: {e}")))?
         }
         DocumentSourceKind::Word => {
             let bin = cli_bin.ok_or_else(|| {
                 KnowledgeError::CliExecution("wordcraft-cli binary not provided".to_string())
             })?;
-            extract_word_via_cli(bin, file_path, config)
+            extract_word_via_cli(bin, file_path, config).await
         }
         DocumentSourceKind::Grid => {
             let bin = cli_bin.ok_or_else(|| {
                 KnowledgeError::CliExecution("gridcraft-cli binary not provided".to_string())
             })?;
-            extract_grid_via_cli(bin, file_path, config)
+            extract_grid_via_cli(bin, file_path, config).await
         }
         DocumentSourceKind::Deck => {
             let bin = cli_bin.ok_or_else(|| {
                 KnowledgeError::CliExecution("deckcraft-cli binary not provided".to_string())
             })?;
-            extract_deck_via_cli(bin, file_path)
+            extract_deck_via_cli(bin, file_path).await
         }
         DocumentSourceKind::Pdf => {
             let bin = cli_bin.ok_or_else(|| {
                 KnowledgeError::CliExecution("pdfcraft-cli binary not provided".to_string())
             })?;
-            extract_pdf_via_cli(bin, file_path, config)
+            extract_pdf_via_cli(bin, file_path, config).await
         }
     }
 }
@@ -912,16 +967,43 @@ fn extract_structured_chunks(
 /// Default timeout for a single Craft CLI extraction command (seconds).
 pub const DEFAULT_CRAFT_CLI_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Executes a Craft CLI command with Windows `CREATE_NO_WINDOW` (`0x0800_0000`),
-/// concurrent stdout/stderr pipe draining (preventing pipe-buffer deadlocks on large outputs),
-/// and a hard wall-clock timeout.
-fn run_cli_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Result<Output> {
+/// Maximum bytes buffered from a single Craft CLI stdout or stderr pipe (32 MiB).
+pub const MAX_CLI_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_pipe_bounded<R: AsyncRead + Unpin>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+        // Keep draining excess bytes without allocating so the child never deadlocks on a full pipe.
+    }
+    Ok(out)
+}
+
+/// Executes a Craft CLI command asynchronously via `tokio::process::Command` with
+/// `.kill_on_drop(true)`, Windows `CREATE_NO_WINDOW` (`0x0800_0000`), bounded 32 MiB
+/// concurrent stdout/stderr pipe draining, and a hard wall-clock timeout.
+async fn run_cli_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -930,52 +1012,47 @@ fn run_cli_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Re
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(KnowledgeError::CliExecution(format!(
-                        "{label} timed out after {}s",
-                        timeout.as_secs()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(15));
+    let wait_fut = async {
+        let stdout_fut = async {
+            match stdout_pipe {
+                Some(p) => read_pipe_bounded(p, MAX_CLI_OUTPUT_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
             }
-        }
+        };
+        let stderr_fut = async {
+            match stderr_pipe {
+                Some(p) => read_pipe_bounded(p, MAX_CLI_OUTPUT_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let (status_res, stdout, stderr) = tokio::join!(child.wait(), stdout_fut, stderr_fut);
+        let status = status_res?;
+        Ok::<Output, std::io::Error>(Output {
+            status,
+            stdout,
+            stderr,
+        })
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    match tokio::time::timeout(timeout, wait_fut).await {
+        Ok(res) => Ok(res?),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(KnowledgeError::CliExecution(format!(
+                "{label} timed out after {}s",
+                timeout.as_secs()
+            )))
+        }
+    }
 }
 
 /// Word (`wordcraft-cli`): `wordcraft-cli inspect <file>` with `WORDCRAFT_REGION=en-US`.
-fn extract_word_via_cli(
+async fn extract_word_via_cli(
     cli_bin: &Path,
     file_path: &Path,
     config: &ChunkerConfig,
@@ -984,7 +1061,8 @@ fn extract_word_via_cli(
     cmd.env("WORDCRAFT_REGION", "en-US")
         .arg("inspect")
         .arg(file_path);
-    let output = run_cli_with_timeout(&mut cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "wordcraft-cli inspect")?;
+    let output =
+        run_cli_with_timeout(&mut cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "wordcraft-cli inspect").await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -997,9 +1075,9 @@ fn extract_word_via_cli(
     chunk_word_inspect_json(&stdout, config)
 }
 
-/// Excel (`gridcraft-cli`): `gridcraft-cli info <file> --json` -> iterate `sheets[]` ->
-/// `gridcraft-cli cat <file> --sheet <NAME> --csv`.
-fn extract_grid_via_cli(
+/// Excel (`gridcraft-cli`): `gridcraft-cli info <file> --json` -> parallel bounded
+/// `gridcraft-cli cat <file> --sheet <NAME> --csv` per visible sheet.
+async fn extract_grid_via_cli(
     cli_bin: &Path,
     file_path: &Path,
     config: &ChunkerConfig,
@@ -1007,7 +1085,8 @@ fn extract_grid_via_cli(
     let mut info_cmd = Command::new(cli_bin);
     info_cmd.arg("info").arg(file_path).arg("--json");
     let info_out =
-        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "gridcraft-cli info")?;
+        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "gridcraft-cli info")
+            .await?;
     if !info_out.status.success() {
         let stderr = String::from_utf8_lossy(&info_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -1017,33 +1096,58 @@ fn extract_grid_via_cli(
         )));
     }
     let info_json = String::from_utf8_lossy(&info_out.stdout);
-    let sheets = parse_grid_info_json(&info_json)?;
+    let visible_sheets: Vec<_> = parse_grid_info_json(&info_json)?
+        .into_iter()
+        .filter(|s| s.visible)
+        .collect();
+
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, sheet) in visible_sheets.into_iter().enumerate() {
+        let bin = cli_bin.to_path_buf();
+        let fp = file_path.to_path_buf();
+        let cfg = config.clone();
+        let sem_clone = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let _permit = sem_clone.acquire_owned().await.ok();
+            let mut cmd = Command::new(&bin);
+            cmd.arg("cat")
+                .arg(&fp)
+                .arg("--sheet")
+                .arg(&sheet.name)
+                .arg("--csv");
+            let cat_out = run_cli_with_timeout(
+                &mut cmd,
+                DEFAULT_CRAFT_CLI_TIMEOUT,
+                &format!("gridcraft-cli cat --sheet {}", sheet.name),
+            )
+            .await?;
+            if !cat_out.status.success() {
+                let stderr = String::from_utf8_lossy(&cat_out.stderr);
+                return Err(KnowledgeError::CliExecution(format!(
+                    "gridcraft-cli cat --sheet {} failed (exit {:?}): {}",
+                    sheet.name,
+                    cat_out.status.code(),
+                    stderr.trim()
+                )));
+            }
+            let csv_text = String::from_utf8_lossy(&cat_out.stdout);
+            let sheet_chunks =
+                chunk_grid_sheet_csv(&sheet.name, &csv_text, sheet.freeze_row, &cfg);
+            Ok::<(usize, Vec<StructuredChunk>), KnowledgeError>((idx, sheet_chunks))
+        });
+    }
+
+    let mut per_sheet: Vec<(usize, Vec<StructuredChunk>)> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        let pair = res
+            .map_err(|e| KnowledgeError::CliExecution(format!("grid sheet task join error: {e}")))??;
+        per_sheet.push(pair);
+    }
+    per_sheet.sort_by_key(|(idx, _)| *idx);
 
     let mut all_chunks: Vec<StructuredChunk> = Vec::new();
-    for sheet in sheets.into_iter().filter(|s| s.visible) {
-        let mut cmd = Command::new(cli_bin);
-        cmd.arg("cat")
-            .arg(file_path)
-            .arg("--sheet")
-            .arg(&sheet.name)
-            .arg("--csv");
-        let cat_out = run_cli_with_timeout(
-            &mut cmd,
-            DEFAULT_CRAFT_CLI_TIMEOUT,
-            &format!("gridcraft-cli cat --sheet {}", sheet.name),
-        )?;
-        if !cat_out.status.success() {
-            let stderr = String::from_utf8_lossy(&cat_out.stderr);
-            return Err(KnowledgeError::CliExecution(format!(
-                "gridcraft-cli cat --sheet {} failed (exit {:?}): {}",
-                sheet.name,
-                cat_out.status.code(),
-                stderr.trim()
-            )));
-        }
-        let csv_text = String::from_utf8_lossy(&cat_out.stdout);
-        let mut sheet_chunks =
-            chunk_grid_sheet_csv(&sheet.name, &csv_text, sheet.freeze_row, config);
+    for (_, mut sheet_chunks) in per_sheet {
         for chunk in &mut sheet_chunks {
             chunk.chunk_index = all_chunks.len();
             all_chunks.push(chunk.clone());
@@ -1056,11 +1160,12 @@ fn extract_grid_via_cli(
 /// PowerPoint (`deckcraft-cli`): `deckcraft-cli info <file>` + temp-file batch
 /// `deckcraft-cli run --in <file> --print --cmd-file <cmds.txt>` with `slide.inspect={"index":i}`.
 /// NEVER uses `convert .md`.
-fn extract_deck_via_cli(cli_bin: &Path, file_path: &Path) -> Result<Vec<StructuredChunk>> {
+async fn extract_deck_via_cli(cli_bin: &Path, file_path: &Path) -> Result<Vec<StructuredChunk>> {
     let mut info_cmd = Command::new(cli_bin);
     info_cmd.arg("info").arg(file_path);
     let info_out =
-        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "deckcraft-cli info")?;
+        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "deckcraft-cli info")
+            .await?;
     if !info_out.status.success() {
         let stderr = String::from_utf8_lossy(&info_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -1093,7 +1198,8 @@ fn extract_deck_via_cli(cli_bin: &Path, file_path: &Path) -> Result<Vec<Structur
         &mut batch_cmd,
         DEFAULT_CRAFT_CLI_TIMEOUT,
         "deckcraft-cli run --cmd-file",
-    )?;
+    )
+    .await?;
     if !batch_out.status.success() {
         let stderr = String::from_utf8_lossy(&batch_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(
@@ -1110,7 +1216,7 @@ fn extract_deck_via_cli(cli_bin: &Path, file_path: &Path) -> Result<Vec<Structur
 /// PDF (`pdfcraft-cli`): `pdfcraft-cli info <file>` + temp-file
 /// `pdfcraft-cli run --script <steps.json> --report` (`doc_open`, `bookmark_list`, `text_extract`),
 /// falling back to `pdfcraft-cli text <file>` split on `\f`.
-fn extract_pdf_via_cli(
+async fn extract_pdf_via_cli(
     cli_bin: &Path,
     file_path: &Path,
     config: &ChunkerConfig,
@@ -1119,7 +1225,7 @@ fn extract_pdf_via_cli(
     let mut info_cmd = Command::new(cli_bin);
     info_cmd.arg("info").arg(file_path);
     let info_out =
-        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "pdfcraft-cli info")?;
+        run_cli_with_timeout(&mut info_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "pdfcraft-cli info").await?;
     let page_count: Option<usize> = if info_out.status.success() {
         let info_str = String::from_utf8_lossy(&info_out.stdout);
         serde_json::from_str::<serde_json::Value>(&info_str)
@@ -1127,7 +1233,10 @@ fn extract_pdf_via_cli(
             .and_then(|v| {
                 v.get("page_count")
                     .or_else(|| v.get("pageCount"))
-                    .or_else(|| v.get("pages").and_then(|p| if p.is_u64() { Some(p) } else { None }))
+                    .or_else(|| {
+                        v.get("pages")
+                            .and_then(|p| if p.is_u64() { Some(p) } else { None })
+                    })
                     .and_then(|n| n.as_u64())
                     .map(|n| n as usize)
                     .or_else(|| v.get("pages").and_then(|p| p.as_array()).map(|a| a.len()))
@@ -1167,7 +1276,8 @@ fn extract_pdf_via_cli(
         &mut script_cmd,
         DEFAULT_CRAFT_CLI_TIMEOUT,
         "pdfcraft-cli run --script",
-    )?;
+    )
+    .await?;
 
     let mut bookmarks = Vec::new();
     if script_out.status.success() {
@@ -1184,7 +1294,7 @@ fn extract_pdf_via_cli(
     let mut text_cmd = Command::new(cli_bin);
     text_cmd.arg("text").arg(file_path);
     let text_out =
-        run_cli_with_timeout(&mut text_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "pdfcraft-cli text")?;
+        run_cli_with_timeout(&mut text_cmd, DEFAULT_CRAFT_CLI_TIMEOUT, "pdfcraft-cli text").await?;
     if !text_out.status.success() {
         let stderr = String::from_utf8_lossy(&text_out.stderr);
         return Err(KnowledgeError::CliExecution(format!(

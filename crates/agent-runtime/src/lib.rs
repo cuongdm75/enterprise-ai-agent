@@ -114,5 +114,6 @@ pub use knowledge_service::{
 pub use runtime::{
     AgentRuntime, AppStatusDto, AppUpdateErrorDto, AppUpdateItemDto, AppUpdateSummaryDto,
     BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto, JobRunGuard,
-    KeychainSecretResolver, PreviewImageDto, SaveBusinessMcpInput, SyncToolsReport,
+    KeychainSecretResolver, PreviewImageDto, RuntimeOpenOptions, SaveBusinessMcpInput,
+    SyncToolsReport,
 };

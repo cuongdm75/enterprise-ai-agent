@@ -7,12 +7,12 @@ use agent_flows::{FlowStore, compile_graph};
 use agent_harness::{CreateJobRequest, Harness};
 use agent_knowledge::KnowledgeStore;
 use agent_llm::ScriptedProvider;
-use agent_mcp::McpSupervisor;
+use agent_mcp::{McpCapabilityCache, McpSupervisor};
 use agent_runtime::{
-    AgentRuntime, KeychainSecretResolver, NoopEventSink, ProviderPurpose, SkillStore,
-    build_gateway, build_provider, default_agent_rules, default_mcp_servers, load_agent_rules,
-    load_config, match_skills_for_prompt, ping_llm, purpose_for_flow, resolve_data_dir,
-    resolve_mock_craft_mcp, save_config,
+    AgentRuntime, KeychainSecretResolver, NoopEventSink, ProviderPurpose, RuntimeOpenOptions,
+    SkillStore, build_gateway, build_provider, default_agent_rules, default_mcp_servers,
+    load_agent_rules, load_config, match_skills_for_prompt, ping_llm, purpose_for_flow,
+    resolve_data_dir, resolve_mock_craft_mcp, save_config,
 };
 use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, Role, StartSwarmInput};
@@ -89,6 +89,8 @@ enum Commands {
         dir: PathBuf,
         #[arg(long, value_enum, default_value = "scripted")]
         llm: LlmMode,
+        #[arg(long, default_value_t = 1, help = "Maximum concurrent eval cases")]
+        jobs: usize,
     },
     /// Manage Craft Apps in user-space
     Apps {
@@ -363,7 +365,7 @@ async fn main() -> Result<()> {
         } => cmd_approve(&paths, &job_id, note, flow.as_deref(), llm).await,
         Commands::Reject { job_id, note } => cmd_reject(&paths, &job_id, note),
         Commands::Rollback { job_id } => cmd_rollback(&paths, &job_id),
-        Commands::Eval { dir, llm } => cmd_eval(&paths, &dir, llm).await,
+        Commands::Eval { dir, llm, jobs } => cmd_eval(&paths, &dir, llm, jobs).await,
         Commands::Apps { sub } => match sub {
             AppsCmd::List => cmd_apps_list(&paths).await,
             AppsCmd::Install { manifest, app } => {
@@ -618,11 +620,17 @@ async fn cmd_run(
         purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
         Some(llm_mode.as_str()),
     )?;
-    let mcp = Arc::new(McpSupervisor::new(
-        cfg.mcp.servers.clone(),
-        Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
-        cfg.harness.max_active_tools,
+    let cap_cache = Arc::new(McpCapabilityCache::load_or_new(
+        paths.root.join("cache").join("mcp_capabilities.json"),
     ));
+    let mcp = Arc::new(
+        McpSupervisor::new(
+            cfg.mcp.servers.clone(),
+            Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+            cfg.harness.max_active_tools,
+        )
+        .with_capability_cache(cap_cache),
+    );
 
     let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
     let skills = SkillStore::new(paths.skills_dir.clone())
@@ -667,7 +675,14 @@ async fn cmd_run(
 }
 
 async fn cmd_mail_check(paths: &DataPaths, llm_mode: LlmMode) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: true,
+            open_knowledge: true,
+        },
+    )?;
     let job_ids = rt.check_inbox_with_llm(Some(llm_mode.as_str())).await?;
     if job_ids.is_empty() {
         println!("No new mail messages.");
@@ -812,11 +827,17 @@ async fn cmd_approve(
     };
 
     let llm = build_provider(&cfg, ProviderPurpose::ResumeFinish, Some(llm_mode.as_str()))?;
-    let mcp = Arc::new(McpSupervisor::new(
-        cfg.mcp.servers.clone(),
-        Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
-        cfg.harness.max_active_tools,
+    let cap_cache = Arc::new(McpCapabilityCache::load_or_new(
+        paths.root.join("cache").join("mcp_capabilities.json"),
     ));
+    let mcp = Arc::new(
+        McpSupervisor::new(
+            cfg.mcp.servers.clone(),
+            Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+            cfg.harness.max_active_tools,
+        )
+        .with_capability_cache(cap_cache),
+    );
 
     let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
     let job_snapshot = storage.get_job(job_id)?;
@@ -844,11 +865,17 @@ fn cmd_reject(paths: &DataPaths, job_id: &str, note: Option<String>) -> Result<(
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
     let llm = Arc::new(ScriptedProvider::new(Vec::new()));
-    let mcp = Arc::new(McpSupervisor::new(
-        cfg.mcp.servers.clone(),
-        Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
-        cfg.harness.max_active_tools,
+    let cap_cache = Arc::new(McpCapabilityCache::load_or_new(
+        paths.root.join("cache").join("mcp_capabilities.json"),
     ));
+    let mcp = Arc::new(
+        McpSupervisor::new(
+            cfg.mcp.servers.clone(),
+            Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+            cfg.harness.max_active_tools,
+        )
+        .with_capability_cache(cap_cache),
+    );
     let harness = Harness::new(storage, kb, mcp, llm, paths.clone(), &cfg);
     let res = harness.reject_job(job_id, note)?;
     println!("Job {} -> {}", res.id, res.status.as_str());
@@ -860,11 +887,17 @@ fn cmd_rollback(paths: &DataPaths, job_id: &str) -> Result<()> {
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
     let llm = Arc::new(ScriptedProvider::new(Vec::new()));
-    let mcp = Arc::new(McpSupervisor::new(
-        cfg.mcp.servers.clone(),
-        Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
-        cfg.harness.max_active_tools,
+    let cap_cache = Arc::new(McpCapabilityCache::load_or_new(
+        paths.root.join("cache").join("mcp_capabilities.json"),
     ));
+    let mcp = Arc::new(
+        McpSupervisor::new(
+            cfg.mcp.servers.clone(),
+            Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+            cfg.harness.max_active_tools,
+        )
+        .with_capability_cache(cap_cache),
+    );
     let harness = Harness::new(storage, kb, mcp, llm, paths.clone(), &cfg);
     let restored = harness.rollback_job(job_id)?;
     println!(
@@ -874,8 +907,8 @@ fn cmd_rollback(paths: &DataPaths, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Result<()> {
-    let base_cfg = load_config(base_paths)?;
+async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode, jobs: usize) -> Result<()> {
+    let base_cfg = Arc::new(load_config(base_paths)?);
     let mut cases = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -892,131 +925,149 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
         bail!("no .toml eval cases found in {}", dir.display());
     }
 
-    let mut passed = 0usize;
     let total = cases.len();
-    for c in &cases {
-        let tmp = tempfile::TempDir::new()?;
-        let paths = DataPaths::from_root(tmp.path().join("data"));
-        paths.ensure_dirs()?;
-        let ws = tmp.path().join("ws");
-        fs::create_dir_all(&ws)?;
-        let ws_canon = normalize_absolute_path(&ws)?;
-        let flow_path = Path::new(&c.flow);
-        let flow: FlowDefinition = toml::from_str(&fs::read_to_string(flow_path)?)?;
+    let max_jobs = jobs.max(1);
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_jobs));
+    let mut join_set = tokio::task::JoinSet::new();
 
-        let input_name = match flow.id.as_str() {
-            "cad-qto" => "input.dwg.txt",
-            "media-brief-review" => "input.md",
-            _ => "input.pdf.txt",
-        };
-        let input_file = tmp.path().join(input_name);
-        fs::write(&input_file, &c.input_content)?;
-        let input_canon = normalize_absolute_path(&input_file)?;
+    for (idx, c) in cases.into_iter().enumerate() {
+        let base_cfg = Arc::clone(&base_cfg);
+        let sem = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|e| anyhow::anyhow!("eval semaphore closed: {e}"))?;
+            let tmp = tempfile::TempDir::new()?;
+            let paths = DataPaths::from_root(tmp.path().join("data"));
+            paths.ensure_dirs()?;
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws)?;
+            let ws_canon = normalize_absolute_path(&ws)?;
+            let flow_path = Path::new(&c.flow);
+            let flow: FlowDefinition = toml::from_str(&fs::read_to_string(flow_path)?)?;
 
-        let mut cfg = base_cfg.clone();
-        if matches!(llm_mode, LlmMode::Scripted) {
-            cfg.mcp.servers.clear();
-        } else {
-            cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
-        }
-        let mock_cmd = resolve_mock_craft_mcp();
-        for s in &flow.servers {
-            if s != "board" && !cfg.mcp.servers.contains_key(s) {
-                cfg.mcp.servers.insert(
-                    s.clone(),
-                    agent_types::McpServerConfig::stdio(
-                        mock_cmd.clone(),
-                        vec!["--app".to_string(), s.clone()],
-                    ),
-                );
+            let input_name = match flow.id.as_str() {
+                "cad-qto" => "input.dwg.txt",
+                "media-brief-review" => "input.md",
+                _ => "input.pdf.txt",
+            };
+            let input_file = tmp.path().join(input_name);
+            fs::write(&input_file, &c.input_content)?;
+            let input_canon = normalize_absolute_path(&input_file)?;
+
+            let mut cfg = (*base_cfg).clone();
+            if matches!(llm_mode, LlmMode::Scripted) {
+                cfg.mcp.servers.clear();
+            } else {
+                cfg.mcp.servers = default_mcp_servers(&paths.apps_dir);
             }
-        }
-        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
-        let kb = KnowledgeStore::new(storage.clone())?;
-        let kb_dir = if Path::new("samples/kb").exists() {
-            PathBuf::from("samples/kb")
-        } else {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("samples")
-                .join("kb")
-        };
-        if kb_dir.exists() {
-            let _ = kb.index_dir(&kb_dir)?;
-        }
+            let mock_cmd = resolve_mock_craft_mcp();
+            for s in &flow.servers {
+                if s != "board" && !cfg.mcp.servers.contains_key(s) {
+                    cfg.mcp.servers.insert(
+                        s.clone(),
+                        agent_types::McpServerConfig::stdio(
+                            mock_cmd.clone(),
+                            vec!["--app".to_string(), s.clone()],
+                        ),
+                    );
+                }
+            }
+            let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
+            let kb = KnowledgeStore::new(storage.clone())?;
+            let kb_dir = if Path::new("samples/kb").exists() {
+                PathBuf::from("samples/kb")
+            } else {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("samples")
+                    .join("kb")
+            };
+            if kb_dir.exists() {
+                let _ = kb.index_dir(&kb_dir)?;
+            }
 
-        let mcp = Arc::new(McpSupervisor::new(
-            cfg.mcp.servers.clone(),
-            Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
-            cfg.harness.max_active_tools,
-        ));
-        let ws_str = ws_canon.to_string_lossy().to_string();
-        let input_str = input_canon.to_string_lossy().to_string();
-        let user_prompt = format!(
-            "Eval case {}: Execute flow `{}` on input file `{}` and save outputs inside workspace `{}`.",
-            c.id,
-            flow.name,
-            input_canon.display(),
-            ws_canon.display()
-        );
-        let llm = build_provider(
-            &cfg,
-            purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
-            Some(llm_mode.as_str()),
-        )?;
-        let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
-        let skills = SkillStore::new(paths.skills_dir.clone())
-            .list_skills()
-            .map(|all| match_skills_for_prompt(&user_prompt, &all, &[], 3))
-            .unwrap_or_default();
-        let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths, &cfg)
-            .with_user_rules(rules)
-            .with_active_skills(skills);
-        let job = harness.create_job(CreateJobRequest {
-            title: c.name.clone(),
-            source: "eval".to_string(),
-            flow: Some(flow.clone()),
-            workspace: ws_canon.to_string_lossy().to_string(),
-            input_path: Some(input_canon.to_string_lossy().to_string()),
-            tainted: false,
-            servers: flow.servers.clone(),
-            user_prompt: format!(
+            let mcp = Arc::new(McpSupervisor::new(
+                cfg.mcp.servers.clone(),
+                Duration::from_secs(cfg.harness.mcp_call_timeout_secs),
+                cfg.harness.max_active_tools,
+            ));
+            let ws_str = ws_canon.to_string_lossy().to_string();
+            let input_str = input_canon.to_string_lossy().to_string();
+            let user_prompt = format!(
                 "Eval case {}: Execute flow `{}` on input file `{}` and save outputs inside workspace `{}`.",
                 c.id,
                 flow.name,
                 input_canon.display(),
                 ws_canon.display()
-            ),
-        })?;
-        let res = harness.run_job(&job.id, Some(&flow)).await?;
-        mcp.shutdown_all().await;
+            );
+            let llm = build_provider(
+                &cfg,
+                purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
+                Some(llm_mode.as_str()),
+            )?;
+            let rules = load_agent_rules(&paths.root).unwrap_or_else(|_| default_agent_rules());
+            let skills = SkillStore::new(paths.skills_dir.clone())
+                .list_skills()
+                .map(|all| match_skills_for_prompt(&user_prompt, &all, &[], 3))
+                .unwrap_or_default();
+            let harness = Harness::new(storage, kb, Arc::clone(&mcp), llm, paths, &cfg)
+                .with_user_rules(rules)
+                .with_active_skills(skills);
+            let job = harness.create_job(CreateJobRequest {
+                title: c.name.clone(),
+                source: "eval".to_string(),
+                flow: Some(flow.clone()),
+                workspace: ws_canon.to_string_lossy().to_string(),
+                input_path: Some(input_canon.to_string_lossy().to_string()),
+                tainted: false,
+                servers: flow.servers.clone(),
+                user_prompt,
+            })?;
+            let res = harness.run_job(&job.id, Some(&flow)).await?;
+            mcp.shutdown_all().await;
 
-        let mut ok = res.status == JobStatus::Completed;
-        let mut combined = String::new();
-        for f in &c.expected_files {
-            let fp = ws_canon.join(f);
-            if !fp.exists() {
-                ok = false;
-            } else if let Ok(txt) = fs::read_to_string(&fp) {
-                combined.push_str(&txt);
+            let mut ok = res.status == JobStatus::Completed;
+            let mut combined = String::new();
+            for f in &c.expected_files {
+                let fp = ws_canon.join(f);
+                if !fp.exists() {
+                    ok = false;
+                } else if let Ok(txt) = fs::read_to_string(&fp) {
+                    combined.push_str(&txt);
+                }
             }
-        }
-        for sub in &c.expected_substrings {
-            if !combined.contains(sub) {
-                ok = false;
+            for sub in &c.expected_substrings {
+                if !combined.contains(sub) {
+                    ok = false;
+                }
             }
-        }
-        if ok {
-            passed += 1;
-            println!("[PASS] {} - {}", c.id, c.name);
-        } else {
-            println!(
-                "[FAIL] {} - {} (status={})",
+            Ok::<(usize, String, String, bool, String), anyhow::Error>((
+                idx,
                 c.id,
                 c.name,
-                res.status.as_str()
-            );
+                ok,
+                res.status.as_str().to_string(),
+            ))
+        });
+    }
+
+    let mut results = Vec::with_capacity(total);
+    while let Some(joined) = join_set.join_next().await {
+        let item = joined.map_err(|e| anyhow::anyhow!("eval task join error: {e}"))??;
+        results.push(item);
+    }
+    results.sort_by_key(|(idx, _, _, _, _)| *idx);
+
+    let mut passed = 0usize;
+    for (_, id, name, ok, status_str) in results {
+        if ok {
+            passed += 1;
+            println!("[PASS] {id} - {name}");
+        } else {
+            println!("[FAIL] {id} - {name} (status={status_str})");
         }
     }
 
@@ -1028,7 +1079,10 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode) -> Resu
 }
 
 async fn cmd_apps_list(paths: &DataPaths) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let apps = rt.list_apps().await?;
     println!(
         "{:<16} | {:<16} | {:<12} | {:<10} | {:<10} | Source",
@@ -1056,7 +1110,10 @@ async fn cmd_apps_list(paths: &DataPaths) -> Result<()> {
 }
 
 async fn cmd_apps_install(paths: &DataPaths, manifest: Option<&str>, app: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let dto = rt.install_app(app, manifest).await?;
     let ver = dto.version.as_deref().unwrap_or("-");
     let src = dto.release_source.as_deref().unwrap_or(&dto.source);
@@ -1075,7 +1132,10 @@ async fn cmd_apps_install(paths: &DataPaths, manifest: Option<&str>, app: &str) 
 }
 
 async fn cmd_apps_check_updates(paths: &DataPaths) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let summary = rt.check_app_updates().await?;
     println!(
         "Checked {} apps at {} (up-to-date={}, available={}, failed={})",
@@ -1103,7 +1163,10 @@ async fn cmd_apps_check_updates(paths: &DataPaths) -> Result<()> {
 }
 
 async fn cmd_apps_update(paths: &DataPaths, app: Option<&str>) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     if let Some(app_name) = app {
         let dto = rt.update_app(app_name).await?;
         let ver = dto.version.as_deref().unwrap_or("-");
@@ -1159,7 +1222,14 @@ async fn cmd_apps_install_role(paths: &DataPaths, raw_roles: &[String]) -> Resul
         }
     }
 
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: false,
+            open_knowledge: true,
+        },
+    )?;
     let apps = rt.install_role_apps(&parsed_roles).await?;
     let chunks = rt.seed_role_knowledge(&parsed_roles)?;
 
@@ -1217,7 +1287,14 @@ async fn cmd_flows_run(
     prompt: Option<&str>,
     llm_mode: LlmMode,
 ) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: true,
+            open_knowledge: true,
+        },
+    )?;
     let job_id = rt.start_custom_flow(flow_id, input, prompt, Some(llm_mode.as_str()))?;
     let res = rt.run(&job_id).await?;
     rt.mcp_arc().shutdown_all().await;
@@ -1236,7 +1313,14 @@ async fn cmd_chat(
     input: Option<&Path>,
     llm_mode: LlmMode,
 ) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: true,
+            open_knowledge: true,
+        },
+    )?;
     let job_id = rt.chat_send(prompt, None, input, Some(llm_mode.as_str()))?;
     let res = rt.run(&job_id).await?;
     rt.mcp_arc().shutdown_all().await;
@@ -1303,7 +1387,10 @@ async fn cmd_sync_tools(
     overrides: Option<&Path>,
     output: Option<&Path>,
 ) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let filter = if servers.is_empty() {
         None
     } else {
@@ -1631,14 +1718,24 @@ fn load_optional_subtool_index(paths: &DataPaths) -> Option<Arc<RwLock<mcp_route
 }
 
 fn cmd_pause(paths: &DataPaths, job_id: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let job = rt.pause(job_id)?;
     println!("Job {} -> {}", job.id, job.status.as_str());
     Ok(())
 }
 
 async fn cmd_resume(paths: &DataPaths, job_id: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: true,
+            open_knowledge: true,
+        },
+    )?;
     let job = rt.resume(job_id).await?;
     rt.mcp_arc().shutdown_all().await;
     println!("Job {} -> {}", job.id, job.status.as_str());
@@ -1646,14 +1743,20 @@ async fn cmd_resume(paths: &DataPaths, job_id: &str) -> Result<()> {
 }
 
 fn cmd_cancel(paths: &DataPaths, job_id: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let job = rt.cancel(job_id)?;
     println!("Job {} -> {}", job.id, job.status.as_str());
     Ok(())
 }
 
 fn cmd_skills_list(paths: &DataPaths) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let skills = rt.list_skills()?;
     if skills.is_empty() {
         println!("No skills found.");
@@ -1671,7 +1774,10 @@ fn cmd_skills_list(paths: &DataPaths) -> Result<()> {
 }
 
 fn cmd_skills_show(paths: &DataPaths, id: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let s = rt.get_skill(id)?;
     println!("ID:          {}", s.id);
     println!("Name:        {}", s.frontmatter.name);
@@ -1687,7 +1793,10 @@ fn cmd_skills_show(paths: &DataPaths, id: &str) -> Result<()> {
 }
 
 fn cmd_skills_add(paths: &DataPaths, file: &Path) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let doc = rt.import_skill_file(file)?;
     println!(
         "Imported skill `{}` (v{}) -> {}",
@@ -1697,7 +1806,10 @@ fn cmd_skills_add(paths: &DataPaths, file: &Path) -> Result<()> {
 }
 
 fn cmd_skills_delete(paths: &DataPaths, id: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     rt.delete_skill(id)?;
     println!("Deleted skill `{id}`.");
     Ok(())
@@ -1712,7 +1824,14 @@ async fn cmd_swarm_run(
     auto_apply_skills: bool,
     llm_mode: LlmMode,
 ) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: true,
+            open_knowledge: true,
+        },
+    )?;
     let (run, orchestrator) = rt.create_swarm_run(
         StartSwarmInput {
             prompt,
@@ -1775,7 +1894,10 @@ async fn cmd_swarm_run(
 }
 
 fn cmd_swarm_list(paths: &DataPaths) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let runs = rt.list_swarm_runs()?;
     if runs.is_empty() {
         println!("No swarm runs found.");
@@ -1801,7 +1923,10 @@ fn cmd_swarm_list(paths: &DataPaths) -> Result<()> {
 }
 
 fn cmd_swarm_show(paths: &DataPaths, swarm_id: &str) -> Result<()> {
-    let rt = AgentRuntime::open(Some(paths.root.clone()))?;
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
     let d = rt.get_swarm_detail(swarm_id)?;
     println!("Swarm ID:        {}", d.run.id);
     println!("Job ID:          {}", d.run.job_id);

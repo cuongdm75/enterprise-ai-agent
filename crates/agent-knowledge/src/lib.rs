@@ -2,6 +2,7 @@ pub mod chunker;
 pub mod documents_rag;
 pub mod hybrid_search;
 pub mod ingestor;
+pub mod ooxml_fast;
 #[cfg(test)]
 mod phase23_tests;
 pub mod storage_manager;
@@ -21,6 +22,7 @@ pub use ingestor::{
     ActiveCliLookup, CraftDocumentIngestor, DocumentSourceKind, DrainReport, IngestOutcome,
     StaticCliLookup, StorageCliLookup,
 };
+pub use ooxml_fast::{is_ooxml_fast_path_eligible, try_extract_ooxml_chunks};
 pub use storage_manager::{
     BackupMode, BackupReport, BundleManifest, ConflictPolicy, ExportReport, ExportScope,
     KnowledgeStorageManager, MergeReport, RestoreReport,

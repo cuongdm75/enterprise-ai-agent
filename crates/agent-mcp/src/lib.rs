@@ -2288,8 +2288,14 @@ impl McpSupervisor {
     pub async fn shutdown_all(&self) {
         self.pending_crash_respawn.lock().await.clear();
         let names: Vec<String> = self.clients.lock().await.keys().cloned().collect();
-        for name in names {
-            self.drop_client(&name).await;
+        if !names.is_empty() {
+            stream::iter(names)
+                .map(|name| async move {
+                    self.drop_client(&name).await;
+                })
+                .buffer_unordered(MCP_CONCURRENT_PROBES)
+                .collect::<Vec<()>>()
+                .await;
         }
     }
 }

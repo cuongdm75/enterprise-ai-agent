@@ -386,36 +386,81 @@ impl Drop for AgentRuntime {
     }
 }
 
+/// Options controlling eager vs lazy subsystem initialization in [`AgentRuntime::open_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeOpenOptions {
+    /// Whether to spawn background MCP capability warmup immediately after opening.
+    pub background_warmup: bool,
+    /// Whether to eagerly load/seed `tools_index.bin` and `subtools_index.bin` on startup.
+    pub load_tool_indices: bool,
+    /// Whether to eagerly open `eaa_knowledge.db` on disk (when `false`, uses a lightweight
+    /// in-memory `KnowledgeStore` to avoid SQLite I/O & legacy migration for admin CLI commands).
+    pub open_knowledge: bool,
+}
+
+impl Default for RuntimeOpenOptions {
+    fn default() -> Self {
+        Self {
+            background_warmup: true,
+            load_tool_indices: true,
+            open_knowledge: true,
+        }
+    }
+}
+
+impl RuntimeOpenOptions {
+    /// Lightweight preset for short-lived `eaa` CLI admin commands (`apps`, `sync-tools`, etc.).
+    pub fn cli_fast() -> Self {
+        Self {
+            background_warmup: false,
+            load_tool_indices: false,
+            open_knowledge: false,
+        }
+    }
+}
+
 impl AgentRuntime {
     pub fn open(data_dir_override: Option<PathBuf>) -> Result<Arc<Self>> {
+        Self::open_with_options(data_dir_override, RuntimeOpenOptions::default())
+    }
+
+    pub fn open_with_options(
+        data_dir_override: Option<PathBuf>,
+        opts: RuntimeOpenOptions,
+    ) -> Result<Arc<Self>> {
         let root = resolve_data_dir(data_dir_override)?;
         let paths = DataPaths::from_root(root);
         paths.ensure_dirs()?;
 
         let cfg = load_config(&paths)?;
         let storage = Storage::open(&paths.system_db_path, &paths.snapshots_dir)?;
-        let knowledge_store = KnowledgeStore::open(&paths.knowledge_db_path)?;
-        let legacy_state_db = paths.legacy_state_db_path();
-        if legacy_state_db.is_file() {
-            match knowledge_store.migrate_from_legacy_state_db(&legacy_state_db) {
-                Ok(report) if report.migrated_docs > 0 || report.migrated_chunks > 0 => {
-                    tracing::info!(
-                        migrated_docs = report.migrated_docs,
-                        migrated_chunks = report.migrated_chunks,
-                        skipped_existing_docs = report.skipped_existing_docs,
-                        "migrated legacy knowledge chunks from state.db into eaa_knowledge.db"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        legacy_path = %legacy_state_db.display(),
-                        "legacy state.db knowledge migration failed; continuing with eaa_knowledge.db"
-                    );
+        let knowledge_store = if opts.open_knowledge {
+            let ks = KnowledgeStore::open(&paths.knowledge_db_path)?;
+            let legacy_state_db = paths.legacy_state_db_path();
+            if legacy_state_db.is_file() {
+                match ks.migrate_from_legacy_state_db(&legacy_state_db) {
+                    Ok(report) if report.migrated_docs > 0 || report.migrated_chunks > 0 => {
+                        tracing::info!(
+                            migrated_docs = report.migrated_docs,
+                            migrated_chunks = report.migrated_chunks,
+                            skipped_existing_docs = report.skipped_existing_docs,
+                            "migrated legacy knowledge chunks from state.db into eaa_knowledge.db"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            legacy_path = %legacy_state_db.display(),
+                            "legacy state.db knowledge migration failed; continuing with eaa_knowledge.db"
+                        );
+                    }
                 }
             }
-        }
+            ks
+        } else {
+            KnowledgeStore::open_in_memory()?
+        };
         let knowledge_store = Arc::new(knowledge_store);
         let hybrid_search = Arc::new(knowledge_store.hybrid_search_engine());
         let cli_lookup = Arc::new(StorageCliLookup::new(storage.clone()));
@@ -459,13 +504,27 @@ impl AgentRuntime {
         let embedder = default_embedder();
         let has_persisted_config =
             paths.config_path.is_file() || paths.apps_dir.join("installed.json").is_file();
-        let initial_registry = load_or_seed_tool_registry(
-            &paths.tools_index_path,
-            &paths.tool_overrides_path(),
-            &cfg.mcp.servers,
-            has_persisted_config,
-            embedder.as_ref(),
-        )?;
+        let (initial_registry, initial_subtool_index) = if opts.load_tool_indices {
+            let reg = load_or_seed_tool_registry(
+                &paths.tools_index_path,
+                &paths.tool_overrides_path(),
+                &cfg.mcp.servers,
+                has_persisted_config,
+                embedder.as_ref(),
+            )?;
+            let sub = load_or_seed_subtool_index(
+                &paths.subtools_index_path(),
+                &paths.subtools_dir(),
+                &cfg.mcp.servers,
+                has_persisted_config,
+            )?;
+            (reg, sub)
+        } else {
+            (
+                ToolRegistry::build_from_tools(Vec::new(), embedder.as_ref())?,
+                SubtoolIndex::default(),
+            )
+        };
         let initial_reg_arc = Arc::new(initial_registry.clone());
         let initial_retriever = if initial_reg_arc.is_empty() {
             None
@@ -478,12 +537,6 @@ impl AgentRuntime {
         let tool_registry = Arc::new(RwLock::new(initial_registry));
         let tool_registry_arc = Arc::new(RwLock::new(initial_reg_arc));
         let cached_retriever = Arc::new(RwLock::new(initial_retriever));
-        let initial_subtool_index = load_or_seed_subtool_index(
-            &paths.subtools_index_path(),
-            &paths.subtools_dir(),
-            &cfg.mcp.servers,
-            has_persisted_config,
-        )?;
         let subtool_index_arc = Arc::new(RwLock::new(Arc::new(initial_subtool_index.clone())));
         let subtool_index = Arc::new(RwLock::new(initial_subtool_index));
         let idle_secs = cfg.harness.mcp_idle_shutdown_secs;
@@ -567,7 +620,9 @@ impl AgentRuntime {
             fallback_callback,
         });
         rt.start_idle_reaper_for(&rt.mcp_arc(), idle_secs);
-        rt.spawn_startup_capability_warmup();
+        if opts.background_warmup {
+            rt.spawn_startup_capability_warmup();
+        }
         Ok(rt)
     }
 
@@ -2658,6 +2713,7 @@ impl AgentRuntime {
             .with_shared_subtool_index(Arc::clone(&self.subtool_index_arc))
             .with_shared_retriever(Arc::clone(&self.cached_retriever))
             .with_embedder(Arc::clone(&self.embedder))
+            .with_file_lock_handoff(Arc::clone(&self.file_lock_handoff))
             .with_research_executor(Some(
                 Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>
             )),
@@ -9368,6 +9424,36 @@ done
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new(r"D:\EAA\report.docx")),
             PathBuf::from(r"D:\EAA\report.docx")
+        );
+    }
+
+    #[test]
+    fn open_with_options_cli_fast_skips_indices_knowledge_db_and_warmup() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open_with_options(
+            Some(tmp.path().to_path_buf()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .expect("open cli_fast");
+
+        assert!(
+            rt.tool_registry().read().expect("lock").is_empty(),
+            "load_tool_indices=false should leave ToolRegistry empty"
+        );
+        assert!(
+            rt.subtool_index().read().expect("lock").is_empty(),
+            "load_tool_indices=false should leave SubtoolIndex empty"
+        );
+        assert!(
+            !rt.paths().knowledge_db_path.exists(),
+            "open_knowledge=false should not create eaa_knowledge.db on disk"
+        );
+        assert!(
+            rt.startup_warmup_abort
+                .lock()
+                .expect("lock")
+                .is_none(),
+            "background_warmup=false should not spawn startup warmup task"
         );
     }
 }

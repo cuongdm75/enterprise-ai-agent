@@ -12,6 +12,7 @@ use agent_storage::{InstalledApp, InstalledAppStatus, Storage};
 use agent_types::DataPaths;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use futures::stream::StreamExt;
 use mcp_router::{AppDomain, SemanticRoutingCache, ToolOverrides, domain_scope_for_server};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -279,14 +280,28 @@ impl AppDiscoveryWatcher {
         let mut newly_active_apps: Vec<String> = Vec::new();
 
         // 1. Reconcile discovered binaries (new / updated / unchanged).
-        for (app_name, (desc, bin_path)) in &discovered {
-            let version_hash = self
-                .compute_version_hash(bin_path)
-                .await
-                .unwrap_or_else(|_| fallback_metadata_hash(bin_path));
+        // Probe `--version` hashes concurrently across discovered binaries (bounded to 6).
+        let probe_flag = self.config.probe_version_flag;
+        let probe_inputs: Vec<(String, CraftAppDescriptor, PathBuf)> = discovered
+            .iter()
+            .map(|(app_name, (desc, bin_path))| (app_name.clone(), **desc, bin_path.clone()))
+            .collect();
+        let probed: Vec<(String, CraftAppDescriptor, PathBuf, String)> =
+            futures::stream::iter(probe_inputs)
+                .map(|(app_name, desc, bin_path)| async move {
+                    let version_hash = compute_binary_version_hash(&bin_path, probe_flag)
+                        .await
+                        .unwrap_or_else(|_| fallback_metadata_hash(&bin_path));
+                    (app_name, desc, bin_path, version_hash)
+                })
+                .buffer_unordered(6)
+                .collect()
+                .await;
+
+        for (app_name, desc, bin_path, version_hash) in probed {
             let cli_path_str = bin_path.to_string_lossy().to_string();
 
-            match existing_map.get(app_name) {
+            match existing_map.get(&app_name) {
                 Some(prev)
                     if prev.status == InstalledAppStatus::Active
                         && prev.version_hash == version_hash
