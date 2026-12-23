@@ -40,22 +40,27 @@ pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
 
     if active.contains("word") {
         push_unique("doc__markdown_to_docx");
+        push_unique("doc__docx_patch");
         push_unique("doc__ooxml_validate");
         push_unique("doc__ooxml_read_part");
     }
     if active.contains("grid") {
         push_unique("doc__spec_to_xlsx");
+        push_unique("doc__xlsx_patch");
         push_unique("doc__xlsx_audit");
         push_unique("doc__ooxml_validate");
         push_unique("doc__ooxml_read_part");
     }
     if active.contains("deck") {
         push_unique("doc__outline_to_pptx");
+        push_unique("doc__pptx_patch");
         push_unique("doc__pptx_inventory");
         push_unique("doc__ooxml_validate");
         push_unique("doc__ooxml_read_part");
     }
     if active.contains("pdf") {
+        push_unique("doc__pdf_extract");
+        push_unique("doc__pdf_transform");
         push_unique("doc__pdf_check_bboxes");
     }
 
@@ -82,12 +87,17 @@ pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     [
         "doc__extract_text",
         "doc__markdown_to_docx",
+        "doc__docx_patch",
         "doc__outline_to_pptx",
+        "doc__pptx_patch",
         "doc__ooxml_validate",
         "doc__ooxml_read_part",
         "doc__spec_to_xlsx",
+        "doc__xlsx_patch",
         "doc__xlsx_audit",
         "doc__pptx_inventory",
+        "doc__pdf_extract",
+        "doc__pdf_transform",
         "doc__pdf_check_bboxes",
     ]
     .into_iter()
@@ -124,6 +134,7 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
         },
         // --- BEGIN DOCX BUILDER SPEC ---
         "doc__markdown_to_docx" => crate::md_to_docx::markdown_to_docx_tool_spec(),
+        "doc__docx_patch" => crate::md_to_docx::docx_patch_tool_spec(),
         // --- END DOCX BUILDER SPEC ---
         "doc__ooxml_validate" => ToolSpec {
             name: "doc__ooxml_validate".to_string(),
@@ -172,6 +183,7 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
             }),
         },
         "doc__spec_to_xlsx" => crate::xlsx_builder::spec_to_xlsx_tool_spec(),
+        "doc__xlsx_patch" => crate::xlsx_builder::xlsx_patch_tool_spec(),
         "doc__xlsx_audit" => ToolSpec {
             name: "doc__xlsx_audit".to_string(),
             description: "Audit an Excel workbook (.xlsx/.xlsm) for formula error cells (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!), uncached formulas, empty worksheets, numbers stored as text, unresolved placeholders, unportable spill functions (XLOOKUP/XMATCH/SORT/FILTER/UNIQUE/SEQUENCE), and external workbook links.".to_string(),
@@ -238,6 +250,95 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
                 }
             }),
         },
+        "doc__pptx_patch" => crate::pptx_builder::pptx_patch_tool_spec(),
+        "doc__pdf_extract" => ToolSpec {
+            name: "doc__pdf_extract".to_string(),
+            description: "Atomic PDF text extraction fast-path: extracts embedded PDF text layer via `pdfcraft-cli`; if the PDF is scanned/empty (<40 non-whitespace chars), automatically runs 1x `ocr_recognize` + `text_extract` + `doc_close` instead of looping `render_preview`. Returns structured text with `ocr_used` flag.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the `.pdf` file inside `<workspace>`"
+                    },
+                    "pages": {
+                        "type": "string",
+                        "description": "Optional page range (e.g. \"1-5\" or \"1,3,5\")"
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional OCR language code (default: \"en\")"
+                    },
+                    "force_ocr": {
+                        "type": "boolean",
+                        "description": "Force 1x OCR even when embedded text exists (default: false)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Character offset for paginating large extracted text (default: 0)"
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 120000,
+                        "description": "Maximum characters to return (default: 24000)"
+                    }
+                },
+                "required": ["path"]
+            }),
+        },
+        "doc__pdf_transform" => ToolSpec {
+            name: "doc__pdf_transform".to_string(),
+            description: "Stateless path-based PDF pipeline: `combine` multiple PDFs, `split` pages, `render_pages` (hard-capped <=4 pages to prevent render loops), or atomic 2-step `pdf_to_dwg` chaining `pdfcraft-cli export-dxf` -> `cadcraft-cli convert` with automatic temp DXF cleanup and output verification.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["combine", "split", "render_pages", "pdf_to_dwg"],
+                        "description": "PDF transformation operation to execute"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Source `.pdf` path (for `split`, `render_pages`, `pdf_to_dwg`)"
+                    },
+                    "inputs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered list of input `.pdf` paths (for `combine`)"
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination file path inside `<workspace>` (for `combine`, `pdf_to_dwg`, or `split` with `pages`)"
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "Destination directory inside `<workspace>` (for `split` or `render_pages`)"
+                    },
+                    "pages": {
+                        "description": "Page selection: array of 1-based page numbers (<=4 for `render_pages`) or range string like \"1-3\" (for `split`/`pdf_to_dwg`)"
+                    },
+                    "every": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Split every N pages (for `split`)"
+                    },
+                    "dpi": {
+                        "type": "integer",
+                        "minimum": 72,
+                        "maximum": 600,
+                        "description": "Render DPI for `render_pages` (default: 150)"
+                    },
+                    "units": {
+                        "type": "string",
+                        "enum": ["mm", "in"],
+                        "description": "DXF/DWG units for `pdf_to_dwg` (default: \"mm\")"
+                    }
+                },
+                "required": ["operation"]
+            }),
+        },
         "doc__pptx_inventory" => ToolSpec {
             name: "doc__pptx_inventory".to_string(),
             description: "Extract ordered slide inventory and semantic QA audit from a .pptx/.potx deck: slide dimensions (pt), theme fonts/colors, slide layouts, shapes (excluding sldNum) with pt bounding boxes and paragraph formatting, table/chart counts, optional speaker notes, and `qa` checks (empty slides/placeholders, unresolved placeholders, manual `- `/`• ` bullet prefixes, text overflow risks, and bullet-only monotony).".to_string(),
@@ -301,6 +402,7 @@ pub fn execute_doc_tool_with_workspace(
 ) -> std::result::Result<String, String> {
     match tool_name {
         "doc__markdown_to_docx" => execute_markdown_to_docx_tool(workspace, args),
+        "doc__docx_patch" => crate::md_to_docx::execute_docx_patch_tool_call(workspace, args),
         "doc__extract_text" => {
             let path = require_existing_file_in_workspace(workspace, args)?;
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -336,11 +438,13 @@ pub fn execute_doc_tool_with_workspace(
             ooxml_read_part(&path, part, offset, req_max)
         }
         "doc__spec_to_xlsx" => crate::xlsx_builder::execute_spec_to_xlsx_tool(workspace, args),
+        "doc__xlsx_patch" => crate::xlsx_builder::execute_xlsx_patch_tool(workspace, args),
         "doc__xlsx_audit" => {
             let path = require_existing_file_in_workspace(workspace, args)?;
             xlsx_audit(&path)
         }
         "doc__outline_to_pptx" => execute_outline_to_pptx_doc_tool(workspace, args),
+        "doc__pptx_patch" => crate::pptx_builder::execute_pptx_patch_tool(workspace, args),
         "doc__pptx_inventory" => {
             let path = require_existing_file_in_workspace(workspace, args)?;
             let include_notes = args
@@ -349,6 +453,8 @@ pub fn execute_doc_tool_with_workspace(
                 .unwrap_or(true);
             pptx_inventory(&path, include_notes)
         }
+        "doc__pdf_extract" => execute_pdf_extract_tool(workspace, args),
+        "doc__pdf_transform" => execute_pdf_transform_tool(workspace, args),
         "doc__pdf_check_bboxes" => pdf_check_bboxes(args),
         other => Err(format!("unknown builtin doc tool `{other}`")),
     }
@@ -3200,6 +3306,823 @@ fn decode_xml_entities(raw: &str) -> std::result::Result<String, String> {
     Ok(out)
 }
 
+// ============================================================================
+// Atomic PDF Fast-Path Tools (`doc__pdf_extract`, `doc__pdf_transform`)
+// ============================================================================
+
+const PDF_CLI_TIMEOUT_SECS: u64 = 120;
+const PDF_CLI_MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const PDF_SCANNED_MIN_NON_WS_CHARS: usize = 40;
+const PDF_RENDER_MAX_PAGES: usize = 4;
+
+struct TempPathCleanupGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempPathCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn resolve_craft_cli_binary(
+    explicit_arg: Option<&str>,
+    env_var: &str,
+    app_dir_name: &str,
+    exe_stem: &str,
+    program_files_subdir: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    if let Some(raw) = explicit_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(raw);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("configured CLI binary not found: `{}`", p.display()));
+    }
+    if let Ok(env_path) = std::env::var(env_var) {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+
+    let exe_name = if cfg!(windows) {
+        format!("{exe_stem}.exe")
+    } else {
+        exe_stem.to_string()
+    };
+
+    // 1. Check EAA managed apps dir (`%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\<app>\<ver>\*-cli.exe`)
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let app_root = std::path::PathBuf::from(&local_app)
+            .join("EnterpriseAIAgent")
+            .join("data")
+            .join("apps")
+            .join(app_dir_name);
+        if let Ok(entries) = std::fs::read_dir(&app_root) {
+            let mut candidates: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join(&exe_name))
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(latest) = candidates.pop() {
+                return Ok(latest);
+            }
+        }
+        let tools_fallback = std::path::PathBuf::from(&local_app)
+            .join("EnterpriseAIAgent")
+            .join("tools")
+            .join(program_files_subdir.to_ascii_lowercase())
+            .join(&exe_name);
+        if tools_fallback.is_file() {
+            return Ok(tools_fallback);
+        }
+    }
+
+    // 2. Check standard Windows Program Files ArtCraft install
+    #[cfg(windows)]
+    {
+        let pf = std::path::PathBuf::from(r"C:\Program Files\ArtCraft")
+            .join(program_files_subdir)
+            .join(&exe_name);
+        if pf.is_file() {
+            return Ok(pf);
+        }
+    }
+
+    // 3. Check PATH
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+
+    Err(format!(
+        "required Craft CLI `{exe_name}` is not installed or not found (checked `{env_var}`, EAA apps dir, ArtCraft Program Files, and PATH). Install `{app_dir_name}` via `eaa apps install {app_dir_name}`."
+    ))
+}
+
+fn run_craft_cli_bounded(
+    bin: &Path,
+    args: &[String],
+    timeout_secs: u64,
+    label: &str,
+) -> std::result::Result<(i32, String, String), String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{label}` (`{}`): {e}", bin.display()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe
+                .take(PDF_CLI_MAX_OUTPUT_BYTES as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe
+                .take((4 * 1024 * 1024) as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("{label} timed out after {timeout_secs}s"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("failed waiting on {label}: {e}")),
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+    Ok((status.code().unwrap_or(-1), stdout, stderr))
+}
+
+fn ensure_workspace_output_path(
+    workspace: Option<&Path>,
+    raw: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let candidate = resolve_tool_path(workspace, raw);
+    if let Some(ws) = workspace {
+        std::fs::create_dir_all(ws)
+            .map_err(|e| format!("failed to access workspace `{}`: {e}", ws.display()))?;
+        let ws_canon = agent_storage::normalize_absolute_path(ws)
+            .unwrap_or_else(|_| ws.to_path_buf());
+        let out_canon = agent_storage::normalize_absolute_path(&candidate)
+            .unwrap_or_else(|_| candidate.clone());
+        if !out_canon.starts_with(&ws_canon) {
+            return Err(format!(
+                "sandbox violation: output path `{raw}` resolves outside workspace `{}`",
+                ws_canon.display()
+            ));
+        }
+        if let Some(parent) = out_canon.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+        }
+        return Ok(out_canon);
+    }
+    if let Some(parent) = candidate.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+    Ok(candidate)
+}
+
+fn execute_pdf_extract_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let path = require_existing_file_in_workspace(workspace, args)?;
+    // Verify PDF magic header before spawning CLI.
+    {
+        let mut f = File::open(&path)
+            .map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+        let mut head = [0u8; 1024];
+        let n = f
+            .read(&mut head)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        if !head[..n].windows(5).any(|w| w == b"%PDF-") {
+            return Err(format!(
+                "`{}` is not a valid PDF file (missing `%PDF-` header)",
+                path.display()
+            ));
+        }
+    }
+
+    let pdf_cli = resolve_craft_cli_binary(
+        args.get("pdf_cli_path").and_then(Value::as_str),
+        "EAA_PDF_CLI",
+        "pdf",
+        "pdfcraft-cli",
+        "PdfCraft",
+    )?;
+
+    let force_ocr = args
+        .get("force_ocr")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let language = args
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en");
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(256, 120_000))
+        .unwrap_or(24_000);
+
+    // 1. Inspect page count via `pdfcraft-cli info <file>`
+    let page_count: usize = match run_craft_cli_bounded(
+        &pdf_cli,
+        &["info".to_string(), path.to_string_lossy().to_string()],
+        30,
+        "pdfcraft-cli info",
+    ) {
+        Ok((0, stdout, _)) => serde_json::from_str::<Value>(&stdout)
+            .ok()
+            .and_then(|v| {
+                v.get("page_count")
+                    .or_else(|| v.get("pageCount"))
+                    .or_else(|| v.get("pages").filter(|p| p.is_u64()))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+            })
+            .unwrap_or(1),
+        _ => 1,
+    };
+
+    // 2. Fast-path embedded text layer extraction via `pdfcraft-cli text <file>`
+    let mut full_text = String::new();
+    let mut ocr_used = false;
+    if !force_ocr {
+        let mut text_args = vec!["text".to_string(), path.to_string_lossy().to_string()];
+        if let Some(page_num) = args
+            .get("pages")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            text_args.push("--page".to_string());
+            text_args.push(page_num.to_string());
+        }
+        let (code, stdout, stderr) = run_craft_cli_bounded(
+            &pdf_cli,
+            &text_args,
+            PDF_CLI_TIMEOUT_SECS,
+            "pdfcraft-cli text",
+        )?;
+        if code == 0 {
+            full_text = stdout;
+        } else if stderr.trim().is_empty() {
+            return Err(format!("`pdfcraft-cli text` failed with exit code {code}"));
+        } else {
+            return Err(format!(
+                "`pdfcraft-cli text` failed (exit {code}): {}",
+                stderr.trim()
+            ));
+        }
+    }
+
+    let initial_non_ws = full_text.chars().filter(|c| !c.is_whitespace()).count();
+    let needs_ocr = force_ocr
+        || initial_non_ws == 0
+        || (page_count >= 2 && initial_non_ws < PDF_SCANNED_MIN_NON_WS_CHARS)
+        || initial_non_ws < PDF_SCANNED_MIN_NON_WS_CHARS;
+
+    // 3. Automatic 1x OCR fallback on scanned/empty PDFs (never loops `render_preview`)
+    if needs_ocr {
+        let scratch_dir = workspace
+            .map(|w| w.join(".scratch"))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&scratch_dir);
+        let script_path = scratch_dir.join(format!(
+            "pdf_ocr_{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _guard = TempPathCleanupGuard {
+            path: script_path.clone(),
+        };
+
+        let steps = json!([
+            { "tool": "doc_open", "args": { "path": path.to_string_lossy() } },
+            { "tool": "ocr_recognize", "args": { "doc": 1, "language": language, "output_mode": "searchable", "skip_text_pages": false } },
+            { "tool": "text_extract", "args": { "doc": 1, "format": "text" } },
+            { "tool": "doc_close", "args": { "doc": 1 } }
+        ]);
+        std::fs::write(
+            &script_path,
+            serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_string()),
+        )
+        .map_err(|e| format!("failed to write temp OCR script: {e}"))?;
+
+        let (code, stdout, stderr) = run_craft_cli_bounded(
+            &pdf_cli,
+            &[
+                "run".to_string(),
+                "--script".to_string(),
+                script_path.to_string_lossy().to_string(),
+                "--report".to_string(),
+            ],
+            PDF_CLI_TIMEOUT_SECS,
+            "pdfcraft-cli run (ocr_recognize)",
+        )?;
+        if code == 0 {
+            let extracted_from_report = extract_text_from_pdf_run_report(&stdout);
+            if !extracted_from_report.trim().is_empty() {
+                full_text = extracted_from_report;
+            }
+            ocr_used = true;
+        } else if initial_non_ws == 0 {
+            return Err(format!(
+                "PDF appears scanned (0 embedded text chars) and 1x `ocr_recognize` failed (exit {code}): {}",
+                stderr.trim()
+            ));
+        }
+    }
+
+    let non_ws_chars = full_text.chars().filter(|c| !c.is_whitespace()).count();
+    let total_chars = full_text.chars().count();
+    let start_char = offset.min(total_chars);
+    let content: String = full_text
+        .chars()
+        .skip(start_char)
+        .take(max_chars)
+        .collect();
+    let returned_chars = content.chars().count();
+    let has_more = start_char + returned_chars < total_chars;
+
+    Ok(json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "page_count": page_count,
+        "ocr_used": ocr_used,
+        "non_ws_chars": non_ws_chars,
+        "total_chars": total_chars,
+        "offset": start_char,
+        "next_offset": start_char + returned_chars,
+        "returned_chars": returned_chars,
+        "has_more": has_more,
+        "content": content,
+    })
+    .to_string())
+}
+
+fn extract_text_from_pdf_run_report(report_stdout: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(report_stdout) {
+        // Look for `steps[]` or `results[]` containing `text_extract` result
+        let arr = val
+            .get("steps")
+            .or_else(|| val.get("results"))
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array());
+        if let Some(items) = arr {
+            for item in items.iter().rev() {
+                let is_text_step = item
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "text_extract");
+                if !is_text_step {
+                    continue;
+                }
+                if let Some(text) = item
+                    .get("result")
+                    .and_then(|r| r.get("text").or(Some(r)))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return text.to_string();
+                }
+                if let Some(pages) = item
+                    .get("result")
+                    .and_then(|r| r.get("pages"))
+                    .and_then(Value::as_array)
+                {
+                    let joined: Vec<&str> = pages
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect();
+                    if !joined.is_empty() {
+                        return joined.join("\n\n");
+                    }
+                }
+            }
+        }
+        if let Some(s) = val.get("text").and_then(Value::as_str) {
+            return s.to_string();
+        }
+    }
+    report_stdout.trim().to_string()
+}
+
+fn execute_pdf_transform_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let op = args
+        .get("operation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if op.is_empty() {
+        return Err(
+            "missing `operation` argument for `doc__pdf_transform` (expected: combine | split | render_pages | pdf_to_dwg)"
+                .to_string(),
+        );
+    }
+
+    let pdf_cli = resolve_craft_cli_binary(
+        args.get("pdf_cli_path").and_then(Value::as_str),
+        "EAA_PDF_CLI",
+        "pdf",
+        "pdfcraft-cli",
+        "PdfCraft",
+    )?;
+
+    match op.as_str() {
+        "combine" => {
+            let inputs = args
+                .get("inputs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "`combine` requires `inputs` array of `.pdf` paths".to_string())?;
+            if inputs.len() < 2 {
+                return Err("`combine` requires at least 2 input PDF paths".to_string());
+            }
+            let raw_out = args
+                .get("output_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`combine` requires `output_path`".to_string())?;
+            let out_path = ensure_workspace_output_path(workspace, raw_out)?;
+
+            let mut cli_args = vec!["combine".to_string()];
+            for (idx, item) in inputs.iter().enumerate() {
+                let raw_in = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("`inputs[{idx}]` must be a non-empty string"))?;
+                let p = resolve_tool_path(workspace, raw_in);
+                if !p.is_file() {
+                    return Err(format!("input PDF not found: `{}`", p.display()));
+                }
+                cli_args.push(p.to_string_lossy().to_string());
+            }
+            cli_args.push("--out".to_string());
+            cli_args.push(out_path.to_string_lossy().to_string());
+
+            let (code, _stdout, stderr) = run_craft_cli_bounded(
+                &pdf_cli,
+                &cli_args,
+                PDF_CLI_TIMEOUT_SECS,
+                "pdfcraft-cli combine",
+            )?;
+            if code != 0 {
+                return Err(format!(
+                    "`pdfcraft-cli combine` failed (exit {code}): {}",
+                    stderr.trim()
+                ));
+            }
+            crate::verifier::verify_deliverable_file(&out_path)?;
+            Ok(json!({
+                "ok": true,
+                "operation": "combine",
+                "output_path": out_path.to_string_lossy(),
+                "input_count": inputs.len(),
+                "verified": true,
+            })
+            .to_string())
+        }
+        "split" => {
+            let src = require_existing_file_in_workspace(workspace, args)?;
+            if let Some(pages_str) = args
+                .get("pages")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(raw_out) = args
+                    .get("output_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let out_path = ensure_workspace_output_path(workspace, raw_out)?;
+                let cli_args = vec![
+                    "extract".to_string(),
+                    src.to_string_lossy().to_string(),
+                    "--pages".to_string(),
+                    pages_str.to_string(),
+                    "--out".to_string(),
+                    out_path.to_string_lossy().to_string(),
+                ];
+                let (code, _stdout, stderr) = run_craft_cli_bounded(
+                    &pdf_cli,
+                    &cli_args,
+                    PDF_CLI_TIMEOUT_SECS,
+                    "pdfcraft-cli extract",
+                )?;
+                if code != 0 {
+                    return Err(format!(
+                        "`pdfcraft-cli extract` failed (exit {code}): {}",
+                        stderr.trim()
+                    ));
+                }
+                crate::verifier::verify_deliverable_file(&out_path)?;
+                return Ok(json!({
+                    "ok": true,
+                    "operation": "split",
+                    "output_path": out_path.to_string_lossy(),
+                    "pages": pages_str,
+                    "verified": true,
+                })
+                .to_string());
+            }
+
+            let raw_dir = args
+                .get("output_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "`split` requires `output_dir` (or both `pages` and `output_path`)".to_string()
+                })?;
+            let out_dir = ensure_workspace_output_path(workspace, raw_dir)?;
+            std::fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+            let every = args.get("every").and_then(Value::as_u64).unwrap_or(1).max(1);
+            let cli_args = vec![
+                "split".to_string(),
+                src.to_string_lossy().to_string(),
+                "--every".to_string(),
+                every.to_string(),
+                "--out-dir".to_string(),
+                out_dir.to_string_lossy().to_string(),
+            ];
+            let (code, _stdout, stderr) = run_craft_cli_bounded(
+                &pdf_cli,
+                &cli_args,
+                PDF_CLI_TIMEOUT_SECS,
+                "pdfcraft-cli split",
+            )?;
+            if code != 0 {
+                return Err(format!(
+                    "`pdfcraft-cli split` failed (exit {code}): {}",
+                    stderr.trim()
+                ));
+            }
+            let mut outputs = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&out_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+                    {
+                        crate::verifier::verify_deliverable_file(&p)?;
+                        outputs.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+            outputs.sort();
+            if outputs.is_empty() {
+                return Err(format!(
+                    "`pdfcraft-cli split` produced 0 `.pdf` files in `{}`",
+                    out_dir.display()
+                ));
+            }
+            Ok(json!({
+                "ok": true,
+                "operation": "split",
+                "output_dir": out_dir.to_string_lossy(),
+                "outputs": outputs,
+                "verified": true,
+            })
+            .to_string())
+        }
+        "render_pages" => {
+            let src = require_existing_file_in_workspace(workspace, args)?;
+            let pages: Vec<u64> = match args.get("pages") {
+                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_u64).filter(|&n| n >= 1).collect(),
+                Some(Value::Number(n)) => n.as_u64().filter(|&p| p >= 1).into_iter().collect(),
+                _ => vec![1],
+            };
+            if pages.is_empty() {
+                return Err("`render_pages` requires at least 1 valid 1-based page number".to_string());
+            }
+            if pages.len() > PDF_RENDER_MAX_PAGES {
+                return Err(format!(
+                    "`render_pages` is hard-capped at <= {PDF_RENDER_MAX_PAGES} pages per call (requested {}) to prevent render loops; use `doc__pdf_extract` for full-document text/OCR.",
+                    pages.len()
+                ));
+            }
+            let raw_dir = args
+                .get("output_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".previews");
+            let out_dir = ensure_workspace_output_path(workspace, raw_dir)?;
+            std::fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+            let dpi = args.get("dpi").and_then(Value::as_u64).unwrap_or(150).clamp(72, 600);
+
+            let mut rendered_files = Vec::with_capacity(pages.len());
+            for p in pages {
+                let out_png = out_dir.join(format!("page-{p:03}.png"));
+                let cli_args = vec![
+                    "render".to_string(),
+                    src.to_string_lossy().to_string(),
+                    "--page".to_string(),
+                    p.to_string(),
+                    "--dpi".to_string(),
+                    dpi.to_string(),
+                    "--out".to_string(),
+                    out_png.to_string_lossy().to_string(),
+                ];
+                let (code, _stdout, stderr) = run_craft_cli_bounded(
+                    &pdf_cli,
+                    &cli_args,
+                    PDF_CLI_TIMEOUT_SECS,
+                    "pdfcraft-cli render",
+                )?;
+                if code != 0 {
+                    return Err(format!(
+                        "`pdfcraft-cli render --page {p}` failed (exit {code}): {}",
+                        stderr.trim()
+                    ));
+                }
+                let meta = std::fs::metadata(&out_png).map_err(|e| {
+                    format!("rendered PNG `{}` missing after CLI exit 0: {e}", out_png.display())
+                })?;
+                if meta.len() == 0 {
+                    return Err(format!("rendered PNG `{}` is 0 bytes", out_png.display()));
+                }
+                rendered_files.push(out_png.to_string_lossy().to_string());
+            }
+            Ok(json!({
+                "ok": true,
+                "operation": "render_pages",
+                "output_dir": out_dir.to_string_lossy(),
+                "rendered_files": rendered_files,
+                "dpi": dpi,
+                "verified": true,
+            })
+            .to_string())
+        }
+        "pdf_to_dwg" => {
+            let src = require_existing_file_in_workspace(workspace, args)?;
+            let raw_out = args
+                .get("output_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`pdf_to_dwg` requires `output_path` (e.g. `<workspace>/out.dwg`)".to_string())?;
+            let out_path = ensure_workspace_output_path(workspace, raw_out)?;
+            let out_ext = out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(out_ext.as_str(), "dwg" | "dxf") {
+                return Err(format!(
+                    "`pdf_to_dwg` `output_path` must end in `.dwg` or `.dxf` (got `{}`)",
+                    out_path.display()
+                ));
+            }
+
+            let units = args
+                .get("units")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| matches!(*s, "mm" | "in"))
+                .unwrap_or("mm");
+
+            // If `.dwg` requested, resolve `cadcraft-cli` BEFORE doing Step 1 so missing binary fails fast.
+            let cad_cli = if out_ext == "dwg" {
+                Some(resolve_craft_cli_binary(
+                    args.get("cad_cli_path").and_then(Value::as_str),
+                    "EAA_CAD_CLI",
+                    "cad",
+                    "cadcraft-cli",
+                    "CADCraft",
+                )?)
+            } else {
+                None
+            };
+
+            let dxf_target = if out_ext == "dxf" {
+                out_path.clone()
+            } else {
+                let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+                parent.join(format!(
+                    ".pdf_to_dwg_{}.dxf",
+                    uuid::Uuid::new_v4().simple()
+                ))
+            };
+            let _temp_dxf_guard = (out_ext == "dwg").then(|| TempPathCleanupGuard {
+                path: dxf_target.clone(),
+            });
+
+            // Step 1: `pdfcraft-cli export-dxf <src> --out <dxf_target> --units <units> --include-text`
+            let mut export_args = vec![
+                "export-dxf".to_string(),
+                src.to_string_lossy().to_string(),
+                "--out".to_string(),
+                dxf_target.to_string_lossy().to_string(),
+                "--units".to_string(),
+                units.to_string(),
+                "--include-text".to_string(),
+            ];
+            if let Some(pages_str) = args
+                .get("pages")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                export_args.push("--pages".to_string());
+                export_args.push(pages_str.to_string());
+            }
+
+            let (code1, _stdout1, stderr1) = run_craft_cli_bounded(
+                &pdf_cli,
+                &export_args,
+                PDF_CLI_TIMEOUT_SECS,
+                "pdfcraft-cli export-dxf",
+            )?;
+            if code1 != 0 {
+                return Err(format!(
+                    "Step 1 (`pdfcraft-cli export-dxf`) failed (exit {code1}): {}",
+                    stderr1.trim()
+                ));
+            }
+            crate::verifier::verify_deliverable_file(&dxf_target)?;
+
+            // Step 2: `cadcraft-cli convert <temp_dxf> <out.dwg>` (when `.dwg` requested)
+            if let Some(cad_bin) = cad_cli {
+                let convert_args = vec![
+                    "convert".to_string(),
+                    dxf_target.to_string_lossy().to_string(),
+                    out_path.to_string_lossy().to_string(),
+                ];
+                let (code2, _stdout2, stderr2) = run_craft_cli_bounded(
+                    &cad_bin,
+                    &convert_args,
+                    PDF_CLI_TIMEOUT_SECS,
+                    "cadcraft-cli convert",
+                )?;
+                if code2 != 0 {
+                    return Err(format!(
+                        "Step 2 (`cadcraft-cli convert`) failed (exit {code2}): {}",
+                        stderr2.trim()
+                    ));
+                }
+            }
+
+            crate::verifier::verify_deliverable_file(&out_path)?;
+            Ok(json!({
+                "ok": true,
+                "operation": "pdf_to_dwg",
+                "output_path": out_path.to_string_lossy(),
+                "format": out_ext,
+                "units": units,
+                "temp_dxf_cleaned": out_ext == "dwg",
+                "verified": true,
+            })
+            .to_string())
+        }
+        other => Err(format!(
+            "unsupported `doc__pdf_transform` operation `{other}` (expected: combine | split | render_pages | pdf_to_dwg)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3253,6 +4176,7 @@ mod tests {
             word_only.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec![
                 "doc__markdown_to_docx",
+                "doc__docx_patch",
                 "doc__ooxml_validate",
                 "doc__ooxml_read_part",
             ]
@@ -3271,12 +4195,17 @@ mod tests {
             names,
             vec![
                 "doc__markdown_to_docx",
+                "doc__docx_patch",
                 "doc__ooxml_validate",
                 "doc__ooxml_read_part",
                 "doc__spec_to_xlsx",
+                "doc__xlsx_patch",
                 "doc__xlsx_audit",
                 "doc__outline_to_pptx",
+                "doc__pptx_patch",
                 "doc__pptx_inventory",
+                "doc__pdf_extract",
+                "doc__pdf_transform",
                 "doc__pdf_check_bboxes",
             ]
         );
@@ -3742,5 +4671,188 @@ mod tests {
         assert!(kinds.contains(&"out_of_bounds"));
         assert!(kinds.contains(&"label_entry_overlap"));
         assert!(kinds.contains(&"entry_entry_overlap"));
+    }
+
+    #[test]
+    fn doc_tool_specs_expose_all_five_atomic_tier2_tools() {
+        let specs = doc_tool_specs_for_servers(&[
+            "word".into(),
+            "grid".into(),
+            "deck".into(),
+            "pdf".into(),
+        ]);
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        for req in [
+            "doc__docx_patch",
+            "doc__xlsx_patch",
+            "doc__pptx_patch",
+            "doc__pdf_extract",
+            "doc__pdf_transform",
+        ] {
+            assert!(
+                names.contains(&req),
+                "expected `{req}` in doc_tool_specs_for_servers, got: {names:?}"
+            );
+        }
+        let all_names: Vec<String> = all_doc_tool_specs().into_iter().map(|s| s.name).collect();
+        for req in [
+            "doc__docx_patch",
+            "doc__xlsx_patch",
+            "doc__pptx_patch",
+            "doc__pdf_extract",
+            "doc__pdf_transform",
+        ] {
+            assert!(all_names.iter().any(|n| n == req));
+        }
+    }
+
+    #[test]
+    fn pdf_extract_and_transform_fast_path_ocr_render_cap_and_pdf_to_dwg() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // Write a real minimal PDF file on disk
+        let sample_pdf = ws.join("scanned.pdf");
+        std::fs::write(&sample_pdf, b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").unwrap();
+
+        // Build a lightweight platform CLI shim for pdfcraft-cli and cadcraft-cli in temp dir
+        #[cfg(windows)]
+        let (pdf_shim, cad_shim) = {
+            let p = ws.join("fake-pdfcraft-cli.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\n\
+                 if \"%1\"==\"info\" (echo {\"page_count\": 2} & exit /b 0)\r\n\
+                 if \"%1\"==\"text\" (echo. & exit /b 0)\r\n\
+                 if \"%1\"==\"run\" (echo {\"steps\":[{\"tool\":\"text_extract\",\"result\":{\"text\":\"OCR extracted invoice total 12500000 VND from scanned pages.\"}}]} & exit /b 0)\r\n\
+                 if \"%1\"==\"export-dxf\" (\r\n\
+                   echo 0>\"%4\"\r\n\
+                   echo SECTION>>\"%4\"\r\n\
+                   echo 0>>\"%4\"\r\n\
+                   echo EOF>>\"%4\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 exit /b 0\r\n",
+            )
+            .unwrap();
+            let c = ws.join("fake-cadcraft-cli.cmd");
+            std::fs::write(
+                &c,
+                "@echo off\r\n\
+                 if \"%1\"==\"convert\" (\r\n\
+                   <nul set /p=\"AC1032DWGDATA\" > \"%3\"\r\n\
+                   exit /b 0\r\n\
+                 )\r\n\
+                 exit /b 0\r\n",
+            )
+            .unwrap();
+            (p, c)
+        };
+        #[cfg(not(windows))]
+        let (pdf_shim, cad_shim) = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = ws.join("fake-pdfcraft-cli.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   info) echo '{\"page_count\": 2}' ;;\n\
+                   text) echo '' ;;\n\
+                   run) echo '{\"steps\":[{\"tool\":\"text_extract\",\"result\":{\"text\":\"OCR extracted invoice total 12500000 VND from scanned pages.\"}}]}' ;;\n\
+                   export-dxf) printf '0\\nSECTION\\n0\\nEOF\\n' > \"$4\" ;;\n\
+                 esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let c = ws.join("fake-cadcraft-cli.sh");
+            std::fs::write(
+                &c,
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"convert\" ]; then printf 'AC1032DWGDATA' > \"$3\"; fi\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (p, c)
+        };
+
+        // 1. doc__pdf_extract auto-detects empty text layer (<40 non-ws chars) -> 1x OCR
+        let ext_str = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_extract",
+            &json!({
+                "path": "scanned.pdf",
+                "pdf_cli_path": pdf_shim.to_string_lossy()
+            }),
+            8192,
+        )
+        .unwrap();
+        let ext: Value = serde_json::from_str(&ext_str).unwrap();
+        assert_eq!(ext["ok"], true);
+        assert_eq!(ext["ocr_used"], true);
+        assert_eq!(ext["page_count"], 2);
+        assert!(
+            ext["content"]
+                .as_str()
+                .unwrap()
+                .contains("OCR extracted invoice total 12500000 VND")
+        );
+
+        // 2. doc__pdf_transform render_pages hard-caps >4 pages
+        let cap_err = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_transform",
+            &json!({
+                "operation": "render_pages",
+                "path": "scanned.pdf",
+                "pages": [1, 2, 3, 4, 5],
+                "pdf_cli_path": pdf_shim.to_string_lossy()
+            }),
+            8192,
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("<= 4"));
+
+        // 3. doc__pdf_transform pdf_to_dwg 2-step pipeline with temp DXF cleanup
+        let dwg_str = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_transform",
+            &json!({
+                "operation": "pdf_to_dwg",
+                "path": "scanned.pdf",
+                "output_path": "plan.dwg",
+                "pdf_cli_path": pdf_shim.to_string_lossy(),
+                "cad_cli_path": cad_shim.to_string_lossy()
+            }),
+            8192,
+        )
+        .unwrap();
+        let dwg: Value = serde_json::from_str(&dwg_str).unwrap();
+        assert_eq!(dwg["ok"], true);
+        assert_eq!(dwg["verified"], true);
+        assert_eq!(dwg["temp_dxf_cleaned"], true);
+        assert!(ws.join("plan.dwg").is_file());
+        // Verify no leftover temp `.pdf_to_dwg_*.dxf` files remain
+        let leftover_dxf: Vec<_> = std::fs::read_dir(ws)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".pdf_to_dwg_"))
+            .collect();
+        assert!(leftover_dxf.is_empty(), "temp DXF must be cleaned up");
+
+        // 4. Missing CAD CLI produces clear error
+        let missing_err = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_transform",
+            &json!({
+                "operation": "pdf_to_dwg",
+                "path": "scanned.pdf",
+                "output_path": "missing_cli.dwg",
+                "pdf_cli_path": pdf_shim.to_string_lossy(),
+                "cad_cli_path": ws.join("nonexistent-cadcraft-cli.exe").to_string_lossy()
+            }),
+            8192,
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("not found"));
     }
 }

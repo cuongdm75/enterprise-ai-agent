@@ -28,7 +28,7 @@ pub fn verify_files(paths: &[String]) -> Vec<VerificationIssue> {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
+        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf" | "dxf" | "dwg") {
             match validate_binary_office_or_pdf_file(raw, &ext, path) {
                 Err(issue) => {
                     issues.push(issue);
@@ -195,6 +195,32 @@ pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> std::io::Result<
     }
 }
 
+/// Minimal deliverable/content verification helper invoked by atomic Tier-1/Tier-2 `doc__*`
+/// tools before returning success (blocks missing, 0-byte, corrupt, placeholder-laden, or
+/// table-cell-trapped files).
+pub(crate) fn verify_deliverable_file(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!(
+            "deliverable verification failed: file `{}` does not exist on disk",
+            path.display()
+        ));
+    }
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("deliverable verification failed: cannot stat `{}`: {e}", path.display()))?;
+    if meta.len() == 0 {
+        return Err(format!(
+            "deliverable verification failed: file `{}` is empty (0 bytes)",
+            path.display()
+        ));
+    }
+    let raw = path.to_string_lossy().to_string();
+    let issues = verify_files(&[raw]);
+    if let Some(first) = issues.first() {
+        return Err(format!("deliverable verification failed: {}", first.message));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_binary_office_or_pdf_file(
     raw: &str,
     ext: &str,
@@ -247,6 +273,38 @@ pub(crate) fn validate_binary_office_or_pdf_file(
         return Ok(Some(format!(
             "Valid PDF document ({version}, {file_len} bytes)"
         )));
+    }
+
+    if ext == "dxf" {
+        let Ok(Some(content)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) else {
+            return Err(err(
+                "DXF file is not valid UTF-8/ASCII text".to_string(),
+            ));
+        };
+        let upper = content.to_ascii_uppercase();
+        if !upper.contains("SECTION") && !upper.contains("EOF") {
+            return Err(err(
+                "DXF file is malformed (missing `SECTION`/`EOF` markers)".to_string(),
+            ));
+        }
+        return Ok(Some(format!("Valid ASCII DXF drawing ({file_len} bytes)")));
+    }
+
+    if ext == "dwg" {
+        let Ok(file) = File::open(path) else {
+            return Ok(None);
+        };
+        let mut head = Vec::with_capacity(6);
+        if file.take(6).read_to_end(&mut head).is_err() {
+            return Ok(None);
+        }
+        if head.len() < 4 || !head.starts_with(b"AC10") {
+            return Err(err(
+                "DWG file is malformed (missing `AC10xx` AutoCAD binary header)".to_string(),
+            ));
+        }
+        let ver = String::from_utf8_lossy(&head);
+        return Ok(Some(format!("Valid DWG drawing ({ver}, {file_len} bytes)")));
     }
 
     if matches!(ext, "docx" | "xlsx" | "pptx") {
@@ -534,6 +592,12 @@ fn inspect_docx_body_xml(xml: &str) -> Option<String> {
         );
     }
 
+    // Catch heading paragraphs trapped inside a table cell (`<w:tc>`), e.g. from missing `caret.docEnd`
+    // after `word__insert_table`.
+    if let Some(cell_trap_err) = detect_docx_heading_in_table_cell(body) {
+        return Some(cell_trap_err);
+    }
+
     // Catch heading-only skeleton `.docx` (2+ non-empty paragraphs, 0 tables, 100% heading/title styles).
     if !body.contains("<w:tbl") && is_heading_only_docx_body(body) {
         return Some(
@@ -542,6 +606,54 @@ fn inspect_docx_body_xml(xml: &str) -> Option<String> {
         );
     }
 
+    None
+}
+
+/// Detects Word heading styles (`Heading1`..`Heading6`) trapped inside `<w:tc>...</w:tc>` table cells.
+pub(crate) fn detect_docx_heading_in_table_cell(body_xml: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while let Some(rel) = body_xml[cursor..].find("<w:tc") {
+        let tc_start = cursor + rel;
+        let next_b = body_xml.as_bytes().get(tc_start + 5).copied();
+        if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            cursor = tc_start + 5;
+            continue;
+        }
+        let Some(gt_rel) = body_xml[tc_start..].find('>') else {
+            break;
+        };
+        let open_end = tc_start + gt_rel + 1;
+        if body_xml[tc_start..open_end].ends_with("/>") {
+            cursor = open_end;
+            continue;
+        }
+        let Some(close_rel) = body_xml[open_end..].find("</w:tc>") else {
+            break;
+        };
+        let tc_inner = &body_xml[open_end..open_end + close_rel];
+        cursor = open_end + close_rel + "</w:tc>".len();
+
+        let tc_lower = tc_inner.to_ascii_lowercase();
+        if tc_lower.contains("w:pstyle")
+            && (tc_lower.contains("\"heading1\"")
+                || tc_lower.contains("\"heading2\"")
+                || tc_lower.contains("\"heading3\"")
+                || tc_lower.contains("\"heading4\"")
+                || tc_lower.contains("\"heading5\"")
+                || tc_lower.contains("\"heading6\"")
+                || tc_lower.contains("'heading1'")
+                || tc_lower.contains("'heading2'")
+                || tc_lower.contains("'heading3'")
+                || tc_lower.contains("heading 1")
+                || tc_lower.contains("heading 2")
+                || tc_lower.contains("heading 3"))
+        {
+            return Some(
+                "OOXML `.docx` contains heading paragraph(s) trapped inside a table cell (`<w:tc>`); move section headings outside `<w:tbl>` or use `doc__markdown_to_docx` / `doc__docx_patch`"
+                    .to_string(),
+            );
+        }
+    }
     None
 }
 
@@ -604,14 +716,35 @@ pub(crate) fn detect_office_text_placeholder_issue(ext: &str, text: &str) -> Opt
         "[TBD]",
         "[PLACEHOLDER]",
         "[điền sau]",
+        "[điền vào]",
+        "[cập nhật sau]",
         "[Giá]",
         "[Lãi suất]",
+        "[Tỷ giá]",
         "[Số liệu]",
         "Tiêu đề bài – ngày đăng DD/MM/YYYY",
     ] {
         if text.contains(marker) {
             return Some(format!(
                 "OOXML `.{ext}` body contains unresolved skeleton placeholder `{marker}`"
+            ));
+        }
+    }
+
+    if let Some(open_idx) = text.find("${")
+        && let Some(close_rel) = text[open_idx + 2..].find('}')
+        && close_rel >= 2
+        && close_rel <= 60
+    {
+        let inner = text[open_idx + 2..open_idx + 2 + close_rel].trim();
+        if inner.chars().filter(|c| c.is_alphabetic()).count() >= 2
+            && inner
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        {
+            let token = &text[open_idx..open_idx + 2 + close_rel + 1];
+            return Some(format!(
+                "OOXML `.{ext}` body contains unresolved template placeholder `{token}`"
             ));
         }
     }
@@ -623,7 +756,7 @@ pub(crate) fn detect_office_text_placeholder_issue(ext: &str, text: &str) -> Opt
         ("khong co du lieu", "không có dữ liệu"),
         ("can cap nhat du lieu", "cần cập nhật dữ liệu"),
         ("du lieu mau", "Dữ liệu mẫu"),
-        ("vui long cap nhat gia thuc te", "vui lòng cập nhật giá thực tế"),
+        ("vui long cap nhat", "Vui lòng cập nhật"),
         ("click to edit master", "Click to edit Master"),
         ("click to add title", "Click to add title"),
         ("click to add text", "Click to add text"),
@@ -1158,5 +1291,40 @@ mod tests {
         )
         .unwrap();
         assert!(verify_files(&[valid_table_md.to_string_lossy().to_string()]).is_empty());
+    }
+
+    #[test]
+    fn detects_docx_heading_in_table_cell_placeholders_and_dxf_dwg() {
+        let trapped_body = "<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val=\"Heading2\"/></w:pPr><w:r><w:t>2. Summary</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+        let trap_err = detect_docx_heading_in_table_cell(trapped_body);
+        assert!(
+            trap_err.is_some_and(|m| m.contains("<w:tc>")),
+            "expected heading-in-table-cell trap error"
+        );
+
+        let clean_body = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell Value</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:pStyle w:val=\"Heading2\"/></w:pPr><w:r><w:t>2. Outside</w:t></w:r></w:p>";
+        assert!(detect_docx_heading_in_table_cell(clean_body).is_none());
+
+        assert!(detect_office_text_placeholder_issue("docx", "Giá: [Giá] VND").is_some());
+        assert!(detect_office_text_placeholder_issue("docx", "Ngày lập: DD/MM/YYYY").is_some());
+        assert!(detect_office_text_placeholder_issue("docx", "Trạng thái: chưa có dữ liệu công bố").is_some());
+        assert!(detect_office_text_placeholder_issue("docx", "Khách hàng: ${CLIENT_NAME}").is_some());
+
+        let tmp = TempDir::new().unwrap();
+        let good_dxf = tmp.path().join("plan.dxf");
+        fs::write(&good_dxf, "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n").unwrap();
+        assert!(verify_deliverable_file(&good_dxf).is_ok());
+
+        let bad_dxf = tmp.path().join("bad.dxf");
+        fs::write(&bad_dxf, "not a dxf file").unwrap();
+        assert!(verify_deliverable_file(&bad_dxf).is_err());
+
+        let good_dwg = tmp.path().join("plan.dwg");
+        fs::write(&good_dwg, b"AC1032\x00\x00\x00\x00dummy_dwg_body").unwrap();
+        assert!(verify_deliverable_file(&good_dwg).is_ok());
+
+        let bad_dwg = tmp.path().join("bad.dwg");
+        fs::write(&bad_dwg, b"NOT_DWG_HEADER").unwrap();
+        assert!(verify_deliverable_file(&bad_dwg).is_err());
     }
 }

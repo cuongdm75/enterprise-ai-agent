@@ -719,6 +719,7 @@ pub fn convert_markdown_to_docx(
         };
 
     write_atomic_docx(output_path, &bytes)?;
+    crate::verifier::verify_deliverable_file(output_path)?;
 
     Ok(MarkdownToDocxReport {
         output_path: output_path.to_path_buf(),
@@ -3956,6 +3957,483 @@ fn build_app_props_xml() -> String {
         .to_string()
 }
 
+/// Tool specification for stateless atomic `.docx` patching (`doc__docx_patch`).
+pub fn docx_patch_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "doc__docx_patch".to_string(),
+        description: "Stateless path-based atomic `.docx` patcher: replace text/placeholders across body, tables, headers, and footers (coalescing split XML runs), update header/footer text, and append Markdown sections or tables safely at `<w:body>` level (strictly outside `<w:tc>` so headings are never trapped in table cells). Writes atomically and runs full OOXML + placeholder + cell-trap verification before returning ok.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the existing `.docx` file inside `<workspace>`"
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional destination `.docx` path inside `<workspace>` (defaults to atomic in-place update of `path`)"
+                },
+                "replacements": {
+                    "type": "object",
+                    "description": "Optional map of `{ \"exact text or KEY\": \"replacement\" }` applied across body, tables, headers, and footers (supports both exact text and `{{KEY}}`/`<<KEY>>`/`${KEY}`/`[KEY]` placeholders)"
+                },
+                "placeholders": {
+                    "type": "object",
+                    "description": "Alias for `replacements`"
+                },
+                "header_text": {
+                    "type": "string",
+                    "description": "Optional replacement text for the document header (`word/header1.xml`)"
+                },
+                "footer_text": {
+                    "type": "string",
+                    "description": "Optional replacement text for the document footer (`word/footer1.xml`)"
+                },
+                "append_markdown": {
+                    "type": "string",
+                    "description": "Optional Markdown content (headings, paragraphs, lists, GFM pipe tables, blockquotes) appended safely at top-level `<w:body>` outside any table cell"
+                },
+                "append_section": {
+                    "type": "object",
+                    "description": "Optional structured section `{ heading, level?, body?, bullets?, table?: { headers, rows } }` appended safely at top-level `<w:body>`"
+                }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+/// Executes `doc__docx_patch` with atomic save + post-write deliverable verification.
+pub fn execute_docx_patch_tool_call(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let raw_path = non_empty_trimmed_str(args.get("path"))
+        .ok_or_else(|| "missing `path` argument for `doc__docx_patch`".to_string())?;
+    let src_path = resolve_tool_path(workspace, &raw_path);
+    if !src_path.is_file() {
+        return Err(format!("source .docx not found: `{}`", src_path.display()));
+    }
+
+    let raw_out = non_empty_trimmed_str(args.get("output_path")).unwrap_or(raw_path);
+    let out_path = resolve_tool_path(workspace, &raw_out);
+    if let Some(ws) = workspace {
+        let ws_canon = agent_storage::normalize_absolute_path(ws)
+            .unwrap_or_else(|_| ws.to_path_buf());
+        let out_canon = agent_storage::normalize_absolute_path(&out_path)
+            .unwrap_or_else(|_| out_path.clone());
+        if !out_canon.starts_with(&ws_canon) {
+            return Err(format!(
+                "sandbox violation: `output_path` `{raw_out}` resolves outside workspace `{}`",
+                ws_canon.display()
+            ));
+        }
+    }
+
+    let mut repl_map = parse_placeholders_arg(args.get("replacements"))?;
+    let extra_ph = parse_placeholders_arg(args.get("placeholders"))?;
+    for (k, v) in extra_ph {
+        repl_map.entry(k).or_insert(v);
+    }
+    for v in repl_map.values() {
+        validate_no_unresolved_placeholders(v, false)?;
+    }
+
+    let header_text = non_empty_trimmed_str(args.get("header_text"));
+    if let Some(ref h) = header_text {
+        validate_no_unresolved_placeholders(h, false)?;
+    }
+    let footer_text = non_empty_trimmed_str(args.get("footer_text"));
+    if let Some(ref f) = footer_text {
+        validate_no_unresolved_placeholders(f, false)?;
+    }
+
+    let mut append_md = non_empty_trimmed_str(args.get("append_markdown")).unwrap_or_default();
+    if let Some(sec_obj) = args.get("append_section").and_then(Value::as_object) {
+        let sec_md = structured_section_to_markdown(sec_obj)?;
+        if !sec_md.trim().is_empty() {
+            if !append_md.is_empty() {
+                append_md.push_str("\n\n");
+            }
+            append_md.push_str(&sec_md);
+        }
+    }
+
+    if repl_map.is_empty()
+        && header_text.is_none()
+        && footer_text.is_none()
+        && append_md.trim().is_empty()
+    {
+        return Err(
+            "`doc__docx_patch` requires at least one of: `replacements`/`placeholders`, `header_text`, `footer_text`, `append_markdown`, or `append_section`"
+                .to_string(),
+        );
+    }
+
+    // Build combined exact + placeholder replacement pairs (longest-first).
+    let mut pair_map: BTreeMap<String, String> = BTreeMap::new();
+    for (pat, rep) in expand_placeholder_pairs(&repl_map) {
+        pair_map.entry(pat).or_insert(rep);
+    }
+    for (k, v) in &repl_map {
+        pair_map.insert(k.clone(), v.clone());
+    }
+    let mut pairs: Vec<(String, String)> = pair_map.into_iter().collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    // Open source ZIP archive.
+    let file = File::open(&src_path)
+        .map_err(|e| format!("failed to open `{}`: {e}", src_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("`{}` is not a valid .docx ZIP archive: {e}", src_path.display()))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("failed to read docx entry #{idx}: {e}"))?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name.ends_with('/') {
+            continue;
+        }
+        let mut data = Vec::with_capacity(entry.size().min(4 * 1024 * 1024) as usize);
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| format!("failed reading docx entry `{name}`: {e}"))?;
+        entries.push((name, data));
+    }
+
+    if !entries.iter().any(|(n, _)| n == "word/document.xml") {
+        return Err(format!(
+            "`{}` is missing required `word/document.xml`",
+            src_path.display()
+        ));
+    }
+
+    // Prepare optional appended OOXML blocks (guaranteed top-level `<w:body>`).
+    let mut appended_ooxml = String::new();
+    let mut appended_links = HyperlinkRegistry::new(900);
+    let mut sections_appended = 0usize;
+    if !append_md.trim().is_empty() {
+        let normalized = normalize_llm_markdown(&append_md);
+        validate_no_unresolved_placeholders(&normalized, true)?;
+        let blocks = parse_markdown_blocks(&normalized);
+        if !blocks.is_empty() {
+            let ctx = RenderContext {
+                bullet_num_id: 1,
+                ordered_num_id: 2,
+                content_width_dxa: DEFAULT_CONTENT_WIDTH_DXA,
+                printable_height_dxa: A4_HEIGHT_DXA - 2 * DEFAULT_MARGIN_DXA,
+                available_styles: HashSet::new(),
+                font_name: "Times New Roman".to_string(),
+                half_points: 26,
+                line_spacing_twips: 276,
+                is_standalone: true,
+                subtitle: None,
+                emit_toc: false,
+                is_vietnamese: normalized.chars().any(|c| !c.is_ascii()),
+            };
+            let (xml, cnt) = render_blocks_to_ooxml(&blocks, &ctx, &mut appended_links);
+            appended_ooxml = xml;
+            sections_appended = cnt.headings.max(1);
+        }
+    }
+
+    let mut replacements_applied = 0usize;
+    let mut header_updated = false;
+    let mut footer_updated = false;
+    let mut has_header_part = entries
+        .iter()
+        .any(|(n, _)| n.starts_with("word/header") && n.ends_with(".xml"));
+    let mut has_footer_part = entries
+        .iter()
+        .any(|(n, _)| n.starts_with("word/footer") && n.ends_with(".xml"));
+    let mut all_story_plain = String::new();
+
+    for (name, bytes) in &mut entries {
+        if is_replaceable_story_part(name) {
+            let mut xml = std::str::from_utf8(bytes)
+                .map_err(|e| format!("docx part `{name}` is not valid UTF-8: {e}"))?
+                .to_string();
+
+            if !pairs.is_empty() {
+                let (updated, cnt) = coalesce_and_replace_story_xml(&xml, &pairs);
+                xml = updated;
+                replacements_applied += cnt;
+            }
+
+            if name == "word/document.xml" && !appended_ooxml.is_empty() {
+                xml = insert_ooxml_at_body_end(&xml, &appended_ooxml)?;
+            }
+
+            if name == "word/header1.xml"
+                && let Some(ref h) = header_text
+            {
+                xml = build_header_xml(h);
+                header_updated = true;
+            }
+            if name == "word/footer1.xml"
+                && let Some(ref f) = footer_text
+            {
+                let is_vi = f.chars().any(|c| !c.is_ascii());
+                xml = build_footer_xml(Some(f.as_str()), true, DEFAULT_CONTENT_WIDTH_DXA, is_vi);
+                footer_updated = true;
+            }
+
+            let plain = extract_story_plain_text(&xml);
+            if !plain.trim().is_empty() {
+                all_story_plain.push_str(&plain);
+                all_story_plain.push('\n');
+            }
+            *bytes = xml.into_bytes();
+        } else if name == "[Content_Types].xml" {
+            let ct = String::from_utf8_lossy(bytes)
+                .replace(CT_TEMPLATE_MAIN, CT_DOCUMENT_MAIN);
+            *bytes = ct.into_bytes();
+        }
+    }
+
+    // Add new header1.xml / footer1.xml if requested and not previously present in archive.
+    if let Some(ref h) = header_text
+        && !has_header_part
+    {
+        let h_xml = build_header_xml(h);
+        all_story_plain.push_str(h);
+        all_story_plain.push('\n');
+        entries.push(("word/header1.xml".to_string(), h_xml.into_bytes()));
+        wire_docx_header_or_footer(&mut entries, true, "rIdHdrPatch1");
+        has_header_part = true;
+        header_updated = true;
+    }
+    if let Some(ref f) = footer_text
+        && !has_footer_part
+    {
+        let is_vi = f.chars().any(|c| !c.is_ascii());
+        let f_xml = build_footer_xml(Some(f.as_str()), true, DEFAULT_CONTENT_WIDTH_DXA, is_vi);
+        all_story_plain.push_str(f);
+        all_story_plain.push('\n');
+        entries.push(("word/footer1.xml".to_string(), f_xml.into_bytes()));
+        wire_docx_header_or_footer(&mut entries, false, "rIdFtrPatch1");
+        has_footer_part = true;
+        footer_updated = true;
+    }
+    let _ = (has_header_part, has_footer_part);
+
+    // Wire any new hyperlinks from appended Markdown into `word/_rels/document.xml.rels`.
+    if !appended_links.ordered.is_empty()
+        && let Some((_, rels_bytes)) = entries
+            .iter_mut()
+            .find(|(n, _)| n == "word/_rels/document.xml.rels")
+    {
+        let mut rels_xml = String::from_utf8_lossy(rels_bytes).to_string();
+        if let Some(pos) = rels_xml.rfind("</Relationships>") {
+            let mut extra = String::new();
+            for (rid, url) in &appended_links.ordered {
+                extra.push_str(&format!(
+                    "<Relationship Id=\"{rid}\" Type=\"{REL_HYPERLINK_TYPE}\" Target=\"{}\" TargetMode=\"External\"/>",
+                    escape_xml_attr(url)
+                ));
+            }
+            rels_xml.insert_str(pos, &extra);
+            *rels_bytes = rels_xml.into_bytes();
+        }
+    }
+
+    if all_story_plain.trim().is_empty() {
+        return Err(
+            "patched .docx has an empty document body; refusing to write an empty deliverable"
+                .to_string(),
+        );
+    }
+    validate_no_unresolved_placeholders(&all_story_plain, false)?;
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let zopts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, bytes) in &entries {
+            zip.start_file(name, zopts)
+                .map_err(|e| format!("failed to start zip entry `{name}`: {e}"))?;
+            zip.write_all(bytes)
+                .map_err(|e| format!("failed to write zip entry `{name}`: {e}"))?;
+        }
+        zip.finish()
+            .map_err(|e| format!("failed to finalize patched .docx zip: {e}"))?;
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+
+    let out_bytes = cursor.into_inner();
+    write_atomic_docx(&out_path, &out_bytes)?;
+    crate::verifier::verify_deliverable_file(&out_path)?;
+
+    Ok(json!({
+        "ok": true,
+        "output_path": out_path.to_string_lossy(),
+        "bytes_written": out_bytes.len(),
+        "replacements_applied": replacements_applied,
+        "sections_appended": sections_appended,
+        "header_updated": header_updated,
+        "footer_updated": footer_updated,
+        "verified": true,
+    })
+    .to_string())
+}
+
+fn structured_section_to_markdown(
+    sec: &serde_json::Map<String, Value>,
+) -> std::result::Result<String, String> {
+    let mut md = String::new();
+    if let Some(heading) = sec.get("heading").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let level = sec
+            .get("level")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .clamp(1, 6) as usize;
+        md.push_str(&"#".repeat(level));
+        md.push(' ');
+        md.push_str(heading);
+        md.push_str("\n\n");
+    }
+    if let Some(body) = sec.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        md.push_str(body);
+        md.push_str("\n\n");
+    }
+    if let Some(bullets) = sec.get("bullets").and_then(Value::as_array) {
+        for b in bullets {
+            if let Some(s) = b.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                md.push_str("- ");
+                md.push_str(s);
+                md.push('\n');
+            }
+        }
+        md.push('\n');
+    }
+    if let Some(tbl) = sec.get("table").and_then(Value::as_object) {
+        let headers: Vec<String> = tbl
+            .get("headers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !headers.is_empty() {
+            md.push_str("| ");
+            md.push_str(&headers.join(" | "));
+            md.push_str(" |\n| ");
+            md.push_str(&vec!["---"; headers.len()].join(" | "));
+            md.push_str(" |\n");
+            if let Some(rows) = tbl.get("rows").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(cells) = row.as_array() {
+                        let strs: Vec<String> = cells
+                            .iter()
+                            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                            .collect();
+                        md.push_str("| ");
+                        md.push_str(&strs.join(" | "));
+                        md.push_str(" |\n");
+                    }
+                }
+            }
+            md.push('\n');
+        }
+    }
+    Ok(md)
+}
+
+/// Inserts rendered OOXML blocks directly into `<w:body>` before the trailing `<w:sectPr>` (or
+/// `</w:body>`), strictly outside any `<w:tbl>` / `<w:tc>` so appended sections are never trapped
+/// inside table cells.
+fn insert_ooxml_at_body_end(doc_xml: &str, fragment: &str) -> std::result::Result<String, String> {
+    let body_end = doc_xml
+        .rfind("</w:body>")
+        .ok_or_else(|| "word/document.xml is missing `</w:body>`".to_string())?;
+    // Find the last top-level `<w:sectPr` before `</w:body>` (after any `</w:tbl>`).
+    let search_slice = &doc_xml[..body_end];
+    let after_last_tbl = search_slice
+        .rfind("</w:tbl>")
+        .map(|i| i + "</w:tbl>".len())
+        .unwrap_or(0);
+    let insert_pos = search_slice[after_last_tbl..]
+        .rfind("<w:sectPr")
+        .map(|rel| after_last_tbl + rel)
+        .unwrap_or(body_end);
+
+    let mut out = String::with_capacity(doc_xml.len() + fragment.len());
+    out.push_str(&doc_xml[..insert_pos]);
+    out.push_str(fragment);
+    out.push_str(&doc_xml[insert_pos..]);
+    Ok(out)
+}
+
+fn wire_docx_header_or_footer(entries: &mut [(String, Vec<u8>)], is_header: bool, rid: &str) {
+    let (part_path, target, rel_type, ct, ref_tag) = if is_header {
+        (
+            "/word/header1.xml",
+            "header1.xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+            format!("<w:headerReference w:type=\"default\" r:id=\"{rid}\"/>"),
+        )
+    } else {
+        (
+            "/word/footer1.xml",
+            "footer1.xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+            format!("<w:footerReference w:type=\"default\" r:id=\"{rid}\"/>"),
+        )
+    };
+
+    if let Some((_, ct_bytes)) = entries.iter_mut().find(|(n, _)| n == "[Content_Types].xml") {
+        let mut ct_xml = String::from_utf8_lossy(ct_bytes).to_string();
+        if !ct_xml.contains(part_path)
+            && let Some(pos) = ct_xml.rfind("</Types>")
+        {
+            ct_xml.insert_str(
+                pos,
+                &format!("<Override PartName=\"{part_path}\" ContentType=\"{ct}\"/>"),
+            );
+            *ct_bytes = ct_xml.into_bytes();
+        }
+    }
+
+    if let Some((_, rels_bytes)) = entries
+        .iter_mut()
+        .find(|(n, _)| n == "word/_rels/document.xml.rels")
+    {
+        let mut rels_xml = String::from_utf8_lossy(rels_bytes).to_string();
+        if !rels_xml.contains(target)
+            && let Some(pos) = rels_xml.rfind("</Relationships>")
+        {
+            rels_xml.insert_str(
+                pos,
+                &format!("<Relationship Id=\"{rid}\" Type=\"{rel_type}\" Target=\"{target}\"/>"),
+            );
+            *rels_bytes = rels_xml.into_bytes();
+        }
+    }
+
+    if let Some((_, doc_bytes)) = entries.iter_mut().find(|(n, _)| n == "word/document.xml") {
+        let mut doc_xml = String::from_utf8_lossy(doc_bytes).to_string();
+        if !doc_xml.contains(&ref_tag)
+            && let Some(sect_pos) = doc_xml.rfind("<w:sectPr")
+            && let Some(gt_rel) = doc_xml[sect_pos..].find('>')
+        {
+            let insert_at = sect_pos + gt_rel + 1;
+            doc_xml.insert_str(insert_at, &ref_tag);
+            *doc_bytes = doc_xml.into_bytes();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4211,5 +4689,66 @@ Kết luận cuối cùng: ưu tiên quản trị rủi ro & chọn lọc cổ p
         assert!(doc_xml.contains("Phân tích chi tiết"));
         assert!(doc_xml.contains("quan trọng"));
         assert!(doc_xml.contains("đầy đủ"));
+    }
+
+    #[test]
+    fn docx_patch_replaces_updates_header_footer_and_appends_outside_table() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let src = ws.join("report.docx");
+        convert_markdown_to_docx(
+            "# Initial Report\n\nClient: Acme Old.\n\n| Item | Cost |\n| --- | ---: |\n| Hosting | 1200 |\n",
+            &src,
+            &MarkdownToDocxOptions::default(),
+        )
+        .unwrap();
+
+        let patched = ws.join("report_patched.docx");
+        let res_str = execute_docx_patch_tool_call(
+            Some(ws),
+            &json!({
+                "path": "report.docx",
+                "output_path": "report_patched.docx",
+                "replacements": { "Acme Old": "Acme Enterprise" },
+                "header_text": "Q4 Executive Brief",
+                "footer_text": "Confidential",
+                "append_section": {
+                    "heading": "Next Steps",
+                    "level": 2,
+                    "body": "Deployment starts in January 2027.",
+                    "bullets": ["Audit network", "Cut over database"],
+                    "table": {
+                        "headers": ["Owner", "Deadline"],
+                        "rows": [["Platform", "2027-01-15"]]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["header_updated"], true);
+        assert_eq!(res["footer_updated"], true);
+        assert!(res["replacements_applied"].as_u64().unwrap() >= 1);
+
+        // Read back real file: verify text, OOXML validity, and zero heading-in-table entrapment
+        let extracted = crate::doc_tools::extract_docx_plain_text(&patched).unwrap();
+        assert!(extracted.contains("Acme Enterprise"));
+        assert!(!extracted.contains("Acme Old"));
+        assert!(extracted.contains("Next Steps"));
+        assert!(extracted.contains("Deployment starts in January 2027."));
+        assert!(crate::verifier::verify_deliverable_file(&patched).is_ok());
+
+        // Reject placeholder injection in patch
+        let err = execute_docx_patch_tool_call(
+            Some(ws),
+            &json!({
+                "path": "report_patched.docx",
+                "append_markdown": "## Draft\n\nNgày lập: DD/MM/YYYY"
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("DD/MM/YYYY") || err.contains("placeholder"));
     }
 }

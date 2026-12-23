@@ -1,5 +1,5 @@
-//! Tracks open stateful Craft MCP document handles (`word`, `grid`, `deck`) and guarantees
-//! save-early reminders plus automatic checkpoint saves before context compaction, context
+//! Tracks open stateful Craft MCP document handles (`word`, `grid`, `deck`, `pdf`) and guarantees
+//! save-early reminders plus automatic checkpoint saves/closes before context compaction, context
 //! handoff, step/turn exhaustion, or final verification.
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,15 @@ pub struct CraftAutosavePlan {
     pub target_path: PathBuf,
 }
 
-/// Per-job / per-worker tracker for stateful Craft MCP document sessions (`word`, `grid`, `deck`).
+/// Planned MCP close invocation for an open stateful Craft document handle (e.g. `pdf__doc_close`).
+#[derive(Debug, Clone)]
+pub struct CraftClosePlan {
+    pub server: String,
+    pub close_tool: String,
+    pub args: Value,
+}
+
+/// Per-job / per-worker tracker for stateful Craft MCP document sessions (`word`, `grid`, `deck`, `pdf`).
 #[derive(Debug, Clone, Default)]
 pub struct CraftSessionTracker {
     handles: Vec<OpenCraftHandle>,
@@ -60,7 +68,7 @@ impl CraftSessionTracker {
             return;
         };
         let srv = raw_srv.trim().to_ascii_lowercase();
-        if !matches!(srv.as_str(), "word" | "grid" | "deck") {
+        if !matches!(srv.as_str(), "word" | "grid" | "deck" | "pdf") {
             return;
         }
         let tool = raw_tool.trim().to_ascii_lowercase();
@@ -232,6 +240,79 @@ impl CraftSessionTracker {
         plans
     }
 
+    /// Returns the most recently tracked non-null active document handle for `server`, if any.
+    pub fn active_handle(&self, server: &str) -> Option<&Value> {
+        let srv = server.trim().to_ascii_lowercase();
+        self.handles
+            .iter()
+            .rev()
+            .find(|e| e.server == srv && !e.handle.is_null())
+            .map(|e| &e.handle)
+    }
+
+    /// Resolves and injects the tracked active `doc` handle into `args` when omitted, `null`, or `0`
+    /// for stateful `word`/`grid`/`deck`/`pdf` operations so callers do not leak or guess doc IDs.
+    /// Returns `true` if `args` was updated with a tracked handle.
+    pub fn resolve_or_inject_doc_handle(&self, tool_name: &str, args: &mut Value) -> bool {
+        let Some((raw_srv, raw_tool)) = tool_name.split_once("__") else {
+            return false;
+        };
+        let srv = raw_srv.trim().to_ascii_lowercase();
+        if !matches!(srv.as_str(), "word" | "grid" | "deck" | "pdf") {
+            return false;
+        }
+        let tool = raw_tool.trim().to_ascii_lowercase();
+        if is_craft_open_or_new_call(&tool, args)
+            || tool.starts_with("list_")
+            || tool == "tool_search"
+            || tool == "command_list"
+        {
+            return false;
+        }
+        let Some(handle) = self.active_handle(&srv).cloned() else {
+            return false;
+        };
+        let Some(obj) = args.as_object_mut() else {
+            return false;
+        };
+        let needs_inject = match obj.get("doc") {
+            None | Some(Value::Null) => true,
+            Some(Value::Number(n)) => n.as_i64() == Some(0),
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if needs_inject {
+            obj.insert("doc".to_string(), handle);
+            return true;
+        }
+        false
+    }
+
+    /// Plans deterministic close calls for open handles (optionally filtered to a single server
+    /// such as `Some("pdf")`) so open file locks are released cleanly at turn/job end.
+    pub fn plan_autoclose_calls(&self, server_filter: Option<&str>) -> Vec<CraftClosePlan> {
+        let mut plans = Vec::new();
+        for entry in &self.handles {
+            if let Some(filter) = server_filter
+                && !entry.server.eq_ignore_ascii_case(filter)
+            {
+                continue;
+            }
+            let close_tool = close_tool_for_server(&entry.server).to_string();
+            let args = if entry.server == "deck" || entry.handle.is_null() {
+                json!({})
+            } else {
+                json!({ "doc": entry.handle })
+            };
+            plans.push(CraftClosePlan {
+                server: entry.server.clone(),
+                close_tool,
+                args,
+            });
+        }
+        plans
+    }
+
     /// Marks a handle clean and records its persisted `target_path` once an autosave succeeds.
     pub fn mark_autosaved(&mut self, server: &str, handle: Option<&Value>, target_path: PathBuf) {
         let entry_opt = if let Some(h) = handle {
@@ -279,6 +360,7 @@ impl CraftSessionTracker {
             "word" => "draft_document.docx",
             "grid" => "draft_workbook.xlsx",
             "deck" => "draft_presentation.pptx",
+            "pdf" => "draft_document.pdf",
             _ => "draft_output.bin",
         };
         workspace.join(fallback_name)
@@ -290,7 +372,18 @@ pub fn save_tool_for_server(server: &str) -> &'static str {
         "word" => "word__save_document",
         "grid" => "grid__save_workbook",
         "deck" => "deck__save_presentation",
+        "pdf" => "pdf__doc_save",
         _ => "file__write_text",
+    }
+}
+
+pub fn close_tool_for_server(server: &str) -> &'static str {
+    match server {
+        "word" => "word__close_document",
+        "grid" => "grid__close_workbook",
+        "deck" => "deck__close_presentation",
+        "pdf" => "pdf__doc_close",
+        _ => "noop",
     }
 }
 
@@ -299,6 +392,7 @@ pub fn default_extension_for_server(server: &str) -> &'static str {
         "word" => "docx",
         "grid" => "xlsx",
         "deck" => "pptx",
+        "pdf" => "pdf",
         _ => "dat",
     }
 }
@@ -428,7 +522,16 @@ fn is_craft_readonly_inspection(raw_tool: &str, args: &Value) -> bool {
         || raw_tool.starts_with("read_")
         || raw_tool.starts_with("get_")
         || raw_tool.starts_with("render_")
-        || raw_tool == "evaluate_formula"
+        || raw_tool.starts_with("text_")
+        || matches!(
+            raw_tool,
+            "evaluate_formula"
+                | "doc_info"
+                | "doc_inspect"
+                | "page_render"
+                | "tool_search"
+                | "command_list"
+        )
     {
         return true;
     }
@@ -664,5 +767,60 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("draft_workbook.xlsx")
         );
+    }
+
+    #[test]
+    fn tracks_pdf_handles_injects_active_doc_and_plans_autoclose() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let mut tracker = CraftSessionTracker::new();
+
+        tracker.record_tool_success(
+            "pdf__doc_open",
+            &json!({ "path": "contract.pdf" }),
+            r#"{"doc": 3, "pages": 5}"#,
+            true,
+            ws,
+        );
+        assert_eq!(tracker.active_handle("pdf"), Some(&json!(3)));
+        assert!(!tracker.has_dirty_handles());
+
+        // Read-only PDF ops keep handle clean
+        tracker.record_tool_success(
+            "pdf__text_extract",
+            &json!({ "doc": 3, "format": "text" }),
+            r#"{"text": "Contract text"}"#,
+            true,
+            ws,
+        );
+        assert!(!tracker.has_dirty_handles());
+
+        // Auto-inject active doc handle when omitted, null, or 0
+        let mut args_omitted = json!({ "format": "text" });
+        assert!(tracker.resolve_or_inject_doc_handle("pdf__text_extract", &mut args_omitted));
+        assert_eq!(args_omitted["doc"], json!(3));
+
+        let mut args_zero = json!({ "doc": 0 });
+        assert!(tracker.resolve_or_inject_doc_handle("pdf__doc_info", &mut args_zero));
+        assert_eq!(args_zero["doc"], json!(3));
+
+        // Mutating PDF call marks dirty and plans pdf__doc_save + pdf__doc_close
+        tracker.record_tool_success(
+            "pdf__tool_call",
+            &json!({ "name": "form_fill", "arguments": { "doc": 3 } }),
+            r#"{"ok": true}"#,
+            false,
+            ws,
+        );
+        assert!(tracker.has_dirty_handles());
+        let save_plans = tracker.plan_autosave_calls(ws, &["filled.pdf".to_string()]);
+        assert_eq!(save_plans.len(), 1);
+        assert_eq!(save_plans[0].save_tool, "pdf__doc_save");
+        assert_eq!(save_plans[0].args["doc"], json!(3));
+
+        let close_plans = tracker.plan_autoclose_calls(Some("pdf"));
+        assert_eq!(close_plans.len(), 1);
+        assert_eq!(close_plans[0].close_tool, "pdf__doc_close");
+        assert_eq!(close_plans[0].args["doc"], json!(3));
     }
 }

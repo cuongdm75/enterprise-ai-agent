@@ -434,6 +434,7 @@ pub fn execute_spec_to_xlsx_tool(
 
     let spec = parse_workbook_spec_from_args(workspace, args)?;
     let report = build_xlsx_from_spec(&spec, &out_path)?;
+    crate::verifier::verify_deliverable_file(&report.output_path)?;
 
     Ok(json!({
         "ok": true,
@@ -5401,6 +5402,570 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Tool specification for stateless atomic `.xlsx` patching (`doc__xlsx_patch`).
+pub fn xlsx_patch_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "doc__xlsx_patch".to_string(),
+        description: "Stateless path-based atomic `.xlsx` patcher: update cells or 2D ranges using `'Sheet Name'!A1` / `Sheet1!A1:C5` (also accepts optional `sheet` fallback without failing), add new sheets, rename sheets, and set Excel formulas with automatic cached `<v>` evaluation and zero-error audit. Writes atomically and verifies via `doc__xlsx_audit` before returning ok.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the existing `.xlsx` workbook inside `<workspace>`"
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional destination `.xlsx` path inside `<workspace>` (defaults to atomic in-place update of `path`)"
+                },
+                "updates": {
+                    "type": "array",
+                    "description": "List of cell/range updates: `{ range: \"'Sheet 1'!A1\" | \"A1:C3\", sheet?: \"Sheet 1\", value?: scalar | rich_cell, values?: [[scalar]], formula?: \"=SUM(B2:B5)\" }`",
+                    "items": { "type": "object" }
+                },
+                "add_sheets": {
+                    "type": "array",
+                    "description": "Optional list of new sheet specs `{ name, headers?, columns?, rows: [[...]] }` to append",
+                    "items": { "type": "object" }
+                },
+                "rename_sheets": {
+                    "type": "array",
+                    "description": "Optional list of `{ from: \"OldName\", to: \"NewName\" }` sheet renames",
+                    "items": { "type": "object" }
+                }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+/// Executes `doc__xlsx_patch` with atomic save + `doc__xlsx_audit` deliverable verification.
+pub fn execute_xlsx_patch_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let raw_path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `path` argument for `doc__xlsx_patch`".to_string())?;
+    let src_path = resolve_input_path(workspace, raw_path);
+    if !src_path.is_file() {
+        return Err(format!("source .xlsx not found: `{}`", src_path.display()));
+    }
+
+    let raw_out = args
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_path);
+    let out_path = resolve_and_prepare_output_path(workspace, raw_out)?;
+
+    let mut spec = load_xlsx_into_workbook_spec(&src_path)?;
+    let mut cells_updated = 0usize;
+    let mut sheets_added = 0usize;
+    let mut sheets_renamed = 0usize;
+
+    // 1. Rename sheets
+    if let Some(renames) = args.get("rename_sheets").and_then(Value::as_array) {
+        for (idx, item) in renames.iter().enumerate() {
+            let from = item
+                .get("from")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("`rename_sheets[{idx}].from` must be a non-empty string"))?;
+            let to = item
+                .get("to")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("`rename_sheets[{idx}].to` must be a non-empty string"))?;
+            let target = spec
+                .sheets
+                .iter_mut()
+                .find(|s| s.name.eq_ignore_ascii_case(from))
+                .ok_or_else(|| format!("sheet `{from}` not found for rename"))?;
+            target.name = to.to_string();
+            sheets_renamed += 1;
+        }
+    }
+
+    // 2. Add sheets
+    if let Some(add_arr) = args.get("add_sheets").and_then(Value::as_array) {
+        let mut used_names_lower: HashSet<String> = spec
+            .sheets
+            .iter()
+            .map(|s| s.name.to_ascii_lowercase())
+            .collect();
+        for (idx, sh_val) in add_arr.iter().enumerate() {
+            let new_sheet = parse_single_sheet_spec(
+                sh_val,
+                spec.sheets.len() + idx,
+                &mut used_names_lower,
+                false,
+            )?;
+            spec.sheets.push(new_sheet);
+            sheets_added += 1;
+        }
+    }
+
+    // 3. Apply cell / range / formula updates
+    if let Some(updates) = args.get("updates").and_then(Value::as_array) {
+        for (u_idx, upd) in updates.iter().enumerate() {
+            let Some(obj) = upd.as_object() else {
+                return Err(format!("`updates[{u_idx}]` must be a JSON object"));
+            };
+            let raw_range = obj
+                .get("range")
+                .or_else(|| obj.get("cell"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("`updates[{u_idx}]` missing `range` (e.g. `'Sheet1'!A1`)"))?;
+            let fallback_sheet = obj
+                .get("sheet")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let (sheet_name_opt, a1_part) = split_sheet_and_range(raw_range);
+            let effective_sheet_name = sheet_name_opt.or(fallback_sheet);
+
+            let sheet_idx = if let Some(target_name) = effective_sheet_name {
+                spec.sheets
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(target_name))
+                    .ok_or_else(|| {
+                        let available: Vec<&str> =
+                            spec.sheets.iter().map(|s| s.name.as_str()).collect();
+                        format!(
+                            "`updates[{u_idx}]` references unknown sheet `{target_name}` (available: {})",
+                            available.join(", ")
+                        )
+                    })?
+            } else if !spec.sheets.is_empty() {
+                0
+            } else {
+                return Err("workbook has no sheets to update".to_string());
+            };
+
+            let start_coord_str = a1_part.split(':').next().unwrap_or(a1_part).trim();
+            let (start_col, start_row) = parse_a1_coord(start_coord_str).ok_or_else(|| {
+                format!(
+                    "`updates[{u_idx}]` has invalid A1 coordinate `{start_coord_str}` in `{raw_range}`"
+                )
+            })?;
+
+            let sheet = &mut spec.sheets[sheet_idx];
+            flatten_sheet_to_grid(sheet);
+
+            if let Some(matrix) = obj.get("values").and_then(Value::as_array) {
+                for (r_off, row_val) in matrix.iter().enumerate() {
+                    let row_cells = row_val.as_array().ok_or_else(|| {
+                        format!("`updates[{u_idx}].values[{r_off}]` must be an array of cell values")
+                    })?;
+                    let r = start_row + r_off;
+                    ensure_sheet_grid_size(sheet, r + 1, start_col + row_cells.len());
+                    for (c_off, cell_val) in row_cells.iter().enumerate() {
+                        let c = start_col + c_off;
+                        let loc = format!("{}!{}{}", sheet.name, col_index_to_letters(c), r + 1);
+                        sheet.rows[r][c] = parse_cell_spec(cell_val, None, &loc, false)?;
+                        cells_updated += 1;
+                    }
+                }
+            } else if let Some(formula_str) = obj.get("formula").and_then(Value::as_str) {
+                let normalized = if formula_str.trim().starts_with('=') {
+                    formula_str.trim().to_string()
+                } else {
+                    format!("={}", formula_str.trim())
+                };
+                ensure_sheet_grid_size(sheet, start_row + 1, start_col + 1);
+                let loc = format!(
+                    "{}!{}{}",
+                    sheet.name,
+                    col_index_to_letters(start_col),
+                    start_row + 1
+                );
+                sheet.rows[start_row][start_col] =
+                    parse_cell_spec(&Value::String(normalized), None, &loc, false)?;
+                cells_updated += 1;
+            } else if let Some(val) = obj.get("value") {
+                ensure_sheet_grid_size(sheet, start_row + 1, start_col + 1);
+                let loc = format!(
+                    "{}!{}{}",
+                    sheet.name,
+                    col_index_to_letters(start_col),
+                    start_row + 1
+                );
+                sheet.rows[start_row][start_col] = parse_cell_spec(val, None, &loc, false)?;
+                cells_updated += 1;
+            } else {
+                return Err(format!(
+                    "`updates[{u_idx}]` must specify one of `value`, `values`, or `formula`"
+                ));
+            }
+        }
+    }
+
+    if cells_updated == 0 && sheets_added == 0 && sheets_renamed == 0 {
+        return Err(
+            "`doc__xlsx_patch` requires at least one of: `updates`, `add_sheets`, or `rename_sheets`"
+                .to_string(),
+        );
+    }
+
+    let report = build_xlsx_from_spec(&spec, &out_path)?;
+    crate::verifier::verify_deliverable_file(&report.output_path)?;
+
+    Ok(json!({
+        "ok": true,
+        "output_path": report.output_path.to_string_lossy(),
+        "bytes_written": report.bytes_written,
+        "sheet_count": report.sheet_count,
+        "cells_updated": cells_updated,
+        "sheets_added": sheets_added,
+        "sheets_renamed": sheets_renamed,
+        "formula_cells": report.formula_cells,
+        "cached_formulas": report.cached_formulas,
+        "verified": true,
+    })
+    .to_string())
+}
+
+fn split_sheet_and_range(raw: &str) -> (Option<&str>, &str) {
+    let trimmed = raw.trim();
+    if let Some(bang) = trimmed.rfind('!') {
+        let raw_sheet = trimmed[..bang].trim();
+        let a1 = trimmed[bang + 1..].trim();
+        let sheet = raw_sheet
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(raw_sheet)
+            .trim();
+        let sheet_opt = (!sheet.is_empty()).then_some(sheet);
+        (sheet_opt, a1)
+    } else {
+        (None, trimmed)
+    }
+}
+
+fn flatten_sheet_to_grid(sheet: &mut SheetSpec) {
+    if sheet.has_header_row && !sheet.columns.is_empty() {
+        let header_row: Vec<RichCellSpec> = sheet
+            .columns
+            .iter()
+            .map(|c| RichCellSpec {
+                payload: CellPayload::Text(c.header.clone()),
+                bold: Some(true),
+                ..RichCellSpec::empty()
+            })
+            .collect();
+        sheet.rows.insert(0, header_row);
+        sheet.columns.clear();
+        sheet.has_header_row = false;
+    }
+    if let Some(sub) = sheet.subtitle.take() {
+        sheet.rows.insert(
+            0,
+            vec![RichCellSpec {
+                payload: CellPayload::Text(sub),
+                ..RichCellSpec::empty()
+            }],
+        );
+    }
+    if let Some(title) = sheet.title.take() {
+        sheet.rows.insert(
+            0,
+            vec![RichCellSpec {
+                payload: CellPayload::Text(title),
+                bold: Some(true),
+                ..RichCellSpec::empty()
+            }],
+        );
+    }
+}
+
+fn ensure_sheet_grid_size(sheet: &mut SheetSpec, min_rows: usize, min_cols: usize) {
+    while sheet.rows.len() < min_rows {
+        sheet.rows.push(Vec::new());
+    }
+    for row in &mut sheet.rows {
+        while row.len() < min_cols {
+            row.push(RichCellSpec::empty());
+        }
+    }
+}
+
+fn load_xlsx_into_workbook_spec(path: &Path) -> std::result::Result<WorkbookSpec, String> {
+    use std::io::Read;
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("`{}` is not a valid .xlsx ZIP archive: {e}", path.display()))?;
+
+    let read_opt = |arch: &mut zip::ZipArchive<File>, name: &str| -> Option<String> {
+        let mut entry = arch.by_name(name).ok()?;
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    };
+
+    let wb_xml = read_opt(&mut archive, "xl/workbook.xml")
+        .ok_or_else(|| "missing `xl/workbook.xml`".to_string())?;
+    let rels_xml = read_opt(&mut archive, "xl/_rels/workbook.xml.rels").unwrap_or_default();
+    let shared_xml = read_opt(&mut archive, "xl/sharedStrings.xml").unwrap_or_default();
+
+    let shared_strings = parse_shared_strings_simple(&shared_xml);
+    let rel_targets = parse_workbook_rels_simple(&rels_xml);
+    let sheet_entries = parse_workbook_sheets_simple(&wb_xml);
+
+    let mut sheets = Vec::new();
+    for (idx, (sheet_name, rid)) in sheet_entries.into_iter().enumerate() {
+        let target = rel_targets
+            .get(&rid)
+            .cloned()
+            .unwrap_or_else(|| format!("worksheets/sheet{}.xml", idx + 1));
+        let full_target = if target.starts_with("xl/") {
+            target
+        } else {
+            format!("xl/{}", target.trim_start_matches('/'))
+        };
+        let ws_xml = read_opt(&mut archive, &full_target).unwrap_or_default();
+        let rows = parse_worksheet_cells_simple(&ws_xml, &shared_strings);
+        sheets.push(SheetSpec {
+            name: sheet_name,
+            title: None,
+            subtitle: None,
+            columns: Vec::new(),
+            has_header_row: false,
+            rows,
+            freeze_rows: None,
+            freeze_cols: 0,
+            autofilter: false,
+            table_style: None,
+            zebra_stripes: None,
+            show_gridlines: true,
+            tab_color: None,
+            merges: Vec::new(),
+        });
+    }
+
+    if sheets.is_empty() {
+        return Err(format!("workbook `{}` contains 0 sheets", path.display()));
+    }
+
+    Ok(WorkbookSpec {
+        title: None,
+        author: None,
+        font_name: "Arial".to_string(),
+        font_size_pt: 10.0,
+        table_style: TableStylePreset::Navy,
+        auto_color_formulas: true,
+        color_code_inputs: false,
+        allow_placeholders: false,
+        allow_formula_errors: false,
+        sheets,
+    })
+}
+
+fn parse_shared_strings_simple(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(si_rel) = xml[cursor..].find("<si") {
+        let si_start = cursor + si_rel;
+        let Some(close_rel) = xml[si_start..].find("</si>") else {
+            break;
+        };
+        let si_block = &xml[si_start..si_start + close_rel];
+        let mut text = String::new();
+        let mut t_cur = 0usize;
+        while let Some(t_rel) = si_block[t_cur..].find("<t") {
+            let t_start = t_cur + t_rel;
+            let Some(gt_rel) = si_block[t_start..].find('>') else {
+                break;
+            };
+            let content_start = t_start + gt_rel + 1;
+            if si_block[t_start..content_start].ends_with("/>") {
+                t_cur = content_start;
+                continue;
+            }
+            let Some(t_end_rel) = si_block[content_start..].find("</t>") else {
+                break;
+            };
+            text.push_str(&unescape_xml_basic(
+                &si_block[content_start..content_start + t_end_rel],
+            ));
+            t_cur = content_start + t_end_rel + 4;
+        }
+        out.push(text);
+        cursor = si_start + close_rel + 5;
+    }
+    out
+}
+
+fn parse_workbook_rels_simple(xml: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find("<Relationship ") {
+        let start = cursor + rel;
+        let Some(gt) = xml[start..].find('>') else {
+            break;
+        };
+        let tag = &xml[start..=start + gt];
+        if let (Some(id), Some(target)) = (
+            extract_xml_attr_simple(tag, "Id"),
+            extract_xml_attr_simple(tag, "Target"),
+        ) {
+            map.insert(id, target);
+        }
+        cursor = start + gt + 1;
+    }
+    map
+}
+
+fn parse_workbook_sheets_simple(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find("<sheet ") {
+        let start = cursor + rel;
+        let Some(gt) = xml[start..].find('>') else {
+            break;
+        };
+        let tag = &xml[start..=start + gt];
+        if let Some(name) = extract_xml_attr_simple(tag, "name") {
+            let rid = extract_xml_attr_simple(tag, "r:id").unwrap_or_default();
+            out.push((unescape_xml_basic(&name), rid));
+        }
+        cursor = start + gt + 1;
+    }
+    out
+}
+
+fn parse_worksheet_cells_simple(xml: &str, shared_strings: &[String]) -> Vec<Vec<RichCellSpec>> {
+    let mut coords: Vec<(usize, usize, RichCellSpec)> = Vec::new();
+    let mut max_row = 0usize;
+    let mut max_col = 0usize;
+    let mut cursor = 0usize;
+
+    while let Some(rel) = xml[cursor..].find("<c ") {
+        let start = cursor + rel;
+        let Some(gt_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let open_end = start + gt_rel + 1;
+        let open_tag = &xml[start..open_end];
+        let is_self_closing = open_tag.ends_with("/>");
+        let inner = if is_self_closing {
+            cursor = open_end;
+            ""
+        } else if let Some(close_rel) = xml[open_end..].find("</c>") {
+            let s = &xml[open_end..open_end + close_rel];
+            cursor = open_end + close_rel + 4;
+            s
+        } else {
+            cursor = open_end;
+            ""
+        };
+
+        let Some(r_attr) = extract_xml_attr_simple(open_tag, "r") else {
+            continue;
+        };
+        let Some((col, row)) = parse_a1_coord(&r_attr) else {
+            continue;
+        };
+        let cell_type = extract_xml_attr_simple(open_tag, "t").unwrap_or_default();
+
+        let payload = if let Some(f_inner) = extract_tag_inner_simple(inner, "f") {
+            let cleaned = unescape_xml_basic(&f_inner);
+            CellPayload::Formula(cleaned.trim_start_matches('=').to_string())
+        } else if cell_type == "s" {
+            let idx = extract_tag_inner_simple(inner, "v")
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            match idx.and_then(|i| shared_strings.get(i)) {
+                Some(s) => CellPayload::Text(s.clone()),
+                None => CellPayload::Empty,
+            }
+        } else if cell_type == "inlineStr" {
+            let t = extract_tag_inner_simple(inner, "t")
+                .map(|s| unescape_xml_basic(&s))
+                .unwrap_or_default();
+            CellPayload::Text(t)
+        } else if cell_type == "str" {
+            let v = extract_tag_inner_simple(inner, "v")
+                .map(|s| unescape_xml_basic(&s))
+                .unwrap_or_default();
+            CellPayload::Text(v)
+        } else if cell_type == "b" {
+            let b = extract_tag_inner_simple(inner, "v")
+                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+            CellPayload::Bool(b)
+        } else if let Some(v_raw) = extract_tag_inner_simple(inner, "v") {
+            if let Ok(num) = v_raw.trim().parse::<f64>() {
+                CellPayload::Number(num)
+            } else {
+                CellPayload::Text(unescape_xml_basic(&v_raw))
+            }
+        } else {
+            CellPayload::Empty
+        };
+
+        if !matches!(payload, CellPayload::Empty) {
+            max_row = max_row.max(row + 1);
+            max_col = max_col.max(col + 1);
+            coords.push((
+                row,
+                col,
+                RichCellSpec {
+                    payload,
+                    ..RichCellSpec::empty()
+                },
+            ));
+        }
+    }
+
+    let mut rows = vec![vec![RichCellSpec::empty(); max_col]; max_row];
+    for (r, c, cell) in coords {
+        rows[r][c] = cell;
+    }
+    rows
+}
+
+fn extract_xml_attr_simple(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_tag_inner_simple(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let start = xml.find(&open)?;
+    let next_b = xml.as_bytes().get(start + open.len()).copied();
+    if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+        return None;
+    }
+    let gt = xml[start..].find('>')?;
+    let content_start = start + gt + 1;
+    if xml[start..content_start].ends_with("/>") {
+        return Some(String::new());
+    }
+    let close = format!("</{tag}>");
+    let end_rel = xml[content_start..].find(&close)?;
+    Some(xml[content_start..content_start + end_rel].to_string())
+}
+
+fn unescape_xml_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5702,5 +6267,82 @@ mod tests {
         )
         .unwrap_err();
         assert!(esc_err.contains("sandbox violation") || esc_err.contains("outside workspace"));
+    }
+
+    #[test]
+    fn xlsx_patch_updates_range_with_formula_add_and_rename_sheets_real_file() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        execute_spec_to_xlsx_tool(
+            Some(ws),
+            &json!({
+                "output_path": "budget.xlsx",
+                "sheets": [{
+                    "name": "Q1 Data",
+                    "headers": ["Item", "Amount"],
+                    "rows": [
+                        ["Cloud", 1000],
+                        ["Support", 500],
+                        ["Total", "=SUM(B2:B3)"]
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+
+        let patched_str = execute_xlsx_patch_tool(
+            Some(ws),
+            &json!({
+                "path": "budget.xlsx",
+                "output_path": "budget_v2.xlsx",
+                "rename_sheets": [{ "from": "Q1 Data", "to": "Summary" }],
+                "updates": [
+                    { "range": "'Summary'!B2", "value": 1500 },
+                    { "range": "B4", "sheet": "Summary", "formula": "=SUM(B2:B3)" }
+                ],
+                "add_sheets": [{
+                    "name": "Notes",
+                    "headers": ["Key", "Value"],
+                    "rows": [["Owner", "Finance Team"]]
+                }]
+            }),
+        )
+        .unwrap();
+        let res: Value = serde_json::from_str(&patched_str).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["sheet_count"], 2);
+        assert_eq!(res["sheets_renamed"], 1);
+        assert_eq!(res["sheets_added"], 1);
+        assert_eq!(res["cells_updated"], 2);
+
+        let patched = ws.join("budget_v2.xlsx");
+        let audit_str = execute_doc_tool(
+            "doc__xlsx_audit",
+            &json!({ "path": patched.to_string_lossy() }),
+            65_536,
+        )
+        .unwrap();
+        let audit: Value = serde_json::from_str(&audit_str).unwrap();
+        assert_eq!(audit["status"], "success");
+        assert_eq!(audit["totalErrors"], 0);
+        assert_eq!(audit["uncachedFormulas"], 0);
+
+        let text = crate::doc_tools::extract_xlsx_plain_text(&patched).unwrap();
+        assert!(text.contains("## Sheet: Summary"));
+        assert!(text.contains("## Sheet: Notes"));
+        assert!(text.contains("2000"));
+        assert!(text.contains("Finance Team"));
+
+        // Placeholder rejection on patch
+        let ph_err = execute_xlsx_patch_tool(
+            Some(ws),
+            &json!({
+                "path": "budget_v2.xlsx",
+                "updates": [{ "range": "'Summary'!A2", "value": "[Giá]" }]
+            }),
+        )
+        .unwrap_err();
+        assert!(ph_err.contains("[Giá]") || ph_err.contains("placeholder"));
     }
 }

@@ -2576,6 +2576,7 @@ pub fn build_pptx_from_outline(
 
     let archive_bytes = encode_pptx_zip(deck, &slides, &media)?;
     write_atomic(output_path, &archive_bytes)?;
+    crate::verifier::verify_deliverable_file(output_path)?;
 
     let mut layouts_used = Vec::new();
     for s in &slides {
@@ -4577,6 +4578,755 @@ fn encode_pptx_zip(
     Ok(cursor.into_inner())
 }
 
+/// Tool specification for stateless atomic `.pptx` patching (`doc__pptx_patch`).
+pub fn pptx_patch_tool_spec() -> agent_types::ToolSpec {
+    agent_types::ToolSpec {
+        name: "doc__pptx_patch".to_string(),
+        description: "Stateless path-based atomic `.pptx` patcher: update slide text/notes, replace text across slides, add new slides with coherent layouts and `>=14pt` auto-split overflow guard, delete slides, and reorder slides. Writes atomically and verifies via `doc__pptx_inventory` QA before returning ok.".to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the existing `.pptx` deck inside `<workspace>`"
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional destination `.pptx` path inside `<workspace>` (defaults to atomic in-place update of `path`)"
+                },
+                "replacements": {
+                    "type": "object",
+                    "description": "Optional global `{ \"old text\": \"new text\" }` replacement map applied across slides and notes"
+                },
+                "update_slides": {
+                    "type": "array",
+                    "description": "Optional list of `{ slide_index (1-based), title?, body?, bullets?, layout?, notes?, replacements?: {old: new} }`",
+                    "items": { "type": "object" }
+                },
+                "add_slides": {
+                    "type": "array",
+                    "description": "Optional list of new slide specs (`layout`, `title`, `bullets?`, `body?`, `headers?`, `rows?`, `big_number?`, `quote?`, `notes?`, `insert_at?` 1-based)",
+                    "items": { "type": "object" }
+                },
+                "delete_slides": {
+                    "type": "array",
+                    "description": "Optional list of 1-based slide indices to delete",
+                    "items": { "type": "integer", "minimum": 1 }
+                },
+                "reorder_slides": {
+                    "type": "array",
+                    "description": "Optional permutation of 1-based slide indices (e.g. `[1, 3, 2]`) defining the new slide order",
+                    "items": { "type": "integer", "minimum": 1 }
+                },
+                "theme": {
+                    "description": "Optional theme preset name for newly added/rebuilt slides"
+                }
+            },
+            "required": ["path"]
+        }),
+    }
+}
+
+/// Executes `doc__pptx_patch` with atomic save + `doc__pptx_inventory` deliverable verification.
+pub fn execute_pptx_patch_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `path` argument for `doc__pptx_patch`".to_string())?;
+    let src_path = resolve_path(workspace, raw_path);
+    if !src_path.is_file() {
+        return Err(format!("source .pptx not found: `{}`", src_path.display()));
+    }
+
+    let raw_out = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_path);
+    let out_path = resolve_workspace_output_path(workspace, raw_out)?;
+
+    let theme = match args.get("theme").filter(|v| !v.is_null()) {
+        Some(v) => PptxTheme::from_json_value(v)?,
+        None => PptxTheme::default(),
+    };
+
+    // Load all ZIP entries from the existing `.pptx`.
+    let file = File::open(&src_path)
+        .map_err(|e| format!("failed to open `{}`: {e}", src_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("`{}` is not a valid .pptx ZIP archive: {e}", src_path.display()))?;
+
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("failed to read pptx entry #{idx}: {e}"))?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name.ends_with('/') {
+            continue;
+        }
+        let mut data = Vec::with_capacity(entry.size().min(8 * 1024 * 1024) as usize);
+        entry
+            .read_to_end(&mut data)
+            .map_err(|e| format!("failed reading pptx entry `{name}`: {e}"))?;
+        entries.insert(name, data);
+    }
+
+    if !entries.contains_key("ppt/presentation.xml") {
+        return Err(format!(
+            "`{}` is missing required `ppt/presentation.xml`",
+            src_path.display()
+        ));
+    }
+
+    let mut pres_xml = String::from_utf8(
+        entries
+            .get("ppt/presentation.xml")
+            .cloned()
+            .unwrap_or_default(),
+    )
+    .map_err(|e| format!("`ppt/presentation.xml` is not valid UTF-8: {e}"))?;
+    let mut pres_rels_xml = String::from_utf8(
+        entries
+            .get("ppt/_rels/presentation.xml.rels")
+            .cloned()
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let mut ct_xml = String::from_utf8(
+        entries
+            .get("[Content_Types].xml")
+            .cloned()
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default();
+
+    // Parse ordered slide list `(sld_id_num, r_id, part_path)` from `ppt/presentation.xml`.
+    let rel_map = parse_pptx_rels_map(&pres_rels_xml);
+    let mut slide_order: Vec<(u32, String, String)> = parse_pptx_sld_id_lst(&pres_xml)
+        .into_iter()
+        .map(|(id, rid)| {
+            let target = rel_map
+                .get(&rid)
+                .cloned()
+                .unwrap_or_else(|| format!("slides/slide{id}.xml"));
+            let full = if target.starts_with("ppt/") {
+                target
+            } else {
+                format!("ppt/{}", target.trim_start_matches('/'))
+            };
+            (id, rid, full)
+        })
+        .collect();
+
+    if slide_order.is_empty() {
+        return Err(format!("presentation `{}` contains 0 slides", src_path.display()));
+    }
+
+    let mut replacements_applied = 0usize;
+    let mut slides_updated = 0usize;
+    let mut slides_added = 0usize;
+    let mut slides_deleted = 0usize;
+    let mut reordered = false;
+
+    // 1. Global text replacements across all slide & notes XML parts.
+    if let Some(repl_obj) = args.get("replacements").and_then(Value::as_object) {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (k, v) in repl_obj {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let val = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            if let Some(ph) = find_unresolved_pptx_placeholder(&val) {
+                return Err(format!(
+                    "replacement value for `{key}` contains unresolved placeholder `{ph}`"
+                ));
+            }
+            pairs.push((key.to_string(), val));
+        }
+        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        if !pairs.is_empty() {
+            for (name, bytes) in &mut entries {
+                if (name.starts_with("ppt/slides/slide") || name.starts_with("ppt/notesSlides/notesSlide"))
+                    && name.ends_with(".xml")
+                    && let Ok(xml) = std::str::from_utf8(bytes)
+                {
+                    let (updated, cnt) = replace_drawingml_text_nodes(xml, &pairs);
+                    if cnt > 0 {
+                        replacements_applied += cnt;
+                        *bytes = updated.into_bytes();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Per-slide updates (text replacements, rebuilt content with >=14pt guard, or speaker notes).
+    if let Some(upd_arr) = args.get("update_slides").and_then(Value::as_array) {
+        for (u_idx, item) in upd_arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return Err(format!("`update_slides[{u_idx}]` must be a JSON object"));
+            };
+            let slide_index = obj
+                .get("slide_index")
+                .or_else(|| obj.get("slide"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("`update_slides[{u_idx}]` missing 1-based `slide_index`"))?
+                as usize;
+            if slide_index == 0 || slide_index > slide_order.len() {
+                return Err(format!(
+                    "`update_slides[{u_idx}].slide_index` ({slide_index}) out of range 1..={}",
+                    slide_order.len()
+                ));
+            }
+            let slide_part = slide_order[slide_index - 1].2.clone();
+
+            // Per-slide text replacements
+            if let Some(s_repl) = obj.get("replacements").and_then(Value::as_object) {
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                for (k, v) in s_repl {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let val = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                    if let Some(ph) = find_unresolved_pptx_placeholder(&val) {
+                        return Err(format!(
+                            "slide {slide_index} replacement for `{key}` contains unresolved placeholder `{ph}`"
+                        ));
+                    }
+                    pairs.push((key.to_string(), val));
+                }
+                if !pairs.is_empty()
+                    && let Some(bytes) = entries.get_mut(&slide_part)
+                    && let Ok(xml) = std::str::from_utf8(bytes)
+                {
+                    let (updated, cnt) = replace_drawingml_text_nodes(xml, &pairs);
+                    replacements_applied += cnt;
+                    *bytes = updated.into_bytes();
+                    slides_updated += 1;
+                }
+            }
+
+            // Full slide content replacement with >=14pt overflow guard when title/body/bullets given
+            let has_content_rebuild = obj.contains_key("title")
+                || obj.contains_key("body")
+                || obj.contains_key("bullets");
+            if has_content_rebuild {
+                let spec = parse_slide_spec_json(item, slide_index - 1)?;
+                let temp_deck = DeckOutline {
+                    title: Some(spec.title.clone()),
+                    subtitle: spec.subtitle.clone(),
+                    author: None,
+                    footer: None,
+                    theme: theme.clone(),
+                    slides: vec![spec],
+                };
+                validate_deck_no_placeholders(&temp_deck)?;
+                let (finalized, media, _) = finalize_and_split_slides(&temp_deck, workspace)?;
+                if let Some(first_slide) = finalized.first() {
+                    let rendered = render_slide_xml(
+                        slide_index - 1,
+                        slide_order.len(),
+                        first_slide,
+                        &temp_deck,
+                        &media,
+                        None,
+                    );
+                    entries.insert(slide_part.clone(), rendered.into_bytes());
+                    slides_updated += 1;
+                }
+            }
+
+            // Update or attach speaker notes
+            if let Some(notes_str) = obj
+                .get("notes")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(ph) = find_unresolved_pptx_placeholder(notes_str) {
+                    return Err(format!(
+                        "slide {slide_index} notes contain unresolved placeholder `{ph}`"
+                    ));
+                }
+                let notes_num = extract_slide_number_from_part(&slide_part).unwrap_or(slide_index);
+                let notes_part = format!("ppt/notesSlides/notesSlide{notes_num}.xml");
+                let notes_xml = render_notes_slide_xml(notes_str, slide_index);
+                entries.insert(notes_part.clone(), notes_xml.into_bytes());
+                ensure_slide_notes_wired(&mut entries, &mut ct_xml, &slide_part, notes_num);
+                slides_updated += 1;
+            }
+        }
+    }
+
+    // 3. Add new slides (compiled with >=14pt auto-split overflow guard).
+    if let Some(add_arr) = args.get("add_slides").and_then(Value::as_array) {
+        let mut next_sld_id = slide_order.iter().map(|(id, _, _)| *id).max().unwrap_or(255) + 1;
+        let mut next_part_num = entries
+            .keys()
+            .filter_map(|k| extract_slide_number_from_part(k))
+            .max()
+            .unwrap_or(slide_order.len())
+            + 1;
+        let mut next_rid_num = max_pptx_rid_number(&pres_rels_xml) + 1;
+
+        for (a_idx, raw_slide) in add_arr.iter().enumerate() {
+            let insert_at = raw_slide
+                .get("insert_at")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).saturating_sub(1).min(slide_order.len()));
+            let spec = parse_slide_spec_json(raw_slide, slide_order.len() + a_idx)?;
+            let temp_deck = DeckOutline {
+                title: Some(spec.title.clone()),
+                subtitle: spec.subtitle.clone(),
+                author: None,
+                footer: None,
+                theme: theme.clone(),
+                slides: vec![spec],
+            };
+            validate_deck_no_placeholders(&temp_deck)?;
+            let (finalized, media, _) = finalize_and_split_slides(&temp_deck, workspace)?;
+            let mut cursor_pos = insert_at.unwrap_or(slide_order.len());
+            for f_slide in &finalized {
+                let sld_num = next_part_num;
+                next_part_num += 1;
+                let sld_id = next_sld_id;
+                next_sld_id += 1;
+                let rid = format!("rId{next_rid_num}");
+                next_rid_num += 1;
+
+                let part_path = format!("ppt/slides/slide{sld_num}.xml");
+                let rel_target = format!("slides/slide{sld_num}.xml");
+                let rendered = render_slide_xml(
+                    cursor_pos,
+                    slide_order.len() + 1,
+                    f_slide,
+                    &temp_deck,
+                    &media,
+                    None,
+                );
+                entries.insert(part_path.clone(), rendered.into_bytes());
+
+                // Slide rels pointing to slideLayout1.xml
+                let slide_rels_path = format!("ppt/slides/_rels/slide{sld_num}.xml.rels");
+                let slide_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                    <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                    <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+                    </Relationships>";
+                entries.insert(slide_rels_path, slide_rels.as_bytes().to_vec());
+
+                if let Some(ref notes_text) = f_slide.notes
+                    && !notes_text.trim().is_empty()
+                {
+                    let notes_part = format!("ppt/notesSlides/notesSlide{sld_num}.xml");
+                    let notes_xml = render_notes_slide_xml(notes_text, cursor_pos + 1);
+                    entries.insert(notes_part, notes_xml.into_bytes());
+                    ensure_slide_notes_wired(&mut entries, &mut ct_xml, &part_path, sld_num);
+                }
+
+                // Wire into `ppt/_rels/presentation.xml.rels` and `[Content_Types].xml`.
+                if let Some(pos) = pres_rels_xml.rfind("</Relationships>") {
+                    pres_rels_xml.insert_str(
+                        pos,
+                        &format!(
+                            "<Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"{rel_target}\"/>"
+                        ),
+                    );
+                }
+                let ct_override = format!("/ppt/slides/slide{sld_num}.xml");
+                if !ct_xml.contains(&ct_override)
+                    && let Some(pos) = ct_xml.rfind("</Types>")
+                {
+                    ct_xml.insert_str(
+                        pos,
+                        &format!(
+                            "<Override PartName=\"{ct_override}\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+                        ),
+                    );
+                }
+
+                slide_order.insert(cursor_pos, (sld_id, rid, part_path));
+                cursor_pos += 1;
+                slides_added += 1;
+            }
+        }
+    }
+
+    // 4. Delete slides (1-based indices).
+    if let Some(del_arr) = args.get("delete_slides").and_then(Value::as_array) {
+        let mut to_delete: BTreeSet<usize> = BTreeSet::new();
+        for v in del_arr {
+            if let Some(idx) = v.as_u64() {
+                let i = idx as usize;
+                if i == 0 || i > slide_order.len() {
+                    return Err(format!(
+                        "`delete_slides` index {i} out of range 1..={}",
+                        slide_order.len()
+                    ));
+                }
+                to_delete.insert(i - 1);
+            }
+        }
+        if !to_delete.is_empty() {
+            if to_delete.len() >= slide_order.len() {
+                return Err(
+                    "refusing to delete all slides from presentation; at least 1 slide must remain"
+                        .to_string(),
+                );
+            }
+            let mut kept = Vec::with_capacity(slide_order.len() - to_delete.len());
+            for (idx, item) in slide_order.into_iter().enumerate() {
+                if to_delete.contains(&idx) {
+                    let (_id, ref rid, ref part_path) = item;
+                    entries.remove(part_path);
+                    if let Some(slide_file) = Path::new(part_path).file_name().and_then(|n| n.to_str()) {
+                        entries.remove(&format!("ppt/slides/_rels/{slide_file}.rels"));
+                    }
+                    // Strip deleted slide override from `[Content_Types].xml`
+                    let ct_needle = format!("PartName=\"/{part_path}\"");
+                    if let Some(attr_pos) = ct_xml.find(&ct_needle)
+                        && let Some(tag_start) = ct_xml[..attr_pos].rfind("<Override")
+                        && let Some(tag_end_rel) = ct_xml[attr_pos..].find("/>")
+                    {
+                        let tag_end = attr_pos + tag_end_rel + 2;
+                        ct_xml.replace_range(tag_start..tag_end, "");
+                    }
+                    // Strip deleted slide relationship from `ppt/_rels/presentation.xml.rels`
+                    let rid_needle = format!("Id=\"{rid}\"");
+                    if let Some(attr_pos) = pres_rels_xml.find(&rid_needle)
+                        && let Some(tag_start) = pres_rels_xml[..attr_pos].rfind("<Relationship")
+                        && let Some(tag_end_rel) = pres_rels_xml[attr_pos..].find("/>")
+                    {
+                        let tag_end = attr_pos + tag_end_rel + 2;
+                        pres_rels_xml.replace_range(tag_start..tag_end, "");
+                    }
+                    slides_deleted += 1;
+                } else {
+                    kept.push(item);
+                }
+            }
+            slide_order = kept;
+        }
+    }
+
+    // 5. Reorder slides (1-based permutation).
+    if let Some(order_arr) = args.get("reorder_slides").and_then(Value::as_array) {
+        let perm: Vec<usize> = order_arr
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|n| n as usize)
+            .collect();
+        if perm.len() != slide_order.len() {
+            return Err(format!(
+                "`reorder_slides` length ({}) must match slide count ({})",
+                perm.len(),
+                slide_order.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut new_order = Vec::with_capacity(slide_order.len());
+        for p in perm {
+            if p == 0 || p > slide_order.len() || !seen.insert(p) {
+                return Err(format!(
+                    "`reorder_slides` must be a valid permutation of 1..={}",
+                    slide_order.len()
+                ));
+            }
+            new_order.push(slide_order[p - 1].clone());
+        }
+        slide_order = new_order;
+        reordered = true;
+    }
+
+    if replacements_applied == 0
+        && slides_updated == 0
+        && slides_added == 0
+        && slides_deleted == 0
+        && !reordered
+    {
+        return Err(
+            "`doc__pptx_patch` requires at least one of: `replacements`, `update_slides`, `add_slides`, `delete_slides`, or `reorder_slides`"
+                .to_string(),
+        );
+    }
+
+    // Rebuild `<p:sldIdLst>...</p:sldIdLst>` in `ppt/presentation.xml`.
+    pres_xml = rewrite_pptx_sld_id_lst(&pres_xml, &slide_order)?;
+    entries.insert("ppt/presentation.xml".to_string(), pres_xml.into_bytes());
+    entries.insert(
+        "ppt/_rels/presentation.xml.rels".to_string(),
+        pres_rels_xml.into_bytes(),
+    );
+    entries.insert("[Content_Types].xml".to_string(), ct_xml.into_bytes());
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let zopts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, bytes) in &entries {
+            zip.start_file(name, zopts)
+                .map_err(|e| format!("failed to start zip entry `{name}`: {e}"))?;
+            zip.write_all(bytes)
+                .map_err(|e| format!("failed to write zip entry `{name}`: {e}"))?;
+        }
+        zip.finish()
+            .map_err(|e| format!("failed to finalize patched .pptx zip: {e}"))?;
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+
+    let out_bytes = cursor.into_inner();
+    write_atomic(&out_path, &out_bytes)?;
+    crate::verifier::verify_deliverable_file(&out_path)?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "output_path": out_path.to_string_lossy(),
+        "bytes_written": out_bytes.len(),
+        "slide_count": slide_order.len(),
+        "replacements_applied": replacements_applied,
+        "slides_updated": slides_updated,
+        "slides_added": slides_added,
+        "slides_deleted": slides_deleted,
+        "reordered": reordered,
+        "verified": true,
+    })
+    .to_string())
+}
+
+fn parse_pptx_rels_map(xml: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find("<Relationship ") {
+        let start = cursor + rel;
+        let Some(gt) = xml[start..].find('>') else {
+            break;
+        };
+        let tag = &xml[start..=start + gt];
+        if let (Some(id), Some(target)) = (
+            extract_pptx_attr(tag, "Id"),
+            extract_pptx_attr(tag, "Target"),
+        ) {
+            map.insert(id, target);
+        }
+        cursor = start + gt + 1;
+    }
+    map
+}
+
+fn parse_pptx_sld_id_lst(pres_xml: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let Some(start) = pres_xml.find("<p:sldIdLst") else {
+        return out;
+    };
+    let Some(end_rel) = pres_xml[start..].find("</p:sldIdLst>") else {
+        return out;
+    };
+    let slice = &pres_xml[start..start + end_rel];
+    let mut cursor = 0usize;
+    while let Some(rel) = slice[cursor..].find("<p:sldId ") {
+        let s = cursor + rel;
+        let Some(gt) = slice[s..].find('>') else {
+            break;
+        };
+        let tag = &slice[s..=s + gt];
+        if let (Some(id_str), Some(rid)) = (
+            extract_pptx_attr(tag, "id"),
+            extract_pptx_attr(tag, "r:id"),
+        ) && let Ok(id) = id_str.parse::<u32>()
+        {
+            out.push((id, rid));
+        }
+        cursor = s + gt + 1;
+    }
+    out
+}
+
+fn rewrite_pptx_sld_id_lst(
+    pres_xml: &str,
+    slide_order: &[(u32, String, String)],
+) -> Result<String, String> {
+    let start = pres_xml
+        .find("<p:sldIdLst")
+        .ok_or_else(|| "`ppt/presentation.xml` missing `<p:sldIdLst>`".to_string())?;
+    let end_rel = pres_xml[start..]
+        .find("</p:sldIdLst>")
+        .ok_or_else(|| "`ppt/presentation.xml` missing `</p:sldIdLst>`".to_string())?;
+    let end = start + end_rel + "</p:sldIdLst>".len();
+
+    let mut lst = String::from("<p:sldIdLst>");
+    for (id, rid, _) in slide_order {
+        lst.push_str(&format!("<p:sldId id=\"{id}\" r:id=\"{rid}\"/>"));
+    }
+    lst.push_str("</p:sldIdLst>");
+
+    let mut out = String::with_capacity(pres_xml.len() + lst.len());
+    out.push_str(&pres_xml[..start]);
+    out.push_str(&lst);
+    out.push_str(&pres_xml[end..]);
+    Ok(out)
+}
+
+fn replace_drawingml_text_nodes(xml: &str, pairs: &[(String, String)]) -> (String, usize) {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+
+    while let Some(rel) = xml[cursor..].find("<a:t") {
+        let tag_start = cursor + rel;
+        let next_b = xml.as_bytes().get(tag_start + 4).copied();
+        if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            out.push_str(&xml[cursor..tag_start + 4]);
+            cursor = tag_start + 4;
+            continue;
+        }
+        let Some(gt_rel) = xml[tag_start..].find('>') else {
+            break;
+        };
+        let content_start = tag_start + gt_rel + 1;
+        out.push_str(&xml[cursor..content_start]);
+        if xml[tag_start..content_start].ends_with("/>") {
+            cursor = content_start;
+            continue;
+        }
+        let Some(close_rel) = xml[content_start..].find("</a:t>") else {
+            cursor = content_start;
+            break;
+        };
+        let raw_inner = &xml[content_start..content_start + close_rel];
+        let mut decoded = raw_inner
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        let mut changed = false;
+        for (pat, rep) in pairs {
+            if decoded.contains(pat.as_str()) {
+                let occ = decoded.matches(pat.as_str()).count();
+                decoded = decoded.replace(pat.as_str(), rep.as_str());
+                count += occ;
+                changed = true;
+            }
+        }
+        if changed {
+            out.push_str(&escape_xml(&decoded));
+        } else {
+            out.push_str(raw_inner);
+        }
+        out.push_str("</a:t>");
+        cursor = content_start + close_rel + "</a:t>".len();
+    }
+    out.push_str(&xml[cursor..]);
+    (out, count)
+}
+
+fn ensure_slide_notes_wired(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    ct_xml: &mut String,
+    slide_part: &str,
+    notes_num: usize,
+) {
+    let notes_ct = format!("/ppt/notesSlides/notesSlide{notes_num}.xml");
+    if !ct_xml.contains(&notes_ct)
+        && let Some(pos) = ct_xml.rfind("</Types>")
+    {
+        ct_xml.insert_str(
+            pos,
+            &format!(
+                "<Override PartName=\"{notes_ct}\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>"
+            ),
+        );
+    }
+
+    let slide_file = Path::new(slide_part)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("slide1.xml");
+    let slide_rels_path = format!("ppt/slides/_rels/{slide_file}.rels");
+    let notes_target = format!("../notesSlides/notesSlide{notes_num}.xml");
+    let existing_rels = entries
+        .get(&slide_rels_path)
+        .and_then(|b| String::from_utf8(b.clone()).ok())
+        .unwrap_or_else(|| {
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+            <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+            <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+            </Relationships>"
+                .to_string()
+        });
+    if !existing_rels.contains(&notes_target)
+        && let Some(pos) = existing_rels.rfind("</Relationships>")
+    {
+        let mut updated = existing_rels;
+        updated.insert_str(
+            pos,
+            &format!(
+                "<Relationship Id=\"rIdNotes{notes_num}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"{notes_target}\"/>"
+            ),
+        );
+        entries.insert(slide_rels_path, updated.into_bytes());
+    }
+
+    let notes_rels_path = format!("ppt/notesSlides/_rels/notesSlide{notes_num}.xml.rels");
+    if !entries.contains_key(&notes_rels_path) {
+        let notes_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+            <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+            <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster\" Target=\"../notesMasters/notesMaster1.xml\"/>\
+            <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"../slides/{slide_file}\"/>\
+            </Relationships>"
+        );
+        entries.insert(notes_rels_path, notes_rels.into_bytes());
+    }
+}
+
+fn extract_slide_number_from_part(part: &str) -> Option<usize> {
+    let rest = part.strip_prefix("ppt/slides/slide")?;
+    let digits = rest.strip_suffix(".xml")?;
+    digits.parse::<usize>().ok()
+}
+
+fn max_pptx_rid_number(rels_xml: &str) -> usize {
+    let mut max_n = 10usize;
+    let mut cursor = 0usize;
+    while let Some(rel) = rels_xml[cursor..].find("Id=\"rId") {
+        let start = cursor + rel + "Id=\"rId".len();
+        let digits: String = rels_xml[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<usize>() {
+            max_n = max_n.max(n);
+        }
+        cursor = start;
+    }
+    max_n
+}
+
+fn extract_pptx_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5042,5 +5792,84 @@ Notes: Đối chiếu trực tiếp từng chữ thứ 2, 4, 6 của 8 câu thơ
                 .unwrap_or("")
                 .contains("Xuân về rạng rỡ khắp muôn nơi")
         );
+    }
+
+    #[test]
+    fn pptx_patch_updates_adds_reorders_and_deletes_slides_real_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let src = ws.join("deck.pptx");
+        execute_outline_to_pptx_tool(
+            Some(ws),
+            &json!({
+                "output_path": "deck.pptx",
+                "theme": "ocean_teal",
+                "title": "Old Deck Title",
+                "subtitle": "FY2026 Review",
+                "slides": [
+                    { "layout": "title", "title": "Old Deck Title", "subtitle": "FY2026 Review" },
+                    { "layout": "big_number", "title": "Revenue Growth", "big_number": "+28%", "stat_label": "YoY Enterprise ARR" },
+                    { "layout": "title_and_content", "title": "Legacy Slide", "bullets": ["Point A", "Point B"] }
+                ]
+            }),
+        )
+        .unwrap();
+        assert!(src.is_file());
+
+        let patched_str = execute_pptx_patch_tool(
+            Some(ws),
+            &json!({
+                "path": "deck.pptx",
+                "output_path": "deck_v2.pptx",
+                "replacements": { "Old Deck Title": "Enterprise AI Roadmap" },
+                "update_slides": [{
+                    "slide_index": 2,
+                    "notes": "Highlight 28 percent recurring revenue expansion."
+                }],
+                "add_slides": [{
+                    "layout": "quote",
+                    "title": "Executive Takeaway",
+                    "quote": "Execution speed compounds quarterly.",
+                    "attribution": "Operations Lead"
+                }],
+                "delete_slides": [3],
+                "reorder_slides": [1, 3, 2]
+            }),
+        )
+        .unwrap();
+        let res: Value = serde_json::from_str(&patched_str).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["slide_count"], 3);
+        assert_eq!(res["slides_added"], 1);
+        assert_eq!(res["slides_deleted"], 1);
+        assert_eq!(res["reordered"], true);
+
+        let patched = ws.join("deck_v2.pptx");
+        assert!(verify_files(&[patched.to_string_lossy().to_string()]).is_empty());
+        let inv_str = execute_doc_tool(
+            "doc__pptx_inventory",
+            &json!({ "path": patched.to_string_lossy(), "include_notes": true }),
+            65_536,
+        )
+        .unwrap();
+        let inv: Value = serde_json::from_str(&inv_str).unwrap();
+        assert_eq!(inv["qa"]["status"], "ok");
+        assert_eq!(inv["slideCount"], 3);
+        let plain = crate::doc_tools::extract_pptx_plain_text(&patched).unwrap();
+        assert!(plain.contains("Enterprise AI Roadmap"));
+        assert!(!plain.contains("Old Deck Title"));
+        assert!(plain.contains("Execution speed compounds quarterly."));
+
+        // Reject placeholder in replacement
+        let ph_err = execute_pptx_patch_tool(
+            Some(ws),
+            &json!({
+                "path": "deck_v2.pptx",
+                "replacements": { "FY2026 Review": "[TODO]" }
+            }),
+        )
+        .unwrap_err();
+        assert!(ph_err.contains("[TODO]") || ph_err.contains("placeholder"));
     }
 }

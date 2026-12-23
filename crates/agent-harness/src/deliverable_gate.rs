@@ -25,7 +25,7 @@ use crate::builtin;
 use crate::skills::fold_vietnamese_ascii;
 use crate::verifier::{VerificationIssue, verify_files};
 
-const OFFICE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx"];
+const OFFICE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "pdf", "dxf", "dwg"];
 
 /// Summary of promised Office deliverables for a single-agent job or swarm step.
 #[derive(Debug, Clone, Default)]
@@ -57,12 +57,14 @@ impl PromisedOfficeDeliverables {
     }
 }
 
-/// Returns the deterministic builder tool name and QA auditor for `ext` (`docx` | `xlsx` | `pptx`).
+/// Returns the deterministic builder tool name and QA auditor for `ext`
+/// (`docx` | `xlsx` | `pptx` | `pdf` | `dxf` | `dwg`).
 pub fn builder_and_auditor_for_ext(ext: &str) -> (&'static str, &'static str) {
     match ext {
         "docx" => ("doc__markdown_to_docx", "doc__ooxml_validate"),
         "xlsx" => ("doc__spec_to_xlsx", "doc__xlsx_audit"),
         "pptx" => ("doc__outline_to_pptx", "doc__pptx_inventory"),
+        "pdf" | "dxf" | "dwg" => ("doc__pdf_transform", "file__inspect"),
         _ => ("file__write_text", "file__inspect"),
     }
 }
@@ -80,7 +82,7 @@ pub fn preferred_deliverable_tool_hint(prompt: &str, tools: &[ToolSpec]) -> Opti
         match ext.as_str() {
             "docx" => {
                 if has_tool("doc__markdown_to_docx") {
-                    parts.push("`doc__markdown_to_docx` (deterministic `.docx` builder)");
+                    parts.push("`doc__markdown_to_docx` / `doc__docx_patch` (deterministic `.docx` builder/patcher)");
                 } else if tools.iter().any(|t| t.name.starts_with("word__")) {
                     parts.push("`word__new_document` -> `word__save_document`");
                 } else if has_tool("file__write_text") {
@@ -89,16 +91,23 @@ pub fn preferred_deliverable_tool_hint(prompt: &str, tools: &[ToolSpec]) -> Opti
             }
             "xlsx" => {
                 if has_tool("doc__spec_to_xlsx") {
-                    parts.push("`doc__spec_to_xlsx` (deterministic `.xlsx` builder)");
+                    parts.push("`doc__spec_to_xlsx` / `doc__xlsx_patch` (deterministic `.xlsx` builder/patcher)");
                 } else if tools.iter().any(|t| t.name.starts_with("grid__")) {
                     parts.push("`grid__new_workbook` -> `grid__write_range` -> `grid__save_workbook`");
                 }
             }
             "pptx" => {
                 if has_tool("doc__outline_to_pptx") {
-                    parts.push("`doc__outline_to_pptx` (deterministic `.pptx` builder)");
+                    parts.push("`doc__outline_to_pptx` / `doc__pptx_patch` (deterministic `.pptx` builder/patcher)");
                 } else if tools.iter().any(|t| t.name.starts_with("deck__")) {
                     parts.push("`deck__new_presentation` -> `deck__add_slide` -> `deck__save_presentation`");
+                }
+            }
+            "pdf" | "dxf" | "dwg" => {
+                if has_tool("doc__pdf_transform") {
+                    parts.push("`doc__pdf_transform` (atomic `.pdf`/`.dxf`/`.dwg` pipeline)");
+                } else if tools.iter().any(|t| t.name.starts_with("pdf__")) {
+                    parts.push("`pdf__doc_open` -> `pdf__doc_save`");
                 }
             }
             _ => {}
@@ -170,17 +179,33 @@ pub fn priority_doc_tools_for_intent(
         .iter()
         .any(|kw| folded.contains(kw));
 
-    if !wants_docx && !wants_xlsx && !wants_pptx {
+    let wants_pdf = has_srv("pdf")
+        || [
+            ".pdf",
+            "file pdf",
+            "xuat pdf",
+            "tach pdf",
+            "gop pdf",
+            "ocr pdf",
+            ".dxf",
+            ".dwg",
+            "pdf sang dwg",
+            "pdf to dwg",
+        ]
+        .iter()
+        .any(|kw| folded.contains(kw));
+
+    if !wants_docx && !wants_xlsx && !wants_pptx && !wants_pdf {
         return Vec::new();
     }
 
-    // Gather all registered `doc__*` specs (automatically picks up `doc__spec_to_xlsx` and
-    // `doc__outline_to_pptx` once registered in `doc_tools.rs`).
+    // Gather all registered `doc__*` specs (Tier-1 builders + Tier-2 patchers/PDF fast-path + auditors).
     let mut catalog = builtin::all_doc_tool_specs();
     for spec in builtin::doc_tool_specs_for_servers(&[
         "word".to_string(),
         "grid".to_string(),
         "deck".to_string(),
+        "pdf".to_string(),
     ]) {
         if !catalog.iter().any(|s| s.name == spec.name) {
             catalog.push(spec);
@@ -194,18 +219,26 @@ pub fn priority_doc_tools_for_intent(
         }
     };
 
-    // Builders first, then paired format QA auditors, then text extractor.
+    // Tier-1 builders & Tier-2 atomic patchers/pipelines first, then paired format QA auditors, then text extractor.
     if wants_docx {
         push_name("doc__markdown_to_docx");
+        push_name("doc__docx_patch");
         push_name("doc__ooxml_validate");
     }
     if wants_xlsx {
         push_name("doc__spec_to_xlsx");
+        push_name("doc__xlsx_patch");
         push_name("doc__xlsx_audit");
     }
     if wants_pptx {
         push_name("doc__outline_to_pptx");
+        push_name("doc__pptx_patch");
         push_name("doc__pptx_inventory");
+    }
+    if wants_pdf {
+        push_name("doc__pdf_extract");
+        push_name("doc__pdf_transform");
+        push_name("doc__pdf_check_bboxes");
     }
     push_name("doc__extract_text");
 
@@ -712,6 +745,12 @@ pub fn detect_prompt_created_office_extensions(
             "xuat file pptx",
             "xuat file powerpoint",
             "tao file powerpoint",
+            "xuat file pdf",
+            "tao file pdf",
+            "xuat file dxf",
+            "xuat file dwg",
+            "chuyen sang dwg",
+            "pdf sang dwg",
         ]
         .iter()
         .any(|p| folded_check.contains(p));
@@ -767,6 +806,30 @@ pub fn detect_prompt_created_office_extensions(
     .any(|kw| folded.contains(kw))
         && !(input_ext.as_deref() == Some("pptx") && !has_explicit_export_cue(&folded, "pptx", "powerpoint"));
 
+    let is_pdf_output = [
+        "file pdf",
+        "xuat pdf",
+        "tao pdf",
+        "gop pdf",
+        "tach pdf",
+        "save pdf",
+        "export pdf",
+        "create pdf",
+    ]
+    .iter()
+    .any(|kw| folded.contains(kw))
+        && !(input_ext.as_deref() == Some("pdf") && !has_explicit_export_cue(&folded, "pdf", "pdf"));
+
+    let is_dxf_output = [".dxf", "file dxf", "xuat dxf", "export dxf"]
+        .iter()
+        .any(|kw| folded.contains(kw))
+        && !(input_ext.as_deref() == Some("dxf") && !has_explicit_export_cue(&folded, "dxf", "dxf"));
+
+    let is_dwg_output = [".dwg", "file dwg", "xuat dwg", "export dwg", "sang dwg", "to dwg"]
+        .iter()
+        .any(|kw| folded.contains(kw))
+        && !(input_ext.as_deref() == Some("dwg") && !has_explicit_export_cue(&folded, "dwg", "dwg"));
+
     if is_docx_output {
         out.insert("docx".to_string());
     }
@@ -775,6 +838,15 @@ pub fn detect_prompt_created_office_extensions(
     }
     if is_pptx_output {
         out.insert("pptx".to_string());
+    }
+    if is_pdf_output {
+        out.insert("pdf".to_string());
+    }
+    if is_dxf_output {
+        out.insert("dxf".to_string());
+    }
+    if is_dwg_output {
+        out.insert("dwg".to_string());
     }
     out
 }
@@ -828,7 +900,7 @@ fn extract_prompt_output_office_filenames(
                 )
             })
             .trim_end_matches('.');
-        if cleaned.len() <= 5 || cleaned.contains("://") || cleaned.contains('\\') {
+        if cleaned.len() <= 4 || cleaned.contains("://") || cleaned.contains('\\') {
             continue;
         }
         if office_ext_of(Path::new(cleaned)).is_some() {
@@ -1078,5 +1150,54 @@ mod tests {
             !escape_issues.is_empty(),
             "outside-workspace or inputs/ files must never satisfy deliverable gate"
         );
+    }
+
+    #[test]
+    fn deliverable_gate_covers_pdf_dxf_dwg_and_prioritizes_tier2_doc_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        // Priority tools include Tier-1 + Tier-2 patchers and PDF fast-path
+        let tools = priority_doc_tools_for_intent(
+            "Update report.docx, model.xlsx, deck.pptx and convert drawing.pdf to out.dwg",
+            &["word".into(), "grid".into(), "deck".into(), "pdf".into()],
+            &[],
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        for expected in [
+            "doc__markdown_to_docx",
+            "doc__docx_patch",
+            "doc__spec_to_xlsx",
+            "doc__xlsx_patch",
+            "doc__outline_to_pptx",
+            "doc__pptx_patch",
+            "doc__pdf_extract",
+            "doc__pdf_transform",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "expected `{expected}` in priority tools, got: {names:?}"
+            );
+        }
+
+        // Missing `.dwg` deliverable is blocked by gate
+        let missing = evaluate_swarm_step_deliverable_gate(
+            ws,
+            &[],
+            &["floorplan.dwg".to_string()],
+            "Đã xuất floorplan.dwg.",
+        );
+        assert!(!missing.is_empty(), "missing .dwg must block deliverable gate");
+
+        // Valid `.dwg` satisfies gate
+        let dwg = ws.join("floorplan.dwg");
+        fs::write(&dwg, b"AC1032\x00\x00\x00\x00valid_cad_payload").unwrap();
+        let ok = evaluate_swarm_step_deliverable_gate(
+            ws,
+            &[dwg.to_string_lossy().to_string()],
+            &["floorplan.dwg".to_string()],
+            "Đã xuất floorplan.dwg.",
+        );
+        assert!(ok.is_empty(), "valid .dwg should pass deliverable gate: {ok:?}");
     }
 }
