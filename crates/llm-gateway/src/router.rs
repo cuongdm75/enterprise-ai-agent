@@ -532,6 +532,53 @@ impl LlmGateway {
             .collect()
     }
 
+    /// Returns the provider kind and concurrency pool key for the primary enabled route.
+    /// Distinct `WebAccount` tabs (e.g. `web/chatgpt`, `web/gemini`, `web/claude`, or distinct
+    /// multi-account route IDs) yield distinct keys so they can execute in parallel while
+    /// same-tab requests serialize.
+    pub fn provider_concurrency_key(&self) -> (ProviderKind, String) {
+        self.provider_concurrency_key_for_route(None)
+    }
+
+    /// Returns the provider kind and concurrency pool key for a specific route (or primary if `None`).
+    pub fn provider_concurrency_key_for_route(
+        &self,
+        route_id: Option<&str>,
+    ) -> (ProviderKind, String) {
+        let target = route_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|rid| {
+                self.routes
+                    .iter()
+                    .find(|r| r.enabled && r.backend.id().eq_ignore_ascii_case(rid))
+            })
+            .or_else(|| self.routes.iter().find(|r| r.enabled));
+
+        let Some(entry) = target else {
+            return (ProviderKind::OpenAiCompatible, "default".to_string());
+        };
+        let kind = entry.backend.kind();
+        let id_trimmed = entry.backend.id().trim();
+        let key = if kind == ProviderKind::WebAccount {
+            let web_kind = WebProviderKind::parse(entry.backend.model_name())
+                .or_else(|| WebProviderKind::parse(id_trimmed));
+            match web_kind {
+                Some(wk) => {
+                    if !id_trimmed.is_empty() && !id_trimmed.eq_ignore_ascii_case(wk.route_id()) {
+                        format!("web:{}:{}", wk.as_str(), id_trimmed.to_ascii_lowercase())
+                    } else {
+                        format!("web:{}", wk.as_str())
+                    }
+                }
+                None => format!("web:{}", id_trimmed.to_ascii_lowercase()),
+            }
+        } else {
+            format!("{}:{}", kind.as_str(), id_trimmed.to_ascii_lowercase())
+        };
+        (kind, key)
+    }
+
     pub fn describe_routes(&self) -> Vec<RouteSummary> {
         let mut first_enabled_seen = false;
         self.routes
@@ -3099,6 +3146,58 @@ mod tests {
         assert!(
             fb_route.can_attempt_request(cooldown),
             "fallback half-open probe slot must still be free after primary succeeds"
+        );
+    }
+
+    #[test]
+    fn provider_concurrency_key_distinguishes_web_tabs_and_api_routes() {
+        struct DummyWebTransport;
+        #[async_trait]
+        impl WebSessionTransport for DummyWebTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<tokio::sync::mpsc::Receiver<crate::web_transport::WebStreamEvent>> {
+                let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                Ok(rx)
+            }
+
+            async fn check_status(
+                &self,
+                provider: WebProviderKind,
+            ) -> crate::web_transport::WebAccountInfo {
+                crate::web_transport::WebAccountInfo {
+                    provider,
+                    status: crate::web_transport::WebProviderStatus::Connected,
+                    display_name: None,
+                    last_verified_at: None,
+                }
+            }
+        }
+
+        let transport: Arc<dyn WebSessionTransport> = Arc::new(DummyWebTransport);
+        let gw = LlmGateway::builder()
+            .add_web_provider(WebProviderKind::ChatGptWeb, Arc::clone(&transport))
+            .add_web_provider(WebProviderKind::GeminiWeb, Arc::clone(&transport))
+            .add_web_provider(WebProviderKind::ClaudeWeb, transport)
+            .primary_route(WebProviderKind::ChatGptWeb.route_id())
+            .build()
+            .expect("gateway");
+
+        assert_eq!(
+            gw.provider_concurrency_key(),
+            (ProviderKind::WebAccount, "web:chatgpt_web".to_string())
+        );
+        assert_eq!(
+            gw.provider_concurrency_key_for_route(Some(WebProviderKind::GeminiWeb.route_id())),
+            (ProviderKind::WebAccount, "web:gemini_web".to_string())
+        );
+        assert_eq!(
+            gw.provider_concurrency_key_for_route(Some(WebProviderKind::ClaudeWeb.route_id())),
+            (ProviderKind::WebAccount, "web:claude_web".to_string())
         );
     }
 }

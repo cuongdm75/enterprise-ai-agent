@@ -386,6 +386,22 @@ impl WebAccountProvider {
         self.web_kind
     }
 
+    /// Returns a stable per-tab / per-account concurrency key so distinct consumer
+    /// web tabs (e.g. `web/chatgpt`, `web/gemini`, `web/claude`) can execute in parallel
+    /// while requests targeting the same tab serialize cleanly.
+    pub fn tab_concurrency_key(&self) -> String {
+        let id_trimmed = self.id.trim();
+        if !id_trimmed.is_empty() && !id_trimmed.eq_ignore_ascii_case(self.web_kind.route_id()) {
+            format!(
+                "web:{}:{}",
+                self.web_kind.as_str(),
+                id_trimmed.to_ascii_lowercase()
+            )
+        } else {
+            format!("web:{}", self.web_kind.as_str())
+        }
+    }
+
     pub fn reset_conversation_state(&self) {
         if let Ok(mut guard) = self.sync_state.lock() {
             *guard = None;
@@ -1735,5 +1751,55 @@ mod tests {
                 message: "limit".into(),
             }
         ));
+    }
+
+    #[test]
+    fn tab_concurrency_key_separates_providers_and_custom_accounts() {
+        struct DummyTransport;
+        #[async_trait]
+        impl WebSessionTransport for DummyTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<tokio::sync::mpsc::Receiver<WebStreamEvent>> {
+                let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                Ok(rx)
+            }
+
+            async fn check_status(
+                &self,
+                provider: WebProviderKind,
+            ) -> crate::web_transport::WebAccountInfo {
+                crate::web_transport::WebAccountInfo {
+                    provider,
+                    status: crate::web_transport::WebProviderStatus::Connected,
+                    display_name: None,
+                    last_verified_at: None,
+                }
+            }
+        }
+
+        let transport: Arc<dyn WebSessionTransport> = Arc::new(DummyTransport);
+        let chatgpt = WebAccountProvider::new(WebProviderKind::ChatGptWeb, Arc::clone(&transport));
+        let gemini = WebAccountProvider::new(WebProviderKind::GeminiWeb, Arc::clone(&transport));
+        let claude = WebAccountProvider::new(WebProviderKind::ClaudeWeb, Arc::clone(&transport));
+        let chatgpt_work = WebAccountProvider::new(WebProviderKind::ChatGptWeb, transport)
+            .with_id_and_model("chatgpt-work", "web/chatgpt-default");
+
+        assert_eq!(chatgpt.tab_concurrency_key(), "web:chatgpt_web");
+        assert_eq!(gemini.tab_concurrency_key(), "web:gemini_web");
+        assert_eq!(claude.tab_concurrency_key(), "web:claude_web");
+        assert_eq!(
+            chatgpt_work.tab_concurrency_key(),
+            "web:chatgpt_web:chatgpt-work"
+        );
+        assert_ne!(chatgpt.tab_concurrency_key(), gemini.tab_concurrency_key());
+        assert_ne!(
+            chatgpt.tab_concurrency_key(),
+            chatgpt_work.tab_concurrency_key()
+        );
     }
 }

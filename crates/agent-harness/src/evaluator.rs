@@ -3425,6 +3425,8 @@ mod tests {
                 depends_on: Vec::new(),
                 expected_outputs,
                 model: None,
+                write_scope: Vec::new(),
+                concurrency_hint: None,
             }],
         }
     }
@@ -3807,6 +3809,8 @@ mod tests {
                         "Danh sách nhận định driver vĩ mô then chốt kèm dẫn nguồn".to_string(),
                     ],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
                 SwarmPlanTask {
                     agent_key: "report-writer".to_string(),
@@ -3821,6 +3825,8 @@ mod tests {
                         "Kết luận QA trong phản hồi cuối".to_string(),
                     ],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
             ],
         };
@@ -3979,6 +3985,8 @@ mod tests {
                     depends_on: Vec::new(),
                     expected_outputs: vec!["poem.md".to_string()],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
                 SwarmPlanTask {
                     agent_key: "deckmaker".to_string(),
@@ -3989,6 +3997,8 @@ mod tests {
                     depends_on: vec!["poet".to_string()],
                     expected_outputs: vec!["lunar_new_year_2027.pptx".to_string()],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
             ],
         };

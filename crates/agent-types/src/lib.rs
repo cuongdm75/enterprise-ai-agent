@@ -963,6 +963,12 @@ pub struct HarnessConfig {
     pub enable_schema_minification: bool,
     #[serde(default = "default_true")]
     pub enable_semantic_routing_cache: bool,
+    #[serde(default = "default_max_parallel_subagents")]
+    pub max_parallel_subagents: usize,
+    #[serde(default = "default_max_concurrent_api_calls")]
+    pub max_concurrent_api_calls: usize,
+    #[serde(default = "default_max_concurrent_local_calls")]
+    pub max_concurrent_local_calls: usize,
 }
 
 fn default_max_steps() -> usize {
@@ -1019,6 +1025,15 @@ fn default_sticky_turn_window() -> usize {
 fn default_max_tool_result_tokens() -> usize {
     1_500
 }
+fn default_max_parallel_subagents() -> usize {
+    4
+}
+fn default_max_concurrent_api_calls() -> usize {
+    4
+}
+fn default_max_concurrent_local_calls() -> usize {
+    2
+}
 
 impl Default for HarnessConfig {
     fn default() -> Self {
@@ -1047,6 +1062,9 @@ impl Default for HarnessConfig {
             max_tool_result_tokens: default_max_tool_result_tokens(),
             enable_schema_minification: true,
             enable_semantic_routing_cache: true,
+            max_parallel_subagents: default_max_parallel_subagents(),
+            max_concurrent_api_calls: default_max_concurrent_api_calls(),
+            max_concurrent_local_calls: default_max_concurrent_local_calls(),
         }
     }
 }
@@ -1186,6 +1204,9 @@ mod tests {
         assert_eq!(def.max_tool_result_tokens, 1_500);
         assert!(def.enable_schema_minification);
         assert!(def.enable_semantic_routing_cache);
+        assert_eq!(def.max_parallel_subagents, 4);
+        assert_eq!(def.max_concurrent_api_calls, 4);
+        assert_eq!(def.max_concurrent_local_calls, 2);
 
         let parsed: HarnessConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.max_steps, 40);
@@ -1206,6 +1227,9 @@ mod tests {
         assert_eq!(parsed.max_tool_result_tokens, 1_500);
         assert!(parsed.enable_schema_minification);
         assert!(parsed.enable_semantic_routing_cache);
+        assert_eq!(parsed.max_parallel_subagents, 4);
+        assert_eq!(parsed.max_concurrent_api_calls, 4);
+        assert_eq!(parsed.max_concurrent_local_calls, 2);
 
         let paths = DataPaths::from_root(PathBuf::from("/tmp/agent-root"));
         assert_eq!(

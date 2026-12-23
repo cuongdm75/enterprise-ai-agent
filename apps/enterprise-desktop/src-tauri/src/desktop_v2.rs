@@ -363,6 +363,27 @@ impl StreamEmitter {
             let _ = app.emit(RESEARCH_PROGRESS_EVENT, dto);
         }
     }
+
+    #[allow(dead_code)]
+    fn emit_subagent_status(
+        &self,
+        job_id: &str,
+        swarm_id: Option<String>,
+        agent_key: &str,
+        status: &str,
+        model: Option<String>,
+        deps: Vec<String>,
+    ) {
+        self.emit_stream(AgentStreamEvent::SubagentStatusChanged {
+            job_id: job_id.to_string(),
+            swarm_id,
+            agent_key: agent_key.to_string(),
+            status: status.to_string(),
+            model,
+            deps,
+            timestamp: now_iso(),
+        });
+    }
 }
 
 struct WatchCursor {
@@ -850,6 +871,7 @@ fn poll_job_stream_once(
             {
                 emitter.emit_stream(AgentStreamEvent::Thought {
                     job_id: job_id.to_string(),
+                    agent_key: None,
                     message_index: idx,
                     role: message_role_str(msg.role).to_string(),
                     content: msg.content.clone(),
@@ -892,6 +914,7 @@ fn poll_job_stream_once(
                 }
                 emitter.emit_stream(AgentStreamEvent::ToolCall {
                     job_id: job_id.to_string(),
+                    agent_key: None,
                     step_no: step.step_no,
                     tool_name,
                     phase: step.phase,
@@ -989,6 +1012,7 @@ fn poll_job_stream_once(
 
         emitter.emit_stream(AgentStreamEvent::TokenUsage {
             job_id: job_id.to_string(),
+            agent_key: None,
             token_in: job.token_in,
             token_out: job.token_out,
             total_tokens: job.token_in + job.token_out,
@@ -1158,6 +1182,7 @@ where
                                     } else {
                                         emitter.emit_stream(AgentStreamEvent::ThoughtDelta {
                                             job_id: first.job_id,
+                                            agent_key: None,
                                             message_index: first.message_index,
                                             role: first.role,
                                             delta: first.delta,
@@ -1178,6 +1203,7 @@ where
                         }
                         emitter.emit_stream(AgentStreamEvent::ThoughtDelta {
                             job_id: first.job_id,
+                            agent_key: None,
                             message_index: first.message_index,
                             role: first.role,
                             delta: first.delta,

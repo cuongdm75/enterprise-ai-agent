@@ -1960,6 +1960,8 @@ mod tests {
                     depends_on: vec![],
                     expected_outputs: vec!["metrics.json".to_string()],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 }],
             }),
             selected_skills: vec!["excel-analysis".to_string()],

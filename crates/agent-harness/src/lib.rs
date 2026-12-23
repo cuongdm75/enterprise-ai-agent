@@ -14,6 +14,7 @@ pub mod hybrid_dispatch;
 pub mod image_tools;
 pub mod loop_detector;
 pub mod md_to_docx;
+pub mod parallel_dag;
 pub mod policy;
 pub mod pptx_builder;
 pub mod research_tools;

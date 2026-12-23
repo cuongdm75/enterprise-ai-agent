@@ -178,7 +178,7 @@ impl SwarmMessageKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmPlanTask {
     pub agent_key: String,
@@ -194,6 +194,10 @@ pub struct SwarmPlanTask {
     pub expected_outputs: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    #[serde(default)]
+    pub concurrency_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,5 +359,29 @@ mod tests {
         for k in msg_kinds {
             assert_eq!(SwarmMessageKind::parse(k.as_str()), Some(k));
         }
+    }
+
+    #[test]
+    fn swarm_plan_task_serde_backward_compatible_and_roundtrips_parallel_fields() {
+        let legacy_json = r#"{
+            "agentKey": "analyst",
+            "name": "Analyst",
+            "objective": "Analyze data"
+        }"#;
+        let legacy: SwarmPlanTask = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(legacy.agent_key, "analyst");
+        assert!(legacy.write_scope.is_empty());
+        assert_eq!(legacy.concurrency_hint, None);
+
+        let full_json = r#"{
+            "agentKey": "writer",
+            "name": "Writer",
+            "objective": "Draft report",
+            "writeScope": ["reports/q4.docx"],
+            "concurrencyHint": "isolated_write"
+        }"#;
+        let full: SwarmPlanTask = serde_json::from_str(full_json).expect("full json");
+        assert_eq!(full.write_scope, vec!["reports/q4.docx".to_string()]);
+        assert_eq!(full.concurrency_hint.as_deref(), Some("isolated_write"));
     }
 }

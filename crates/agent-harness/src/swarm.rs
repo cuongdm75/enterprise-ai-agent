@@ -5213,6 +5213,8 @@ fn deterministic_swarm_plan_with_hints(
             depends_on,
             expected_outputs: vec![expected_output],
             model: None,
+            write_scope: Vec::new(),
+            concurrency_hint: None,
         });
         prev_key = Some(agent_key);
     }
@@ -6449,6 +6451,8 @@ mod tests {
                     depends_on: vec![],
                     expected_outputs: vec![],
                     model: Some(" vision ".into()),
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
                 SwarmPlanTask {
                     agent_key: "Report_Writer".into(),
@@ -6459,6 +6463,8 @@ mod tests {
                     depends_on: vec!["Data_Analyst".into()],
                     expected_outputs: vec![],
                     model: Some("   ".into()),
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
             ],
         };
@@ -6533,6 +6539,8 @@ mod tests {
                     depends_on: vec![],
                     expected_outputs: vec!["report.docx".into()],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
                 SwarmPlanTask {
                     agent_key: "budgeter".into(),
@@ -6550,6 +6558,8 @@ mod tests {
                     depends_on: vec![],
                     expected_outputs: vec!["revenue.xlsx".into()],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
                 SwarmPlanTask {
                     agent_key: "generic".into(),
@@ -6560,6 +6570,8 @@ mod tests {
                     depends_on: vec![],
                     expected_outputs: vec![],
                     model: None,
+                    write_scope: Vec::new(),
+                    concurrency_hint: None,
                 },
             ],
         };

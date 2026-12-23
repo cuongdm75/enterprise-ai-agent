@@ -124,6 +124,30 @@ pub(crate) fn emit_job_updated(app: &AppHandle, job_id: &str, status: &str, erro
     );
 }
 
+#[allow(dead_code)]
+pub(crate) fn emit_subagent_status_event(
+    app: &AppHandle,
+    state: &AppState,
+    job_id: &str,
+    swarm_id: Option<String>,
+    agent_key: &str,
+    status: &str,
+    model: Option<String>,
+    deps: Vec<String>,
+) {
+    let event = crate::state::AgentStreamEvent::SubagentStatusChanged {
+        job_id: job_id.to_string(),
+        swarm_id,
+        agent_key: agent_key.to_string(),
+        status: status.to_string(),
+        model,
+        deps,
+        timestamp: chrono::Utc::now().to_rfc3339(),
+    };
+    state.publish(event.clone());
+    let _ = app.emit(crate::state::AGENT_STREAM_EVENT, &event);
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SwarmUpdatedEvent {

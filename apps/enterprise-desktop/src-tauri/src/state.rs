@@ -137,6 +137,8 @@ pub enum AgentStreamEvent {
     #[serde(rename_all = "camelCase")]
     Thought {
         job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_key: Option<String>,
         message_index: usize,
         role: String,
         content: String,
@@ -145,6 +147,8 @@ pub enum AgentStreamEvent {
     #[serde(rename_all = "camelCase")]
     ThoughtDelta {
         job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_key: Option<String>,
         message_index: usize,
         role: String,
         delta: String,
@@ -160,6 +164,8 @@ pub enum AgentStreamEvent {
     #[serde(rename_all = "camelCase")]
     ToolCall {
         job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_key: Option<String>,
         step_no: i64,
         tool_name: String,
         phase: String,
@@ -171,6 +177,8 @@ pub enum AgentStreamEvent {
     #[serde(rename_all = "camelCase")]
     TokenUsage {
         job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_key: Option<String>,
         token_in: i64,
         token_out: i64,
         total_tokens: i64,
@@ -234,6 +242,19 @@ pub enum AgentStreamEvent {
         latency_ms: u64,
         timestamp: String,
     },
+    #[serde(rename_all = "camelCase")]
+    SubagentStatusChanged {
+        job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<String>,
+        agent_key: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        deps: Vec<String>,
+        timestamp: String,
+    },
 }
 
 pub struct InFlightJobGuard {
@@ -294,6 +315,26 @@ impl AppState {
 
     pub fn publish(&self, event: AgentStreamEvent) {
         let _ = self.stream_tx.send(event);
+    }
+
+    pub fn emit_subagent_status(
+        &self,
+        job_id: impl Into<String>,
+        swarm_id: Option<String>,
+        agent_key: impl Into<String>,
+        status: impl Into<String>,
+        model: Option<String>,
+        deps: Vec<String>,
+    ) {
+        self.publish(AgentStreamEvent::SubagentStatusChanged {
+            job_id: job_id.into(),
+            swarm_id,
+            agent_key: agent_key.into(),
+            status: status.into(),
+            model,
+            deps,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
     }
 
     pub fn active_route_id(&self) -> Option<String> {
@@ -391,5 +432,38 @@ mod tests {
         assert_eq!(serialized["activatedOverrides"], 3);
         assert_eq!(serialized["invalidatedCacheEntries"], 5);
         assert_eq!(serialized["affectedDomains"][0], "office.document");
+    }
+
+    #[test]
+    fn agent_stream_event_subagent_status_and_optional_agent_key_serialize_cleanly() {
+        let delta_without_key = AgentStreamEvent::ThoughtDelta {
+            job_id: "job-1".to_string(),
+            agent_key: None,
+            message_index: 0,
+            role: "assistant".to_string(),
+            delta: "hello".to_string(),
+            timestamp: "2026-12-23T00:00:00Z".to_string(),
+        };
+        let v_no_key = serde_json::to_value(&delta_without_key).expect("serialize");
+        assert_eq!(v_no_key["kind"], "thoughtDelta");
+        assert!(v_no_key.get("agentKey").is_none());
+
+        let sub = AgentStreamEvent::SubagentStatusChanged {
+            job_id: "job-1".to_string(),
+            swarm_id: Some("swarm-1".to_string()),
+            agent_key: "oil-analyst".to_string(),
+            status: "running".to_string(),
+            model: Some("web/gemini-default".to_string()),
+            deps: vec!["planner".to_string()],
+            timestamp: "2026-12-23T00:00:00Z".to_string(),
+        };
+        let v_sub = serde_json::to_value(&sub).expect("serialize");
+        assert_eq!(v_sub["kind"], "subagentStatusChanged");
+        assert_eq!(v_sub["jobId"], "job-1");
+        assert_eq!(v_sub["swarmId"], "swarm-1");
+        assert_eq!(v_sub["agentKey"], "oil-analyst");
+        assert_eq!(v_sub["status"], "running");
+        assert_eq!(v_sub["model"], "web/gemini-default");
+        assert_eq!(v_sub["deps"][0], "planner");
     }
 }
