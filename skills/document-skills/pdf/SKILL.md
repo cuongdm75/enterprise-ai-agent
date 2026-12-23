@@ -11,13 +11,14 @@ source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-converted)
 
 # PDF Processing & Form Filling (PdfCraft)
 
-## 1. Chế độ `--compact`, Tham số Chuẩn & Vòng đời 1-based
-- **Không đọc nhị phân như văn bản**: **CẤM** gọi `file__read_chunk`, `doc__extract_text` hoặc tool mock `pdf__extract_tables` trên `.pdf` thật (lỗi UTF-8). Bắt đầu bằng `pdf__doc_open {path}` → nhận `doc` ID; chỉ số trang/đối tượng **1-based**. Nếu MCP khởi động lại báo `no open document with id`, gọi lại `pdf__doc_open {path}` lấy ID mới.
+## 1. Phân luồng Tier 1/2 -> Tier 3 Escape Hatch & Vòng đời 1-based
+- **Không đọc nhị phân như văn bản**: **CẤM** gọi `file__read_chunk`, `doc__extract_text` hoặc tool mock `pdf__extract_tables` trên `.pdf` thật (lỗi UTF-8).
+- **Mở Tier 3 PdfCraft**: Các công cụ `pdf__*` mặc định ẩn ở Lượt 1 — gọi `unlock_raw_craft_tools {domain: "pdf", reason: "..."}` rồi `pdf__doc_open {path}` → nhận `doc` ID nguyên `>= 1` (chỉ số trang/đối tượng **1-based**). Nếu MCP khởi động lại báo `no open document with id`, gọi lại `pdf__doc_open {path}`.
 - **Schema tham số nghiêm ngặt**:
   - `pdf__text_extract {doc, pages?, format?}`: `format` chỉ nhận **`"text"` hoặc `"html"`** (**CẤM** `"plain"`).
   - `pdf__doc_info {doc}`: chỉ nhận `{doc}` (**CẤM** `include_pages`).
-  - `pdf__page_render {doc, page, dpi?, hide_added_text?, hide_text_block?}`: **KHÔNG có tham số `path`**. Muốn xuất trang ra tệp ảnh trên đĩa, dùng `pdf__tool_call {name: "doc_export_images", arguments: {doc, folder: "<workspace>/pages", dpi: 150}}`.
-- **Tra cứu & Vòng đời**: Gọi `pdf__tool_search {query, category}` hoặc `{name}` `<= 2` lần (không lặp từ khóa), thực thi qua `pdf__tool_call {name, arguments}`. Khi sửa đổi, lưu bằng `pdf__doc_save {doc, path: "<workspace>/out.pdf"}` và đóng bằng `pdf__doc_close {doc}`.
+  - `pdf__page_render {doc, page, dpi?}`: **KHÔNG có `path`** (muốn xuất ảnh dùng `doc_export_images`).
+- **Tra cứu & Vòng đời**: `pdf__tool_search` `<= 2` lần → `pdf__tool_call {name, arguments}` → `pdf__doc_save {doc, path}` → `pdf__doc_close {doc}`.
 
 ## 2. PDF Scan (OCR Fast-Path) & Pipeline PDF → CAD (DXF / DWG)
 - **Chống lặp `pdf__render_preview` trên PDF Scan**: Khi `pdf__text_extract` trả về rỗng trên PDF scan, **CẤM** lặp `pdf__render_preview` / `pdf__page_render` từng trang (tràn `max_steps = 25` hoặc lỗi HTTP 400 trên model không hỗ trợ ảnh!). Chạy **1 lần** `pdf__tool_call {name: "ocr_recognize", arguments: {doc, output_mode: "searchable", skip_text_pages: false}}`, rồi đọc văn bản qua `pdf__text_extract {doc, format: "text"}` (payload lớn đẩy ra scratch thì đọc bằng `read_temp_slice`, không dùng `file__read_chunk`). Chỉ render 1–3 trang chính khi model hỗ trợ vision.

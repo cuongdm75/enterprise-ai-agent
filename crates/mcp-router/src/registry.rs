@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 use crate::domain::{ActionGroup, AppDomain, ExecutionMode, domain_scope_for_server};
 use crate::embedder::{Embedder, default_embedder, fold_vietnamese_ascii, tokenize_folded};
 use crate::error::{Result, RouterError};
-use crate::overrides::{ToolOverride, ToolOverrides};
+use crate::overrides::{
+    ToolExposureTier, ToolOverride, ToolOverrides, default_exposure_tier_for_server,
+};
 
 /// Magic header bytes identifying a serialized `tools_index.bin` file.
 pub const INDEX_MAGIC: &[u8; 8] = b"EAATIDX\0";
@@ -25,10 +27,12 @@ pub const INDEX_MAGIC: &[u8; 8] = b"EAATIDX\0";
 /// Legacy v1 binary format version supported for backward-compatible reads.
 const INDEX_VERSION_V1: u32 = 1;
 
+/// Legacy v2 binary format version supported for backward-compatible reads.
+const INDEX_VERSION_V2: u32 = 2;
+
 /// Current binary format version for `tools_index.bin`.
-/// Bumped to `2` for Phase 3 domain-scoped registry fields (`app_name`, `domain_scope`,
-/// `action_group`, `execution_mode`, `batch_schema`).
-pub const INDEX_VERSION: u32 = 2;
+/// Bumped to `3` to persist `exposure_tier` (`ToolExposureTier`).
+pub const INDEX_VERSION: u32 = 3;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -106,6 +110,9 @@ pub struct ToolIndexEntry {
     /// Optional JSON Schema describing batch-invocation payloads for CLI batch/hybrid tools.
     #[serde(default)]
     pub batch_schema: Option<Value>,
+    /// Turn-1 exposure tier (`Default`, `Patch`, or `EscapeHatch`).
+    #[serde(default)]
+    pub exposure_tier: ToolExposureTier,
 }
 
 /// Cold schema payload stored separately from [`ToolIndexEntry`].
@@ -173,6 +180,36 @@ struct ToolIndexFileV2 {
     payloads: Vec<ToolSchemaPayload>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ToolIndexEntryV3 {
+    full_name: String,
+    server_id: String,
+    raw_name: String,
+    domain: Option<AppDomain>,
+    description: String,
+    search_text: String,
+    tags: Vec<String>,
+    embedding: Vec<f32>,
+    is_core: bool,
+    is_destructive: bool,
+    app_name: Option<String>,
+    domain_scope: Option<String>,
+    action_group: ActionGroup,
+    execution_mode: ExecutionMode,
+    batch_schema_json: Option<String>,
+    #[serde(default)]
+    exposure_tier: ToolExposureTier,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ToolIndexFileV3 {
+    embedder_id: String,
+    embedder_dim: usize,
+    generated_at_epoch_secs: i64,
+    entries: Vec<ToolIndexEntryV3>,
+    payloads: Vec<ToolSchemaPayload>,
+}
+
 impl ToolIndexEntryV1 {
     fn into_v2(self) -> ToolIndexEntry {
         let domain_scope = self
@@ -181,6 +218,7 @@ impl ToolIndexEntryV1 {
             .or_else(|| domain_scope_for_server(&self.server_id).map(str::to_string));
         let action_group = ActionGroup::infer(&self.raw_name, &self.description);
         let app_name = Some(self.server_id.clone());
+        let exposure_tier = default_exposure_tier_for_server(&self.server_id);
         ToolIndexEntry {
             full_name: self.full_name,
             server_id: self.server_id,
@@ -197,11 +235,41 @@ impl ToolIndexEntryV1 {
             action_group,
             execution_mode: ExecutionMode::McpStateful,
             batch_schema: None,
+            exposure_tier,
         }
     }
 }
 
 impl ToolIndexEntryV2 {
+    fn into_entry(self) -> Result<ToolIndexEntry> {
+        let batch_schema = self
+            .batch_schema_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        let exposure_tier = default_exposure_tier_for_server(&self.server_id);
+        Ok(ToolIndexEntry {
+            full_name: self.full_name,
+            server_id: self.server_id,
+            raw_name: self.raw_name,
+            domain: self.domain,
+            description: self.description,
+            search_text: self.search_text,
+            tags: self.tags,
+            embedding: self.embedding,
+            is_core: self.is_core,
+            is_destructive: self.is_destructive,
+            app_name: self.app_name,
+            domain_scope: self.domain_scope,
+            action_group: self.action_group,
+            execution_mode: self.execution_mode,
+            batch_schema,
+            exposure_tier,
+        })
+    }
+}
+
+impl ToolIndexEntryV3 {
     fn from_entry(entry: &ToolIndexEntry) -> Result<Self> {
         let batch_schema_json = entry
             .batch_schema
@@ -224,6 +292,7 @@ impl ToolIndexEntryV2 {
             action_group: entry.action_group,
             execution_mode: entry.execution_mode,
             batch_schema_json,
+            exposure_tier: entry.exposure_tier,
         })
     }
 
@@ -249,6 +318,7 @@ impl ToolIndexEntryV2 {
             action_group: self.action_group,
             execution_mode: self.execution_mode,
             batch_schema,
+            exposure_tier: self.exposure_tier,
         })
     }
 }
@@ -335,6 +405,9 @@ impl ToolRegistry {
             let is_core = ov
                 .and_then(|o| o.is_core)
                 .unwrap_or_else(|| detect_core(&info.name, &info, is_destructive));
+            let exposure_tier = ov
+                .and_then(|o| o.exposure_tier)
+                .unwrap_or_else(|| default_exposure_tier_for_server(&server_id));
             let search_text = build_search_text(
                 &full_name,
                 &server_id,
@@ -365,6 +438,7 @@ impl ToolRegistry {
                 action_group,
                 execution_mode: ExecutionMode::McpStateful,
                 batch_schema: None,
+                exposure_tier,
             });
             payloads.push(ToolSchemaPayload {
                 input_schema_json,
@@ -673,13 +747,13 @@ impl ToolRegistry {
             fs::create_dir_all(parent)?;
         }
 
-        let wire_entries: Vec<ToolIndexEntryV2> = self
+        let wire_entries: Vec<ToolIndexEntryV3> = self
             .entries
             .iter()
-            .map(ToolIndexEntryV2::from_entry)
+            .map(ToolIndexEntryV3::from_entry)
             .collect::<Result<Vec<_>>>()?;
 
-        let file_data = ToolIndexFileV2 {
+        let file_data = ToolIndexFileV3 {
             embedder_id: self.embedder_id.clone(),
             embedder_dim: self.embedder_dim,
             generated_at_epoch_secs: self.generated_at_epoch_secs,
@@ -735,6 +809,21 @@ impl ToolRegistry {
         let (embedder_id, embedder_dim, generated_at_epoch_secs, entries, payloads) = match version
         {
             INDEX_VERSION => {
+                let file_data: ToolIndexFileV3 = bincode::deserialize(&bytes[12..])?;
+                let entries = file_data
+                    .entries
+                    .into_iter()
+                    .map(ToolIndexEntryV3::into_entry)
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    file_data.embedder_id,
+                    file_data.embedder_dim,
+                    file_data.generated_at_epoch_secs,
+                    entries,
+                    file_data.payloads,
+                )
+            }
+            INDEX_VERSION_V2 => {
                 let file_data: ToolIndexFileV2 = bincode::deserialize(&bytes[12..])?;
                 let entries = file_data
                     .entries
@@ -766,7 +855,7 @@ impl ToolRegistry {
             }
             other => {
                 return Err(RouterError::InvalidIndexFormat(format!(
-                    "unsupported index version {other} (expected {INDEX_VERSION} or {INDEX_VERSION_V1})"
+                    "unsupported index version {other} (expected {INDEX_VERSION}, {INDEX_VERSION_V2}, or {INDEX_VERSION_V1})"
                 )));
             }
         };

@@ -16,6 +16,8 @@ pub struct LoopDetector {
     threshold: usize,
     error_counts: HashMap<String, usize>,
     tool_error_counts: HashMap<String, usize>,
+    consecutive_any_tool_errors: usize,
+    semantic_noop_counts: HashMap<String, usize>,
     last_signature: Option<String>,
     consecutive_repeats: usize,
     recent_signatures: VecDeque<String>,
@@ -28,11 +30,63 @@ impl LoopDetector {
             threshold: threshold.max(1),
             error_counts: HashMap::new(),
             tool_error_counts: HashMap::new(),
+            consecutive_any_tool_errors: 0,
+            semantic_noop_counts: HashMap::new(),
             last_signature: None,
             consecutive_repeats: 0,
             recent_signatures: VecDeque::with_capacity(CYCLE_HISTORY_LIMIT),
             cycle_repeats: 0,
         }
+    }
+
+    /// Returns the current count of consecutive errors across any tool names.
+    pub fn consecutive_any_tool_errors(&self) -> usize {
+        self.consecutive_any_tool_errors
+    }
+
+    /// Records a semantically empty or unproductive tool call (e.g. repeated `pdf__render_preview`
+    /// on a scanned PDF or repeated zero-hit `*_tool_search` queries across varying arguments)
+    /// and escalates from `Warn` to `Fail` with an actionable re-route `hint`.
+    pub fn record_semantic_noop(&mut self, tool_name: &str, hint: &str) -> LoopAction {
+        let count = self
+            .semantic_noop_counts
+            .entry(tool_name.to_string())
+            .or_insert(0);
+        *count += 1;
+
+        let (warn_at, fail_at) = if matches!(tool_name, "pdf__render_preview" | "pdf__page_render")
+        {
+            (5usize, 8usize)
+        } else if tool_name.ends_with("__tool_search") {
+            (4usize, 7usize)
+        } else {
+            (self.threshold.max(3), self.threshold.saturating_mul(2).max(6))
+        };
+
+        let hint_suffix = if hint.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" Hint: {}", hint.trim())
+        };
+
+        if *count >= fail_at {
+            return LoopAction::Fail(format!(
+                "LoopDetector: `{tool_name}` produced {} consecutive unproductive/empty results.{hint_suffix}",
+                *count
+            ));
+        }
+        if *count >= warn_at {
+            return LoopAction::Warn(format!(
+                "LoopDetector warning: `{tool_name}` called {} times without productive progress.{hint_suffix}",
+                *count
+            ));
+        }
+        LoopAction::Continue
+    }
+
+    /// Clears the semantic no-op counter for `tool_name` once productive progress is observed.
+    pub fn reset_semantic_noop(&mut self, tool_name: &str) {
+        self.semantic_noop_counts.remove(tool_name);
     }
 
     /// Backwards-compatible check returning `Some(reason)` only when the loop should fail the job.
@@ -62,6 +116,7 @@ impl LoopDetector {
         self.recent_signatures.push_back(sig.clone());
 
         if is_error {
+            self.consecutive_any_tool_errors = self.consecutive_any_tool_errors.saturating_add(1);
             let count = self.error_counts.entry(sig.clone()).or_insert(0);
             *count += 1;
             if *count >= self.threshold {
@@ -79,7 +134,24 @@ impl LoopDetector {
                     *tool_errs
                 ));
             }
+            if self.consecutive_any_tool_errors >= varying_cap {
+                return LoopAction::Fail(format!(
+                    "LoopDetector: {} consecutive tool errors across varying tools (latest `{tool_name}`)",
+                    self.consecutive_any_tool_errors
+                ));
+            }
+            if self.consecutive_any_tool_errors >= self.threshold
+                && *tool_errs < self.consecutive_any_tool_errors
+            {
+                self.last_signature = Some(sig);
+                self.consecutive_repeats = 1;
+                return LoopAction::Warn(format!(
+                    "LoopDetector warning: {} consecutive tool errors across multiple tools (latest `{tool_name}`); stop guessing tool names/arguments and check active tool schemas.",
+                    self.consecutive_any_tool_errors
+                ));
+            }
         } else {
+            self.consecutive_any_tool_errors = 0;
             self.error_counts.remove(&sig);
             self.tool_error_counts.remove(tool_name);
         }
@@ -303,6 +375,54 @@ mod tests {
         assert!(matches!(
             ld_var.record_with_tier("grid__write_range", &json!({"cell": "A99"}), true, false),
             LoopAction::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn detects_cross_tool_hallucination_errors_and_semantic_noops() {
+        let mut ld = LoopDetector::new(2);
+        assert_eq!(
+            ld.record_with_tier("craft__craft_list_apps", &json!({}), true, false),
+            LoopAction::Continue
+        );
+        // 2nd consecutive error on a different tool triggers cross-tool Warn
+        assert!(matches!(
+            ld.record_with_tier("photo__list_commands", &json!({}), true, false),
+            LoopAction::Warn(_)
+        ));
+        assert!(matches!(
+            ld.record_with_tier("photo__execute", &json!({}), true, false),
+            LoopAction::Warn(_)
+        ));
+        // 4th consecutive error across tools hard-fails (threshold*2 = 4)
+        assert!(matches!(
+            ld.record_with_tier("photo__command_run", &json!({"cmd": "x"}), true, false),
+            LoopAction::Fail(_)
+        ));
+
+        // Semantic noop: pdf__render_preview warns at 5th call (>4) and fails at 8th
+        let mut ld_sem = LoopDetector::new(3);
+        for _ in 0..4 {
+            assert_eq!(
+                ld_sem.record_semantic_noop("pdf__render_preview", "Use ocr_recognize once."),
+                LoopAction::Continue
+            );
+        }
+        assert!(matches!(
+            ld_sem.record_semantic_noop("pdf__render_preview", "Use ocr_recognize once."),
+            LoopAction::Warn(ref msg) if msg.contains("ocr_recognize")
+        ));
+
+        // Semantic noop: pdf__tool_search warns at 4th empty call (>3)
+        for _ in 0..3 {
+            assert_eq!(
+                ld_sem.record_semantic_noop("pdf__tool_search", "Use doc_export_dxf -> cad__save."),
+                LoopAction::Continue
+            );
+        }
+        assert!(matches!(
+            ld_sem.record_semantic_noop("pdf__tool_search", "Use doc_export_dxf -> cad__save."),
+            LoopAction::Warn(ref msg) if msg.contains("doc_export_dxf")
         ));
     }
 }

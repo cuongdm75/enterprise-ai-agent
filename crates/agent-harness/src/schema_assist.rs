@@ -93,6 +93,18 @@ pub fn format_enriched_mcp_error(
         .map(|(s, _)| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
+    // 0. Builtin file/doc wrong-file-type mismatch (e.g. `file__read_chunk` on `.docx`/`.pdf`).
+    if let Some((redirect_msg, _suggested)) = detect_builtin_file_type_mismatch(tool_name, args) {
+        out.push_str("\n- Fix: ");
+        out.push_str(&redirect_msg);
+    }
+
+    // 0b. Craft CLI flag / stdin / doc handle traps reported at runtime.
+    for cli_fix in detect_craft_cli_runtime_traps(tool_name, args, raw_error) {
+        out.push_str("\n- Fix: ");
+        out.push_str(&cli_fix);
+    }
+
     // 1. Unknown MCP server (`craft__craft_list_apps`) or tool not found (`photo__list_commands`, `photo__execute`).
     let is_tool_missing = lower.contains("tool not found")
         || lower.contains("unknown tool")
@@ -176,7 +188,7 @@ pub fn format_enriched_mcp_error(
     out
 }
 
-fn is_craft_command_runner(tool_name: &str) -> bool {
+pub fn is_craft_command_runner(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "word__execute"
@@ -200,11 +212,177 @@ fn is_craft_command_runner(tool_name: &str) -> bool {
     )
 }
 
-fn detect_craft_arg_traps(tool_name: &str, args: &Value, schema: &Value) -> Vec<String> {
+/// Detects wrong-file-type usage on builtin `file__*` and `doc__*` tools
+/// (e.g. `file__read_chunk` on binary `.docx`/`.xlsx`/`.pptx`/`.pdf`, or `doc__extract_text` on `.pdf`).
+/// Returns `(human_hint, recommended_tool_name)`.
+pub fn detect_builtin_file_type_mismatch(
+    tool_name: &str,
+    args: &Value,
+) -> Option<(String, &'static str)> {
+    let path_str = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("file"))
+        .and_then(Value::as_str)?
+        .trim();
+    if path_str.is_empty() {
+        return None;
+    }
+    let ext = std::path::Path::new(path_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if tool_name == "file__read_chunk" {
+        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "dotx" | "xlsm" | "potx") {
+            return Some((
+                format!(
+                    "Do NOT call `file__read_chunk` on binary Office file `.{ext}` — use `doc__extract_text {{\"path\": \"{path_str}\"}}` instead."
+                ),
+                "doc__extract_text",
+            ));
+        }
+        if ext == "pdf" {
+            return Some((
+                format!(
+                    "Do NOT call `file__read_chunk` on binary `.pdf` — open with `pdf__doc_open {{\"path\": \"{path_str}\"}}` then `pdf__text_extract {{\"doc\": <id>, \"format\": \"text\"}}` (or `ocr_recognize` for scanned PDFs)."
+                ),
+                "pdf__doc_open",
+            ));
+        }
+    }
+
+    if tool_name == "doc__extract_text" && ext == "pdf" {
+        return Some((
+            format!(
+                "`doc__extract_text` only supports OOXML (`.docx`/`.xlsx`/`.pptx`) and UTF-8 text, NOT binary `.pdf` — use `pdf__doc_open {{\"path\": \"{path_str}\"}}` + `pdf__text_extract` (or `ocr_recognize` for scanned PDFs)."
+            ),
+            "pdf__doc_open",
+        ));
+    }
+
+    None
+}
+
+/// Detects runtime Craft CLI flag / stdin / doc-handle error patterns and returns actionable hints.
+pub fn detect_craft_cli_runtime_traps(
+    tool_name: &str,
+    args: &Value,
+    raw_error: &str,
+) -> Vec<String> {
     let mut fixes = Vec::new();
+    let lower = raw_error.to_ascii_lowercase();
+    let server = tool_name
+        .split_once("__")
+        .map(|(s, _)| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if lower.contains("unknown option --keepgoing")
+        || lower.contains("unexpected argument '--keepgoing'")
+        || (matches!(tool_name, "word__batch" | "deck__batch")
+            && args.get("keepGoing").is_some())
+    {
+        fixes.push(format!(
+            "Omit `keepGoing` from `{tool_name}` — `wordcraft-cli` and `deckcraft-cli` do not support `--keepGoing`."
+        ));
+    }
+
+    if lower.contains("unknown option --doc")
+        || lower.contains("no open workbook has id 0")
+        || lower.contains("no open document with id 0")
+    {
+        fixes.push(
+            "Do NOT pass `doc: 0` or CLI `--doc` flag — omit `doc` to target the active document, or pass the positive integer handle (`>= 1`) returned by `*_open_*` / `*_new_*`."
+                .to_string(),
+        );
+    }
+
+    if matches!(server.as_str(), "grid" | "deck" | "pdf" | "cad" | "fig")
+        && (lower.contains("--script -")
+            || lower.contains("stdin")
+            || lower.contains("cannot open '-'")
+            || lower.contains("no such file or directory: '-'"))
+    {
+        fixes.push(format!(
+            "`{server}` CLI does not accept `-` stdin script pipes — pass structured JSON commands via `{tool_name}` or use the atomic `doc__*` builder instead."
+        ));
+    }
+
+    if tool_name == "pdf__extract_tables"
+        || (lower.contains("valid utf-8") && server == "pdf")
+    {
+        fixes.push(
+            "`pdf__extract_tables` is a mock-only UTF-8 fixture tool and fails on real binary `.pdf` files — use `pdf__doc_open` + `pdf__text_extract {format: \"text\"}` (or `ocr_recognize` for scanned PDFs)."
+                .to_string(),
+        );
+    }
+
+    fixes
+}
+
+pub fn detect_craft_arg_traps(tool_name: &str, args: &Value, schema: &Value) -> Vec<String> {
+    let mut fixes = Vec::new();
+    if let Some((redirect, _)) = detect_builtin_file_type_mismatch(tool_name, args) {
+        fixes.push(redirect);
+    }
+
     let Some(obj) = args.as_object() else {
         return fixes;
     };
+
+    // Mock-only PDF table extractor trap.
+    if tool_name == "pdf__extract_tables" {
+        fixes.push(
+            "`pdf__extract_tables` is a mock-only UTF-8 tool and fails on binary `.pdf` — use `pdf__doc_open` + `pdf__text_extract {format: \"text\"}` (or `ocr_recognize` for scanned PDFs)."
+                .to_string(),
+        );
+    }
+
+    // `keepGoing` trap on `word__batch` / `deck__batch`.
+    if matches!(tool_name, "word__batch" | "deck__batch") && obj.contains_key("keepGoing") {
+        fixes.push(format!(
+            "Omit `keepGoing` from `{tool_name}` — `wordcraft-cli` / `deckcraft-cli` reject `--keepGoing`."
+        ));
+    }
+
+    // `doc: 0` or path-string passed as `doc` handle trap.
+    if let Some(doc_val) = obj.get("doc") {
+        if doc_val.as_i64() == Some(0) || doc_val.as_u64() == Some(0) {
+            fixes.push(format!(
+                "Do NOT pass `doc: 0` to `{tool_name}` — valid handles are positive integers (`>= 1`) returned by `*_open_*`/`*_new_*`, or omit `doc` for the active document."
+            ));
+        } else if doc_val.is_string() {
+            fixes.push(format!(
+                "Do NOT pass a file path or string for `doc` in `{tool_name}` — `doc` must be the integer handle returned by `*_open_*`/`*_new_*` (use `path` to specify a file path)."
+            ));
+        }
+    }
+
+    // PDF strict schema traps.
+    if tool_name == "pdf__text_extract"
+        && obj
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|f| !matches!(f, "text" | "html"))
+    {
+        fixes.push(
+            "`pdf__text_extract.format` only accepts `\"text\"` or `\"html\"` (NEVER `\"plain\"`)."
+                .to_string(),
+        );
+    }
+    if tool_name == "pdf__doc_info" && obj.contains_key("include_pages") {
+        fixes.push(
+            "`pdf__doc_info` only accepts `{\"doc\": <int>}` — remove unsupported `include_pages`."
+                .to_string(),
+        );
+    }
+    if tool_name == "pdf__page_render" && obj.contains_key("path") {
+        fixes.push(
+            "`pdf__page_render` does NOT accept `path` — remove `path`, or use `pdf__tool_call {\"name\": \"doc_export_images\", \"arguments\": {\"doc\": <id>, \"folder\": \"<workspace>/pages\", \"dpi\": 150}}` to save page images to disk."
+                .to_string(),
+        );
+    }
 
     // Null-value optional properties (`template: null`, `doc: null`).
     let mut null_keys = Vec::new();
@@ -370,7 +548,7 @@ fn describe_schema_type(prop: &Value) -> String {
     "any".to_string()
 }
 
-fn collect_valid_server_tools(
+pub fn collect_valid_server_tools(
     server: &str,
     active_tools: &[ToolSpec],
     tool_registry: Option<&ToolRegistry>,
@@ -395,7 +573,7 @@ fn collect_valid_server_tools(
     names
 }
 
-fn detect_toplevel_tool_in_subcommand(server: &str, cmd: &str) -> Option<String> {
+pub fn detect_toplevel_tool_in_subcommand(server: &str, cmd: &str) -> Option<String> {
     let trimmed = cmd.trim();
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.contains("__") {
@@ -444,7 +622,7 @@ fn detect_toplevel_tool_in_subcommand(server: &str, cmd: &str) -> Option<String>
     }
 }
 
-fn extract_attempted_subcommands(args: &Value) -> Vec<String> {
+pub fn extract_attempted_subcommands(args: &Value) -> Vec<String> {
     let mut cmds = Vec::new();
     let Some(obj) = args.as_object() else {
         return cmds;
@@ -474,7 +652,7 @@ fn extract_attempted_subcommands(args: &Value) -> Vec<String> {
     cmds
 }
 
-fn extract_attempted_subcommand_query(args: &Value, raw_error: &str) -> String {
+pub fn extract_attempted_subcommand_query(args: &Value, raw_error: &str) -> String {
     let mut tokens = Vec::new();
     for cmd in extract_attempted_subcommands(args) {
         for part in cmd.split(['.', '_', '-', ' ']) {
@@ -490,7 +668,7 @@ fn extract_attempted_subcommand_query(args: &Value, raw_error: &str) -> String {
     tokens.join(" ")
 }
 
-fn lookup_valid_subcommands(
+pub fn lookup_valid_subcommands(
     server: &str,
     query: &str,
     subtool_index: Option<&SubtoolIndex>,
@@ -645,5 +823,62 @@ mod tests {
         );
         assert!(missing_msg.contains("photo__command_list"));
         assert!(missing_msg.contains("photo__command_run"));
+    }
+
+    #[test]
+    fn detects_cli_keepgoing_doc_zero_stdin_pdf_and_builtin_file_traps() {
+        let traps_batch = detect_craft_arg_traps(
+            "word__batch",
+            &json!({ "doc": 0, "keepGoing": true, "commands": [] }),
+            &Value::Null,
+        );
+        assert!(traps_batch.iter().any(|t| t.contains("keepGoing")));
+        assert!(traps_batch.iter().any(|t| t.contains("doc: 0")));
+
+        let traps_doc_path = detect_craft_arg_traps(
+            "word__save_document",
+            &json!({ "doc": "report.docx", "path": "out.docx" }),
+            &Value::Null,
+        );
+        assert!(traps_doc_path.iter().any(|t| t.contains("integer handle")));
+
+        let traps_pdf_fmt = detect_craft_arg_traps(
+            "pdf__text_extract",
+            &json!({ "doc": 1, "format": "plain" }),
+            &Value::Null,
+        );
+        assert!(traps_pdf_fmt.iter().any(|t| t.contains("\"text\"")));
+
+        let traps_pdf_info = detect_craft_arg_traps(
+            "pdf__doc_info",
+            &json!({ "doc": 1, "include_pages": true }),
+            &Value::Null,
+        );
+        assert!(traps_pdf_info.iter().any(|t| t.contains("include_pages")));
+
+        let traps_pdf_render = detect_craft_arg_traps(
+            "pdf__page_render",
+            &json!({ "doc": 1, "page": 1, "path": "p1.png" }),
+            &Value::Null,
+        );
+        assert!(traps_pdf_render.iter().any(|t| t.contains("doc_export_images")));
+
+        let traps_mock = detect_craft_arg_traps("pdf__extract_tables", &json!({}), &Value::Null);
+        assert!(traps_mock.iter().any(|t| t.contains("mock-only")));
+
+        let runtime_stdin = detect_craft_cli_runtime_traps(
+            "deck__batch",
+            &json!({}),
+            "deckcraft-cli: cannot open '-' from --script -",
+        );
+        assert!(runtime_stdin.iter().any(|t| t.contains("stdin")));
+
+        let (msg, suggested) = detect_builtin_file_type_mismatch(
+            "file__read_chunk",
+            &json!({ "path": "D:/EAA/report.docx" }),
+        )
+        .unwrap();
+        assert!(msg.contains("doc__extract_text"));
+        assert_eq!(suggested, "doc__extract_text");
     }
 }

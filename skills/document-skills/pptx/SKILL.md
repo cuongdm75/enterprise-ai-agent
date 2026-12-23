@@ -13,8 +13,8 @@ source-origin: "Anthropic claude-skills/pptx (EAA v2.3.0 adapted)"
 
 ## 1. Phân luồng Công cụ Theo Tác vụ (Builder-First)
 - **Tạo bài thuyết trình `.pptx` mới (Mặc định số 1 — 1 bước)**: Gọi **`doc__outline_to_pptx`** (`{output_path: "<workspace>/deck.pptx", theme, title, subtitle, author, footer, slides: [...]}` hoặc `markdown` / `outline_path`). Công cụ biên dịch tức thì file `.pptx` 16:9 (`960 x 540 pt`) chuẩn OOXML với bảng màu/font nhất quán, 7 bố cục đa dạng, bullet `<a:buChar>` thật, bảng `<a:tbl>` căn phải cột số, ảnh/SVG nhúng, speaker notes và **tự động tách slide chống tràn** (giữ body `>= 14pt`).
-- ** Tinh chỉnh / Biểu đồ gốc / Xem trước bằng DeckCraft (`deck__*`)**: Chỉ mở DeckCraft (`deck__open_presentation {path}` → chỉnh sửa / thêm `deck__insert_chart` → `deck__save_presentation {path}` → `deck__render_slide {slide}`) sau khi đã có file `.pptx` trên đĩa, hoặc khi sửa bài `.pptx`/`.potx` có sẵn.
-- **Đọc & Kiểm tra**: `doc__pptx_inventory {path, include_notes: true}` (cấu trúc + `qa`) và `doc__extract_text {path}` (không dùng `file__read_chunk` trên `.pptx`).
+- **Tier 3 Escape Hatch (DeckCraft `deck__*` — chỉ mở khi cần biểu đồ gốc / sửa `.potx` / render slide)**: Mặc định ẩn ở Lượt 1. Chỉ gọi `unlock_raw_craft_tools {domain: "deck", reason: "..."}` sau khi đã có `.pptx` trên đĩa hoặc cần sửa template có sẵn.
+- **Đọc & Kiểm tra (Tier 2)**: `doc__pptx_inventory {path, include_notes: true}` (cấu trúc + `qa`) và `doc__extract_text {path}` (**CẤM** `file__read_chunk` trên `.pptx`).
 
 ## 2. Tư duy Thiết kế, Bảng màu, Bố cục & Typography (Chuẩn Anthropic)
 - **Cấu trúc Kim tự tháp & 1 thông điệp/slide**: Thông điệp cốt lõi mở đầu → tổng quan → các phần phân tích (kèm số liệu/bảng/hình) → kết luận & hành động (~1.5–2 phút/slide; thuyết minh chi tiết đưa vào `notes`, không nhồi chữ lên slide).
@@ -23,9 +23,9 @@ source-origin: "Anthropic claude-skills/pptx (EAA v2.3.0 adapted)"
 - **Typography An toàn & Chống tràn**: Chỉ dùng font an toàn khớp độ rộng QA (`Cambria`, `Calibri`, `Arial`, `Times New Roman`, `Courier New` — **CẤM `Aptos`**). Title `36–44pt` bold (**không dấu chấm cuối**, giữ cố định vị trí giữa các slide cùng khung), Header cột `20–24pt` bold, Body `14–16pt` (**sàn cứng `14pt`** — dài hơn phải cắt gọn chữ hoặc tách slide, không thu nhỏ `< 14pt`), Caption `10.5–12pt` (`>= 10pt`). Căn trái đoạn văn & danh sách; lề `>= 36 pt`, khe hở khối `22–36 pt`.
 - **Chống lối mòn AI & Bullet thủ công**: **CẤM** kẻ gạch dưới tiêu đề, **CẤM** thanh màu/viền đơn một cạnh (accent stripe/sidebar bar), **CẤM** gõ `- ` hoặc `• ` thủ công đầu dòng `bullets`/`body`. Với số liệu hoặc thơ luật chặt (thất ngôn bát cú), khóa **1 bản chuẩn duy nhất** đã kiểm chứng vần/niêm/đối/số liệu trước khi tạo slide.
 
-## 3. Quy tắc DeckCraft MCP & Sửa Template Sẵn Có
-- **Kỷ luật lệnh DeckCraft**: Slide 0-based, tọa độ `pt` trên khung `960x540` (`y` hướng xuống). Gọi `deck__list_commands` tối đa **`<= 1` lần/lượt**. Trong `deck__batch {commands}` **BỎ QUA `keepGoing`** (`deckcraft-cli` không có `--keepGoing`). **CẤM** truyền ID ảo vào `deck__run_command` (`command.list`, `app.info`, `batch`, `file.inspect`, `slide.render` — ID thật là `commands.list`, `file.info`, `document.inspect` [chỉ khi đã mở deck], `slide.inspect`, `slide.notes`, `format.bullets`, `text.set {cell}`). Luôn **Save-Early** bằng `deck__save_presentation`.
-- **Sửa Template (`.pptx`/`.potx`)**: (1) `doc__pptx_inventory` + `deck__render_slide` khảo sát layout; (2) Nhân bản/xóa/sắp xếp slide **trước** khi thay chữ; (3) Xóa trọn nhóm hình+chữ của slot thừa và xóa sạch mọi placeholder (`[TODO]`, `<<...>>`, `{{...}}`, `lorem`, `xxx`).
+## 3. Quy tắc Escape Hatch DeckCraft & Sửa Template
+- **Kỷ luật Tier 3 (khi đã mở `deck__*`)**: Slide 0-based, khung `960x540 pt` (`y` xuống). `deck__list_commands <= 1`; **BỎ QUA `keepGoing`** trong `deck__batch`; **CẤM** ID ảo (`command.list`, `app.info`, `batch`, `file.inspect`, `slide.render`). Luôn **Save-Early** bằng `deck__save_presentation`.
+- **Sửa Template (`.pptx`/`.potx`)**: Khảo sát bằng `doc__pptx_inventory` → nhân bản/sắp xếp slide trước khi thay chữ → xóa sạch mọi placeholder (`[TODO]`, `<<...>>`, `{{...}}`, `lorem`).
 
 ## 4. Cổng Kiểm định Bắt buộc 3 Bước (QA Gate)
 1. **File QA**: `file__inspect {path}` (`size > 0`) + `doc__ooxml_validate {path}` (`valid: true`, `errors: []`).

@@ -573,6 +573,12 @@ impl ToolOverrides {
                 None
             };
 
+            let exposure_tier = if current_ov.exposure_tier != base_ov.exposure_tier {
+                current_ov.exposure_tier
+            } else {
+                None
+            };
+
             let patch = ToolOverride {
                 description,
                 append_description,
@@ -581,6 +587,7 @@ impl ToolOverrides {
                 is_core,
                 is_destructive,
                 domain,
+                exposure_tier,
                 dormant: current_ov.dormant,
             };
 
@@ -1017,6 +1024,7 @@ mod tests {
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Excel),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1030,6 +1038,7 @@ mod tests {
                 is_core: None,
                 is_destructive: None,
                 domain: Some(AppDomain::Pdf),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1267,6 +1276,7 @@ mod tests {
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Excel),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1280,6 +1290,7 @@ mod tests {
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Word),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1295,6 +1306,7 @@ mod tests {
                 is_core: None,
                 is_destructive: None,
                 domain: None,
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1308,6 +1320,7 @@ mod tests {
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Pdf),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1388,6 +1401,7 @@ mod tests {
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Excel),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1401,6 +1415,7 @@ mod tests {
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Word),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -1421,6 +1436,7 @@ mod tests {
                 is_core: None,
                 is_destructive: None,
                 domain: Some(AppDomain::Pdf),
+                exposure_tier: None,
                 dormant: false,
             },
         );

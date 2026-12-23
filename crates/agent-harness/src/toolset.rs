@@ -224,15 +224,73 @@ pub fn essential_rank(server: &str, raw_tool: &str) -> usize {
 }
 
 /// Selects up to `cap` tools from `all`:
-/// 1. Exact tool names in `preferred` are placed first (in order).
-/// 2. `preferred` also accepts server prefixes (`"word"`, `"word__"`, or `"word__*"`), prioritizing those servers.
-/// 3. Within each server, essential lifecycle/meta/save/search tools come first.
-/// 4. Remaining slots are allocated fairly round-robin across active servers so no server is starved.
+/// 1. Filters out Tier-3 `EscapeHatch` raw Craft tools (`word__*`, `grid__*`, `deck__*`, `pdf__*`)
+///    when atomic `doc__*` tools for that domain are present in `all` and the server is not unlocked.
+/// 2. Exact tool names in `preferred` are placed first (in order).
+/// 3. `preferred` also accepts server prefixes (`"word"`, `"word__"`, or `"word__*"`), prioritizing those servers.
+/// 4. Within each server, essential lifecycle/meta/save/search tools come first.
+/// 5. Remaining slots are allocated fairly round-robin across active servers so no server is starved.
 pub fn select_toolset(all: Vec<ToolSpec>, preferred: &[String], cap: usize) -> ToolsetSelection {
+    select_toolset_with_unlocked(all, preferred, cap, &HashSet::new())
+}
+
+fn has_atomic_doc_tool_for_server(all: &[ToolSpec], server: &str) -> bool {
+    let atomic_name = match server {
+        "word" => "doc__markdown_to_docx",
+        "grid" => "doc__spec_to_xlsx",
+        "deck" => "doc__outline_to_pptx",
+        "pdf" => "doc__pdf_check_bboxes",
+        _ => return false,
+    };
+    all.iter().any(|t| t.name == atomic_name)
+}
+
+/// Same as [`select_toolset`], allowing callers to pass the set of servers whose
+/// Tier-3 raw Craft MCP escape hatch has been explicitly unlocked.
+pub fn select_toolset_with_unlocked(
+    all: Vec<ToolSpec>,
+    preferred: &[String],
+    cap: usize,
+    unlocked_escape_hatch_servers: &HashSet<String>,
+) -> ToolsetSelection {
     let available = all.len();
-    let mut by_name: HashMap<String, ToolSpec> = HashMap::with_capacity(all.len());
-    let mut order = Vec::with_capacity(all.len());
-    for spec in all {
+    let exact_preferred: HashSet<&str> = preferred
+        .iter()
+        .filter(|p| p.contains("__") && !p.ends_with("__") && !p.ends_with("__*"))
+        .map(String::as_str)
+        .collect();
+    let unlocked_norm: HashSet<String> = unlocked_escape_hatch_servers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let hidden_servers: HashSet<&'static str> = ["word", "grid", "deck", "pdf"]
+        .into_iter()
+        .filter(|&srv| {
+            mcp_router::default_exposure_tier_for_server(srv)
+                == mcp_router::ToolExposureTier::EscapeHatch
+                && !unlocked_norm.contains(srv)
+                && has_atomic_doc_tool_for_server(&all, srv)
+        })
+        .collect();
+
+    let filtered_all: Vec<ToolSpec> = if hidden_servers.is_empty() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|spec| {
+                let srv = server_of(&spec.name).to_ascii_lowercase();
+                if hidden_servers.contains(srv.as_str()) && !exact_preferred.contains(spec.name.as_str()) {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    };
+
+    let mut by_name: HashMap<String, ToolSpec> = HashMap::with_capacity(filtered_all.len());
+    let mut order = Vec::with_capacity(filtered_all.len());
+    for spec in filtered_all {
         if !by_name.contains_key(&spec.name) {
             order.push(spec.name.clone());
             by_name.insert(spec.name.clone(), spec);
@@ -580,5 +638,30 @@ mod tests {
         assert_eq!(effective_active_tool_cap(96, 1), 28);
         assert_eq!(effective_active_tool_cap(96, 2), 52);
         assert_eq!(effective_active_tool_cap(40, 6), 40);
+    }
+
+    #[test]
+    fn hides_escape_hatch_craft_tools_when_atomic_doc_tool_present_until_unlocked() {
+        let all = vec![
+            spec("doc__markdown_to_docx"),
+            spec("doc__extract_text"),
+            spec("word__new_document"),
+            spec("word__batch"),
+            spec("word__save_document"),
+            spec("file__write_text"),
+        ];
+
+        let default_sel = select_toolset(all.clone(), &["word".into()], 20);
+        assert!(default_sel.tools.iter().any(|t| t.name == "doc__markdown_to_docx"));
+        assert!(
+            default_sel.tools.iter().all(|t| !t.name.starts_with("word__")),
+            "raw word__* tools should be hidden when doc__markdown_to_docx is present"
+        );
+
+        let mut unlocked = HashSet::new();
+        unlocked.insert("word".to_string());
+        let unlocked_sel = select_toolset_with_unlocked(all, &["word".into()], 20, &unlocked);
+        assert!(unlocked_sel.tools.iter().any(|t| t.name == "word__batch"));
+        assert!(unlocked_sel.tools.iter().any(|t| t.name == "word__save_document"));
     }
 }

@@ -22,6 +22,10 @@ pub const META_TOOL_SEARCH: &str = "search_available_tools";
 /// Pinned meta-tool name for unlocking an entire application domain's core tools.
 pub const META_TOOL_ACTIVATE: &str = "activate_app_domain";
 
+/// Pinned escape-hatch meta-tool name for explicitly unlocking Tier-3 raw Craft MCP tools
+/// (`word__*`, `grid__*`, `deck__*`, `pdf__*`) when atomic builders are insufficient.
+pub const META_TOOL_UNLOCK_RAW: &str = "unlock_raw_craft_tools";
+
 /// Maximum serialized JSON byte budget for any [`MetaToolOutput`] returned to the LLM.
 pub const MAX_META_TOOL_OUTPUT_BYTES: usize = 4_000;
 
@@ -59,6 +63,19 @@ pub struct ActivateAppDomainArgs {
     /// Whether to return available sub-domains and top Tier-2 subtool matches (default true).
     #[serde(default)]
     pub include_subtools: Option<bool>,
+}
+
+/// Arguments for the `unlock_raw_craft_tools` Tier-3 escape-hatch meta-tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UnlockRawCraftToolsArgs {
+    /// Application domain or server ID whose raw Craft MCP tools should be unlocked (e.g. word, excel/grid, powerpoint/deck, pdf).
+    #[serde(deserialize_with = "deserialize_domain_alias")]
+    pub domain: AppDomain,
+    /// Brief justification explaining why high-level atomic `doc__*` tools cannot fulfill this step.
+    pub reason: String,
+    /// Optional task description to prioritize the most relevant raw tools and Tier-2 subcommands.
+    #[serde(default)]
+    pub task_hint: Option<String>,
 }
 
 fn deserialize_domain_alias<'de, D>(deserializer: D) -> std::result::Result<AppDomain, D::Error>
@@ -198,7 +215,7 @@ pub struct MetaToolOutput {
 
 /// Returns `true` if `name` is one of the pinned router discovery meta-tools.
 pub fn is_meta_tool(name: &str) -> bool {
-    name == META_TOOL_SEARCH || name == META_TOOL_ACTIVATE
+    name == META_TOOL_SEARCH || name == META_TOOL_ACTIVATE || name == META_TOOL_UNLOCK_RAW
 }
 
 /// Returns the [`ToolSpec`] definitions for the two pinned meta-tools, generated
@@ -237,6 +254,21 @@ pub fn meta_tool_specs() -> Vec<ToolSpec> {
                 );
             patch_domain_schema_with_aliases(&mut activate_schema, false);
 
+            let mut unlock_raw_schema =
+                serde_json::to_value(schemars::schema_for!(UnlockRawCraftToolsArgs)).unwrap_or_else(
+                    |_| {
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "domain": { "type": "string" },
+                                "reason": { "type": "string" }
+                            },
+                            "required": ["domain", "reason"]
+                        })
+                    },
+                );
+            patch_domain_schema_with_aliases(&mut unlock_raw_schema, false);
+
             vec![
                 ToolSpec {
                     name: META_TOOL_SEARCH.to_string(),
@@ -247,6 +279,11 @@ pub fn meta_tool_specs() -> Vec<ToolSpec> {
                     name: META_TOOL_ACTIVATE.to_string(),
                     description: "Activate and unlock core tools for a specific application domain or server ID (word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note) into your active toolset for upcoming turns.".to_string(),
                     input_schema: activate_schema,
+                },
+                ToolSpec {
+                    name: META_TOOL_UNLOCK_RAW.to_string(),
+                    description: "Escape hatch: explicitly unlock Tier-3 raw Craft MCP tools (word__*, grid__*, deck__*, pdf__*) only when atomic high-level doc__* tools cannot perform a required low-level edit, redline, native chart, or interactive operation.".to_string(),
+                    input_schema: unlock_raw_schema,
                 },
             ]
         })
@@ -583,6 +620,131 @@ pub fn execute_meta_tool_with_subtools_for_servers(
             enforce_meta_tool_output_budget(&mut out, MAX_META_TOOL_OUTPUT_BYTES);
             Ok(out)
         }
+        META_TOOL_UNLOCK_RAW => {
+            let args: UnlockRawCraftToolsArgs =
+                serde_json::from_value(arguments.clone()).map_err(|e| {
+                    RouterError::InvalidMetaToolArgs {
+                        tool: META_TOOL_UNLOCK_RAW.to_string(),
+                        detail: e.to_string(),
+                    }
+                })?;
+
+            let server_id = args.domain.canonical_server_id();
+            tracker.unlock_escape_hatch(server_id);
+
+            let query = args
+                .task_hint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(args.reason.as_str());
+            let hits = retriever.search_for_servers(query, &[args.domain], allowed_servers, 6)?;
+            let mut unlocked_tools: Vec<String> = Vec::with_capacity(hits.len());
+            let mut tracker_unlock_order: Vec<String> = Vec::with_capacity(hits.len() + 4);
+            let mut unlocked_seen: HashSet<String> = HashSet::with_capacity(hits.len() * 2);
+            for h in &hits {
+                if unlocked_seen.insert(h.full_name.clone()) {
+                    unlocked_tools.push(h.full_name.clone());
+                    tracker_unlock_order.push(h.full_name.clone());
+                }
+            }
+
+            let matches: Vec<UnlockedToolSummary> = hits
+                .into_iter()
+                .map(|h| UnlockedToolSummary {
+                    full_name: h.full_name,
+                    server_id: h.server_id,
+                    domain: h.domain,
+                    description: h.description,
+                    score: h.score,
+                    is_destructive: h.is_destructive,
+                })
+                .collect();
+
+            let mut subtool_matches = Vec::new();
+            let mut available_subdomains = Vec::new();
+            let subtools_allowed = allowed_servers.is_none_or(|srvs| !srvs.is_empty());
+
+            if subtools_allowed
+                && let Some(sub_index) = subtools
+            {
+                available_subdomains =
+                    sub_index.list_subdomains(Some(args.domain), allowed_servers.unwrap_or(&[]));
+                available_subdomains.truncate(12);
+
+                let sub_hits = sub_index.search(
+                    query,
+                    &SubtoolSearchOptions {
+                        top_k: 6,
+                        domain: Some(args.domain),
+                        domains: Vec::new(),
+                        subdomain: None,
+                        servers: allowed_servers.map(|s| s.to_vec()).unwrap_or_default(),
+                        strict_domain_filter: true,
+                        include_destructive: true,
+                    },
+                );
+                for hit in sub_hits {
+                    if !hit.parent_tool.is_empty()
+                        && unlocked_seen.insert(hit.parent_tool.clone())
+                    {
+                        tracker_unlock_order.push(hit.parent_tool.clone());
+                        if unlocked_tools.len() < 8 {
+                            unlocked_tools.push(hit.parent_tool.clone());
+                        }
+                    }
+                    if let Some(ref batch) = hit.batch_tool
+                        && !batch.is_empty()
+                        && unlocked_seen.insert(batch.clone())
+                    {
+                        tracker_unlock_order.push(batch.clone());
+                        if unlocked_tools.len() < 8 {
+                            unlocked_tools.push(batch.clone());
+                        }
+                    }
+                    subtool_matches.push(SubtoolMatchSummary {
+                        server_id: hit.server_id,
+                        domain: hit.domain,
+                        subdomain: hit.subdomain,
+                        subtool_id: hit.subtool_id,
+                        parent_tool: hit.parent_tool,
+                        batch_tool: hit.batch_tool,
+                        kind: hit.kind,
+                        title: hit.title,
+                        description: hit.description,
+                        params_compact: hit.params_compact,
+                        invocation_hint: hit.invocation_hint,
+                        score: hit.score,
+                        is_destructive: hit.is_destructive,
+                    });
+                }
+            }
+
+            tracker.unlock_many(tracker_unlock_order);
+
+            let message = if unlocked_tools.is_empty() {
+                format!(
+                    "Unlocked Tier-3 escape hatch for domain `{}` (`{server_id}`), but no raw tools matched active servers.",
+                    args.domain
+                )
+            } else {
+                format!(
+                    "Unlocked Tier-3 raw Craft tools for `{}` (reason: {}): {}",
+                    args.domain,
+                    args.reason.trim(),
+                    unlocked_tools.join(", ")
+                )
+            };
+
+            let mut out = MetaToolOutput {
+                unlocked_tools,
+                matches,
+                subtool_matches,
+                available_subdomains,
+                message,
+            };
+            enforce_meta_tool_output_budget(&mut out, MAX_META_TOOL_OUTPUT_BYTES);
+            Ok(out)
+        }
         other => Err(RouterError::UnknownMetaTool(other.to_string())),
     }
 }
@@ -698,9 +860,10 @@ mod tests {
     #[test]
     fn meta_tool_specs_compile_under_jsonschema() {
         let specs = meta_tool_specs();
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 3);
         assert_eq!(specs[0].name, META_TOOL_SEARCH);
         assert_eq!(specs[1].name, META_TOOL_ACTIVATE);
+        assert_eq!(specs[2].name, META_TOOL_UNLOCK_RAW);
 
         for spec in &specs {
             let compiled = jsonschema::validator_for(&spec.input_schema);
@@ -711,6 +874,35 @@ mod tests {
                 compiled.err()
             );
         }
+    }
+
+    #[test]
+    fn unlock_raw_craft_tools_opens_escape_hatch_and_unlocks_domain_tools() {
+        let embedder = default_embedder();
+        let registry = Arc::new(
+            ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap(),
+        );
+        let retriever = HybridRetriever::new(Arc::clone(&registry), embedder);
+        let mut tracker = StickyToolTracker::new(5);
+
+        assert!(!tracker.is_escape_hatch_unlocked("word"));
+
+        let out = execute_meta_tool(
+            META_TOOL_UNLOCK_RAW,
+            &json!({
+                "domain": "word",
+                "reason": "Need tracked changes redlining",
+                "task_hint": "track changes comment redline"
+            }),
+            &retriever,
+            &mut tracker,
+        )
+        .unwrap();
+
+        assert!(tracker.is_escape_hatch_unlocked("word"));
+        assert!(!out.unlocked_tools.is_empty());
+        assert!(out.unlocked_tools.iter().all(|t| t.starts_with("word__")));
+        assert!(out.message.contains("Tier-3"));
     }
 
     #[test]

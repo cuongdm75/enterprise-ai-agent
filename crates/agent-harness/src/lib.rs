@@ -21,6 +21,7 @@ pub use research_tools::ResearchToolExecutor;
 pub mod schema_assist;
 pub mod skills;
 pub mod swarm;
+pub mod tool_retry;
 pub mod toolset;
 pub mod trace;
 pub mod verifier;

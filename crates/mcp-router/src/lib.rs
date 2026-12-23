@@ -57,8 +57,9 @@ pub use fast_resolver::{
 };
 pub use meta_tools::{
     ActivateAppDomainArgs, MAX_META_TOOL_OUTPUT_BYTES, META_TOOL_ACTIVATE, META_TOOL_SEARCH,
-    MetaToolOutput, SearchAvailableToolsArgs, SubtoolMatchSummary, UnlockedToolSummary,
-    enforce_meta_tool_output_budget, execute_meta_tool, execute_meta_tool_with_subtools,
+    META_TOOL_UNLOCK_RAW, MetaToolOutput, SearchAvailableToolsArgs, SubtoolMatchSummary,
+    UnlockRawCraftToolsArgs, UnlockedToolSummary, enforce_meta_tool_output_budget,
+    execute_meta_tool, execute_meta_tool_with_subtools,
     execute_meta_tool_with_subtools_for_servers, is_meta_tool, meta_tool_specs,
 };
 pub use minify::{
@@ -74,7 +75,9 @@ pub use optimization_pack::{
     compute_pack_diff, embedder_fingerprint, embedder_fingerprint_from_parts, merge_tool_overrides,
     sha256_hex,
 };
-pub use overrides::{ToolOverride, ToolOverrides};
+pub use overrides::{
+    ToolExposureTier, ToolOverride, ToolOverrides, default_exposure_tier_for_server,
+};
 pub use registry::{
     INDEX_MAGIC, INDEX_VERSION, StoredToolAnnotations, SyncResult, ToolIndexEntry, ToolIndexer,
     ToolRegistry, ToolSchemaPayload, extract_required_fields, extract_tags, make_namespaced,

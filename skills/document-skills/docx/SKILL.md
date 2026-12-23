@@ -19,22 +19,16 @@ source-origin: "ComposioHQ/awesome-claude-skills/document-skills (EAA-native v2.
 2. **Điền mẫu `.docx`/`.dotx`**:
    - **Placeholder**: `doc__markdown_to_docx {template_path, template_mode:"fill", placeholders:{"KEY":"..."}, output_path:"<workspace>/out.docx"}` (gộp `<w:r>`, thay `{{KEY}}`/`<<KEY>>`/`${KEY}`/`[KEY]` ở body/bảng/header/footer).
    - **Mượn style**: `template_path` + `markdown` (`template_mode:"style"`).
-3. **WordCraft "Open-and-Polish" (Sửa `.docx`, ảnh/chart, Redline, PDF/PNG)**:
-   - Mở `word__open_document {path}` (hoặc dựng `doc__markdown_to_docx` rồi mở). **CẤM** `word__new_document` đè tệp rework.
-   - **Save-Early**: `word__save_document {doc, path:"<workspace>/out.docx"}` ngay đầu & sau mỗi `word__batch`.
-   - **Tham số**: `doc` nguyên (cấm path/`null`/`keepGoing`); `word__list_commands <= 1`; **CẤM** đưa `word__save_document`, `file.saveDocument`, `word.saveDocument`, `view.header`, `header.set`, `footer.set` vào `word__batch`/`word__execute`.
-4. **Đọc `.docx`**: `file__inspect`, **`doc__extract_text {path}`** (**CẤM** `file__read_chunk`), `doc__ooxml_read_part {path, part?}`.
+3. **Tier 3 Escape Hatch (WordCraft MCP — chỉ mở khi cần Redline / Chart gốc / PDF)**:
+   - Mặc định ẩn ở Lượt 1. Chỉ gọi `unlock_raw_craft_tools {domain:"word", reason:"..."}` khi cần `word__open_document {path}` → `word__batch`/`word__execute` → **Save-Early** `word__save_document {doc, path:"<workspace>/out.docx"}`.
+   - **Kỷ luật bắt buộc**: **CẤM** `word__new_document` đè tệp rework; `doc` nguyên `>= 1` (cấm `0`/`null`/path/`keepGoing`); `word__list_commands <= 1`; sau `word__insert_table`/`insert.table` luôn chạy `caret.docEnd {}` + `text.newParagraph {}`.
+4. **Đọc `.docx` (Tier 2)**: `file__inspect`, **`doc__extract_text {path}`** (**CẤM** `file__read_chunk`), `doc__ooxml_read_part {path, part?}`.
 
 ## 2. Cấu trúc Nội dung & Cấm Placeholder
 - **Phân cấp**: `# TIÊU ĐỀ`, metadata (`**Ngày lập:** ...` / `subtitle`), `## 1. Tóm tắt điều hành` (3–5 ý định lượng), `## 2. ...`, `### 2.1 ...` (cấm tiêu đề số trần thiếu `##`), `> **Nhận định:** ...`, bảng GFM (`| :--- | ---: |`), `## Rủi ro & Kế hoạch hành động` (`Hạng mục | Ưu tiên | Phụ trách | Hạn | KPI`).
 - **Cấm placeholder**: `[Giá]`, `[Lãi suất]`, `[điền sau]`, `DD/MM/YYYY`, `chưa có dữ liệu công bố`, `Dữ liệu mẫu`, `Vui lòng cập nhật`, `<<...>>`, `{{...}}`, `${...}`, `TODO`. Số liệu chữ & bảng khớp 100%.
 
-## 3. Chuẩn OOXML & Lệnh WordCraft 0.21.0
-- **Thoát bảng**: Sau `word__insert_table`/`insert.table`, gọi `caret.docEnd {}` + `text.newParagraph {}` để tránh nhốt mục sau vào ô.
-- **OOXML**: Bảng khớp `tblW`/`gridCol`/`tcW` (DXA), nền `clear` (cấm `solid`); `<w:numPr>` (cấm gõ `•`, `- `, `\n`); kẻ ngang bottom border; căn phải `para.tabs` dot-leader; `insert.pageBreak {}` đoạn riêng.
-- **Lệnh**: `insert.header {text}`, `insert.footer {text}`, `insert.pageNumber {position:"bottom", align:"right", format:"x of y"}` (`insert.createHeader`→`insert.closeHeader {}`); `references.toc {levels:3, title:"MỤC LỤC"}`, `references.updateFields {all:true}`; `edit.replaceAll {text, with}`; `insert.picture {path}`, `insert.chart {type, data}`, `file.exportPdf {path}`, `file.exportPng {path, page:1}`.
-- **Redline**: `file.setAuthor {name}`+`review.trackChanges {value:true}`, `review.compare {path}`, `select.text {text}`→`review.newComment {text}`. XML: `<w:ins>`/`<w:del>` đủ `w:id`/`w:author`/`w:date`; `<w:del>` dùng `<w:delText>` (cấm `<w:t>`); xóa đoạn đặt `<w:del/>` đầu `<w:pPr><w:rPr>`; `commentRangeStart`/`End`/`Reference` khớp `word/comments.xml`.
-
-## 4. Cổng Kiểm tra 2 Tầng (Bắt buộc)
-1. **Tầng 1**: `doc__ooxml_validate {path, check_redlining}` → `valid:true`, `errors:[]`, `warnings:[]`.
-2. **Tầng 2**: `doc__extract_text {path}` (+ `doc__ooxml_read_part` header/footer) kiểm đủ mục, số liệu thật, **0 placeholder**, `Heading` ngoài bảng.
+## 3. Chuẩn OOXML & Cổng Kiểm tra 2 Tầng (Bắt buộc)
+- **OOXML**: Bảng khớp `tblW`/`gridCol`/`tcW` (DXA), nền `clear`; `<w:numPr>` (cấm gõ `•`, `- `, `\n`); redline dùng `<w:ins>`/`<w:del>` (`<w:delText>`).
+- **Tầng 1**: `doc__ooxml_validate {path, check_redlining}` → `valid:true`, `errors:[]`, `warnings:[]`.
+- **Tầng 2**: `doc__extract_text {path}` (+ `doc__ooxml_read_part` header/footer) kiểm đủ mục, số liệu thật, **0 placeholder**, `Heading` ngoài bảng.

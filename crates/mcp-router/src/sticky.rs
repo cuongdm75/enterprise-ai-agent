@@ -8,6 +8,7 @@ use agent_types::ToolSpec;
 use crate::domain::{ActionGroup, AppDomain};
 use crate::error::Result;
 use crate::meta_tools::{meta_tool_specs, meta_tool_specs_aggressive, meta_tool_specs_minified};
+use crate::overrides::ToolExposureTier;
 use crate::registry::ToolRegistry;
 use crate::retriever::HybridRetriever;
 use crate::routing_cache::SemanticRoutingCache;
@@ -36,6 +37,8 @@ pub struct StickyToolTracker {
     current_turn: usize,
     next_seq: u64,
     entries: HashMap<String, StickyEntry>,
+    unlocked_escape_hatch_servers: HashSet<String>,
+    pinned_unminified_tools: HashSet<String>,
 }
 
 impl Default for StickyToolTracker {
@@ -52,7 +55,47 @@ impl StickyToolTracker {
             current_turn: 0,
             next_seq: 0,
             entries: HashMap::new(),
+            unlocked_escape_hatch_servers: HashSet::new(),
+            pinned_unminified_tools: HashSet::new(),
         }
+    }
+
+    /// Explicitly unlocks Tier-3 raw Craft MCP escape-hatch tools for `server`.
+    pub fn unlock_escape_hatch(&mut self, server: &str) {
+        let norm = server.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            self.unlocked_escape_hatch_servers.insert(norm);
+        }
+    }
+
+    /// Returns `true` if Tier-3 escape-hatch tools have been unlocked for `server`.
+    pub fn is_escape_hatch_unlocked(&self, server: &str) -> bool {
+        self.unlocked_escape_hatch_servers
+            .contains(&server.trim().to_ascii_lowercase())
+    }
+
+    /// Returns the set of normalized server IDs whose escape hatch is unlocked.
+    pub fn unlocked_escape_hatch_servers(&self) -> &HashSet<String> {
+        &self.unlocked_escape_hatch_servers
+    }
+
+    /// Unlocks `tool_name` and pins it so its full unminified JSON schema is sent
+    /// on the next turn (used during targeted validation retries).
+    pub fn unlock_pinned_unminified(&mut self, tool_name: &str) {
+        self.unlock(tool_name);
+        if !tool_name.trim().is_empty() {
+            self.pinned_unminified_tools.insert(tool_name.to_string());
+        }
+    }
+
+    /// Returns `true` if `tool_name` is pinned for unminified schema delivery.
+    pub fn is_pinned_unminified(&self, tool_name: &str) -> bool {
+        self.pinned_unminified_tools.contains(tool_name)
+    }
+
+    /// Removes the unminified schema pin for `tool_name` (e.g. after successful call).
+    pub fn clear_pinned_unminified(&mut self, tool_name: &str) {
+        self.pinned_unminified_tools.remove(tool_name);
     }
 
     /// Configured sticky turn window size.
@@ -315,7 +358,7 @@ pub fn select_turn_tools_with_cache_for_servers(
             {
                 continue;
             }
-            let spec = if minify {
+            let spec = if minify && !tracker.is_pinned_unminified(&full_name) {
                 registry.to_minified_tool_spec(idx)?
             } else {
                 registry.to_tool_spec(idx)?
@@ -342,8 +385,15 @@ pub fn select_turn_tools_with_cache_for_servers(
             if selected.len() >= cap {
                 break;
             }
+            if let Some(entry) = registry.entries.get(hit.index)
+                && entry.exposure_tier == ToolExposureTier::EscapeHatch
+                && !tracker.is_escape_hatch_unlocked(&entry.server_id)
+                && !tracker.is_active(&entry.full_name)
+            {
+                continue;
+            }
             if seen.insert(hit.full_name.clone()) {
-                let spec = if minify {
+                let spec = if minify && !tracker.is_pinned_unminified(&hit.full_name) {
                     registry.to_minified_tool_spec(hit.index)?
                 } else {
                     registry.to_tool_spec(hit.index)?
@@ -499,7 +549,9 @@ pub fn select_scoped_turn_tools(
         if let Some(idx) = registry.index_of(&full_name)
             && entry_allowed(idx)
         {
-            let spec = if options.aggressive_minify {
+            let spec = if tracker.is_pinned_unminified(&full_name) {
+                registry.to_tool_spec(idx)?
+            } else if options.aggressive_minify {
                 registry.to_aggressive_tool_spec(idx)?
             } else {
                 registry.to_minified_tool_spec(idx)?
@@ -529,6 +581,13 @@ pub fn select_scoped_turn_tools(
             if seen.contains(&hit.full_name) || !entry_allowed(hit.index) {
                 continue;
             }
+            if let Some(entry) = registry.entries.get(hit.index)
+                && entry.exposure_tier == ToolExposureTier::EscapeHatch
+                && !tracker.is_escape_hatch_unlocked(&entry.server_id)
+                && !tracker.is_active(&entry.full_name)
+            {
+                continue;
+            }
             let matches_action = target_action.is_none_or(|ag| {
                 registry
                     .entries
@@ -547,7 +606,9 @@ pub fn select_scoped_turn_tools(
                 break;
             }
             if seen.insert(hit.full_name.clone()) {
-                let spec = if options.aggressive_minify {
+                let spec = if tracker.is_pinned_unminified(&hit.full_name) {
+                    registry.to_tool_spec(hit.index)?
+                } else if options.aggressive_minify {
                     registry.to_aggressive_tool_spec(hit.index)?
                 } else {
                     registry.to_minified_tool_spec(hit.index)?
@@ -610,7 +671,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(selection.meta_tool_count, 2);
+        assert_eq!(selection.meta_tool_count, 3);
         assert!(selection.tools.len() <= 12);
         assert!(selection.sticky_count >= 2);
 
@@ -618,6 +679,7 @@ mod tests {
         assert_eq!(unique.len(), selection.tools.len());
         assert_eq!(selection.tools[0].name, "search_available_tools");
         assert_eq!(selection.tools[1].name, "activate_app_domain");
+        assert_eq!(selection.tools[2].name, "unlock_raw_craft_tools");
         assert!(unique.contains("cad__draw_polyline"));
         assert!(unique.contains("cad__list_layers"));
     }
@@ -751,8 +813,29 @@ mod tests {
             photo_only.tools.iter().map(|t| &t.name).collect::<Vec<_>>()
         );
 
-        // Multi-domain hints [Word, Photo] with ["word", "photo"] includes tools from both without starving Photo.
+        // Multi-domain hints [Word, Photo] with ["word", "photo"]:
+        // At Turn 1 (before escape hatch), raw word__* tools are hidden while photo__* tools are exposed.
         let allowed_both = vec!["word".to_string(), "photo".to_string()];
+        let mixed_turn1 = select_turn_tools_with_cache_for_servers(
+            &registry,
+            &retriever,
+            &tracker,
+            "soạn bài thơ lưu file docx và tạo file ảnh",
+            &[AppDomain::Word, AppDomain::Photo],
+            Some(&allowed_both),
+            12,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            mixed_turn1.tools.iter().all(|t| !t.name.starts_with("word__")),
+            "Tier-3 word__* tools must be hidden at Turn 1 before escape hatch unlock"
+        );
+        assert!(mixed_turn1.tools.iter().any(|t| t.name.starts_with("photo__")));
+
+        // After explicitly unlocking escape hatch for "word", both word__* and photo__* are returned.
+        tracker.unlock_escape_hatch("word");
         let mixed = select_turn_tools_with_cache_for_servers(
             &registry,
             &retriever,
@@ -784,7 +867,7 @@ mod tests {
             ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref()).unwrap(),
         );
         let retriever = HybridRetriever::new(Arc::clone(&registry), embedder);
-        let tracker = StickyToolTracker::new(5);
+        let mut tracker = StickyToolTracker::new(5);
 
         // Active apps empty => 0 tools.
         let empty_apps: Vec<String> = Vec::new();
@@ -805,8 +888,27 @@ mod tests {
         .unwrap();
         assert!(empty.tools.is_empty());
 
-        // Requested max_tools = 50 must be clamped to SCOPED_TURN_MAX_TOOLS (10).
+        // Before escape hatch unlock, raw grid__* tools are hidden (only meta-tools returned).
         let active = vec!["grid".to_string(), "word".to_string()];
+        let hidden_turn1 = select_scoped_turn_tools(
+            &registry,
+            &retriever,
+            &tracker,
+            "Write values and formulas into spreadsheet range",
+            &ScopedTurnRetrievalOptions {
+                domain_scope: Some("office.spreadsheet"),
+                action_group: Some(ActionGroup::WriteData),
+                active_apps: Some(&active),
+                max_tools: 10,
+                aggressive_minify: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(hidden_turn1.tools.iter().all(|t| !t.name.starts_with("grid__")));
+
+        // After unlocking escape hatch for grid, requested max_tools = 50 clamps to SCOPED_TURN_MAX_TOOLS (10).
+        tracker.unlock_escape_hatch("grid");
         let clamped_high = select_scoped_turn_tools(
             &registry,
             &retriever,

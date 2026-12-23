@@ -18,6 +18,31 @@ use crate::registry::{ToolRegistry, split_namespaced};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Turn-1 exposure tier controlling whether a tool is exposed by default,
+/// reserved for targeted stateless patches, or hidden behind an explicit escape hatch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExposureTier {
+    /// Exposed by default during Turn-1 retrieval.
+    #[default]
+    Default,
+    /// Targeted semantic patch tool (stateless, path-based).
+    Patch,
+    /// Raw Craft MCP tool hidden at Turn 1 until explicitly unlocked via escape hatch.
+    EscapeHatch,
+}
+
+/// Returns the default [`ToolExposureTier`] for tools belonging to `server_id`.
+///
+/// Raw `word__*`, `grid__*`, `deck__*`, and `pdf__*` MCP tools default to
+/// [`ToolExposureTier::EscapeHatch`] so Turn 1 prioritizes atomic high-level builders.
+pub fn default_exposure_tier_for_server(server_id: &str) -> ToolExposureTier {
+    match server_id.trim().to_ascii_lowercase().as_str() {
+        "word" | "grid" | "deck" | "pdf" => ToolExposureTier::EscapeHatch,
+        _ => ToolExposureTier::Default,
+    }
+}
+
 /// Metadata patch applied to a matching tool during [`ToolRegistry`] indexing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOverride {
@@ -42,6 +67,9 @@ pub struct ToolOverride {
     /// Optional override for [`crate::registry::ToolIndexEntry::domain`].
     #[serde(default)]
     pub domain: Option<AppDomain>,
+    /// Optional override for [`crate::registry::ToolIndexEntry::exposure_tier`].
+    #[serde(default)]
+    pub exposure_tier: Option<ToolExposureTier>,
     /// When `true`, this override is stored for an uninstalled app and ignored
     /// during indexing until activated via [`ToolOverrides::activate_app_overrides`].
     #[serde(default, skip_serializing_if = "is_false")]
@@ -218,6 +246,9 @@ impl ToolOverrides {
                 }
                 if user_ov.domain.is_some() {
                     entry.domain = user_ov.domain;
+                }
+                if user_ov.exposure_tier.is_some() {
+                    entry.exposure_tier = user_ov.exposure_tier;
                 }
                 entry.dormant = user_ov.dormant;
             }
@@ -466,6 +497,7 @@ description = "Not in registry"
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Pdf),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -576,6 +608,7 @@ description = "Not in registry"
                 is_core: Some(true),
                 is_destructive: Some(false),
                 domain: Some(AppDomain::Photo),
+                exposure_tier: None,
                 dormant: false,
             },
         );
@@ -600,6 +633,7 @@ description = "Not in registry"
                 is_core: Some(false),
                 is_destructive: None,
                 domain: None,
+                exposure_tier: None,
                 dormant: false,
             },
         );
