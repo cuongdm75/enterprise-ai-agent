@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use agent_mcp::McpToolAnnotations;
@@ -628,6 +629,179 @@ impl PolicyEngine {
         false
     }
 
+    fn is_tainted_hitl_restricted(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        tier: PermissionTier,
+    ) -> bool {
+        if tier == PermissionTier::ExternalSideEffect {
+            return true;
+        }
+        if is_system_impact_tool(tool_name, Some(args)) {
+            return true;
+        }
+        if self.is_non_system_external_action(tool_name, Some(args)) {
+            return true;
+        }
+        if self.is_tainted_destructive_tool(tool_name, args, 0) {
+            return true;
+        }
+        if self.is_non_builtin_non_craft_server_tool(tool_name, args, 0) {
+            return true;
+        }
+        false
+    }
+
+    fn is_tainted_destructive_tool(&self, tool_name: &str, args: &Value, depth: u8) -> bool {
+        if depth >= 4 {
+            return false;
+        }
+        if self.destructive_tools.contains(tool_name)
+            || self
+                .tool_annotations
+                .get(tool_name)
+                .and_then(|a| a.destructive_hint)
+                == Some(true)
+        {
+            return true;
+        }
+        match tool_name {
+            "craft__craft_call_tool" => {
+                let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+                let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                if !app.is_empty() && !tool.is_empty() {
+                    let inner = format!("{}__{}", normalize_craft_app_name(app), tool);
+                    let inner_args = args
+                        .get("arguments")
+                        .or_else(|| args.get("args"))
+                        .unwrap_or(&Value::Null);
+                    return self.is_tainted_destructive_tool(&inner, inner_args, depth + 1);
+                }
+            }
+            "pdf__tool_call" => {
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !name.is_empty() {
+                    let inner = format!("pdf__{name}");
+                    let inner_args = args
+                        .get("arguments")
+                        .or_else(|| args.get("args"))
+                        .unwrap_or(&Value::Null);
+                    return self.is_tainted_destructive_tool(&inner, inner_args, depth + 1);
+                }
+            }
+            "pdf__command_run" => {
+                let id = args
+                    .get("id")
+                    .or_else(|| args.get("command"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !id.is_empty() {
+                    let inner = format!("pdf__{id}");
+                    let inner_args = args.get("params").unwrap_or(&Value::Null);
+                    return self.is_tainted_destructive_tool(&inner, inner_args, depth + 1);
+                }
+            }
+            "pdf__command_batch" | "photo__command_batch" | "film__command_batch" => {
+                let server = tool_name.split_once("__").map(|(s, _)| s).unwrap_or("");
+                if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
+                    return arr.iter().any(|item| {
+                        let id = item
+                            .get("id")
+                            .or_else(|| item.get("command"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if id.is_empty() {
+                            return false;
+                        }
+                        if is_craft_destructive_internal_command(id) {
+                            return true;
+                        }
+                        let inner = format!("{server}__{id}");
+                        let inner_args = item.get("params").unwrap_or(&Value::Null);
+                        self.is_tainted_destructive_tool(&inner, inner_args, depth + 1)
+                    });
+                }
+            }
+            "photo__command_run" | "film__command_run" => {
+                let id = args
+                    .get("id")
+                    .or_else(|| args.get("command"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if is_craft_destructive_internal_command(id) {
+                    return true;
+                }
+            }
+            "word__execute"
+            | "grid__execute_command"
+            | "deck__run_command"
+            | "fig__run_command"
+            | "cad__execute"
+            | "mail__execute"
+            | "note__execute" => {
+                let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                if is_craft_destructive_internal_command(cmd) {
+                    return true;
+                }
+            }
+            "word__batch" | "deck__batch" | "fig__batch" | "mail__batch" => {
+                if let Some(arr) = args.get("commands").and_then(|v| v.as_array()) {
+                    return arr.iter().any(|item| {
+                        item.get("command")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_craft_destructive_internal_command)
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        let raw_tool = tool_name
+            .split_once("__")
+            .map(|(_, t)| t.to_ascii_lowercase())
+            .unwrap_or_else(|| tool_name.to_ascii_lowercase());
+        const DESTRUCTIVE_SUBSTRINGS: &[&str] =
+            &["delete", "remove", "drop", "wipe", "truncate", "format"];
+        DESTRUCTIVE_SUBSTRINGS.iter().any(|sub| raw_tool.contains(sub))
+    }
+
+    fn is_non_builtin_non_craft_server_tool(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        depth: u8,
+    ) -> bool {
+        if depth >= 4 {
+            return false;
+        }
+        if tool_name == "craft__craft_call_tool" {
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+            let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            if !app.is_empty() && !tool.is_empty() {
+                let inner = format!("{}__{}", normalize_craft_app_name(app), tool);
+                let inner_args = args
+                    .get("arguments")
+                    .or_else(|| args.get("args"))
+                    .unwrap_or(&Value::Null);
+                return self.is_non_builtin_non_craft_server_tool(&inner, inner_args, depth + 1);
+            }
+            return false;
+        }
+        let Some((server, raw_tool)) = tool_name.split_once("__") else {
+            return false;
+        };
+        let lower_server = server.to_ascii_lowercase();
+        let lower_tool = raw_tool.to_ascii_lowercase();
+        // Local workspace-sandboxed MailCraft draft saves stay DraftWrite during mail triage;
+        // outbound mail verbs (send/reply/forward/etc.) remain caught by
+        // `is_non_system_external_action` and `ExternalSideEffect`.
+        if lower_server == "mail" && matches!(lower_tool.as_str(), "save_draft" | "save_mailbox") {
+            return false;
+        }
+        !is_builtin_policy_server(&lower_server) && !is_craft_app_server(&lower_server)
+    }
+
     pub fn evaluate(
         &self,
         tool_name: &str,
@@ -659,6 +833,13 @@ impl PolicyEngine {
             ));
         }
 
+        if tainted {
+            validate_tainted_ssrf_args(tool_name, args)?;
+            if tier == PermissionTier::ExternalSideEffect {
+                check_ssrf_url_args_recursive(tool_name, args, 0)?;
+            }
+        }
+
         let (paths, normalized_args) = extract_and_validate_paths_for_tool(
             tool_name,
             args,
@@ -669,18 +850,38 @@ impl PolicyEngine {
             &self.allowed_read_dirs,
         )?;
 
-        if tier == PermissionTier::DraftWrite
-            && self.hitl_level == HitlLevel::SystemOnly
-            && tainted
-            && self.is_non_system_external_action(tool_name, Some(args))
-        {
+        if tainted && self.is_tainted_hitl_restricted(tool_name, args, tier) {
+            let is_sys = is_system_impact_tool(tool_name, Some(args));
+            let kind = if is_sys {
+                ApprovalKind::SystemCommand
+            } else if self.is_non_system_external_action(tool_name, Some(args)) {
+                ApprovalKind::ExternalAction
+            } else if is_craft_tool_or_meta(tool_name, args)
+                || self.is_tainted_destructive_tool(tool_name, args, 0)
+            {
+                ApprovalKind::DestructiveTool
+            } else {
+                ApprovalKind::ExternalAction
+            };
+            let mut reason = if is_sys {
+                format!(
+                    "[TAINTED INPUT GUARD] [SYSTEM IMPACT] Job contains untrusted external data and attempted system-impacting tool `{tool_name}`"
+                )
+            } else {
+                format!(
+                    "[TAINTED INPUT GUARD] Job contains untrusted external data and attempted restricted action `{tool_name}`"
+                )
+            };
+            let warnings =
+                extract_sensitive_param_warnings(tool_name, &normalized_args, workspace);
+            if !warnings.is_empty() {
+                reason.push_str(&format!(" | Sensitive params: {}", warnings.join("; ")));
+            }
             return Ok((
                 PolicyDecision::RequireApproval {
-                    reason: format!(
-                        "TAINTED INPUT GUARD: Job contains untrusted external data and attempted external action `{tool_name}`"
-                    ),
+                    reason,
                     tainted_guard: true,
-                    kind: ApprovalKind::ExternalAction,
+                    kind,
                 },
                 normalized_args,
             ));
@@ -691,18 +892,12 @@ impl PolicyEngine {
             PermissionTier::DraftWrite => PolicyDecision::SnapshotThenAllow { paths },
             PermissionTier::ExternalSideEffect => {
                 if is_system_impact_tool(tool_name, Some(args)) {
-                    let reason = if tainted {
-                        format!(
-                            "[TAINTED INPUT GUARD] [SYSTEM IMPACT] Job contains untrusted external data and attempted system-impacting tool `{tool_name}`"
-                        )
-                    } else {
-                        format!(
-                            "[SYSTEM IMPACT] Tool `{tool_name}` may modify local OS, shell, processes, or arbitrary code execution and requires human approval"
-                        )
-                    };
+                    let reason = format!(
+                        "[SYSTEM IMPACT] Tool `{tool_name}` may modify local OS, shell, processes, or arbitrary code execution and requires human approval"
+                    );
                     PolicyDecision::RequireApproval {
                         reason,
-                        tainted_guard: tainted,
+                        tainted_guard: false,
                         kind: ApprovalKind::SystemCommand,
                     }
                 } else {
@@ -713,18 +908,12 @@ impl PolicyEngine {
                     } else {
                         ApprovalKind::ExternalAction
                     };
-                    let reason = if tainted {
-                        format!(
-                            "TAINTED INPUT GUARD: Job contains untrusted external data and attempted Tier 3 action `{tool_name}`"
-                        )
-                    } else {
-                        format!(
-                            "Tier 3 ExternalSideEffect action `{tool_name}` requires human approval"
-                        )
-                    };
+                    let reason = format!(
+                        "Tier 3 ExternalSideEffect action `{tool_name}` requires human approval"
+                    );
                     PolicyDecision::RequireApproval {
                         reason,
-                        tainted_guard: tainted,
+                        tainted_guard: false,
                         kind,
                     }
                 }
@@ -733,6 +922,789 @@ impl PolicyEngine {
         };
         Ok((decision, normalized_args))
     }
+}
+
+fn is_builtin_policy_server(server: &str) -> bool {
+    matches!(
+        server,
+        "file" | "doc" | "image" | "board" | "scratch" | "research"
+    )
+}
+
+fn is_craft_destructive_internal_command(cmd: &str) -> bool {
+    let lower = cmd.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "file.delete" | "doc.delete" | "file.print")
+}
+
+const SENSITIVE_URL_KEYS: &[&str] = &[
+    "url",
+    "urls",
+    "endpoint",
+    "webhook",
+    "uri",
+    "href",
+    "target_url",
+    "base_url",
+    "callback_url",
+];
+const SENSITIVE_CMD_KEYS: &[&str] = &["command", "cmd", "script", "shell", "code", "exec"];
+const SENSITIVE_DEST_KEYS: &[&str] = &[
+    "to",
+    "cc",
+    "bcc",
+    "recipient",
+    "recipients",
+    "channel",
+    "chat_id",
+    "thread_id",
+    "phone",
+    "email",
+];
+const MAX_SENSITIVE_WARNINGS: usize = 12;
+const MAX_WARNING_VALUE_CHARS: usize = 120;
+
+fn truncate_warning_value(raw: &str) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= MAX_WARNING_VALUE_CHARS {
+        compact
+    } else {
+        let mut s: String = compact.chars().take(MAX_WARNING_VALUE_CHARS).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+fn push_unique_warning(out: &mut Vec<String>, warning: String) {
+    if out.len() < MAX_SENSITIVE_WARNINGS && !out.iter().any(|w| w == &warning) {
+        out.push(warning);
+    }
+}
+
+/// Extracts concise human-readable warnings for sensitive parameters (URLs, commands/scripts,
+/// outbound destinations, and filesystem paths outside `workspace`).
+pub fn extract_sensitive_param_warnings(
+    tool_name: &str,
+    args: &Value,
+    workspace: &Path,
+) -> Vec<String> {
+    let ws_canon = canonicalize_with_symlink_guard(workspace)
+        .map(|(p, _)| p)
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut warnings = Vec::new();
+    collect_sensitive_warnings_recursive(tool_name, None, args, &ws_canon, &mut warnings, 0);
+    warnings
+}
+
+fn collect_sensitive_warnings_recursive(
+    tool_name: &str,
+    internal_cmd: Option<&str>,
+    val: &Value,
+    ws_canon: &Path,
+    out: &mut Vec<String>,
+    depth: u8,
+) {
+    if depth >= 6 || out.len() >= MAX_SENSITIVE_WARNINGS {
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+
+    // Unwrap meta-executors with proper inner tool names
+    if tool_name == "craft__craft_call_tool" {
+        let app = obj
+            .get("app")
+            .and_then(|v| v.as_str())
+            .map(normalize_craft_app_name)
+            .unwrap_or_default();
+        let inner = obj.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(inner_args) = obj.get("arguments").or_else(|| obj.get("args")) {
+            let sub = if !app.is_empty() && !inner.is_empty() {
+                format!("{app}__{inner}")
+            } else {
+                tool_name.to_string()
+            };
+            collect_sensitive_warnings_recursive(
+                &sub,
+                Some(inner),
+                inner_args,
+                ws_canon,
+                out,
+                depth + 1,
+            );
+        }
+        return;
+    }
+    if tool_name == "pdf__tool_call" {
+        let inner = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(inner_args) = obj.get("arguments").or_else(|| obj.get("args")) {
+            let sub = if !inner.is_empty() {
+                format!("pdf__{inner}")
+            } else {
+                tool_name.to_string()
+            };
+            collect_sensitive_warnings_recursive(
+                &sub,
+                Some(inner),
+                inner_args,
+                ws_canon,
+                out,
+                depth + 1,
+            );
+        }
+        return;
+    }
+    if tool_name == "pdf__command_run" {
+        let inner = obj
+            .get("id")
+            .or_else(|| obj.get("command"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(inner_args) = obj.get("params") {
+            let sub = if !inner.is_empty() {
+                format!("pdf__{inner}")
+            } else {
+                tool_name.to_string()
+            };
+            collect_sensitive_warnings_recursive(
+                &sub,
+                Some(inner),
+                inner_args,
+                ws_canon,
+                out,
+                depth + 1,
+            );
+        }
+        return;
+    }
+
+    let is_cad_script = matches!(tool_name, "cad__command_line" | "cad__script")
+        || matches!(internal_cmd, Some("command_line" | "script"));
+
+    for (k, v) in obj {
+        if out.len() >= MAX_SENSITIVE_WARNINGS {
+            break;
+        }
+        let kl = k.to_ascii_lowercase();
+        if SENSITIVE_URL_KEYS.contains(&kl.as_str()) {
+            collect_warning_strings(v, "url", &kl, out);
+        } else if SENSITIVE_CMD_KEYS.contains(&kl.as_str()) || (is_cad_script && kl == "text") {
+            collect_warning_strings(v, "command", &kl, out);
+        } else if SENSITIVE_DEST_KEYS.contains(&kl.as_str()) {
+            collect_warning_strings(v, "destination", &kl, out);
+        } else if PATH_ARG_KEYS.contains(&k.as_str()) || PATH_ARG_KEYS.contains(&kl.as_str()) {
+            if k == "path" && is_non_fs_path_field(tool_name, internal_cmd) {
+                continue;
+            }
+            if let Some(raw_p) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if k == "template" && is_bare_preset_template_name(tool_name, raw_p) {
+                    continue;
+                }
+                check_external_path_warning(k, raw_p, ws_canon, out);
+            }
+        } else if ARRAY_PATH_KEYS.contains(&k.as_str())
+            && let Some(arr) = v.as_array()
+        {
+            for elem in arr {
+                if let Some(raw_p) = elem.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    check_external_path_warning(k, raw_p, ws_canon, out);
+                }
+            }
+        }
+
+        if v.is_object() {
+            collect_sensitive_warnings_recursive(tool_name, internal_cmd, v, ws_canon, out, depth + 1);
+        } else if let Some(arr) = v.as_array() {
+            for item in arr {
+                if item.is_object() {
+                    collect_sensitive_warnings_recursive(
+                        tool_name,
+                        internal_cmd,
+                        item,
+                        ws_canon,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_warning_strings(val: &Value, label: &str, key: &str, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                push_unique_warning(
+                    out,
+                    format!("{label} `{key}`={}", truncate_warning_value(trimmed)),
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    push_unique_warning(
+                        out,
+                        format!("{label} `{key}`={}", truncate_warning_value(s)),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_external_path_warning(key: &str, raw_p: &str, ws_canon: &Path, out: &mut Vec<String>) {
+    if raw_p.contains('\0') {
+        push_unique_warning(out, format!("path `{key}` contains NUL byte"));
+        return;
+    }
+    let p = Path::new(raw_p);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        ws_canon.join(p)
+    };
+    match canonicalize_with_symlink_guard(&candidate) {
+        Ok((resolved, saw_symlink)) => {
+            if !resolved.starts_with(ws_canon) {
+                let tag = if saw_symlink {
+                    "symlink escape"
+                } else {
+                    "path outside workspace"
+                };
+                push_unique_warning(
+                    out,
+                    format!("{tag} `{key}`={}", truncate_warning_value(&resolved.to_string_lossy())),
+                );
+            }
+        }
+        Err(_) => {
+            if p.is_absolute() && !p.starts_with(ws_canon) {
+                push_unique_warning(
+                    out,
+                    format!("path outside workspace `{key}`={}", truncate_warning_value(raw_p)),
+                );
+            }
+        }
+    }
+}
+
+/// Validates a URL against SSRF rules using only `std::net` (zero extra deps).
+///
+/// Rejects non-`http`/`https` schemes, loopback, RFC1918 private networks, link-local and cloud
+/// metadata endpoints, CGNAT, IPv6 ULA/link-local, IPv4-mapped/compatible IPv6 wrappers, and
+/// integer/hex/octal obfuscated IPv4 literals.
+pub fn check_ssrf_url(raw_url: &str) -> std::result::Result<(), String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty URL is not allowed".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("URL contains invalid whitespace/control chars: `{trimmed}`"));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(format!("URL missing valid http(s) scheme: `{trimmed}`"));
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return Err(format!(
+            "disallowed URL scheme `{scheme_lower}://` (only http/https allowed)"
+        ));
+    }
+
+    let authority = rest
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("URL missing host: `{trimmed}`"));
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+
+    let host_raw = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6_part, _)) = after_bracket.split_once(']') else {
+            return Err(format!("malformed IPv6 host in URL: `{trimmed}`"));
+        };
+        ipv6_part
+    } else if let Some((h, _port)) = host_port.rsplit_once(':') {
+        h
+    } else {
+        host_port
+    };
+
+    let host_no_zone = host_raw
+        .split('%')
+        .next()
+        .unwrap_or(host_raw)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_no_zone.is_empty() {
+        return Err(format!("URL has empty host: `{trimmed}`"));
+    }
+
+    if host_no_zone == "localhost"
+        || host_no_zone.ends_with(".localhost")
+        || host_no_zone == "ip6-localhost"
+        || host_no_zone == "ip6-loopback"
+        || host_no_zone == "metadata.google.internal"
+        || host_no_zone == "metadata.goog"
+        || host_no_zone == "metadata"
+        || host_no_zone == "instance-data"
+    {
+        return Err(format!("blocked localhost/metadata host `{host_no_zone}`"));
+    }
+
+    if let Ok(v6) = host_no_zone.parse::<Ipv6Addr>() {
+        return check_ssrf_ipv6(v6, &host_no_zone);
+    }
+
+    if let Some(v4) = parse_ipv4_any_format(&host_no_zone) {
+        return check_ssrf_ipv4(v4, &host_no_zone);
+    }
+
+    Ok(())
+}
+
+fn check_ssrf_ipv4(ip: Ipv4Addr, raw_host: &str) -> std::result::Result<(), String> {
+    let o = ip.octets();
+    let blocked_reason = if o[0] == 0 {
+        Some("unspecified/0.0.0.0/8")
+    } else if o[0] == 127 {
+        Some("loopback/127.0.0.0/8")
+    } else if o[0] == 10 {
+        Some("RFC1918/10.0.0.0/8")
+    } else if o[0] == 172 && (o[1] & 0xF0) == 16 {
+        Some("RFC1918/172.16.0.0/12")
+    } else if o[0] == 192 && o[1] == 168 {
+        Some("RFC1918/192.168.0.0/16")
+    } else if o[0] == 169 && o[1] == 254 {
+        Some("link-local/metadata 169.254.0.0/16")
+    } else if o[0] == 100 && (o[1] & 0xC0) == 64 {
+        Some("CGNAT/100.64.0.0/10")
+    } else if ip.is_multicast() || ip.is_broadcast() {
+        Some("multicast/broadcast")
+    } else {
+        None
+    };
+
+    if let Some(reason) = blocked_reason {
+        return Err(format!("blocked private/internal IPv4 `{ip}` (from `{raw_host}`): {reason}"));
+    }
+    Ok(())
+}
+
+fn check_ssrf_ipv6(ip: Ipv6Addr, raw_host: &str) -> std::result::Result<(), String> {
+    if ip.is_loopback() {
+        return Err(format!("blocked IPv6 loopback `{ip}` (from `{raw_host}`)"));
+    }
+    if ip.is_unspecified() {
+        return Err(format!("blocked IPv6 unspecified `{ip}` (from `{raw_host}`)"));
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return check_ssrf_ipv4(v4, raw_host)
+            .map_err(|e| format!("IPv4-mapped IPv6 `{ip}` denied: {e}"));
+    }
+    let seg = ip.segments();
+    // IPv4-compatible IPv6 ::a.b.c.d
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+        return check_ssrf_ipv4(v4, raw_host)
+            .map_err(|e| format!("IPv4-compatible IPv6 `{ip}` denied: {e}"));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+        return check_ssrf_ipv4(v4, raw_host)
+            .map_err(|e| format!("NAT64 IPv6 `{ip}` denied: {e}"));
+    }
+    // ULA fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
+    if (seg[0] & 0xfe00) == 0xfc00 {
+        return Err(format!(
+            "blocked IPv6 unique-local/metadata `{ip}` (from `{raw_host}`)"
+        ));
+    }
+    // Link-local fe80::/10
+    if (seg[0] & 0xffc0) == 0xfe80 {
+        return Err(format!(
+            "blocked IPv6 link-local `{ip}` (from `{raw_host}`)"
+        ));
+    }
+    if ip.is_multicast() {
+        return Err(format!("blocked IPv6 multicast `{ip}` (from `{raw_host}`)"));
+    }
+    Ok(())
+}
+
+/// Parses standard dotted-quad IPv4 plus POSIX `inet_aton` decimal/hex/octal obfuscations.
+fn parse_ipv4_any_format(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals: Vec<u64> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let v = parse_ipv4_part(part)?;
+        vals.push(v);
+    }
+    let addr: u32 = match vals.as_slice() {
+        [a] => (*a).try_into().ok()?,
+        [a, b] if *a <= 0xFF && *b <= 0xFF_FFFF => (((*a) << 24) | *b) as u32,
+        [a, b, c] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFFFF => {
+            (((*a) << 24) | ((*b) << 16) | *c) as u32
+        }
+        [a, b, c, d] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFF && *d <= 0xFF => {
+            (((*a) << 24) | ((*b) << 16) | ((*c) << 8) | *d) as u32
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(addr))
+}
+
+fn parse_ipv4_part(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    } else if part.len() > 1 && part.starts_with('0') {
+        if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        u64::from_str_radix(part, 8).ok()
+    } else {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    }
+}
+
+fn is_ssrf_guarded_tool(tool_name: &str) -> bool {
+    if matches!(
+        tool_name,
+        "research__web_search"
+            | "web_search"
+            | "research__web_read_urls"
+            | "web_read_urls"
+            | "research__deep_research"
+            | "deep_research"
+    ) {
+        return true;
+    }
+    let Some((server, _)) = tool_name.split_once("__") else {
+        return false;
+    };
+    let ls = server.to_ascii_lowercase();
+    if matches!(
+        ls.as_str(),
+        "http"
+            | "https"
+            | "web"
+            | "browser"
+            | "fetch"
+            | "curl"
+            | "net"
+            | "email"
+            | "imap"
+            | "slack"
+            | "teams"
+            | "webhook"
+            | "mail"
+            | "zalo"
+            | "research"
+    ) {
+        return true;
+    }
+    !is_builtin_policy_server(&ls) && !is_craft_app_server(&ls)
+}
+
+/// Validates URL arguments on HTTP/web/research/external-fetch/external-MCP tool calls when a job
+/// is tainted. Unwraps `craft__craft_call_tool` and `pdf__tool_call` / `pdf__command_run`.
+pub fn validate_tainted_ssrf_args(tool_name: &str, args: &Value) -> std::result::Result<(), String> {
+    validate_tainted_ssrf_args_depth(tool_name, args, 0)
+}
+
+fn validate_tainted_ssrf_args_depth(
+    tool_name: &str,
+    args: &Value,
+    depth: u8,
+) -> std::result::Result<(), String> {
+    if depth >= 4 {
+        return Ok(());
+    }
+    if tool_name == "craft__craft_call_tool" {
+        let app = args
+            .get("app")
+            .and_then(|v| v.as_str())
+            .map(normalize_craft_app_name)
+            .unwrap_or_default();
+        let inner = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(inner_args) = args.get("arguments").or_else(|| args.get("args"))
+            && !app.is_empty()
+            && !inner.is_empty()
+        {
+            return validate_tainted_ssrf_args_depth(
+                &format!("{app}__{inner}"),
+                inner_args,
+                depth + 1,
+            );
+        }
+        return Ok(());
+    }
+    if tool_name == "pdf__tool_call" {
+        let inner = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(inner_args) = args.get("arguments").or_else(|| args.get("args"))
+            && !inner.is_empty()
+        {
+            return validate_tainted_ssrf_args_depth(
+                &format!("pdf__{inner}"),
+                inner_args,
+                depth + 1,
+            );
+        }
+        return Ok(());
+    }
+    if tool_name == "pdf__command_run" {
+        let inner = args
+            .get("id")
+            .or_else(|| args.get("command"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(inner_args) = args.get("params")
+            && !inner.is_empty()
+        {
+            return validate_tainted_ssrf_args_depth(
+                &format!("pdf__{inner}"),
+                inner_args,
+                depth + 1,
+            );
+        }
+        return Ok(());
+    }
+
+    if !is_ssrf_guarded_tool(tool_name) {
+        return Ok(());
+    }
+    check_ssrf_url_args_recursive(tool_name, args, depth)
+}
+
+fn check_ssrf_url_args_recursive(
+    tool_name: &str,
+    val: &Value,
+    depth: u8,
+) -> std::result::Result<(), String> {
+    if depth >= 6 {
+        return Ok(());
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if SENSITIVE_URL_KEYS.contains(&kl.as_str()) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => {
+                            check_ssrf_url(s).map_err(|e| {
+                                format!("SSRF guard blocked tainted call `{tool_name}` (`{k}`): {e}")
+                            })?;
+                        }
+                        Value::Array(arr) => {
+                            for item in arr {
+                                if let Some(s) =
+                                    item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    check_ssrf_url(s).map_err(|e| {
+                                        format!(
+                                            "SSRF guard blocked tainted call `{tool_name}` (`{k}`): {e}"
+                                        )
+                                    })?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    check_ssrf_url_args_recursive(tool_name, v, depth + 1)?;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                check_ssrf_url_args_recursive(tool_name, item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Checks whether `meta` represents a symlink or Windows reparse point (including NTFS junctions).
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects NUL bytes and resolves live or dangling symlinks / Windows junctions while stripping
+/// extended-length `\\?\` prefixes via `agent_storage::normalize_absolute_path`.
+///
+/// Returns `(canonical_or_resolved_path, encountered_symlink_or_reparse)`.
+pub fn canonicalize_with_symlink_guard(path: &Path) -> std::result::Result<(PathBuf, bool), String> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("path contains forbidden NUL byte".to_string());
+    }
+    canonicalize_symlink_depth(path, 0)
+}
+
+fn canonicalize_symlink_depth(
+    path: &Path,
+    depth: u8,
+) -> std::result::Result<(PathBuf, bool), String> {
+    if depth >= 16 {
+        return Err(format!(
+            "symlink resolution depth limit exceeded for `{}`",
+            path.display()
+        ));
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to read current directory: {e}"))?
+            .join(path)
+    };
+
+    let mut missing_parts = Vec::new();
+    let mut cur = abs.as_path();
+    let mut saw_symlink = false;
+
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    let target = std::fs::read_link(cur).map_err(|e| {
+                        format!(
+                            "failed to inspect symlink target for `{}`: {e}",
+                            cur.display()
+                        )
+                    })?;
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().unwrap_or(cur).join(target)
+                    };
+                    let (mut resolved_target, _) = canonicalize_symlink_depth(&next, depth + 1)?;
+                    for part in missing_parts.into_iter().rev() {
+                        resolved_target.push(part);
+                    }
+                    let final_norm = normalize_absolute_path(&resolved_target).map_err(|e| {
+                        format!(
+                            "failed to canonicalize symlink target `{}`: {e}",
+                            resolved_target.display()
+                        )
+                    })?;
+                    return Ok((final_norm, true));
+                }
+                // Existing non-symlink ancestor found: check whether any higher ancestor is a symlink
+                let mut base = normalize_absolute_path(cur).map_err(|e| {
+                    format!("failed to canonicalize path `{}`: {e}", cur.display())
+                })?;
+                if !saw_symlink {
+                    // Check if canonicalization moved the path due to a symlinked parent dir
+                    let lex_cur = normalize_lexical_abs(cur);
+                    if base != lex_cur
+                        && let Some(parent) = cur.parent()
+                        && let Ok(anc_saw) = any_ancestor_is_symlink(parent)
+                        && anc_saw
+                    {
+                        saw_symlink = true;
+                    }
+                }
+                for part in missing_parts.into_iter().rev() {
+                    base.push(part);
+                }
+                let final_norm = normalize_absolute_path(&base).unwrap_or(base);
+                return Ok((final_norm, saw_symlink));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    missing_parts.push(name.to_os_string());
+                } else {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect path metadata for `{}`: {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    let fallback = normalize_absolute_path(&abs)
+        .map_err(|e| format!("failed to normalize path `{}`: {e}", abs.display()))?;
+    Ok((fallback, saw_symlink))
+}
+
+fn any_ancestor_is_symlink(start: &Path) -> std::io::Result<bool> {
+    let mut cur = Some(start);
+    while let Some(p) = cur {
+        if let Ok(meta) = std::fs::symlink_metadata(p)
+            && is_symlink_or_reparse(&meta)
+        {
+            return Ok(true);
+        }
+        cur = p.parent().filter(|parent| *parent != p);
+    }
+    Ok(false)
+}
+
+fn normalize_lexical_abs(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
 }
 
 fn max_tier(a: PermissionTier, b: PermissionTier) -> PermissionTier {
@@ -2161,13 +3133,20 @@ fn validate_and_normalize_single(
         (val, "")
     };
 
-    let raw = Path::new(fs_part);
-    let resolved = if raw.is_absolute() {
-        normalize_absolute_path(raw)
-    } else {
-        normalize_absolute_path(&ctx.ws_canon.join(raw))
+    if fs_part.contains('\0') {
+        return Err(format!(
+            "sandbox violation: path `{val}` for `{key}` contains forbidden NUL byte"
+        ));
     }
-    .map_err(|e| format!("invalid path `{val}` for `{key}`: {e}"))?;
+
+    let raw = Path::new(fs_part);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        ctx.ws_canon.join(raw)
+    };
+    let (resolved, saw_symlink) = canonicalize_with_symlink_guard(&candidate)
+        .map_err(|e| format!("invalid path `{val}` for `{key}`: {e}"))?;
 
     let in_workspace = resolved.starts_with(ctx.ws_canon);
     let matches_input = ctx
@@ -2181,6 +3160,13 @@ fn validate_and_normalize_single(
     let is_allowed_readonly_external = is_read_arg && (matches_input || in_allowed_read_dirs);
 
     if !in_workspace && !is_allowed_readonly_external {
+        if saw_symlink {
+            return Err(format!(
+                "sandbox violation: symlink escape `{val}` resolves to `{}` outside workspace `{}`",
+                resolved.display(),
+                ctx.ws_canon.display()
+            ));
+        }
         return Err(format!(
             "sandbox violation: path `{val}` resolves to `{}` outside workspace `{}`",
             resolved.display(),

@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use agent_storage::{Storage, normalize_absolute_path};
 use agent_types::{TaskRecord, ToolSpec};
@@ -507,23 +507,55 @@ pub fn execute_file_tool_with_workspace(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing `path` argument".to_string())?;
+    if raw_path.contains('\0') {
+        return Err(format!(
+            "sandbox violation: path `{raw_path}` contains forbidden NUL byte"
+        ));
+    }
+
+    let resolve_read_path = |raw: &str| -> std::result::Result<PathBuf, String> {
+        let p = Path::new(raw);
+        if let Some(ws) = workspace
+            && !p.is_absolute()
+        {
+            let (ws_canon, _) = crate::policy::canonicalize_with_symlink_guard(ws)
+                .map_err(|e| format!("failed to canonicalize workspace `{}`: {e}", ws.display()))?;
+            let (resolved, saw_symlink) =
+                crate::policy::canonicalize_with_symlink_guard(&ws_canon.join(p))
+                    .map_err(|e| format!("invalid path `{raw}`: {e}"))?;
+            if !resolved.starts_with(&ws_canon) {
+                let kind = if saw_symlink {
+                    "symlink escape"
+                } else {
+                    "path traversal"
+                };
+                return Err(format!(
+                    "sandbox violation: {kind} `{raw}` resolves to `{}` outside workspace `{}`",
+                    resolved.display(),
+                    ws_canon.display()
+                ));
+            }
+            return Ok(resolved);
+        }
+        Ok(p.to_path_buf())
+    };
 
     match tool_name {
         "file__inspect" => {
-            let path = Path::new(raw_path);
+            let path = resolve_read_path(raw_path)?;
             if !path.exists() {
                 return Err(format!("path not found: `{}`", path.display()));
             }
             if path.is_dir() {
-                return inspect_directory_entries(path, args);
+                return inspect_directory_entries(&path, args);
             }
             if !path.is_file() {
                 return Err(format!("file not found: `{}`", path.display()));
             }
-            inspect_file_streaming(path, max_chunk_bytes.max(1024))
+            inspect_file_streaming(&path, max_chunk_bytes.max(1024))
         }
         "file__list_dir" => {
-            let path = Path::new(raw_path);
+            let path = resolve_read_path(raw_path)?;
             if !path.exists() {
                 return Err(format!("path not found: `{}`", path.display()));
             }
@@ -533,10 +565,10 @@ pub fn execute_file_tool_with_workspace(
                     path.display()
                 ));
             }
-            inspect_directory_entries(path, args)
+            inspect_directory_entries(&path, args)
         }
         "file__read_chunk" => {
-            let path = Path::new(raw_path);
+            let path = resolve_read_path(raw_path)?;
             if !path.exists() {
                 return Err(format!("path not found: `{}`", path.display()));
             }
@@ -550,11 +582,77 @@ pub fn execute_file_tool_with_workspace(
                 return Err(format!("file not found: `{}`", path.display()));
             }
             let cap = max_chunk_bytes.max(1024);
-            read_file_chunk_streaming(path, args, DEFAULT_FILE_CHUNK_BYTES.min(cap), cap)
+            read_file_chunk_streaming(&path, args, DEFAULT_FILE_CHUNK_BYTES.min(cap), cap)
         }
         "file__write_text" => execute_write_text(workspace, raw_path, args),
         other => Err(format!("unknown builtin file tool `{other}`")),
     }
+}
+
+/// Executes a builtin file tool while strictly jailing ALL paths (both relative and absolute)
+/// inside `workspace` (or `allowed_read_dirs` for read-only operations), rejecting NUL bytes,
+/// `..` traversal, and live or dangling symlink escapes.
+pub fn execute_file_tool_jailed(
+    workspace: &Path,
+    allowed_read_dirs: &[PathBuf],
+    tool_name: &str,
+    args: &Value,
+    max_chunk_bytes: usize,
+) -> std::result::Result<String, String> {
+    let raw_path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `path` argument".to_string())?;
+    if raw_path.contains('\0') {
+        return Err(format!(
+            "sandbox violation: path `{raw_path}` contains forbidden NUL byte"
+        ));
+    }
+
+    if tool_name == "file__write_text" {
+        return execute_write_text(Some(workspace), raw_path, args);
+    }
+
+    let (ws_canon, _) = crate::policy::canonicalize_with_symlink_guard(workspace)
+        .map_err(|e| format!("failed to canonicalize workspace `{}`: {e}", workspace.display()))?;
+    let allowed_canon: Vec<PathBuf> = allowed_read_dirs
+        .iter()
+        .filter_map(|d| crate::policy::canonicalize_with_symlink_guard(d).ok().map(|(p, _)| p))
+        .collect();
+
+    let p = Path::new(raw_path);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        ws_canon.join(p)
+    };
+    let (resolved, saw_symlink) = crate::policy::canonicalize_with_symlink_guard(&candidate)
+        .map_err(|e| format!("invalid path `{raw_path}`: {e}"))?;
+    let in_ws = resolved.starts_with(&ws_canon);
+    let in_allowed = allowed_canon.iter().any(|dir| resolved.starts_with(dir));
+    if !in_ws && !in_allowed {
+        let kind = if saw_symlink {
+            "symlink escape"
+        } else {
+            "path outside jail"
+        };
+        return Err(format!(
+            "sandbox violation: {kind} `{raw_path}` resolves to `{}` outside workspace `{}`",
+            resolved.display(),
+            ws_canon.display()
+        ));
+    }
+
+    let mut jailed_args = args.clone();
+    if let Some(obj) = jailed_args.as_object_mut() {
+        obj.insert(
+            "path".to_string(),
+            Value::String(resolved.to_string_lossy().to_string()),
+        );
+    }
+    execute_file_tool_with_workspace(Some(&ws_canon), tool_name, &jailed_args, max_chunk_bytes)
 }
 
 pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
@@ -712,6 +810,11 @@ fn execute_write_text(
 ) -> std::result::Result<String, String> {
     let ws = workspace
         .ok_or_else(|| "file__write_text requires an active workspace directory".to_string())?;
+    if raw_path.contains('\0') {
+        return Err(format!(
+            "sandbox violation: path `{raw_path}` contains forbidden NUL byte"
+        ));
+    }
     let content = args
         .get("content")
         .and_then(|v| v.as_str())
@@ -727,21 +830,29 @@ fn execute_write_text(
 
     fs::create_dir_all(ws)
         .map_err(|e| format!("failed to access workspace `{}`: {e}", ws.display()))?;
-    let ws_canon = normalize_absolute_path(ws)
+    let (ws_canon, _) = crate::policy::canonicalize_with_symlink_guard(ws)
         .map_err(|e| format!("failed to canonicalize workspace `{}`: {e}", ws.display()))?;
 
     let candidate = Path::new(raw_path);
     let has_parent_dir = candidate
         .components()
         .any(|c| matches!(c, Component::ParentDir));
-    let resolved = if candidate.is_absolute() {
-        normalize_absolute_path(candidate)
+    let raw_target = if candidate.is_absolute() {
+        candidate.to_path_buf()
     } else {
-        normalize_absolute_path(&ws_canon.join(candidate))
-    }
-    .map_err(|e| format!("invalid workspace file path `{raw_path}`: {e}"))?;
+        ws_canon.join(candidate)
+    };
+    let (resolved, saw_symlink) = crate::policy::canonicalize_with_symlink_guard(&raw_target)
+        .map_err(|e| format!("invalid workspace file path `{raw_path}`: {e}"))?;
 
     if !resolved.starts_with(&ws_canon) {
+        if saw_symlink {
+            return Err(format!(
+                "sandbox violation: symlink escape `{raw_path}` resolves to `{}` outside workspace `{}`",
+                resolved.display(),
+                ws_canon.display()
+            ));
+        }
         return Err(format!(
             "sandbox violation: path `{raw_path}` resolves to `{}` outside workspace `{}`",
             resolved.display(),
@@ -762,11 +873,16 @@ fn execute_write_text(
     }
 
     if let Some(parent) = resolved.parent() {
-        let parent_norm = normalize_absolute_path(parent)
+        let (parent_norm, parent_symlink) = crate::policy::canonicalize_with_symlink_guard(parent)
             .map_err(|e| format!("invalid parent directory for `{}`: {e}", resolved.display()))?;
         if !parent_norm.starts_with(&ws_canon) {
+            let kind = if parent_symlink {
+                "symlink escape"
+            } else {
+                "parent directory escape"
+            };
             return Err(format!(
-                "sandbox violation: parent directory `{}` escapes workspace `{}`",
+                "sandbox violation: {kind} `{}` escapes workspace `{}`",
                 parent_norm.display(),
                 ws_canon.display()
             ));
@@ -777,11 +893,17 @@ fn execute_write_text(
                 parent_norm.display()
             )
         })?;
-        let post_parent = normalize_absolute_path(&parent_norm)
-            .map_err(|e| format!("failed to verify parent directory: {e}"))?;
+        let (post_parent, post_symlink) =
+            crate::policy::canonicalize_with_symlink_guard(&parent_norm)
+                .map_err(|e| format!("failed to verify parent directory: {e}"))?;
         if !post_parent.starts_with(&ws_canon) {
+            let kind = if post_symlink {
+                "symlink escape"
+            } else {
+                "parent directory escape"
+            };
             return Err(format!(
-                "sandbox violation: parent directory `{}` resolves outside workspace `{}`",
+                "sandbox violation: {kind} `{}` resolves outside workspace `{}`",
                 post_parent.display(),
                 ws_canon.display()
             ));

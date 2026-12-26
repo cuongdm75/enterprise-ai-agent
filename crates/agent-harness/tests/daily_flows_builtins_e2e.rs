@@ -282,11 +282,20 @@ async fn doc_extract_text_reads_docx_xlsx_pptx_without_mcp() {
     let done = harness.run_job(&job.id, None).await.unwrap();
     assert_eq!(done.status, JobStatus::Completed);
 
+    assert!(done.tainted, "doc__extract_text must mark job as tainted");
     let msgs: Vec<Message> = serde_json::from_str(&done.messages_json).unwrap();
     let tool_outputs: Vec<Value> = msgs
         .iter()
         .filter(|m| m.role == MessageRole::Tool)
-        .map(|m| serde_json::from_str(&m.content).unwrap())
+        .map(|m| {
+            let trimmed = m
+                .content
+                .strip_prefix("<untrusted_data>\n")
+                .and_then(|s| s.split_once("\n</untrusted_data>"))
+                .map(|(inner, _)| inner)
+                .unwrap_or(m.content.as_str());
+            serde_json::from_str(trimmed).unwrap()
+        })
         .collect();
     assert_eq!(tool_outputs.len(), 3);
     assert_eq!(tool_outputs[0]["kind"], "docx");

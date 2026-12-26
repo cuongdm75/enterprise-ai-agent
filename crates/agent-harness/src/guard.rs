@@ -14,6 +14,18 @@ pub const TAINT_SOURCE_TOOLS: &[&str] = &[
     "zalo__zalo_list_threads",
     "zalo__zalo_get_messages",
     "zalo__zalo_search_messages",
+    "research__web_search",
+    "web_search",
+    "research__web_read_urls",
+    "web_read_urls",
+    "research__deep_research",
+    "deep_research",
+    "pdf__text_extract",
+    "pdf__extract_tables",
+    "pdf__ocr_recognize",
+    "pdf__ocr_words",
+    "doc__pdf_extract",
+    "doc__extract_text",
 ];
 
 const INJECTION_PATTERNS: &[(&str, &str)] = &[
@@ -84,7 +96,30 @@ pub fn is_taint_source(tool_name: &str) -> bool {
     {
         return true;
     }
+    if matches!(
+        server.as_str(),
+        "http" | "web" | "browser" | "fetch" | "curl" | "net" | "email" | "imap" | "slack"
+            | "teams" | "webhook"
+    ) && is_external_read_verb(&raw)
+    {
+        return true;
+    }
     false
+}
+
+fn is_external_read_verb(raw: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "read", "fetch", "get", "search", "list", "scrape", "download",
+    ];
+    VERBS.iter().any(|v| {
+        raw == *v
+            || raw.starts_with(&format!("{v}_"))
+            || raw.starts_with(&format!("{v}-"))
+            || raw.starts_with(&format!("{v}."))
+            || raw.contains(&format!("_{v}_"))
+            || raw.ends_with(&format!("_{v}"))
+            || (raw.starts_with(*v) && raw.len() > v.len())
+    })
 }
 
 pub fn is_taint_source_for_servers(
@@ -109,15 +144,28 @@ pub fn is_taint_source_for_servers(
     false
 }
 
-/// Variant of `is_taint_source_for_servers` that also unwraps `craft__craft_call_tool`
-/// so reading external mail/business data through the ArtCraft Launcher bridge still taints the job.
+/// Variant of `is_taint_source_for_servers` that also unwraps `craft__craft_call_tool`,
+/// `pdf__tool_call`, and `pdf__command_run` so reading external mail/web/PDF/business data
+/// through bridges still taints the job.
 pub fn is_taint_source_with_args(
     tool_name: &str,
     args: &Value,
     business_servers: &BTreeSet<String>,
 ) -> bool {
+    is_taint_source_with_args_depth(tool_name, args, business_servers, 0)
+}
+
+fn is_taint_source_with_args_depth(
+    tool_name: &str,
+    args: &Value,
+    business_servers: &BTreeSet<String>,
+    depth: u8,
+) -> bool {
     if is_taint_source_for_servers(tool_name, business_servers) {
         return true;
+    }
+    if depth >= 4 {
+        return false;
     }
     if tool_name == "craft__craft_call_tool"
         && let (Some(app), Some(inner_tool)) = (
@@ -132,7 +180,56 @@ pub fn is_taint_source_with_args(
             .trim_end_matches("craft")
             .to_string();
         let inner_name = format!("{norm_app}__{inner_tool}");
-        return is_taint_source_for_servers(&inner_name, business_servers);
+        let inner_args = args
+            .get("arguments")
+            .or_else(|| args.get("args"))
+            .unwrap_or(&Value::Null);
+        return is_taint_source_with_args_depth(
+            &inner_name,
+            inner_args,
+            business_servers,
+            depth + 1,
+        );
+    }
+    if tool_name == "pdf__tool_call"
+        && let Some(name) = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let inner_name = format!("pdf__{name}");
+        let inner_args = args
+            .get("arguments")
+            .or_else(|| args.get("args"))
+            .unwrap_or(&Value::Null);
+        return is_taint_source_with_args_depth(
+            &inner_name,
+            inner_args,
+            business_servers,
+            depth + 1,
+        );
+    }
+    if tool_name == "pdf__command_run"
+        && let Some(id) = args
+            .get("id")
+            .or_else(|| args.get("command"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let inner_name = format!("pdf__{id}");
+        let inner_args = args
+            .get("params")
+            .or_else(|| args.get("arguments"))
+            .or_else(|| args.get("args"))
+            .unwrap_or(&Value::Null);
+        return is_taint_source_with_args_depth(
+            &inner_name,
+            inner_args,
+            business_servers,
+            depth + 1,
+        );
     }
     false
 }
