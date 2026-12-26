@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+use crate::path_jail::{PathJail, canonicalize_safe, strip_windows_verbatim_prefix};
 use crate::{DEFAULT_GRACEFUL_DRAIN_TIMEOUT, McpSupervisor, now_epoch_ms};
 
 /// Identifies which execution backend owns or last modified a canonical file path.
@@ -80,6 +81,7 @@ pub struct FileLockHandoff {
     locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     records: Arc<std::sync::Mutex<HashMap<String, FileOwnershipRecord>>>,
     drain_timeout: Duration,
+    path_jail: Option<PathJail>,
 }
 
 impl Default for FileLockHandoff {
@@ -94,6 +96,24 @@ impl FileLockHandoff {
             locks: std::sync::Mutex::new(HashMap::new()),
             records: Arc::new(std::sync::Mutex::new(HashMap::new())),
             drain_timeout: DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+            path_jail: None,
+        }
+    }
+
+    pub fn with_path_jail(mut self, path_jail: PathJail) -> Self {
+        self.path_jail = Some(path_jail);
+        self
+    }
+
+    pub fn path_jail(&self) -> Option<&PathJail> {
+        self.path_jail.as_ref()
+    }
+
+    fn resolve_path(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        if let Some(jail) = &self.path_jail {
+            jail.resolve_and_check(path).map_err(anyhow::Error::from)
+        } else {
+            Ok(canonicalize_handoff_path(path))
         }
     }
 
@@ -137,7 +157,7 @@ impl FileLockHandoff {
         path: &Path,
         app_name: &str,
     ) -> anyhow::Result<FileHandoffGuard> {
-        let canonical_path = canonicalize_handoff_path(path);
+        let canonical_path = self.resolve_path(path)?;
         let key = path_lock_key(&canonical_path);
         let mutex = self.path_mutex(&key);
         let path_lock = mutex.lock_owned().await;
@@ -186,10 +206,10 @@ impl FileLockHandoff {
         supervisor: &McpSupervisor,
         mutating: bool,
     ) -> anyhow::Result<FileHandoffGuard> {
+        let canonical_path = self.resolve_path(path)?;
         if !mutating {
-            return self.acquire_for_cli_readonly(path, app_name).await;
+            return self.acquire_for_cli_readonly(&canonical_path, app_name).await;
         }
-        let canonical_path = canonicalize_handoff_path(path);
         let key = path_lock_key(&canonical_path);
         let mutex = self.path_mutex(&key);
         let path_lock = mutex.lock_owned().await;
@@ -265,7 +285,7 @@ impl FileLockHandoff {
         path: &Path,
         server_id: &str,
     ) -> anyhow::Result<FileHandoffGuard> {
-        let canonical_path = canonicalize_handoff_path(path);
+        let canonical_path = self.resolve_path(path)?;
         let key = path_lock_key(&canonical_path);
         let mutex = self.path_mutex(&key);
         let path_lock = mutex.lock_owned().await;
@@ -317,7 +337,7 @@ impl FileLockHandoff {
         server_id: &str,
         supervisor: &McpSupervisor,
     ) -> anyhow::Result<FileHandoffGuard> {
-        let canonical_path = canonicalize_handoff_path(path);
+        let canonical_path = self.resolve_path(path)?;
         let key = path_lock_key(&canonical_path);
         let mutex = self.path_mutex(&key);
         let path_lock = mutex.lock_owned().await;
@@ -410,41 +430,23 @@ impl FileLockHandoff {
     }
 }
 
-/// Canonicalize `path` in a Windows-safe way (avoiding `\\?\` prefixes via `dunce` and
-/// resolving the nearest existing ancestor when the target file does not exist yet).
+/// Canonicalize `path` in a Windows-safe way (delegating to [`canonicalize_safe`] with a
+/// safe lexical fallback if resolution fails).
 pub fn canonicalize_handoff_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = dunce::canonicalize(path) {
+    if let Ok(canon) = canonicalize_safe(path) {
         return canon;
     }
 
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
+    let cleaned = strip_windows_verbatim_prefix(path);
+    let abs = if cleaned.is_absolute() {
+        cleaned
     } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
+        cwd.join(cleaned)
     } else {
-        path.to_path_buf()
+        cleaned
     };
 
-    let normalized = normalize_lexical(&abs);
-
-    // Walk up until an existing ancestor is found, canonicalize it, and re-append tail.
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = normalized.as_path();
-    while !cursor.exists() {
-        match (cursor.file_name(), cursor.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_os_string());
-                cursor = parent;
-            }
-            _ => return normalized,
-        }
-    }
-
-    let mut base = dunce::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
+    normalize_lexical(&abs)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
