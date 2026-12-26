@@ -30,8 +30,9 @@ pub use crate::evaluator::{
 use crate::loop_detector::{LoopAction, LoopDetector};
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::skills::{
-    SkillStore, fold_vietnamese_ascii, format_active_skills_prompt, format_skills_catalog,
-    match_skills_for_prompt, match_skills_for_step, parse_skill_markdown, render_skill_markdown,
+    SkillProposalGuard, SkillProposalValidationContext, SkillStore, fold_vietnamese_ascii,
+    format_active_skills_prompt, format_skills_catalog, match_skills_for_prompt,
+    match_skills_for_step, parse_skill_markdown, render_skill_markdown,
 };
 use crate::trace::append_trace;
 use crate::verifier::verify_files;
@@ -2037,6 +2038,32 @@ impl SwarmOrchestrator {
         Ok((outcome, tok_in, tok_out))
     }
 
+    fn collect_known_tools_for_proposal(&self) -> Option<BTreeSet<String>> {
+        let reg_snapshot = self
+            .tool_registry_arc
+            .as_ref()
+            .and_then(|lock| lock.read().ok().map(|g| Arc::clone(&*g)))
+            .or_else(|| {
+                self.tool_registry
+                    .as_ref()
+                    .and_then(|lock| lock.read().ok().map(|g| Arc::new(g.clone())))
+            });
+
+        let registry = reg_snapshot?;
+        if registry.is_empty() {
+            return None;
+        }
+        let mut known = SkillProposalGuard::default_builtin_tool_names();
+        for entry in &registry.entries {
+            known.insert(format!(
+                "{}__{}",
+                entry.server_id.trim().to_ascii_lowercase(),
+                entry.raw_name.trim().to_ascii_lowercase()
+            ));
+        }
+        Some(known)
+    }
+
     async fn generate_skill_proposals(
         &self,
         run: &SwarmRun,
@@ -2046,10 +2073,10 @@ impl SwarmOrchestrator {
         skill_store: &SkillStore,
     ) -> Result<(Vec<SkillImprovementProposal>, i64, i64)> {
         let improver_llm = self.default_llm();
-        let (payload, tok_in, tok_out) = if improver_llm.model_name().starts_with("scripted") {
+        let (candidate, used_llm, tok_in, tok_out) = if improver_llm.model_name().starts_with("scripted") {
             let p = deterministic_skill_proposal(run, selected_skills, messages)?;
             self.persist_system_tokens(&run.id, "skill-improver", 70, 50)?;
-            (p, 70i64, 50i64)
+            (p, false, 70i64, 50i64)
         } else {
             let used_servers = collect_used_servers(run.plan.as_ref(), &[], &self.app_config);
             let mcp_used: Vec<String> = used_servers
@@ -2149,8 +2176,8 @@ impl SwarmOrchestrator {
                 .and_then(|s| serde_json::from_str::<LlmSkillProposalPayload>(s).ok())
                 .and_then(repair_skill_proposal_payload);
 
-            let p = match parsed {
-                Some(p) => p,
+            let (p, from_llm) = match parsed {
+                Some(p) => (p, true),
                 None => {
                     warn!(swarm_id = %run.id, "Skill-Improver LLM output was not valid proposal JSON; using deterministic fallback");
                     let _ = append_trace(
@@ -2159,19 +2186,134 @@ impl SwarmOrchestrator {
                         "llm_json_fallback",
                         json!({ "agent": "skill-improver", "phase": "generate_skill_proposals" }),
                     );
-                    deterministic_skill_proposal(run, selected_skills, messages)?
+                    (deterministic_skill_proposal(run, selected_skills, messages)?, false)
                 }
             };
-            (p, in_toks, out_toks)
+            (p, from_llm, in_toks, out_toks)
+        };
+
+        let known_tools = self.collect_known_tools_for_proposal();
+        let existing_proposals = self.storage.list_skill_proposals(None)?;
+        let pending_for_slug = |slug: &str| -> Vec<String> {
+            existing_proposals
+                .iter()
+                .filter(|p| p.status == "pending" && SkillStore::slugify(&p.skill_name) == slug)
+                .map(|p| p.proposed_content.clone())
+                .collect()
+        };
+
+        let validate_candidate = |p: &LlmSkillProposalPayload| {
+            let slug = SkillStore::slugify(&p.skill_name);
+            let existing_doc = if !slug.is_empty() {
+                skill_store.get_skill(&slug).ok()
+            } else {
+                None
+            };
+            let pending = pending_for_slug(&slug);
+            let ctx = SkillProposalValidationContext {
+                existing_skill: existing_doc.as_ref(),
+                pending_proposals: &pending,
+                known_tools: known_tools.as_ref(),
+                known_server_prefixes: None,
+            };
+            SkillProposalGuard::validate_skill_proposal(&slug, &p.proposed_content, &ctx)
+                .map_err(|violations| (slug, violations))
+        };
+
+        let payload = match validate_candidate(&candidate) {
+            Ok(()) => candidate,
+            Err((bad_slug, violations)) => {
+                let summary = violations
+                    .iter()
+                    .map(|v| format!("[{:?}] {}", v.kind, v.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                warn!(
+                    swarm_id = %run.id,
+                    skill_name = %bad_slug,
+                    from_llm = used_llm,
+                    reason = %summary,
+                    "Skill-Improver proposal rejected by SkillProposalGuard"
+                );
+                let _ = append_trace(
+                    &self.paths.traces_dir,
+                    &run.job_id,
+                    "skill_proposal_rejected",
+                    json!({
+                        "agent": "skill-improver",
+                        "skill_name": bad_slug,
+                        "source": if used_llm { "llm" } else { "deterministic" },
+                        "violations": violations,
+                    }),
+                );
+
+                if used_llm {
+                    let fallback = deterministic_skill_proposal(run, selected_skills, messages)?;
+                    match validate_candidate(&fallback) {
+                        Ok(()) => fallback,
+                        Err((fb_slug, fb_violations)) => {
+                            let fb_summary = fb_violations
+                                .iter()
+                                .map(|v| format!("[{:?}] {}", v.kind, v.message))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let _ = append_trace(
+                                &self.paths.traces_dir,
+                                &run.job_id,
+                                "skill_proposal_rejected",
+                                json!({
+                                    "agent": "skill-improver",
+                                    "skill_name": fb_slug,
+                                    "source": "deterministic_fallback",
+                                    "violations": fb_violations,
+                                }),
+                            );
+                            self.storage.append_swarm_message(
+                                &run.id,
+                                "skill-improver",
+                                "orchestrator",
+                                SwarmMessageKind::SkillProposal,
+                                &format!(
+                                    "Đề xuất cải tiến skill `{fb_slug}` bị chặn bởi SkillProposalGuard: {fb_summary}"
+                                ),
+                                Some(&json!({
+                                    "skillName": fb_slug,
+                                    "status": "blocked",
+                                    "violations": fb_violations,
+                                })),
+                            )?;
+                            return Ok((Vec::new(), tok_in, tok_out));
+                        }
+                    }
+                } else {
+                    self.storage.append_swarm_message(
+                        &run.id,
+                        "skill-improver",
+                        "orchestrator",
+                        SwarmMessageKind::SkillProposal,
+                        &format!(
+                            "Đề xuất cải tiến skill `{bad_slug}` bị chặn bởi SkillProposalGuard: {summary}"
+                        ),
+                        Some(&json!({
+                            "skillName": bad_slug,
+                            "status": "blocked",
+                            "violations": violations,
+                        })),
+                    )?;
+                    return Ok((Vec::new(), tok_in, tok_out));
+                }
+            }
         };
 
         let mut status = "pending".to_string();
         let proposal_id = Uuid::new_v4().to_string();
         let now = Utc::now();
+        let skill_slug = SkillStore::slugify(&payload.skill_name);
+        let is_builtin = SkillStore::is_builtin_skill(&skill_slug);
         let proposal = SkillImprovementProposal {
             id: proposal_id.clone(),
             swarm_id: run.id.clone(),
-            skill_name: SkillStore::slugify(&payload.skill_name),
+            skill_name: skill_slug,
             is_new_skill: payload.is_new_skill,
             title: payload.title,
             rationale: payload.rationale,
@@ -2183,13 +2325,20 @@ impl SwarmOrchestrator {
         };
         self.storage.create_skill_proposal(&proposal)?;
 
-        if auto_apply {
+        let mut builtin_protected_note = "";
+        if auto_apply && !is_builtin {
             skill_store
-                .apply_proposal_markdown(&proposal.skill_name, &proposal.proposed_content)
+                .apply_proposal_markdown_with_tools(
+                    &proposal.skill_name,
+                    &proposal.proposed_content,
+                    known_tools.as_ref(),
+                )
                 .map_err(|e| HarnessError::Io(std::io::Error::other(e.to_string())))?;
             self.storage
                 .update_skill_proposal_status(&proposal.id, "applied")?;
             status = "applied".to_string();
+        } else if auto_apply && is_builtin {
+            builtin_protected_note = " [skill mặc định hệ thống — giữ pending chờ người dùng duyệt]";
         }
 
         let stored = self.storage.get_skill_proposal(&proposal_id)?;
@@ -2200,7 +2349,7 @@ impl SwarmOrchestrator {
             "orchestrator",
             SwarmMessageKind::SkillProposal,
             &format!(
-                "Đề xuất cải tiến skill `{}` ({}): {}",
+                "Đề xuất cải tiến skill `{}` ({}): {}{builtin_protected_note}",
                 stored.skill_name, status, stored.title
             ),
             Some(&json!({
@@ -2208,6 +2357,7 @@ impl SwarmOrchestrator {
                 "skillName": stored.skill_name,
                 "isNewSkill": stored.is_new_skill,
                 "status": stored.status,
+                "builtinProtected": is_builtin,
             })),
         )?;
 
@@ -6877,6 +7027,88 @@ fn repair_skill_proposal_payload(
     }
 }
 
+const SWARM_CHECKLIST_HEADING: &str = "## Checklist Kiểm chứng & Bài học Swarm";
+
+/// Merge `lesson_note` into an existing `## Checklist Kiểm chứng & Bài học Swarm`
+/// section in-place (deduplicating bullet lines and collapsing any legacy duplicate
+/// checklist blocks), or append the section once when absent.
+fn merge_checklist_section_in_place(existing_body: &str, lesson_note: &str) -> String {
+    let normalized = existing_body.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let target_norm = fold_vietnamese_ascii("Checklist Kiểm chứng & Bài học Swarm");
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let is_target = trimmed.strip_prefix("##").is_some_and(|rest| {
+            !rest.starts_with('#') && fold_vietnamese_ascii(rest.trim()) == target_norm
+        });
+        if is_target {
+            let start = i;
+            let mut end = lines.len();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                let is_h1_or_h2 = t.starts_with("# ")
+                    || t.strip_prefix("##").is_some_and(|rest| !rest.starts_with('#'));
+                if is_h1_or_h2 {
+                    end = j;
+                    break;
+                }
+                j += 1;
+            }
+            ranges.push((start, end));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    if ranges.is_empty() {
+        return format!(
+            "{}\n\n{SWARM_CHECKLIST_HEADING}\n{lesson_note}\n",
+            normalized.trim()
+        );
+    }
+
+    let mut bullets: Vec<String> = Vec::new();
+    let mut seen_norm: BTreeSet<String> = BTreeSet::new();
+    for &(start, end) in &ranges {
+        for line in &lines[start + 1..end] {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && seen_norm.insert(fold_vietnamese_ascii(trimmed)) {
+                bullets.push(trimmed.to_string());
+            }
+        }
+    }
+    let note_trimmed = lesson_note.trim();
+    if !note_trimmed.is_empty() && seen_norm.insert(fold_vietnamese_ascii(note_trimmed)) {
+        bullets.push(note_trimmed.to_string());
+    }
+
+    let first_start = ranges[0].0;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut range_idx = 0;
+    let mut idx = 0;
+    while idx < lines.len() {
+        if range_idx < ranges.len() && idx == ranges[range_idx].0 {
+            if idx == first_start {
+                out_lines.push(SWARM_CHECKLIST_HEADING.to_string());
+                out_lines.extend(bullets.iter().cloned());
+                out_lines.push(String::new());
+            }
+            idx = ranges[range_idx].1;
+            range_idx += 1;
+        } else {
+            out_lines.push(lines[idx].to_string());
+            idx += 1;
+        }
+    }
+
+    format!("{}\n", out_lines.join("\n").trim())
+}
+
 fn deterministic_skill_proposal(
     run: &SwarmRun,
     selected_skills: &[SkillDocument],
@@ -6905,10 +7137,7 @@ fn deterministic_skill_proposal(
     if let Some(primary) = selected_skills.first() {
         let fm = primary.frontmatter.clone();
         // Keep existing version so SkillStore::apply_proposal_markdown bumps patch cleanly.
-        let updated_body = format!(
-            "{}\n\n## Checklist Kiểm chứng & Bài học Swarm\n{lesson_note}\n",
-            primary.body.trim()
-        );
+        let updated_body = merge_checklist_section_in_place(&primary.body, &lesson_note);
         let rendered = render_skill_markdown(&fm, &updated_body)
             .map_err(|e| HarnessError::Io(std::io::Error::other(e.to_string())))?;
 
@@ -6918,7 +7147,7 @@ fn deterministic_skill_proposal(
             title: format!("Bổ sung checklist kiểm chứng cho `{}`", primary.id),
             rationale: "Tổng hợp từ kết quả điều phối swarm và đánh giá chất lượng của Evaluator."
                 .to_string(),
-            diff_summary: "Thêm mục `Checklist Kiểm chứng & Bài học Swarm` vào cuối tài liệu skill."
+            diff_summary: "Cập nhật mục `Checklist Kiểm chứng & Bài học Swarm` tại chỗ (không nhân bản)."
                 .to_string(),
             proposed_content: rendered,
         })

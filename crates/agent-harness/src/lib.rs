@@ -26,6 +26,10 @@ pub mod research_tools;
 pub use research_tools::ResearchToolExecutor;
 pub mod schema_assist;
 pub mod skills;
+pub use skills::{
+    MAX_SKILL_BODY_CHARS, SkillProposalGuard, SkillProposalValidationContext,
+    SkillProposalViolation, SkillProposalViolationKind,
+};
 pub mod swarm;
 pub mod tool_retry;
 pub mod toolset;
