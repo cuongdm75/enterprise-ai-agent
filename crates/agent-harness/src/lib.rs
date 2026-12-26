@@ -1,6 +1,11 @@
 pub mod app_guides;
 pub mod builtin;
 pub mod context;
+pub use context::{
+    EARLY_COMPACT_TRIGGER_RATIO_CAP, STATIC_DYNAMIC_BOUNDARY_MARKERS,
+    effective_compact_trigger_ratio, extract_static_prompt_prefix, messages_static_prefix_hash,
+    pre_compaction_warning_tokens, static_prompt_prefix_hash,
+};
 pub mod craft_session;
 pub mod deliverable_gate;
 pub mod doc_tools;
@@ -608,9 +613,7 @@ impl Harness {
         }
         if !kb_block.is_empty() {
             let capped_kb = context::truncate_for_prompt(&kb_block, 6000);
-            system_prompt.push_str("\n<knowledge>\n");
-            system_prompt.push_str(&capped_kb);
-            system_prompt.push_str("</knowledge>\n");
+            refresh_knowledge_block(&mut system_prompt, &capped_kb);
         }
 
         let user_content = if req.tainted {
@@ -848,7 +851,9 @@ impl Harness {
 
             if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
                 // Keep messages[0] immutable across turns for LLM KV/prompt caching:
-                // write static rules, skills, capabilities, playbooks & server instructions once at job start.
+                // (1) core prompt & safety rules -> (2) meta-tools & static tool capabilities
+                // -> (3) active skills & agent rules -> (4) dynamic tail (<knowledge>, state, identity).
+                let dynamic_tail = extract_system_dynamic_tail(&mut sys.content);
                 refresh_active_tools_block_compact(
                     &mut sys.content,
                     &[],
@@ -857,9 +862,10 @@ impl Harness {
                     &server_instrs,
                     &servers,
                 );
-                refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
-                refresh_active_skills_block(&mut sys.content, &self.active_skills);
                 refresh_cached_mcp_capabilities_block(&mut sys.content, &cached_cap_digest);
+                refresh_active_skills_block(&mut sys.content, &self.active_skills);
+                refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
+                reattach_system_dynamic_tail(&mut sys.content, &dynamic_tail);
             }
 
             let dynamic_cap = clamped_dynamic_tool_limit(&self.config);
@@ -894,6 +900,7 @@ impl Harness {
             .with_read_policy(self.allow_external_read, self.allowed_read_dirs.clone());
 
             if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                let dynamic_tail = extract_system_dynamic_tail(&mut sys.content);
                 refresh_active_tools_block_with_dropped(
                     &mut sys.content,
                     &[],
@@ -902,9 +909,10 @@ impl Harness {
                     &[],
                     &[],
                 );
-                refresh_user_rules_block(&mut sys.content, &self.user_rules, &[]);
-                refresh_active_skills_block(&mut sys.content, &self.active_skills);
                 refresh_cached_mcp_capabilities_block(&mut sys.content, "");
+                refresh_active_skills_block(&mut sys.content, &self.active_skills);
+                refresh_user_rules_block(&mut sys.content, &self.user_rules, &[]);
+                reattach_system_dynamic_tail(&mut sys.content, &dynamic_tail);
             }
 
             append_trace(
@@ -1148,6 +1156,7 @@ impl Harness {
             )?;
 
             if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
+                let dynamic_tail = extract_system_dynamic_tail(&mut sys.content);
                 refresh_active_tools_block_compact(
                     &mut sys.content,
                     &tools,
@@ -1156,9 +1165,10 @@ impl Harness {
                     &server_instrs,
                     &servers,
                 );
-                refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
-                refresh_active_skills_block(&mut sys.content, &self.active_skills);
                 refresh_cached_mcp_capabilities_block(&mut sys.content, &cached_cap_digest);
+                refresh_active_skills_block(&mut sys.content, &self.active_skills);
+                refresh_user_rules_block(&mut sys.content, &self.user_rules, &servers);
+                reattach_system_dynamic_tail(&mut sys.content, &dynamic_tail);
             }
 
             if self.config.enable_schema_minification {
@@ -1228,6 +1238,13 @@ impl Harness {
             if let Some(ref hs_json) = cp.handoff_state_json {
                 checkpoint_state.handoff_state_json = Some(hs_json.clone());
                 if let Ok(mut h_cp) = serde_json::from_str::<handoff::HandoffCheckpoint>(hs_json) {
+                    if h_cp.externalized_state.is_none() {
+                        h_cp.externalized_state =
+                            handoff::ExternalizedStateArtifact::load_from_scratch(
+                                &self.paths.scratch_dir,
+                                &job.id,
+                            );
+                    }
                     let mut epoch_servers: Vec<String> = mcp_servers.clone();
                     for rec in &h_cp.handle_records {
                         if !epoch_servers.iter().any(|s| s == &rec.server) {
@@ -1315,6 +1332,7 @@ impl Harness {
         seed_discovery_guard_from_current_turn(&messages, &mut discovery_guard);
         let mut turn_saved_output = current_turn_has_saved_output(&messages);
         let mut progress_nudge_sent = current_turn_has_progress_nudge(&messages);
+        let mut save_early_pressure_reminded = false;
         let mut ro_memo_cache = ReadOnlyMemoCache::default();
         let mut handoff_count: usize = count_existing_handoffs(&messages);
         let mut last_handoff_step: Option<usize> = restored_handoff_step
@@ -1405,6 +1423,14 @@ impl Harness {
                             "max_steps_exhausted",
                         )
                         .await;
+                        persist_externalized_state_artifact(
+                            &self.paths.scratch_dir,
+                            &job.id,
+                            Path::new(&job.workspace),
+                            &job_promised_files,
+                            &craft_tracker,
+                            &self.storage,
+                        );
                     }
                     if routing_cache_dirty
                         && let Some(ref cache) = routing_cache
@@ -1646,14 +1672,34 @@ impl Harness {
                         }),
                     )?;
                 }
-                if craft_tracker.has_dirty_handles() {
-                    let est_before = context::estimate_messages_tokens(&messages)
-                        + context::estimate_tools_tokens(&tools);
-                    let compact_budget = ((self.config.context_window_tokens.max(1) as f64)
-                        * self.config.compact_trigger_ratio.clamp(0.4, 0.92))
-                        as usize;
-                    if est_before >= compact_budget {
-                        let flushed = flush_dirty_craft_handles(
+                let est_before_compaction = context::estimate_messages_tokens(&messages)
+                    + context::estimate_tools_tokens(&tools);
+                let dirty_pairs = collect_dirty_office_handle_pairs(&craft_tracker);
+                let save_early_decision = evaluate_save_early_checkpoint(
+                    Path::new(&job.workspace),
+                    &dirty_pairs,
+                    &job_promised_files,
+                    est_before_compaction,
+                    self.config.context_window_tokens,
+                    self.config.compact_trigger_ratio,
+                    turn_steps,
+                    self.config.max_steps,
+                );
+                if save_early_decision.should_trigger {
+                    let flushed = if save_early_decision.should_flush_dirty_handles {
+                        let flush_reason = {
+                            let compact_budget = ((self.config.context_window_tokens.max(1) as f64)
+                                * context::effective_compact_trigger_ratio(
+                                    self.config.compact_trigger_ratio,
+                                ))
+                                as usize;
+                            if est_before_compaction >= compact_budget {
+                                "pre_context_compaction"
+                            } else {
+                                "save_early_checkpoint"
+                            }
+                        };
+                        let saved = flush_dirty_craft_handles(
                             &mut craft_tracker,
                             &self.storage,
                             &self.mcp,
@@ -1665,17 +1711,64 @@ impl Harness {
                             &job.id,
                             self.config.max_file_chunk_bytes,
                             &job_promised_files,
-                            "pre_context_compaction",
+                            flush_reason,
                         )
                         .await;
-                        if !flushed.is_empty() {
+                        if !saved.is_empty() {
                             turn_saved_output = true;
+                        }
+                        saved
+                    } else {
+                        Vec::new()
+                    };
+                    persist_externalized_state_artifact(
+                        &self.paths.scratch_dir,
+                        &job.id,
+                        Path::new(&job.workspace),
+                        &job_promised_files,
+                        &craft_tracker,
+                        &self.storage,
+                    );
+                    let _ = append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "save_early_checkpoint",
+                        json!({
+                            "reason": save_early_decision.reason,
+                            "dirty_office_servers": save_early_decision.dirty_office_servers,
+                            "missing_or_empty_deliverables": save_early_decision.missing_or_empty_deliverables,
+                            "flushed_paths": flushed.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                            "est_tokens": est_before_compaction,
+                            "warn_tokens": context::pre_compaction_warning_tokens(
+                                self.config.context_window_tokens,
+                                self.config.compact_trigger_ratio,
+                            ),
+                            "turn_steps": turn_steps,
+                            "max_steps": self.config.max_steps,
+                        }),
+                    );
+                    if !save_early_pressure_reminded {
+                        let still_missing = find_missing_or_empty_office_deliverables(
+                            Path::new(&job.workspace),
+                            &job_promised_files,
+                        );
+                        if !still_missing.is_empty() || craft_tracker.has_dirty_handles() {
+                            messages.push(Message::user(save_early_decision.reminder));
+                            save_early_pressure_reminded = true;
                         }
                     }
                 }
                 let compaction = ctx_mgr.prepare_messages(&mut messages, &tools);
                 let mut added_scratch_tool = false;
                 if compaction.compacted {
+                    persist_externalized_state_artifact(
+                        &self.paths.scratch_dir,
+                        &job.id,
+                        Path::new(&job.workspace),
+                        &job_promised_files,
+                        &craft_tracker,
+                        &self.storage,
+                    );
                     if dynamic_router.is_none() {
                         let before_len = tools.len();
                         ensure_scratch_tool_present(&mut tools);
@@ -1696,8 +1789,9 @@ impl Harness {
                     compaction.after_tokens
                 };
                 let window_tokens = self.config.context_window_tokens.max(1);
-                let compact_pct =
-                    (self.config.compact_trigger_ratio.clamp(0.4, 0.92) * 100.0) as usize;
+                let compact_pct = (context::effective_compact_trigger_ratio(
+                    self.config.compact_trigger_ratio,
+                ) * 100.0) as usize;
                 let handoff_pct = compact_pct.saturating_add(8).min(92);
                 let handoff_cooldown_ok =
                     last_handoff_step.is_none_or(|prev| turn_steps.saturating_sub(prev) >= 4);
@@ -1733,7 +1827,8 @@ impl Harness {
                         .map(|s| s.file_path)
                         .collect();
                     let live_epochs = collect_live_server_epochs(&self.mcp, &mcp_servers).await;
-                    if let Some((cp, cp_path)) = handoff::perform_context_handoff_with_epochs(
+                    let unsaved_dirty_labels = collect_dirty_handle_labels(&craft_tracker);
+                    if let Some((cp, cp_path)) = handoff::perform_context_handoff_with_state(
                         &self.paths.scratch_dir,
                         &job.id,
                         handoff_count + 1,
@@ -1741,6 +1836,9 @@ impl Harness {
                         self.config.compact_keep_recent_messages,
                         &snapshot_paths,
                         &live_epochs,
+                        Some(Path::new(&job.workspace)),
+                        &job_promised_files,
+                        &unsaved_dirty_labels,
                         &mut messages,
                     )? {
                         handoff_count += 1;
@@ -4929,6 +5027,7 @@ fn is_ephemeral_harness_nudge(msg: &Message) -> bool {
     trimmed.starts_with("Your previous response was empty")
         || trimmed.starts_with("Thinking budget exhausted before producing output")
         || trimmed.starts_with("[System Deliverable Check]")
+        || trimmed.starts_with("[Save-Early Checkpoint]")
         || trimmed.starts_with("[Turn Context]")
         || trimmed.starts_with("<tool_correction_retry")
 }
@@ -6091,6 +6190,8 @@ fn build_artcraft_system_guide_inner(
         "You are Enterprise AI Agent running inside a sandboxed workspace at `{workspace}`.\n\
         Follow instructions carefully and ONLY write or modify files inside `{workspace}`. ALWAYS pass explicit full paths inside `{workspace}` for output arguments (especially inside meta-commands like `execute`/`run_command`/`tool_call`/`batch`, where relative paths are not automatically rewritten).\n\
         {read_policy_note}\n\n\
+        ## Core Meta-Tools\n\
+        Use `search_available_tools` to discover domain tools, `activate_app_domain` to load a Craft app's toolset, and `commit_execution_plan` to record your structured step plan before complex multi-step work.\n\n\
         ## ArtCraft / Craft Suite Tool Ecosystem\n\
         You interact with desktop applications through MCP tools named `<server>__<tool>`:\n\
         {ecosystem}\n\n\
@@ -6421,6 +6522,283 @@ pub fn refresh_cached_mcp_capabilities_block(system_content: &mut String, digest
     block.push_str(trimmed);
     block.push_str(END_TAG);
     system_content.push_str(&block);
+}
+
+/// Inserts or replaces `<knowledge>...</knowledge>` strictly in the dynamic tail of
+/// `messages[0]` so static system/tool/skill/rule prefixes stay KV-cache invariant.
+pub fn refresh_knowledge_block(system_content: &mut String, knowledge: &str) {
+    remove_xml_block(system_content, "<knowledge>", "</knowledge>");
+    let trimmed = knowledge.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    system_content.push_str("\n<knowledge>\n");
+    system_content.push_str(trimmed);
+    system_content.push_str("\n</knowledge>");
+}
+
+/// Inserts or replaces `<externalized_state>...</externalized_state>` strictly in the
+/// dynamic tail of `messages[0]`.
+pub fn refresh_externalized_state_block(system_content: &mut String, state_summary: &str) {
+    remove_xml_block(system_content, "<externalized_state>", "</externalized_state>");
+    let trimmed = state_summary.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with("<externalized_state>") {
+        system_content.push('\n');
+        system_content.push_str(trimmed);
+    } else {
+        system_content.push_str("\n<externalized_state>\n");
+        system_content.push_str(trimmed);
+        system_content.push_str("\n</externalized_state>");
+    }
+}
+
+fn remove_xml_block(content: &mut String, open_tag: &str, close_tag: &str) -> Option<String> {
+    let start_idx = content.find(open_tag)?;
+    let cut_start = if start_idx > 0 && content.as_bytes()[start_idx - 1] == b'\n' {
+        start_idx - 1
+    } else {
+        start_idx
+    };
+    if let Some(rel_end) = content[start_idx..].find(close_tag) {
+        let end_idx = start_idx + rel_end + close_tag.len();
+        let extracted = content[start_idx..end_idx].to_string();
+        content.replace_range(cut_start..end_idx, "");
+        Some(extracted)
+    } else {
+        let extracted = content[start_idx..].to_string();
+        content.truncate(cut_start);
+        Some(extracted)
+    }
+}
+
+/// Extracts dynamic tail blocks (`<knowledge>`, `<externalized_state>`, `<context_handoff>`,
+/// `<compacted_context>`, `<scratchpad>`, `[Runtime Model Identity]`) out of `messages[0]`
+/// so static sections can be refreshed cleanly ahead of them.
+pub fn extract_system_dynamic_tail(system_content: &mut String) -> String {
+    let mut parts = Vec::new();
+    for (open, close) in [
+        ("<knowledge>", "</knowledge>"),
+        ("<externalized_state>", "</externalized_state>"),
+        ("<context_handoff>", "</context_handoff>"),
+        ("<compacted_context>", "</compacted_context>"),
+        ("<scratchpad>", "</scratchpad>"),
+    ] {
+        if let Some(block) = remove_xml_block(system_content, open, close) {
+            parts.push(block);
+        }
+    }
+    if let Some(pos) = system_content.rfind("[Runtime Model Identity]") {
+        let cut = if pos >= 2 && system_content[..pos].ends_with("\n\n") {
+            pos - 2
+        } else if pos >= 1 && system_content[..pos].ends_with('\n') {
+            pos - 1
+        } else {
+            pos
+        };
+        let tail = system_content[pos..].trim().to_string();
+        system_content.truncate(cut);
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts.join("\n")
+}
+
+/// Re-attaches previously extracted dynamic tail blocks strictly at the end of `messages[0]`.
+pub fn reattach_system_dynamic_tail(system_content: &mut String, dynamic_tail: &str) {
+    let trimmed = dynamic_tail.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    system_content.push('\n');
+    system_content.push_str(trimmed);
+}
+
+/// Deterministic decision returned by [`evaluate_save_early_checkpoint`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveEarlyDecision {
+    pub should_trigger: bool,
+    pub should_flush_dirty_handles: bool,
+    pub reason: String,
+    pub reminder: String,
+    pub missing_or_empty_deliverables: Vec<String>,
+    pub dirty_office_servers: Vec<String>,
+}
+
+fn is_office_deliverable_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.ends_with(".docx") || lower.ends_with(".xlsx") || lower.ends_with(".pptx")
+}
+
+fn office_save_tool_for_server(server: &str) -> &'static str {
+    match server {
+        "word" => "word__save_document",
+        "grid" => "grid__save_workbook",
+        "deck" => "deck__save_presentation",
+        _ => "word__save_document",
+    }
+}
+
+pub fn find_missing_or_empty_office_deliverables(
+    workspace: &Path,
+    promised_files: &[String],
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for raw in promised_files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !is_office_deliverable_path(trimmed) {
+            continue;
+        }
+        let candidate = {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace.join(p)
+            }
+        };
+        let ok = fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if !ok && !missing.iter().any(|m| m == trimmed) {
+            missing.push(trimmed.to_string());
+        }
+    }
+    missing
+}
+
+/// Evaluates whether a deterministic Save-Early Checkpoint should trigger for
+/// `word__` / `grid__` / `deck__` flows. Triggers when dirty handles exist OR promised
+/// office deliverables are missing / 0 bytes on disk AND either estimated tokens hit the
+/// pre-compaction warning band (~55–62% window) OR step budget nears cap
+/// (`turn_steps >= max_steps / 2` or `remaining_steps <= 5`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_save_early_checkpoint(
+    workspace: &Path,
+    dirty_handles: &[(String, Option<PathBuf>)],
+    promised_files: &[String],
+    est_tokens: usize,
+    context_window_tokens: usize,
+    compact_trigger_ratio: f64,
+    turn_steps: usize,
+    max_steps: usize,
+) -> SaveEarlyDecision {
+    let mut dirty_office_servers: Vec<String> = Vec::new();
+    for (srv, _) in dirty_handles {
+        let s = srv.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "word" | "grid" | "deck")
+            && !dirty_office_servers.iter().any(|x| x == &s)
+        {
+            dirty_office_servers.push(s);
+        }
+    }
+    let missing_or_empty_deliverables =
+        find_missing_or_empty_office_deliverables(workspace, promised_files);
+
+    let needs_save = !dirty_office_servers.is_empty() || !missing_or_empty_deliverables.is_empty();
+    let warn_tokens =
+        context::pre_compaction_warning_tokens(context_window_tokens, compact_trigger_ratio);
+    let near_compaction = context_window_tokens > 0 && est_tokens >= warn_tokens;
+    let remaining_steps = max_steps.saturating_sub(turn_steps);
+    let near_step_cap =
+        max_steps > 0 && (turn_steps.saturating_mul(2) >= max_steps || remaining_steps <= 5);
+
+    if !needs_save || (!near_compaction && !near_step_cap) {
+        return SaveEarlyDecision::default();
+    }
+
+    let reason = match (near_compaction, near_step_cap) {
+        (true, true) => "pre_compaction_and_step_budget",
+        (true, false) => "pre_compaction_warning",
+        (false, true) => "step_budget_warning",
+        (false, false) => "none",
+    }
+    .to_string();
+
+    let mut action_hints = Vec::new();
+    for srv in &dirty_office_servers {
+        action_hints.push(format!("`{}`", office_save_tool_for_server(srv)));
+    }
+    let target_note = if missing_or_empty_deliverables.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Missing/0-byte deliverable(s): {}.",
+            missing_or_empty_deliverables.join(", ")
+        )
+    };
+    let tools_note = if action_hints.is_empty() {
+        "Save/export your office deliverable (`word__save_document` / `grid__save_workbook` / `deck__save_presentation` or `doc__markdown_to_docx` / `doc__spec_to_xlsx` / `doc__outline_to_pptx`)".to_string()
+    } else {
+        format!("Call {} immediately", action_hints.join(", "))
+    };
+    let reminder = format!(
+        "[Save-Early Checkpoint] Trigger: `{reason}` (tokens: {est_tokens}/{context_window_tokens}, warn: {warn_tokens}; steps: {turn_steps}/{max_steps}, remaining: {remaining_steps}). {tools_note} to persist a non-empty file inside `{}` before compaction or step cap.{target_note}",
+        workspace.display()
+    );
+
+    SaveEarlyDecision {
+        should_trigger: true,
+        should_flush_dirty_handles: !dirty_office_servers.is_empty(),
+        reason,
+        reminder,
+        missing_or_empty_deliverables,
+        dirty_office_servers,
+    }
+}
+
+fn collect_dirty_office_handle_pairs(
+    tracker: &craft_session::CraftSessionTracker,
+) -> Vec<(String, Option<PathBuf>)> {
+    tracker
+        .open_handles()
+        .iter()
+        .filter(|h| h.dirty)
+        .map(|h| (h.server.clone(), h.backing_path.clone()))
+        .collect()
+}
+
+fn collect_dirty_handle_labels(tracker: &craft_session::CraftSessionTracker) -> Vec<String> {
+    tracker
+        .open_handles()
+        .iter()
+        .filter(|h| h.dirty)
+        .map(|h| match h.backing_path.as_ref() {
+            Some(p) => format!("{} doc: {} ({})", h.server, h.handle, p.display()),
+            None => format!("{} doc: {}", h.server, h.handle),
+        })
+        .collect()
+}
+
+fn persist_externalized_state_artifact(
+    scratch_dir: &Path,
+    job_id: &str,
+    workspace: &Path,
+    promised_files: &[String],
+    tracker: &craft_session::CraftSessionTracker,
+    storage: &Storage,
+) {
+    let snapshot_paths: Vec<String> = storage
+        .list_snapshots(job_id)
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.file_path)
+        .collect();
+    let dirty_labels = collect_dirty_handle_labels(tracker);
+    let existing = handoff::ExternalizedStateArtifact::load_from_scratch(scratch_dir, job_id);
+    let artifact = handoff::build_externalized_state_artifact(
+        Some(workspace),
+        &snapshot_paths,
+        promised_files,
+        &dirty_labels,
+        &[],
+        existing.as_ref(),
+    );
+    if !artifact.is_empty() {
+        let _ = artifact.save_to_scratch(scratch_dir, job_id);
+    }
 }
 
 pub fn refresh_relevant_subtools_block(system_content: &mut String, formatted_block: &str) {
@@ -9986,5 +10364,125 @@ mod tests {
             "Worker `writer` completed without producing expected output artifact",
         ));
         assert!(!is_provider_unavailable_error(&local_err));
+    }
+
+    #[test]
+    fn frozen_static_to_dynamic_prompt_layout_keeps_prefix_invariant() {
+        let mut sys = "Core system prompt.\n".to_string();
+        refresh_knowledge_block(&mut sys, "[Citation: kb1]\nEarly knowledge fact.");
+        let dynamic_tail = extract_system_dynamic_tail(&mut sys);
+        refresh_active_tools_block_compact(&mut sys, &[], &[], &[], &[], &["word".into()]);
+        refresh_cached_mcp_capabilities_block(&mut sys, "### word\n- `word__save_document`");
+        refresh_active_skills_block(&mut sys, &[]);
+        refresh_user_rules_block(
+            &mut sys,
+            &[AgentRule {
+                id: "r1".into(),
+                name: "Grounding".into(),
+                scope: "general".into(),
+                content: "Always save early.".into(),
+                enabled: true,
+            }],
+            &["word".into()],
+        );
+        reattach_system_dynamic_tail(&mut sys, &dynamic_tail);
+
+        let idx_core = sys.find("Core system prompt.").unwrap();
+        let idx_tools = sys.find("<active_tools>").unwrap();
+        let idx_caps = sys.find("<cached_mcp_capabilities>").unwrap();
+        let idx_rules = sys.find("<user_rules>").unwrap();
+        let idx_kb = sys.find("<knowledge>").unwrap();
+        assert!(idx_core < idx_tools && idx_tools < idx_caps && idx_caps < idx_rules && idx_rules < idx_kb);
+
+        let h1 = static_prompt_prefix_hash(&sys);
+        refresh_knowledge_block(&mut sys, "[Citation: kb2]\nCompletely different dynamic knowledge.");
+        refresh_externalized_state_block(&mut sys, "Saved Files:\n- draft.docx (512 bytes)");
+        let h2 = static_prompt_prefix_hash(&sys);
+        assert_eq!(h1, h2);
+        assert!(!extract_static_prompt_prefix(&sys).contains("<knowledge>"));
+        assert!(!extract_static_prompt_prefix(&sys).contains("<externalized_state>"));
+    }
+
+    #[test]
+    fn save_early_checkpoint_triggers_on_warning_band_and_step_budget_for_office_flows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // Clean / early in turn -> no trigger
+        let none_dec = evaluate_save_early_checkpoint(
+            ws,
+            &[("word".into(), None)],
+            &["report.docx".into()],
+            2_000,
+            10_000,
+            0.72,
+            2,
+            20,
+        );
+        assert!(!none_dec.should_trigger);
+
+        // Pre-compaction warning band (~58% of 10k) with dirty grid handle -> trigger + flush
+        let warn_dec = evaluate_save_early_checkpoint(
+            ws,
+            &[("grid".into(), None)],
+            &["model.xlsx".into()],
+            5_900,
+            10_000,
+            0.72,
+            2,
+            20,
+        );
+        assert!(warn_dec.should_trigger);
+        assert!(warn_dec.should_flush_dirty_handles);
+        assert_eq!(warn_dec.reason, "pre_compaction_warning");
+        assert!(warn_dec.reminder.contains("grid__save_workbook"));
+        assert!(warn_dec.reminder.contains("model.xlsx"));
+
+        // Step budget near cap (turn_steps >= max_steps/2) with 0-byte promised deck.pptx
+        let deck_path = ws.join("slides.pptx");
+        std::fs::write(&deck_path, b"").unwrap();
+        let step_dec = evaluate_save_early_checkpoint(
+            ws,
+            &[],
+            &["slides.pptx".into()],
+            1_000,
+            10_000,
+            0.72,
+            10,
+            20,
+        );
+        assert!(step_dec.should_trigger);
+        assert!(!step_dec.should_flush_dirty_handles);
+        assert_eq!(step_dec.reason, "step_budget_warning");
+        assert!(step_dec.reminder.contains("slides.pptx"));
+
+        // Remaining steps <= 5 with dirty word handle
+        let rem_dec = evaluate_save_early_checkpoint(
+            ws,
+            &[("word".into(), Some(ws.join("draft.docx")))],
+            &[],
+            1_000,
+            10_000,
+            0.72,
+            6,
+            10,
+        );
+        assert!(rem_dec.should_trigger);
+        assert!(rem_dec.should_flush_dirty_handles);
+        assert!(rem_dec.reminder.contains("word__save_document"));
+
+        // Non-empty saved deliverable and no dirty handles -> no trigger even near cap
+        std::fs::write(&deck_path, b"pptx-bytes").unwrap();
+        let ok_dec = evaluate_save_early_checkpoint(
+            ws,
+            &[],
+            &["slides.pptx".into()],
+            6_000,
+            10_000,
+            0.72,
+            19,
+            20,
+        );
+        assert!(!ok_dec.should_trigger);
     }
 }

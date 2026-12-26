@@ -45,13 +45,15 @@ pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
 pub const DEFAULT_CIRCUIT_COOLDOWN_SECS: u64 = 90;
 const MAX_TRACKED_JOB_SERVED_ROUTES: usize = 64;
 
+pub const RUNTIME_MODEL_IDENTITY_MARKER: &str = "[Runtime Model Identity]";
+
 fn append_runtime_model_identity(
     req: &mut ChatRequest,
     effective_provider: &str,
     effective_model: &str,
 ) {
     let note = format!(
-        "[Runtime Model Identity] You are executing on provider \"{effective_provider}\" using model \"{effective_model}\". If asked what model or provider you are, report this exact runtime identity. Do not claim to be any other model or provider."
+        "{RUNTIME_MODEL_IDENTITY_MARKER} You are executing on provider \"{effective_provider}\" using model \"{effective_model}\". If asked what model or provider you are, report this exact runtime identity. Do not claim to be any other model or provider."
     );
     if let Some(sys_msg) = req
         .messages
@@ -59,6 +61,18 @@ fn append_runtime_model_identity(
         .rev()
         .find(|m| m.role == MessageRole::System)
     {
+        // Keep the static prefix strictly untouched: if a trailing runtime identity
+        // block already exists (e.g. caller re-dispatched a request), replace only that tail.
+        if let Some(pos) = sys_msg.content.rfind(RUNTIME_MODEL_IDENTITY_MARKER) {
+            let cut = if pos >= 2 && sys_msg.content[..pos].ends_with("\n\n") {
+                pos - 2
+            } else if pos >= 1 && sys_msg.content[..pos].ends_with('\n') {
+                pos - 1
+            } else {
+                pos
+            };
+            sys_msg.content.truncate(cut);
+        }
         if !sys_msg.content.trim().is_empty() {
             sys_msg.content.push_str("\n\n");
         }
@@ -3475,5 +3489,36 @@ mod tests {
         let parsed: ServedRouteInfo = serde_json::from_str(legacy_json).expect("legacy json");
         assert_eq!(parsed.requested_route, "");
         assert_eq!(parsed.effective_provider, "");
+    }
+
+    #[test]
+    fn append_runtime_model_identity_preserves_static_prefix_and_is_idempotent() {
+        let static_prefix = "Core system prompt.\n<active_tools>\n- `word__save_document`\n</active_tools>\n<user_rules>\nStay grounded.\n</user_rules>";
+        let dynamic_tail = "\n<knowledge>\nCitation A\n</knowledge>";
+        let mut req = ChatRequest {
+            messages: vec![
+                Message::system(format!("{static_prefix}{dynamic_tail}")),
+                Message::user("hello"),
+            ],
+            tools: vec![],
+        };
+
+        append_runtime_model_identity(&mut req, "web/gemini-default", "gemini-2.5-pro");
+        let after_first = req.messages[0].content.clone();
+        assert!(after_first.starts_with(&format!("{static_prefix}{dynamic_tail}")));
+        assert_eq!(
+            after_first.matches(RUNTIME_MODEL_IDENTITY_MARKER).count(),
+            1
+        );
+
+        append_runtime_model_identity(&mut req, "ollama-fallback", "gpt-oss:120b");
+        let after_second = req.messages[0].content.clone();
+        assert!(after_second.starts_with(&format!("{static_prefix}{dynamic_tail}")));
+        assert_eq!(
+            after_second.matches(RUNTIME_MODEL_IDENTITY_MARKER).count(),
+            1
+        );
+        assert!(after_second.contains("ollama-fallback"));
+        assert!(!after_second.contains("web/gemini-default"));
     }
 }
