@@ -549,8 +549,25 @@ pub fn latest_served_route_for_job(
     if key_plain != key
         && let Ok(guard) = gateway_cache().read()
         && let Some(gw) = guard.get(&key_plain)
+        && let Some(info) = gw.last_served_route_for_job(job_id)
     {
-        return gw.last_served_route_for_job(job_id);
+        return Some(info);
+    }
+    // If the job ran on a route-overridden gateway instance not matching the default fingerprint,
+    // search cached gateways strictly by `job_id` (no cross-job contamination).
+    if let Ok(guard) = gateway_cache().read() {
+        let mut best: Option<ServedRouteInfo> = None;
+        for gw in guard.values() {
+            if let Some(info) = gw.last_served_route_for_job(job_id) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|cur| info.timestamp >= cur.timestamp);
+                if replace {
+                    best = Some(info);
+                }
+            }
+        }
+        return best;
     }
     None
 }

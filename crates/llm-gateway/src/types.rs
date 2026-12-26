@@ -304,6 +304,10 @@ pub struct ServedRouteInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     pub route_id: String,
+    #[serde(default)]
+    pub requested_route: String,
+    #[serde(default)]
+    pub effective_provider: String,
     pub provider_kind: ProviderKind,
     pub model: String,
     pub fallback_used: bool,
@@ -328,6 +332,10 @@ pub struct GatewayChatResponse {
     pub provider_id: String,
     pub provider_kind: ProviderKind,
     pub model: String,
+    pub effective_provider: String,
+    pub effective_model: String,
+    pub requested_route: String,
+    pub fallback_reason: Option<String>,
     pub finish_reason: Option<String>,
     pub cost_usd: f64,
     pub cost_label: Option<String>,

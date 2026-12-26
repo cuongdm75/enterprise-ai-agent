@@ -268,6 +268,34 @@ interface ChatDisplayMessage {
   role: "user" | "assistant";
   content: string;
   toolName: string | null;
+  effectiveProvider?: string | null;
+  effectiveModel?: string | null;
+  requestedRoute?: string | null;
+  fallbackReason?: string | null;
+}
+
+function formatMessageFallbackBadge(m: ChatDisplayMessage): {
+  label: string;
+  title: string;
+} | null {
+  if (m.role !== "assistant") return null;
+  const effProvider = m.effectiveProvider ?? null;
+  const effModel = m.effectiveModel ?? null;
+  const reqRoute = m.requestedRoute ?? null;
+  const reason = m.fallbackReason ?? null;
+  const isFallback = Boolean(
+    reason ||
+      (reqRoute &&
+        effProvider &&
+        reqRoute.toLowerCase() !== effProvider.toLowerCase()),
+  );
+  if (!isFallback) return null;
+  const target = effModel || effProvider || "fallback";
+  const source = reqRoute || "primary";
+  return {
+    label: `Fallback: ${source} → ${target}`,
+    title: reason || `Đã chuyển dự phòng từ ${source} sang ${target}`,
+  };
 }
 
 const ChatMessagesList = memo(function ChatMessagesList({
@@ -283,19 +311,27 @@ const ChatMessagesList = memo(function ChatMessagesList({
   onCancelSwarm: (swarmId: string) => void;
   swarmCancelling: boolean;
 }) {
-  if (!activeSwarmDetail) {
+  const renderBubble = (m: ChatDisplayMessage) => {
+    const fb = formatMessageFallbackBadge(m);
     return (
-      <>
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
-          >
-            {m.content}
+      <div
+        key={m.id}
+        className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
+      >
+        {fb && (
+          <div style={{ marginBottom: 6 }}>
+            <span className="model-fallback-badge" title={fb.title}>
+              ⚠ {fb.label}
+            </span>
           </div>
-        ))}
-      </>
+        )}
+        {m.content}
+      </div>
     );
+  };
+
+  if (!activeSwarmDetail) {
+    return <>{messages.map(renderBubble)}</>;
   }
 
   const swarmPromptNorm = normalizeMessageForDedupe(activeSwarmDetail.run.userPrompt);
@@ -333,14 +369,7 @@ const ChatMessagesList = memo(function ChatMessagesList({
     return (
       <>
         {swarmPanel}
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
-          >
-            {m.content}
-          </div>
-        ))}
+        {messages.map(renderBubble)}
       </>
     );
   }
@@ -348,14 +377,7 @@ const ChatMessagesList = memo(function ChatMessagesList({
   return (
     <>
       {messages.flatMap((m, idx) => {
-        const bubble = (
-          <div
-            key={m.id}
-            className={`msg-bubble ${m.role === "user" ? "user" : "assistant"}`}
-          >
-            {m.content}
-          </div>
-        );
+        const bubble = renderBubble(m);
         return idx === anchorUserIdx ? [bubble, swarmPanel] : [bubble];
       })}
     </>
@@ -860,6 +882,11 @@ export default function CopilotChat({
           provider: payload.provider,
           model: payload.model,
           routeId: payload.routeId,
+          effectiveProvider: payload.effectiveProvider,
+          effectiveModel: payload.effectiveModel,
+          requestedRoute: payload.requestedRoute,
+          fallbackUsed: payload.fallbackUsed,
+          fallbackReason: payload.fallbackReason,
           timestamp: payload.timestamp,
         });
       }
@@ -1025,6 +1052,7 @@ export default function CopilotChat({
         }
         case "routeFallback": {
           setRouteFallbackAlert({
+            jobId: payload.jobId,
             fromRouteId: payload.fromRouteId,
             fromModel: payload.fromModel,
             toRouteId: payload.toRouteId,
@@ -1248,12 +1276,7 @@ export default function CopilotChat({
     }
 
     const logs: ChatLogEntry[] = sessionHistory?.chatLogs ?? [];
-    let items: Array<{
-      id: string;
-      role: "user" | "assistant";
-      content: string;
-      toolName: string | null;
-    }>;
+    let items: ChatDisplayMessage[];
 
     if (logs.length > 0) {
       // Strictly sort by monotonic auto-increment id so older messages always stay on top
@@ -1272,6 +1295,10 @@ export default function CopilotChat({
           role: l.role as "user" | "assistant",
           content: l.content,
           toolName: l.tool_name,
+          effectiveProvider: l.effective_provider ?? null,
+          effectiveModel: l.effective_model ?? null,
+          requestedRoute: l.requested_route ?? null,
+          fallbackReason: l.fallback_reason ?? null,
         }));
 
       // If the user just sent a follow-up message, messages_json already has it before
@@ -2425,6 +2452,43 @@ export default function CopilotChat({
                 <span className={`badge ${isWaitingApproval ? "warn" : "primary"}`}>
                   {detail.job.status}
                 </span>
+                {(() => {
+                  const lastAssistant = [...chatLogMessages]
+                    .reverse()
+                    .find((m) => m.role === "assistant");
+                  const fbFromMsg = lastAssistant
+                    ? formatMessageFallbackBadge(lastAssistant)
+                    : null;
+                  const fbFromAlert =
+                    routeFallbackAlert &&
+                    (!routeFallbackAlert.jobId || routeFallbackAlert.jobId === detail.job.id)
+                      ? {
+                          label: `Fallback: ${routeFallbackAlert.fromRouteId || routeFallbackAlert.fromModel} → ${routeFallbackAlert.toModel}`,
+                          title: routeFallbackAlert.reason,
+                        }
+                      : null;
+                  const fbFromToken =
+                    lastTokenEvent &&
+                    (lastTokenEvent.fallbackUsed ||
+                      Boolean(lastTokenEvent.fallbackReason) ||
+                      (lastTokenEvent.requestedRoute &&
+                        (lastTokenEvent.effectiveProvider || lastTokenEvent.provider) &&
+                        lastTokenEvent.requestedRoute.toLowerCase() !==
+                          (lastTokenEvent.effectiveProvider || lastTokenEvent.provider).toLowerCase()))
+                      ? {
+                          label: `Fallback: ${lastTokenEvent.requestedRoute || "primary"} → ${lastTokenEvent.effectiveModel || lastTokenEvent.model}`,
+                          title:
+                            lastTokenEvent.fallbackReason ||
+                            `Đã chuyển dự phòng sang ${lastTokenEvent.effectiveModel || lastTokenEvent.model}`,
+                        }
+                      : null;
+                  const activeFb = fbFromAlert || fbFromToken || fbFromMsg;
+                  return activeFb ? (
+                    <span className="model-fallback-badge" title={activeFb.title}>
+                      ⚠ {activeFb.label}
+                    </span>
+                  ) : null;
+                })()}
                 <span
                   className="token-pill"
                   title={`Input: ${detailTotalIn.toLocaleString()} / Output: ${detailTotalOut.toLocaleString()} • Nén ngữ cảnh: ${detail.compactionCount} lần`}

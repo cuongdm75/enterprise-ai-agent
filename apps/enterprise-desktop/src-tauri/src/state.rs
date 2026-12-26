@@ -186,6 +186,16 @@ pub enum AgentStreamEvent {
         provider: String,
         model: String,
         route_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_route: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_used: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
         timestamp: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -465,5 +475,33 @@ mod tests {
         assert_eq!(v_sub["status"], "running");
         assert_eq!(v_sub["model"], "web/gemini-default");
         assert_eq!(v_sub["deps"][0], "planner");
+    }
+
+    #[test]
+    fn agent_stream_event_token_usage_serializes_model_attribution_camel_case() {
+        let ev = AgentStreamEvent::TokenUsage {
+            job_id: "job-attr".to_string(),
+            agent_key: None,
+            token_in: 120,
+            token_out: 45,
+            total_tokens: 165,
+            cost_usd: 0.01,
+            provider: "ollama-fallback".to_string(),
+            model: "gpt-oss:120b".to_string(),
+            route_id: Some("ollama-fallback".to_string()),
+            effective_provider: Some("ollama-fallback".to_string()),
+            effective_model: Some("gpt-oss:120b".to_string()),
+            requested_route: Some("openai-primary".to_string()),
+            fallback_used: Some(true),
+            fallback_reason: Some("429 rate limited".to_string()),
+            timestamp: "2026-12-26T00:00:00Z".to_string(),
+        };
+        let v = serde_json::to_value(&ev).expect("serialize");
+        assert_eq!(v["kind"], "tokenUsage");
+        assert_eq!(v["effectiveProvider"], "ollama-fallback");
+        assert_eq!(v["effectiveModel"], "gpt-oss:120b");
+        assert_eq!(v["requestedRoute"], "openai-primary");
+        assert_eq!(v["fallbackUsed"], true);
+        assert_eq!(v["fallbackReason"], "429 rate limited");
     }
 }

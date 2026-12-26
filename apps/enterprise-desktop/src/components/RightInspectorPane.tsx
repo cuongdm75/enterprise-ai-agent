@@ -33,6 +33,11 @@ export interface LiveTokenSnapshot {
   provider: string;
   model: string;
   routeId?: string | null;
+  effectiveProvider?: string | null;
+  effectiveModel?: string | null;
+  requestedRoute?: string | null;
+  fallbackUsed?: boolean | null;
+  fallbackReason?: string | null;
   timestamp: string;
 }
 
@@ -952,16 +957,54 @@ function RightInspectorPane({
             onSelectRoute={(routeId, model) => void handleSwitchRoute(routeId, model)}
             onRequestWebLogin={handleRequestWebLogin}
           />
-          {gateway && (
-            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
-              Model: <code>{lastTokenEvent?.model || gateway.activeModel}</code>
-              {isWebRouteOrModel(lastTokenEvent?.model || gateway.activeModel) && (
-                <span className="web-cost-badge compact" style={{ marginLeft: 6 }}>
-                  Gói Web • $0
-                </span>
-              )}
-            </div>
-          )}
+          {gateway && (() => {
+            const effModel =
+              lastTokenEvent?.effectiveModel ||
+              lastTokenEvent?.model ||
+              gateway.effectiveModel ||
+              gateway.activeModel;
+            const reqRoute = lastTokenEvent?.requestedRoute ?? gateway.requestedRoute ?? null;
+            const effProvider =
+              lastTokenEvent?.effectiveProvider ??
+              lastTokenEvent?.provider ??
+              gateway.effectiveProvider ??
+              gateway.activeProvider;
+            const fbReason = lastTokenEvent?.fallbackReason ?? gateway.fallbackReason ?? null;
+            const didFallback = Boolean(
+              lastTokenEvent?.fallbackUsed ??
+                gateway.fallbackUsed ??
+                (fbReason ||
+                  (reqRoute &&
+                    effProvider &&
+                    reqRoute.toLowerCase() !== effProvider.toLowerCase())),
+            );
+            return (
+              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+                Model: <code>{effModel}</code>
+                {isWebRouteOrModel(effModel) && (
+                  <span className="web-cost-badge compact" style={{ marginLeft: 6 }}>
+                    Gói Web • $0
+                  </span>
+                )}
+                {didFallback && (
+                  <div
+                    className="model-fallback-badge"
+                    title={fbReason || `Đã chuyển dự phòng từ ${reqRoute || "primary"} sang ${effModel}`}
+                    style={{ marginTop: 4 }}
+                  >
+                    <span>
+                      Fallback: {reqRoute || "primary"} → {effModel}
+                    </span>
+                  </div>
+                )}
+                {didFallback && fbReason && (
+                  <div className="model-fallback-reason" title={fbReason}>
+                    {fbReason}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="inspector-fallback-chain">
@@ -1041,9 +1084,28 @@ function RightInspectorPane({
 
         {lastTokenEvent && (
           <div className="inspector-last-usage">
-            Last turn: <code>{lastTokenEvent.provider}</code> /{" "}
-            <code>{lastTokenEvent.model}</code> • {formatTokens(lastTokenEvent.totalTokens)} tok
+            Last turn: <code>{lastTokenEvent.effectiveProvider || lastTokenEvent.provider}</code> /{" "}
+            <code>{lastTokenEvent.effectiveModel || lastTokenEvent.model}</code> •{" "}
+            {formatTokens(lastTokenEvent.totalTokens)} tok
             {lastTokenEvent.costUsd > 0 ? ` (${formatCostUsd(lastTokenEvent.costUsd)})` : ""}
+            {(lastTokenEvent.fallbackUsed ||
+              Boolean(lastTokenEvent.fallbackReason) ||
+              (lastTokenEvent.requestedRoute &&
+                (lastTokenEvent.effectiveProvider || lastTokenEvent.provider) &&
+                lastTokenEvent.requestedRoute.toLowerCase() !==
+                  (lastTokenEvent.effectiveProvider || lastTokenEvent.provider).toLowerCase())) && (
+              <div
+                className="model-fallback-badge"
+                title={
+                  lastTokenEvent.fallbackReason ||
+                  `Fallback từ ${lastTokenEvent.requestedRoute || "primary"} sang ${lastTokenEvent.effectiveModel || lastTokenEvent.model}`
+                }
+                style={{ marginTop: 4 }}
+              >
+                Fallback: {lastTokenEvent.requestedRoute || "primary"} →{" "}
+                {lastTokenEvent.effectiveModel || lastTokenEvent.model}
+              </div>
+            )}
           </div>
         )}
       </section>

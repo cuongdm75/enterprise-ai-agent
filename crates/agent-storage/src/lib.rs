@@ -8,7 +8,7 @@ pub mod task_checkpoints;
 pub mod tool_embeddings;
 pub mod web_provider_accounts;
 
-pub use chat_logs::{ChatLogEntry, ChatSession, NewChatLogEntry, NewChatSession};
+pub use chat_logs::{ChatLogEntry, ChatSession, ModelAttribution, NewChatLogEntry, NewChatSession};
 pub use installed_apps::{
     CommandIndexEntry, DisabledAppToolsCount, InstalledApp, InstalledAppStatus, McpToolEntry,
     NewRoutingTelemetry, RoutingTelemetryAggregate, RoutingTelemetryEntry,
@@ -335,7 +335,11 @@ impl Storage {
                 result_ref TEXT,
                 status TEXT NOT NULL,
                 latency_ms INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                effective_provider TEXT,
+                effective_model TEXT,
+                requested_route TEXT,
+                fallback_reason TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_job_steps_job ON job_steps(job_id, step_no);
 
@@ -484,7 +488,11 @@ impl Storage {
                 tool_result_summary TEXT,
                 is_error INTEGER NOT NULL DEFAULT 0,
                 latency_ms INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                effective_provider TEXT,
+                effective_model TEXT,
+                requested_route TEXT,
+                fallback_reason TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_chat_logs_session ON chat_logs(session_id, turn_no, id);
 
@@ -657,6 +665,26 @@ impl Storage {
                 "ALTER TABLE web_provider_accounts ADD COLUMN last_account_url TEXT",
                 [],
             )?;
+        }
+
+        // Migrate legacy `job_steps` and `chat_logs` tables if model attribution columns are missing.
+        for tbl in ["job_steps", "chat_logs"] {
+            let mut col_stmt = conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+            let cols: HashSet<String> = col_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(col_stmt);
+            for col in [
+                "effective_provider",
+                "effective_model",
+                "requested_route",
+                "fallback_reason",
+            ] {
+                if !cols.contains(col) {
+                    conn.execute(&format!("ALTER TABLE {tbl} ADD COLUMN {col} TEXT"), [])?;
+                }
+            }
         }
 
         // Backfill `chat_sessions` for any legacy `chat_logs` rows imported from `state.db`.
@@ -989,12 +1017,21 @@ impl Storage {
     }
 
     pub fn insert_step(&self, step: &Step) -> Result<()> {
+        self.insert_step_with_attribution(step, None)
+    }
+
+    pub fn insert_step_with_attribution(
+        &self,
+        step: &Step,
+        attribution: Option<&ModelAttribution>,
+    ) -> Result<()> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare_cached(
             r#"
             INSERT INTO job_steps (
-                id, job_id, step_no, phase, tool_name, args_json, result_ref, status, latency_ms, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                id, job_id, step_no, phase, tool_name, args_json, result_ref, status, latency_ms, created_at,
+                effective_provider, effective_model, requested_route, fallback_reason
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             "#,
         )?;
         stmt.execute(params![
@@ -1008,8 +1045,70 @@ impl Storage {
             step.status,
             step.latency_ms,
             step.created_at.to_rfc3339(),
+            attribution.and_then(|a| a.effective_provider.as_deref()),
+            attribution.and_then(|a| a.effective_model.as_deref()),
+            attribution.and_then(|a| a.requested_route.as_deref()),
+            attribution.and_then(|a| a.fallback_reason.as_deref()),
         ])?;
         Ok(())
+    }
+
+    pub fn list_step_attributions(&self, job_id: &str) -> Result<Vec<(String, ModelAttribution)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT id, effective_provider, effective_model, requested_route, fallback_reason
+            FROM job_steps
+            WHERE job_id = ?1
+            ORDER BY step_no ASC, rowid ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                ModelAttribution {
+                    effective_provider: r.get(1)?,
+                    effective_model: r.get(2)?,
+                    requested_route: r.get(3)?,
+                    fallback_reason: r.get(4)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn backfill_job_steps_attribution(
+        &self,
+        job_id: &str,
+        attribution: &ModelAttribution,
+    ) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            r#"
+            UPDATE job_steps
+            SET effective_provider = ?2,
+                effective_model = ?3,
+                requested_route = ?4,
+                fallback_reason = ?5
+            WHERE job_id = ?1
+              AND effective_provider IS NULL
+              AND effective_model IS NULL
+              AND requested_route IS NULL
+              AND fallback_reason IS NULL
+            "#,
+            params![
+                job_id,
+                attribution.effective_provider,
+                attribution.effective_model,
+                attribution.requested_route,
+                attribution.fallback_reason,
+            ],
+        )?;
+        Ok(affected)
     }
 
     pub fn list_steps(&self, job_id: &str) -> Result<Vec<Step>> {
@@ -2523,5 +2622,206 @@ mod tests {
         // 4. Subsequent migration call is a no-op (idempotent).
         let report = Storage::migrate_legacy_state_db(&legacy_path, &system_path).unwrap();
         assert!(!report.migrated);
+    }
+
+    #[test]
+    fn model_attribution_legacy_migration_roundtrip_and_no_new_tool_objects() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("attr_legacy.db");
+        let snaps_dir = tmp.path().join("snaps");
+
+        // Create legacy job_steps and chat_logs WITHOUT model attribution columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    flow_id TEXT,
+                    workspace TEXT NOT NULL,
+                    input_path TEXT,
+                    status TEXT NOT NULL,
+                    tainted INTEGER NOT NULL DEFAULT 0,
+                    messages_json TEXT NOT NULL,
+                    active_servers_json TEXT NOT NULL,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    verify_attempts INTEGER NOT NULL DEFAULT 0,
+                    token_in INTEGER NOT NULL DEFAULT 0,
+                    token_out INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO jobs VALUES (
+                    'j-legacy', 'Legacy', 'chat', NULL, '.', NULL, 'completed', 0, '[]', '[]',
+                    1, 0, 0, 0, 0.0, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                );
+                CREATE TABLE job_steps (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    step_no INTEGER NOT NULL,
+                    phase TEXT NOT NULL,
+                    tool_name TEXT,
+                    args_json TEXT,
+                    result_ref TEXT,
+                    status TEXT NOT NULL,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO job_steps VALUES (
+                    's-old', 'j-legacy', 1, 'execute', 'file__read', '{}', 'ok', 'ok', 10, '2026-01-01T00:00:00Z'
+                );
+                CREATE TABLE chat_sessions (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+                    workspace_id TEXT,
+                    title TEXT NOT NULL,
+                    model_route TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO chat_sessions VALUES (
+                    'j-legacy', 'j-legacy', NULL, 'Legacy', NULL, 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                );
+                CREATE TABLE chat_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                    turn_no INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tool_name TEXT,
+                    tool_args_json TEXT,
+                    tool_result_summary TEXT,
+                    is_error INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO chat_logs (
+                    session_id, turn_no, role, content, is_error, latency_ms, created_at
+                ) VALUES (
+                    'j-legacy', 1, 'assistant', 'legacy reply', 0, 5, '2026-01-01T00:00:00Z'
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let storage = Storage::open(&db_path, &snaps_dir).unwrap();
+        // Re-opening must be idempotent.
+        drop(storage);
+        let storage = Storage::open(&db_path, &snaps_dir).unwrap();
+
+        let existing_logs = storage.list_chat_logs("j-legacy").unwrap();
+        assert_eq!(existing_logs.len(), 1);
+        assert_eq!(existing_logs[0].effective_provider, None);
+        assert_eq!(existing_logs[0].effective_model, None);
+        assert_eq!(existing_logs[0].requested_route, None);
+        assert_eq!(existing_logs[0].fallback_reason, None);
+
+        let fb_attr = ModelAttribution {
+            effective_provider: Some("ollama-fallback".to_string()),
+            effective_model: Some("gpt-oss:120b".to_string()),
+            requested_route: Some("web/gemini-default".to_string()),
+            fallback_reason: Some("timeout after 30s".to_string()),
+        };
+
+        // Insert a new step with explicit attribution and verify backfill does not overwrite it.
+        let primary_attr = ModelAttribution {
+            effective_provider: Some("web/gemini-default".to_string()),
+            effective_model: Some("gemini-2.5-pro".to_string()),
+            requested_route: Some("web/gemini-default".to_string()),
+            fallback_reason: None,
+        };
+        let s_new = Step {
+            id: "s-new".to_string(),
+            job_id: "j-legacy".to_string(),
+            step_no: 2,
+            phase: "execute".to_string(),
+            tool_name: None,
+            args_json: None,
+            result_ref: Some("done".to_string()),
+            status: "ok".to_string(),
+            latency_ms: 25,
+            created_at: Utc::now(),
+        };
+        storage
+            .insert_step_with_attribution(&s_new, Some(&primary_attr))
+            .unwrap();
+
+        let backfilled_steps = storage
+            .backfill_job_steps_attribution("j-legacy", &fb_attr)
+            .unwrap();
+        assert_eq!(backfilled_steps, 1);
+        let step_attrs = storage.list_step_attributions("j-legacy").unwrap();
+        assert_eq!(step_attrs.len(), 2);
+        assert_eq!(step_attrs[0].0, "s-old");
+        assert_eq!(step_attrs[0].1, fb_attr);
+        assert_eq!(step_attrs[1].0, "s-new");
+        assert_eq!(step_attrs[1].1, primary_attr);
+
+        // Chat log roundtrip with builder + backfill.
+        let backfilled_logs = storage
+            .backfill_chat_logs_attribution("j-legacy", &fb_attr)
+            .unwrap();
+        assert_eq!(backfilled_logs, 1);
+
+        let inserted = storage
+            .append_chat_log(
+                &NewChatLogEntry::message("j-legacy", 2, "assistant", "primary reply")
+                    .with_model_attribution(primary_attr.clone()),
+            )
+            .unwrap();
+        assert_eq!(inserted.effective_model.as_deref(), Some("gemini-2.5-pro"));
+        let all_logs = storage.list_chat_logs("j-legacy").unwrap();
+        assert_eq!(all_logs.len(), 2);
+        assert_eq!(
+            all_logs[0].effective_provider.as_deref(),
+            Some("ollama-fallback")
+        );
+        assert_eq!(all_logs[0].effective_model.as_deref(), Some("gpt-oss:120b"));
+        assert_eq!(
+            all_logs[0].requested_route.as_deref(),
+            Some("web/gemini-default")
+        );
+        assert_eq!(
+            all_logs[0].fallback_reason.as_deref(),
+            Some("timeout after 30s")
+        );
+        assert_eq!(
+            all_logs[1].effective_provider.as_deref(),
+            Some("web/gemini-default")
+        );
+        assert_eq!(all_logs[1].fallback_reason, None);
+
+        // Verify zero newly introduced "tool" tables or indexes in sqlite_master.
+        // (Only pre-existing legacy tables `mcp_tools` and `tool_embeddings` may exist.)
+        storage
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND lower(name) LIKE '%tool%' ORDER BY name",
+                )?;
+                let found: Vec<(String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                for (_kind, name) in &found {
+                    let allowed_preexisting = name == "mcp_tools"
+                        || name == "tool_embeddings"
+                        || name.starts_with("idx_mcp_tools_")
+                        || name.starts_with("idx_tool_embeddings_")
+                        || name.starts_with("sqlite_autoindex_mcp_tools_")
+                        || name.starts_with("sqlite_autoindex_tool_embeddings_");
+                    assert!(
+                        allowed_preexisting,
+                        "unexpected sqlite object containing 'tool': {name}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

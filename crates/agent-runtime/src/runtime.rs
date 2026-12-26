@@ -34,7 +34,10 @@ use agent_mcp::{
     McpToolInfo,
 };
 use agent_mcp::auth::SecretResolver;
-use agent_storage::{RoutingProposal, RoutingProposalStatus, Storage, normalize_absolute_path, secrets};
+use agent_storage::{
+    ModelAttribution, RoutingProposal, RoutingProposalStatus, Storage, normalize_absolute_path,
+    secrets,
+};
 use agent_types::{
     AgentRule, AgentTokenUsage, AppConfig, Approval, DataPaths, FlowDefinition, FlowGraph, Job,
     JobStatus, McpAuthKind, McpServerConfig, McpTransportKind, Message, MessageRole, OAuthConfig,
@@ -668,6 +671,75 @@ impl AgentRuntime {
             wt.as_ref(),
             Some(&self.fallback_callback),
         )
+    }
+
+    pub fn model_attribution_from_served_route(
+        info: &llm_gateway::ServedRouteInfo,
+    ) -> ModelAttribution {
+        let effective_provider = if !info.effective_provider.trim().is_empty() {
+            info.effective_provider.clone()
+        } else {
+            info.route_id.clone()
+        };
+        let requested_route = if !info.requested_route.trim().is_empty() {
+            Some(info.requested_route.clone())
+        } else {
+            None
+        };
+        ModelAttribution {
+            effective_provider: Some(effective_provider),
+            effective_model: Some(info.model.clone()),
+            requested_route,
+            fallback_reason: info.fallback_reason.clone(),
+        }
+    }
+
+    pub fn persist_job_model_attribution(&self, job_id: &str) {
+        let Some(served) = self
+            .last_served_route_for_job(job_id, None)
+            .or_else(|| {
+                self.last_served_route(None)
+                    .filter(|info| info.job_id.is_none() || info.job_id.as_deref() == Some(job_id))
+            })
+        else {
+            return;
+        };
+        let attribution = Self::model_attribution_from_served_route(&served);
+        self.apply_model_attribution_to_job(job_id, &attribution);
+    }
+
+    pub fn apply_model_attribution_to_job(&self, job_id: &str, attribution: &ModelAttribution) {
+        if !attribution.has_any() {
+            return;
+        }
+        if let Err(err) = self
+            .storage
+            .backfill_job_steps_attribution(job_id, attribution)
+        {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %err,
+                "failed to backfill job_steps model attribution"
+            );
+        }
+        let session_id = self
+            .storage
+            .get_chat_session_by_job(job_id)
+            .ok()
+            .flatten()
+            .map(|s| s.id)
+            .unwrap_or_else(|| job_id.to_string());
+        if let Err(err) = self
+            .storage
+            .backfill_chat_logs_attribution(&session_id, attribution)
+        {
+            tracing::warn!(
+                job_id = %job_id,
+                session_id = %session_id,
+                error = %err,
+                "failed to backfill chat_logs model attribution"
+            );
+        }
     }
 
     pub fn reset_web_route_circuit(&self, provider_or_route: &str) -> usize {
@@ -3651,6 +3723,7 @@ impl AgentRuntime {
             .await
         {
             Ok(j) => {
+                self.persist_job_model_attribution(&j.id);
                 if j.source == "swarm"
                     && let Ok(Some(sw)) = self.storage.get_swarm_run_by_job(&j.id)
                 {
@@ -3753,6 +3826,7 @@ impl AgentRuntime {
         .await
         {
             Ok(j) => {
+                self.persist_job_model_attribution(&j.id);
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
             }
@@ -3835,6 +3909,7 @@ impl AgentRuntime {
         .await
         {
             Ok(j) => {
+                self.persist_job_model_attribution(&j.id);
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
             }
@@ -3890,6 +3965,7 @@ impl AgentRuntime {
         .await
         {
             Ok(j) => {
+                self.persist_job_model_attribution(&j.id);
                 if matches!(
                     j.status,
                     JobStatus::Completed
@@ -3971,6 +4047,7 @@ impl AgentRuntime {
         .await
         {
             Ok(j) => {
+                self.persist_job_model_attribution(&j.id);
                 self.evict_provider_if_terminal(&j);
                 Ok(j)
             }
@@ -9454,6 +9531,202 @@ done
                 .expect("lock")
                 .is_none(),
             "background_warmup=false should not spawn startup warmup task"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_turn_persists_model_attribution_in_chat_logs_and_job_steps() {
+        use agent_storage::NewChatLogEntry;
+        use llm_gateway::{
+            GatewayBackend, GatewayError, GatewayRequestOptions, GatewayResult,
+            NormalizedChatResponse, ProviderKind, StreamEventCallback,
+        };
+
+        struct TestBackend {
+            id: &'static str,
+            kind: ProviderKind,
+            model: &'static str,
+            fail: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl GatewayBackend for TestBackend {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn kind(&self) -> ProviderKind {
+                self.kind
+            }
+            fn model_name(&self) -> &str {
+                self.model
+            }
+            async fn chat_normalized(
+                &self,
+                _req: agent_llm::ChatRequest,
+                _opts: &GatewayRequestOptions,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                if self.fail {
+                    return Err(GatewayError::Timeout {
+                        provider: self.id.to_string(),
+                        timeout_secs: 5,
+                    });
+                }
+                Ok(NormalizedChatResponse {
+                    content: "fallback answer".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: llm_gateway::UsageStats {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                    model: self.model.to_string(),
+                })
+            }
+            async fn chat_stream_normalized(
+                &self,
+                req: agent_llm::ChatRequest,
+                opts: &GatewayRequestOptions,
+                _on_event: Option<StreamEventCallback>,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                self.chat_normalized(req, opts).await
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open_with_options(
+            Some(tmp.path().to_path_buf()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .expect("open runtime");
+
+        let now = chrono::Utc::now();
+        let job_id = "job-attr-fallback";
+        let job = Job {
+            id: job_id.to_string(),
+            title: "Attribution fallback test".to_string(),
+            source: "chat".to_string(),
+            flow_id: None,
+            workspace: tmp.path().to_string_lossy().to_string(),
+            input_path: None,
+            status: JobStatus::Completed,
+            tainted: false,
+            messages_json: "[]".to_string(),
+            active_servers_json: "[]".to_string(),
+            step_count: 1,
+            verify_attempts: 0,
+            token_in: 10,
+            token_out: 5,
+            cost_usd: 0.0,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        rt.storage().create_job(&job).expect("create_job");
+        rt.storage()
+            .insert_step(&Step {
+                id: "step-attr-1".to_string(),
+                job_id: job_id.to_string(),
+                step_no: 1,
+                phase: "execute".to_string(),
+                tool_name: None,
+                args_json: None,
+                result_ref: Some("ok".to_string()),
+                status: "ok".to_string(),
+                latency_ms: 40,
+                created_at: now,
+            })
+            .expect("insert_step");
+        rt.storage()
+            .append_chat_log(&NewChatLogEntry::message(
+                job_id,
+                1,
+                "assistant",
+                "fallback answer",
+            ))
+            .expect("append_chat_log");
+
+        let gw = llm_gateway::LlmGateway::builder()
+            .add_backend(
+                Arc::new(TestBackend {
+                    id: "primary-web",
+                    kind: ProviderKind::OpenAiCompatible,
+                    model: "GPT-4 Turbo",
+                    fail: true,
+                }),
+                None,
+            )
+            .add_backend(
+                Arc::new(TestBackend {
+                    id: "ollama-backup",
+                    kind: ProviderKind::Ollama,
+                    model: "gpt-oss:120b",
+                    fail: false,
+                }),
+                None,
+            )
+            .primary_route("primary-web")
+            .fallback_routes(vec!["ollama-backup".to_string()])
+            .build()
+            .expect("build gateway");
+
+        let _resp = llm_gateway::scope_job_id(
+            job_id,
+            gw.chat_gateway(
+                agent_llm::ChatRequest {
+                    messages: vec![Message::user("Who are you?")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            ),
+        )
+        .await
+        .expect("gateway fallback");
+
+        let served = gw
+            .last_served_route_for_job(job_id)
+            .expect("served route for job");
+        let attr = AgentRuntime::model_attribution_from_served_route(&served);
+        rt.apply_model_attribution_to_job(job_id, &attr);
+
+        let logs = rt.storage().list_chat_logs(job_id).expect("list_chat_logs");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].effective_provider.as_deref(), Some("ollama-backup"));
+        assert_eq!(logs[0].effective_model.as_deref(), Some("gpt-oss:120b"));
+        assert_eq!(logs[0].requested_route.as_deref(), Some("primary-web"));
+        assert!(
+            logs[0]
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out")
+        );
+
+        let step_attrs = rt
+            .storage()
+            .list_step_attributions(job_id)
+            .expect("list_step_attributions");
+        assert_eq!(step_attrs.len(), 1);
+        assert_eq!(
+            step_attrs[0].1.effective_provider.as_deref(),
+            Some("ollama-backup")
+        );
+        assert_eq!(
+            step_attrs[0].1.effective_model.as_deref(),
+            Some("gpt-oss:120b")
+        );
+        assert_eq!(
+            step_attrs[0].1.requested_route.as_deref(),
+            Some("primary-web")
+        );
+        assert!(
+            step_attrs[0]
+                .1
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out")
         );
     }
 }
