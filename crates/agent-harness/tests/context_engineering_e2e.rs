@@ -60,7 +60,7 @@ impl LlmProvider for CapturingSequenceLlm {
     {
         if self.append_runtime_identity_each_turn {
             let turn_idx = self.requests.lock().unwrap().len();
-            let (provider, model) = if turn_idx % 2 == 0 {
+            let (provider, model) = if turn_idx.is_multiple_of(2) {
                 ("web/gemini-default", "gemini-2.5-pro")
             } else {
                 ("ollama-fallback", "gpt-oss:120b")

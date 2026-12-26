@@ -6534,7 +6534,7 @@ pub fn refresh_knowledge_block(system_content: &mut String, knowledge: &str) {
     }
     system_content.push_str("\n<knowledge>\n");
     system_content.push_str(trimmed);
-    system_content.push_str("\n</knowledge>");
+    system_content.push_str("\n</knowledge>\n");
 }
 
 /// Inserts or replaces `<externalized_state>...</externalized_state>` strictly in the
@@ -6545,11 +6545,13 @@ pub fn refresh_externalized_state_block(system_content: &mut String, state_summa
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.starts_with("<externalized_state>") {
+    if !system_content.ends_with('\n') {
         system_content.push('\n');
+    }
+    if trimmed.starts_with("<externalized_state>") {
         system_content.push_str(trimmed);
     } else {
-        system_content.push_str("\n<externalized_state>\n");
+        system_content.push_str("<externalized_state>\n");
         system_content.push_str(trimmed);
         system_content.push_str("\n</externalized_state>");
     }
@@ -6563,9 +6565,15 @@ fn remove_xml_block(content: &mut String, open_tag: &str, close_tag: &str) -> Op
         start_idx
     };
     if let Some(rel_end) = content[start_idx..].find(close_tag) {
-        let end_idx = start_idx + rel_end + close_tag.len();
-        let extracted = content[start_idx..end_idx].to_string();
-        content.replace_range(cut_start..end_idx, "");
+        let tag_end = start_idx + rel_end + close_tag.len();
+        let extracted = content[start_idx..tag_end].to_string();
+        let has_trailing_newline = content.as_bytes().get(tag_end) == Some(&b'\n');
+        let cut_end = if has_trailing_newline && (cut_start == 0 || tag_end + 1 == content.len()) {
+            tag_end + 1
+        } else {
+            tag_end
+        };
+        content.replace_range(cut_start..cut_end, "");
         Some(extracted)
     } else {
         let extracted = content[start_idx..].to_string();
@@ -6615,6 +6623,9 @@ pub fn reattach_system_dynamic_tail(system_content: &mut String, dynamic_tail: &
     }
     system_content.push('\n');
     system_content.push_str(trimmed);
+    if trimmed.ends_with("</knowledge>") {
+        system_content.push('\n');
+    }
 }
 
 /// Deterministic decision returned by [`evaluate_save_early_checkpoint`].
@@ -10386,6 +10397,8 @@ mod tests {
             &["word".into()],
         );
         reattach_system_dynamic_tail(&mut sys, &dynamic_tail);
+        assert!(sys.contains("\n<knowledge>\n"));
+        assert!(sys.contains("</knowledge>\n"));
 
         let idx_core = sys.find("Core system prompt.").unwrap();
         let idx_tools = sys.find("<active_tools>").unwrap();
@@ -10399,6 +10412,9 @@ mod tests {
         refresh_externalized_state_block(&mut sys, "Saved Files:\n- draft.docx (512 bytes)");
         let h2 = static_prompt_prefix_hash(&sys);
         assert_eq!(h1, h2);
+        assert!(sys.contains("\n<knowledge>\n"));
+        assert!(sys.contains("</knowledge>\n"));
+        assert!(!sys.contains("</knowledge>\n\n"));
         assert!(!extract_static_prompt_prefix(&sys).contains("<knowledge>"));
         assert!(!extract_static_prompt_prefix(&sys).contains("<externalized_state>"));
     }
