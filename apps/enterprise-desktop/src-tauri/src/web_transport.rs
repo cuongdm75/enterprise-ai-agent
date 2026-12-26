@@ -1667,18 +1667,10 @@ impl TauriWebSessionTransport {
         let ready_timeout = self.configured_ready_timeout(provider);
         match self.wait_until_ready(provider, ready_timeout).await {
             Ok(()) => {
-                let reset_count = self.runtime.reset_web_route_circuit(provider.as_str());
-                if reset_count > 0 {
-                    tracing::info!(
-                        provider = provider.as_str(),
-                        reset_count,
-                        "reset gateway circuit breaker after WebView recovery"
-                    );
-                }
                 tracing::info!(
                     provider = provider.as_str(),
                     reason,
-                    "provider WebView recovered and ready"
+                    "provider WebView recovered and ready (circuit breaker unchanged until real token arrives)"
                 );
                 Ok(true)
             }
@@ -1723,10 +1715,11 @@ impl TauriWebSessionTransport {
         match event.trim().to_ascii_lowercase().as_str() {
             "ready" => {
                 let current = self.read_account_info_async(provider).await;
+                let was_connected = current.status == WebProviderStatus::Connected;
                 if let Some(raw_url) = detail.clone() {
                     self.persist_account_url_async(provider, raw_url).await;
                 }
-                if current.status != WebProviderStatus::Connected {
+                if !was_connected {
                     let now = Utc::now().timestamp();
                     if let Err(err) = self
                         .persist_status_async(provider, WebProviderStatus::Connected, Some(now))
@@ -1749,13 +1742,16 @@ impl TauriWebSessionTransport {
                     }
                 }
                 self.set_provider_ready(provider, true);
-                let reset_count = self.runtime.reset_web_route_circuit(provider.as_str());
-                if reset_count > 0 {
-                    tracing::info!(
-                        provider = provider.as_str(),
-                        reset_count,
-                        "reset gateway circuit breaker after web provider became ready"
-                    );
+                if !was_connected {
+                    let allowed_count =
+                        self.runtime.allow_web_route_half_open_probe(provider.as_str());
+                    if allowed_count > 0 {
+                        tracing::info!(
+                            provider = provider.as_str(),
+                            allowed_count,
+                            "allowed single half-open probe after web provider reconnected"
+                        );
+                    }
                 }
             }
             "attention_needed" | "login_required" => {
@@ -2172,6 +2168,18 @@ pub async fn recover_web_provider_session(
     let recovered = transport
         .recover_provider_webview(kind, "manual_reconnect")
         .await?;
+    if recovered {
+        let allowed_count = transport
+            .runtime
+            .allow_web_route_half_open_probe(kind.as_str());
+        if allowed_count > 0 {
+            tracing::info!(
+                provider = kind.as_str(),
+                allowed_count,
+                "allowed single half-open probe after manual WebView reconnect"
+            );
+        }
+    }
     let dto = transport.build_account_dto(transport.read_account_info_async(kind).await);
     let _ = transport.app.emit(WEB_PROVIDER_STATUS_CHANGED_EVENT, &dto);
     if !recovered {

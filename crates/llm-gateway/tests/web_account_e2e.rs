@@ -521,3 +521,312 @@ async fn e2e_auth_rate_limit_and_mid_stream_errors_never_trigger_recovery() {
         assert_eq!(transport.calls().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn s17_03_two_stream_start_timeouts_open_circuit_and_skip_without_repeating_recovery() {
+    use llm_gateway::{FallbackEventCallback, GatewayFallbackEvent, scope_job_id};
+    use std::time::Duration;
+
+    let events = Arc::new(Mutex::new(Vec::<GatewayFallbackEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    let on_fallback: FallbackEventCallback = Arc::new(move |ev| {
+        events_cb.lock().unwrap().push(ev);
+    });
+
+    // Primary Gemini Web fails with STREAM_START_TIMEOUT (0 tokens) on:
+    // - Turn 1 attempt 0 (triggers 1 recovery)
+    // - Turn 1 attempt 1 (post-recovery retry) -> failure #1 on circuit breaker
+    // - Turn 2 attempt 0 (recovery budget exhausted within 90s -> NO recovery) -> failure #2 -> opens circuit
+    // - Turn 3 is skipped in 0ms (primary NOT invoked)
+    // - Turn 4 (after allow_route_half_open_probe) fails -> immediately re-opens circuit, NO recovery
+    // - Turn 5 (after allow_route_half_open_probe) delivers a real token -> resets circuit!
+    let gemini_transport = Arc::new(RecoveringMockTransport::new(
+        vec![
+            vec![WebStreamEvent::Error("STREAM_START_TIMEOUT".into())],
+            vec![WebStreamEvent::Error("STREAM_START_TIMEOUT".into())],
+            vec![WebStreamEvent::Error("STREAM_START_TIMEOUT".into())],
+            vec![WebStreamEvent::Error("STREAM_START_TIMEOUT".into())],
+            vec![
+                WebStreamEvent::Delta("gemini real token".into()),
+                WebStreamEvent::Done,
+            ],
+        ],
+        true,
+    ));
+    let chatgpt_transport = Arc::new(MockWebSessionTransport::new(vec![
+        vec![WebStreamEvent::Delta("chatgpt-fb-1".into()), WebStreamEvent::Done],
+        vec![WebStreamEvent::Delta("chatgpt-fb-2".into()), WebStreamEvent::Done],
+        vec![WebStreamEvent::Delta("chatgpt-fb-3".into()), WebStreamEvent::Done],
+        vec![WebStreamEvent::Delta("chatgpt-fb-4".into()), WebStreamEvent::Done],
+    ]));
+
+    let gemini_backend = Arc::new(
+        llm_gateway::WebAccountProvider::new(
+            WebProviderKind::GeminiWeb,
+            gemini_transport.clone(),
+        )
+        .with_id_and_model(WEB_GEMINI_MODEL_ALIAS, WEB_GEMINI_MODEL_ALIAS)
+        .with_timeout_secs(30)
+        .with_auto_recovery_cooldown_secs(90),
+    );
+    let chatgpt_backend = Arc::new(
+        llm_gateway::WebAccountProvider::new(
+            WebProviderKind::ChatGptWeb,
+            chatgpt_transport.clone(),
+        )
+        .with_id_and_model(WEB_CHATGPT_MODEL_ALIAS, WEB_CHATGPT_MODEL_ALIAS)
+        .with_timeout_secs(30),
+    );
+
+    let gw = LlmGateway::builder()
+        .add_backend(gemini_backend, None)
+        .add_backend(chatgpt_backend, None)
+        .primary_route(WEB_GEMINI_MODEL_ALIAS)
+        .fallback_routes(vec![WEB_CHATGPT_MODEL_ALIAS.to_string()])
+        .circuit_breaker(2, Duration::from_secs(90))
+        .on_fallback(on_fallback)
+        .build()
+        .unwrap();
+
+    let make_req = || ChatRequest {
+        messages: vec![Message::user("hello")],
+        tools: vec![],
+    };
+
+    // Turn 1: 1 recovery attempt, fails over to chatgpt, circuit still closed.
+    let r1 = scope_job_id(
+        "job-s17-03",
+        gw.chat_gateway(make_req(), GatewayRequestOptions::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.provider_id, WEB_CHATGPT_MODEL_ALIAS);
+    assert_eq!(gemini_transport.recover_calls().len(), 1);
+    assert_eq!(gemini_transport.calls().len(), 2);
+    assert!(!gw.is_route_circuit_open(WEB_GEMINI_MODEL_ALIAS));
+
+    // Turn 2: recovery budget exhausted (0 new recovery), fails over & opens circuit!
+    let r2 = scope_job_id(
+        "job-s17-03",
+        gw.chat_gateway(make_req(), GatewayRequestOptions::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.provider_id, WEB_CHATGPT_MODEL_ALIAS);
+    assert_eq!(gemini_transport.recover_calls().len(), 1);
+    assert_eq!(gemini_transport.calls().len(), 3);
+    assert!(gw.is_route_circuit_open(WEB_GEMINI_MODEL_ALIAS));
+
+    // Turn 3: circuit open -> 0ms skip (primary NOT called, no recovery).
+    let r3 = scope_job_id(
+        "job-s17-03",
+        gw.chat_gateway(make_req(), GatewayRequestOptions::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.provider_id, WEB_CHATGPT_MODEL_ALIAS);
+    assert_eq!(r3.attempts, 1);
+    assert_eq!(gemini_transport.calls().len(), 3);
+    assert_eq!(gemini_transport.recover_calls().len(), 1);
+
+    // Allow single half-open probe; circuit must stay open until a real token arrives.
+    assert!(gw.allow_route_half_open_probe("gemini_web"));
+    assert!(gw.is_route_circuit_open(WEB_GEMINI_MODEL_ALIAS));
+
+    // Turn 4: half-open probe fails with STREAM_START_TIMEOUT -> immediately re-opens circuit.
+    let r4 = scope_job_id(
+        "job-s17-03",
+        gw.chat_gateway(make_req(), GatewayRequestOptions::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r4.provider_id, WEB_CHATGPT_MODEL_ALIAS);
+    assert_eq!(gemini_transport.calls().len(), 4);
+    assert_eq!(gemini_transport.recover_calls().len(), 1);
+    assert!(gw.is_route_circuit_open(WEB_GEMINI_MODEL_ALIAS));
+
+    // Turn 5: half-open probe receives a real non-empty token -> resets circuit!
+    assert!(gw.allow_route_half_open_probe("gemini_web"));
+    let r5 = scope_job_id(
+        "job-s17-03",
+        gw.chat_gateway(make_req(), GatewayRequestOptions::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r5.provider_id, WEB_GEMINI_MODEL_ALIAS);
+    assert_eq!(r5.response.content, "gemini real token");
+    assert!(!gw.is_route_circuit_open(WEB_GEMINI_MODEL_ALIAS));
+
+    let emitted = events.lock().unwrap().clone();
+    assert_eq!(emitted.len(), 4);
+    for ev in &emitted {
+        assert_eq!(ev.job_id.as_deref(), Some("job-s17-03"));
+        assert_eq!(ev.from_route_id, WEB_GEMINI_MODEL_ALIAS);
+        assert_eq!(ev.to_route_id, WEB_CHATGPT_MODEL_ALIAS);
+    }
+    assert!(emitted[0].reason.contains("STREAM_START_TIMEOUT"));
+    assert!(!emitted[0].circuit_opened);
+    assert!(emitted[1].circuit_opened);
+    assert!(emitted[2].reason.contains("circuit breaker open"));
+    assert!(emitted[2].circuit_opened);
+    assert!(emitted[3].circuit_opened);
+}
+
+#[tokio::test]
+async fn s17_03_strict_pinned_and_web_only_return_exact_errors_without_fallback() {
+    use llm_gateway::{FallbackEventCallback, GatewayFallbackEvent};
+
+    let cases = [
+        (
+            vec![WebStreamEvent::AuthRequired],
+            "auth_required",
+        ),
+        (
+            vec![WebStreamEvent::RateLimited {
+                retry_after_secs: Some(42),
+            }],
+            "rate_limited",
+        ),
+        (
+            vec![WebStreamEvent::Error("STREAM_START_TIMEOUT: no send match".into())],
+            "stream_start_timeout",
+        ),
+    ];
+
+    for (ev_seq, label) in cases {
+        let events = Arc::new(Mutex::new(Vec::<GatewayFallbackEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let on_fallback: FallbackEventCallback = Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        });
+
+        let gemini_transport = Arc::new(RecoveringMockTransport::new(
+            vec![ev_seq.clone(), ev_seq.clone()],
+            false,
+        ));
+        let chatgpt_transport = Arc::new(MockWebSessionTransport::new(vec![vec![
+            WebStreamEvent::Delta("MUST NOT BE CALLED".into()),
+            WebStreamEvent::Done,
+        ]]));
+
+        // Pinned route with fallback configured MUST NOT fall back.
+        let gw_with_fallback = LlmGateway::builder()
+            .web_transport(gemini_transport.clone())
+            .add_backend(
+                Arc::new(
+                    llm_gateway::WebAccountProvider::new(
+                        WebProviderKind::GeminiWeb,
+                        gemini_transport.clone(),
+                    )
+                    .with_id_and_model(WEB_GEMINI_MODEL_ALIAS, WEB_GEMINI_MODEL_ALIAS)
+                    .with_timeout_secs(30),
+                ),
+                None,
+            )
+            .add_backend(
+                Arc::new(
+                    llm_gateway::WebAccountProvider::new(
+                        WebProviderKind::ChatGptWeb,
+                        chatgpt_transport.clone(),
+                    )
+                    .with_id_and_model(WEB_CHATGPT_MODEL_ALIAS, WEB_CHATGPT_MODEL_ALIAS)
+                    .with_timeout_secs(30),
+                ),
+                None,
+            )
+            .primary_route(WEB_GEMINI_MODEL_ALIAS)
+            .fallback_routes(vec![WEB_CHATGPT_MODEL_ALIAS.to_string()])
+            .on_fallback(on_fallback)
+            .build()
+            .unwrap();
+
+        let err = gw_with_fallback
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("strict test")],
+                    tools: vec![],
+                },
+                GatewayRequestOptions {
+                    provider_id: Some(WEB_GEMINI_MODEL_ALIAS.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+
+        match label {
+            "auth_required" => {
+                assert!(matches!(err, GatewayError::AuthenticationRequired { .. }), "{err:?}");
+            }
+            "rate_limited" => {
+                assert!(
+                    matches!(
+                        err,
+                        GatewayError::RateLimited {
+                            retry_after_secs: Some(42),
+                            ..
+                        }
+                    ),
+                    "{err:?}"
+                );
+            }
+            "stream_start_timeout" => {
+                assert!(
+                    matches!(err, GatewayError::Api { status: 502, ref body, .. } if body.contains("STREAM_START_TIMEOUT")),
+                    "{err:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            chatgpt_transport.calls().is_empty(),
+            "{label}: pinned route must never call fallback"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "{label}: pinned route must never emit fallback event"
+        );
+
+        // Standalone Web-Only gateway (empty fallback_routes) MUST also return exact error.
+        let gw_solo = LlmGateway::builder()
+            .add_backend(
+                Arc::new(
+                    llm_gateway::WebAccountProvider::new(
+                        WebProviderKind::GeminiWeb,
+                        gemini_transport.clone(),
+                    )
+                    .with_id_and_model(WEB_GEMINI_MODEL_ALIAS, WEB_GEMINI_MODEL_ALIAS)
+                    .with_timeout_secs(30),
+                ),
+                None,
+            )
+            .primary_route(WEB_GEMINI_MODEL_ALIAS)
+            .build()
+            .unwrap();
+        let err_solo = gw_solo
+            .chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::user("solo strict")],
+                    tools: vec![],
+                },
+                GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        match label {
+            "auth_required" => {
+                assert!(matches!(err_solo, GatewayError::AuthenticationRequired { .. }), "{err_solo:?}");
+            }
+            "rate_limited" => {
+                assert!(matches!(err_solo, GatewayError::RateLimited { .. }), "{err_solo:?}");
+            }
+            "stream_start_timeout" => {
+                assert!(
+                    matches!(err_solo, GatewayError::Api { status: 502, ref body, .. } if body.contains("STREAM_START_TIMEOUT")),
+                    "{err_solo:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}

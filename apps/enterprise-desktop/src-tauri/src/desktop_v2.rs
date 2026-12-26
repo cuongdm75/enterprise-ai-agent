@@ -2278,7 +2278,19 @@ pub async fn sync_mcp_tools_impl(
     Ok(report)
 }
 
+fn is_web_route_descriptor(provider: &str, id: &str, model: &str) -> bool {
+    ProviderKind::parse(provider) == Some(ProviderKind::WebAccount)
+        || WebProviderKind::parse(provider).is_some()
+        || WebProviderKind::from_model_alias(id).is_some()
+        || WebProviderKind::from_model_alias(model).is_some()
+        || id.trim().to_ascii_lowercase().starts_with("web/")
+        || model.trim().to_ascii_lowercase().starts_with("web/")
+}
+
 fn route_has_api_key(route: &GatewayRouteConfig) -> bool {
+    if is_web_route_descriptor(&route.provider, &route.id, &route.model) {
+        return false;
+    }
     if let Some(env_name) = route
         .api_key_env
         .as_deref()
@@ -2319,12 +2331,22 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                 let provider = cfg_route
                     .map(|r| r.provider.clone())
                     .unwrap_or_else(|| summary.kind.as_str().to_string());
-                let base_url = cfg_route
-                    .and_then(|r| r.base_url.clone())
-                    .or_else(|| Some(cfg.llm.base_url.clone()));
-                let has_api_key = cfg_route
-                    .map(route_has_api_key)
-                    .unwrap_or_else(|| resolve_provider_api_key(&provider).is_some());
+                let is_web = summary.kind == ProviderKind::WebAccount
+                    || is_web_route_descriptor(&provider, &summary.id, &summary.model);
+                let base_url = if is_web {
+                    None
+                } else {
+                    cfg_route
+                        .and_then(|r| r.base_url.clone())
+                        .or_else(|| Some(cfg.llm.base_url.clone()))
+                };
+                let has_api_key = if is_web {
+                    false
+                } else {
+                    cfg_route
+                        .map(route_has_api_key)
+                        .unwrap_or_else(|| resolve_provider_api_key(&provider).is_some())
+                };
                 let is_fallback = fallback_routes
                     .iter()
                     .any(|f| f.eq_ignore_ascii_case(&summary.id));
@@ -2376,14 +2398,25 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                         } else {
                             route.model.clone()
                         };
+                        let is_web = is_web_route_descriptor(&route.provider, &id, &model);
+                        let base_url = if is_web {
+                            None
+                        } else {
+                            route.base_url.clone()
+                        };
+                        let has_api_key = if is_web {
+                            false
+                        } else {
+                            route_has_api_key(route)
+                        };
                         GatewayRouteInfoDto {
                             id,
                             provider: route.provider.clone(),
                             model,
-                            base_url: route.base_url.clone(),
+                            base_url,
                             is_primary,
                             is_fallback,
-                            has_api_key: route_has_api_key(route),
+                            has_api_key,
                         }
                     })
                     .collect()
@@ -2391,13 +2424,23 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                 let id = state_active_route
                     .clone()
                     .unwrap_or_else(|| cfg.llm.provider.clone());
-                let has_api_key = cfg.llm.provider.eq_ignore_ascii_case("scripted")
-                    || resolve_provider_api_key(&cfg.llm.provider).is_some();
+                let is_web = is_web_route_descriptor(&cfg.llm.provider, &id, &cfg.llm.model);
+                let has_api_key = if is_web {
+                    false
+                } else {
+                    cfg.llm.provider.eq_ignore_ascii_case("scripted")
+                        || resolve_provider_api_key(&cfg.llm.provider).is_some()
+                };
+                let base_url = if is_web {
+                    None
+                } else {
+                    Some(cfg.llm.base_url.clone())
+                };
                 vec![GatewayRouteInfoDto {
                     id,
                     provider: cfg.llm.provider.clone(),
                     model: cfg.llm.model.clone(),
-                    base_url: Some(cfg.llm.base_url.clone()),
+                    base_url,
                     is_primary: true,
                     is_fallback: false,
                     has_api_key,
@@ -2451,7 +2494,8 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
         }) {
             existing.provider = web_kind.as_str().to_string();
             existing.model = effective_web_model;
-            existing.has_api_key = is_connected;
+            existing.base_url = None;
+            existing.has_api_key = false;
             existing.is_primary = existing.is_primary || is_primary;
             existing.is_fallback = existing.is_fallback || is_fallback;
         } else if is_connected || is_primary || is_fallback {
@@ -2462,7 +2506,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                 base_url: None,
                 is_primary,
                 is_fallback,
-                has_api_key: is_connected,
+                has_api_key: false,
             });
         }
     }
