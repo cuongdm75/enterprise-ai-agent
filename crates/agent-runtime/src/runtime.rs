@@ -725,23 +725,33 @@ impl AgentRuntime {
                 "failed to backfill job_steps model attribution"
             );
         }
-        let session_id = self
-            .storage
-            .get_chat_session_by_job(job_id)
-            .ok()
-            .flatten()
-            .map(|s| s.id)
-            .unwrap_or_else(|| job_id.to_string());
-        if let Err(err) = self
-            .storage
-            .backfill_chat_logs_attribution(&session_id, attribution)
-        {
-            tracing::warn!(
-                job_id = %job_id,
-                session_id = %session_id,
-                error = %err,
-                "failed to backfill chat_logs model attribution"
-            );
+        let mut target_session_ids = std::collections::BTreeSet::new();
+        target_session_ids.insert(job_id.to_string());
+        if let Some(session) = self.storage.get_chat_session_by_job(job_id).ok().flatten() {
+            target_session_ids.insert(session.id);
+        }
+        // `append_chat_log(job_id, ...)` auto-creates a `chat_sessions(id = job_id)` row, which
+        // can shadow a distinct `chat_sessions(id != job_id, job_id = job_id)` row under
+        // `get_chat_session_by_job`'s `WHERE id = ?1 OR job_id = ?1 LIMIT 1` lookup.
+        if let Ok(sessions) = self.storage.list_chat_sessions(None) {
+            for s in sessions {
+                if s.job_id.as_deref() == Some(job_id) {
+                    target_session_ids.insert(s.id);
+                }
+            }
+        }
+        for target_id in target_session_ids {
+            if let Err(err) = self
+                .storage
+                .backfill_chat_logs_attribution(&target_id, attribution)
+            {
+                tracing::warn!(
+                    job_id = %job_id,
+                    session_id = %target_id,
+                    error = %err,
+                    "failed to backfill chat_logs model attribution"
+                );
+            }
         }
     }
 
@@ -9756,5 +9766,334 @@ done
                 .unwrap_or("")
                 .contains("timed out")
         );
+    }
+
+    #[tokio::test]
+    async fn swarm_execute_run_persists_fallback_model_attribution_and_distinct_session_id() {
+        use agent_storage::{NewChatLogEntry, NewChatSession};
+        use agent_types::GatewayRouteConfig;
+        use llm_gateway::{
+            GatewayError, GatewayResult, WebAccountInfo, WebProviderKind, WebProviderStatus,
+            WebSessionTransport, WebStreamEvent,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        struct FailingGeminiTransport;
+
+        #[async_trait::async_trait]
+        impl WebSessionTransport for FailingGeminiTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                Err(GatewayError::Timeout {
+                    provider: "web/gemini-default".to_string(),
+                    timeout_secs: 5,
+                })
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("test@example.com".to_string()),
+                    last_verified_at: Some(1_735_000_000),
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ollama server");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let mut total = 0usize;
+                    let mut body_start = 0usize;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = socket.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        let text = String::from_utf8_lossy(&buf[..total]);
+                        if let Some(hdr_end) = text.find("\r\n\r\n") {
+                            body_start = hdr_end + 4;
+                            content_len = text[..hdr_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if total >= body_start + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_body = String::from_utf8_lossy(
+                        &buf[body_start..total.min(body_start + content_len)],
+                    );
+                    let is_stream = serde_json::from_str::<serde_json::Value>(&req_body)
+                        .ok()
+                        .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+                        .unwrap_or(false);
+                    if is_stream {
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-s18",
+                            "object": "chat.completion.chunk",
+                            "model": "gpt-oss:120b",
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": "Swarm fallback completed." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17 }
+                        });
+                        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(http.as_bytes()).await;
+                    } else {
+                        let payload = serde_json::json!({
+                            "id": "chatcmpl-s18",
+                            "object": "chat.completion",
+                            "model": "gpt-oss:120b",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "Swarm fallback completed." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17 }
+                        })
+                        .to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = socket.write_all(http.as_bytes()).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let tmp = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open_with_options(
+            Some(tmp.path().to_path_buf()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .expect("open runtime");
+        let mock_base_url = format!("http://{addr}");
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.gateway.enabled = true;
+            cfg.llm.provider = "gemini_web".to_string();
+            cfg.llm.model = "web/gemini-default".to_string();
+            cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+            cfg.gateway.fallback_routes = vec!["ollama-fallback".to_string()];
+            cfg.gateway.routes = vec![
+                GatewayRouteConfig {
+                    id: "web/gemini-default".to_string(),
+                    provider: "gemini_web".to_string(),
+                    model: "web/gemini/4-hydrogen".to_string(),
+                    enabled: true,
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+                GatewayRouteConfig {
+                    id: "ollama-fallback".to_string(),
+                    provider: "ollama".to_string(),
+                    base_url: Some(mock_base_url.clone()),
+                    model: "gpt-oss:120b".to_string(),
+                    enabled: true,
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+            ];
+        })
+        .expect("update config");
+        rt.set_web_transport(Arc::new(FailingGeminiTransport));
+
+        // Part A: Real Swarm execution under scope_job_id + persist_job_model_attribution.
+        let (run, orchestrator) = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "Tóm tắt ngắn gọn tình hình Q4 2026".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: Some(0),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                None,
+            )
+            .expect("create_swarm_run");
+        let swarm_job_id = run.job_id.clone();
+
+        let _detail = llm_gateway::scope_job_id(
+            swarm_job_id.clone(),
+            orchestrator.execute_run(&run.id, &[], false),
+        )
+        .await
+        .expect("execute_run");
+        rt.persist_job_model_attribution(&swarm_job_id);
+
+        let swarm_logs = rt
+            .storage()
+            .list_chat_logs(&swarm_job_id)
+            .expect("list swarm chat_logs");
+        let swarm_assistant = swarm_logs
+            .iter()
+            .rev()
+            .find(|e| e.role == "assistant")
+            .expect("swarm assistant chat_log row");
+        assert_eq!(
+            swarm_assistant.effective_provider.as_deref(),
+            Some("ollama-fallback")
+        );
+        assert_eq!(
+            swarm_assistant.effective_model.as_deref(),
+            Some("gpt-oss:120b")
+        );
+        assert_eq!(
+            swarm_assistant.requested_route.as_deref(),
+            Some("web/gemini-default")
+        );
+        let swarm_reason = swarm_assistant
+            .fallback_reason
+            .as_deref()
+            .expect("swarm fallback_reason must not be NULL");
+        assert!(
+            swarm_reason.contains("timed out") || swarm_reason.contains("circuit breaker open"),
+            "unexpected fallback_reason: {swarm_reason}"
+        );
+
+        // Part B: Distinct chat_sessions.id != job_id must backfill BOTH session_id and job_id rows.
+        let now = chrono::Utc::now();
+        let distinct_job_id = "job-s18-distinct";
+        let distinct_session_id = "sess-s18-distinct";
+        rt.storage()
+            .create_job(&Job {
+                id: distinct_job_id.to_string(),
+                title: "Distinct session attribution test".to_string(),
+                source: "swarm".to_string(),
+                flow_id: None,
+                workspace: tmp.path().to_string_lossy().to_string(),
+                input_path: None,
+                status: JobStatus::Completed,
+                tainted: false,
+                messages_json: "[]".to_string(),
+                active_servers_json: "[]".to_string(),
+                step_count: 1,
+                verify_attempts: 0,
+                token_in: 12,
+                token_out: 5,
+                cost_usd: 0.0,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("create distinct job");
+        rt.storage()
+            .upsert_chat_session(&NewChatSession {
+                id: distinct_session_id.to_string(),
+                job_id: Some(distinct_job_id.to_string()),
+                workspace_id: None,
+                title: "Distinct session".to_string(),
+                model_route: Some("web/gemini-default".to_string()),
+                status: "active".to_string(),
+            })
+            .expect("upsert distinct chat session");
+        rt.storage()
+            .append_chat_log(&NewChatLogEntry::message(
+                distinct_job_id,
+                1,
+                "assistant",
+                "swarm row keyed by job_id",
+            ))
+            .expect("append job_id assistant row");
+        rt.storage()
+            .append_chat_log(&NewChatLogEntry::message(
+                distinct_session_id,
+                1,
+                "assistant",
+                "row keyed by distinct session_id",
+            ))
+            .expect("append session_id assistant row");
+
+        let cfg = rt.config_snapshot();
+        let provider = rt
+            .build_runtime_provider(
+                &cfg,
+                ProviderPurpose::Chat {
+                    prompt: "test distinct".to_string(),
+                },
+                None,
+            )
+            .expect("build runtime provider");
+        let _resp = llm_gateway::scope_job_id(
+            distinct_job_id.to_string(),
+            provider.chat(agent_llm::ChatRequest {
+                messages: vec![Message::user("test distinct")],
+                tools: Vec::new(),
+            }),
+        )
+        .await
+        .expect("scoped chat fallback");
+
+        rt.persist_job_model_attribution(distinct_job_id);
+
+        for target_id in [distinct_job_id, distinct_session_id] {
+            let rows = rt.storage().list_chat_logs(target_id).expect("list chat_logs");
+            assert_eq!(rows.len(), 1, "expected 1 row for {target_id}");
+            assert_eq!(
+                rows[0].effective_provider.as_deref(),
+                Some("ollama-fallback"),
+                "effective_provider for {target_id}"
+            );
+            assert_eq!(
+                rows[0].effective_model.as_deref(),
+                Some("gpt-oss:120b"),
+                "effective_model for {target_id}"
+            );
+            assert_eq!(
+                rows[0].requested_route.as_deref(),
+                Some("web/gemini-default"),
+                "requested_route for {target_id}"
+            );
+            let reason = rows[0]
+                .fallback_reason
+                .as_deref()
+                .expect("fallback_reason must not be NULL");
+            assert!(
+                reason.contains("timed out") || reason.contains("circuit breaker open"),
+                "unexpected fallback_reason for {target_id}: {reason}"
+            );
+        }
+
+        server_handle.abort();
     }
 }
