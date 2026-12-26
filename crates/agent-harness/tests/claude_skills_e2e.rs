@@ -9,7 +9,7 @@ use agent_knowledge::KnowledgeStore;
 use agent_llm::ScriptedProvider;
 use agent_mcp::McpSupervisor;
 use agent_storage::Storage;
-use agent_types::{AppConfig, DataPaths, SwarmAgentRole, SwarmAgentStatus, SwarmStatus};
+use agent_types::{AppConfig, DataPaths, SwarmAgentRole, SwarmAgentStatus, SwarmMessageKind, SwarmStatus};
 use tempfile::TempDir;
 
 const CLAUDE_SKILL_SLUGS: &[&str] = &[
@@ -203,19 +203,26 @@ async fn swarm_orchestrator_executes_with_imported_anthropic_skills() {
     assert!(workers.iter().all(|w| w.status == SwarmAgentStatus::Completed));
     assert_eq!(workers[0].attempt, 2);
 
-    assert_eq!(detail.proposals.len(), 1);
-    let prop = &detail.proposals[0];
+    // Raw Anthropic skills from `samples/claude-skills/` exceed MAX_SKILL_BODY_CHARS (3,800)
+    // and reference forbidden external libraries (`python-pptx`/`npm install`, `openpyxl`/`pip install`),
+    // so Session 16's SkillProposalGuard must block proposals derived from them without mutating disk.
     assert!(
-        prop.skill_name == "pptx" || prop.skill_name == "xlsx",
-        "expected proposal for imported Claude skill pptx/xlsx, got {}",
-        prop.skill_name
+        detail.proposals.is_empty(),
+        "expected SkillProposalGuard to block oversized/external-library proposal on raw Anthropic pptx/xlsx skill, got {:?}",
+        detail.proposals
     );
-
-    let before = store.get_skill(&prop.skill_name).unwrap();
-    assert_eq!(before.frontmatter.version, "1.0.0");
-
-    let updated = store
-        .apply_proposal_markdown(&prop.skill_name, &prop.proposed_content)
-        .unwrap();
-    assert_eq!(updated.frontmatter.version, "1.0.1");
+    assert!(
+        detail.messages.iter().any(|m| {
+            m.from_agent == "skill-improver" && m.kind == SwarmMessageKind::SkillProposal
+        }),
+        "expected skill-improver SkillProposal rejection message, got {:?}",
+        detail
+            .messages
+            .iter()
+            .filter(|m| m.from_agent == "skill-improver")
+            .map(|m| (&m.kind, &m.content))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "1.0.0");
+    assert_eq!(store.get_skill("xlsx").unwrap().frontmatter.version, "1.0.0");
 }
