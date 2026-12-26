@@ -92,6 +92,19 @@ enum Commands {
         #[arg(long, default_value_t = 1, help = "Maximum concurrent eval cases")]
         jobs: usize,
     },
+    /// Run standardized offline BFCL/StableToolBench-style local tool-calling benchmark
+    EvalLocal {
+        #[arg(long, value_enum, default_value = "offline")]
+        mode: EvalLocalMode,
+        #[arg(long, default_value = "default", help = "Benchmark suite name (default, bfcl, stable-toolbench, craft-office, craft-cad-pdf, adversarial, all)")]
+        suite: String,
+        #[arg(long, help = "Optional gateway route or provider override (never required in offline mode)")]
+        provider: Option<String>,
+        #[arg(long, help = "Output structured JSON report")]
+        json: bool,
+        #[arg(long, help = "Write JSON report to a file path")]
+        output: Option<PathBuf>,
+    },
     /// Manage Craft Apps in user-space
     Apps {
         #[command(subcommand)]
@@ -283,6 +296,13 @@ enum SwarmCmd {
     Show { swarm_id: String },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum EvalLocalMode {
+    #[value(alias = "scripted")]
+    Offline,
+    Gateway,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum LlmMode {
     Scripted,
@@ -366,6 +386,13 @@ async fn main() -> Result<()> {
         Commands::Reject { job_id, note } => cmd_reject(&paths, &job_id, note),
         Commands::Rollback { job_id } => cmd_rollback(&paths, &job_id),
         Commands::Eval { dir, llm, jobs } => cmd_eval(&paths, &dir, llm, jobs).await,
+        Commands::EvalLocal {
+            mode,
+            suite,
+            provider,
+            json,
+            output,
+        } => cmd_eval_local(&paths, mode, &suite, provider.as_deref(), json, output.as_deref()).await,
         Commands::Apps { sub } => match sub {
             AppsCmd::List => cmd_apps_list(&paths).await,
             AppsCmd::Install { manifest, app } => {
@@ -1075,6 +1102,73 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode, jobs: u
     if passed != total {
         bail!("{passed}/{total} eval cases passed");
     }
+    Ok(())
+}
+
+async fn cmd_eval_local(
+    paths: &DataPaths,
+    mode: EvalLocalMode,
+    suite: &str,
+    provider: Option<&str>,
+    json_output: bool,
+    output_path: Option<&Path>,
+) -> Result<()> {
+    let resolved_provider = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let bench_mode = match (mode, resolved_provider) {
+        (EvalLocalMode::Gateway, _) => eval_suite::BenchmarkMode::Gateway,
+        (EvalLocalMode::Offline, Some(route))
+            if !route.eq_ignore_ascii_case("offline") && !route.eq_ignore_ascii_case("scripted") =>
+        {
+            eval_suite::BenchmarkMode::Gateway
+        }
+        (EvalLocalMode::Offline, _) => eval_suite::BenchmarkMode::Offline,
+    };
+
+    let config = eval_suite::LocalBenchmarkConfig {
+        mode: bench_mode,
+        suite: suite.to_string(),
+        provider_route: resolved_provider
+            .filter(|r| !r.eq_ignore_ascii_case("offline") && !r.eq_ignore_ascii_case("scripted"))
+            .map(str::to_string),
+        data_dir: Some(paths.root.clone()),
+        prefer_mock_mcp_process: true,
+    };
+
+    let report = eval_suite::run_local_benchmark(config)
+        .await
+        .map_err(|e| anyhow::anyhow!("eval-local failed: {e}"))?;
+
+    let rendered_json = serde_json::to_string_pretty(&report)?;
+    if let Some(out_file) = output_path {
+        if let Some(parent) = out_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for benchmark output {}",
+                    out_file.display()
+                )
+            })?;
+        }
+        fs::write(out_file, &rendered_json).with_context(|| {
+            format!(
+                "failed to write benchmark JSON report to {}",
+                out_file.display()
+            )
+        })?;
+    }
+
+    if json_output {
+        println!("{rendered_json}");
+    } else {
+        print!("{}", eval_suite::format_benchmark_table(&report));
+        if let Some(out_file) = output_path {
+            println!("\nSaved JSON report to: {}", out_file.display());
+        }
+    }
+
     Ok(())
 }
 
@@ -2398,5 +2492,67 @@ mod tests {
         assert_eq!(hybrid["total_mcp_calls"], 1);
         assert_eq!(hybrid["total_est_tokens_saved"], 1200);
         assert_eq!(hybrid["apps"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cli_parses_eval_local_defaults_and_flags() {
+        let default_cmd = Cli::try_parse_from(["eaa", "eval-local"]).unwrap();
+        match default_cmd.command {
+            Commands::EvalLocal {
+                mode,
+                suite,
+                provider,
+                json,
+                output,
+            } => {
+                assert_eq!(mode, EvalLocalMode::Offline);
+                assert_eq!(suite, "default");
+                assert!(provider.is_none());
+                assert!(!json);
+                assert!(output.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let scripted_alias =
+            Cli::try_parse_from(["eaa", "eval-local", "--mode", "scripted", "--json"]).unwrap();
+        match scripted_alias.command {
+            Commands::EvalLocal { mode, json, .. } => {
+                assert_eq!(mode, EvalLocalMode::Offline);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let full_cmd = Cli::try_parse_from([
+            "eaa",
+            "eval-local",
+            "--mode",
+            "gateway",
+            "--suite",
+            "bfcl",
+            "--provider",
+            "openai",
+            "--json",
+            "--output",
+            "reports/bench.json",
+        ])
+        .unwrap();
+        match full_cmd.command {
+            Commands::EvalLocal {
+                mode,
+                suite,
+                provider,
+                json,
+                output,
+            } => {
+                assert_eq!(mode, EvalLocalMode::Gateway);
+                assert_eq!(suite, "bfcl");
+                assert_eq!(provider.as_deref(), Some("openai"));
+                assert!(json);
+                assert_eq!(output, Some(PathBuf::from("reports/bench.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

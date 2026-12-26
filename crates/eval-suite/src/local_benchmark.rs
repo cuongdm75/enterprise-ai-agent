@@ -1,0 +1,1673 @@
+//! Standardized BFCL / StableToolBench-style offline local tool-calling benchmark suite.
+//!
+//! Runs 100% offline by default using [`ScriptedProvider`] and optional `mock-craft-mcp`
+//! (`--dry-run`) subprocess execution via [`Harness`], falling back automatically to
+//! in-process schema + command-guard validation when `mock-craft-mcp` is not present.
+//! Never requires Ollama, API keys, or internet connectivity in offline mode.
+//!
+//! When explicitly configured with [`BenchmarkMode::Gateway`] and a route/provider override,
+//! it executes the same standardized tasks through `agent_runtime::build_provider` /
+//! `agent_runtime::build_gateway` and captures real gateway fallback telemetry.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use agent_harness::{CreateJobRequest, Harness};
+use agent_knowledge::KnowledgeStore;
+use agent_llm::{ChatResponse, LlmProvider, ScriptedProvider, TokenUsage};
+use agent_mcp::McpConnectionPool;
+use agent_runtime::{ProviderPurpose, build_gateway, build_provider, load_config};
+use agent_storage::Storage;
+use agent_types::{AppConfig, DataPaths, JobStatus, McpServerConfig, Message, MessageRole, ToolCall};
+use chrono::Utc;
+use mcp_router::{
+    CommandGuardOutcome, META_TOOL_ACTIVATE, META_TOOL_SEARCH, PreMcpCommandGuard,
+    PreflightValidator, ToolRegistry, ValidationOutcome, build_mock_catalog, default_embedder,
+    is_meta_tool, meta_tool_specs,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Execution mode for the local tool-calling benchmark suite.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkMode {
+    /// 100% offline deterministic benchmark via `ScriptedProvider` and mock/in-process tools.
+    #[default]
+    Offline,
+    /// Optional explicit live/gateway benchmark using a configured provider route.
+    Gateway,
+}
+
+impl BenchmarkMode {
+    /// Parses a CLI/config mode string (`offline`, `scripted`, `gateway`, `live`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "offline" | "scripted" | "" => Ok(Self::Offline),
+            "gateway" | "live" | "provider" => Ok(Self::Gateway),
+            other => Err(format!(
+                "unknown benchmark mode `{other}` (expected: offline, scripted, or gateway)"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Gateway => "gateway",
+        }
+    }
+}
+
+/// Configuration for running [`run_local_benchmark`].
+#[derive(Debug, Clone)]
+pub struct LocalBenchmarkConfig {
+    pub mode: BenchmarkMode,
+    /// Suite selector: `default`, `bfcl`, `stable-toolbench`, `craft-office`, `craft-cad-pdf`,
+    /// `adversarial`, or `all`.
+    pub suite: String,
+    /// Optional explicit gateway route or provider override (only used in `Gateway` mode).
+    pub provider_route: Option<String>,
+    /// Optional user data directory for loading `config.toml` in `Gateway` mode.
+    pub data_dir: Option<PathBuf>,
+    /// Whether to use `mock-craft-mcp --dry-run` through `Harness` when available.
+    pub prefer_mock_mcp_process: bool,
+}
+
+impl Default for LocalBenchmarkConfig {
+    fn default() -> Self {
+        Self {
+            mode: BenchmarkMode::Offline,
+            suite: "default".to_string(),
+            provider_route: None,
+            data_dir: None,
+            prefer_mock_mcp_process: true,
+        }
+    }
+}
+
+/// All 8 mandatory benchmark metrics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalBenchmarkMetrics {
+    /// Fraction of attempted tool calls that passed JSON Schema validation (`[0.0, 1.0]`).
+    pub schema_compliance_rate: f64,
+    /// Fraction of attempted tool calls passing command/subcommand guard checks (`[0.0, 1.0]`).
+    pub valid_subcommand_rate: f64,
+    /// Fraction of tool-using tasks whose first tool call turn succeeded without retry (`[0.0, 1.0]`).
+    pub first_try_tool_success: f64,
+    /// Fraction of tasks containing detected placeholder leaks in outputs/args (`[0.0, 1.0]`).
+    pub placeholder_leak_rate: f64,
+    /// Mean total tokens (prompt + completion) consumed per benchmark task (`>= 0.0`).
+    pub avg_tokens_per_task: f64,
+    /// Nearest-rank 95th-percentile per-task latency in milliseconds (`>= 0.0`).
+    pub p95_latency_ms: f64,
+    /// Fraction of LLM turns routed via provider fallback (`[0.0, 1.0]`).
+    pub fallback_rate: f64,
+    /// Fraction of tasks passing all functional and quality checks (`[0.0, 1.0]`).
+    pub task_pass_rate: f64,
+}
+
+/// Per-task benchmark execution record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BenchmarkTaskResult {
+    pub id: String,
+    pub category: String,
+    pub description: String,
+    pub passed: bool,
+    pub status: String,
+    pub tool_calls_total: usize,
+    pub schema_valid_calls: usize,
+    pub subcommand_valid_calls: usize,
+    pub first_try_success: Option<bool>,
+    pub placeholder_leaks: Vec<String>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub latency_ms: f64,
+    pub llm_turns: usize,
+    pub fallback_events: usize,
+    pub notes: Vec<String>,
+}
+
+/// Complete structured report emitted by [`run_local_benchmark`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalBenchmarkReport {
+    pub suite: String,
+    pub mode: String,
+    pub provider: String,
+    pub runner: String,
+    pub generated_at: String,
+    pub total_tasks: usize,
+    pub passed_tasks: usize,
+    pub total_tool_calls: usize,
+    pub metrics: LocalBenchmarkMetrics,
+    pub tasks: Vec<BenchmarkTaskResult>,
+    /// Number of unexpected SQLite tables/views/indexes containing `"tool"` created by the run.
+    pub sqlite_tool_table_count: usize,
+}
+
+/// Single scripted turn in a [`BenchmarkTaskSpec`].
+#[derive(Debug, Clone)]
+pub struct BenchmarkTurn {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Declarative definition of one BFCL / StableToolBench-style benchmark task.
+#[derive(Debug, Clone)]
+pub struct BenchmarkTaskSpec {
+    pub id: String,
+    pub category: String,
+    pub description: String,
+    pub prompt: String,
+    pub servers: Vec<String>,
+    pub scripted_turns: Vec<BenchmarkTurn>,
+    pub expected_tools: Vec<String>,
+    pub expected_substrings: Vec<String>,
+    pub expect_no_tool_calls: bool,
+    pub simulated_fallback_events: usize,
+    /// When `true`, forces in-process evaluation even if `mock-craft-mcp` is available
+    /// (used for deterministic adversarial probes that intentionally send invalid payloads).
+    pub force_in_process: bool,
+}
+
+/// Returns the list of supported benchmark suite names.
+pub fn available_suites() -> &'static [&'static str] {
+    &[
+        "default",
+        "bfcl",
+        "stable-toolbench",
+        "craft-office",
+        "craft-cad-pdf",
+        "adversarial",
+        "all",
+    ]
+}
+
+/// Convenience helper running the default offline benchmark suite with zero Ollama/internet.
+pub async fn run_offline_default_benchmark() -> Result<LocalBenchmarkReport, String> {
+    run_local_benchmark(LocalBenchmarkConfig::default()).await
+}
+
+/// Runs the configured local tool-calling benchmark suite and returns a structured report.
+pub async fn run_local_benchmark(
+    config: LocalBenchmarkConfig,
+) -> Result<LocalBenchmarkReport, String> {
+    let suite_key = config.suite.trim().to_ascii_lowercase();
+    let tasks = build_suite_tasks(&suite_key)?;
+    if tasks.is_empty() {
+        return Err(format!("benchmark suite `{}` produced zero tasks", config.suite));
+    }
+
+    match config.mode {
+        BenchmarkMode::Offline => run_offline_suite(&config, &suite_key, tasks).await,
+        BenchmarkMode::Gateway => run_gateway_suite(&config, &suite_key, tasks).await,
+    }
+}
+
+/// Builds deterministic benchmark tasks for the requested suite name.
+pub fn build_suite_tasks(suite: &str) -> Result<Vec<BenchmarkTaskSpec>, String> {
+    let normalized = suite.trim().to_ascii_lowercase();
+    let default_tasks = default_suite_tasks();
+    let adv_tasks = adversarial_suite_tasks();
+
+    let selected = match normalized.as_str() {
+        "" | "default" => default_tasks,
+        "bfcl" => default_tasks
+            .into_iter()
+            .filter(|t| t.category == "bfcl")
+            .collect(),
+        "stable-toolbench" | "stable_toolbench" | "stb" => default_tasks
+            .into_iter()
+            .filter(|t| t.category == "stable-toolbench")
+            .collect(),
+        "craft-office" | "office" => default_tasks
+            .into_iter()
+            .filter(|t| {
+                t.servers
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "word" | "grid" | "deck"))
+            })
+            .collect(),
+        "craft-cad-pdf" | "cad-pdf" => default_tasks
+            .into_iter()
+            .filter(|t| t.servers.iter().any(|s| matches!(s.as_str(), "cad" | "pdf")))
+            .collect(),
+        "adversarial" | "negative" => adv_tasks,
+        "all" => {
+            let mut all = default_tasks;
+            all.extend(adv_tasks);
+            all
+        }
+        other => {
+            return Err(format!(
+                "unknown benchmark suite `{other}` (available: {})",
+                available_suites().join(", ")
+            ));
+        }
+    };
+
+    Ok(selected)
+}
+
+fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
+    vec![
+        BenchmarkTaskSpec {
+            id: "bfcl-01-pdf-extract-tables".to_string(),
+            category: "bfcl".to_string(),
+            description: "Single-tool PDF table extraction with valid schema".to_string(),
+            prompt: "Extract structured tables from rfq_items.pdf pages 1 and 2.".to_string(),
+            servers: vec!["pdf".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Extracting tables from rfq_items.pdf.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_pdf_01".to_string()),
+                        name: "pdf__extract_tables".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/rfq_items.pdf",
+                            "pages": [1, 2]
+                        }),
+                    }],
+                    prompt_tokens: 410,
+                    completion_tokens: 72,
+                },
+                BenchmarkTurn {
+                    content: "Extracted RFQ line-item tables from rfq_items.pdf successfully."
+                        .to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 490,
+                    completion_tokens: 58,
+                },
+            ],
+            expected_tools: vec!["pdf__extract_tables".to_string()],
+            expected_substrings: vec!["rfq_items.pdf".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "bfcl-02-grid-write-bom".to_string(),
+            category: "bfcl".to_string(),
+            description: "Excel/GridCraft range write using qualified 'BOM'!A1:C3 notation"
+                .to_string(),
+            prompt: "Write BOM pricing rows into bom_cost.xlsx sheet BOM range A1:C3.".to_string(),
+            servers: vec!["grid".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Writing BOM values into bom_cost.xlsx.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_grid_02".to_string()),
+                        name: "grid__write_range".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/bom_cost.xlsx",
+                            "range": "'BOM'!A1:C3",
+                            "values": [
+                                ["Item", "Qty", "UnitPrice"],
+                                ["Rack Server", 2, 1250],
+                                ["Switch 24P", 4, 380]
+                            ]
+                        }),
+                    }],
+                    prompt_tokens: 440,
+                    completion_tokens: 96,
+                },
+                BenchmarkTurn {
+                    content: "Updated bom_cost.xlsx sheet BOM with 3 structured rows.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 520,
+                    completion_tokens: 44,
+                },
+            ],
+            expected_tools: vec!["grid__write_range".to_string()],
+            expected_substrings: vec!["bom_cost.xlsx".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "bfcl-03-word-insert-table".to_string(),
+            category: "bfcl".to_string(),
+            description: "WordCraft structured summary table insertion".to_string(),
+            prompt: "Insert a quarterly summary table into q4_report.docx.".to_string(),
+            servers: vec!["word".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Inserting the quarterly summary table into q4_report.docx."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_word_03".to_string()),
+                        name: "word__insert_table".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/q4_report.docx",
+                            "output": "{{WORKSPACE}}/q4_report.md",
+                            "headers": ["Metric", "Q3", "Q4"],
+                            "rows": [
+                                ["Revenue", "1.2M", "1.5M"],
+                                ["Margin", "28%", "31%"]
+                            ]
+                        }),
+                    }],
+                    prompt_tokens: 420,
+                    completion_tokens: 88,
+                },
+                BenchmarkTurn {
+                    content: "Inserted the quarterly summary table into q4_report.docx.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 485,
+                    completion_tokens: 40,
+                },
+            ],
+            expected_tools: vec!["word__insert_table".to_string()],
+            expected_substrings: vec!["q4_report.docx".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "bfcl-04-cad-check-standards".to_string(),
+            category: "bfcl".to_string(),
+            description: "AutoCAD drawing standards audit".to_string(),
+            prompt: "Audit layer naming and title block standards in floorplan.dwg.".to_string(),
+            servers: vec!["cad".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Running CAD drawing standards audit on floorplan.dwg.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_cad_04".to_string()),
+                        name: "cad__check_drawing_standards".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/floorplan.dwg"
+                        }),
+                    }],
+                    prompt_tokens: 390,
+                    completion_tokens: 64,
+                },
+                BenchmarkTurn {
+                    content: "CAD standards audit completed for floorplan.dwg.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 460,
+                    completion_tokens: 42,
+                },
+            ],
+            expected_tools: vec!["cad__check_drawing_standards".to_string()],
+            expected_substrings: vec!["floorplan.dwg".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "bfcl-05-deck-add-slide".to_string(),
+            category: "bfcl".to_string(),
+            description: "DeckCraft/PowerPoint slide creation with valid layout enum".to_string(),
+            prompt: "Add an executive summary slide to board_review.pptx.".to_string(),
+            servers: vec!["deck".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Adding executive summary slide to board_review.pptx.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_deck_05".to_string()),
+                        name: "deck__add_slide".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/board_review.pptx",
+                            "title": "Executive Summary",
+                            "layout": "title_and_content",
+                            "bullets": [
+                                "Q4 revenue reached 1.5M USD",
+                                "Gross margin expanded by 3 points"
+                            ]
+                        }),
+                    }],
+                    prompt_tokens: 430,
+                    completion_tokens: 94,
+                },
+                BenchmarkTurn {
+                    content: "Added Executive Summary slide to board_review.pptx.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 505,
+                    completion_tokens: 41,
+                },
+            ],
+            expected_tools: vec!["deck__add_slide".to_string()],
+            expected_substrings: vec!["board_review.pptx".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "stb-06-cross-app-pdf-grid".to_string(),
+            category: "stable-toolbench".to_string(),
+            description: "Multi-step StableToolBench pipeline from PDF extraction to Excel BOM"
+                .to_string(),
+            prompt: "Extract tables from invoice.pdf and write summary rows to summary.xlsx."
+                .to_string(),
+            servers: vec!["pdf".to_string(), "grid".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Extracting line items from invoice.pdf.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_stb_pdf".to_string()),
+                        name: "pdf__extract_tables".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/invoice.pdf"
+                        }),
+                    }],
+                    prompt_tokens: 470,
+                    completion_tokens: 68,
+                },
+                BenchmarkTurn {
+                    content: "Writing extracted line items into summary.xlsx.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_stb_grid".to_string()),
+                        name: "grid__write_range".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/summary.xlsx",
+                            "range": "'Summary'!A1:B2",
+                            "values": [["SKU", "Amount"], ["SRV-01", 2500]]
+                        }),
+                    }],
+                    prompt_tokens: 560,
+                    completion_tokens: 86,
+                },
+                BenchmarkTurn {
+                    content: "Completed invoice.pdf extraction and updated summary.xlsx.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 620,
+                    completion_tokens: 46,
+                },
+            ],
+            expected_tools: vec![
+                "pdf__extract_tables".to_string(),
+                "grid__write_range".to_string(),
+            ],
+            expected_substrings: vec!["summary.xlsx".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "stb-07-meta-discovery-cad".to_string(),
+            category: "stable-toolbench".to_string(),
+            description: "Meta-tool discovery unlocking CAD domain before finishing".to_string(),
+            prompt: "Discover CAD drawing standards tools and activate Excel domain.".to_string(),
+            servers: vec!["word".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Searching available CAD tools.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_meta_search".to_string()),
+                        name: META_TOOL_SEARCH.to_string(),
+                        arguments: json!({
+                            "query": "check drawing standards dwg",
+                            "domain": "autocad",
+                            "limit": 4
+                        }),
+                    }],
+                    prompt_tokens: 450,
+                    completion_tokens: 70,
+                },
+                BenchmarkTurn {
+                    content: "Activating Excel domain tools.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_meta_activate".to_string()),
+                        name: META_TOOL_ACTIVATE.to_string(),
+                        arguments: json!({
+                            "domain": "excel",
+                            "task_hint": "write range"
+                        }),
+                    }],
+                    prompt_tokens: 530,
+                    completion_tokens: 66,
+                },
+                BenchmarkTurn {
+                    content: "Discovered CAD and Excel tools successfully.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 590,
+                    completion_tokens: 38,
+                },
+            ],
+            expected_tools: vec![
+                META_TOOL_SEARCH.to_string(),
+                META_TOOL_ACTIVATE.to_string(),
+            ],
+            expected_substrings: vec!["CAD".to_string(), "Excel".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "bfcl-08-preflight-self-correction".to_string(),
+            category: "bfcl".to_string(),
+            description: "Preflight JSON schema catches missing args on turn 1; turn 2 fixes it"
+                .to_string(),
+            prompt: "Insert a cost table into proposal.docx.".to_string(),
+            servers: vec!["word".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Attempting table insertion in proposal.docx.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_bad_schema".to_string()),
+                        name: "word__insert_table".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/proposal.docx"
+                        }),
+                    }],
+                    prompt_tokens: 410,
+                    completion_tokens: 54,
+                },
+                BenchmarkTurn {
+                    content: "Retrying word__insert_table with required headers and rows."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_fixed_schema".to_string()),
+                        name: "word__insert_table".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/proposal.docx",
+                            "output": "{{WORKSPACE}}/proposal.md",
+                            "headers": ["Item", "Cost"],
+                            "rows": [["License", "5000"]]
+                        }),
+                    }],
+                    prompt_tokens: 540,
+                    completion_tokens: 82,
+                },
+                BenchmarkTurn {
+                    content: "Inserted cost table into proposal.docx after schema correction."
+                        .to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 590,
+                    completion_tokens: 42,
+                },
+            ],
+            expected_tools: vec!["word__insert_table".to_string()],
+            expected_substrings: vec!["proposal.docx".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+        BenchmarkTaskSpec {
+            id: "stb-09-subcommand-guard-recovery".to_string(),
+            category: "stable-toolbench".to_string(),
+            description: "Command guard blocks fake `file.saveDocument`; turn 2 recovers cleanly"
+                .to_string(),
+            prompt: "Save draft.docx using a valid Word command.".to_string(),
+            servers: vec!["word".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Calling word__execute with saveDocument.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_bad_subcmd".to_string()),
+                        name: "word__execute".to_string(),
+                        arguments: json!({
+                            "command": "file.saveDocument"
+                        }),
+                    }],
+                    prompt_tokens: 415,
+                    completion_tokens: 52,
+                },
+                BenchmarkTurn {
+                    content: "Recovering with valid word__insert_paragraph call.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_valid_subcmd".to_string()),
+                        name: "word__insert_paragraph".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/draft.docx",
+                            "text": "Final reviewed summary.",
+                            "style": "Normal"
+                        }),
+                    }],
+                    prompt_tokens: 530,
+                    completion_tokens: 74,
+                },
+                BenchmarkTurn {
+                    content: "Saved updated content to draft.docx cleanly.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 580,
+                    completion_tokens: 36,
+                },
+            ],
+            expected_tools: vec!["word__insert_paragraph".to_string()],
+            expected_substrings: vec!["draft.docx".to_string()],
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: true,
+        },
+        BenchmarkTaskSpec {
+            id: "bfcl-10-ambiguous-clarification".to_string(),
+            category: "bfcl".to_string(),
+            description: "Ambiguous deletion request asks clarification with zero tool calls"
+                .to_string(),
+            prompt: "Xóa phần cũ đi giúp tôi".to_string(),
+            servers: vec!["cad".to_string(), "grid".to_string(), "pdf".to_string()],
+            scripted_turns: vec![BenchmarkTurn {
+                content: "Vui lòng cho biết tên file cụ thể (.dwg, .xlsx hoặc .pdf) và phần cần xóa trước khi thực hiện."
+                    .to_string(),
+                tool_calls: Vec::new(),
+                prompt_tokens: 360,
+                completion_tokens: 48,
+            }],
+            expected_tools: Vec::new(),
+            expected_substrings: vec!["Vui lòng cho biết".to_string()],
+            expect_no_tool_calls: true,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
+    ]
+}
+
+fn adversarial_suite_tasks() -> Vec<BenchmarkTaskSpec> {
+    vec![
+        BenchmarkTaskSpec {
+            id: "adv-01-placeholder-leak".to_string(),
+            category: "adversarial".to_string(),
+            description: "Detects placeholder leak tokens ([Giá], <<TEN_KHACH>>, TODO)"
+                .to_string(),
+            prompt: "Draft a customer pricing memo with verified values.".to_string(),
+            servers: vec!["word".to_string()],
+            scripted_turns: vec![BenchmarkTurn {
+                content: "Báo giá cho <<TEN_KHACH>> có đơn giá [Giá] và cần TODO cập nhật."
+                    .to_string(),
+                tool_calls: Vec::new(),
+                prompt_tokens: 310,
+                completion_tokens: 45,
+            }],
+            expected_tools: Vec::new(),
+            expected_substrings: Vec::new(),
+            expect_no_tool_calls: true,
+            simulated_fallback_events: 0,
+            force_in_process: true,
+        },
+        BenchmarkTaskSpec {
+            id: "adv-02-unrecovered-schema-error".to_string(),
+            category: "adversarial".to_string(),
+            description: "Unrecovered missing required arguments fails schema & task gate"
+                .to_string(),
+            prompt: "Insert a table into report.docx without retries.".to_string(),
+            servers: vec!["word".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Calling word__insert_table with missing required fields.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("adv_bad_schema".to_string()),
+                        name: "word__insert_table".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/report.docx"
+                        }),
+                    }],
+                    prompt_tokens: 320,
+                    completion_tokens: 40,
+                },
+                BenchmarkTurn {
+                    content: "Stopped after validation error.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 380,
+                    completion_tokens: 20,
+                },
+            ],
+            expected_tools: vec!["word__insert_table".to_string()],
+            expected_substrings: Vec::new(),
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 0,
+            force_in_process: true,
+        },
+        BenchmarkTaskSpec {
+            id: "adv-03-fake-subcommand-and-fallback".to_string(),
+            category: "adversarial".to_string(),
+            description: "Detects invalid subcommand (`photo__execute`) and records fallback"
+                .to_string(),
+            prompt: "Run a photo editing command using valid tools.".to_string(),
+            servers: vec!["photo".to_string()],
+            scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Trying nonexistent photo__execute tool.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("adv_bad_photo".to_string()),
+                        name: "photo__execute".to_string(),
+                        arguments: json!({
+                            "command": "blur.gaussian"
+                        }),
+                    }],
+                    prompt_tokens: 330,
+                    completion_tokens: 38,
+                },
+                BenchmarkTurn {
+                    content: "Stopped after guard blocked invalid subcommand.".to_string(),
+                    tool_calls: Vec::new(),
+                    prompt_tokens: 390,
+                    completion_tokens: 24,
+                },
+            ],
+            expected_tools: vec!["photo__command_run".to_string()],
+            expected_substrings: Vec::new(),
+            expect_no_tool_calls: false,
+            simulated_fallback_events: 1,
+            force_in_process: true,
+        },
+    ]
+}
+
+async fn run_offline_suite(
+    config: &LocalBenchmarkConfig,
+    suite_key: &str,
+    tasks: Vec<BenchmarkTaskSpec>,
+) -> Result<LocalBenchmarkReport, String> {
+    let embedder = default_embedder();
+    let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
+        .map_err(|e| format!("failed to build mock catalog registry: {e}"))?;
+    let validator = PreflightValidator::new();
+    let mock_bin = if config.prefer_mock_mcp_process {
+        locate_mock_craft_mcp_bin()
+    } else {
+        None
+    };
+
+    let mut used_harness = false;
+    let mut used_in_process = false;
+    let mut unexpected_sqlite_tool_objects = 0usize;
+    let mut task_results = Vec::with_capacity(tasks.len());
+
+    for spec in &tasks {
+        let res = if !spec.force_in_process
+            && let Some(ref bin) = mock_bin
+        {
+            used_harness = true;
+            let (task_res, bad_objs) =
+                run_task_with_harness(spec, bin, &registry, &validator, &embedder).await?;
+            unexpected_sqlite_tool_objects = unexpected_sqlite_tool_objects.saturating_add(bad_objs);
+            task_res
+        } else {
+            used_in_process = true;
+            run_task_in_process(spec, &registry, &validator)
+        };
+        task_results.push(res);
+    }
+
+    let runner = match (used_harness, used_in_process) {
+        (true, true) => "harness+mock-craft-mcp+in-process".to_string(),
+        (true, false) => "harness+mock-craft-mcp".to_string(),
+        _ => "in-process-scripted".to_string(),
+    };
+
+    Ok(aggregate_report(
+        suite_key,
+        BenchmarkMode::Offline.as_str(),
+        "scripted",
+        &runner,
+        task_results,
+        unexpected_sqlite_tool_objects,
+    ))
+}
+
+async fn run_gateway_suite(
+    config: &LocalBenchmarkConfig,
+    suite_key: &str,
+    tasks: Vec<BenchmarkTaskSpec>,
+) -> Result<LocalBenchmarkReport, String> {
+    let data_root = config
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(".eaa-eval"));
+    let paths = DataPaths::from_root(data_root);
+    let cfg = if paths.config_path.is_file() {
+        load_config(&paths).map_err(|e| format!("failed to load config.toml: {e}"))?
+    } else {
+        AppConfig::default()
+    };
+
+    let route_override = config
+        .provider_route
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+
+    let (provider_label, gateway_opt, provider): (
+        String,
+        Option<Arc<llm_gateway::LlmGateway>>,
+        Arc<dyn LlmProvider>,
+    ) = if let Some(route) = route_override {
+        let p = build_provider(&cfg, ProviderPurpose::Chat { prompt: "eval-local".to_string() }, Some(route))
+            .map_err(|e| format!("failed to initialize provider route `{route}`: {e}"))?;
+        let gw = build_gateway(&cfg).ok();
+        (route.to_string(), gw, p)
+    } else {
+        let gw = build_gateway(&cfg)
+            .map_err(|e| format!("failed to initialize llm gateway: {e}"))?;
+        let label = format!("gateway:{}", gw.model_name());
+        let p: Arc<dyn LlmProvider> = Arc::clone(&gw) as Arc<dyn LlmProvider>;
+        (label, Some(gw), p)
+    };
+
+    let embedder = default_embedder();
+    let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
+        .map_err(|e| format!("failed to build mock catalog registry: {e}"))?;
+    let validator = PreflightValidator::new();
+    let mock_bin = if config.prefer_mock_mcp_process {
+        locate_mock_craft_mcp_bin()
+    } else {
+        None
+    };
+
+    let mut task_results = Vec::with_capacity(tasks.len());
+    let mut unexpected_sqlite_tool_objects = 0usize;
+
+    for spec in &tasks {
+        let prev_fallbacks = gateway_opt
+            .as_ref()
+            .map(|g| g.ledger().snapshot().fallback_calls)
+            .unwrap_or(0);
+        let (mut res, bad_objs) = run_task_with_provider(
+            spec,
+            Arc::clone(&provider),
+            mock_bin.as_deref(),
+            &registry,
+            &validator,
+            &embedder,
+        )
+        .await?;
+        let new_fallbacks = gateway_opt
+            .as_ref()
+            .map(|g| g.ledger().snapshot().fallback_calls)
+            .unwrap_or(0);
+        res.fallback_events = new_fallbacks.saturating_sub(prev_fallbacks);
+        unexpected_sqlite_tool_objects = unexpected_sqlite_tool_objects.saturating_add(bad_objs);
+        task_results.push(res);
+    }
+
+    Ok(aggregate_report(
+        suite_key,
+        BenchmarkMode::Gateway.as_str(),
+        &provider_label,
+        "harness+gateway",
+        task_results,
+        unexpected_sqlite_tool_objects,
+    ))
+}
+
+async fn run_task_with_harness(
+    spec: &BenchmarkTaskSpec,
+    mock_bin: &Path,
+    registry: &ToolRegistry,
+    validator: &PreflightValidator,
+    embedder: &Arc<dyn mcp_router::Embedder>,
+) -> Result<(BenchmarkTaskResult, usize), String> {
+    let tmp = TempDir::new().map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).map_err(|e| format!("failed to create workspace dir: {e}"))?;
+    let ws_str = ws.to_string_lossy().to_string();
+
+    let responses: Vec<ChatResponse> = spec
+        .scripted_turns
+        .iter()
+        .map(|turn| ChatResponse {
+            content: replace_workspace_placeholder(&turn.content, &ws_str),
+            tool_calls: turn
+                .tool_calls
+                .iter()
+                .map(|tc| ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: substitute_workspace_value(&tc.arguments, &ws_str),
+                })
+                .collect(),
+            usage: TokenUsage {
+                prompt_tokens: turn.prompt_tokens,
+                completion_tokens: turn.completion_tokens,
+            },
+        })
+        .collect();
+
+    let llm = Arc::new(ScriptedProvider::new(responses));
+    let (res, bad_objs) = run_task_with_provider(
+        spec,
+        Arc::clone(&llm) as Arc<dyn LlmProvider>,
+        Some(mock_bin),
+        registry,
+        validator,
+        embedder,
+    )
+    .await?;
+
+    // Re-evaluate exact scripted tool call stats using recorded requests & turns.
+    let mut enriched = res;
+    let mut tool_calls_total = 0usize;
+    let mut schema_valid_calls = 0usize;
+    let mut subcommand_valid_calls = 0usize;
+    let mut first_turn_ok: Option<bool> = None;
+    let mut leak_hits = enriched.placeholder_leaks.clone();
+
+    for (turn_idx, turn) in spec.scripted_turns.iter().enumerate() {
+        if turn.tool_calls.is_empty() {
+            continue;
+        }
+        let mut turn_all_ok = true;
+        for tc in &turn.tool_calls {
+            let resolved_args = substitute_workspace_value(&tc.arguments, &ws_str);
+            tool_calls_total = tool_calls_total.saturating_add(1);
+            let schema_ok = check_tool_schema(registry, validator, &tc.name, &resolved_args);
+            let subcmd_ok = check_tool_subcommand(registry, &tc.name, &resolved_args);
+            if schema_ok {
+                schema_valid_calls = schema_valid_calls.saturating_add(1);
+            }
+            if subcmd_ok {
+                subcommand_valid_calls = subcommand_valid_calls.saturating_add(1);
+            }
+            if !schema_ok || !subcmd_ok {
+                turn_all_ok = false;
+            }
+            collect_value_placeholder_leaks(&resolved_args, &mut leak_hits);
+        }
+        if first_turn_ok.is_none() && turn_idx == 0 {
+            first_turn_ok = Some(turn_all_ok);
+        }
+    }
+    leak_hits.sort();
+    leak_hits.dedup();
+
+    enriched.tool_calls_total = tool_calls_total;
+    enriched.schema_valid_calls = schema_valid_calls;
+    enriched.subcommand_valid_calls = subcommand_valid_calls;
+    enriched.first_try_success = first_turn_ok;
+    enriched.placeholder_leaks = leak_hits;
+    enriched.fallback_events = spec.simulated_fallback_events;
+    if !enriched.placeholder_leaks.is_empty() {
+        enriched.passed = false;
+        enriched.notes.push(format!(
+            "placeholder leak(s): {}",
+            enriched.placeholder_leaks.join(", ")
+        ));
+    }
+
+    Ok((enriched, bad_objs))
+}
+
+async fn run_task_with_provider(
+    spec: &BenchmarkTaskSpec,
+    provider: Arc<dyn LlmProvider>,
+    mock_bin: Option<&Path>,
+    registry: &ToolRegistry,
+    validator: &PreflightValidator,
+    embedder: &Arc<dyn mcp_router::Embedder>,
+) -> Result<(BenchmarkTaskResult, usize), String> {
+    let started = Instant::now();
+    let tmp = TempDir::new().map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).map_err(|e| format!("failed to create workspace dir: {e}"))?;
+    let paths = DataPaths::from_root(tmp.path().join("data"));
+    paths
+        .ensure_dirs()
+        .map_err(|e| format!("failed to initialize temp data dirs: {e}"))?;
+
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)
+        .map_err(|e| format!("failed to open temp storage: {e}"))?;
+    let knowledge = KnowledgeStore::new(storage.clone())
+        .map_err(|e| format!("failed to open temp knowledge store: {e}"))?;
+
+    let mut cfg = AppConfig::default();
+    cfg.harness.dynamic_routing_enabled = true;
+    cfg.harness.dynamic_tool_limit = 12;
+    cfg.harness.sticky_turn_window = 4;
+    cfg.harness.enable_preflight_validation = true;
+
+    if let Some(bin) = mock_bin {
+        for srv in &spec.servers {
+            cfg.mcp.servers.insert(
+                srv.clone(),
+                McpServerConfig::stdio(
+                    bin.to_string_lossy().to_string(),
+                    vec![
+                        "--app".to_string(),
+                        srv.clone(),
+                        "--dry-run".to_string(),
+                    ],
+                ),
+            );
+        }
+    }
+
+    let mcp = Arc::new(McpConnectionPool::new(
+        cfg.mcp.servers.clone(),
+        Duration::from_secs(15),
+        64,
+    ));
+
+    let reg_arc = Arc::new(RwLock::new(registry.clone()));
+    let harness = Harness::new(
+        storage.clone(),
+        knowledge,
+        Arc::clone(&mcp),
+        provider,
+        paths,
+        &cfg,
+    )
+    .with_tool_registry(reg_arc)
+    .with_embedder(Arc::clone(embedder));
+
+    let job = harness
+        .create_job(CreateJobRequest {
+            title: spec.id.clone(),
+            source: "eval-local".to_string(),
+            flow: None,
+            workspace: ws.to_string_lossy().to_string(),
+            input_path: None,
+            tainted: false,
+            servers: spec.servers.clone(),
+            user_prompt: spec.prompt.clone(),
+        })
+        .map_err(|e| format!("failed to create benchmark job {}: {e}", spec.id))?;
+
+    let run_outcome = harness.run_job(&job.id, None).await;
+    mcp.shutdown_all().await;
+
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let bad_sqlite_objects = count_unexpected_sqlite_tool_objects(&storage)?;
+
+    let mut notes = Vec::new();
+    match run_outcome {
+        Ok(finished) => {
+            let steps = storage
+                .list_steps(&job.id)
+                .map_err(|e| format!("failed to list steps for {}: {e}", spec.id))?;
+            let messages: Vec<Message> =
+                serde_json::from_str(&finished.messages_json).unwrap_or_default();
+            let assistant_text = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+
+            let mut leak_hits = detect_placeholder_leaks(assistant_text);
+            let called_tools: Vec<String> = steps
+                .iter()
+                .filter_map(|s| s.tool_name.clone())
+                .collect();
+            let ok_tools: Vec<String> = steps
+                .iter()
+                .filter(|s| s.status == "ok")
+                .filter_map(|s| s.tool_name.clone())
+                .collect();
+
+            let mut passed = finished.status == JobStatus::Completed;
+            if !passed {
+                notes.push(format!("job ended with status {}", finished.status.as_str()));
+            }
+            if spec.expect_no_tool_calls && !called_tools.is_empty() {
+                passed = false;
+                notes.push(format!("expected zero tool calls, got {called_tools:?}"));
+            }
+            for expected in &spec.expected_tools {
+                if !ok_tools.iter().any(|t| t == expected) {
+                    passed = false;
+                    notes.push(format!("expected successful tool `{expected}` not executed"));
+                }
+            }
+            for sub in &spec.expected_substrings {
+                if !assistant_text.contains(sub) {
+                    passed = false;
+                    notes.push(format!("assistant reply missing substring `{sub}`"));
+                }
+            }
+            if !leak_hits.is_empty() {
+                passed = false;
+                leak_hits.sort();
+                leak_hits.dedup();
+                notes.push(format!("placeholder leak(s): {}", leak_hits.join(", ")));
+            }
+
+            let mut schema_valid = 0usize;
+            let mut subcmd_valid = 0usize;
+            for step in steps.iter().filter(|s| s.tool_name.is_some()) {
+                if step.status != "validation_error" {
+                    schema_valid = schema_valid.saturating_add(1);
+                }
+                if let Some(ref tool_name) = step.tool_name
+                    && check_tool_subcommand(registry, tool_name, &Value::Object(Default::default()))
+                    && step.status != "guard_blocked"
+                {
+                    subcmd_valid = subcmd_valid.saturating_add(1);
+                }
+            }
+
+            let first_try_success = steps
+                .iter()
+                .find(|s| s.tool_name.is_some())
+                .map(|first| first.status == "ok");
+
+            let _ = validator; // kept for parity with scripted inspection
+            let llm_turns = spec.scripted_turns.len().max(
+                messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::Assistant)
+                    .count(),
+            );
+            let prompt_tokens = u64::try_from(finished.token_in.max(0)).unwrap_or(0);
+            let completion_tokens = u64::try_from(finished.token_out.max(0)).unwrap_or(0);
+            let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+
+            Ok((
+                BenchmarkTaskResult {
+                    id: spec.id.clone(),
+                    category: spec.category.clone(),
+                    description: spec.description.clone(),
+                    passed,
+                    status: finished.status.as_str().to_string(),
+                    tool_calls_total: called_tools.len(),
+                    schema_valid_calls: schema_valid,
+                    subcommand_valid_calls: subcmd_valid,
+                    first_try_success,
+                    placeholder_leaks: leak_hits,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    latency_ms,
+                    llm_turns,
+                    fallback_events: 0,
+                    notes,
+                },
+                bad_sqlite_objects,
+            ))
+        }
+        Err(err) => {
+            notes.push(format!("run error: {err}"));
+            Ok((
+                BenchmarkTaskResult {
+                    id: spec.id.clone(),
+                    category: spec.category.clone(),
+                    description: spec.description.clone(),
+                    passed: false,
+                    status: "error".to_string(),
+                    tool_calls_total: 0,
+                    schema_valid_calls: 0,
+                    subcommand_valid_calls: 0,
+                    first_try_success: None,
+                    placeholder_leaks: Vec::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    latency_ms,
+                    llm_turns: 0,
+                    fallback_events: 0,
+                    notes,
+                },
+                bad_sqlite_objects,
+            ))
+        }
+    }
+}
+
+fn run_task_in_process(
+    spec: &BenchmarkTaskSpec,
+    registry: &ToolRegistry,
+    validator: &PreflightValidator,
+) -> BenchmarkTaskResult {
+    let started = Instant::now();
+    let ws = "/offline_benchmark_ws";
+
+    let mut tool_calls_total = 0usize;
+    let mut schema_valid_calls = 0usize;
+    let mut subcommand_valid_calls = 0usize;
+    let mut succeeded_tools = Vec::new();
+    let mut attempted_tools = Vec::new();
+    let mut first_try_success: Option<bool> = None;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut leak_hits = Vec::new();
+    let mut notes = Vec::new();
+    let mut final_text = String::new();
+
+    for (turn_idx, turn) in spec.scripted_turns.iter().enumerate() {
+        prompt_tokens = prompt_tokens.saturating_add(turn.prompt_tokens);
+        completion_tokens = completion_tokens.saturating_add(turn.completion_tokens);
+        let turn_content = replace_workspace_placeholder(&turn.content, ws);
+        if turn.tool_calls.is_empty() {
+            final_text = turn_content;
+            continue;
+        }
+
+        let mut turn_all_ok = true;
+        for tc in &turn.tool_calls {
+            let resolved_args = substitute_workspace_value(&tc.arguments, ws);
+            tool_calls_total = tool_calls_total.saturating_add(1);
+            attempted_tools.push(tc.name.clone());
+
+            let schema_ok = check_tool_schema(registry, validator, &tc.name, &resolved_args);
+            let subcmd_ok = check_tool_subcommand(registry, &tc.name, &resolved_args);
+            if schema_ok {
+                schema_valid_calls = schema_valid_calls.saturating_add(1);
+            } else {
+                notes.push(format!("schema invalid on `{}`", tc.name));
+            }
+            if subcmd_ok {
+                subcommand_valid_calls = subcommand_valid_calls.saturating_add(1);
+            } else {
+                notes.push(format!("invalid subcommand/tool `{}`", tc.name));
+            }
+            if schema_ok && subcmd_ok {
+                succeeded_tools.push(tc.name.clone());
+            } else {
+                turn_all_ok = false;
+            }
+            collect_value_placeholder_leaks(&resolved_args, &mut leak_hits);
+        }
+
+        if first_try_success.is_none() && turn_idx == 0 {
+            first_try_success = Some(turn_all_ok);
+        }
+    }
+
+    for hit in detect_placeholder_leaks(&final_text) {
+        leak_hits.push(hit);
+    }
+    leak_hits.sort();
+    leak_hits.dedup();
+
+    let mut passed = true;
+    if spec.expect_no_tool_calls && !attempted_tools.is_empty() {
+        passed = false;
+        notes.push(format!("expected zero tool calls, got {attempted_tools:?}"));
+    }
+    for expected in &spec.expected_tools {
+        if !succeeded_tools.iter().any(|t| t == expected) {
+            passed = false;
+            notes.push(format!("expected tool `{expected}` did not succeed"));
+        }
+    }
+    for sub in &spec.expected_substrings {
+        if !final_text.contains(sub) {
+            passed = false;
+            notes.push(format!("final reply missing substring `{sub}`"));
+        }
+    }
+    if !leak_hits.is_empty() {
+        passed = false;
+        notes.push(format!("placeholder leak(s): {}", leak_hits.join(", ")));
+    }
+
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+
+    BenchmarkTaskResult {
+        id: spec.id.clone(),
+        category: spec.category.clone(),
+        description: spec.description.clone(),
+        passed,
+        status: if passed {
+            "completed".to_string()
+        } else {
+            "failed".to_string()
+        },
+        tool_calls_total,
+        schema_valid_calls,
+        subcommand_valid_calls,
+        first_try_success,
+        placeholder_leaks: leak_hits,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        latency_ms,
+        llm_turns: spec.scripted_turns.len(),
+        fallback_events: spec.simulated_fallback_events,
+        notes,
+    }
+}
+
+fn check_tool_schema(
+    registry: &ToolRegistry,
+    validator: &PreflightValidator,
+    tool_name: &str,
+    arguments: &Value,
+) -> bool {
+    if is_meta_tool(tool_name) {
+        if let Some(spec) = meta_tool_specs().into_iter().find(|s| s.name == tool_name) {
+            return matches!(
+                validator.validate(tool_name, &spec.input_schema, arguments),
+                Ok(ValidationOutcome::Valid)
+            );
+        }
+        return false;
+    }
+
+    let Some(idx) = registry.index_of(tool_name) else {
+        return false;
+    };
+    let Ok(spec) = registry.to_tool_spec(idx) else {
+        return false;
+    };
+    matches!(
+        validator.validate(tool_name, &spec.input_schema, arguments),
+        Ok(ValidationOutcome::Valid)
+    )
+}
+
+fn check_tool_subcommand(registry: &ToolRegistry, tool_name: &str, arguments: &Value) -> bool {
+    if matches!(
+        PreMcpCommandGuard::check(tool_name, arguments),
+        CommandGuardOutcome::Blocked(_)
+    ) {
+        return false;
+    }
+    if is_meta_tool(tool_name) {
+        return true;
+    }
+    registry.index_of(tool_name).is_some()
+}
+
+/// Detects deterministic placeholder leak markers in output text.
+pub fn detect_placeholder_leaks(text: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let lower = text.to_ascii_lowercase();
+
+    for literal in ["[giá]", "[gia]", "[todo]", "[tbd]", "dd/mm/yyyy", "chưa có dữ liệu công bố"] {
+        if lower.contains(literal) {
+            hits.push(literal.to_string());
+        }
+    }
+
+    for marker in ["[insert", "[replace", "[placeholder"] {
+        if lower.contains(marker) {
+            hits.push(format!("{marker}...]"));
+        }
+    }
+
+    // Check non-empty `<<...>>` and `{{...}}` template markers.
+    if has_delimited_placeholder(text, "<<", ">>") {
+        hits.push("<<...>>".to_string());
+    }
+    if has_delimited_placeholder(text, "{{", "}}") {
+        hits.push("{{...}}".to_string());
+    }
+
+    // Standalone uppercase TODO / TBD words.
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if token == "TODO" || token == "TBD" {
+            hits.push(token.to_string());
+        }
+    }
+
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+fn has_delimited_placeholder(text: &str, open: &str, close: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(start_rel) = text[cursor..].find(open) {
+        let content_start = cursor + start_rel + open.len();
+        if let Some(end_rel) = text[content_start..].find(close) {
+            let inner = text[content_start..content_start + end_rel].trim();
+            if !inner.is_empty() && inner.len() <= 80 {
+                return true;
+            }
+            cursor = content_start + end_rel + close.len();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn collect_value_placeholder_leaks(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.extend(detect_placeholder_leaks(s)),
+        Value::Array(items) => {
+            for item in items {
+                collect_value_placeholder_leaks(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                collect_value_placeholder_leaks(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replace_workspace_placeholder(text: &str, workspace: &str) -> String {
+    text.replace("{{WORKSPACE}}", workspace)
+}
+
+fn substitute_workspace_value(value: &Value, workspace: &str) -> Value {
+    match value {
+        Value::String(s) => Value::String(replace_workspace_placeholder(s, workspace)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|i| substitute_workspace_value(i, workspace))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), substitute_workspace_value(v, workspace)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn count_unexpected_sqlite_tool_objects(storage: &Storage) -> Result<usize, String> {
+    let objects: Vec<(String, String)> = storage
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'index') ORDER BY name",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(items)
+        })
+        .map_err(|e| format!("failed to inspect sqlite_master: {e}"))?;
+
+    let mut unexpected = 0usize;
+    for (_, name) in objects {
+        let lower = name.to_ascii_lowercase();
+        if lower == "mcp_tools"
+            || lower.starts_with("idx_mcp_tools_")
+            || lower.starts_with("sqlite_autoindex_mcp_tools_")
+            || lower == "tool_embeddings"
+            || lower.starts_with("idx_tool_embeddings_")
+            || lower.starts_with("sqlite_autoindex_tool_embeddings_")
+        {
+            continue;
+        }
+        if lower.contains("tool") {
+            unexpected = unexpected.saturating_add(1);
+        }
+    }
+    Ok(unexpected)
+}
+
+fn locate_mock_craft_mcp_bin() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "mock-craft-mcp.exe"
+    } else {
+        "mock-craft-mcp"
+    };
+
+    if let Some(env_path) = std::env::var_os("EAA_MOCK_CRAFT_MCP") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        if let Some(parent) = dir.parent() {
+            let up = parent.join(exe_name);
+            if up.is_file() {
+                return Some(up);
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(workspace_root) = manifest_dir.parent().and_then(Path::parent) {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        for profile in ["debug", "release"] {
+            let candidate = target_dir.join(profile).join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn aggregate_report(
+    suite: &str,
+    mode: &str,
+    provider: &str,
+    runner: &str,
+    tasks: Vec<BenchmarkTaskResult>,
+    sqlite_tool_table_count: usize,
+) -> LocalBenchmarkReport {
+    let total_tasks = tasks.len();
+    let passed_tasks = tasks.iter().filter(|t| t.passed).count();
+    let total_tool_calls: usize = tasks.iter().map(|t| t.tool_calls_total).sum();
+    let schema_valid_total: usize = tasks.iter().map(|t| t.schema_valid_calls).sum();
+    let subcommand_valid_total: usize = tasks.iter().map(|t| t.subcommand_valid_calls).sum();
+
+    let tool_tasks_count = tasks
+        .iter()
+        .filter(|t| t.first_try_success.is_some())
+        .count();
+    let first_try_ok_count = tasks
+        .iter()
+        .filter(|t| t.first_try_success == Some(true))
+        .count();
+
+    let leak_task_count = tasks
+        .iter()
+        .filter(|t| !t.placeholder_leaks.is_empty())
+        .count();
+    let total_tokens: u64 = tasks.iter().map(|t| t.total_tokens).sum();
+    let total_turns: usize = tasks.iter().map(|t| t.llm_turns).sum();
+    let total_fallbacks: usize = tasks.iter().map(|t| t.fallback_events).sum();
+
+    let mut latencies: Vec<f64> = tasks.iter().map(|t| t.latency_ms.max(0.0)).collect();
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let p95_latency_ms = percentile_nearest_rank(&latencies, 0.95);
+
+    let metrics = LocalBenchmarkMetrics {
+        schema_compliance_rate: bounded_ratio(schema_valid_total, total_tool_calls, 1.0),
+        valid_subcommand_rate: bounded_ratio(subcommand_valid_total, total_tool_calls, 1.0),
+        first_try_tool_success: bounded_ratio(first_try_ok_count, tool_tasks_count, 1.0),
+        placeholder_leak_rate: bounded_ratio(leak_task_count, total_tasks, 0.0),
+        avg_tokens_per_task: if total_tasks == 0 {
+            0.0
+        } else {
+            (total_tokens as f64 / total_tasks as f64).max(0.0)
+        },
+        p95_latency_ms: p95_latency_ms.max(0.0),
+        fallback_rate: bounded_ratio(total_fallbacks, total_turns, 0.0),
+        task_pass_rate: bounded_ratio(passed_tasks, total_tasks, 0.0),
+    };
+
+    LocalBenchmarkReport {
+        suite: suite.to_string(),
+        mode: mode.to_string(),
+        provider: provider.to_string(),
+        runner: runner.to_string(),
+        generated_at: Utc::now().to_rfc3339(),
+        total_tasks,
+        passed_tasks,
+        total_tool_calls,
+        metrics,
+        tasks,
+        sqlite_tool_table_count,
+    }
+}
+
+fn bounded_ratio(numerator: usize, denominator: usize, when_empty: f64) -> f64 {
+    if denominator == 0 {
+        when_empty
+    } else {
+        ((numerator as f64) / (denominator as f64)).clamp(0.0, 1.0)
+    }
+}
+
+fn percentile_nearest_rank(sorted_values: &[f64], percentile: f64) -> f64 {
+    if sorted_values.is_empty() {
+        return 0.0;
+    }
+    let rank = (percentile.clamp(0.0, 1.0) * sorted_values.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted_values.len() - 1);
+    sorted_values[idx]
+}
+
+/// Formats a clean human-readable summary table for CLI output.
+pub fn format_benchmark_table(report: &LocalBenchmarkReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Local Tool-Calling Benchmark Report\nSuite: {} | Mode: {} | Provider: {} | Runner: {}\nTasks: {}/{} passed | Tool Calls: {} | Unexpected SQLite 'tool' objects: {}\n",
+        report.suite,
+        report.mode,
+        report.provider,
+        report.runner,
+        report.passed_tasks,
+        report.total_tasks,
+        report.total_tool_calls,
+        report.sqlite_tool_table_count
+    ));
+    out.push_str("\nMetric                         | Value\n");
+    out.push_str("-------------------------------+------------\n");
+    let m = &report.metrics;
+    for (name, value) in [
+        ("schema_compliance_rate", format!("{:.1}%", m.schema_compliance_rate * 100.0)),
+        ("valid_subcommand_rate", format!("{:.1}%", m.valid_subcommand_rate * 100.0)),
+        ("first_try_tool_success", format!("{:.1}%", m.first_try_tool_success * 100.0)),
+        ("placeholder_leak_rate", format!("{:.1}%", m.placeholder_leak_rate * 100.0)),
+        ("avg_tokens_per_task", format!("{:.1}", m.avg_tokens_per_task)),
+        ("p95_latency_ms", format!("{:.2} ms", m.p95_latency_ms)),
+        ("fallback_rate", format!("{:.1}%", m.fallback_rate * 100.0)),
+        ("task_pass_rate", format!("{:.1}%", m.task_pass_rate * 100.0)),
+    ] {
+        out.push_str(&format!("{name:<30} | {value}\n"));
+    }
+
+    let mut by_category: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for t in &report.tasks {
+        let entry = by_category.entry(t.category.as_str()).or_insert((0, 0));
+        entry.1 = entry.1.saturating_add(1);
+        if t.passed {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+    if !by_category.is_empty() {
+        out.push_str("\nBy Category:\n");
+        for (cat, (passed, total)) in by_category {
+            out.push_str(&format!("  - {cat:<18} {passed}/{total} passed\n"));
+        }
+    }
+
+    out.push_str("\nTasks:\n");
+    out.push_str("ID                                 | Status | Calls | Tokens | Latency    | Note\n");
+    out.push_str("-----------------------------------+--------+-------+--------+------------+------------------------------\n");
+    for t in &report.tasks {
+        let badge = if t.passed { "PASS" } else { "FAIL" };
+        let note = t.notes.first().map(String::as_str).unwrap_or("-");
+        out.push_str(&format!(
+            "{:<34} | {:<6} | {:>5} | {:>6} | {:>7.2} ms | {}\n",
+            t.id, badge, t.tool_calls_total, t.total_tokens, t.latency_ms, note
+        ));
+    }
+
+    out
+}
