@@ -1273,13 +1273,28 @@ impl SwarmOrchestrator {
                             continue;
                         }
 
+                        let expected_for_worker = worker_ctx
+                            .expected_outputs_by_key
+                            .get(&worker.agent_key)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+                        let rework_artifact_report = verify_saved_artifacts(
+                            Path::new(&job.workspace),
+                            &worker.artifacts,
+                            expected_for_worker,
+                        );
                         self.storage.append_swarm_message(
                             swarm_id,
                             "evaluator",
                             &worker.agent_key,
                             SwarmMessageKind::Rework,
                             &feedback,
-                            Some(&json!({ "reworkRound": run.rework_round })),
+                            Some(&json!({
+                                "reworkRound": run.rework_round,
+                                "savedFiles": rework_artifact_report.saved_files,
+                                "missingOrEmptyExpected": rework_artifact_report.missing_or_empty_expected,
+                                "saveEarlyWarning": rework_artifact_report.save_early_warning,
+                            })),
                         )?;
 
                         worker.status = SwarmAgentStatus::Reworking;
@@ -2837,6 +2852,8 @@ async fn execute_worker_body(
     );
     // Keep messages[0] immutable across turns for KV/prompt caching: write compact
     // static active_tools / playbooks / server instructions once before the loop.
+    // Domain-relevant KB slices live in the isolated user brief (never dumping the
+    // 6,000-char global KB into every worker's static system prompt prefix).
     crate::refresh_active_tools_block_compact(
         &mut system_prompt,
         if dynamic_router.is_none() { &tools } else { &[] },
@@ -2851,42 +2868,28 @@ async fn execute_worker_body(
     crate::refresh_user_rules_block(&mut system_prompt, &ctx.user_rules, &worker.servers);
     crate::refresh_active_skills_block(&mut system_prompt, worker_skills);
 
-    if !ctx.kb_block.is_empty() {
-        let capped_kb = context::truncate_for_prompt(&ctx.kb_block, 6000);
-        system_prompt.push_str(&format!("\n<knowledge>\n{capped_kb}</knowledge>\n"));
-    }
-
-    let mut user_prompt = format!(
-        "Role: {} (`{}`)\nObjective: {}\nOriginal User Request: {}\nWorkspace: {}\nInput Path: {}",
-        worker.name,
-        worker.agent_key,
-        worker.objective,
-        ctx.user_prompt,
-        ctx.workspace,
-        ctx.input_path.as_deref().unwrap_or("none")
+    let expected_outputs_for_turn: Vec<String> = ctx
+        .expected_outputs_by_key
+        .get(&worker.agent_key)
+        .cloned()
+        .unwrap_or_default();
+    let isolated_prompt = build_isolated_worker_prompt(
+        &system_prompt,
+        worker,
+        Path::new(&ctx.workspace),
+        ctx.input_path.as_deref(),
+        &ctx.user_prompt,
+        &ctx.kb_block,
+        &expected_outputs_for_turn,
+        upstream_outputs,
+        &ctx.expected_outputs_by_key,
+        rework_feedback,
     );
-    if !upstream_outputs.is_empty() {
-        user_prompt.push_str("\n\nUpstream Subagent Outputs:");
-        for (k, summary, arts) in upstream_outputs {
-            let capped_sum = context::truncate_for_prompt(summary, 1500);
-            user_prompt.push_str(&format!(
-                "\n- `{k}`: {capped_sum} (artifacts: {})",
-                if arts.is_empty() {
-                    "none".to_string()
-                } else {
-                    arts.join(", ")
-                }
-            ));
-        }
-    }
-    if let Some(fb) = rework_feedback {
-        user_prompt.push_str(&format!(
-            "\n\n[EVALUATOR REWORK FEEDBACK - ATTEMPT {}]\n{}\nPlease address every point thoroughly.",
-            worker.attempt, fb
-        ));
-    }
 
-    let mut messages = vec![Message::system(system_prompt), Message::user(user_prompt)];
+    let mut messages = vec![
+        Message::system(isolated_prompt.system_prompt),
+        Message::user(isolated_prompt.user_prompt),
+    ];
     let mut artifacts = Vec::new();
     let mut tok_in = 0i64;
     let mut tok_out = 0i64;
@@ -2905,11 +2908,6 @@ async fn execute_worker_body(
     let mut worker_qa_retries: usize = 0;
     let mut save_early_nudge_sent = false;
     let mut craft_tracker = crate::craft_session::CraftSessionTracker::new();
-    let expected_outputs_for_turn: Vec<String> = ctx
-        .expected_outputs_by_key
-        .get(&worker.agent_key)
-        .cloned()
-        .unwrap_or_default();
     let worker_promised_files =
         crate::deliverable_gate::extract_swarm_step_promised_office_deliverables(
             &expected_outputs_for_turn,
@@ -2936,15 +2934,25 @@ async fn execute_worker_body(
             && max_turns >= 6
             && turn + 4 >= max_turns
             && !expected_outputs_for_turn.is_empty()
-            && expected_outputs_for_turn
-                .iter()
-                .any(|p| !Path::new(&ctx.workspace).join(p).exists())
+            && expected_outputs_for_turn.iter().any(|p| {
+                !fs::metadata(Path::new(&ctx.workspace).join(p))
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
         {
             save_early_nudge_sent = true;
             let remaining_turns = max_turns.saturating_sub(turn);
+            let report = verify_saved_artifacts(
+                Path::new(&ctx.workspace),
+                &worker.artifacts,
+                &expected_outputs_for_turn,
+            );
+            let status_note = if report.missing_or_empty_expected.is_empty() {
+                expected_outputs_for_turn.join(", ")
+            } else {
+                report.missing_or_empty_expected.join(", ")
+            };
             messages.push(Message::user(format!(
-                "[System Budget Reminder] Only {remaining_turns} tool turn(s) remain before worker turn limit. Stop gathering or exploring and IMMEDIATELY save your expected output file(s) ({}) to `{}` right now.",
-                expected_outputs_for_turn.join(", "),
+                "[System Budget Reminder - SAVE-EARLY WARNING] Only {remaining_turns} tool turn(s) remain before worker turn limit. Missing or 0-byte expected deliverable(s): {status_note}. Stop gathering or exploring and IMMEDIATELY save valid non-empty file(s) to `{}` right now.",
                 ctx.workspace
             )));
         }
@@ -5852,6 +5860,916 @@ fn has_non_empty_worker_output(
         !trimmed.is_empty()
             && std::fs::metadata(ws.join(trimmed)).is_ok_and(|m| m.is_file() && m.len() > 0)
     })
+}
+
+// -----------------------------------------------------------------------------
+// Sub-Agent Context Isolation & Verified Saved-Artifact Handoffs
+// -----------------------------------------------------------------------------
+
+/// Legacy global KB ceiling previously injected into every worker system prompt.
+pub const LEGACY_WORKER_KB_MAX_CHARS: usize = 6_000;
+/// Tightly bounded domain-relevant KB slice ceiling per isolated worker.
+pub const ISOLATED_WORKER_KB_MAX_CHARS: usize = 1_200;
+/// Maximum characters retained for a worker's objective inside its isolated brief.
+pub const ISOLATED_WORKER_OBJECTIVE_MAX_CHARS: usize = 600;
+/// Maximum characters retained for the distilled original user request intent.
+pub const ISOLATED_WORKER_USER_INTENT_MAX_CHARS: usize = 240;
+/// Maximum characters retained per distilled upstream worker handoff summary.
+pub const ISOLATED_UPSTREAM_SUMMARY_MAX_CHARS: usize = 360;
+/// Total character ceiling across all upstream handoffs injected into one worker.
+pub const ISOLATED_UPSTREAM_TOTAL_MAX_CHARS: usize = 1_400;
+/// Maximum characters retained for Evaluator rework feedback inside a rework prompt.
+pub const ISOLATED_REWORK_FEEDBACK_MAX_CHARS: usize = 800;
+
+/// Verified disk status for a single artifact or expected deliverable file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedArtifactStatus {
+    pub path: String,
+    pub byte_size: u64,
+    pub verified_non_empty: bool,
+    pub missing_or_empty: bool,
+    pub is_expected: bool,
+}
+
+/// Verified artifact summary (`saved_files`) and Save-Early status for a worker.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerArtifactReport {
+    pub saved_files: Vec<SavedArtifactStatus>,
+    pub missing_or_empty_expected: Vec<String>,
+    pub save_early_warning: Option<String>,
+}
+
+impl WorkerArtifactReport {
+    pub fn has_verified_non_empty(&self) -> bool {
+        self.saved_files.iter().any(|f| f.verified_non_empty)
+    }
+
+    pub fn format_compact(&self) -> String {
+        format_saved_files_block(self, "Saved Artifacts (`saved_files`)")
+    }
+}
+
+/// Compact, stripped inter-wave handoff emitted from one upstream dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistilledUpstreamHandoff {
+    pub agent_key: String,
+    pub distilled_summary: String,
+    pub saved_files: Vec<SavedArtifactStatus>,
+    pub checkpoint_paths: Vec<String>,
+    pub save_early_warning: Option<String>,
+}
+
+/// Result of assembling an isolated worker prompt with an immutable static system prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedWorkerPrompt {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub selected_kb_chars: usize,
+    pub upstream_handoffs: Vec<DistilledUpstreamHandoff>,
+    pub own_artifact_report: WorkerArtifactReport,
+}
+
+fn resolve_artifact_path(workspace: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace.join(p)
+    }
+}
+
+fn normalize_artifact_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn path_matches_expected(workspace: &Path, candidate: &Path, expected_outputs: &[String]) -> bool {
+    let cand_norm = normalize_artifact_key(candidate);
+    let cand_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    expected_outputs.iter().any(|exp| {
+        let trimmed = exp.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let exp_resolved = resolve_artifact_path(workspace, trimmed);
+        if normalize_artifact_key(&exp_resolved) == cand_norm {
+            return true;
+        }
+        let exp_name = Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        cand_name.is_some() && cand_name == exp_name
+    })
+}
+
+fn stat_saved_artifact(display_path: String, resolved: &Path, is_expected: bool) -> SavedArtifactStatus {
+    let byte_size = fs::metadata(resolved)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let verified_non_empty = byte_size > 0;
+    SavedArtifactStatus {
+        path: display_path,
+        byte_size,
+        verified_non_empty,
+        missing_or_empty: !verified_non_empty,
+        is_expected,
+    }
+}
+
+/// Checks every reported artifact and expected deliverable on disk and emits a
+/// Save-Early warning whenever expected or reported files are missing or 0 bytes.
+pub fn verify_saved_artifacts(
+    workspace: &Path,
+    reported_artifacts: &[String],
+    expected_outputs: &[String],
+) -> WorkerArtifactReport {
+    let mut saved_files: Vec<SavedArtifactStatus> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for raw in reported_artifacts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_artifact_path(workspace, trimmed);
+        let key = normalize_artifact_key(&resolved);
+        if !seen.insert(key) {
+            continue;
+        }
+        let is_expected = path_matches_expected(workspace, &resolved, expected_outputs);
+        saved_files.push(stat_saved_artifact(
+            trimmed.to_string(),
+            &resolved,
+            is_expected,
+        ));
+    }
+
+    for raw in expected_outputs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_artifact_path(workspace, trimmed);
+        let key = normalize_artifact_key(&resolved);
+        if seen.insert(key) {
+            saved_files.push(stat_saved_artifact(trimmed.to_string(), &resolved, true));
+        }
+    }
+
+    let missing_or_empty_expected: Vec<String> = expected_outputs
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let resolved = resolve_artifact_path(workspace, trimmed);
+            let exists_non_empty = fs::metadata(&resolved)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() > 0);
+            if exists_non_empty {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .collect();
+
+    let missing_reported: Vec<String> = saved_files
+        .iter()
+        .filter(|f| f.missing_or_empty && !f.is_expected)
+        .map(|f| f.path.clone())
+        .collect();
+
+    let save_early_warning = if !missing_or_empty_expected.is_empty() {
+        Some(format!(
+            "SAVE-EARLY WARNING: Expected deliverable(s) missing or 0 bytes on disk: {}. Save a valid non-empty file immediately before further exploration or edits; NEVER overwrite an existing valid file with a stub.",
+            missing_or_empty_expected.join(", ")
+        ))
+    } else if !missing_reported.is_empty() {
+        Some(format!(
+            "SAVE-EARLY WARNING: Reported artifact(s) missing or 0 bytes on disk: {}. Re-save valid non-empty content before completing.",
+            missing_reported.join(", ")
+        ))
+    } else {
+        None
+    };
+
+    WorkerArtifactReport {
+        saved_files,
+        missing_or_empty_expected,
+        save_early_warning,
+    }
+}
+
+/// Formats verified `saved_files` status and optional Save-Early warning for prompts.
+pub fn format_saved_files_block(report: &WorkerArtifactReport, heading: &str) -> String {
+    if report.saved_files.is_empty() && report.save_early_warning.is_none() {
+        return String::new();
+    }
+    let mut out = format!("{heading}:");
+    for f in &report.saved_files {
+        let status = if f.verified_non_empty {
+            "verified_non_empty"
+        } else {
+            "missing_or_empty"
+        };
+        let exp_tag = if f.is_expected { ", expected" } else { "" };
+        out.push_str(&format!(
+            "\n- {} ({} bytes, {status}{exp_tag})",
+            f.path, f.byte_size
+        ));
+    }
+    if let Some(ref warn) = report.save_early_warning {
+        out.push_str(&format!("\n{warn}"));
+    }
+    out
+}
+
+fn line_looks_like_html_blob(trimmed_lower: &str) -> bool {
+    const HTML_MARKERS: &[&str] = &[
+        "<!doctype",
+        "<html",
+        "<head>",
+        "<head ",
+        "<body>",
+        "<body ",
+        "<script",
+        "<style",
+        "<div",
+        "<span",
+        "<table",
+        "<thead",
+        "<tbody",
+        "<tr",
+        "<td",
+        "<th",
+        "<section",
+        "<article",
+        "<meta ",
+        "<link ",
+        "<iframe",
+        "</div>",
+        "</table>",
+        "</body>",
+        "</html>",
+        "</script>",
+        "</style>",
+    ];
+    HTML_MARKERS.iter().any(|m| trimmed_lower.contains(m))
+}
+
+fn line_looks_like_json_blob(trimmed: &str) -> bool {
+    if (trimmed.starts_with('{') && trimmed.len() >= 80)
+        || (trimmed.starts_with('[') && trimmed.len() >= 80)
+    {
+        return true;
+    }
+    let kv_pairs = trimmed.matches("\":").count() + trimmed.matches("\" :").count();
+    (trimmed.starts_with('{') || trimmed.starts_with('[')) && kv_pairs >= 2
+}
+
+fn line_looks_like_search_dump(trimmed_lower: &str) -> bool {
+    const SEARCH_PREFIXES: &[&str] = &[
+        "search results:",
+        "web search results:",
+        "raw search:",
+        "snippet:",
+        "url: http",
+        "source url:",
+        "http/1.",
+        "http/2 ",
+        "content-type:",
+        "set-cookie:",
+        "status_code=",
+        "status=",
+        "curl ",
+        "wget ",
+    ];
+    if SEARCH_PREFIXES
+        .iter()
+        .any(|p| trimmed_lower.starts_with(p))
+    {
+        return true;
+    }
+    let url_count = trimmed_lower.matches("http://").count()
+        + trimmed_lower.matches("https://").count();
+    url_count >= 2
+}
+
+fn line_looks_like_transcript(trimmed_lower: &str) -> bool {
+    const TRANSCRIPT_PREFIXES: &[&str] = &[
+        "discussion history:",
+        "chat history:",
+        "transcript:",
+        "swarm_messages",
+        "message #",
+        "user:",
+        "assistant:",
+        "[user]:",
+        "[assistant]:",
+        "[coordinator]:",
+        "[orchestrator]:",
+    ];
+    if TRANSCRIPT_PREFIXES
+        .iter()
+        .any(|p| trimmed_lower.starts_with(p))
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed_lower
+        .strip_prefix("turn ")
+        .or_else(|| trimmed_lower.strip_prefix("[turn "))
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn push_marker_dedup(out: &mut Vec<String>, marker: &str) {
+    if out.last().map(|s| s.as_str()) != Some(marker) {
+        out.push(marker.to_string());
+    }
+}
+
+/// Strips raw search dumps, HTML/JSON blobs, oversized fenced blocks, and
+/// discussion/transcript history before placing text into an isolated worker prompt.
+pub fn strip_raw_dumps_and_blobs(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lines: Vec<&str> = Vec::new();
+    let mut in_xml_drop: Option<&'static str> = None;
+    let mut json_depth: i32 = 0;
+    let mut json_lines: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        if let Some(end_tag) = in_xml_drop {
+            if lower.contains(end_tag) {
+                in_xml_drop = None;
+            }
+            continue;
+        }
+        if lower.contains("<prior_conversation_context>") {
+            if !lower.contains("</prior_conversation_context>") {
+                in_xml_drop = Some("</prior_conversation_context>");
+            }
+            continue;
+        }
+        if lower.contains("<raw_search>") {
+            if !lower.contains("</raw_search>") {
+                in_xml_drop = Some("</raw_search>");
+            }
+            push_marker_dedup(&mut out, "[omitted search dump]");
+            continue;
+        }
+        if lower.contains("<search_results>") {
+            if !lower.contains("</search_results>") {
+                in_xml_drop = Some("</search_results>");
+            }
+            push_marker_dedup(&mut out, "[omitted search dump]");
+            continue;
+        }
+        if lower.contains("<discussion_history>") {
+            if !lower.contains("</discussion_history>") {
+                in_xml_drop = Some("</discussion_history>");
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("```") {
+            if in_fence {
+                in_fence = false;
+                let joined_len: usize = fence_lines.iter().map(|l| l.len() + 1).sum();
+                let is_noisy = fence_lines.len() > 4
+                    || joined_len > 240
+                    || fence_lines.iter().any(|l| {
+                        let lt = l.trim();
+                        let ll = lt.to_ascii_lowercase();
+                        line_looks_like_html_blob(&ll)
+                            || line_looks_like_json_blob(lt)
+                            || line_looks_like_search_dump(&ll)
+                    });
+                if is_noisy {
+                    push_marker_dedup(&mut out, "[omitted raw block]");
+                } else {
+                    for l in fence_lines.drain(..) {
+                        out.push(l.to_string());
+                    }
+                }
+                fence_lines.clear();
+            } else {
+                in_fence = true;
+                fence_lines.clear();
+            }
+            prev_blank = false;
+            continue;
+        }
+        if in_fence {
+            fence_lines.push(raw_line);
+            continue;
+        }
+
+        if json_depth > 0 {
+            let opens = trimmed.matches(['{', '[']).count() as i32;
+            let closes = trimmed.matches(['}', ']']).count() as i32;
+            json_depth += opens - closes;
+            json_lines.push(raw_line);
+            if json_depth <= 0 {
+                json_depth = 0;
+                let total_chars: usize = json_lines.iter().map(|l| l.len() + 1).sum();
+                let looks_json = json_lines.iter().any(|l| l.contains("\":"));
+                if (json_lines.len() > 3 && looks_json) || (total_chars > 140 && looks_json) {
+                    push_marker_dedup(&mut out, "[omitted JSON blob]");
+                } else {
+                    for l in json_lines.drain(..) {
+                        out.push(l.to_string());
+                    }
+                }
+                json_lines.clear();
+            }
+            prev_blank = false;
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            if !prev_blank && !out.is_empty() {
+                out.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+
+        if line_looks_like_transcript(&lower) {
+            continue;
+        }
+        if line_looks_like_html_blob(&lower) {
+            push_marker_dedup(&mut out, "[omitted HTML blob]");
+            prev_blank = false;
+            continue;
+        }
+        if line_looks_like_json_blob(trimmed) {
+            push_marker_dedup(&mut out, "[omitted JSON blob]");
+            prev_blank = false;
+            continue;
+        }
+        if (trimmed == "{" || trimmed == "[" || trimmed.starts_with("{\"") || trimmed.starts_with("[{"))
+            && trimmed.matches(['{', '[']).count() > trimmed.matches(['}', ']']).count()
+        {
+            json_depth = (trimmed.matches(['{', '[']).count()
+                - trimmed.matches(['}', ']']).count()) as i32;
+            json_lines.clear();
+            json_lines.push(raw_line);
+            prev_blank = false;
+            continue;
+        }
+        if line_looks_like_search_dump(&lower) {
+            push_marker_dedup(&mut out, "[omitted search dump]");
+            prev_blank = false;
+            continue;
+        }
+
+        out.push(raw_line.trim_end().to_string());
+        prev_blank = false;
+    }
+
+    if in_fence && !fence_lines.is_empty() {
+        push_marker_dedup(&mut out, "[omitted raw block]");
+    }
+    if json_depth > 0 && !json_lines.is_empty() {
+        push_marker_dedup(&mut out, "[omitted JSON blob]");
+    }
+
+    while out.last().is_some_and(|s| s.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// Distills one upstream worker's output into a compact inter-wave handoff containing
+/// stripped high-signal summary text, explicit checkpoint paths, verified disk
+/// `saved_files` status, and any Save-Early warning.
+pub fn distill_upstream_handoff(
+    agent_key: &str,
+    raw_summary: &str,
+    reported_artifacts: &[String],
+    expected_outputs: &[String],
+    workspace: &Path,
+    max_summary_chars: usize,
+) -> DistilledUpstreamHandoff {
+    let report = verify_saved_artifacts(workspace, reported_artifacts, expected_outputs);
+    let mut checkpoint_paths: Vec<String> = Vec::new();
+    let mut seen_cp: BTreeSet<String> = BTreeSet::new();
+    for f in &report.saved_files {
+        if f.verified_non_empty && seen_cp.insert(normalize_artifact_key(Path::new(&f.path))) {
+            checkpoint_paths.push(f.path.clone());
+        }
+    }
+
+    let stripped = strip_raw_dumps_and_blobs(raw_summary);
+    let compact_lines: Vec<&str> = stripped
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && !matches!(
+                    *l,
+                    "[omitted raw block]"
+                        | "[omitted HTML blob]"
+                        | "[omitted JSON blob]"
+                        | "[omitted search dump]"
+                )
+        })
+        .collect();
+
+    let distilled_summary = if compact_lines.is_empty() {
+        if raw_summary.trim().is_empty() {
+            "No text summary produced.".to_string()
+        } else {
+            "Verbose/raw upstream output omitted; use verified saved_files/checkpoints on disk."
+                .to_string()
+        }
+    } else {
+        let joined = compact_lines.join(" | ");
+        context::truncate_for_prompt(&joined, max_summary_chars.max(64))
+    };
+
+    DistilledUpstreamHandoff {
+        agent_key: agent_key.to_string(),
+        distilled_summary,
+        saved_files: report.saved_files,
+        checkpoint_paths,
+        save_early_warning: report.save_early_warning,
+    }
+}
+
+fn insert_domain_aliases(map: &mut BTreeMap<String, usize>, token: &str, weight: usize) {
+    let aliases: &[&str] = match token {
+        "word" | "docx" | "wordcraft" => &["word", "docx", "wordcraft", "ooxml"],
+        "excel" | "grid" | "xlsx" | "gridcraft" | "spreadsheet" => {
+            &["excel", "grid", "xlsx", "gridcraft", "spreadsheet"]
+        }
+        "pptx" | "deck" | "deckcraft" | "slide" | "slides" | "presentation" => {
+            &["pptx", "deck", "deckcraft", "slide", "presentation"]
+        }
+        "pdf" | "pdfcraft" | "ocr" => &["pdf", "pdfcraft", "ocr"],
+        "cad" | "dwg" | "dxf" | "cadcraft" => &["cad", "dwg", "dxf", "cadcraft"],
+        "photo" | "photocraft" | "svg" => &["photo", "photocraft", "svg"],
+        _ => &[],
+    };
+    for a in aliases {
+        let entry = map.entry((*a).to_string()).or_insert(0);
+        if *entry < weight {
+            *entry = weight;
+        }
+    }
+}
+
+fn expand_domain_keywords(
+    worker: &SwarmAgentNode,
+    expected_outputs: &[String],
+) -> BTreeMap<String, usize> {
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "into", "using", "based", "file",
+        "files", "output", "outputs", "report", "data", "task", "make", "create", "build", "save",
+        "all", "your", "must", "should", "will", "not", "only", "cua", "cac", "cho", "voi", "tao",
+        "lam", "xuat", "theo", "trong", "nhung", "duoc", "khong", "hay", "lap", "ban",
+    ];
+    let stop: HashSet<&str> = STOPWORDS.iter().copied().collect();
+
+    let mut weights: BTreeMap<String, usize> = BTreeMap::new();
+    let mut push_weighted = |s: &str, weight: usize, expand_aliases: bool| {
+        let folded = fold_vietnamese_ascii(s);
+        for tok in folded.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let t = tok.trim();
+            if t.len() >= 3 && !stop.contains(t) {
+                let entry = weights.entry(t.to_string()).or_insert(0);
+                if *entry < weight {
+                    *entry = weight;
+                }
+                if expand_aliases {
+                    insert_domain_aliases(&mut weights, t, weight);
+                }
+            }
+        }
+    };
+
+    // Primary ownership signals carry higher weight so incidental input filenames
+    // in `objective` (e.g. "from forecast.xlsx") cannot hijack the worker's KB slice.
+    let mut has_primary_domain = false;
+    for srv in &worker.servers {
+        let t = srv.trim().to_ascii_lowercase();
+        if !t.is_empty() && t != "board" {
+            has_primary_domain = true;
+            push_weighted(&t, 3, true);
+        }
+    }
+    for exp in expected_outputs {
+        if !exp.trim().is_empty() {
+            has_primary_domain = true;
+            push_weighted(exp, 3, true);
+        }
+    }
+    for sk in &worker.assigned_skills {
+        push_weighted(sk, 3, true);
+    }
+    push_weighted(&worker.agent_key, 3, true);
+    push_weighted(&worker.name, 2, true);
+    push_weighted(&worker.objective, 1, !has_primary_domain);
+    weights
+}
+
+fn split_kb_into_chunks(kb_block: &str) -> Vec<String> {
+    let cleaned = strip_raw_dumps_and_blobs(kb_block);
+    if cleaned.trim().is_empty() {
+        return Vec::new();
+    }
+    if cleaned.contains("[Citation:") {
+        let mut chunks = Vec::new();
+        let mut current = String::new();
+        for line in cleaned.lines() {
+            if line.trim_start().starts_with("[Citation:") && !current.trim().is_empty() {
+                chunks.push(current.trim().to_string());
+                current.clear();
+            }
+            current.push_str(line);
+            current.push('\n');
+        }
+        if !current.trim().is_empty() {
+            chunks.push(current.trim().to_string());
+        }
+        chunks
+    } else {
+        cleaned
+            .split("\n\n")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect()
+    }
+}
+
+/// Selects a tightly bounded, domain-relevant slice of global `kb_block` for one worker.
+/// Never injects `<prior_conversation_context>` transcripts or unrelated domain chunks.
+pub fn select_domain_relevant_kb_slice(
+    kb_block: &str,
+    worker: &SwarmAgentNode,
+    expected_outputs: &[String],
+    max_chars: usize,
+) -> String {
+    if kb_block.trim().is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let keywords = expand_domain_keywords(worker, expected_outputs);
+    if keywords.is_empty() {
+        return String::new();
+    }
+
+    let chunks = split_kb_into_chunks(kb_block);
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let folded = fold_vietnamese_ascii(&chunk);
+        let chunk_tokens: HashSet<&str> = folded
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| t.len() >= 3)
+            .collect();
+        let score: usize = keywords
+            .iter()
+            .filter(|(k, _)| chunk_tokens.contains(k.as_str()))
+            .map(|(_, w)| *w)
+            .sum();
+        if score > 0 {
+            scored.push((score, idx, chunk));
+        }
+    }
+    if scored.is_empty() {
+        return String::new();
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = String::new();
+    for (_, _, chunk) in scored {
+        if out.len() >= max_chars {
+            break;
+        }
+        let sep_len = if out.is_empty() { 0 } else { 2 };
+        let remaining = max_chars.saturating_sub(out.len() + sep_len);
+        if remaining < 48 {
+            break;
+        }
+        let clipped = context::truncate_for_prompt(&chunk, remaining);
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&clipped);
+    }
+
+    context::truncate_for_prompt(&out, max_chars)
+}
+
+/// Condenses the original user prompt so every worker does not repeat multi-paragraph requests.
+pub fn distill_user_request_for_worker(user_prompt: &str, max_chars: usize) -> String {
+    let stripped = strip_raw_dumps_and_blobs(user_prompt);
+    let first_non_empty = stripped
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if first_non_empty.is_empty() {
+        return "See assigned objective.".to_string();
+    }
+    context::truncate_for_prompt(&first_non_empty, max_chars.max(48))
+}
+
+/// Builds a deterministic, isolated worker prompt with:
+/// - immutable static `system_prompt` prefix (global 6,000-char KB moved out),
+/// - distilled role, objective, and request intent,
+/// - explicit input, expected output, and checkpoint file paths,
+/// - compact distilled upstream handoffs strictly filtered to `worker.depends_on`,
+/// - verified disk `saved_files` status and Save-Early warnings (both upstream and rework),
+/// - tightly bounded domain-relevant KB slice (`<= ISOLATED_WORKER_KB_MAX_CHARS`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_isolated_worker_prompt(
+    static_system_prompt: &str,
+    worker: &SwarmAgentNode,
+    workspace: &Path,
+    input_path: Option<&str>,
+    user_prompt: &str,
+    kb_block: &str,
+    expected_outputs: &[String],
+    upstream_outputs: &[(String, String, Vec<String>)],
+    expected_outputs_by_key: &HashMap<String, Vec<String>>,
+    rework_feedback: Option<&str>,
+) -> IsolatedWorkerPrompt {
+    let allowed_deps: BTreeSet<&str> = worker.depends_on.iter().map(|s| s.as_str()).collect();
+    let mut upstream_handoffs: Vec<DistilledUpstreamHandoff> = Vec::new();
+    let mut checkpoint_paths: Vec<String> = Vec::new();
+    let mut seen_cp: BTreeSet<String> = BTreeSet::new();
+
+    for (dep_key, raw_summary, arts) in upstream_outputs {
+        // Strict isolation: NEVER inject unrelated workers' outputs.
+        if !allowed_deps.contains(dep_key.as_str()) {
+            continue;
+        }
+        let dep_expected = expected_outputs_by_key
+            .get(dep_key)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let handoff = distill_upstream_handoff(
+            dep_key,
+            raw_summary,
+            arts,
+            dep_expected,
+            workspace,
+            ISOLATED_UPSTREAM_SUMMARY_MAX_CHARS,
+        );
+        for cp in &handoff.checkpoint_paths {
+            if seen_cp.insert(normalize_artifact_key(Path::new(cp))) {
+                checkpoint_paths.push(cp.clone());
+            }
+        }
+        upstream_handoffs.push(handoff);
+    }
+
+    let own_artifact_report = verify_saved_artifacts(workspace, &worker.artifacts, expected_outputs);
+    for f in &own_artifact_report.saved_files {
+        if f.verified_non_empty && seen_cp.insert(normalize_artifact_key(Path::new(&f.path))) {
+            checkpoint_paths.push(f.path.clone());
+        }
+    }
+
+    let distilled_objective =
+        context::truncate_for_prompt(worker.objective.trim(), ISOLATED_WORKER_OBJECTIVE_MAX_CHARS);
+    let distilled_request =
+        distill_user_request_for_worker(user_prompt, ISOLATED_WORKER_USER_INTENT_MAX_CHARS);
+    let ws_display = workspace.to_string_lossy();
+
+    let mut brief = format!(
+        "Role: {} (`{}`)\nObjective: {}\nRequest Context: {}\nWorkspace: {}\nInput Path: {}",
+        worker.name,
+        worker.agent_key,
+        distilled_objective,
+        distilled_request,
+        ws_display,
+        input_path.unwrap_or("none")
+    );
+
+    if !expected_outputs.is_empty() {
+        brief.push_str(&format!(
+            "\nExpected Outputs: {}",
+            expected_outputs.join(", ")
+        ));
+    }
+    if !checkpoint_paths.is_empty() {
+        brief.push_str(&format!(
+            "\nCheckpoint Paths: {}",
+            checkpoint_paths.join(", ")
+        ));
+    }
+
+    if rework_feedback.is_some()
+        || !own_artifact_report.saved_files.is_empty()
+        || own_artifact_report.save_early_warning.is_some()
+    {
+        let block = own_artifact_report.format_compact();
+        if !block.is_empty() {
+            brief.push_str(&format!("\n\n{block}"));
+        }
+        if rework_feedback.is_some() && own_artifact_report.has_verified_non_empty() {
+            brief.push_str(
+                "\nRework Safety: Open and update existing verified_non_empty file(s) on disk; NEVER overwrite valid files with stubs or leave rework unsaved.",
+            );
+        }
+    }
+
+    if !upstream_handoffs.is_empty() {
+        let mut upstream_section = String::from("\n\nUpstream Handoffs (depends_on only):");
+        let mut used = 0usize;
+        for h in &upstream_handoffs {
+            if used >= ISOLATED_UPSTREAM_TOTAL_MAX_CHARS {
+                break;
+            }
+            let mut entry = format!("\n- `{}`: {}", h.agent_key, h.distilled_summary);
+            if !h.saved_files.is_empty() {
+                let files_inline = h
+                    .saved_files
+                    .iter()
+                    .map(|f| {
+                        let flag = if f.verified_non_empty {
+                            "verified_non_empty"
+                        } else {
+                            "missing_or_empty"
+                        };
+                        format!("{} ({} bytes, {flag})", f.path, f.byte_size)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                entry.push_str(&format!("\n  saved_files: {files_inline}"));
+            }
+            if !h.checkpoint_paths.is_empty() {
+                entry.push_str(&format!("\n  checkpoints: {}", h.checkpoint_paths.join(", ")));
+            }
+            if let Some(ref warn) = h.save_early_warning {
+                entry.push_str(&format!("\n  {warn}"));
+            }
+            let remaining = ISOLATED_UPSTREAM_TOTAL_MAX_CHARS.saturating_sub(used);
+            let clipped = context::truncate_for_prompt(&entry, remaining);
+            used += clipped.len();
+            upstream_section.push_str(&clipped);
+        }
+        brief.push_str(&upstream_section);
+    }
+
+    let kb_slice = select_domain_relevant_kb_slice(
+        kb_block,
+        worker,
+        expected_outputs,
+        ISOLATED_WORKER_KB_MAX_CHARS,
+    );
+    let selected_kb_chars = kb_slice.len();
+    if !kb_slice.is_empty() {
+        brief.push_str(&format!("\n\n<knowledge_slice>\n{kb_slice}\n</knowledge_slice>"));
+    }
+
+    if let Some(fb) = rework_feedback {
+        let stripped_fb = strip_raw_dumps_and_blobs(fb);
+        let compact_fb = if stripped_fb.trim().is_empty() {
+            context::truncate_for_prompt(fb.trim(), ISOLATED_REWORK_FEEDBACK_MAX_CHARS)
+        } else {
+            context::truncate_for_prompt(stripped_fb.trim(), ISOLATED_REWORK_FEEDBACK_MAX_CHARS)
+        };
+        brief.push_str(&format!(
+            "\n\n[EVALUATOR REWORK FEEDBACK - ATTEMPT {}]\n{}\nAddress every point and save updated deliverables to disk before finishing.",
+            worker.attempt, compact_fb
+        ));
+    }
+
+    IsolatedWorkerPrompt {
+        system_prompt: static_system_prompt.to_string(),
+        user_prompt: brief,
+        selected_kb_chars,
+        upstream_handoffs,
+        own_artifact_report,
+    }
 }
 
 /// Repairs or synthesizes missing/malformed YAML frontmatter on an LLM-generated
