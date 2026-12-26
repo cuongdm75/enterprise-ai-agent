@@ -1450,6 +1450,107 @@ export interface SaveEaaUpdateSettingsInput {
   githubRepo: string;
 }
 
+// ---- Session 13: Local Model Readiness & Hybrid Agent Debug ----
+
+export type GpuVendor = "intel" | "amd" | "nvidia" | "apple" | "other";
+
+export interface GpuInfo {
+  name: string;
+  vendor: GpuVendor;
+  vramMb: number | null;
+  vramGb: number | null;
+  isDiscrete: boolean;
+  isUnifiedMemory: boolean;
+}
+
+export interface HardwareProfile {
+  os: string;
+  cpuBrand: string;
+  logicalCores: number;
+  totalRamMb: number;
+  availableRamMb: number | null;
+  totalRamGb: number;
+  availableRamGb: number | null;
+  gpus: GpuInfo[];
+  maxDiscreteVramMb: number | null;
+  hasDiscreteGpu: boolean;
+}
+
+export type LocalRuntimeKind = "ollama" | "llama_cpp" | "vllm" | "open_ai_compatible";
+export type LocalRuntimeStatusKind = "running" | "not_running" | "not_installed";
+
+export interface LocalModelInfo {
+  id: string;
+  name: string;
+  runtime: LocalRuntimeKind;
+  sizeBytes: number | null;
+  parameterSize: string | null;
+  quantization: string | null;
+  supportsNativeToolCalling: boolean;
+  toolCallingSource: string;
+  defaultNumCtx: number | null;
+  supportsVision: boolean;
+}
+
+export interface LocalRuntimeEndpointStatus {
+  kind: LocalRuntimeKind;
+  name: string;
+  url: string;
+  installed: boolean | null;
+  version: string | null;
+  status: LocalRuntimeStatusKind;
+  models: LocalModelInfo[];
+  note: string | null;
+}
+
+export interface LocalReadinessPreset {
+  id: string;
+  label: string;
+  recommendedDefaultMode: string;
+  recommendedModelTier: string;
+  recommendedVisionTier: string | null;
+  recommendedNumCtxMin: number;
+  recommendedNumCtxMax: number;
+  recommendedWebModels: string[];
+  webLlmNote: string;
+  rationale: string;
+}
+
+export interface NumCtxWarning {
+  scope: string;
+  model: string;
+  activeNumCtx: number;
+  recommendedMinCtx: number;
+  severity: string;
+  message: string;
+}
+
+export interface LocalReadinessReportDto {
+  checkedAt: string;
+  hardware: HardwareProfile;
+  runtimes: LocalRuntimeEndpointStatus[];
+  preset: LocalReadinessPreset;
+  anyLocalRuntimeRunning: boolean;
+  availableLocalModelsCount: number;
+  webLlmReadyNote: string;
+  activeProvider: string;
+  activeModel: string;
+  effectiveProvider: string;
+  effectiveModel: string;
+  requestedRoute: string | null;
+  fallbackChain: string[];
+  fallbackUsed: boolean;
+  fallbackReason: string | null;
+  isLocalModel: boolean;
+  isWebLlm: boolean;
+  activeNumCtx: number | null;
+  numCtxWarnings: NumCtxWarning[];
+  prefixCacheStable: boolean;
+  prefixStatus: string;
+  compactTriggerRatio: number;
+  effectiveCompactTriggerRatio: number;
+}
+
 export const api = {
   getSetupState: () => invoke<SetupStateDto>("get_setup_state"),
   listRoles: () => invoke<RolePack[]>("list_roles"),
@@ -1621,6 +1722,8 @@ export const api = {
     }),
   getLlmGatewayStatus: () =>
     invoke<LlmGatewayStatusDto>("get_llm_gateway_status"),
+  probeLocalReadiness: () =>
+    invoke<LocalReadinessReportDto>("probe_local_readiness"),
   switchLlmRoute: (routeIdOrProvider: string, model?: string) =>
     invoke<LlmGatewayStatusDto>("switch_llm_route", {
       routeIdOrProvider,

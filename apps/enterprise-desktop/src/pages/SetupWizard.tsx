@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, AppStatusDto, CompleteSetupInput, RoleId, RolePack } from "../api";
+import LocalReadinessCard from "../components/LocalReadinessCard";
 
 const HEAVY_APPS = new Set(["cad", "solid", "photo", "vector", "fig", "film"]);
 const APP_LABELS: Record<string, string> = {
@@ -312,6 +313,9 @@ export default function SetupWizard({ onComplete }: Props) {
         {step === 3 && (
           <div>
             <h3>Chọn nhà cung cấp AI (LLM)</h3>
+            <div style={{ marginBottom: 14 }}>
+              <LocalReadinessCard compact />
+            </div>
             <div className="form-field">
               <label>Chế độ</label>
               <select

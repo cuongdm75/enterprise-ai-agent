@@ -2026,6 +2026,19 @@ impl AgentRuntime {
         check_vision_status(&cfg).await
     }
 
+    pub async fn probe_local_readiness(&self) -> crate::local_readiness::LocalReadinessReport {
+        let cfg = self.config_snapshot();
+        let options = crate::local_readiness::LocalReadinessProbeOptions::from_config(&cfg);
+        crate::local_readiness::probe_local_readiness_with_options(options).await
+    }
+
+    pub async fn probe_local_readiness_with_options(
+        &self,
+        options: crate::local_readiness::LocalReadinessProbeOptions,
+    ) -> crate::local_readiness::LocalReadinessReport {
+        crate::local_readiness::probe_local_readiness_with_options(options).await
+    }
+
     fn prepare_staged_input(
         &self,
         cfg: &AppConfig,

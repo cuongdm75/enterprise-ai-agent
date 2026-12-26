@@ -23,8 +23,9 @@ use enterprise_desktop_lib::desktop_v2::{
     export_optimization_pack_impl, get_llm_gateway_status_impl, get_session_history_impl,
     import_optimization_pack_impl, inspect_mcp_processes_impl, list_improvement_proposals_impl,
     list_synced_tools_impl, list_task_checkpoints_impl, preview_optimization_pack_impl,
-    reject_improvement_proposal_impl, resume_task_checkpoint_impl, revert_last_improvement_impl,
-    rollback_snapshot_impl, send_message_impl, switch_llm_route_impl, sync_mcp_tools_impl,
+    probe_local_readiness_impl, reject_improvement_proposal_impl, resume_task_checkpoint_impl,
+    revert_last_improvement_impl, rollback_snapshot_impl, send_message_impl,
+    switch_llm_route_impl, sync_mcp_tools_impl,
 };
 use enterprise_desktop_lib::state::{AgentStreamEvent, AppState};
 use llm_gateway::{CallRecord, ProviderKind};
@@ -1881,4 +1882,40 @@ async fn stream_thoughts_never_emit_user_prompts_and_in_flight_guard_blocks_dupl
         dup_err.contains("đang chạy"),
         "expected Vietnamese busy error, got: {dup_err}"
     );
+}
+
+#[tokio::test]
+async fn probe_local_readiness_impl_returns_clean_web_llm_fallback_without_local_runtime() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state = open_scripted_state(&tmp, BTreeMap::new());
+    state
+        .runtime
+        .update_config(|cfg| {
+            cfg.llm.provider = "gemini_web".to_string();
+            cfg.llm.model = "web/gemini-default".to_string();
+            cfg.gateway.fallback_routes = vec!["web/chatgpt-default".to_string()];
+        })
+        .expect("set web llm config");
+
+    let dto = probe_local_readiness_impl(&state)
+        .await
+        .expect("probe_local_readiness_impl must succeed even when Ollama is absent");
+    assert!(dto.is_web_llm);
+    assert!(!dto.is_local_model);
+    assert!(dto.num_ctx_warnings.is_empty());
+    assert_eq!(dto.effective_model, "web/gemini-default");
+    assert_eq!(dto.fallback_chain, vec!["web/chatgpt-default"]);
+    assert!(dto.prefix_cache_stable);
+    assert!((dto.compact_trigger_ratio - 0.72).abs() < 1e-6);
+    assert!((dto.effective_compact_trigger_ratio - 0.68).abs() < 1e-6);
+    assert!(dto.web_llm_ready_note.contains("Web LLM ($0)"));
+    assert!(dto.hardware.logical_cores >= 1);
+
+    let json = serde_json::to_value(&dto).expect("serialize camelCase");
+    assert!(json.get("effectiveModel").is_some());
+    assert!(json.get("fallbackChain").is_some());
+    assert!(json.get("prefixCacheStable").is_some());
+    assert!(json.get("compactTriggerRatio").is_some());
+    assert!(json.get("numCtxWarnings").is_some());
+    assert!(json.get("webLlmReadyNote").is_some());
 }

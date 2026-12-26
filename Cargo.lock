@@ -159,6 +159,7 @@ dependencies = [
  "llm-gateway",
  "mcp-router",
  "notify",
+ "reqwest 0.12.28",
  "research-agent",
  "serde",
  "serde_json",
