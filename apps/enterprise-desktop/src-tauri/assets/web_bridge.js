@@ -162,6 +162,11 @@
     activeReaderRequestId: null,
     activeXhr: null,
     activeXhrRequestId: null,
+    webChannelRequestId: null,
+    webChannelCtx: null,
+    webChannelActiveXhrs: new Set(),
+    webChannelRotateTimer: null,
+    webChannelGraceStartedAt: 0,
     streamStartWatchdog: null,
     lastReportedStatus: null,
     streamCompletedForRequest: false,
@@ -204,6 +209,30 @@
     state.domFallbackActiveRequestId = null;
   }
 
+  function clearWebChannelRotateTimer() {
+    if (state.webChannelRotateTimer) {
+      clearTimeout(state.webChannelRotateTimer);
+      state.webChannelRotateTimer = null;
+    }
+  }
+
+  function resetWebChannelState(reqId, abortActive) {
+    if (reqId && state.webChannelRequestId && state.webChannelRequestId !== reqId) {
+      return;
+    }
+    clearWebChannelRotateTimer();
+    const xhrsToAbort = abortActive ? Array.from(state.webChannelActiveXhrs) : [];
+    state.webChannelActiveXhrs.clear();
+    state.webChannelCtx = null;
+    state.webChannelRequestId = null;
+    state.webChannelGraceStartedAt = 0;
+    for (const x of xhrsToAbort) {
+      try {
+        x.abort();
+      } catch (_) {}
+    }
+  }
+
   function clearStreamStartWatchdog() {
     if (state.streamStartWatchdog) {
       clearTimeout(state.streamStartWatchdog);
@@ -243,6 +272,7 @@
     if (!reqId || state.streamBoundRequestId === reqId) {
       state.streamBoundRequestId = null;
     }
+    resetWebChannelState(reqId, true);
     if (xhrToAbort) {
       try {
         xhrToAbort.abort();
@@ -287,11 +317,16 @@
     if (isDone || error) {
       clearDomFallback();
       flushChunkBuffer(reqId, isDone, error);
-      if (state.activeRequestId === reqId) {
+      const wasActive = state.activeRequestId === reqId;
+      if (wasActive) {
+        state.streamCompletedForRequest = true;
         state.activeRequestId = null;
       }
       if (state.streamBoundRequestId === reqId) {
         state.streamBoundRequestId = null;
+      }
+      if (state.webChannelRequestId === reqId) {
+        resetWebChannelState(reqId, true);
       }
       return;
     }
@@ -316,12 +351,12 @@
     }
   }
 
-  function emitHeartbeat(requestId, streamCtx) {
+  function emitHeartbeat(requestId, streamCtx, force) {
     if (!requestId) return;
     const reqId = String(requestId);
     if (state.activeRequestId !== reqId) return;
     const now = Date.now();
-    if (streamCtx && streamCtx.lastHeartbeatAt && now - streamCtx.lastHeartbeatAt < 3000) {
+    if (!force && streamCtx && streamCtx.lastHeartbeatAt && now - streamCtx.lastHeartbeatAt < 3000) {
       return;
     }
     if (streamCtx) {
@@ -1105,9 +1140,7 @@
         return false;
       }
       if (first === "noop" || first === "CgA=") {
-        if (!streamCtx || !streamCtx.hasExtractedText) {
-          emitHeartbeat(requestId, streamCtx);
-        }
+        emitHeartbeat(requestId, streamCtx);
         continue;
       }
       if (first === "er") {
@@ -1125,9 +1158,7 @@
       if (typeof first !== "string" || first.length < 4) continue;
       // Ignore WebChannel handshake frames ["c", "<session>", ...]
       if (first === "c") {
-        if (!streamCtx || !streamCtx.hasExtractedText) {
-          emitHeartbeat(requestId, streamCtx);
-        }
+        emitHeartbeat(requestId, streamCtx);
         continue;
       }
 
@@ -1144,7 +1175,7 @@
         emitChunk(requestId, "", true, null);
         return true;
       }
-      if (decoded.thinking && (!streamCtx || !streamCtx.hasExtractedText)) {
+      if (decoded.thinking) {
         emitHeartbeat(requestId, streamCtx);
       }
     }
@@ -1621,11 +1652,58 @@
       return origXhrOpen.apply(this, arguments);
     };
 
+    const WEBCHANNEL_ROTATE_GRACE_MS = 3000;
+    const WEBCHANNEL_MAX_GRACE_MS = 12000;
+
+    const scheduleWebChannelGraceCheck = (reqId, streamCtx) => {
+      clearWebChannelRotateTimer();
+      if (!state.webChannelGraceStartedAt) {
+        state.webChannelGraceStartedAt = Date.now();
+      }
+      state.webChannelRotateTimer = setTimeout(() => {
+        state.webChannelRotateTimer = null;
+        if (
+          state.activeRequestId !== reqId ||
+          state.streamCompletedForRequest ||
+          state.webChannelRequestId !== reqId
+        ) {
+          return;
+        }
+        if (state.webChannelActiveXhrs.size > 0) {
+          return;
+        }
+        const elapsed = Date.now() - (state.webChannelGraceStartedAt || Date.now());
+        if (isGeminiStopButtonVisible() && elapsed < WEBCHANNEL_MAX_GRACE_MS) {
+          emitHeartbeat(reqId, streamCtx, true);
+          scheduleWebChannelGraceCheck(reqId, streamCtx);
+          return;
+        }
+        if (streamCtx && streamCtx.hasExtractedText) {
+          emitChunk(reqId, "", true, null);
+          return;
+        }
+        if (state.domFallbackActiveRequestId === reqId) {
+          return;
+        }
+        const pageStatus = detectPageState(true);
+        if (pageStatus === "login_required" || pageStatus === "attention_needed") {
+          emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+        } else {
+          emitChunk(
+            reqId,
+            "",
+            true,
+            "EMPTY_STREAM_RESPONSE: Gemini XHR completed with no parseable assistant text"
+          );
+        }
+      }, WEBCHANNEL_ROTATE_GRACE_MS);
+    };
+
     window.XMLHttpRequest.prototype.send = function () {
       const urlStr = this.__eaaUrl || "";
       const method = this.__eaaMethod || "";
       const reqId = state.activeRequestId;
-      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr, method)) {
+      if (!reqId || state.streamCompletedForRequest || !matchesStreamUrl(urlStr, method)) {
         if (reqId && !matchesStreamUrl(urlStr, method)) {
           recordUnmatchedPostUrl(urlStr, method);
         }
@@ -1637,18 +1715,58 @@
       const isWebChannel =
         adapter.streamFormat === "gemini_batch" &&
         /\/v1\/processSession(?:$|[/?#])/.test(getUrlPathname(urlStr));
+
+      if (!isWebChannel && state.streamBoundRequestId === reqId) {
+        return origXhrSend.apply(this, arguments);
+      }
+      if (
+        isWebChannel &&
+        state.streamBoundRequestId === reqId &&
+        state.webChannelRequestId !== reqId
+      ) {
+        return origXhrSend.apply(this, arguments);
+      }
+
+      const isRotation =
+        isWebChannel && state.webChannelRequestId === reqId && Boolean(state.webChannelCtx);
+      if (isWebChannel) {
+        clearWebChannelRotateTimer();
+        state.webChannelGraceStartedAt = 0;
+        if (!isRotation) {
+          state.webChannelRequestId = reqId;
+          state.webChannelCtx = createStreamContext();
+          state.webChannelActiveXhrs.clear();
+        }
+        state.webChannelActiveXhrs.add(xhr);
+      }
+
       state.streamBoundRequestId = reqId;
       state.activeXhr = xhr;
       state.activeXhrRequestId = reqId;
       clearStreamStartWatchdog();
 
-      const streamCtx = createStreamContext();
+      const streamCtx = isWebChannel ? state.webChannelCtx : createStreamContext();
+      if (isRotation) {
+        emitHeartbeat(reqId, streamCtx, true);
+      }
       let processedLen = 0;
       let lineBuffer = "";
       let finished = false;
       let checkedStatus = false;
 
+      const detachWebChannelXhr = () => {
+        state.webChannelActiveXhrs.delete(xhr);
+        if (state.activeXhr === xhr) {
+          const nextXhr = state.webChannelActiveXhrs.values().next().value || null;
+          state.activeXhr = nextXhr;
+          state.activeXhrRequestId = nextXhr ? reqId : null;
+        }
+      };
+
       const cleanupXhr = () => {
+        if (isWebChannel) {
+          resetWebChannelState(reqId, true);
+        }
         if (state.activeXhr === xhr) {
           state.activeXhr = null;
           state.activeXhrRequestId = null;
@@ -1659,8 +1777,24 @@
         state.streamCompletedForRequest = true;
       };
 
+      const handleXhrFailure = (errMsg) => {
+        if (finished || state.activeRequestId !== reqId || state.streamCompletedForRequest) {
+          return;
+        }
+        finished = true;
+        if (isWebChannel) {
+          detachWebChannelXhr();
+          if (state.webChannelActiveXhrs.size > 0) {
+            emitHeartbeat(reqId, streamCtx, true);
+            return;
+          }
+        }
+        emitChunk(reqId, "", true, errMsg);
+        cleanupXhr();
+      };
+
       const drainAvailableText = (flushTail) => {
-        if (finished || state.activeRequestId !== reqId) return;
+        if (finished || state.activeRequestId !== reqId || state.streamCompletedForRequest) return;
         if (!checkedStatus && xhr.readyState >= 2 && xhr.status > 0) {
           checkedStatus = true;
           if (xhr.status === 429) {
@@ -1730,7 +1864,12 @@
             }
           }
         }
-        if (flushTail && !finished && state.activeRequestId === reqId) {
+        if (
+          flushTail &&
+          !finished &&
+          state.activeRequestId === reqId &&
+          !state.streamCompletedForRequest
+        ) {
           if (lineBuffer.trim()) {
             if (isWebChannel) {
               const drained = drainWebChannelFrames(lineBuffer + "\n", (frame) =>
@@ -1742,8 +1881,21 @@
             }
             lineBuffer = "";
           }
-          if (!finished && state.activeRequestId === reqId) {
+          if (
+            !finished &&
+            state.activeRequestId === reqId &&
+            !state.streamCompletedForRequest
+          ) {
             finished = true;
+            if (isWebChannel) {
+              // Non-terminal WebChannel GET close (60s rotation): hand off to GET #2 or grace timer.
+              detachWebChannelXhr();
+              emitHeartbeat(reqId, streamCtx, true);
+              if (state.webChannelActiveXhrs.size === 0) {
+                scheduleWebChannelGraceCheck(reqId, streamCtx);
+              }
+              return;
+            }
             if (
               adapter.streamFormat === "gemini_batch" &&
               streamCtx.sawResponseBytes &&
@@ -1752,10 +1904,6 @@
               const pageStatus = detectPageState(true);
               if (pageStatus === "login_required" || pageStatus === "attention_needed") {
                 emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
-              } else if (isWebChannel && state.domFallbackActiveRequestId === reqId) {
-                // Keep waiting on DOM fallback if it already took over
-                cleanupXhr();
-                return;
               } else {
                 emitChunk(
                   reqId,
@@ -1777,57 +1925,36 @@
         if (xhr.readyState === 3) {
           drainAvailableText(false);
         } else if (xhr.readyState === 4) {
-          if (xhr.status === 0 && !finished && state.activeRequestId === reqId) {
-            finished = true;
-            emitChunk(reqId, "", true, "XHR_NETWORK_ERROR: status 0");
-            cleanupXhr();
+          if (xhr.status === 0) {
+            handleXhrFailure("XHR_NETWORK_ERROR: status 0");
           } else {
             drainAvailableText(true);
           }
         }
       });
       xhr.addEventListener("error", () => {
-        if (!finished && state.activeRequestId === reqId) {
-          finished = true;
-          emitChunk(reqId, "", true, "XHR_ERROR: network request failed");
-          cleanupXhr();
-        }
+        handleXhrFailure("XHR_ERROR: network request failed");
       });
       xhr.addEventListener("abort", () => {
-        if (!finished && state.activeRequestId === reqId) {
-          finished = true;
-          emitChunk(reqId, "", true, "XHR_ABORTED");
-          cleanupXhr();
-        }
+        handleXhrFailure("XHR_ABORTED");
       });
       xhr.addEventListener("timeout", () => {
-        if (!finished && state.activeRequestId === reqId) {
-          finished = true;
-          emitChunk(reqId, "", true, "XHR_TIMEOUT");
-          cleanupXhr();
-        }
+        handleXhrFailure("XHR_TIMEOUT");
       });
 
       try {
         return origXhrSend.apply(this, arguments);
       } catch (err) {
-        if (!finished && state.activeRequestId === reqId) {
-          finished = true;
-          emitChunk(
-            reqId,
-            "",
-            true,
-            "XHR_SEND_ERROR: " + (err && err.message ? err.message : String(err))
-          );
-          cleanupXhr();
-        }
+        handleXhrFailure(
+          "XHR_SEND_ERROR: " + (err && err.message ? err.message : String(err))
+        );
         throw err;
       }
     };
   }
 
   const INVALID_SEND_TESTID_RE = /(?:^|[-_\s])(stop|voice|speech|mic|micro|microphone|dictat\w*|attach|attachment|upload|file|menu|model|mode|cancel|abort|plus|add-file)(?:$|[-_\s])/i;
-  const INVALID_SEND_TEXT_RE = /\b(stop|stopping|dừng|cancel|abort|interrupt|voice|speech|mic|micro|microphone|dictat\w*|listen|ghi\s*âm|giọng\s*nói|audio|speak|attach|attachment|upload|file|paperclip|đính\s*kèm|tải\s*lên|thêm\s*tệp|menu|more\s+options|settings|model\s*picker|mode\s*picker|chọn\s*mô\s*hình|dropdown)\b/i;
+  const INVALID_SEND_TEXT_RE = /\b(stop|stopping|dừng|ngừng(?:\s+tạo\s+câu\s+trả\s+lời)?|cancel|abort|interrupt|voice|speech|mic|micro|microphone|dictat\w*|listen|ghi\s*âm|giọng\s*nói|audio|speak|attach|attachment|upload|file|paperclip|đính\s*kèm|tải\s*lên|thêm\s*tệp|menu|more\s+options|settings|model\s*picker|mode\s*picker|chọn\s*mô\s*hình|dropdown)\b/i;
 
   function isInvalidSendButton(el) {
     if (!el || typeof el.getAttribute !== "function") return true;
@@ -2652,7 +2779,7 @@
   function isGeminiStopButtonVisible() {
     try {
       const stop = document.querySelector(
-        "button[aria-label*='Stop'], button[aria-label*='Dừng'], .stop-icon, button[data-test-id='stop-button']"
+        "button[aria-label*='Stop'], button[aria-label*='Dừng'], button[aria-label*='Ngừng'], button[mattooltip*='Stop'], button[mattooltip*='Dừng'], button[mattooltip*='Ngừng'], .stop-icon, button[data-test-id='stop-button']"
       );
       return Boolean(stop && isVisible(stop));
     } catch (_) {

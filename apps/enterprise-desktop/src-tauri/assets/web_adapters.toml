@@ -346,6 +346,12 @@ tier = "thinking"
 match_patterns = ["thinking", "deep think", "reason", "tư duy", "suy luận"]
 
 [[providers.gemini_web.known_models]]
+id = "auto"
+label = "Auto"
+tier = "fast"
+match_patterns = ["auto", "tự động", "tu dong"]
+
+[[providers.gemini_web.known_models]]
 id = "flash"
 label = "Gemini Flash"
 tier = "fast"

@@ -413,7 +413,7 @@ class FakeXMLHttpRequest {
 FakeXMLHttpRequest._instances = [];
 FakeXMLHttpRequest._onSend = null;
 
-function createBridgeEnv(adapter, { href = "https://example.com/", onFetch, onXhrSend } = {}) {
+function createBridgeEnv(adapter, { href = "https://example.com/", onFetch, onXhrSend, now } = {}) {
   const chunks = [];
   const bridgeEvents = [];
   const timers = [];
@@ -503,6 +503,13 @@ function createBridgeEnv(adapter, { href = "https://example.com/", onFetch, onXh
     window: windowObj,
     document,
     Document: function () {},
+    Date: now
+      ? class FakeDate extends Date {
+          static now() {
+            return now();
+          }
+        }
+      : Date,
     URL,
     TextDecoder,
     atob,
@@ -608,6 +615,8 @@ test("web_adapters.toml preserves critical invariants and tightens Claude/ChatGP
   assert.ok(gemini.streamEndpointPatterns.includes("StreamGenerate"));
   assert.ok(gemini.modelOptionSelectors.includes("gem-menu-item"));
   assert.ok(ADAPTERS_TOML.includes('id = "helium"'));
+  assert.ok(ADAPTERS_TOML.includes('id = "auto"'));
+  assert.ok(ADAPTERS_TOML.includes('"tự động"'));
 });
 
 // ---------------------------------------------------------------------------
@@ -1239,4 +1248,203 @@ test("AUTH_REQUIRED on HTTP 401/403, login redirect, CAPTCHA, and RATE_LIMITED o
   const capOk = await capEnv.bridge.sendPrompt("req-cap", "hi", false);
   assert.equal(capOk, false);
   assert.match(capEnv.chunks.at(-1).error, /^AUTH_REQUIRED:/);
+});
+
+// ---------------------------------------------------------------------------
+// 6. S18-01: Gemini WebChannel 60s GET rotation, post-delta heartbeats, vi stop
+// ---------------------------------------------------------------------------
+test("Gemini WebChannel overlapping GET #1 -> GET #2 rotation preserves cumulative text, emits post-delta noop heartbeats, and ignores GET #1 non-terminal close/error", async () => {
+  let fakeNow = Date.now();
+  const adapter = loadProviderAdapterFromToml("gemini_web");
+  const env = createBridgeEnv(adapter, {
+    href: "https://gemini.google.com/app",
+    now: () => fakeNow,
+  });
+  const input = new FakeElement("div", { class: "ql-editor", contenteditable: "true" });
+  const sendBtn = new FakeElement("button", { "aria-label": "Gửi tin nhắn" });
+  env.body.appendChild(input);
+  env.body.appendChild(sendBtn);
+
+  await env.bridge.sendPrompt("req-wc-rot-overlap", "hi", false);
+
+  // GET #1 opens and emits pre-delta noop + partial text
+  const get1 = new env.window.XMLHttpRequest();
+  get1.open("GET", "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=rpc&CI=0&TYPE=xmlhttp");
+  get1.send(null);
+  get1.pushChunk(webChannelFrame(1, "noop"));
+  get1.pushChunk(
+    webChannelFrame(
+      2,
+      buildGeminiCandidateProto({ text: "Xin chào ", statusFlag: 0, candDoneFlag: 1 })
+    )
+  );
+  await env.flushAsync(15);
+  env.runTimersByMs((ms) => ms === 16);
+  await env.flushAsync(10);
+
+  // GET #2 opens while GET #1 is still open (60s overlapping rotation)
+  const get2 = new env.window.XMLHttpRequest();
+  get2.open("GET", "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=rpc&CI=1&TYPE=xmlhttp");
+  get2.send(null);
+  await env.flushAsync(10);
+
+  // GET #1 closes non-terminally (HTTP 200 without done/stop/close) and fires error afterwards
+  get1.finish(200);
+  get1._emit("error");
+  await env.flushAsync(15);
+
+  assert.equal(
+    env.chunks.some((c) => c.isDone === true || c.error !== null),
+    false,
+    "non-terminal GET #1 close/error must not finalize request while GET #2 is active"
+  );
+
+  // Advance past 3000ms heartbeat throttle and verify POST-DELTA noop emits a heartbeat
+  fakeNow += 3500;
+  const hbCountBefore = env.chunks.filter((c) => c.heartbeat === true).length;
+  get2.pushChunk(webChannelFrame(3, "noop"));
+  await env.flushAsync(10);
+  const hbCountAfter = env.chunks.filter((c) => c.heartbeat === true).length;
+  assert.ok(
+    hbCountAfter > hbCountBefore,
+    "noop frame after first extracted text must emit a post-delta heartbeat"
+  );
+
+  // GET #2 finishes with cumulative text (must NOT duplicate 'Xin chào ')
+  get2.pushChunk(
+    webChannelFrame(
+      4,
+      buildGeminiCandidateProto({ text: "Xin chào Gemini!", statusFlag: 1, candDoneFlag: 2 })
+    )
+  );
+  await env.flushAsync(25);
+  env.runTimersByMs((ms) => ms === 16);
+  await env.flushAsync(15);
+
+  assert.equal(env.chunks.map((c) => c.delta).join(""), "Xin chào Gemini!");
+  assert.equal(env.chunks.at(-1).isDone, true);
+  assert.equal(env.chunks.at(-1).error, null);
+});
+
+test("Gemini WebChannel gap rotation keeps request alive during 20ms gap before GET #2 opens (no EMPTY_STREAM_RESPONSE)", async () => {
+  const adapter = loadProviderAdapterFromToml("gemini_web");
+  const env = createBridgeEnv(adapter, { href: "https://gemini.google.com/app" });
+  const input = new FakeElement("div", { class: "ql-editor", contenteditable: "true" });
+  const sendBtn = new FakeElement("button", { "aria-label": "Gửi tin nhắn" });
+  env.body.appendChild(input);
+  env.body.appendChild(sendBtn);
+
+  await env.bridge.sendPrompt("req-wc-rot-gap", "hi", false);
+
+  const get1 = new env.window.XMLHttpRequest();
+  get1.open("GET", "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=rpc&CI=0&TYPE=xmlhttp");
+  get1.send(null);
+  get1.pushChunk(webChannelFrame(1, "noop"));
+  const preCloseTimerIds = new Set(env.timers.map((t) => t.id));
+  // Close GET #1 non-terminally BEFORE GET #2 opens (with zero text emitted yet)
+  get1.finish(200);
+  await env.flushAsync(10);
+
+  assert.equal(
+    env.chunks.some((c) => c.isDone === true || c.error !== null),
+    false,
+    "non-terminal GET #1 close must enter 3000ms grace window instead of emitting EMPTY_STREAM_RESPONSE"
+  );
+  const graceTimersBefore = env.timers.filter(
+    (t) => t.ms === 3000 && !t.cleared && !preCloseTimerIds.has(t.id)
+  );
+  assert.equal(graceTimersBefore.length, 1, "3000ms WebChannel grace timer must be armed");
+
+  // Simulate 20ms rotation gap before GET #2 opens
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const get2 = new env.window.XMLHttpRequest();
+  get2.open("GET", "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=rpc&CI=1&TYPE=xmlhttp");
+  get2.send(null);
+  await env.flushAsync(10);
+
+  assert.equal(
+    graceTimersBefore[0].cleared,
+    true,
+    "attaching rotated GET #2 must cancel the pending grace timer"
+  );
+
+  get2.pushChunk(
+    webChannelFrame(
+      2,
+      buildGeminiCandidateProto({ text: "Gap OK!", statusFlag: 1, candDoneFlag: 2 })
+    )
+  );
+  await env.flushAsync(25);
+  env.runTimersByMs((ms) => ms === 16);
+  await env.flushAsync(15);
+
+  assert.equal(env.chunks.map((c) => c.delta).join(""), "Gap OK!");
+  assert.equal(
+    env.chunks.some((c) => String(c.error || "").includes("EMPTY_STREAM_RESPONSE")),
+    false
+  );
+  assert.equal(env.chunks.at(-1).isDone, true);
+  assert.equal(env.chunks.at(-1).error, null);
+});
+
+test("Vietnamese stop label 'Ngừng tạo câu trả lời' extends WebChannel grace via isGeminiStopButtonVisible and is rejected by isInvalidSendButton", async () => {
+  let fakeNow = Date.now();
+  const adapter = loadProviderAdapterFromToml("gemini_web");
+  const env = createBridgeEnv(adapter, {
+    href: "https://gemini.google.com/app",
+    now: () => fakeNow,
+  });
+  const input = new FakeElement("div", { class: "ql-editor", contenteditable: "true" });
+  const viStopBtn = new FakeElement("button", {
+    class: "send-button",
+    "aria-label": "Ngừng tạo câu trả lời",
+  });
+  env.body.appendChild(input);
+  env.body.appendChild(viStopBtn);
+
+  // sendPrompt must reject 'Ngừng tạo câu trả lời' as an invalid send button
+  const sendPromise = env.bridge.sendPrompt("req-vi-stop", "hello", false);
+  await env.flushAsync(10);
+  env.runTimersByMs((ms) => ms === 2500);
+  await sendPromise;
+
+  assert.equal(
+    viStopBtn.clickCount,
+    0,
+    "isInvalidSendButton must reject Vietnamese 'Ngừng tạo câu trả lời' button"
+  );
+  assert.ok(
+    input.dispatchedEvents.some((e) => e instanceof FakeKeyboardEvent && e.key === "Enter"),
+    "must fall back to Enter when only Vietnamese stop button exists"
+  );
+
+  // Open WebChannel GET #1 and close non-terminally while Vietnamese stop button is visible
+  const get1 = new env.window.XMLHttpRequest();
+  get1.open("GET", "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=rpc&CI=0&TYPE=xmlhttp");
+  get1.send(null);
+  get1.pushChunk(webChannelFrame(1, "noop"));
+  get1.finish(200);
+  await env.flushAsync(10);
+
+  // First 3000ms grace check sees visible 'Ngừng tạo câu trả lời' -> emits heartbeat & re-arms
+  const hbBefore = env.chunks.filter((c) => c.heartbeat === true).length;
+  fakeNow += 3000;
+  env.runTimersByMs((ms) => ms === 3000);
+  await env.flushAsync(10);
+
+  assert.equal(
+    env.chunks.some((c) => c.isDone === true || c.error !== null),
+    false,
+    "visible Vietnamese stop button must keep WebChannel grace window alive"
+  );
+  assert.ok(
+    env.chunks.filter((c) => c.heartbeat === true).length > hbBefore,
+    "extended grace check must emit a heartbeat"
+  );
+
+  // Advance past max 12000ms grace window -> terminates cleanly instead of hanging forever
+  fakeNow += 12000;
+  env.runTimersByMs((ms) => ms === 3000);
+  await env.flushAsync(10);
+  assert.match(env.chunks.at(-1).error || "", /^EMPTY_STREAM_RESPONSE:/);
 });
