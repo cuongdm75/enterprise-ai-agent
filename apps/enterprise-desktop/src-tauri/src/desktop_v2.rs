@@ -137,6 +137,8 @@ pub struct GatewayRouteInfoDto {
     pub is_primary: bool,
     pub is_fallback: bool,
     pub has_api_key: bool,
+    #[serde(default)]
+    pub circuit_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2317,9 +2319,9 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
     let state_active_route = state.active_route_id();
     let fallback_routes = cfg.gateway.fallback_routes.clone();
 
-    let mut routes: Vec<GatewayRouteInfoDto> =
-        match build_gateway_with_web_transport(&cfg, None, rt.web_transport()) {
-        Ok(gw) => gw
+    let built_gateway = build_gateway_with_web_transport(&cfg, None, rt.web_transport()).ok();
+    let mut routes: Vec<GatewayRouteInfoDto> = match built_gateway.as_ref() {
+        Some(gw) => gw
             .describe_routes()
             .into_iter()
             .map(|summary| {
@@ -2354,6 +2356,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                     .as_deref()
                     .map(|active| summary.id.eq_ignore_ascii_case(active))
                     .unwrap_or(summary.is_primary);
+                let circuit_open = gw.is_route_circuit_open(&summary.id);
                 GatewayRouteInfoDto {
                     id: summary.id,
                     provider,
@@ -2362,10 +2365,11 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                     is_primary,
                     is_fallback,
                     has_api_key,
+                    circuit_open,
                 }
             })
             .collect(),
-        Err(_) => {
+        None => {
             if !cfg.gateway.routes.is_empty() {
                 let primary_id = state_active_route
                     .as_deref()
@@ -2417,6 +2421,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                             is_primary,
                             is_fallback,
                             has_api_key,
+                            circuit_open: false,
                         }
                     })
                     .collect()
@@ -2444,6 +2449,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                     is_primary: true,
                     is_fallback: false,
                     has_api_key,
+                    circuit_open: false,
                 }]
             }
         }
@@ -2487,6 +2493,9 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                 r.is_primary = false;
             }
         }
+        let circuit_open = built_gateway
+            .as_ref()
+            .is_some_and(|gw| gw.is_route_circuit_open(alias));
         if let Some(existing) = routes.iter_mut().find(|r| {
             r.id.eq_ignore_ascii_case(alias)
                 || r.model.eq_ignore_ascii_case(alias)
@@ -2498,6 +2507,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
             existing.has_api_key = false;
             existing.is_primary = existing.is_primary || is_primary;
             existing.is_fallback = existing.is_fallback || is_fallback;
+            existing.circuit_open = existing.circuit_open || circuit_open;
         } else if is_connected || is_primary || is_fallback {
             routes.push(GatewayRouteInfoDto {
                 id: alias.to_string(),
@@ -2507,6 +2517,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
                 is_primary,
                 is_fallback,
                 has_api_key: false,
+                circuit_open,
             });
         }
     }

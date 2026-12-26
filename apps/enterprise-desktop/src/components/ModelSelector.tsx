@@ -260,47 +260,57 @@ function ModelSelector({
                     !isConnected ? "dimmed" : ""
                   }`}
                 >
-                  <button
-                    type="button"
-                    className="model-selector-item-btn"
-                    disabled={!isConnected}
-                    onClick={() =>
-                      handleChoose(acc.modelAlias, acc.selectedModel || acc.modelAlias)
-                    }
-                  >
-                    <div className="model-selector-item-top">
-                      <span className="model-selector-item-title">
-                        <span
-                          className="model-selector-mini-mark"
-                          style={{ background: meta.accentColor }}
-                        >
-                          {meta.shortMark}
-                        </span>
-                        <span>{meta.name}</span>
-                      </span>
-                      {isConnected ? (
-                        <span className="web-cost-badge compact">Gói Web • $0</span>
-                      ) : (
-                        <span className={`web-status-badge compact ${statusUi.className}`}>
-                          {statusUi.label}
-                        </span>
-                      )}
-                    </div>
-                    <div className="model-selector-item-sub">
-                      <code>{acc.selectedModel || acc.modelAlias}</code>
-                      {acc.activeModel ? ` • UI: ${acc.activeModel}` : ""}
-                      {acc.displayName ? ` • ${acc.displayName}` : ""}
-                    </div>
-                  </button>
-                  {isConnected && variants.length > 0 && (
-                    <div
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        gap: 4,
-                        padding: "0 10px 8px",
-                      }}
+                  <div className="model-selector-item-row">
+                    <button
+                      type="button"
+                      className="model-selector-item-btn"
+                      disabled={!isConnected}
+                      onClick={() =>
+                        handleChoose(acc.modelAlias, acc.selectedModel || acc.modelAlias)
+                      }
                     >
+                      <div className="model-selector-item-top">
+                        <span className="model-selector-item-title">
+                          <span
+                            className="model-selector-mini-mark"
+                            style={{ background: meta.accentColor }}
+                          >
+                            {meta.shortMark}
+                          </span>
+                          <span>{meta.name}</span>
+                        </span>
+                        {isConnected ? (
+                          <span className="web-cost-badge compact">Gói Web • $0</span>
+                        ) : (
+                          <span className={`web-status-badge compact ${statusUi.className}`}>
+                            {statusUi.label}
+                          </span>
+                        )}
+                      </div>
+                      <div className="model-selector-item-sub">
+                        <code>{acc.selectedModel || acc.modelAlias}</code>
+                        {acc.activeModel ? ` • UI: ${acc.activeModel}` : ""}
+                        {acc.displayName ? ` • ${acc.displayName}` : ""}
+                      </div>
+                    </button>
+                    {!isConnected && (
+                      <button
+                        type="button"
+                        className="model-selector-login-link"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpen(false);
+                          onRequestWebLogin(acc.provider);
+                        }}
+                      >
+                        {acc.status === "requires_attention"
+                          ? "Xác minh ngay"
+                          : "Đăng nhập để dùng"}
+                      </button>
+                    )}
+                  </div>
+                  {isConnected && variants.length > 0 && (
+                    <div className="model-selector-variants">
                       {variants.map((variant) => {
                         const isVariantActive =
                           activeWebModelLower === variant.modelAlias.toLowerCase();
@@ -308,15 +318,7 @@ function ModelSelector({
                           <button
                             key={variant.modelAlias}
                             type="button"
-                            className={`badge ${isVariantActive ? "primary" : ""}`}
-                            style={{
-                              cursor: "pointer",
-                              fontSize: 11,
-                              padding: "2px 7px",
-                              border: isVariantActive
-                                ? "1px solid var(--accent)"
-                                : "1px solid var(--border)",
-                            }}
+                            className={`badge model-selector-variant-pill ${isVariantActive ? "primary" : ""}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleChoose(acc.modelAlias, variant.modelAlias);
@@ -328,21 +330,6 @@ function ModelSelector({
                         );
                       })}
                     </div>
-                  )}
-                  {!isConnected && (
-                    <button
-                      type="button"
-                      className="model-selector-login-link"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setOpen(false);
-                        onRequestWebLogin(acc.provider);
-                      }}
-                    >
-                      {acc.status === "requires_attention"
-                        ? "Xác minh ngay"
-                        : "Đăng nhập để dùng"}
-                    </button>
                   )}
                 </div>
               );

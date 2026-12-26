@@ -1006,6 +1006,7 @@ export interface GatewayRouteInfoDto {
   isPrimary: boolean;
   isFallback: boolean;
   hasApiKey: boolean;
+  circuitOpen?: boolean;
 }
 
 export interface LlmGatewayStatusDto {

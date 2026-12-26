@@ -2043,6 +2043,7 @@ fn get_llm_gateway_status_impl_forces_null_base_url_and_false_has_api_key_for_al
             .unwrap_or_else(|| panic!("missing web route {alias} in Err branch"));
         assert_eq!(route.base_url, None, "Err branch base_url for {alias}");
         assert!(!route.has_api_key, "Err branch has_api_key for {alias}");
+        assert!(!route.circuit_open, "Err branch circuit_open for {alias}");
     }
 
     // 2. Ok(gw) branch (with WebSessionTransport attached) + WebProviderKind::ALL loop
@@ -2060,6 +2061,7 @@ fn get_llm_gateway_status_impl_forces_null_base_url_and_false_has_api_key_for_al
             .unwrap_or_else(|| panic!("missing web route {alias} in Ok branch"));
         assert_eq!(route.base_url, None, "Ok branch base_url for {alias}");
         assert!(!route.has_api_key, "Ok branch has_api_key for {alias}");
+        assert!(!route.circuit_open, "Ok branch circuit_open for {alias}");
     }
 
     // 3. Single-route fallback branch (empty gateway.routes, cfg.llm = web/gemini-default)
@@ -2093,4 +2095,5 @@ fn get_llm_gateway_status_impl_forces_null_base_url_and_false_has_api_key_for_al
         .expect("solo gemini web route");
     assert_eq!(gemini_solo.base_url, None, "solo branch base_url");
     assert!(!gemini_solo.has_api_key, "solo branch has_api_key");
+    assert!(!gemini_solo.circuit_open, "solo branch circuit_open");
 }

@@ -655,14 +655,29 @@ impl WebAccountProvider {
                     let step_timeout = remaining.min(per_step_cap);
                     let next_event = tokio::time::timeout(step_timeout, rx.recv())
                         .await
-                        .map_err(|_| GatewayError::TimeoutDetail {
-                            provider: self.id.clone(),
-                            timeout_secs: step_timeout.as_secs().max(1),
-                            phase: if saw_first_chunk {
-                                "mid-stream chunk idle timeout".to_string()
-                            } else {
-                                "waiting for first token (TTFT) from WebView tab".to_string()
-                            },
+                        .map_err(|_| {
+                            let elapsed_secs = send_started
+                                .elapsed()
+                                .as_secs()
+                                .max(step_timeout.as_secs())
+                                .max(1);
+                            let overall_expired_mid_stream =
+                                saw_first_chunk && remaining <= per_step_cap;
+                            GatewayError::TimeoutDetail {
+                                provider: self.id.clone(),
+                                timeout_secs: if !saw_first_chunk || overall_expired_mid_stream {
+                                    elapsed_secs
+                                } else {
+                                    step_timeout.as_secs().max(1)
+                                },
+                                phase: if overall_expired_mid_stream {
+                                    "overall turn deadline expired mid-stream".to_string()
+                                } else if saw_first_chunk {
+                                    "mid-stream chunk idle timeout".to_string()
+                                } else {
+                                    "waiting for first token (TTFT) from WebView tab".to_string()
+                                },
+                            }
                         })?;
 
                     let Some(event) = next_event else {
@@ -1518,7 +1533,8 @@ mod tests {
         assert_eq!(resp.content, "final thought");
         assert_eq!(resp.usage.completion_tokens, estimate_tokens_local("final thought"));
 
-        // Infinite heartbeats must still fail at overall_deadline.
+        // Infinite heartbeats must still fail at overall_deadline and report total elapsed
+        // turn duration rather than the truncated final step_timeout.
         let infinite_transport = Arc::new(HeartbeatTransport {
             heartbeats_before_delta: 50,
             interval_ms: 300,
@@ -1537,10 +1553,91 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, GatewayError::TimeoutDetail { .. }),
-            "expected TimeoutDetail when overall_deadline expires, got: {err:?}"
-        );
+        match err {
+            GatewayError::TimeoutDetail {
+                timeout_secs,
+                ref phase,
+                ..
+            } => {
+                assert!(
+                    timeout_secs >= 2,
+                    "expected total elapsed >= 2s after heartbeats, got {timeout_secs}s (phase={phase})"
+                );
+                assert!(
+                    phase.contains("first token (TTFT)") || phase.contains("overall turn deadline"),
+                    "unexpected phase diagnostic: {phase}"
+                );
+            }
+            other => panic!("expected TimeoutDetail when overall_deadline expires, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ttft_expiry_reports_total_elapsed_not_final_step_timeout() {
+        struct StalledHeartbeatTransport;
+
+        #[async_trait]
+        impl WebSessionTransport for StalledHeartbeatTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    // Heartbeat at ~1.6s keeps turn alive past the 2s cap, then goes silent so the
+                    // final step_timeout is truncated to ~1.4s (< 2s) out of a 3s overall budget.
+                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    let _ = tx.send(WebStreamEvent::Heartbeat).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        let provider =
+            WebAccountProvider::new(WebProviderKind::GeminiWeb, Arc::new(StalledHeartbeatTransport))
+                .with_timeout_secs(3)
+                .with_first_token_timeout_secs(2)
+                .with_chunk_idle_timeout_secs(2);
+        let err = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("slow start")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            GatewayError::TimeoutDetail {
+                timeout_secs,
+                ref phase,
+                ..
+            } => {
+                assert!(
+                    timeout_secs >= 2,
+                    "expected total elapsed >= 2s (not final truncated step_timeout), got {timeout_secs}s"
+                );
+                assert!(
+                    phase.contains("first token (TTFT)"),
+                    "expected TTFT phase diagnostic, got: {phase}"
+                );
+            }
+            other => panic!("expected TimeoutDetail, got: {other:?}"),
+        }
     }
 
     #[tokio::test]

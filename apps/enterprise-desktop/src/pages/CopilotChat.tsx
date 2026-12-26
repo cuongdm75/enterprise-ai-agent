@@ -34,6 +34,7 @@ import {
   WebProviderAttentionEvent,
   WebProviderId,
 } from "../api";
+import ChatMarkdown from "../components/ChatMarkdown";
 import ModelSelector from "../components/ModelSelector";
 import {
   DEFAULT_WEB_ACCOUNTS,
@@ -325,7 +326,7 @@ const ChatMessagesList = memo(function ChatMessagesList({
             </span>
           </div>
         )}
-        {m.content}
+        {m.role === "assistant" ? <ChatMarkdown content={m.content} /> : m.content}
       </div>
     );
   };
