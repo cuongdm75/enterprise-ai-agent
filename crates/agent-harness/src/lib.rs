@@ -2339,6 +2339,8 @@ impl Harness {
                     Option<mcp_router::ValidationFeedback>,
                 )> = None;
                 for tc in &tool_calls_to_run {
+                    let guard_blocked =
+                        mcp_router::PreMcpCommandGuard::check(&tc.name, &tc.arguments).is_blocked();
                     let cand_schema = resolve_tool_schema(
                         &tc.name,
                         dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
@@ -2363,6 +2365,19 @@ impl Harness {
                         dynamic_router.as_ref().map(|(_, _, st)| st),
                         dynamic_subtool_snapshot.as_deref(),
                     );
+                    if guard_blocked
+                        && !matches!(
+                            verdict,
+                            tool_retry::ToolCallVerdict::RetryRewind {
+                                kind: tool_retry::WrongToolKind::Tier3HiddenRedirect,
+                                ..
+                            }
+                        )
+                    {
+                        // Let the main tool loop record a deterministic `validation_error` step
+                        // with structured feedback instead of rewinding or touching MCP.
+                        continue;
+                    }
                     if let tool_retry::ToolCallVerdict::RetryRewind {
                         kind,
                         reason,
@@ -2466,6 +2481,8 @@ impl Harness {
                     let mut batch: Vec<(usize, String, Value)> = Vec::new();
                     for (j, cand) in tool_calls_to_run.iter().enumerate().skip(tc_idx) {
                         if mcp_router::is_meta_tool(&cand.name)
+                            || mcp_router::PreMcpCommandGuard::check(&cand.name, &cand.arguments)
+                                .is_blocked()
                             || cand.name.starts_with("board__")
                             || cand.name.starts_with("checkpoint__")
                         {
@@ -2711,6 +2728,85 @@ impl Harness {
                             Some((&checkpoint_state, &active_tools)),
                         );
                     }
+                    continue;
+                }
+
+                // System 1 Pre-MCP Command & Schema Guard (0-token, deterministic):
+                // Runs BEFORE schema lookup and MCP/CLI dispatch so nonexistent tools
+                // (e.g. `photo__list_commands`, `photo__execute`) and known bad args/commands
+                // are rejected immediately with structured self-correction feedback.
+                if let mcp_router::CommandGuardOutcome::Blocked(violation) =
+                    mcp_router::PreMcpCommandGuard::check(&tc.name, &tc.arguments)
+                {
+                    let latency = started.elapsed().as_millis() as i64;
+                    let err_msg = violation.to_error_message();
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(tc.name.clone()),
+                        args_json: Some(tc.arguments.to_string()),
+                        result_ref: Some(err_msg.clone()),
+                        status: "validation_error".to_string(),
+                        latency_ms: latency,
+                        created_at: Utc::now(),
+                    })?;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "command_guard_blocked",
+                        json!({
+                            "step_no": step_no,
+                            "tool": violation.tool_name,
+                            "rule_id": violation.rule_id,
+                            "reason": violation.reason,
+                            "suggestions": violation.suggestions,
+                            "no_blind_retry": violation.no_blind_retry,
+                        }),
+                    )?;
+                    best_effort_append_chat_log(
+                        &self.storage,
+                        &NewChatLogEntry::tool_call(
+                            &job.id,
+                            audit_turn,
+                            "tool",
+                            format!("Command guard blocked {}", tc.name),
+                            &tc.name,
+                        )
+                        .with_tool_args_json(tc.arguments.to_string())
+                        .with_tool_result_summary(context::truncate_for_prompt(&err_msg, 500))
+                        .with_is_error(true)
+                        .with_latency_ms(latency),
+                    );
+                    messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    if let LoopAction::Fail(reason) = loop_detector.record_with_tier(
+                        &tc.name,
+                        &tc.arguments,
+                        true,
+                        false,
+                    ) {
+                        if routing_cache_dirty
+                            && let Some(ref cache) = routing_cache
+                        {
+                            persist_routing_cache_best_effort(cache, &routing_cache_path);
+                        }
+                        return self.fail_job_with_checkpoint(
+                            job,
+                            messages,
+                            reason,
+                            Some((&checkpoint_state, &active_tools)),
+                        );
+                    }
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        step_no,
+                        &checkpoint_state,
+                        &active_tools,
+                        "executing",
+                    )?;
                     continue;
                 }
 
@@ -5289,6 +5385,16 @@ pub(crate) async fn dispatch_tool_call(
             },
         })
     } else {
+        if let mcp_router::CommandGuardOutcome::Blocked(violation) =
+            mcp_router::PreMcpCommandGuard::check(tool_name, normalized_args)
+        {
+            return Ok(McpCallResult {
+                text: violation.to_error_message(),
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            });
+        }
         hybrid_executor
             .dispatch_tool(
                 storage,
@@ -6910,6 +7016,7 @@ fn is_failed_tool_message(content: &str) -> bool {
         || content.starts_with("MCP call failed:")
         || content.starts_with("MCP tool `")
         || content.starts_with("Preflight argument validation failed")
+        || content.starts_with("Pre-MCP command guard blocked")
 }
 
 #[cfg(test)]
@@ -8805,8 +8912,7 @@ mod tests {
                         name: "grid__write_range".into(),
                         arguments: json!({
                             "path": ws.join("out.xlsx").to_string_lossy().to_string(),
-                            "sheet": "Sheet1",
-                            "range": "A1:B2",
+                            "range": "'Sheet1'!A1:B2",
                             "values": [["Name", "Qty"], ["Bolt", 10]]
                         }),
                     }],
@@ -8892,8 +8998,7 @@ mod tests {
                         name: "grid__write_range".into(),
                         arguments: json!({
                             "path": ws.join("plan.xlsx").to_string_lossy().to_string(),
-                            "sheet": "Sheet1",
-                            "range": "A1:B2",
+                            "range": "'Sheet1'!A1:B2",
                             "values": [["Col1", "Col2"], ["A", "B"]]
                         }),
                     }],

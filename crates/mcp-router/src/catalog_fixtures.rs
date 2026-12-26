@@ -166,11 +166,10 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "sheet": { "type": "string" },
-                "range": { "type": "string" },
+                "range": { "type": "string", "description": "A1 notation range e.g. 'Sheet1'!A1:D20" },
                 "values": { "type": "array", "items": { "type": "array" } }
             },
-            "required": ["path", "sheet", "range", "values"]
+            "required": ["path", "range", "values"]
         }), write_ann()),
         tool("grid", "create_workbook", "Create a new .xlsx spreadsheet workbook with initial sheet names.", json!({
             "type": "object",
