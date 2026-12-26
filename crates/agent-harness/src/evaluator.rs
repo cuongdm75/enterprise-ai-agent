@@ -156,6 +156,14 @@ pub struct ArtifactInspection {
     pub topic_matches: Vec<(String, bool)>,
     pub content_excerpt: String,
     #[serde(default)]
+    pub docx_body_paragraphs: Option<usize>,
+    #[serde(default)]
+    pub docx_body_tables: Option<usize>,
+    #[serde(default)]
+    pub docx_body_chars: Option<usize>,
+    #[serde(default)]
+    pub docx_table_cell_issues: Vec<String>,
+    #[serde(default)]
     pub xlsx_audit_errors: usize,
     #[serde(default)]
     pub xlsx_empty_sheets: usize,
@@ -163,6 +171,16 @@ pub struct ArtifactInspection {
     pub xlsx_total_sheets: usize,
     #[serde(default)]
     pub xlsx_populated_cells: Option<usize>,
+    #[serde(default)]
+    pub xlsx_total_formulas: usize,
+    #[serde(default)]
+    pub xlsx_dynamic_formulas: usize,
+    #[serde(default)]
+    pub xlsx_uncached_formulas: usize,
+    #[serde(default)]
+    pub xlsx_formula_samples: Vec<String>,
+    #[serde(default)]
+    pub xlsx_formula_error_codes: Vec<String>,
     #[serde(default)]
     pub xlsx_numbers_as_text: usize,
     #[serde(default)]
@@ -178,7 +196,31 @@ pub struct ArtifactInspection {
     #[serde(default)]
     pub pptx_bullet_only_deck: bool,
     #[serde(default)]
+    pub pptx_rendered_png_count: usize,
+    #[serde(default)]
+    pub pptx_rendered_pngs: Vec<String>,
+    #[serde(default)]
     pub pptx_qa_issues: Vec<String>,
+    #[serde(default)]
+    pub pdf_page_count: Option<usize>,
+    #[serde(default)]
+    pub pdf_valid: Option<bool>,
+    #[serde(default)]
+    pub dxf_layer_count: Option<usize>,
+    #[serde(default)]
+    pub dxf_entity_count: Option<usize>,
+    #[serde(default)]
+    pub dxf_valid: Option<bool>,
+    #[serde(default)]
+    pub dwg_version: Option<String>,
+    #[serde(default)]
+    pub dwg_valid: Option<bool>,
+    #[serde(default)]
+    pub svg_valid: Option<bool>,
+    #[serde(default)]
+    pub svg_element_count: Option<usize>,
+    #[serde(default)]
+    pub svg_has_viewbox: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +249,133 @@ pub struct EvaluationEvidencePacket {
     pub failed_workers: Vec<String>,
     pub all_workers_failed_or_skipped: bool,
     pub deterministic_score_cap: Option<i64>,
+}
+
+impl EvaluationEvidencePacket {
+    /// Returns `true` when the 0-token Pre-Eval Evidence Gate found any hard-reject defect
+    /// (missing deliverable, empty/stub artifact, Excel formula error, placeholder leak,
+    /// corrupt OOXML/PDF/DWG/DXF/SVG, or failed worker).
+    pub fn has_hard_reject_defect(&self) -> bool {
+        !self.hard_reject_reasons().is_empty()
+    }
+
+    /// Lists all deterministic hard-reject defects discovered before invoking the LLM Evaluator.
+    pub fn hard_reject_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.all_workers_failed_or_skipped {
+            reasons.push("all_workers_failed_or_skipped".to_string());
+        } else if !self.failed_workers.is_empty() {
+            reasons.push(format!("failed_workers({})", self.failed_workers.len()));
+        }
+        for m in &self.missing_deliverables {
+            reasons.push(format!("missing_deliverable: {m}"));
+        }
+        for t in &self.template_only_deliverables {
+            reasons.push(format!("template_only_or_empty: {t}"));
+        }
+        for v in &self.verify_issue_lines {
+            reasons.push(format!("verify_error: {v}"));
+        }
+        for a in &self.artifacts {
+            if a.exists && a.is_empty {
+                let msg = format!("empty_artifact: {}", a.display_name);
+                if !reasons.contains(&msg) {
+                    reasons.push(msg);
+                }
+            }
+            if a.ooxml_valid == Some(false) {
+                reasons.push(format!(
+                    "ooxml_invalid: {} ({})",
+                    a.display_name,
+                    a.ooxml_errors.join("; ")
+                ));
+            }
+            if !a.docx_table_cell_issues.is_empty() {
+                reasons.push(format!(
+                    "docx_table_cell_leak: {} ({})",
+                    a.display_name,
+                    a.docx_table_cell_issues.join("; ")
+                ));
+            }
+            if a.xlsx_audit_errors > 0 {
+                reasons.push(format!(
+                    "xlsx_formula_error: {} ({})",
+                    a.display_name,
+                    a.xlsx_formula_error_codes.join(", ")
+                ));
+            }
+            if !a.placeholder_hits.is_empty()
+                && matches!(
+                    a.extension.as_str(),
+                    "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg"
+                )
+            {
+                reasons.push(format!(
+                    "placeholder_leak: {} ({})",
+                    a.display_name,
+                    a.placeholder_hits.join(", ")
+                ));
+            }
+            if a.pdf_valid == Some(false) || a.pdf_page_count == Some(0) {
+                reasons.push(format!("pdf_invalid_or_empty: {}", a.display_name));
+            }
+            if a.dxf_valid == Some(false) {
+                reasons.push(format!("dxf_invalid: {}", a.display_name));
+            }
+            if a.dwg_valid == Some(false) {
+                reasons.push(format!("dwg_invalid: {}", a.display_name));
+            }
+            if a.svg_valid == Some(false) || a.svg_element_count == Some(0) {
+                reasons.push(format!("svg_invalid_or_empty: {}", a.display_name));
+            }
+        }
+        reasons
+    }
+
+    /// Exports the deterministic 0-token disk evidence snapshot as compact JSON.
+    pub fn to_snapshot_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+}
+
+/// Convenience 0-token Pre-Eval Evidence Gate runner that deterministically runs `verify_files`
+/// across all workspace/worker files before assembling the [`EvaluationEvidencePacket`].
+pub fn run_pre_eval_evidence_gate(
+    user_prompt: &str,
+    workspace: &str,
+    input_path: Option<&str>,
+    plan: &SwarmPlan,
+    workers: &[SwarmAgentNode],
+) -> EvaluationEvidencePacket {
+    let ws_root = Path::new(workspace);
+    let input_canon = input_path.and_then(|p| fs::canonicalize(p).ok());
+    let input_basename_lower = input_path
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let mut paths: Vec<String> = Vec::new();
+    for w in workers {
+        for art in &w.artifacts {
+            let resolved = resolve_artifact_path(ws_root, art)
+                .to_string_lossy()
+                .to_string();
+            if !paths.contains(&resolved) {
+                paths.push(resolved);
+            }
+        }
+    }
+    for ws_file in collect_deliverable_workspace_files(
+        ws_root,
+        input_canon.as_deref(),
+        input_basename_lower.as_deref(),
+    ) {
+        let s = ws_file.to_string_lossy().to_string();
+        if !paths.contains(&s) {
+            paths.push(s);
+        }
+    }
+    let verify_issues = crate::verifier::verify_files(&paths);
+    inspect_workspace_evidence(user_prompt, workspace, input_path, plan, workers, &verify_issues)
 }
 
 /// Extracts explicit deliverable file requirements and topical content requirements
@@ -779,11 +948,11 @@ pub fn inspect_workspace_evidence(
         }
     }
 
-    // Prioritize primary deliverable extensions (docx/xlsx/pptx/dwg/pdf/csv) first when capping count.
+    // Prioritize primary deliverable extensions (docx/xlsx/pptx/dwg/dxf/pdf/svg/csv) first when capping count.
     candidate_paths.sort_by_key(|p| {
         let ext = path_ext_lower(p);
         let priority = match ext.as_str() {
-            "docx" | "xlsx" | "pptx" | "dwg" | "pdf" => 0,
+            "docx" | "xlsx" | "pptx" | "dwg" | "dxf" | "pdf" => 0,
             "csv" | "svg" | "html" => 1,
             "md" | "txt" | "json" => 2,
             _ => 3,
@@ -942,14 +1111,17 @@ pub fn inspect_workspace_evidence(
         }
     }
 
-    // Check template-only or empty-body deliverables.
+    // Check template-only, empty-body, or structurally invalid deliverables.
     let mut template_only_deliverables: Vec<String> = Vec::new();
     for art in &artifacts {
         if !art.exists {
             continue;
         }
         let is_primary_kind = required_extensions.contains(&art.extension)
-            || matches!(art.extension.as_str(), "docx" | "pptx" | "xlsx")
+            || matches!(
+                art.extension.as_str(),
+                "docx" | "pptx" | "xlsx" | "pdf" | "dwg" | "dxf" | "svg"
+            )
             || (required_extensions.is_empty()
                 && matches!(art.extension.as_str(), "md" | "txt" | "html"));
         if is_primary_kind && (art.is_empty || art.is_template_only) {
@@ -992,10 +1164,23 @@ pub fn inspect_workspace_evidence(
         }
     }
 
-    let verify_issue_lines: Vec<String> = verify_issues
+    let mut verify_issue_lines: Vec<String> = verify_issues
         .iter()
         .map(|i| format!("{}: {}", i.file_path, i.message))
         .collect();
+    // Always run deterministic 0-token `verify_files` over inspected existing artifacts so callers
+    // invoking `inspect_workspace_evidence(..., &[])` directly still enforce fail-closed QA.
+    let existing_paths: Vec<String> = artifacts
+        .iter()
+        .filter(|a| a.exists)
+        .map(|a| a.path.clone())
+        .collect();
+    for issue in crate::verifier::verify_files(&existing_paths) {
+        let line = format!("{}: {}", issue.file_path, issue.message);
+        if !verify_issue_lines.contains(&line) {
+            verify_issue_lines.push(line);
+        }
+    }
 
     let failed_workers: Vec<String> = workers
         .iter()
@@ -1093,6 +1278,26 @@ pub fn inspect_workspace_evidence(
         }
         if matches!(art.extension.as_str(), "xlsx" | "xlsm") && art.xlsx_audit_errors > 0 {
             apply_cap(45);
+        }
+        if !art.docx_table_cell_issues.is_empty() {
+            apply_cap(50);
+        }
+        if !art.placeholder_hits.is_empty()
+            && matches!(
+                art.extension.as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg"
+            )
+        {
+            apply_cap(45);
+        }
+        if art.pdf_valid == Some(false)
+            || art.pdf_page_count == Some(0)
+            || art.dxf_valid == Some(false)
+            || art.dwg_valid == Some(false)
+            || art.svg_valid == Some(false)
+            || art.svg_element_count == Some(0)
+        {
+            apply_cap(35);
         }
         if matches!(art.extension.as_str(), "pptx" | "pptm") {
             if art.pptx_empty_slides > 0 {
@@ -1220,6 +1425,11 @@ fn inspect_single_artifact(
     let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
 
     if !exists || size_bytes == 0 {
+        let pdf_valid = if ext == "pdf" { Some(false) } else { None };
+        let dxf_valid = if ext == "dxf" { Some(false) } else { None };
+        let dwg_valid = if ext == "dwg" { Some(false) } else { None };
+        let svg_valid = if ext == "svg" { Some(false) } else { None };
+        let svg_element_count = if ext == "svg" { Some(0) } else { None };
         return ArtifactInspection {
             path: path.to_string_lossy().to_string(),
             display_name,
@@ -1246,10 +1456,19 @@ fn inspect_single_artifact(
             }),
             topic_matches: topics.iter().map(|(l, _)| (l.clone(), false)).collect(),
             content_excerpt: String::new(),
+            docx_body_paragraphs: None,
+            docx_body_tables: None,
+            docx_body_chars: None,
+            docx_table_cell_issues: Vec::new(),
             xlsx_audit_errors: 0,
             xlsx_empty_sheets: 0,
             xlsx_total_sheets: 0,
             xlsx_populated_cells: None,
+            xlsx_total_formulas: 0,
+            xlsx_dynamic_formulas: 0,
+            xlsx_uncached_formulas: 0,
+            xlsx_formula_samples: Vec::new(),
+            xlsx_formula_error_codes: Vec::new(),
             xlsx_numbers_as_text: 0,
             xlsx_audit_issues: Vec::new(),
             pptx_slide_count: None,
@@ -1257,17 +1476,38 @@ fn inspect_single_artifact(
             pptx_overflow_risks: 0,
             pptx_manual_bullets: 0,
             pptx_bullet_only_deck: false,
+            pptx_rendered_png_count: 0,
+            pptx_rendered_pngs: Vec::new(),
             pptx_qa_issues: Vec::new(),
+            pdf_page_count: None,
+            pdf_valid,
+            dxf_layer_count: None,
+            dxf_entity_count: None,
+            dxf_valid,
+            dwg_version: None,
+            dwg_valid,
+            svg_valid,
+            svg_element_count,
+            svg_has_viewbox: false,
         };
     }
 
     let mut ooxml_valid: Option<bool> = None;
     let mut ooxml_errors: Vec<String> = Vec::new();
     let mut extracted_text: Option<String> = None;
+    let mut docx_body_paragraphs: Option<usize> = None;
+    let mut docx_body_tables: Option<usize> = None;
+    let mut docx_body_chars: Option<usize> = None;
+    let mut docx_table_cell_issues: Vec<String> = Vec::new();
     let mut xlsx_audit_errors = 0usize;
     let mut xlsx_empty_sheets = 0usize;
     let mut xlsx_total_sheets = 0usize;
     let mut xlsx_populated_cells: Option<usize> = None;
+    let mut xlsx_total_formulas = 0usize;
+    let mut xlsx_dynamic_formulas = 0usize;
+    let mut xlsx_uncached_formulas = 0usize;
+    let mut xlsx_formula_samples: Vec<String> = Vec::new();
+    let mut xlsx_formula_error_codes: Vec<String> = Vec::new();
     let mut xlsx_numbers_as_text = 0usize;
     let mut xlsx_unresolved_placeholders = 0usize;
     let mut xlsx_audit_issues: Vec<String> = Vec::new();
@@ -1276,15 +1516,30 @@ fn inspect_single_artifact(
     let mut pptx_overflow_risks = 0usize;
     let mut pptx_manual_bullets = 0usize;
     let mut pptx_bullet_only_deck = false;
+    let mut pptx_rendered_pngs: Vec<String> = Vec::new();
     let mut pptx_unresolved_placeholders = 0usize;
     let mut pptx_qa_issues: Vec<String> = Vec::new();
+    let mut pdf_page_count: Option<usize> = None;
+    let mut pdf_valid: Option<bool> = None;
+    let mut dxf_layer_count: Option<usize> = None;
+    let mut dxf_entity_count: Option<usize> = None;
+    let mut dxf_valid: Option<bool> = None;
+    let mut dwg_version: Option<String> = None;
+    let mut dwg_valid: Option<bool> = None;
+    let mut svg_valid: Option<bool> = None;
+    let mut svg_element_count: Option<usize> = None;
+    let mut svg_has_viewbox = false;
 
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => {
             if is_zip_file(path) {
-                let (valid, errs) = run_ooxml_validate(path);
+                let (valid, errs, body_stats) = run_ooxml_validate_with_stats(path);
                 ooxml_valid = Some(valid);
                 ooxml_errors = errs;
+                docx_body_paragraphs = body_stats.0;
+                docx_body_tables = body_stats.1;
+                docx_body_chars = body_stats.2;
+                docx_table_cell_issues = extract_docx_table_cell_issues_from_zip(path);
                 match doc_tools::extract_docx_plain_text(path) {
                     Ok(txt) => extracted_text = Some(txt),
                     Err(e) => {
@@ -1294,6 +1549,11 @@ fn inspect_single_artifact(
                 }
             } else if let Ok(Some(txt)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
                 extracted_text = Some(txt);
+                ooxml_valid = Some(false);
+                ooxml_errors.push(
+                    "File `.docx` is plain text/Markdown instead of a valid OOXML ZIP archive (`PK\\x03\\x04`)"
+                        .to_string(),
+                );
             } else {
                 ooxml_valid = Some(false);
                 ooxml_errors.push("Invalid binary `.docx` header (not a ZIP/OOXML file)".to_string());
@@ -1309,6 +1569,11 @@ fn inspect_single_artifact(
                 xlsx_empty_sheets = xaudit.empty_sheets;
                 xlsx_total_sheets = xaudit.total_sheets;
                 xlsx_populated_cells = xaudit.populated_cells;
+                xlsx_total_formulas = xaudit.total_formulas;
+                xlsx_dynamic_formulas = xaudit.dynamic_formulas;
+                xlsx_uncached_formulas = xaudit.uncached_formulas;
+                xlsx_formula_samples = xaudit.formula_samples;
+                xlsx_formula_error_codes = xaudit.error_codes;
                 xlsx_numbers_as_text = xaudit.numbers_as_text;
                 xlsx_unresolved_placeholders = xaudit.unresolved_placeholders;
                 xlsx_audit_issues = xaudit.issues;
@@ -1336,6 +1601,7 @@ fn inspect_single_artifact(
                 pptx_bullet_only_deck = pinv.bullet_only_deck;
                 pptx_unresolved_placeholders = pinv.unresolved_placeholders;
                 pptx_qa_issues = pinv.issues;
+                pptx_rendered_pngs = find_pptx_rendered_pngs(path);
                 match doc_tools::extract_pptx_plain_text(path) {
                     Ok(txt) => extracted_text = Some(txt),
                     Err(e) => {
@@ -1347,7 +1613,64 @@ fn inspect_single_artifact(
                 extracted_text = Some(txt);
             }
         }
-        "md" | "txt" | "csv" | "tsv" | "json" | "html" | "htm" | "xml" | "svg" | "srt" | "dxf" => {
+        "pdf" => {
+            if let Ok(bytes) = read_bounded_bytes(path, MAX_TEXT_VERIFY_BYTES) {
+                let head = &bytes[..bytes.len().min(1024)];
+                let tail_start = bytes.len().saturating_sub(2048);
+                let tail = &bytes[tail_start..];
+                let has_header = head.windows(5).any(|w| w == b"%PDF-");
+                let has_eof = tail.windows(5).any(|w| w == b"%%EOF");
+                pdf_page_count = crate::verifier::count_pdf_pages(&bytes);
+                pdf_valid = Some(has_header && has_eof && pdf_page_count != Some(0));
+            } else {
+                pdf_valid = Some(false);
+            }
+        }
+        "dxf" => {
+            if let Ok(Some(txt)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
+                let upper = txt.to_ascii_uppercase();
+                let ok = upper.contains("SECTION") || upper.contains("EOF");
+                let (layers, entities) = crate::verifier::inspect_dxf_counts(&txt);
+                dxf_layer_count = Some(layers);
+                dxf_entity_count = Some(entities);
+                dxf_valid = Some(ok);
+                extracted_text = Some(txt);
+            } else {
+                dxf_valid = Some(false);
+            }
+        }
+        "dwg" => {
+            if let Ok(head) = read_bounded_bytes(path, 6) {
+                if head.len() >= 4 && head.starts_with(b"AC10") {
+                    dwg_valid = Some(true);
+                    dwg_version = Some(String::from_utf8_lossy(&head).to_string());
+                } else {
+                    dwg_valid = Some(false);
+                }
+            } else {
+                dwg_valid = Some(false);
+            }
+        }
+        "svg" => {
+            if let Ok(Some(txt)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
+                let lower = txt.to_ascii_lowercase();
+                let elem_count = crate::verifier::count_svg_elements(&txt);
+                let has_open = lower.contains("<svg");
+                let has_close = lower.contains("</svg>")
+                    || lower
+                        .find("<svg")
+                        .and_then(|s| lower[s..].find('>').map(|e| lower[s..s + e].trim_end().ends_with('/')))
+                        .unwrap_or(false);
+                svg_has_viewbox = lower.contains("viewbox=");
+                svg_element_count = Some(elem_count);
+                svg_valid = Some(has_open && has_close && elem_count > 0);
+                extracted_text = Some(txt);
+            } else {
+                svg_valid = Some(false);
+                svg_element_count = Some(0);
+            }
+        }
+        "md" | "txt" | "csv" | "tsv" | "json" | "html" | "htm" | "xml" | "srt" => {
             if let Ok(Some(txt)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
                 extracted_text = Some(txt);
             }
@@ -1377,7 +1700,7 @@ fn inspect_single_artifact(
 
     let text = extracted_text.unwrap_or_default();
     let text_char_count = text.trim().chars().count();
-    let is_empty = size_bytes == 0 || (is_text_inspectable && text_char_count == 0);
+    let mut is_empty = size_bytes == 0 || (is_text_inspectable && text_char_count == 0);
 
     let analysis = analyze_document_content(&ext, &text, topics);
     let content_excerpt = if text.trim().is_empty() {
@@ -1399,6 +1722,32 @@ fn inspect_single_artifact(
     } else {
         analysis.template_reason
     };
+
+    if ext == "pdf" && (pdf_valid == Some(false) || pdf_page_count == Some(0)) {
+        is_empty = true;
+        is_template_only = true;
+        template_reason = Some(if pdf_page_count == Some(0) {
+            "PDF contains 0 pages (`/Count 0`)".to_string()
+        } else {
+            "PDF is malformed (missing `%PDF-` header or `%%EOF` trailer)".to_string()
+        });
+    } else if ext == "dxf" && dxf_valid == Some(false) {
+        is_empty = true;
+        is_template_only = true;
+        template_reason = Some("DXF is malformed (missing `SECTION`/`EOF` markers)".to_string());
+    } else if ext == "dwg" && dwg_valid == Some(false) {
+        is_empty = true;
+        is_template_only = true;
+        template_reason = Some("DWG is malformed (missing `AC10xx` AutoCAD header)".to_string());
+    } else if ext == "svg" && (svg_valid == Some(false) || svg_element_count == Some(0)) {
+        is_empty = true;
+        is_template_only = true;
+        template_reason = Some(if svg_element_count == Some(0) {
+            "SVG contains 0 drawable elements".to_string()
+        } else {
+            "SVG is malformed (missing `<svg>`/`</svg>` tags)".to_string()
+        });
+    }
 
     if matches!(ext.as_str(), "xlsx" | "xlsm") && !is_template_only {
         if xlsx_total_sheets > 0
@@ -1452,10 +1801,19 @@ fn inspect_single_artifact(
         template_reason,
         topic_matches: analysis.topic_matches,
         content_excerpt,
+        docx_body_paragraphs,
+        docx_body_tables,
+        docx_body_chars,
+        docx_table_cell_issues,
         xlsx_audit_errors,
         xlsx_empty_sheets,
         xlsx_total_sheets,
         xlsx_populated_cells,
+        xlsx_total_formulas,
+        xlsx_dynamic_formulas,
+        xlsx_uncached_formulas,
+        xlsx_formula_samples,
+        xlsx_formula_error_codes,
         xlsx_numbers_as_text,
         xlsx_audit_issues,
         pptx_slide_count,
@@ -1463,8 +1821,124 @@ fn inspect_single_artifact(
         pptx_overflow_risks,
         pptx_manual_bullets,
         pptx_bullet_only_deck,
+        pptx_rendered_png_count: pptx_rendered_pngs.len(),
+        pptx_rendered_pngs,
         pptx_qa_issues,
+        pdf_page_count,
+        pdf_valid,
+        dxf_layer_count,
+        dxf_entity_count,
+        dxf_valid,
+        dwg_version,
+        dwg_valid,
+        svg_valid,
+        svg_element_count,
+        svg_has_viewbox,
     }
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn extract_docx_table_cell_issues_from_zip(path: &Path) -> Vec<String> {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let Ok(mut entry) = archive.by_name("word/document.xml") else {
+        return Vec::new();
+    };
+    if entry.size() > MAX_TEXT_VERIFY_BYTES {
+        return Vec::new();
+    }
+    let mut xml = String::new();
+    if entry
+        .by_ref()
+        .take(MAX_TEXT_VERIFY_BYTES)
+        .read_to_string(&mut xml)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(body_start) = xml.find("<w:body") else {
+        return Vec::new();
+    };
+    let Some(open_rel) = xml[body_start..].find('>') else {
+        return Vec::new();
+    };
+    let body_open_end = body_start + open_rel + 1;
+    let body_end = xml.rfind("</w:body>").unwrap_or(xml.len());
+    if body_open_end > body_end {
+        return Vec::new();
+    }
+    crate::verifier::detect_docx_table_cell_issues(&xml[body_open_end..body_end])
+}
+
+fn find_pptx_rendered_pngs(pptx_path: &Path) -> Vec<String> {
+    let Some(parent) = pptx_path.parent() else {
+        return Vec::new();
+    };
+    let stem = pptx_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut found = Vec::new();
+    let candidate_dirs = [
+        parent.join(".previews"),
+        parent.join(format!("{stem}_slides")),
+        parent.to_path_buf(),
+    ];
+    for (dir_idx, dir) in candidate_dirs.iter().enumerate() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if !p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                continue;
+            }
+            let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let matches_deck = if dir_idx == 1 {
+                true
+            } else if !stem.is_empty() && name_lower.starts_with(&stem) {
+                true
+            } else {
+                dir_idx == 0 && (name_lower.contains("slide") || name_lower.contains(&stem))
+            };
+            if !matches_deck {
+                continue;
+            }
+            if let Ok(head) = read_bounded_bytes(&p, 8)
+                && head == *b"\x89PNG\r\n\x1a\n"
+            {
+                let label = p
+                    .strip_prefix(parent)
+                    .map(|rel| rel.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+                if !found.contains(&label) {
+                    found.push(label);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 fn is_zip_file(path: &Path) -> bool {
@@ -1477,6 +1951,13 @@ fn is_zip_file(path: &Path) -> bool {
 }
 
 fn run_ooxml_validate(path: &Path) -> (bool, Vec<String>) {
+    let (valid, errs, _) = run_ooxml_validate_with_stats(path);
+    (valid, errs)
+}
+
+fn run_ooxml_validate_with_stats(
+    path: &Path,
+) -> (bool, Vec<String>, (Option<usize>, Option<usize>, Option<usize>)) {
     match doc_tools::ooxml_validate(path, true) {
         Ok(json_str) => match serde_json::from_str::<Value>(&json_str) {
             Ok(v) => {
@@ -1490,11 +1971,28 @@ fn run_ooxml_validate(path: &Path) -> (bool, Vec<String>) {
                             .collect()
                     })
                     .unwrap_or_default();
-                (valid, errs)
+                let stats = v.get("stats").and_then(|s| s.as_object());
+                let body_p = stats
+                    .and_then(|s| s.get("bodyParagraphs"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize);
+                let body_tbl = stats
+                    .and_then(|s| s.get("bodyTables"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize);
+                let body_chars = stats
+                    .and_then(|s| s.get("bodyChars"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize);
+                (valid, errs, (body_p, body_tbl, body_chars))
             }
-            Err(e) => (false, vec![format!("Failed to parse OOXML validation output: {e}")]),
+            Err(e) => (
+                false,
+                vec![format!("Failed to parse OOXML validation output: {e}")],
+                (None, None, None),
+            ),
         },
-        Err(e) => (false, vec![e]),
+        Err(e) => (false, vec![e], (None, None, None)),
     }
 }
 
@@ -1504,6 +2002,11 @@ struct XlsxEvalAudit {
     total_sheets: usize,
     empty_sheets: usize,
     populated_cells: Option<usize>,
+    total_formulas: usize,
+    dynamic_formulas: usize,
+    uncached_formulas: usize,
+    formula_samples: Vec<String>,
+    error_codes: Vec<String>,
     numbers_as_text: usize,
     unresolved_placeholders: usize,
     issues: Vec<String>,
@@ -1524,6 +2027,25 @@ fn run_xlsx_audit_for_eval(path: &Path) -> XlsxEvalAudit {
             .get("populatedCells")
             .and_then(|n| n.as_u64())
             .map(|n| n as usize),
+        total_formulas: v.get("totalFormulas").and_then(|n| n.as_u64()).unwrap_or(0) as usize,
+        dynamic_formulas: v
+            .get("dynamicFormulas")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize,
+        uncached_formulas: v
+            .get("uncachedFormulas")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize,
+        formula_samples: v
+            .get("formulaSamples")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default(),
         numbers_as_text: v
             .get("numbersStoredAsText")
             .and_then(|n| n.as_u64())
@@ -1557,8 +2079,27 @@ fn run_xlsx_audit_for_eval(path: &Path) -> XlsxEvalAudit {
                     })
                     .unwrap_or(0)
             }),
+        error_codes: Vec::new(),
         issues: Vec::new(),
     };
+
+    if let Some(err_map) = v.get("errorSummary").and_then(|m| m.as_object()) {
+        for (code, info) in err_map {
+            if !out.error_codes.contains(code) {
+                out.error_codes.push(code.clone());
+            }
+            let cells: Vec<&str> = info
+                .get("cells")
+                .and_then(|c| c.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).take(4).collect())
+                .unwrap_or_default();
+            if cells.is_empty() {
+                out.issues.push(code.clone());
+            } else {
+                out.issues.push(format!("{code} at {}", cells.join(", ")));
+            }
+        }
+    }
 
     if let Some(arr) = sheets_arr {
         for sh in arr {
@@ -2383,13 +2924,30 @@ pub fn build_evaluator_prompts(
                 a.literal_escaped_newline_count
             ));
         }
+        if matches!(a.extension.as_str(), "docx" | "docm")
+            && (a.docx_body_paragraphs.is_some() || a.docx_body_tables.is_some() || a.docx_body_chars.is_some())
+        {
+            block.push_str(&format!(
+                "\n  docx_stats: bodyParagraphs={:?} | bodyTables={:?} | bodyChars={:?}",
+                a.docx_body_paragraphs, a.docx_body_tables, a.docx_body_chars
+            ));
+        }
+        if !a.docx_table_cell_issues.is_empty() {
+            block.push_str(&format!(
+                "\n  docx_table_cell_issues: {}",
+                a.docx_table_cell_issues.join("; ")
+            ));
+        }
         if matches!(a.extension.as_str(), "xlsx" | "xlsm") && a.xlsx_total_sheets > 0 {
             block.push_str(&format!(
-                "\n  xlsx_audit: sheets={} (empty={}) | errors={} | populated_cells={:?} | numbers_as_text={}",
+                "\n  xlsx_audit: sheets={} (empty={}) | errors={} | populated_cells={:?} | formulas={} (dynamic={}, uncached={}) | numbers_as_text={}",
                 a.xlsx_total_sheets,
                 a.xlsx_empty_sheets,
                 a.xlsx_audit_errors,
                 a.xlsx_populated_cells,
+                a.xlsx_total_formulas,
+                a.xlsx_dynamic_formulas,
+                a.xlsx_uncached_formulas,
                 a.xlsx_numbers_as_text
             ));
             if !a.xlsx_audit_issues.is_empty() {
@@ -2401,12 +2959,13 @@ pub fn build_evaluator_prompts(
         }
         if matches!(a.extension.as_str(), "pptx" | "pptm") && a.pptx_slide_count.is_some() {
             block.push_str(&format!(
-                "\n  pptx_inventory: slides={} | empty_slides={} | overflow_risks={} | manual_bullets={} | bullet_only={}",
+                "\n  pptx_inventory: slides={} | empty_slides={} | overflow_risks={} | manual_bullets={} | bullet_only={} | rendered_pngs={}",
                 a.pptx_slide_count.unwrap_or(0),
                 a.pptx_empty_slides,
                 a.pptx_overflow_risks,
                 a.pptx_manual_bullets,
-                a.pptx_bullet_only_deck
+                a.pptx_bullet_only_deck,
+                a.pptx_rendered_png_count
             ));
             if !a.pptx_qa_issues.is_empty() {
                 block.push_str(&format!(
@@ -2414,6 +2973,27 @@ pub fn build_evaluator_prompts(
                     a.pptx_qa_issues.join("; ")
                 ));
             }
+        }
+        if a.extension == "pdf" {
+            block.push_str(&format!(
+                "\n  pdf_stats: valid={:?} | pages={:?}",
+                a.pdf_valid, a.pdf_page_count
+            ));
+        } else if a.extension == "dxf" {
+            block.push_str(&format!(
+                "\n  dxf_stats: valid={:?} | layers={:?} | entities={:?}",
+                a.dxf_valid, a.dxf_layer_count, a.dxf_entity_count
+            ));
+        } else if a.extension == "dwg" {
+            block.push_str(&format!(
+                "\n  dwg_stats: valid={:?} | version={:?}",
+                a.dwg_valid, a.dwg_version
+            ));
+        } else if a.extension == "svg" {
+            block.push_str(&format!(
+                "\n  svg_stats: valid={:?} | elements={:?} | has_viewbox={}",
+                a.svg_valid, a.svg_element_count, a.svg_has_viewbox
+            ));
         }
         if !a.topic_matches.is_empty() {
             let cov: Vec<String> = a
@@ -2740,6 +3320,52 @@ pub fn enforce_rubric_and_caps(
     for art in &evidence.artifacts {
         if !art.exists {
             continue;
+        }
+        if !art.docx_table_cell_issues.is_empty() {
+            effective_score = effective_score.min(50);
+            effective_approved = false;
+            caps.push("docx_table_cell_leak: capped score <= 50".to_string());
+            for issue in &art.docx_table_cell_issues {
+                push_finding(&mut outcome.findings, issue.clone());
+            }
+        }
+        if !art.placeholder_hits.is_empty()
+            && matches!(
+                art.extension.as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg"
+            )
+        {
+            effective_score = effective_score.min(45);
+            effective_approved = false;
+            caps.push("placeholder_leak: capped score <= 45".to_string());
+            push_finding(
+                &mut outcome.findings,
+                format!(
+                    "`{}` contains unresolved placeholder leak(s): {}",
+                    art.display_name,
+                    art.placeholder_hits.join(", ")
+                ),
+            );
+        }
+        if (art.extension == "pdf" && (art.pdf_valid == Some(false) || art.pdf_page_count == Some(0)))
+            || (art.extension == "dxf" && art.dxf_valid == Some(false))
+            || (art.extension == "dwg" && art.dwg_valid == Some(false))
+            || (art.extension == "svg"
+                && (art.svg_valid == Some(false) || art.svg_element_count == Some(0)))
+        {
+            effective_score = effective_score.min(35);
+            effective_approved = false;
+            caps.push("invalid_or_empty_media_artifact: capped score <= 35".to_string());
+            push_finding(
+                &mut outcome.findings,
+                format!(
+                    "`{}` failed deterministic 0-token validation: {}",
+                    art.display_name,
+                    art.template_reason
+                        .as_deref()
+                        .unwrap_or("empty or malformed file")
+                ),
+            );
         }
         let is_primary_office = (required_exts.contains(&art.extension) || required_exts.is_empty())
             && matches!(
