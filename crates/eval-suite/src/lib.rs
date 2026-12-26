@@ -7,6 +7,13 @@ use std::sync::OnceLock;
 
 use mcp_router::{ToolRegistry, build_mock_catalog, default_embedder};
 
+pub mod local_benchmark;
+pub use local_benchmark::{
+    BenchmarkMode, BenchmarkTaskResult, BenchmarkTaskSpec, LocalBenchmarkConfig,
+    LocalBenchmarkMetrics, LocalBenchmarkReport, available_suites, detect_placeholder_leaks,
+    format_benchmark_table, run_local_benchmark, run_offline_default_benchmark,
+};
+
 /// Builds the 126-tool default mock catalog [`ToolRegistry`] using [`default_embedder`].
 pub fn build_default_catalog_registry() -> ToolRegistry {
     let embedder = default_embedder();
