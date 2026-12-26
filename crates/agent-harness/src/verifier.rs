@@ -4,8 +4,10 @@ use std::path::Path;
 
 use crate::domain_verifier::verify_domain_file;
 
-const SPREADSHEET_ERRORS: &[&str] = &["#REF!", "#DIV/0!", "#VALUE!", "#NAME?"];
-const DOC_PLACEHOLDERS: &[&str] = &["[TODO]", "{{"];
+const SPREADSHEET_ERRORS: &[&str] = &[
+    "#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!",
+];
+const DOC_PLACEHOLDERS: &[&str] = &["[TODO]", "[TBD]", "{{"];
 pub(crate) const MAX_OOXML_VERIFY_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_TEXT_VERIFY_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -28,7 +30,7 @@ pub fn verify_files(paths: &[String]) -> Vec<VerificationIssue> {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf" | "dxf" | "dwg") {
+        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf" | "dxf" | "dwg" | "svg") {
             match validate_binary_office_or_pdf_file(raw, &ext, path) {
                 Err(issue) => {
                     issues.push(issue);
@@ -126,8 +128,7 @@ fn check_markdown_content(file_path: &str, content: &str) -> Vec<VerificationIss
 
 fn check_doc_placeholders(file_path: &str, content: &str) -> Vec<VerificationIssue> {
     let mut issues = Vec::new();
-    let mut has_todo = false;
-    let mut has_brace = false;
+    let mut found_markers: Vec<&'static str> = Vec::new();
     let mut in_fence = false;
 
     for line in content.lines() {
@@ -136,28 +137,25 @@ fn check_doc_placeholders(file_path: &str, content: &str) -> Vec<VerificationIss
             in_fence = !in_fence;
             continue;
         }
-        if !has_todo && line.contains(DOC_PLACEHOLDERS[0]) {
-            has_todo = true;
-        }
-        // Only flag `{{` outside fenced code blocks and outside inline `` `...` `` spans
-        // so technical docs/JSON/template snippets do not trigger false-positive retries.
-        if !in_fence && !has_brace {
-            let outside_inline = strip_inline_backticks(line);
-            if outside_inline.contains(DOC_PLACEHOLDERS[1]) {
-                has_brace = true;
+        for marker in DOC_PLACEHOLDERS {
+            if *marker == "{{" {
+                // Only flag `{{` outside fenced code blocks and outside inline `` `...` `` spans
+                // so technical docs/JSON/template snippets do not trigger false-positive retries.
+                if !in_fence && !found_markers.contains(marker) {
+                    let outside_inline = strip_inline_backticks(line);
+                    if outside_inline.contains("{{") {
+                        found_markers.push(marker);
+                    }
+                }
+            } else if !found_markers.contains(marker) && line.contains(marker) {
+                found_markers.push(marker);
             }
         }
     }
-    if has_todo {
+    for marker in found_markers {
         issues.push(VerificationIssue {
             file_path: file_path.to_string(),
-            message: format!("Document contains unresolved placeholder `{}`", DOC_PLACEHOLDERS[0]),
-        });
-    }
-    if has_brace {
-        issues.push(VerificationIssue {
-            file_path: file_path.to_string(),
-            message: format!("Document contains unresolved placeholder `{}`", DOC_PLACEHOLDERS[1]),
+            message: format!("Document contains unresolved placeholder `{marker}`"),
         });
     }
     issues
@@ -263,6 +261,21 @@ pub(crate) fn validate_binary_office_or_pdf_file(
                 "PDF file is malformed (missing `%PDF-` header or `%%EOF` trailer)".to_string(),
             ));
         }
+        let page_count = if file_len <= MAX_TEXT_VERIFY_BYTES {
+            let mut full = Vec::with_capacity(file_len as usize);
+            if file.seek(SeekFrom::Start(0)).is_ok()
+                && file.take(MAX_TEXT_VERIFY_BYTES).read_to_end(&mut full).is_ok()
+            {
+                count_pdf_pages(&full)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if page_count == Some(0) {
+            return Err(err("PDF file contains 0 pages (`/Count 0`)".to_string()));
+        }
         let version = head
             .windows(5)
             .position(|w| w == b"%PDF-")
@@ -270,9 +283,42 @@ pub(crate) fn validate_binary_office_or_pdf_file(
             .unwrap_or("%PDF-?")
             .trim()
             .to_string();
+        let pages_note = page_count
+            .map(|n| format!(", {n} page(s)"))
+            .unwrap_or_default();
         return Ok(Some(format!(
-            "Valid PDF document ({version}, {file_len} bytes)"
+            "Valid PDF document ({version}, {file_len} bytes{pages_note})"
         )));
+    }
+
+    if ext == "svg" {
+        let Ok(Some(content)) = read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) else {
+            return Err(err(
+                "SVG file is not valid UTF-8 text".to_string(),
+            ));
+        };
+        if content.trim().is_empty() {
+            return Err(err("Output file `.svg` is empty (whitespace only)".to_string()));
+        }
+        let lower = content.to_ascii_lowercase();
+        let Some(svg_start) = lower.find("<svg") else {
+            return Err(err("SVG file is malformed (missing `<svg>` root element)".to_string()));
+        };
+        let has_close = lower.contains("</svg>") || is_self_closing_svg(&lower[svg_start..]);
+        if !has_close {
+            return Err(err("SVG file is malformed (missing `</svg>` closing tag)".to_string()));
+        }
+        if count_svg_elements(&content) == 0 {
+            return Err(err(
+                "SVG file contains 0 drawable elements (`<path>`, `<rect>`, `<circle>`, `<text>`, etc.)"
+                    .to_string(),
+            ));
+        }
+        if let Some(ph_err) = detect_office_text_placeholder_issue("svg", &content) {
+            return Err(err(ph_err));
+        }
+        // Return Ok(None) so `domain_verifier::verify_svg` also runs viewBox/dimension/text-fit checks.
+        return Ok(None);
     }
 
     if ext == "dxf" {
@@ -287,7 +333,10 @@ pub(crate) fn validate_binary_office_or_pdf_file(
                 "DXF file is malformed (missing `SECTION`/`EOF` markers)".to_string(),
             ));
         }
-        return Ok(Some(format!("Valid ASCII DXF drawing ({file_len} bytes)")));
+        let (layers, entities) = inspect_dxf_counts(&content);
+        return Ok(Some(format!(
+            "Valid ASCII DXF drawing ({file_len} bytes, {layers} layer(s), {entities} entity/entities)"
+        )));
     }
 
     if ext == "dwg" {
@@ -393,6 +442,10 @@ pub(crate) fn validate_binary_office_or_pdf(
                 "PDF file is malformed (missing `%PDF-` header or `%%EOF` trailer)".to_string(),
             ));
         }
+        let page_count = count_pdf_pages(bytes);
+        if page_count == Some(0) {
+            return Err(err("PDF file contains 0 pages (`/Count 0`)".to_string()));
+        }
         let version = head
             .windows(5)
             .position(|w| w == b"%PDF-")
@@ -400,8 +453,11 @@ pub(crate) fn validate_binary_office_or_pdf(
             .unwrap_or("%PDF-?")
             .trim()
             .to_string();
+        let pages_note = page_count
+            .map(|n| format!(", {n} page(s)"))
+            .unwrap_or_default();
         return Ok(Some(format!(
-            "Valid PDF document ({version}, {} bytes)",
+            "Valid PDF document ({version}, {} bytes{pages_note})",
             bytes.len()
         )));
     }
@@ -592,9 +648,9 @@ fn inspect_docx_body_xml(xml: &str) -> Option<String> {
         );
     }
 
-    // Catch heading paragraphs trapped inside a table cell (`<w:tc>`), e.g. from missing `caret.docEnd`
-    // after `word__insert_table`.
-    if let Some(cell_trap_err) = detect_docx_heading_in_table_cell(body) {
+    // Catch heading paragraphs and stuffed multi-section prose trapped inside a table cell (`<w:tc>`),
+    // e.g. from missing `caret.docEnd` after `word__insert_table`.
+    if let Some(cell_trap_err) = detect_docx_table_cell_issues(body).into_iter().next() {
         return Some(cell_trap_err);
     }
 
@@ -699,7 +755,301 @@ fn is_heading_only_docx_body(body_xml: &str) -> bool {
     non_empty_paras >= 2 && heading_paras == non_empty_paras
 }
 
+/// Detects heading paragraphs, Markdown headings, or stuffed multi-section prose trapped inside
+/// `<w:tc>...</w:tc>` table cells (e.g., from missing `caret.docEnd` after `word__insert_table`).
+pub fn detect_docx_table_cell_issues(body_xml: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    let mut cursor = 0usize;
+    let mut cell_idx = 0usize;
+    while let Some(rel) = body_xml[cursor..].find("<w:tc") {
+        let tc_start = cursor + rel;
+        let next_b = body_xml.as_bytes().get(tc_start + 5).copied();
+        if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            cursor = tc_start + 5;
+            continue;
+        }
+        let Some(gt_rel) = body_xml[tc_start..].find('>') else {
+            break;
+        };
+        let open_end = tc_start + gt_rel + 1;
+        if body_xml[tc_start..open_end].ends_with("/>") {
+            cursor = open_end;
+            continue;
+        }
+        let Some(close_rel) = body_xml[open_end..].find("</w:tc>") else {
+            break;
+        };
+        let tc_inner = &body_xml[open_end..open_end + close_rel];
+        cursor = open_end + close_rel + "</w:tc>".len();
+        cell_idx += 1;
+
+        let tc_lower = tc_inner.to_ascii_lowercase();
+        let has_heading_style = tc_lower.contains("w:pstyle")
+            && (tc_lower.contains("\"heading1\"")
+                || tc_lower.contains("\"heading2\"")
+                || tc_lower.contains("\"heading3\"")
+                || tc_lower.contains("\"heading4\"")
+                || tc_lower.contains("\"heading5\"")
+                || tc_lower.contains("\"heading6\"")
+                || tc_lower.contains("'heading1'")
+                || tc_lower.contains("'heading2'")
+                || tc_lower.contains("'heading3'")
+                || tc_lower.contains("'heading4'")
+                || tc_lower.contains("'heading5'")
+                || tc_lower.contains("'heading6'")
+                || tc_lower.contains("heading 1")
+                || tc_lower.contains("heading 2")
+                || tc_lower.contains("heading 3")
+                || tc_lower.contains("\"title\"")
+                || tc_lower.contains("\"subtitle\""));
+        if has_heading_style {
+            issues.push(
+                "OOXML `.docx` contains heading paragraph(s) trapped inside a table cell (`<w:tc>`); move section headings outside `<w:tbl>` or use `doc__markdown_to_docx` / `doc__docx_patch`"
+                    .to_string(),
+            );
+            continue;
+        }
+
+        // Extract paragraph texts within this table cell to catch leaked/stuffed report prose.
+        let mut cell_paras: Vec<String> = Vec::new();
+        let mut p_cursor = 0usize;
+        while let Some(p_rel) = tc_inner[p_cursor..].find("<w:p") {
+            let p_start = p_cursor + p_rel;
+            let pb = tc_inner.as_bytes().get(p_start + 4).copied();
+            if !matches!(pb, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                p_cursor = p_start + 4;
+                continue;
+            }
+            let Some(p_gt) = tc_inner[p_start..].find('>') else {
+                break;
+            };
+            let p_open_end = p_start + p_gt + 1;
+            if tc_inner[p_start..p_open_end].ends_with("/>") {
+                p_cursor = p_open_end;
+                continue;
+            }
+            let Some(p_close) = tc_inner[p_open_end..].find("</w:p>") else {
+                break;
+            };
+            let p_inner = &tc_inner[p_open_end..p_open_end + p_close];
+            p_cursor = p_open_end + p_close + "</w:p>".len();
+
+            let mut p_txt = String::new();
+            let mut t_cursor = 0usize;
+            while let Some(t_rel) = p_inner[t_cursor..].find("<w:t") {
+                let t_start = t_cursor + t_rel;
+                let tb = p_inner.as_bytes().get(t_start + 4).copied();
+                if !matches!(tb, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                    t_cursor = t_start + 4;
+                    continue;
+                }
+                let Some(t_gt) = p_inner[t_start..].find('>') else {
+                    break;
+                };
+                let t_open_end = t_start + t_gt + 1;
+                if p_inner[t_start..t_open_end].ends_with("/>") {
+                    t_cursor = t_open_end;
+                    continue;
+                }
+                let Some(t_close) = p_inner[t_open_end..].find("</w:t>") else {
+                    break;
+                };
+                p_txt.push_str(&p_inner[t_open_end..t_open_end + t_close]);
+                t_cursor = t_open_end + t_close + "</w:t>".len();
+            }
+            let trimmed = p_txt.trim();
+            if !trimmed.is_empty() {
+                cell_paras.push(trimmed.to_string());
+            }
+        }
+
+        let total_chars: usize = cell_paras.iter().map(|s| s.chars().count()).sum();
+        let has_md_heading = cell_paras
+            .iter()
+            .any(|p| p.starts_with("# ") || p.starts_with("## ") || p.starts_with("### "));
+        let numbered_section_count = cell_paras
+            .iter()
+            .filter(|p| {
+                let mut chars = p.chars();
+                let Some(first) = chars.next() else {
+                    return false;
+                };
+                if !first.is_ascii_digit() {
+                    return false;
+                }
+                let mut saw_dot = false;
+                for c in chars.by_ref() {
+                    if c.is_ascii_digit() {
+                        continue;
+                    }
+                    if c == '.' {
+                        saw_dot = true;
+                        break;
+                    }
+                    return false;
+                }
+                saw_dot
+                    && chars.next() == Some(' ')
+                    && chars.next().is_some_and(|c| c.is_uppercase())
+            })
+            .count();
+
+        if has_md_heading {
+            issues.push(format!(
+                "OOXML `.docx` table cell #{cell_idx} (`<w:tc>`) contains leaked Markdown heading syntax (`# ` / `## `)"
+            ));
+        } else if numbered_section_count >= 2 && total_chars >= 200 {
+            issues.push(format!(
+                "OOXML `.docx` table cell #{cell_idx} (`<w:tc>`) contains stuffed multi-section text ({numbered_section_count} numbered headings, {total_chars} chars)"
+            ));
+        } else if total_chars >= 2500 {
+            issues.push(format!(
+                "OOXML `.docx` table cell #{cell_idx} (`<w:tc>`) contains excessive stuffed body text ({total_chars} chars)"
+            ));
+        }
+    }
+    issues
+}
+
+/// Counts PDF pages using `/Type /Page` (excluding `/Type /Pages`) and falling back to `/Count N`.
+/// Returns `Some(0)` when an explicit `/Count 0` is found with zero `/Page` objects.
+pub(crate) fn count_pdf_pages(bytes: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut page_obj_count = 0usize;
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("/Type") {
+        let pos = cursor + rel + "/Type".len();
+        let rest = text[pos..].trim_start();
+        if let Some(after_page) = rest.strip_prefix("/Page") {
+            let next = after_page.chars().next();
+            if !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                page_obj_count += 1;
+            }
+        }
+        cursor = pos;
+    }
+    if page_obj_count > 0 {
+        return Some(page_obj_count);
+    }
+
+    let mut max_count: Option<usize> = None;
+    let mut c_cursor = 0usize;
+    while let Some(rel) = text[c_cursor..].find("/Count") {
+        let pos = c_cursor + rel + "/Count".len();
+        let rest = text[pos..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && let Ok(n) = digits.parse::<usize>()
+        {
+            max_count = Some(max_count.map_or(n, |cur| cur.max(n)));
+        }
+        c_cursor = pos;
+    }
+    max_count
+}
+
+/// Counts `(layers, entities)` inside an ASCII DXF document.
+pub(crate) fn inspect_dxf_counts(content: &str) -> (usize, usize) {
+    let lines: Vec<&str> = content.lines().map(str::trim).collect();
+    let mut layers = 0usize;
+    let mut entities = 0usize;
+    let mut section: Option<String> = None;
+    let mut in_layer_table = false;
+    let mut i = 0usize;
+    while i + 1 < lines.len() {
+        let code = lines[i];
+        let val = lines[i + 1].to_ascii_uppercase();
+        if code == "0" && val == "SECTION" {
+            if i + 3 < lines.len() && lines[i + 2] == "2" {
+                section = Some(lines[i + 3].to_ascii_uppercase());
+                i += 4;
+                continue;
+            }
+        } else if code == "0" && val == "ENDSEC" {
+            section = None;
+            in_layer_table = false;
+        } else if section.as_deref() == Some("TABLES") {
+            if code == "0" && val == "TABLE" && i + 3 < lines.len() && lines[i + 2] == "2" {
+                in_layer_table = lines[i + 3].eq_ignore_ascii_case("LAYER");
+                i += 4;
+                continue;
+            } else if code == "0" && val == "ENDTAB" {
+                in_layer_table = false;
+            } else if in_layer_table && code == "0" && val == "LAYER" {
+                layers += 1;
+            }
+        } else if section.as_deref() == Some("ENTITIES")
+            && code == "0"
+            && matches!(
+                val.as_str(),
+                "LINE"
+                    | "LWPOLYLINE"
+                    | "POLYLINE"
+                    | "CIRCLE"
+                    | "ARC"
+                    | "TEXT"
+                    | "MTEXT"
+                    | "INSERT"
+                    | "HATCH"
+                    | "SPLINE"
+                    | "POINT"
+                    | "ELLIPSE"
+                    | "SOLID"
+                    | "3DFACE"
+                    | "DIMENSION"
+                    | "LEADER"
+                    | "MLINE"
+                    | "TRACE"
+            )
+        {
+            entities += 1;
+        }
+        i += 2;
+    }
+    (layers, entities)
+}
+
+fn is_self_closing_svg(from_svg_open_lower: &str) -> bool {
+    let Some(gt_rel) = from_svg_open_lower.find('>') else {
+        return false;
+    };
+    from_svg_open_lower[..gt_rel].trim_end().ends_with('/')
+}
+
+/// Counts drawable SVG elements (`<path>`, `<rect>`, `<circle>`, `<ellipse>`, `<line>`,
+/// `<polyline>`, `<polygon>`, `<text>`, `<image>`, `<use>`).
+pub(crate) fn count_svg_elements(content: &str) -> usize {
+    let lower = content.to_ascii_lowercase();
+    let tags = [
+        "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "image", "use",
+    ];
+    let mut count = 0usize;
+    for tag in tags {
+        let needle = format!("<{tag}");
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(&needle) {
+            let after = cursor + rel + needle.len();
+            let next_b = lower.as_bytes().get(after).copied();
+            if matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                count += 1;
+            }
+            cursor = after;
+        }
+    }
+    count
+}
+
 pub(crate) fn detect_office_text_placeholder_issue(ext: &str, text: &str) -> Option<String> {
+    if let Some(open_idx) = text.find("{{")
+        && let Some(close_rel) = text[open_idx + 2..].find("}}")
+        && close_rel <= 80
+    {
+        let token = &text[open_idx..open_idx + 2 + close_rel + 2];
+        return Some(format!(
+            "OOXML `.{ext}` body contains unresolved template placeholder `{token}`"
+        ));
+    }
+
     if let Some(open_idx) = text.find("<<")
         && let Some(close_rel) = text[open_idx + 2..].find(">>")
         && close_rel > 0
@@ -727,6 +1077,15 @@ pub(crate) fn detect_office_text_placeholder_issue(ext: &str, text: &str) -> Opt
         if text.contains(marker) {
             return Some(format!(
                 "OOXML `.{ext}` body contains unresolved skeleton placeholder `{marker}`"
+            ));
+        }
+    }
+
+    // Bare uppercase standalone `TODO` / `TBD` placeholder markers (word-bounded to avoid false positives).
+    for token in ["TODO", "TBD"] {
+        if contains_ascii_word(text, token) {
+            return Some(format!(
+                "OOXML `.{ext}` body contains unresolved placeholder `{token}`"
             ));
         }
     }
@@ -788,6 +1147,29 @@ pub(crate) fn detect_office_text_placeholder_issue(ext: &str, text: &str) -> Opt
     }
 
     None
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let abs = start + rel;
+        let end = abs + word.len();
+        let prev_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        let next_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 fn verify_xlsx_with_audit(raw: &str, path: &Path) -> Result<(), VerificationIssue> {

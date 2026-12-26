@@ -1571,6 +1571,8 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
     };
 
     let mut total_formulas = 0usize;
+    let mut dynamic_formulas = 0usize;
+    let mut formula_samples: Vec<String> = Vec::new();
     let mut total_errors = 0usize;
     let mut uncached_formulas = 0usize;
     let mut total_populated_cells = 0usize;
@@ -1622,6 +1624,18 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
                 }
 
                 let formula_text = f.collect_all_text();
+                if is_dynamic_excel_formula(&formula_text) {
+                    dynamic_formulas += 1;
+                    if formula_samples.len() < 6 {
+                        let norm = formula_text.trim();
+                        let sample = if norm.starts_with('=') {
+                            format!("{sheet_name}!{cell_ref}:{norm}")
+                        } else {
+                            format!("{sheet_name}!{cell_ref}:={norm}")
+                        };
+                        formula_samples.push(sample);
+                    }
+                }
                 for func in find_unportable_excel_functions(&formula_text) {
                     warnings.push(format!(
                         "{sheet_name}!{cell_ref}: unportable dynamic-array function `{func}`"
@@ -1764,6 +1778,8 @@ fn xlsx_audit(path: &Path) -> std::result::Result<String, String> {
         "emptySheets": empty_sheet_names.len(),
         "emptySheetNames": empty_sheet_names,
         "totalFormulas": total_formulas,
+        "dynamicFormulas": dynamic_formulas,
+        "formulaSamples": formula_samples,
         "totalErrors": total_errors,
         "uncachedFormulas": uncached_formulas,
         "numbersStoredAsText": numbers_stored_as_text,
@@ -1789,6 +1805,31 @@ fn collect_text_elements(node: &XmlNode) -> String {
     }
     walk(node, &mut out);
     out
+}
+
+fn is_dynamic_excel_formula(formula: &str) -> bool {
+    let trimmed = formula.trim().trim_start_matches('=').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'(' && i > 0 {
+            let mut start = i;
+            while start > 0 {
+                let c = bytes[start - 1];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start < i && bytes[start].is_ascii_alphabetic() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn find_unportable_excel_functions(formula: &str) -> Vec<&'static str> {

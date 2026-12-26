@@ -25,7 +25,7 @@ use crate::builtin;
 use crate::skills::fold_vietnamese_ascii;
 use crate::verifier::{VerificationIssue, verify_files};
 
-const OFFICE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "pdf", "dxf", "dwg"];
+const OFFICE_EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "pdf", "dxf", "dwg", "svg"];
 
 /// Summary of promised Office deliverables for a single-agent job or swarm step.
 #[derive(Debug, Clone, Default)]
@@ -65,6 +65,7 @@ pub fn builder_and_auditor_for_ext(ext: &str) -> (&'static str, &'static str) {
         "xlsx" => ("doc__spec_to_xlsx", "doc__xlsx_audit"),
         "pptx" => ("doc__outline_to_pptx", "doc__pptx_inventory"),
         "pdf" | "dxf" | "dwg" => ("doc__pdf_transform", "file__inspect"),
+        "svg" => ("image__render_svg", "file__inspect"),
         _ => ("file__write_text", "file__inspect"),
     }
 }
@@ -832,6 +833,11 @@ pub fn detect_prompt_created_office_extensions(
         .any(|kw| folded.contains(kw))
         && !(input_is_dwg && !has_explicit_export_cue(&folded, "dwg", "dwg"));
 
+    let is_svg_output = ["file svg", "xuat svg", "tao svg", "save svg", "export svg"]
+        .iter()
+        .any(|kw| folded.contains(kw))
+        && !(input_ext.as_deref() == Some("svg") && !has_explicit_export_cue(&folded, "svg", "svg"));
+
     if is_docx_output {
         out.insert("docx".to_string());
     }
@@ -849,6 +855,9 @@ pub fn detect_prompt_created_office_extensions(
     }
     if is_dwg_output {
         out.insert("dwg".to_string());
+    }
+    if is_svg_output {
+        out.insert("svg".to_string());
     }
     out
 }
