@@ -8,9 +8,10 @@ use std::time::Duration;
 use agent_mcp::ServerHealth;
 use agent_runtime::{
     AgentRuntime, DEFAULT_SUGGESTION_CONFIDENCE_THRESHOLD, EmbedderCompatibility,
-    ExportPackOptions, FrictionSignalKind, JobDetailDto, MergeMode, RoutingProposal,
-    RoutingProposalStatus, SyncToolsReport, ToolDiffKind, ToolOverrideDiffItem, app_display_name,
-    build_gateway_with_web_transport, resolve_provider_api_key,
+    ExportPackOptions, FrictionSignalKind, HardwareProfile, JobDetailDto, LocalReadinessPreset,
+    LocalReadinessProbeOptions, LocalRuntimeEndpointStatus, MergeMode, NumCtxWarning,
+    RoutingProposal, RoutingProposalStatus, SyncToolsReport, ToolDiffKind, ToolOverrideDiffItem,
+    app_display_name, build_gateway_with_web_transport, resolve_provider_api_key,
 };
 use agent_storage::{ChatLogEntry, ExecutionPlan, normalize_absolute_path, secrets};
 use agent_types::{
@@ -161,6 +162,34 @@ pub struct LlmGatewayStatusDto {
     pub fallback_used: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalReadinessReportDto {
+    pub checked_at: String,
+    pub hardware: HardwareProfile,
+    pub runtimes: Vec<LocalRuntimeEndpointStatus>,
+    pub preset: LocalReadinessPreset,
+    pub any_local_runtime_running: bool,
+    pub available_local_models_count: usize,
+    pub web_llm_ready_note: String,
+    pub active_provider: String,
+    pub active_model: String,
+    pub effective_provider: String,
+    pub effective_model: String,
+    pub requested_route: Option<String>,
+    pub fallback_chain: Vec<String>,
+    pub fallback_used: bool,
+    pub fallback_reason: Option<String>,
+    pub is_local_model: bool,
+    pub is_web_llm: bool,
+    pub active_num_ctx: Option<u32>,
+    pub num_ctx_warnings: Vec<NumCtxWarning>,
+    pub prefix_cache_stable: bool,
+    pub prefix_status: String,
+    pub compact_trigger_ratio: f64,
+    pub effective_compact_trigger_ratio: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2766,6 +2795,100 @@ pub fn switch_llm_route_impl(
     get_llm_gateway_status_impl(state)
 }
 
+pub async fn probe_local_readiness_with_options_impl(
+    state: &AppState,
+    options: Option<LocalReadinessProbeOptions>,
+) -> Result<LocalReadinessReportDto, String> {
+    let rt = &state.runtime;
+    let cfg = rt.config_snapshot();
+    let probe_opts = options.unwrap_or_else(|| LocalReadinessProbeOptions::from_config(&cfg));
+    let report = rt.probe_local_readiness_with_options(probe_opts).await;
+
+    let active_route_id = state.active_route_id();
+    let last_served = rt.last_served_route(active_route_id.as_deref());
+    let (effective_provider, effective_model, requested_route, fallback_used, fallback_reason) =
+        if let Some(info) = last_served {
+            let eff_provider = if !info.effective_provider.trim().is_empty() {
+                info.effective_provider
+            } else {
+                info.route_id
+            };
+            let req_route =
+                (!info.requested_route.trim().is_empty()).then_some(info.requested_route);
+            (
+                eff_provider,
+                info.model,
+                req_route,
+                info.fallback_used,
+                info.fallback_reason,
+            )
+        } else {
+            (
+                report.active_provider.clone(),
+                report.active_model.clone(),
+                active_route_id,
+                false,
+                None,
+            )
+        };
+
+    let compact_trigger_ratio = cfg.harness.compact_trigger_ratio;
+    let effective_compact_trigger_ratio =
+        agent_harness::context::effective_compact_trigger_ratio(compact_trigger_ratio);
+    let prefix_cache_stable = true;
+    let prefix_status = if report.is_active_web_llm {
+        format!(
+            "Prefix cố định • Compact sớm {:.0}% (cấu hình {:.0}%)",
+            effective_compact_trigger_ratio * 100.0,
+            compact_trigger_ratio * 100.0
+        )
+    } else if report.is_active_local {
+        format!(
+            "KV-cache prefix cố định • Compact sớm {:.0}% (cấu hình {:.0}%)",
+            effective_compact_trigger_ratio * 100.0,
+            compact_trigger_ratio * 100.0
+        )
+    } else {
+        format!(
+            "Prefix ổn định • Compact sớm {:.0}% (cấu hình {:.0}%)",
+            effective_compact_trigger_ratio * 100.0,
+            compact_trigger_ratio * 100.0
+        )
+    };
+
+    Ok(LocalReadinessReportDto {
+        checked_at: report.checked_at,
+        hardware: report.hardware,
+        runtimes: report.runtimes,
+        preset: report.preset,
+        any_local_runtime_running: report.any_local_runtime_running,
+        available_local_models_count: report.available_local_models_count,
+        web_llm_ready_note: report.web_llm_ready_note,
+        active_provider: report.active_provider,
+        active_model: report.active_model,
+        effective_provider,
+        effective_model,
+        requested_route,
+        fallback_chain: cfg.gateway.fallback_routes,
+        fallback_used,
+        fallback_reason,
+        is_local_model: report.is_active_local,
+        is_web_llm: report.is_active_web_llm,
+        active_num_ctx: report.active_num_ctx,
+        num_ctx_warnings: report.num_ctx_warnings,
+        prefix_cache_stable,
+        prefix_status,
+        compact_trigger_ratio,
+        effective_compact_trigger_ratio,
+    })
+}
+
+pub async fn probe_local_readiness_impl(
+    state: &AppState,
+) -> Result<LocalReadinessReportDto, String> {
+    probe_local_readiness_with_options_impl(state, None).await
+}
+
 pub fn list_task_checkpoints_impl(
     state: &AppState,
     task_id: Option<String>,
@@ -3347,6 +3470,13 @@ pub async fn switch_llm_route(
         });
     }
     Ok(dto)
+}
+
+#[tauri::command]
+pub async fn probe_local_readiness(
+    state: State<'_, SharedAppState>,
+) -> Result<LocalReadinessReportDto, String> {
+    probe_local_readiness_impl(state.inner().as_ref()).await
 }
 
 #[tauri::command]

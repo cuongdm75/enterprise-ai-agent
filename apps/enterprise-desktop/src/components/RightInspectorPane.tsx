@@ -7,6 +7,7 @@ import {
   formatTokens,
   ImprovementProposalsListDto,
   LlmGatewayStatusDto,
+  LocalReadinessReportDto,
   McpProcessStatusDto,
   OptimizationPackMergeMode,
   PackToolDiffKind,
@@ -131,6 +132,8 @@ function RightInspectorPane({
   const [inventory, setInventory] = useState<SyncedToolsInventoryDto | null>(null);
   const [processes, setProcesses] = useState<McpProcessStatusDto[]>([]);
   const [gateway, setGateway] = useState<LlmGatewayStatusDto | null>(null);
+  const [readiness, setReadiness] = useState<LocalReadinessReportDto | null>(null);
+  const [probingReadiness, setProbingReadiness] = useState(false);
   const [localWebAccounts, setLocalWebAccounts] = useState<WebAccountInfo[]>(DEFAULT_WEB_ACCOUNTS);
   const [savingFallback, setSavingFallback] = useState(false);
 
@@ -216,6 +219,22 @@ function RightInspectorPane({
       setLoading(false);
     }
   }, []);
+
+  const refreshReadiness = useCallback(async () => {
+    setProbingReadiness(true);
+    try {
+      const res = await api.probeLocalReadiness();
+      setReadiness(res);
+    } catch {
+      // Non-blocking: local readiness probe must never disrupt inspector usage.
+    } finally {
+      setProbingReadiness(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshReadiness();
+  }, [refreshReadiness, gatewayVersion]);
 
   useEffect(() => {
     void refreshAll();
@@ -345,6 +364,7 @@ function RightInspectorPane({
       );
       setGateway(updated);
       onGatewayChanged?.(updated);
+      void refreshReadiness();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -1108,6 +1128,100 @@ function RightInspectorPane({
             )}
           </div>
         )}
+
+        {/* Compact Local / Hybrid Agent Debug Block */}
+        {(() => {
+          const debugModel =
+            lastTokenEvent?.effectiveModel ||
+            lastTokenEvent?.model ||
+            readiness?.effectiveModel ||
+            gateway?.effectiveModel ||
+            gateway?.activeModel ||
+            "—";
+          const debugFallbackChain =
+            readiness?.fallbackChain ?? gateway?.fallbackRoutes ?? [];
+          const debugFallbackUsed = Boolean(
+            lastTokenEvent?.fallbackUsed ?? readiness?.fallbackUsed ?? gateway?.fallbackUsed,
+          );
+          const debugFallbackReason =
+            lastTokenEvent?.fallbackReason ??
+            readiness?.fallbackReason ??
+            gateway?.fallbackReason ??
+            null;
+          const isLocalActive = Boolean(readiness?.isLocalModel);
+          const numCtxWarnings = isLocalActive ? (readiness?.numCtxWarnings ?? []) : [];
+          return (
+            <div className="inspector-debug-block">
+              <div className="inspector-debug-head">
+                <span className="inspector-debug-title">Local / Hybrid Debug</span>
+                <button
+                  type="button"
+                  className="inspector-mini-btn"
+                  disabled={probingReadiness}
+                  title="Kiểm tra lại trạng thái Local / Hybrid"
+                  onClick={() => void refreshReadiness()}
+                >
+                  {probingReadiness ? "…" : "↻"}
+                </button>
+              </div>
+              <div className="inspector-debug-row">
+                <span className="inspector-debug-label">Effective:</span>
+                <code className="inspector-debug-val" title={debugModel}>
+                  {debugModel}
+                </code>
+              </div>
+              <div className="inspector-debug-row">
+                <span className="inspector-debug-label">Fallback:</span>
+                <span className="inspector-debug-val">
+                  {debugFallbackChain.length > 0
+                    ? debugFallbackChain.join(" → ")
+                    : "Không cấu hình"}
+                  {debugFallbackUsed && (
+                    <span className="badge warn" style={{ marginLeft: 4 }}>
+                      đã dùng
+                    </span>
+                  )}
+                </span>
+              </div>
+              {debugFallbackUsed && debugFallbackReason && (
+                <div className="inspector-debug-reason" title={debugFallbackReason}>
+                  Lý do: {debugFallbackReason}
+                </div>
+              )}
+              {readiness && (
+                <div className="inspector-debug-row">
+                  <span className="inspector-debug-label">Prefix/Ctx:</span>
+                  <span className="inspector-debug-val">
+                    <span
+                      className={`badge ${readiness.prefixCacheStable ? "ok" : "warn"}`}
+                      style={{ marginRight: 4 }}
+                    >
+                      {readiness.prefixCacheStable ? "Prefix ổn định" : "Prefix đổi"}
+                    </span>
+                    <span title={readiness.prefixStatus}>
+                      compact {Math.round(readiness.effectiveCompactTriggerRatio * 100)}% (
+                      {Math.round(readiness.compactTriggerRatio * 100)}%)
+                    </span>
+                  </span>
+                </div>
+              )}
+              {numCtxWarnings.length > 0 && (
+                <div className="inspector-debug-warnings">
+                  {numCtxWarnings.map((w, idx) => (
+                    <div
+                      key={`${w.scope}-${idx}`}
+                      className="local-ctx-warning compact"
+                      title={w.message}
+                    >
+                      ⚠ {w.scope === "agent_loop" ? "Agent Loop" : "Swarm"}: num_ctx=
+                      {w.activeNumCtx} (&lt; {w.recommendedMinCtx.toLocaleString()})
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Card 3: Learned Optimizations */}

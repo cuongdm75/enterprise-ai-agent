@@ -32,9 +32,9 @@ use desktop_v2::{
     approve_destructive_action, approve_improvement_proposal, diagnose_tool_routing,
     export_optimization_pack, get_llm_gateway_status, get_session_history,
     import_optimization_pack, inspect_mcp_processes, list_improvement_proposals, list_synced_tools,
-    list_task_checkpoints, preview_optimization_pack, reject_improvement_proposal,
-    resume_task_checkpoint, revert_last_improvement, rollback_snapshot, send_message,
-    switch_llm_route, sync_mcp_tools,
+    list_task_checkpoints, preview_optimization_pack, probe_local_readiness,
+    reject_improvement_proposal, resume_task_checkpoint, revert_last_improvement, rollback_snapshot,
+    send_message, switch_llm_route, sync_mcp_tools,
 };
 use hidden_browser::{TauriHiddenBrowserBackend, on_research_browser_snapshot};
 use kb_commands::{
@@ -378,6 +378,7 @@ pub fn run() {
             inspect_mcp_processes,
             sync_mcp_tools,
             get_llm_gateway_status,
+            probe_local_readiness,
             switch_llm_route,
             list_task_checkpoints,
             resume_task_checkpoint,

@@ -19,6 +19,7 @@ import {
   openExternalReleaseUrl,
 } from "../components/EaaUpdateNotice";
 import { IconExternalLink, IconRefresh } from "../components/Icons";
+import LocalReadinessCard from "../components/LocalReadinessCard";
 import WebAccountsPanel, {
   DEFAULT_WEB_ACCOUNTS,
   getWebProviderByAlias,
@@ -596,6 +597,10 @@ export default function Settings({
           {statusMsg}
         </div>
       )}
+
+      <div style={{ maxWidth: 820, marginBottom: 14 }}>
+        <LocalReadinessCard />
+      </div>
 
       <div className="card" style={{ maxWidth: 820 }}>
         {/* Provider Mode Sub-Tabs: API Keys | Local (Ollama) | Tài khoản Web (Không cần API Key) */}

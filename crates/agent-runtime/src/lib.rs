@@ -10,6 +10,7 @@ pub mod intent;
 pub mod introspection;
 pub mod knowledge_service;
 pub mod llm;
+pub mod local_readiness;
 pub mod mail;
 pub mod optimization_pack;
 pub mod paths;
@@ -71,6 +72,15 @@ pub use llm::{
     build_vision_provider_with_web_transport, check_vision_status, latest_served_route_for,
     latest_served_route_for_job, ping_llm, ping_llm_with_web_transport, purpose_for_flow,
     reset_gateway_route_circuit, resolve_ollama_api_key, resolve_provider_api_key,
+};
+pub use local_readiness::{
+    DEFAULT_LLAMACPP_URL, DEFAULT_LOCAL_PROBE_TIMEOUT_MS, DEFAULT_OLLAMA_URL, DEFAULT_VLLM_URL,
+    GpuInfo, GpuVendor, HardwareProfile, LocalModelInfo, LocalReadinessPreset,
+    LocalReadinessProbeOptions, LocalReadinessReport, LocalRuntimeEndpointStatus,
+    LocalRuntimeKind, LocalRuntimeStatusKind, MIN_NUM_CTX_AGENT_LOOP, MIN_NUM_CTX_SWARM,
+    NumCtxWarning, WEB_LLM_READY_NOTE_VI, build_num_ctx_warnings, detect_hardware_profile,
+    is_local_loopback_url, is_local_model_active, is_web_llm_active,
+    probe_local_readiness_with_options, recommend_preset,
 };
 pub use mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 pub use paths::{default_mcp_servers, resolve_data_dir, resolve_mock_craft_mcp};

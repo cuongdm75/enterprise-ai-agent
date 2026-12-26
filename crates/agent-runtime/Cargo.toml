@@ -24,6 +24,7 @@ futures.workspace = true
 llm-gateway.workspace = true
 mcp-router.workspace = true
 notify.workspace = true
+reqwest.workspace = true
 research-agent.workspace = true
 serde.workspace = true
 serde_json.workspace = true
