@@ -13,6 +13,589 @@ use tracing::{info, warn};
 const DEFAULT_VERSION: &str = "1.0.0";
 const SEEDED_VERSIONS_FILE: &str = ".seeded_versions.json";
 const BACKUPS_DIR_NAME: &str = ".backups";
+const MIN_DEDUP_SECTION_CHARS: usize = 40;
+
+/// Maximum allowed trimmed Markdown body length (in Unicode scalar chars) for skill proposals.
+pub const MAX_SKILL_BODY_CHARS: usize = 3_800;
+
+/// Category of a validation violation returned by [`SkillProposalGuard::validate_skill_proposal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SkillProposalViolationKind {
+    BodyTooLong,
+    DuplicateSection,
+    DuplicatePendingProposal,
+    UnknownToolReference,
+    ForbiddenExternalLibrary,
+    InvalidMarkdown,
+}
+
+/// Structured violation produced by [`SkillProposalGuard::validate_skill_proposal`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkillProposalViolation {
+    pub kind: SkillProposalViolationKind,
+    pub message: String,
+    pub offending_item: Option<String>,
+}
+
+/// Validation context passed to [`SkillProposalGuard::validate_skill_proposal`].
+#[derive(Debug, Clone, Copy)]
+pub struct SkillProposalValidationContext<'a> {
+    pub existing_skill: Option<&'a SkillDocument>,
+    pub pending_proposals: &'a [String],
+    pub known_tools: Option<&'a BTreeSet<String>>,
+    pub known_server_prefixes: Option<&'a BTreeSet<String>>,
+}
+
+/// Pure-Rust guard that rejects oversized, duplicated, malformed, or hallucinated skill proposals.
+pub struct SkillProposalGuard;
+
+impl SkillProposalGuard {
+    /// Default set of known built-in and Craft/Business MCP server prefixes.
+    pub fn default_known_server_prefixes() -> BTreeSet<String> {
+        [
+            "file", "doc", "scratch", "board", "research", "image", "word", "grid", "deck", "pdf",
+            "cad", "photo", "film", "mail", "note", "vector", "fig", "solid", "mock", "zalo",
+            "craft",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    /// Default set of built-in namespaced tool names shipped with `agent-harness`.
+    pub fn default_builtin_tool_names() -> BTreeSet<String> {
+        [
+            "file__inspect",
+            "file__list_dir",
+            "file__read_chunk",
+            "file__write_text",
+            "doc__docx_patch",
+            "doc__extract_text",
+            "doc__markdown_to_docx",
+            "doc__ooxml_read_part",
+            "doc__ooxml_validate",
+            "doc__outline_to_pptx",
+            "doc__pdf_check_bboxes",
+            "doc__pdf_extract",
+            "doc__pdf_transform",
+            "doc__pptx_inventory",
+            "doc__pptx_patch",
+            "doc__spec_to_xlsx",
+            "doc__xlsx_audit",
+            "doc__xlsx_patch",
+            "scratch__read_chunk",
+            "board__create_task",
+            "research__deep_research",
+            "research__web_read_urls",
+            "research__web_search",
+            "image__render_svg",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    /// Validate a candidate `SKILL.md` proposal against size, dedup, tool-catalog,
+    /// and forbidden-external-library rules.
+    pub fn validate_skill_proposal(
+        skill_name: &str,
+        raw_markdown: &str,
+        ctx: &SkillProposalValidationContext<'_>,
+    ) -> std::result::Result<(), Vec<SkillProposalViolation>> {
+        let mut violations = Vec::new();
+        let fallback_slug = SkillStore::slugify(skill_name);
+        let fallback_ref = if fallback_slug.is_empty() {
+            None
+        } else {
+            Some(fallback_slug.as_str())
+        };
+
+        let (fm, body) = match parse_skill_markdown(raw_markdown, fallback_ref) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                violations.push(SkillProposalViolation {
+                    kind: SkillProposalViolationKind::InvalidMarkdown,
+                    message: format!("Invalid SKILL.md format: {err}"),
+                    offending_item: None,
+                });
+                return Err(violations);
+            }
+        };
+
+        let target_slug = {
+            let s = SkillStore::slugify(&fm.name);
+            if s.is_empty() { fallback_slug } else { s }
+        };
+        if target_slug.is_empty() {
+            violations.push(SkillProposalViolation {
+                kind: SkillProposalViolationKind::InvalidMarkdown,
+                message: "Proposal markdown did not specify a valid skill name".to_string(),
+                offending_item: None,
+            });
+        }
+
+        // Rule 1: Body length cap.
+        let body_trimmed = body.trim();
+        let body_chars = body_trimmed.chars().count();
+        if body_chars > MAX_SKILL_BODY_CHARS {
+            violations.push(SkillProposalViolation {
+                kind: SkillProposalViolationKind::BodyTooLong,
+                message: format!(
+                    "Skill body length {body_chars} exceeds MAX_SKILL_BODY_CHARS ({MAX_SKILL_BODY_CHARS})"
+                ),
+                offending_item: Some(format!("{body_chars} > {MAX_SKILL_BODY_CHARS}")),
+            });
+        }
+
+        // Rule 2: Duplicate section & pending proposal deduplication (normalized + blake3 hash).
+        let sections = split_markdown_sections(body_trimmed);
+        let mut seen_headings: BTreeSet<String> = BTreeSet::new();
+        let mut seen_section_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+
+        for (heading_opt, content) in &sections {
+            if let Some(heading) = heading_opt {
+                let norm_h = normalize_for_dedup(heading);
+                if !norm_h.is_empty() && !seen_headings.insert(norm_h) {
+                    violations.push(SkillProposalViolation {
+                        kind: SkillProposalViolationKind::DuplicateSection,
+                        message: format!("Duplicate heading detected in proposed skill: '{heading}'"),
+                        offending_item: Some(heading.clone()),
+                    });
+                }
+            }
+            let norm_c = normalize_for_dedup(content);
+            if norm_c.chars().count() >= MIN_DEDUP_SECTION_CHARS {
+                let content_hash = *blake3::hash(norm_c.as_bytes()).as_bytes();
+                if !seen_section_hashes.insert(content_hash) {
+                    let item = heading_opt
+                        .clone()
+                        .unwrap_or_else(|| norm_c.chars().take(60).collect());
+                    violations.push(SkillProposalViolation {
+                        kind: SkillProposalViolationKind::DuplicateSection,
+                        message: format!("Duplicate section content detected in proposed skill: '{item}'"),
+                        offending_item: Some(item),
+                    });
+                }
+            }
+        }
+
+        let proposed_norm_body = normalize_for_dedup(body_trimmed);
+        let proposed_body_hash = blake3::hash(proposed_norm_body.as_bytes());
+
+        if let Some(existing) = ctx.existing_skill {
+            let existing_norm_body = normalize_for_dedup(existing.body.trim());
+            if !proposed_norm_body.is_empty()
+                && blake3::hash(existing_norm_body.as_bytes()) == proposed_body_hash
+            {
+                violations.push(SkillProposalViolation {
+                    kind: SkillProposalViolationKind::DuplicateSection,
+                    message: format!(
+                        "Proposed body for '{target_slug}' is identical to existing skill after normalization"
+                    ),
+                    offending_item: Some(target_slug.clone()),
+                });
+            } else {
+                // Catch renamed/appended sections that copy-paste a non-trivial existing section verbatim.
+                let existing_sections = split_markdown_sections(existing.body.trim());
+                let mut existing_headings: BTreeSet<String> = BTreeSet::new();
+                let mut existing_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+                for (eh, ec) in &existing_sections {
+                    if let Some(h) = eh {
+                        let nh = normalize_for_dedup(h);
+                        if !nh.is_empty() {
+                            existing_headings.insert(nh);
+                        }
+                    }
+                    let nc = normalize_for_dedup(ec);
+                    if nc.chars().count() >= MIN_DEDUP_SECTION_CHARS {
+                        existing_hashes.insert(*blake3::hash(nc.as_bytes()).as_bytes());
+                    }
+                }
+                for (heading_opt, content) in &sections {
+                    let is_existing_heading = heading_opt
+                        .as_deref()
+                        .map(normalize_for_dedup)
+                        .is_some_and(|nh| existing_headings.contains(&nh));
+                    if is_existing_heading {
+                        continue;
+                    }
+                    let norm_c = normalize_for_dedup(content);
+                    if norm_c.chars().count() >= MIN_DEDUP_SECTION_CHARS
+                        && existing_hashes.contains(blake3::hash(norm_c.as_bytes()).as_bytes())
+                    {
+                        let item = heading_opt
+                            .clone()
+                            .unwrap_or_else(|| norm_c.chars().take(60).collect());
+                        violations.push(SkillProposalViolation {
+                            kind: SkillProposalViolationKind::DuplicateSection,
+                            message: format!(
+                                "Proposed section '{item}' duplicates an existing section's content"
+                            ),
+                            offending_item: Some(item),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !proposed_norm_body.is_empty() {
+            for pending_raw in ctx.pending_proposals {
+                let pending_body = parse_skill_markdown(pending_raw, None)
+                    .map(|(_, b)| b)
+                    .unwrap_or_else(|_| pending_raw.to_string());
+                let pending_norm = normalize_for_dedup(pending_body.trim());
+                if !pending_norm.is_empty()
+                    && blake3::hash(pending_norm.as_bytes()) == proposed_body_hash
+                {
+                    violations.push(SkillProposalViolation {
+                        kind: SkillProposalViolationKind::DuplicatePendingProposal,
+                        message: format!(
+                            "Proposed skill '{target_slug}' duplicates an existing pending proposal"
+                        ),
+                        offending_item: Some(target_slug.clone()),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // Rule 3a: Tool identifier validation (`<server>__<tool>`).
+        let server_prefixes: BTreeSet<String> = match ctx.known_server_prefixes {
+            Some(custom) => custom.iter().map(|s| s.to_ascii_lowercase()).collect(),
+            None => {
+                let mut prefixes = Self::default_known_server_prefixes();
+                if let Some(known) = ctx.known_tools {
+                    for tool in known {
+                        if let Some((pref, _)) = tool.split_once("__") {
+                            prefixes.insert(pref.to_ascii_lowercase());
+                        }
+                    }
+                }
+                prefixes
+            }
+        };
+        let normalized_known_tools: Option<BTreeSet<String>> = ctx
+            .known_tools
+            .map(|set| set.iter().map(|t| t.trim().to_ascii_lowercase()).collect());
+
+        let mut referenced_tools = BTreeSet::new();
+        for tool_entry in &fm.allowed_tools {
+            referenced_tools.extend(extract_tool_identifiers(tool_entry));
+        }
+        referenced_tools.extend(extract_tool_identifiers(body_trimmed));
+
+        for ident in referenced_tools {
+            let Some((server, tool_part)) = ident.split_once("__") else {
+                continue;
+            };
+            let is_wildcard = tool_part == "*";
+            if !server_prefixes.contains(server) {
+                violations.push(SkillProposalViolation {
+                    kind: SkillProposalViolationKind::UnknownToolReference,
+                    message: format!(
+                        "Unknown MCP server prefix '{server}' in tool reference '{ident}'"
+                    ),
+                    offending_item: Some(ident),
+                });
+            } else if !is_wildcard
+                && let Some(ref known) = normalized_known_tools
+                && !known.contains(&ident)
+            {
+                violations.push(SkillProposalViolation {
+                    kind: SkillProposalViolationKind::UnknownToolReference,
+                    message: format!(
+                        "Tool '{ident}' does not exist in the known tool registry"
+                    ),
+                    offending_item: Some(ident),
+                });
+            }
+        }
+
+        // Rule 3b: Forbidden hallucinated external libraries and package installers.
+        const FORBIDDEN_PACKAGES: &[&str] = &[
+            "pypdf",
+            "pypdf2",
+            "reportlab",
+            "pdfplumber",
+            "pymupdf",
+            "fitz",
+            "python-docx",
+            "openpyxl",
+            "python-pptx",
+            "pip install",
+            "pip3 install",
+            "conda install",
+            "npm install",
+            "poetry add",
+            "uv pip",
+        ];
+
+        let mut scan_parts = Vec::with_capacity(4 + fm.allowed_tools.len() + fm.tags.len());
+        scan_parts.push(fm.description.as_str());
+        if let Some(hint) = fm.argument_hint.as_deref() {
+            scan_parts.push(hint);
+        }
+        for t in &fm.allowed_tools {
+            scan_parts.push(t.as_str());
+        }
+        for tag in &fm.tags {
+            scan_parts.push(tag.as_str());
+        }
+        scan_parts.push(body_trimmed);
+        let collapsed_haystack = collapse_ascii_whitespace_lower(&scan_parts.join("\n"));
+
+        for pkg in FORBIDDEN_PACKAGES {
+            if contains_package_token(&collapsed_haystack, pkg) {
+                violations.push(SkillProposalViolation {
+                    kind: SkillProposalViolationKind::ForbiddenExternalLibrary,
+                    message: format!(
+                        "Forbidden external library or installer reference detected: '{pkg}'"
+                    ),
+                    offending_item: Some((*pkg).to_string()),
+                });
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
+}
+
+fn normalize_for_dedup(input: &str) -> String {
+    let folded = fold_vietnamese_ascii(input);
+    let mut out = String::with_capacity(folded.len());
+    let mut pending_space = false;
+    for ch in folded.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(ch);
+            pending_space = false;
+        } else if !out.is_empty() {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+fn parse_atx_heading(line: &str) -> Option<String> {
+    let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let after_hashes = &rest[hashes..];
+    if !after_hashes.is_empty()
+        && !after_hashes.starts_with(' ')
+        && !after_hashes.starts_with('\t')
+    {
+        return None;
+    }
+    let mut title = after_hashes.trim();
+    // Strip optional closing ATX `#` sequence if preceded by whitespace.
+    let stripped = title.trim_end_matches('#');
+    if stripped.len() < title.len() && (stripped.is_empty() || stripped.ends_with([' ', '\t'])) {
+        title = stripped.trim();
+    }
+    Some(title.to_string())
+}
+
+fn split_markdown_sections(body: &str) -> Vec<(Option<String>, String)> {
+    let mut sections: Vec<(Option<String>, String)> = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for line in body.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            let count = trimmed.chars().take_while(|c| *c == fence_ch).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                active_fence = None;
+            }
+            current_lines.push(line);
+            continue;
+        } else if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|c| *c == first).count();
+            if count >= 3 {
+                active_fence = Some((first, count));
+                current_lines.push(line);
+                continue;
+            }
+        }
+
+        if let Some(heading) = parse_atx_heading(line) {
+            if current_heading.is_some() || current_lines.iter().any(|l| !l.trim().is_empty()) {
+                sections.push((current_heading.take(), current_lines.join("\n")));
+                current_lines.clear();
+            }
+            current_heading = Some(heading);
+        } else {
+            current_lines.push(line);
+        }
+    }
+
+    if current_heading.is_some() || current_lines.iter().any(|l| !l.trim().is_empty()) {
+        sections.push((current_heading, current_lines.join("\n")));
+    }
+    sections
+}
+
+fn is_url_or_path_span(span: &str) -> bool {
+    span.contains("://") || span.contains('/') || span.contains('\\')
+}
+
+fn extract_tool_identifiers(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'_' && bytes[i + 1] == b'_' {
+            // Find the surrounding contiguous non-whitespace span (stripping enclosing quotes/brackets/backticks)
+            // so URLs (`https://host/a__b`) and paths (`/tmp/a__b` or `C:\a__b`) are ignored.
+            let mut span_start = i;
+            while span_start > 0
+                && !bytes[span_start - 1].is_ascii_whitespace()
+                && !matches!(
+                    bytes[span_start - 1],
+                    b'`' | b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'<' | b'>'
+                )
+            {
+                span_start -= 1;
+            }
+            let mut span_end = i + 2;
+            while span_end < bytes.len()
+                && !bytes[span_end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[span_end],
+                    b'`' | b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'<' | b'>'
+                )
+            {
+                span_end += 1;
+            }
+
+            if is_url_or_path_span(&text[span_start..span_end]) {
+                i += 2;
+                continue;
+            }
+
+            // Walk backward for server prefix: `[a-z][a-z0-9_-]*` (must not end with `_`).
+            let mut p_start = i;
+            while p_start > 0 {
+                let b = bytes[p_start - 1];
+                if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-' {
+                    p_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            // Reject if immediately preceded by uppercase, `:`, `/`, `\`, or `.` (e.g. `Foo__bar`, `C:\a__b`).
+            let left_boundary_ok = p_start == 0
+                || {
+                    let prev = bytes[p_start - 1];
+                    !prev.is_ascii_alphanumeric() && !matches!(prev, b'/' | b'\\' | b'.')
+                };
+
+            // Walk forward for tool suffix: `[a-z0-9_*.-]+`.
+            let mut t_end = i + 2;
+            while t_end < bytes.len() {
+                let b = bytes[t_end];
+                if b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'_' | b'*' | b'.' | b'-')
+                {
+                    t_end += 1;
+                } else {
+                    break;
+                }
+            }
+            while t_end > i + 2 && matches!(bytes[t_end - 1], b'.' | b'-') {
+                t_end -= 1;
+            }
+            let right_boundary_ok = t_end == bytes.len()
+                || {
+                    let next = bytes[t_end];
+                    !next.is_ascii_uppercase() && !next.is_ascii_alphanumeric()
+                };
+
+            let prefix = &text[p_start..i];
+            let tool_part = &text[i + 2..t_end];
+            let prefix_valid = left_boundary_ok
+                && prefix.len() >= 2
+                && prefix.as_bytes()[0].is_ascii_lowercase()
+                && !prefix.ends_with('_')
+                && !prefix.ends_with('-')
+                && !prefix.contains("__");
+            let tool_valid = right_boundary_ok
+                && !tool_part.is_empty()
+                && !tool_part.starts_with('_')
+                && !tool_part.starts_with('-')
+                && !tool_part.starts_with('.')
+                && (tool_part == "*" || !tool_part.contains('*'));
+
+            if prefix_valid && tool_valid {
+                out.insert(format!("{prefix}__{tool_part}"));
+            }
+            i = t_end.max(i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collapse_ascii_whitespace_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_ws = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !in_ws && !out.is_empty() {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn is_pkg_boundary_byte(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn contains_package_token(haystack_lower: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack_lower[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || is_pkg_boundary_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || is_pkg_boundary_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
 
 /// Compare two version strings by dotted numeric segments (missing trailing
 /// segments default to `0`), falling back to lexical ordering if non-numeric.
@@ -512,6 +1095,15 @@ impl SkillStore {
         &self.skills_dir
     }
 
+    /// Returns `true` when `slug` matches one of the embedded default enterprise skills.
+    pub fn is_builtin_skill(slug: &str) -> bool {
+        let normalized = Self::slugify(slug);
+        !normalized.is_empty()
+            && default_enterprise_skills()
+                .iter()
+                .any(|(builtin_slug, _)| *builtin_slug == normalized)
+    }
+
     pub fn slugify(name: &str) -> String {
         let folded = fold_vietnamese_ascii(name);
         let mut slug = String::with_capacity(folded.len());
@@ -869,7 +1461,7 @@ impl SkillStore {
         let target_dir = self.skills_dir.join(&slug);
         fs::create_dir_all(&target_dir)?;
         let target_file = target_dir.join("SKILL.md");
-        fs::write(&target_file, &rendered)?;
+        write_file_atomic(&target_file, rendered.as_bytes())?;
 
         // Clean up any legacy flat file with the same slug.
         let flat_same = self.skills_dir.join(format!("{slug}.md"));
@@ -973,12 +1565,59 @@ impl SkillStore {
         skill_name: &str,
         raw_markdown: &str,
     ) -> Result<SkillDocument> {
+        self.apply_proposal_markdown_with_tools(skill_name, raw_markdown, None)
+    }
+
+    /// Validate a proposal via [`SkillProposalGuard`], atomically back up any existing
+    /// on-disk `SKILL.md` to `<skills_dir>/.backups/<slug>-v<disk_version>.SKILL.md`,
+    /// bump the patch version when unchanged, and atomically save the updated skill.
+    pub fn apply_proposal_markdown_with_tools(
+        &self,
+        skill_name: &str,
+        raw_markdown: &str,
+        known_tools: Option<&BTreeSet<String>>,
+    ) -> Result<SkillDocument> {
         let fallback_slug = Self::slugify(skill_name);
         let fallback_ref = if fallback_slug.is_empty() {
             None
         } else {
             Some(fallback_slug.as_str())
         };
+
+        let parsed_target_slug = parse_skill_markdown(raw_markdown, fallback_ref)
+            .ok()
+            .map(|(fm, _)| {
+                let s = Self::slugify(&fm.name);
+                if s.is_empty() {
+                    fallback_slug.clone()
+                } else {
+                    s
+                }
+            })
+            .unwrap_or_else(|| fallback_slug.clone());
+
+        let existing = if !parsed_target_slug.is_empty() {
+            self.get_skill(&parsed_target_slug).ok()
+        } else {
+            None
+        };
+
+        let ctx = SkillProposalValidationContext {
+            existing_skill: existing.as_ref(),
+            pending_proposals: &[],
+            known_tools,
+            known_server_prefixes: None,
+        };
+        if let Err(violations) =
+            SkillProposalGuard::validate_skill_proposal(skill_name, raw_markdown, &ctx)
+        {
+            let summary = violations
+                .iter()
+                .map(|v| format!("[{:?}] {}", v.kind, v.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("Skill proposal rejected for '{parsed_target_slug}': {summary}");
+        }
 
         let (mut fm, body) = parse_skill_markdown(raw_markdown, fallback_ref)?;
         let target_slug = {
@@ -989,20 +1628,55 @@ impl SkillStore {
             bail!("Proposal markdown did not specify a valid skill name");
         }
 
-        if let Ok(existing) = self.get_skill(&target_slug) {
-            if fm.version.trim() == existing.frontmatter.version.trim() {
-                fm.version = bump_patch_version(&existing.frontmatter.version);
+        // Locate any existing on-disk SKILL.md and create a mandatory atomic backup first.
+        if let Some(ref existing_doc) = existing {
+            let existing_path = Path::new(&existing_doc.file_path);
+            let backup_source = if existing_path.is_file() {
+                Some(existing_path.to_path_buf())
+            } else {
+                let dir_file = self.skills_dir.join(&target_slug).join("SKILL.md");
+                let flat_file = self.skills_dir.join(format!("{target_slug}.md"));
+                if dir_file.is_file() {
+                    Some(dir_file)
+                } else if flat_file.is_file() {
+                    Some(flat_file)
+                } else {
+                    None
+                }
+            };
+            if let Some(src_path) = backup_source {
+                let disk_raw = fs::read_to_string(&src_path).with_context(|| {
+                    format!(
+                        "Failed to read existing skill file for backup: {}",
+                        src_path.display()
+                    )
+                })?;
+                let sanitized = sanitize_version_for_filename(&existing_doc.frontmatter.version);
+                let backup_path = self
+                    .skills_dir
+                    .join(BACKUPS_DIR_NAME)
+                    .join(format!("{target_slug}-v{sanitized}.SKILL.md"));
+                write_file_atomic(&backup_path, disk_raw.as_bytes()).with_context(|| {
+                    format!(
+                        "Failed to write atomic skill backup to {}",
+                        backup_path.display()
+                    )
+                })?;
+            }
+
+            if fm.version.trim() == existing_doc.frontmatter.version.trim() {
+                fm.version = bump_patch_version(&existing_doc.frontmatter.version);
             }
             // Preserve manual-only / enabled flags if the LLM proposal omitted them.
             let raw_lower = raw_markdown.to_ascii_lowercase();
-            if existing.frontmatter.disable_model_invocation
+            if existing_doc.frontmatter.disable_model_invocation
                 && !raw_lower.contains("disable-model-invocation")
                 && !raw_lower.contains("disable_model_invocation")
                 && !raw_lower.contains("disablemodelinvocation")
             {
                 fm.disable_model_invocation = true;
             }
-            if !existing.frontmatter.enabled && !raw_lower.contains("enabled:") {
+            if !existing_doc.frontmatter.enabled && !raw_lower.contains("enabled:") {
                 fm.enabled = false;
             }
         }

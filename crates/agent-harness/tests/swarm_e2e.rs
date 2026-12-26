@@ -269,7 +269,7 @@ async fn swarm_e2e_skill_improver_proposal_and_version_bump_on_disk() {
     assert_eq!(parsed_fm.name, "quote-budget-report");
     assert!(parsed_body.contains("Checklist Kiểm chứng"));
 
-    // Apply via SkillStore::apply_proposal_markdown -> updates SKILL.md on disk & bumps patch version
+    // Apply via SkillStore::apply_proposal_markdown -> updates SKILL.md on disk, writes backup & bumps patch version
     let updated = skill_store
         .apply_proposal_markdown(&prop.skill_name, &prop.proposed_content)
         .unwrap();
@@ -277,8 +277,16 @@ async fn swarm_e2e_skill_improver_proposal_and_version_bump_on_disk() {
     let on_disk = fs::read_to_string(&updated.file_path).unwrap();
     assert!(on_disk.contains("version: 1.0.1"));
     assert!(on_disk.contains("Checklist Kiểm chứng"));
+    assert!(
+        paths
+            .skills_dir
+            .join(".backups")
+            .join("quote-budget-report-v1.0.0.SKILL.md")
+            .is_file()
+    );
 
-    // Second run with auto_apply = true -> automatically applies and bumps 1.0.1 -> 1.0.2
+    // Second run on built-in `quote-budget-report` with auto_apply = true MUST NOT silently overwrite
+    // the built-in skill (stays at 1.0.1; blocked as duplicate or left pending due to built-in protection).
     let req2 = CreateSwarmRequest {
         prompt: "Lập bảng dự toán ngân sách mới".to_string(),
         input_path: None,
@@ -289,11 +297,50 @@ async fn swarm_e2e_skill_improver_proposal_and_version_bump_on_disk() {
     };
     let run2 = orch.create_run(req2.clone()).unwrap();
     let detail2 = orch.execute_run(&run2.id, &req2.skill_hints, true).await.unwrap();
-    assert_eq!(detail2.proposals[0].status, "applied");
-    let after_auto = skill_store.get_skill("quote-budget-report").unwrap();
-    assert_eq!(after_auto.frontmatter.version, "1.0.2");
+    assert!(
+        detail2.proposals.iter().all(|p| p.status != "applied"),
+        "built-in skill must never auto-apply"
+    );
+    let after_builtin_run = skill_store.get_skill("quote-budget-report").unwrap();
+    assert_eq!(after_builtin_run.frontmatter.version, "1.0.1");
 
-    let stored_proposals = storage.list_skill_proposals(Some(&run2.id)).unwrap();
+    // Third run on a custom non-built-in skill with auto_apply = true -> auto-applies cleanly
+    // (1.0.0 -> 1.0.1, status == "applied", backup written in `.backups/`).
+    skill_store
+        .save_skill(agent_types::SaveSkillInput {
+            id: None,
+            raw_markdown: Some(
+                "---\nname: custom-budget-notes\ndescription: Ghi chú dự toán nội bộ tùy chỉnh.\nallowed-tools:\n  - grid__*\n  - word__*\ntags:\n  - custom-budget\nversion: 1.0.0\n---\n\n# Ghi chú Dự toán Tùy chỉnh\n\n## Quy trình\n- Đối soát số liệu trước khi xuất báo cáo.\n"
+                    .to_string(),
+            ),
+            frontmatter: None,
+            body: None,
+        })
+        .unwrap();
+    let req3 = CreateSwarmRequest {
+        prompt: "Lập ghi chú dự toán tùy chỉnh mới".to_string(),
+        input_path: None,
+        workspace: ws.to_string_lossy().to_string(),
+        max_rework_rounds: 1,
+        skill_hints: vec!["custom-budget-notes".to_string()],
+        auto_apply_skill_improvements: true,
+    };
+    let run3 = orch.create_run(req3.clone()).unwrap();
+    let detail3 = orch.execute_run(&run3.id, &req3.skill_hints, true).await.unwrap();
+    assert_eq!(detail3.proposals.len(), 1);
+    assert_eq!(detail3.proposals[0].skill_name, "custom-budget-notes");
+    assert_eq!(detail3.proposals[0].status, "applied");
+    let after_custom = skill_store.get_skill("custom-budget-notes").unwrap();
+    assert_eq!(after_custom.frontmatter.version, "1.0.1");
+    assert!(
+        paths
+            .skills_dir
+            .join(".backups")
+            .join("custom-budget-notes-v1.0.0.SKILL.md")
+            .is_file()
+    );
+
+    let stored_proposals = storage.list_skill_proposals(Some(&run3.id)).unwrap();
     assert_eq!(stored_proposals[0].status, "applied");
 }
 
