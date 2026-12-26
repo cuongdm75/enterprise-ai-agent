@@ -794,6 +794,41 @@ fn build_gateway_uncached(
         }
     }
 
+    if web_transport.is_none() {
+        let has_enabled_non_web = route_configs
+            .iter()
+            .any(|c| c.enabled && c.kind != ProviderKind::WebAccount);
+        let primary_is_web = primary_route.as_deref().is_some_and(|pid| {
+            route_configs.iter().any(|c| {
+                c.enabled
+                    && c.kind == ProviderKind::WebAccount
+                    && c.id.eq_ignore_ascii_case(pid)
+            })
+        });
+        if has_enabled_non_web && !primary_is_web {
+            let mut skipped_web_ids = Vec::new();
+            route_configs.retain(|c| {
+                if c.kind == ProviderKind::WebAccount {
+                    skipped_web_ids.push(c.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !skipped_web_ids.is_empty() {
+                tracing::debug!(
+                    skipped_routes = ?skipped_web_ids,
+                    "skipping desktop-only web LLM route(s) because no WebView session transport is attached"
+                );
+                fallback_routes.retain(|fid| {
+                    !skipped_web_ids
+                        .iter()
+                        .any(|sid| sid.eq_ignore_ascii_case(fid))
+                });
+            }
+        }
+    }
+
     let retry = RetryPolicy {
         max_retries: cfg.gateway.retry.max_retries as usize,
         base_delay_ms: cfg.gateway.retry.base_delay_ms,
@@ -2565,6 +2600,69 @@ mod tests {
         assert_eq!(
             pool.vision_provider().expect("dedicated vision").model_name(),
             "gemma4:31b"
+        );
+    }
+
+    #[test]
+    fn build_gateway_without_web_transport_skips_non_primary_web_routes() {
+        let mut cfg = AppConfig::default();
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("ollama-primary".to_string());
+        cfg.gateway.fallback_routes = vec![
+            "web/gemini-default".to_string(),
+            "ollama-fallback".to_string(),
+        ];
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "ollama-primary".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "deepseek-v4.1-flash".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(60),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+            GatewayRouteConfig {
+                id: "ollama-fallback".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "gpt-oss:120b".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(60),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+            GatewayRouteConfig {
+                id: "web/gemini-default".to_string(),
+                provider: "gemini_web".to_string(),
+                base_url: None,
+                model: "web/gemini/4-hydrogen".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(120),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+        ];
+
+        // Headless CLI mode (no web transport) succeeds when primary is a non-web route.
+        let gw = build_gateway_uncached(&cfg, None, None, None).expect("gateway should build");
+        let order = gw.route_order();
+        assert!(order.iter().any(|id| id == "ollama-primary"));
+        assert!(order.iter().any(|id| id == "ollama-fallback"));
+        assert!(!order.iter().any(|id| id == "web/gemini-default"));
+        assert_eq!(order, vec!["ollama-primary", "ollama-fallback"]);
+
+        // Explicitly requesting the web route without transport still fails clearly.
+        let err = build_gateway_uncached(&cfg, Some("web/gemini-default"), None, None)
+            .err()
+            .expect("explicit web route without transport must error");
+        assert!(
+            err.to_string().contains("web session transport not configured"),
+            "unexpected error: {err}"
         );
     }
 }

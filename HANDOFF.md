@@ -316,6 +316,24 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
 - **Note**: Embedded `skills/document-skills/{pdf,pptx,xlsx}/SKILL.md` exceed `MAX_SKILL_BODY_CHARS = 3_800` (~4.0k/4.6k/3.8k chars), so future skill-improver proposals targeting them must trim bodies below `3_800` chars.
 - **Verdict**: **VICTORY CONFIRMED** (caught & resolved stale `claude_skills_e2e` expectation at `0e3d1a7`; pre-existing `Cargo.lock` 2-line diff preserved; `HANDOFF.md` updated and left uncommitted).
 
+### Verified Test Results (Observed in Session 17 — Release `v0.4.10` CI/CD, Local Windows Install & Full E2E Verification)
+- **Full Report**: [`docs/session17-e2e-verification-report.md`](docs/session17-e2e-verification-report.md)
+- **CI/CD & Release**: Pushed `9aed6ed` (`ef5cef1..9aed6ed`); GitHub Actions `Desktop Release (Windows / macOS / Linux)` run **`51937511285`** passed **100% first try** (`22m56s` total: `rust-checks` `8m0s`, `prepare-release` `5s`, Windows NSIS `13m57s`, Ubuntu AppImage `11m54s`, macOS DMG `11m25s`, `publish-release` `23s`). Published **`v0.4.10`**.
+- **Local Windows Install**: Downloaded `Enterprise.AI.Agent_0.4.10_x64-setup.exe` (`14,629,384` B, SHA-256 exact match `6683199c...557159`), backed up prod DBs + `config.toml` + `.seeded_versions.json` to `data\backups\session17-pre-install-20261226-181801`, installed silently (`/S`, exit `0`), verified `FileVersion`/`ProductVersion` = `0.4.10` & Uninstall registry = `0.4.10`, launched cleanly (`~339 MB` RAM, `web-gemini` ready in `~4.2–4.9s`, DeckCraft `0.21.0` & NoteCraft `0.0.43` auto-updated, custom skills intact).
+- **P1 CLI Bug Fixed Locally**: `crates/agent-runtime/src/llm.rs` (`build_gateway_uncached`) now skips non-primary desktop-only `WebAccount` routes when `web_transport.is_none()` and other enabled non-web routes exist (preserving error when a web route is explicitly requested). Verified by new unit test `build_gateway_without_web_transport_skips_non_primary_web_routes` (`1/1`) + rebuilt release `eaa.exe` exiting `0` on **unmodified** prod `config.toml` (`llm routes --json` & `llm ping` → `pong`).
+- **Live E2E Highlights**:
+  - **API LLM (`ollama-primary` / `deepseek-v4.1-flash`)**: `llm ping` `3,474ms` (`pong`); live tool-calling chat created `bao_cao_van_hanh_q4_2026.docx` (`8,067` B, `12` XML parts, `bodyParagraphs=14`, `bodyTables=2`, `bodyChars=2,242`, **0 placeholders**, `9.265s`, `in=23,813`, `out=2,572`, `$0.0`) with exact attribution in `job_steps` & `chat_logs`.
+  - **Web LLM (`web/gemini-default`)**: WebView bridge connected cleanly (`status: "connected"`), **Transparent Model Attribution PASSED 100%** (truthfully reported `gpt-oss:120b` on `ollama-fallback`, UI badge `Fallback: web/gemini-default → gpt-oss:120b`, zero `"GPT-4 Turbo"` hallucination), Swarm ↔ `chat_sessions` linkage **PASS**. Caught 3 real defects: **P0** `gemini_web` `STREAM_START_TIMEOUT` (15s; `post_paths` only showed `/_/BardChatUi/data/batchexecute`, no `StreamGenerate`), **P1** WebView recovery resetting circuit breaker (`reset_count=5` loop), and **P1** Swarm Orchestrator omitting prompt numeric facts/table spec when delegating to `Word Report Generator` (A2 `.docx` had `0` tables / generic text).
+- **Phase 4 Feature Matrix (All Green)**:
+  - Pre-MCP Command Guard: `mcp-router` `command_guard` **14/14**, `command_guard_e2e` **2/2**
+  - Context Engineering & Swarm Isolation: `context_engineering_e2e` **3/3**, `swarm_isolation_e2e` **4/4** (`71.9%` token reduction)
+  - 0-Token QA Gate & Offline Benchmark: `zero_token_qa_gate_e2e` **4/4**, `eaa eval-local --mode offline --suite all --json` exit `0` (`sqlite_tool_table_count: 0`, `task_pass_rate: 0.2308`)
+  - MCP Security & Sandboxing: `security_sandbox_e2e` **3/3**, `security_taint_sandbox_e2e` **7/7**
+  - Skill-Improver Hardening: `skill_improver_guard_e2e` **7/7** (+ 7 live `.backups/` snapshots verified)
+  - Trace-to-LoRA Exporter (prod `eaa_system.db`): dry-run & real export exit `0` (`exported_records=3`, `skipped_failed_qa=29`, `skipped_no_tool_calls=10`, `redactions_applied=14`, 0 path/secret/PII/placeholder leaks)
+  - Guided Decoding & Gateway E2E: `guided_decoding_e2e` **4/4**, `gateway_http_e2e` **8/8**, `web_account_e2e` **5/5**
+  - Desktop UI / HITL / Self-Tuning / `.eaa-opt` / Dual-DB: `desktop_state_commands` **12/12**, `session10_optimization_pack_e2e` **1/1**, `sqlite_isolation` **1/1**, live `probe_local_readiness` (15.4 GB RAM + Intel Arc 130T + Ollama missing → `web_llm`), live `export_optimization_pack` + `preview_optimization_pack` (`sha256Verified: true`), isolated CLI `knowledge index`/`search` pass (note: legacy `AgentRuntime::open` `eaa_system.db` still holds pre-Session-1 `mcp_tools`/`tool_embeddings`; `eaa_knowledge.db` has 0 `"tool"` objects).
+
 ## [Phase 2 Roadmap — Sessions 6–8 (Completed)]
 
 - **Session 6 — Real App Sync, Routing Diagnostics & Metadata Overrides (Completed)**:
@@ -427,38 +445,19 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
 | **Session 15** | P1–P2 | **MCP Tool Pinning & Local Sandbox Hardening** | `agent-mcp`, `agent-harness` (`policy.rs`), `agent-storage` | **Completed** (`53b1b6d`, 773/773 tests passed) |
 | **Session 16** | P2 | **Skill-Improver Hardening & Trace-to-LoRA Exporter** | `agent-harness`, `agent-runtime`, `agent-cli` | **Completed** (`7ef0101` / `0e3d1a7`, 786/786 tests passed) |
 
-## [Next Session Prompt]
+## [Next Session Prompt — Phase 5]
 
 ```text
-/swarm Thực hiện Session 12 (P0) cho Enterprise AI Agent tại `d:\enterprise-ai-agent`: **Context Engineering, Save-Early & Sub-Agent Isolation**.
+Thực hiện Phase 5 cho Enterprise AI Agent tại `d:\enterprise-ai-agent` (dựa trên báo cáo kiểm thử thực tế Session 17: `docs/session17-e2e-verification-report.md`, release hiện tại `v0.4.10`):
 
-Đọc trước để bám sát kiến trúc và số liệu thật (không đoán):
-- `C:\Users\cuong\.gemini\antigravity\brain\5d1ca55f-53fd-43dc-b27a-07646500003c\eaa_local_agent_best_practices_plan.md` (đặc biệt Mục 3 Trụ cột 3, Mục 4, 5, 7)
-- `d:\enterprise-ai-agent\HANDOFF.md`
-- `d:\enterprise-ai-agent\docs\audit-last-run.md` (đặc biệt các job bị context rot / mất file vì lưu muộn: `ff3a4767`, `3d2c317c`, `75983ac4`, `3c036065`, `47ec7f9c`, `fa9da519`)
+Ưu tiên P0/P1 (trải nghiệm Web LLM `$0` + chất lượng Swarm trên máy 15.4 GB RAM, chưa cài Ollama):
+1. [P0 - S17-01] Sửa `gemini_web` live send/stream interception (`apps/enterprise-desktop/src-tauri/assets/web_adapters.toml`, `web_bridge.js`): lỗi thực tế là `STREAM_START_TIMEOUT` 15s (`[send=click; path=/app; post_paths=/_/BardChatUi/data/batchexecute,...]`, không bắt được `StreamGenerate`). Kiểm tra RPC/DOM thực tế của `gemini.google.com/app` và bổ sung diagnostic an toàn (không lộ cookie/nội dung).
+2. [P1 - S17-03] Sửa vòng lặp reset circuit breaker khi WebView reload (`crates/llm-gateway/src/router.rs:530` + `web_transport.rs`): không gọi `record_success()` vô điều kiện khi trang chỉ mới load `ready`; chỉ reset hoàn toàn sau khi nhận token đầu tiên thành công (half-open state) và giới hạn số lần recover trong 1 job.
+3. [P1 - S17-04] Bảo toàn số liệu/bảng gốc khi Orchestrator giao việc cho Swarm worker (`crates/agent-harness/src/swarm.rs`): truyền nguyên văn `<required_facts>` (số liệu, bảng, tên file đích) vào prompt worker cô lập (giữ nguyên tiết kiệm token ~70%) và bổ sung kiểm tra 0-token so khớp số liệu bắt buộc trong `verifier.rs` / `evaluator.rs`.
+4. [P2 - S17-05..08] Sửa `get_llm_gateway_status` cho route `WebAccount` (`baseUrl: null`, `hasApiKey: false`), cải thiện đọc VRAM 64-bit cho Intel Arc 130T trên Windows trong `local_readiness.rs`, và cập nhật fixture `eval-suite/src/local_benchmark.rs` (tách adversarial negative khỏi pass rate).
 
 Ràng buộc bắt buộc:
-- Giữ **Web LLM (`$0`)** làm provider mặc định; không ép cài/dùng Ollama (máy test: Intel Core Ultra 5 225H, 15.4 GB RAM, Arc 130T 8GB, chưa cài Ollama).
-- Duy trì cô lập Dual-DB (`eaa_system.db` vs `eaa_knowledge.db`) và zero-SQLite cho `mcp-router` (0 bảng/index chứa `"tool"` trong `sqlite_master`).
-- Zero `.unwrap()` / `.expect()` trong production Rust code mới.
-- Giữ nguyên `LocalHashEmbedder` 384-dim làm mặc định và không phá vỡ API hiện có.
-- Không nhét luật dài vào `SKILL.md` — giải quyết bằng kiến trúc prompt/context/checkpoint tất định trong Rust.
-
-Phân chia worker song song (`workspace:"share"` cho worker sửa code, sở hữu file tách biệt):
-1. **`context-worker`** (sở hữu `crates/agent-harness/src/{context.rs,lib.rs,handoff.rs,builtin.rs}` và `crates/llm-gateway/src/**` nếu cần):
-   - Đóng băng thứ tự lắp ráp prompt tĩnh → động để tối ưu KV-cache: (1) system prompt lõi không chứa timestamp/job UUID/step count biến thiên, (2) core meta-tools, (3) skill đang kích hoạt & agent rules, (4) đuôi động (`state`/scratchpad/lịch sử turn/`[Runtime Model Identity]`).
-   - Thêm hash prefix test chứng minh static prefix 100% bất biến giữa các turn trong cùng 1 phiên.
-   - Rà soát ngưỡng compaction sớm (60–70% cửa sổ thực) + externalized state artifact (danh sách file đã tạo, số bảng/trang, checklist) để không mất ngữ cảnh sau compaction/restart.
-   - Cưỡng chế cơ chế **Save-Early Checkpoint** tất định cho luồng sinh tài liệu (`word__`/`grid__`/`deck__`): cảnh báo/yêu cầu lưu file sớm trước khi chạm ngưỡng compaction hoặc step cap, tránh mất trắng file 0 byte như `ff3a4767` / `3d2c317c`.
-
-2. **`swarm-worker`** (sở hữu `crates/agent-harness/src/swarm.rs` và test liên quan `crates/agent-harness/tests/swarm_*.rs`):
-   - Cô lập ngữ cảnh sub-agent (**Sub-Agent Context Isolation**): mỗi worker trong Swarm chỉ nhận brief đã chắt lọc + đường dẫn file đầu vào/checkpoint cụ thể; KHÔNG bơm toàn bộ lịch sử thảo luận của các worker khác hay raw search dumps.
-   - Gắn trạng thái artifact đã lưu (`saved_files` / `Save-Early` check) vào handoff giữa các wave/worker và trước rework.
-   - Viết unit/regression tests đo & xác minh giảm token trung bình (mục tiêu ≥ 40% so với baseline prompt cũ trên kịch bản nhiều worker) và xác minh worker không nhận raw history của worker khác.
-
-3. **`qa-auditor`** (read-only sau khi 2 worker trên hoàn tất và coordinator đã merge sạch):
-   - Chạy `cargo check --workspace` và `cargo test` trên `agent-harness`, `llm-gateway`, `mcp-router`, `agent-runtime`, `agent-storage`, `enterprise-desktop` (với `$env:OLLAMA_API_KEY=""`, `-j 1` nếu gặp áp lực RAM) + `eval-suite --test sqlite_isolation`.
-   - Chạy `cargo clippy --no-deps --all-targets` trên các crate đã sửa và `npm run build` trong `apps/enterprise-desktop` nếu chạm frontend.
-   - Kiểm tra diff tĩnh: 0 `.unwrap()`/`.expect()` mới trong production Rust, 0 đối tượng SQLite `"tool"`, static prefix hash test pass, 0 phá vỡ API, không stub/mock giả.
-   - Cập nhật `HANDOFF.md` tóm tắt kết quả thật Session 12 trước khi kết luận hoàn thành.
+- Giữ Web LLM (`$0`) mặc định; khi chạy `cargo` local luôn dùng `$env:OLLAMA_API_KEY=""` và `-j 1`.
+- Bảo toàn Dual-DB (`eaa_system.db` vs `eaa_knowledge.db`, zero `"tool"` objects mới trong `sqlite_master`), zero `.unwrap()`/`.expect()`/`panic!` mới trong production Rust, không để lộ API key/secret.
+- Sau khi sửa và pass E2E live `web/gemini-default` (không fallback sang Ollama), phát hành `v0.4.11` (sẽ bao gồm luôn bản vá P1 CLI `S17-02` từ Session 17).
 ```
