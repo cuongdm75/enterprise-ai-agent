@@ -136,8 +136,7 @@ login_url_patterns = [
   "challenges.cloudflare.com",
 ]
 stream_endpoint_patterns = [
-  "/chat_conversations/",
-  "/completion",
+  "/chat_conversations/*/completion",
 ]
 stream_format = "claude_sse"
 input_selectors = [
@@ -150,7 +149,6 @@ send_button_selectors = [
   "button[aria-label='Send Message']",
   "button[aria-label='Send message']",
   "button[aria-label*='Send']",
-  "fieldset button[type='button']:last-of-type",
 ]
 new_chat_selectors = [
   "a[href='/new']",
@@ -227,6 +225,7 @@ login_url_patterns = [
   "signin",
 ]
 stream_endpoint_patterns = [
+  "/v1/processSession",
   "StreamGenerate",
   "BardFrontendService/StreamGenerate",
 ]
@@ -241,10 +240,11 @@ input_selectors = [
   "textarea[aria-label*='prompt']",
 ]
 send_button_selectors = [
+  ".send-button-container button",
+  "gem-icon-button.send-button button",
   "button.send-button",
   "button.submit",
   "button[data-test-id='send-button']",
-  ".send-button-container button",
   "button[aria-label='Send message']",
   "button[aria-label*='Send']",
   "button[aria-label*='Gửi']",
@@ -292,6 +292,9 @@ model_picker_selectors = [
   "button[aria-haspopup='menu'][data-test-id*='mode']",
 ]
 model_option_selectors = [
+  "button[data-test-id^='bard-mode-option-']",
+  "[data-test-id^='bard-mode-option-']",
+  "gem-menu-item",
   "[role='menuitemradio']",
   "[role='menuitem']",
   "[role='option']",
@@ -305,6 +308,12 @@ current_model_selectors = [
   ".logo-pill-label-container",
 ]
 max_inline_chars = 32000
+
+[[providers.gemini_web.known_models]]
+id = "helium"
+label = "Gemini Helium"
+tier = "thinking"
+match_patterns = ["helium", "4 helium"]
 
 [[providers.gemini_web.known_models]]
 id = "4-neon"

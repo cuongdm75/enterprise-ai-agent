@@ -43,7 +43,7 @@
     keepAwakeWhenHidden: false,
   };
 
-  const BRIDGE_VERSION = "1.3.0";
+  const BRIDGE_VERSION = "1.4.0";
 
   // Capture native Document.prototype visibility getters before any keep-awake override.
   const nativeHiddenGetter = (() => {
@@ -173,8 +173,36 @@
     flushTimer: null,
     ipcChain: Promise.resolve(),
     recentUnmatchedPostPaths: [],
+    recentUnmatchedGetPaths: [],
     lastSubmitDiag: null,
+    domFallbackObserver: null,
+    domFallbackArmTimer: null,
+    domFallbackPollTimer: null,
+    domFallbackIdleTimer: null,
+    domFallbackActiveRequestId: null,
   };
+
+  function clearDomFallback() {
+    if (state.domFallbackArmTimer) {
+      clearTimeout(state.domFallbackArmTimer);
+      state.domFallbackArmTimer = null;
+    }
+    if (state.domFallbackPollTimer) {
+      clearInterval(state.domFallbackPollTimer);
+      state.domFallbackPollTimer = null;
+    }
+    if (state.domFallbackIdleTimer) {
+      clearTimeout(state.domFallbackIdleTimer);
+      state.domFallbackIdleTimer = null;
+    }
+    if (state.domFallbackObserver) {
+      try {
+        state.domFallbackObserver.disconnect();
+      } catch (_) {}
+      state.domFallbackObserver = null;
+    }
+    state.domFallbackActiveRequestId = null;
+  }
 
   function clearStreamStartWatchdog() {
     if (state.streamStartWatchdog) {
@@ -189,6 +217,7 @@
       return false;
     }
     clearStreamStartWatchdog();
+    clearDomFallback();
     if (state.flushTimer) {
       clearTimeout(state.flushTimer);
       state.flushTimer = null;
@@ -256,6 +285,7 @@
       state.pendingDelta += delta;
     }
     if (isDone || error) {
+      clearDomFallback();
       flushChunkBuffer(reqId, isDone, error);
       if (state.activeRequestId === reqId) {
         state.activeRequestId = null;
@@ -318,14 +348,133 @@
     });
   }
 
-  function matchesStreamUrl(urlStr) {
+  function getUrlPathname(urlStr) {
+    try {
+      const u = new URL(urlStr, window.location.href);
+      return u.pathname || "/";
+    } catch (_) {
+      return String(urlStr || "").split("?")[0].split("#")[0].replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+/, "") || "/";
+    }
+  }
+
+  function escapeRegexLiteral(str) {
+    return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function patternToWildcardRegexBody(pattern) {
+    return String(pattern || "")
+      .split("*")
+      .map(escapeRegexLiteral)
+      .join("[^/?#]+");
+  }
+
+  function matchesStreamUrl(urlStr, method) {
     if (!urlStr) return false;
     const adapter = getAdapter();
-    const patterns = adapter.streamEndpointPatterns || [];
+    const patterns = Array.isArray(adapter.streamEndpointPatterns)
+      ? adapter.streamEndpointPatterns
+      : [];
+    const upperMethod = method ? String(method).toUpperCase() : "";
+    const pathname = getUrlPathname(urlStr);
+
     if (adapter.streamFormat === "claude_sse") {
-      return urlStr.includes("/chat_conversations/") && urlStr.includes("/completion");
+      if (upperMethod !== "POST") return false;
+      if (/\/chat_conversations\/[^/?#]+\/completion(?:$|[/?#])/.test(pathname)) {
+        return true;
+      }
+      if (adapter.streamFormat === "gemini_batch") {
+      if (/\/v1\/processSession(?:$|[/?#])/.test(pathname)) {
+        if (upperMethod !== "GET") return false;
+        try {
+          const u = new URL(urlStr, window.location.href);
+          const typeParam = (u.searchParams.get("TYPE") || u.searchParams.get("type") || "").toLowerCase();
+          return typeParam === "xmlhttp";
+        } catch (_) {
+          return /[?&]TYPE=xmlhttp(?:&|$)/i.test(urlStr);
+        }
+      }
+      if (upperMethod && upperMethod !== "POST") return false;
+      return patterns.some((p) => {
+        if (!p || p.includes("/v1/processSession")) return false;
+        if (p.includes("*")) {
+          try {
+            const re = new RegExp(patternToWildcardRegexBody(p));
+            return re.test(urlStr);
+          } catch (_) {
+            return false;
+          }
+        }
+        return urlStr.includes(p);
+      });
     }
-    return patterns.some((p) => p && urlStr.includes(p));
+
+    return patterns.some((p) => {
+        if (!p || !p.includes("*")) return false;
+        try {
+          const re = new RegExp(patternToWildcardRegexBody(p) + "(?:$|[/?#])");
+          return re.test(pathname);
+        } catch (_) {
+          return false;
+        }
+      });
+    }
+
+    if (adapter.streamFormat === "chatgpt_sse") {
+      if (upperMethod !== "POST") return false;
+      const effectivePatterns =
+        patterns.length > 0
+          ? patterns
+          : ["/backend-api/conversation", "/backend-api/f/conversation"];
+      return effectivePatterns.some((p) => {
+        if (!p) return false;
+        try {
+          const cleanPat = String(p).replace(/\/+$/, "");
+          const re = new RegExp("^" + patternToWildcardRegexBody(cleanPat) + "\\/?$");
+          return re.test(pathname);
+        } catch (_) {
+          return false;
+        }
+      });
+    }
+
+    if (adapter.streamFormat === "gemini_batch") {
+      if (/\/v1\/processSession(?:$|[/?#])/.test(pathname)) {
+        if (upperMethod !== "GET") return false;
+        try {
+          const u = new URL(urlStr, window.location.href);
+          const typeParam = (u.searchParams.get("TYPE") || u.searchParams.get("type") || "").toLowerCase();
+          return typeParam === "xmlhttp";
+        } catch (_) {
+          return /[?&]TYPE=xmlhttp(?:&|$)/i.test(urlStr);
+        }
+      }
+      if (upperMethod && upperMethod !== "POST") return false;
+      return patterns.some((p) => {
+        if (!p || p.includes("/v1/processSession")) return false;
+        if (p.includes("*")) {
+          try {
+            const re = new RegExp(patternToWildcardRegexBody(p));
+            return re.test(urlStr);
+          } catch (_) {
+            return false;
+          }
+        }
+        return urlStr.includes(p);
+      });
+    }
+
+    return patterns.some((p) => {
+      if (!p) return false;
+      if (p.includes("*")) {
+        try {
+          const re = new RegExp(patternToWildcardRegexBody(p));
+          return re.test(urlStr);
+        } catch (_) {
+          return false;
+        }
+      }
+      return urlStr.includes(p);
+    });
   }
 
   function computeCumulativeDelta(fullText, streamCtx) {
@@ -358,7 +507,7 @@
   const CHATGPT_PARTS_PREFIX = "/message/content/parts/";
 
   function isChatGptContentPointer(pointer) {
-    if (typeof pointer !== "string" || !pointer) return true;
+    if (typeof pointer !== "string" || !pointer) return false;
     if (pointer === "/message/content/parts/0") return true;
     if (!pointer.startsWith(CHATGPT_PARTS_PREFIX)) return false;
     const len = pointer.length;
@@ -370,9 +519,153 @@
     return true;
   }
 
+  function isChatGptReasoningPointer(pointer) {
+    if (typeof pointer !== "string" || !pointer) return false;
+    return (
+      pointer.startsWith("/message/content/thoughts") ||
+      pointer.startsWith("/message/content/reasoning")
+    );
+  }
+
+  function isChatGptReasoningType(contentType) {
+    return contentType === "thoughts" || contentType === "reasoning_recap";
+  }
+
+  function isChatGptAllowedTextMessage(streamCtx) {
+    const role = streamCtx ? streamCtx.chatGptRole : "";
+    const contentType = streamCtx ? streamCtx.chatGptContentType : "";
+    if (role && role !== "assistant") return false;
+    if (contentType && contentType !== "text" && contentType !== "multimodal_text") {
+      return false;
+    }
+    return true;
+  }
+
+  function updateChatGptMessageMeta(msg, streamCtx) {
+    if (!msg || typeof msg !== "object" || !streamCtx) return;
+    if (typeof msg.id === "string" && msg.id && msg.id !== streamCtx.chatGptMessageId) {
+      streamCtx.chatGptMessageId = msg.id;
+      streamCtx.lastCumulativeText = "";
+      streamCtx.chatGptRole = "";
+      streamCtx.chatGptContentType = "";
+    }
+    if (msg.author && typeof msg.author.role === "string") {
+      streamCtx.chatGptRole = msg.author.role;
+    }
+    if (msg.content && typeof msg.content.content_type === "string") {
+      streamCtx.chatGptContentType = msg.content.content_type;
+    }
+  }
+
+  function applyChatGptPatchOp(patch, inheritedPointer, streamCtx, stateOut, depth) {
+    if (!patch || typeof patch !== "object" || depth > 4) return;
+    const patchPtr = typeof patch.p === "string" ? patch.p : inheritedPointer;
+    const op = patch.o || "";
+
+    if (patchPtr === "/message/author/role" && typeof patch.v === "string" && streamCtx) {
+      streamCtx.chatGptRole = patch.v;
+      return;
+    }
+    if (patchPtr === "/message/content/content_type" && typeof patch.v === "string" && streamCtx) {
+      streamCtx.chatGptContentType = patch.v;
+      if (isChatGptReasoningType(patch.v)) stateOut.heartbeat = true;
+      return;
+    }
+    if (patchPtr === "/message/id" && typeof patch.v === "string" && streamCtx) {
+      if (patch.v && patch.v !== streamCtx.chatGptMessageId) {
+        streamCtx.chatGptMessageId = patch.v;
+        streamCtx.lastCumulativeText = "";
+      }
+      return;
+    }
+    if (patchPtr === "/message/status" && patch.v === "finished_successfully") {
+      if (isChatGptAllowedTextMessage(streamCtx)) {
+        stateOut.done = true;
+      } else if (streamCtx && isChatGptReasoningType(streamCtx.chatGptContentType)) {
+        stateOut.heartbeat = true;
+      }
+      return;
+    }
+    if (isChatGptReasoningPointer(patchPtr)) {
+      stateOut.heartbeat = true;
+      return;
+    }
+    if (op === "patch" && Array.isArray(patch.v)) {
+      for (const child of patch.v) {
+        applyChatGptPatchOp(child, patchPtr, streamCtx, stateOut, depth + 1);
+      }
+      return;
+    }
+    if (patch.v && typeof patch.v === "object" && !Array.isArray(patch.v) && patch.v.message) {
+      const msg = patch.v.message;
+      updateChatGptMessageMeta(msg, streamCtx);
+      if (streamCtx) streamCtx.lastChatGptPointer = "";
+      const role = msg.author && msg.author.role;
+      const contentType = msg.content && msg.content.content_type;
+      if (isChatGptReasoningType(contentType)) {
+        stateOut.heartbeat = true;
+        return;
+      }
+      if (role === "assistant" && (!contentType || contentType === "text" || contentType === "multimodal_text")) {
+        const parts = msg.content && Array.isArray(msg.content.parts) ? msg.content.parts : null;
+        if (parts && parts.length > 0 && typeof parts[0] === "string" && parts[0]) {
+          stateOut.delta += computeCumulativeDelta(parts[0], streamCtx);
+        }
+        if (msg.status === "finished_successfully") {
+          stateOut.done = true;
+        }
+      }
+      return;
+    }
+    if (
+      patchPtr === "/message/content/parts" &&
+      Array.isArray(patch.v) &&
+      (!op || op === "append" || op === "add" || op === "replace")
+    ) {
+      if (isChatGptAllowedTextMessage(streamCtx)) {
+        for (const item of patch.v) {
+          if (typeof item === "string") stateOut.delta += item;
+        }
+      } else if (streamCtx && isChatGptReasoningType(streamCtx.chatGptContentType)) {
+        stateOut.heartbeat = true;
+      }
+      return;
+    }
+    if (
+      typeof patch.v === "string" &&
+      (!op || op === "append" || op === "add") &&
+      isChatGptContentPointer(patchPtr)
+    ) {
+      if (isChatGptAllowedTextMessage(streamCtx)) {
+        stateOut.delta += patch.v;
+      } else if (streamCtx && isChatGptReasoningType(streamCtx.chatGptContentType)) {
+        stateOut.heartbeat = true;
+      }
+    }
+  }
+
   function parseChatGptPayload(rawJson, streamCtx) {
     try {
       const data = JSON.parse(rawJson);
+      if (!data || typeof data !== "object") {
+        return { delta: "", done: false };
+      }
+      if (data.error) {
+        const errMsg =
+          typeof data.error === "string"
+            ? data.error
+            : data.error.message
+              ? data.error.message
+              : JSON.stringify(data.error);
+        if (/rate[_\s-]?limit|too many requests|429/i.test(errMsg)) {
+          return { error: "RATE_LIMITED: " + errMsg };
+        }
+        return { error: errMsg };
+      }
+      if (data.type === "message_stream_complete") {
+        return { delta: "", done: true };
+      }
+
       if (typeof data.p === "string" && streamCtx) {
         streamCtx.lastChatGptPointer = data.p;
       }
@@ -383,53 +676,64 @@
             ? streamCtx.lastChatGptPointer
             : "";
 
-      // Newer ChatGPT delta patch format: { o: "append", p: "/message/content/parts/0", v: "text" } or { v: "text" }
-      if (typeof data.v === "string" && (!data.o || data.o === "append")) {
-        if (effectivePointer === "/message/status" && data.v === "finished_successfully") {
-          return { delta: "", done: true };
+      // Classic ChatGPT SSE format: { message: { author: { role: "assistant" }, content: { content_type, parts: [...] }, status: "..." } }
+      if (data.message && typeof data.message === "object") {
+        const msg = data.message;
+        updateChatGptMessageMeta(msg, streamCtx);
+        const role = msg.author && msg.author.role;
+        const contentType = msg.content && msg.content.content_type;
+        if (isChatGptReasoningType(contentType)) {
+          return { delta: "", done: false, heartbeat: true };
         }
-        if (isChatGptContentPointer(effectivePointer)) {
-          return { delta: data.v, done: false };
-        }
-        return { delta: "", done: false };
-      }
-      if (Array.isArray(data.v)) {
-        let combined = "";
-        let done = false;
-        for (const patch of data.v) {
-          if (!patch) continue;
-          const patchPtr = typeof patch.p === "string" ? patch.p : effectivePointer;
-          if (patchPtr === "/message/status" && patch.v === "finished_successfully") {
-            done = true;
-            continue;
+        if (
+          role === "assistant" &&
+          (!contentType || contentType === "text" || contentType === "multimodal_text")
+        ) {
+          const parts = msg.content && Array.isArray(msg.content.parts) ? msg.content.parts : null;
+          let delta = "";
+          if (parts && parts.length > 0 && typeof parts[0] === "string") {
+            delta = computeCumulativeDelta(parts[0], streamCtx);
           }
-          if (
-            typeof patch.v === "string" &&
-            (!patch.o || patch.o === "append") &&
-            isChatGptContentPointer(patchPtr)
-          ) {
-            combined += patch.v;
-          }
-        }
-        if (combined || done) {
-          return { delta: combined, done };
-        }
-      }
-      // Classic ChatGPT SSE format: { message: { author: { role: "assistant" }, content: { parts: [...] }, status: "..." } }
-      const msg = data.message;
-      if (msg && msg.author && msg.author.role === "assistant") {
-        const parts = msg.content && Array.isArray(msg.content.parts) ? msg.content.parts : null;
-        if (parts && parts.length > 0 && typeof parts[0] === "string") {
-          const delta = computeCumulativeDelta(parts[0], streamCtx);
           const done = msg.status === "finished_successfully";
           return { delta, done };
         }
+        return { delta: "", done: false };
       }
-      if (data.error) {
-        return { error: typeof data.error === "string" ? data.error : JSON.stringify(data.error) };
+
+      // Newer ChatGPT delta-encoding format: { o: "add" | "append" | "patch", p: "...", v: ... }
+      const stateOut = { delta: "", done: false, heartbeat: false };
+      if (Object.prototype.hasOwnProperty.call(data, "v")) {
+        if (data.v && typeof data.v === "object" && !Array.isArray(data.v) && data.v.message) {
+          applyChatGptPatchOp(data, effectivePointer, streamCtx, stateOut, 0);
+          return stateOut;
+        }
+        if (Array.isArray(data.v) && (!data.o || data.o === "patch" || data.o === "append" || data.o === "add")) {
+          if (effectivePointer === "/message/content/parts" && (!data.o || data.o === "append" || data.o === "add")) {
+            applyChatGptPatchOp(data, effectivePointer, streamCtx, stateOut, 0);
+          } else {
+            for (const patch of data.v) {
+              applyChatGptPatchOp(patch, effectivePointer, streamCtx, stateOut, 1);
+            }
+          }
+          return stateOut;
+        }
+        if (typeof data.v === "string") {
+          if (effectivePointer) {
+            applyChatGptPatchOp(data, effectivePointer, streamCtx, stateOut, 0);
+            return stateOut;
+          }
+          // Implicit continuation with no prior pointer: only emit if assistant text is allowed
+          if ((!data.o || data.o === "append") && isChatGptAllowedTextMessage(streamCtx)) {
+            if (!streamCtx || !streamCtx.lastSseEvent || streamCtx.lastSseEvent === "delta") {
+              return { delta: data.v, done: false };
+            }
+          } else if (streamCtx && isChatGptReasoningType(streamCtx.chatGptContentType)) {
+            return { delta: "", done: false, heartbeat: true };
+          }
+        }
       }
     } catch (_) {
-      // Ignore non-JSON keepalives
+      // Ignore non-JSON keepalives or delta_encoding strings
     }
     return { delta: "", done: false };
   }
@@ -437,18 +741,67 @@
   function parseClaudePayload(rawJson) {
     try {
       const data = JSON.parse(rawJson);
-      if (data.type === "content_block_delta" && data.delta && typeof data.delta.text === "string") {
-        return { delta: data.delta.text, done: false };
+      if (!data || typeof data !== "object") {
+        return { delta: "", done: false };
+      }
+      if (data.type === "error" || data.error) {
+        const errObj = data.error && typeof data.error === "object" ? data.error : null;
+        const errType = errObj && typeof errObj.type === "string" ? errObj.type : "";
+        const errMsg =
+          errObj && errObj.message
+            ? String(errObj.message)
+            : typeof data.error === "string"
+              ? data.error
+              : JSON.stringify(data.error || data);
+        if (
+          errType === "overloaded_error" ||
+          errType === "rate_limit_error" ||
+          /overloaded|rate[_\s-]?limit/i.test(errMsg)
+        ) {
+          return {
+            error: "RATE_LIMITED: " + (errType ? errType + " - " : "") + errMsg,
+          };
+        }
+        if (errType === "authentication_error" || errType === "permission_error") {
+          return {
+            error: "AUTH_REQUIRED: " + errType + " - " + errMsg,
+          };
+        }
+        return { error: errMsg };
+      }
+      if (data.type === "content_block_start") {
+        if (data.content_block && data.content_block.type === "thinking") {
+          return { delta: "", done: false, heartbeat: true };
+        }
+        return { delta: "", done: false };
+      }
+      if (data.type === "content_block_delta" && data.delta) {
+        const deltaType = data.delta.type;
+        if (deltaType === "thinking_delta" || deltaType === "signature_delta" || deltaType === "input_json_delta") {
+          return { delta: "", done: false, heartbeat: true };
+        }
+        if (
+          (deltaType === "text_delta" || !deltaType) &&
+          typeof data.delta.text === "string"
+        ) {
+          return { delta: data.delta.text, done: false };
+        }
+        return { delta: "", done: false };
+      }
+      if (data.type === "message_delta") {
+        if ((data.delta && data.delta.stop_reason) || data.stop_reason) {
+          return { delta: "", done: true };
+        }
+        return { delta: "", done: false };
+      }
+      if (data.type === "message_stop") {
+        return { delta: "", done: true };
       }
       if (typeof data.completion === "string") {
         return { delta: data.completion, done: Boolean(data.stop_reason) };
       }
-      if (data.type === "message_stop" || data.stop_reason) {
+      if (data.stop_reason) {
         return { delta: "", done: true };
-      }
-      if (data.type === "error" || data.error) {
-        const errMsg = data.error && data.error.message ? data.error.message : JSON.stringify(data.error || data);
-        return { error: errMsg };
       }
     } catch (_) {
       // Ignore non-JSON events
@@ -467,13 +820,21 @@
 
   function recordUnmatchedPostUrl(urlStr, method) {
     if (!state.activeRequestId || !urlStr) return;
-    if (method && String(method).toUpperCase() !== "POST") return;
+    const upper = method ? String(method).toUpperCase() : "GET";
     const p = sanitizeUrlPath(urlStr);
     if (!p) return;
-    if (state.recentUnmatchedPostPaths.length >= 5) {
-      state.recentUnmatchedPostPaths.shift();
+    if (upper === "POST") {
+      if (state.recentUnmatchedPostPaths.length >= 5) {
+        state.recentUnmatchedPostPaths.shift();
+      }
+      state.recentUnmatchedPostPaths.push(p);
+    } else if (upper === "GET") {
+      const list = state.recentUnmatchedGetPaths;
+      if (list[list.length - 1] !== p) {
+        if (list.length >= 5) list.shift();
+        list.push(p);
+      }
     }
-    state.recentUnmatchedPostPaths.push(p);
   }
 
   function isAuthOrConsentUrl(href, adapter) {
@@ -516,6 +877,347 @@
     if (val === null || val === undefined || val === false || val === "") return false;
     if (Array.isArray(val)) return val.length > 0;
     return true;
+  }
+
+  const sharedUtf8Decoder = (() => {
+    try {
+      return typeof TextDecoder === "function"
+        ? new TextDecoder("utf-8", { fatal: false })
+        : null;
+    } catch (_) {
+      return null;
+    }
+  })();
+
+  function decodeUtf8Slice(bytes, start, end) {
+    const sub = bytes.subarray(start, end);
+    if (sharedUtf8Decoder) {
+      try {
+        return sharedUtf8Decoder.decode(sub);
+      } catch (_) {}
+    }
+    let out = "";
+    for (let i = 0; i < sub.length; i++) {
+      out += String.fromCharCode(sub[i]);
+    }
+    return out;
+  }
+
+  function base64ToBytes(b64) {
+    if (typeof b64 !== "string" || !b64) return null;
+    let normalized = b64.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+    const rem = normalized.length % 4;
+    if (rem === 2) normalized += "==";
+    else if (rem === 3) normalized += "=";
+    else if (rem === 1) return null;
+    try {
+      if (typeof atob === "function") {
+        const bin = atob(normalized);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          out[i] = bin.charCodeAt(i);
+        }
+        return out;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function readProtoVarint(bytes, pos, end) {
+    let result = 0;
+    let shift = 0;
+    let cur = pos;
+    for (let i = 0; i < 10; i++) {
+      if (cur >= end) return null;
+      const b = bytes[cur++];
+      if (shift < 49) {
+        result += (b & 0x7f) * Math.pow(2, shift);
+      }
+      if ((b & 0x80) === 0) {
+        return { value: result, next: cur };
+      }
+      shift += 7;
+    }
+    return null;
+  }
+
+  function parseProtoMap(bytes, start, end) {
+    const fields = Object.create(null);
+    let pos = start;
+    while (pos < end) {
+      const tagRes = readProtoVarint(bytes, pos, end);
+      if (!tagRes) return null;
+      pos = tagRes.next;
+      const tag = tagRes.value;
+      const fieldNum = Math.floor(tag / 8);
+      const wireType = tag & 7;
+      if (fieldNum <= 0) return null;
+
+      let entry = null;
+      if (wireType === 0) {
+        const valRes = readProtoVarint(bytes, pos, end);
+        if (!valRes) return null;
+        pos = valRes.next;
+        entry = { wireType: 0, value: valRes.value };
+      } else if (wireType === 1) {
+        if (pos + 8 > end) return null;
+        entry = { wireType: 1, start: pos, end: pos + 8 };
+        pos += 8;
+      } else if (wireType === 2) {
+        const lenRes = readProtoVarint(bytes, pos, end);
+        if (!lenRes || lenRes.value < 0 || lenRes.next + lenRes.value > end) return null;
+        pos = lenRes.next;
+        entry = { wireType: 2, start: pos, end: pos + lenRes.value };
+        pos += lenRes.value;
+      } else if (wireType === 5) {
+        if (pos + 4 > end) return null;
+        entry = { wireType: 5, start: pos, end: pos + 4 };
+        pos += 4;
+      } else {
+        return null;
+      }
+
+      if (!fields[fieldNum]) fields[fieldNum] = [];
+      fields[fieldNum].push(entry);
+    }
+    return fields;
+  }
+
+  function decodeGeminiWebChannelProto(b64) {
+    const result = { text: null, thinking: false, done: false };
+    const bytes = base64ToBytes(b64);
+    if (!bytes || bytes.length === 0) return result;
+    const root = parseProtoMap(bytes, 0, bytes.length);
+    if (!root || !root[2]) return result;
+
+    let hasCandidate5 = false;
+    let statusFlag = null;
+    let candDoneFlag = null;
+
+    // Live Gemini WebChannel path (verified via CDP):
+    //   2.7.1.1 = status varint (0 streaming, 1 final candidate frame)
+    //   2.7.1.4.4.5 = candidate message:
+    //     5.2.1 = visible cumulative assistant text
+    //     5.9.1 = varint (1 streaming, 2 final candidate frame)
+    //     5.29 / 5.38 = non-empty on reasoning frames (empty on non-thinking)
+    //   NEVER read 2.7.1.4.4.27 (echoed user prompt / follow-up metadata).
+    for (const f2 of root[2]) {
+      if (f2.wireType !== 2) continue;
+      const m2 = parseProtoMap(bytes, f2.start, f2.end);
+      if (!m2 || !m2[7]) continue;
+      for (const f7 of m2[7]) {
+        if (f7.wireType !== 2) continue;
+        const m7 = parseProtoMap(bytes, f7.start, f7.end);
+        if (!m7 || !m7[1]) continue;
+        for (const f1 of m7[1]) {
+          if (f1.wireType !== 2) continue;
+          const m271 = parseProtoMap(bytes, f1.start, f1.end);
+          if (!m271) continue;
+          if (m271[1]) {
+            for (const sf of m271[1]) {
+              if (sf.wireType === 0) statusFlag = sf.value;
+            }
+          }
+          if (!m271[4]) continue;
+          for (const f4 of m271[4]) {
+            if (f4.wireType !== 2) continue;
+            const m4 = parseProtoMap(bytes, f4.start, f4.end);
+            if (!m4 || !m4[4]) continue;
+            for (const f44 of m4[4]) {
+              if (f44.wireType !== 2) continue;
+              const m44 = parseProtoMap(bytes, f44.start, f44.end);
+              if (!m44) continue;
+              if (m44[5]) {
+                for (const f5 of m44[5]) {
+                  if (f5.wireType !== 2) continue;
+                  hasCandidate5 = true;
+                  const mc = parseProtoMap(bytes, f5.start, f5.end);
+                  if (!mc) continue;
+                  if (mc[2]) {
+                    for (const fc2 of mc[2]) {
+                      if (fc2.wireType !== 2) continue;
+                      const mc2 = parseProtoMap(bytes, fc2.start, fc2.end);
+                      if (!mc2 || !mc2[1]) continue;
+                      for (const ft of mc2[1]) {
+                        if (ft.wireType === 2) {
+                          const txt = decodeUtf8Slice(bytes, ft.start, ft.end);
+                          if (txt.length > 0) {
+                            result.text = txt;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (mc[9]) {
+                    for (const f9 of mc[9]) {
+                      if (f9.wireType !== 2) continue;
+                      const m9 = parseProtoMap(bytes, f9.start, f9.end);
+                      if (m9 && m9[1]) {
+                        for (const fd of m9[1]) {
+                          if (fd.wireType === 0) candDoneFlag = fd.value;
+                        }
+                      }
+                    }
+                  }
+                  if (!result.text) {
+                    if (
+                      (mc[29] && mc[29].some((e) => e.wireType === 2 && e.end > e.start)) ||
+                      (mc[38] && mc[38].some((e) => e.wireType === 2 && e.end > e.start))
+                    ) {
+                      result.thinking = true;
+                    }
+                  }
+                }
+              } else if (m44[2]) {
+                result.thinking = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (hasCandidate5 && (statusFlag === 1 || candDoneFlag === 2)) {
+      result.done = true;
+    } else if (!hasCandidate5 && statusFlag === 1) {
+      result.trailingDone = true;
+    }
+    if (!result.text) {
+      result.thinking = true;
+    }
+    return result;
+  }
+
+  function processGeminiWebChannelFrame(frame, requestId, streamCtx) {
+    if (!Array.isArray(frame)) return false;
+    for (const entry of frame) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const payload = entry[1];
+      if (!Array.isArray(payload) || payload.length === 0) continue;
+      const first = payload[0];
+      if (first === "stop" || first === "close") {
+        if (streamCtx && streamCtx.hasExtractedText) {
+          emitChunk(requestId, "", true, null);
+          return true;
+        }
+        return false;
+      }
+      if (first === "noop" || first === "CgA=") {
+        if (!streamCtx || !streamCtx.hasExtractedText) {
+          emitHeartbeat(requestId, streamCtx);
+        }
+        continue;
+      }
+      if (first === "er") {
+        const code = payload[1];
+        const err =
+          typeof code === "number"
+            ? classifyGeminiRpcError(code)
+            : "GEMINI_RPC_ERROR: " + JSON.stringify(payload);
+        if (err.startsWith("AUTH_REQUIRED")) {
+          emitBridgeEvent("attention_needed", err);
+        }
+        emitChunk(requestId, "", true, err);
+        return true;
+      }
+      if (typeof first !== "string" || first.length < 4) continue;
+      // Ignore WebChannel handshake frames ["c", "<session>", ...]
+      if (first === "c") {
+        if (!streamCtx || !streamCtx.hasExtractedText) {
+          emitHeartbeat(requestId, streamCtx);
+        }
+        continue;
+      }
+
+      const decoded = decodeGeminiWebChannelProto(first);
+      if (decoded.text !== null && decoded.text.length > 0) {
+        clearDomFallback();
+        if (streamCtx) streamCtx.hasExtractedText = true;
+        const delta = computeCumulativeDelta(decoded.text, streamCtx);
+        if (delta) {
+          emitChunk(requestId, delta, false, null);
+        }
+      }
+      if (decoded.done || (decoded.trailingDone && streamCtx && streamCtx.hasExtractedText)) {
+        emitChunk(requestId, "", true, null);
+        return true;
+      }
+      if (decoded.thinking && (!streamCtx || !streamCtx.hasExtractedText)) {
+        emitHeartbeat(requestId, streamCtx);
+      }
+    }
+    return false;
+  }
+
+  function drainWebChannelFrames(buffer, onFrame) {
+    let cur = buffer;
+    let stopped = false;
+    while (cur.length > 0) {
+      let i = 0;
+      while (i < cur.length && (cur[i] === "\n" || cur[i] === "\r" || cur[i] === " ")) {
+        i++;
+      }
+      if (i > 0) cur = cur.slice(i);
+      if (!cur) break;
+
+      const nlIdx = cur.indexOf("\n");
+      if (nlIdx === -1) break;
+
+      const header = cur.slice(0, nlIdx).trim();
+      if (/^\d+$/.test(header)) {
+        const frameLen = parseInt(header, 10);
+        const payloadStart = nlIdx + 1;
+        if (cur.length - payloadStart < frameLen) {
+          break;
+        }
+        const candidate = cur.slice(payloadStart, payloadStart + frameLen);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(candidate);
+        } catch (_) {
+          // Fallback if frameLen was UTF-8 bytes rather than UTF-16 code units
+          const nextNl = cur.indexOf("\n", payloadStart);
+          if (nextNl === -1) break;
+          const lineCandidate = cur.slice(payloadStart, nextNl).trim();
+          try {
+            parsed = JSON.parse(lineCandidate);
+            cur = cur.slice(nextNl + 1);
+          } catch (_) {
+            cur = cur.slice(nextNl + 1);
+            continue;
+          }
+          if (onFrame(parsed)) {
+            stopped = true;
+            cur = "";
+            break;
+          }
+          continue;
+        }
+        cur = cur.slice(payloadStart + frameLen);
+        if (onFrame(parsed)) {
+          stopped = true;
+          cur = "";
+          break;
+        }
+      } else if (header === ")]}'") {
+        cur = cur.slice(nlIdx + 1);
+      } else {
+        try {
+          const parsed = JSON.parse(header);
+          cur = cur.slice(nlIdx + 1);
+          if (onFrame(parsed)) {
+            stopped = true;
+            cur = "";
+            break;
+          }
+        } catch (_) {
+          cur = cur.slice(nlIdx + 1);
+        }
+      }
+    }
+    return { remainder: cur, stopped };
   }
 
   function parseGeminiEnvelope(line) {
@@ -587,14 +1289,18 @@
 
   function processStreamLine(rawLine, requestId, adapter, streamCtx) {
     const line = rawLine.trim();
-    if (!line) return false;
+    if (!line) {
+      if (streamCtx) streamCtx.lastSseEvent = "";
+      return false;
+    }
 
     if (adapter.streamFormat === "gemini_batch") {
       if (line === ")]}'" || /^\d+$/.test(line)) return false;
       const env = parseGeminiEnvelope(line);
       if (env.text !== null) {
-        if (env.text.length > 0 && streamCtx) {
-          streamCtx.hasExtractedText = true;
+        if (env.text.length > 0) {
+          clearDomFallback();
+          if (streamCtx) streamCtx.hasExtractedText = true;
         }
         const delta = computeCumulativeDelta(env.text, streamCtx);
         if (delta) {
@@ -633,6 +1339,10 @@
     }
 
     // SSE formats (ChatGPT & Claude)
+    if (line.startsWith("event:")) {
+      if (streamCtx) streamCtx.lastSseEvent = line.slice(6).trim();
+      return false;
+    }
     if (!line.startsWith("data:")) return false;
     const payload = line.slice(5).trim();
     if (!payload) return false;
@@ -648,11 +1358,18 @@
         : parseChatGptPayload(payload, streamCtx);
 
     if (parsed.error) {
+      if (parsed.error.startsWith("AUTH_REQUIRED")) {
+        emitBridgeEvent("attention_needed", parsed.error);
+      }
       emitChunk(requestId, "", true, parsed.error);
       return true;
     }
     if (parsed.delta) {
+      if (streamCtx) streamCtx.hasExtractedText = true;
       emitChunk(requestId, parsed.delta, false, null);
+    }
+    if (parsed.heartbeat && !parsed.delta) {
+      emitHeartbeat(requestId, streamCtx);
     }
     if (parsed.done) {
       emitChunk(requestId, "", true, null);
@@ -661,20 +1378,32 @@
     return false;
   }
 
-  async function consumeClonedStream(response, requestId) {
-    const adapter = getAdapter();
-    const status = response.status;
-    const streamCtx = {
+  function createStreamContext() {
+    return {
       lastCumulativeText: "",
       lastChatGptPointer: "",
+      lastSseEvent: "",
+      chatGptMessageId: "",
+      chatGptRole: "",
+      chatGptContentType: "",
       sawResponseBytes: false,
       hasExtractedText: false,
       lastHeartbeatAt: 0,
     };
+  }
+
+  async function consumeClonedStream(response, requestId) {
+    const adapter = getAdapter();
+    const status = response.status;
+    const streamCtx = createStreamContext();
     clearStreamStartWatchdog();
 
     if (status === 429) {
       emitChunk(requestId, "", true, "RATE_LIMITED: HTTP 429");
+      return;
+    }
+    if (status === 529) {
+      emitChunk(requestId, "", true, "RATE_LIMITED: HTTP 529 overloaded_error");
       return;
     }
     if (status === 401 || status === 403) {
@@ -804,25 +1533,48 @@
     const originalFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
       let urlStr = "";
+      let method = "GET";
       try {
         urlStr = typeof input === "string" ? input : input && input.url ? input.url : "";
       } catch (_) {}
+      try {
+        method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      } catch (_) {}
 
       const reqId = state.activeRequestId;
-      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr)) {
-        if (reqId && !matchesStreamUrl(urlStr)) {
-          let method = "";
-          try {
-            method = (init && init.method) || (input && input.method) || "GET";
-          } catch (_) {}
+      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr, method)) {
+        if (reqId && !matchesStreamUrl(urlStr, method)) {
           recordUnmatchedPostUrl(urlStr, method);
         }
         return originalFetch(input, init);
       }
-      state.streamBoundRequestId = reqId;
 
+      const adapter = getAdapter();
       return originalFetch(input, init)
         .then((response) => {
+          if (state.activeRequestId !== reqId || state.streamBoundRequestId === reqId) {
+            return response;
+          }
+          // Verify SSE content-type when headers are present on 2xx responses for Claude
+          // so non-SSE metadata/title responses never hijack streamBoundRequestId.
+          let contentType = "";
+          try {
+            if (response && response.headers && typeof response.headers.get === "function") {
+              contentType = String(response.headers.get("content-type") || "").toLowerCase();
+            }
+          } catch (_) {}
+          const status = response && typeof response.status === "number" ? response.status : 0;
+          if (
+            adapter.streamFormat === "claude_sse" &&
+            status >= 200 &&
+            status < 300 &&
+            contentType &&
+            !contentType.includes("text/event-stream")
+          ) {
+            return response;
+          }
+
+          state.streamBoundRequestId = reqId;
           try {
             const cloned = response.clone();
             consumeClonedStream(cloned, reqId);
@@ -838,7 +1590,7 @@
           if (state.streamBoundRequestId === reqId) {
             state.streamBoundRequestId = null;
           }
-          if (state.activeRequestId === reqId) {
+          if (state.activeRequestId === reqId && !state.streamCompletedForRequest) {
             emitChunk(
               reqId,
               "",
@@ -871,28 +1623,26 @@
 
     window.XMLHttpRequest.prototype.send = function () {
       const urlStr = this.__eaaUrl || "";
+      const method = this.__eaaMethod || "";
       const reqId = state.activeRequestId;
-      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr)) {
-        if (reqId && !matchesStreamUrl(urlStr)) {
-          recordUnmatchedPostUrl(urlStr, this.__eaaMethod);
+      if (!reqId || state.streamBoundRequestId === reqId || !matchesStreamUrl(urlStr, method)) {
+        if (reqId && !matchesStreamUrl(urlStr, method)) {
+          recordUnmatchedPostUrl(urlStr, method);
         }
         return origXhrSend.apply(this, arguments);
       }
 
       const xhr = this;
       const adapter = getAdapter();
+      const isWebChannel =
+        adapter.streamFormat === "gemini_batch" &&
+        /\/v1\/processSession(?:$|[/?#])/.test(getUrlPathname(urlStr));
       state.streamBoundRequestId = reqId;
       state.activeXhr = xhr;
       state.activeXhrRequestId = reqId;
       clearStreamStartWatchdog();
 
-      const streamCtx = {
-        lastCumulativeText: "",
-        lastChatGptPointer: "",
-        sawResponseBytes: false,
-        hasExtractedText: false,
-        lastHeartbeatAt: 0,
-      };
+      const streamCtx = createStreamContext();
       let processedLen = 0;
       let lineBuffer = "";
       let finished = false;
@@ -954,24 +1704,40 @@
           streamCtx.sawResponseBytes = true;
           lineBuffer += text.slice(processedLen);
           processedLen = text.length;
-          let nlIdx = lineBuffer.indexOf("\n");
-          if (nlIdx !== -1) {
-            let start = 0;
-            while (nlIdx !== -1) {
-              if (processStreamLine(lineBuffer.slice(start, nlIdx), reqId, adapter, streamCtx)) {
-                finished = true;
-                cleanupXhr();
-                break;
-              }
-              start = nlIdx + 1;
-              nlIdx = lineBuffer.indexOf("\n", start);
+          if (isWebChannel) {
+            const drained = drainWebChannelFrames(lineBuffer, (frame) =>
+              processGeminiWebChannelFrame(frame, reqId, streamCtx)
+            );
+            lineBuffer = drained.remainder;
+            if (drained.stopped) {
+              finished = true;
+              cleanupXhr();
             }
-            lineBuffer = finished ? "" : lineBuffer.slice(start);
+          } else {
+            let nlIdx = lineBuffer.indexOf("\n");
+            if (nlIdx !== -1) {
+              let start = 0;
+              while (nlIdx !== -1) {
+                if (processStreamLine(lineBuffer.slice(start, nlIdx), reqId, adapter, streamCtx)) {
+                  finished = true;
+                  cleanupXhr();
+                  break;
+                }
+                start = nlIdx + 1;
+                nlIdx = lineBuffer.indexOf("\n", start);
+              }
+              lineBuffer = finished ? "" : lineBuffer.slice(start);
+            }
           }
         }
         if (flushTail && !finished && state.activeRequestId === reqId) {
           if (lineBuffer.trim()) {
-            if (processStreamLine(lineBuffer, reqId, adapter, streamCtx)) {
+            if (isWebChannel) {
+              const drained = drainWebChannelFrames(lineBuffer + "\n", (frame) =>
+                processGeminiWebChannelFrame(frame, reqId, streamCtx)
+              );
+              if (drained.stopped) finished = true;
+            } else if (processStreamLine(lineBuffer, reqId, adapter, streamCtx)) {
               finished = true;
             }
             lineBuffer = "";
@@ -986,6 +1752,10 @@
               const pageStatus = detectPageState(true);
               if (pageStatus === "login_required" || pageStatus === "attention_needed") {
                 emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+              } else if (isWebChannel && state.domFallbackActiveRequestId === reqId) {
+                // Keep waiting on DOM fallback if it already took over
+                cleanupXhr();
+                return;
               } else {
                 emitChunk(
                   reqId,
@@ -1054,6 +1824,174 @@
         throw err;
       }
     };
+  }
+
+  const INVALID_SEND_TESTID_RE = /(?:^|[-_\s])(stop|voice|speech|mic|micro|microphone|dictat\w*|attach|attachment|upload|file|menu|model|mode|cancel|abort|plus|add-file)(?:$|[-_\s])/i;
+  const INVALID_SEND_TEXT_RE = /\b(stop|stopping|dừng|cancel|abort|interrupt|voice|speech|mic|micro|microphone|dictat\w*|listen|ghi\s*âm|giọng\s*nói|audio|speak|attach|attachment|upload|file|paperclip|đính\s*kèm|tải\s*lên|thêm\s*tệp|menu|more\s+options|settings|model\s*picker|mode\s*picker|chọn\s*mô\s*hình|dropdown)\b/i;
+
+  function isInvalidSendButton(el) {
+    if (!el || typeof el.getAttribute !== "function") return true;
+    if (el.getAttribute("aria-haspopup") === "menu") return true;
+    const testId = (
+      (el.getAttribute("data-testid") || "") +
+      " " +
+      (el.getAttribute("data-test-id") || "")
+    )
+      .trim()
+      .toLowerCase();
+    if (testId && INVALID_SEND_TESTID_RE.test(testId)) {
+      return true;
+    }
+    const labelMeta = [
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("mattooltip") || "",
+    ]
+      .join(" ")
+      .trim()
+      .toLowerCase();
+    if (labelMeta && INVALID_SEND_TEXT_RE.test(labelMeta)) {
+      return true;
+    }
+    const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
+    if (cls && INVALID_SEND_TESTID_RE.test(cls)) {
+      return true;
+    }
+    return false;
+  }
+
+  function findValidSendButton(selectors) {
+    if (!Array.isArray(selectors)) return { el: null, selector: null, candidateDiag: null };
+    let firstCandidateDiag = null;
+    for (const sel of selectors) {
+      let nodes = [];
+      try {
+        nodes = document.querySelectorAll(sel);
+      } catch (_) {
+        continue;
+      }
+      for (const el of nodes) {
+        if (!el) continue;
+        const visible = isVisible(el);
+        const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+        const invalid = isInvalidSendButton(el);
+        if (!firstCandidateDiag) {
+          firstCandidateDiag = {
+            selector: sel,
+            tag: String(el.tagName || "").toLowerCase(),
+            ariaLabel: String(el.getAttribute("aria-label") || "").slice(0, 60),
+            disabled,
+            invalid,
+            visible,
+          };
+        }
+        if (visible && !disabled && !invalid) {
+          return {
+            el,
+            selector: sel,
+            candidateDiag: {
+              selector: sel,
+              tag: String(el.tagName || "").toLowerCase(),
+              ariaLabel: String(el.getAttribute("aria-label") || "").slice(0, 60),
+              disabled: false,
+              invalid: false,
+              visible: true,
+            },
+          };
+        }
+      }
+    }
+    return { el: null, selector: null, candidateDiag: firstCandidateDiag };
+  }
+
+  function isAnyOverlayMenuOpen() {
+    try {
+      const overlays = document.querySelectorAll(
+        ".cdk-overlay-pane, [role='menu'], [role='listbox'], .mat-mdc-menu-panel"
+      );
+      for (const node of overlays) {
+        if (!isVisible(node)) continue;
+        const cls = typeof node.className === "string" ? node.className : "";
+        if (cls.includes("cdk-overlay-pane")) {
+          const text = String(node.textContent || "").trim();
+          const hasMenu =
+            node.querySelector &&
+            Boolean(
+              node.querySelector(
+                "[role='menu'], [role='menuitem'], [role='menuitemradio'], gem-menu-item, .mat-mdc-menu-panel"
+              )
+            );
+          if (hasMenu || text.length > 0) return true;
+        } else {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function closeMenuSafely(picker, restoreFocusEl) {
+    const dispatchEsc = (target) => {
+      if (!target || typeof target.dispatchEvent !== "function") return;
+      try {
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            code: "Escape",
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      } catch (_) {}
+    };
+
+    try {
+      if (document.activeElement && document.activeElement !== document) {
+        dispatchEsc(document.activeElement);
+      }
+      const openOverlay = document.querySelector(
+        ".cdk-overlay-pane, [role='menu'], .mat-mdc-menu-panel"
+      );
+      if (openOverlay) dispatchEsc(openOverlay);
+      dispatchEsc(document);
+    } catch (_) {}
+
+    try {
+      if (isAnyOverlayMenuOpen()) {
+        const backdrop = document.querySelector(
+          ".cdk-overlay-backdrop-showing, .cdk-overlay-backdrop"
+        );
+        if (backdrop && typeof backdrop.click === "function") {
+          backdrop.click();
+        }
+      }
+    } catch (_) {}
+
+    try {
+      if (isAnyOverlayMenuOpen()) {
+        if (
+          picker &&
+          typeof picker.getAttribute === "function" &&
+          picker.getAttribute("aria-expanded") !== "false"
+        ) {
+          picker.click();
+        } else if (document.body && typeof document.body.click === "function") {
+          document.body.click();
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const target =
+        restoreFocusEl && restoreFocusEl.isConnected
+          ? restoreFocusEl
+          : queryFirst(getAdapter().inputSelectors);
+      if (target && typeof target.focus === "function" && isVisible(target)) {
+        target.focus();
+      }
+    } catch (_) {}
   }
 
   function queryFirst(selectors) {
@@ -1217,10 +2155,10 @@
             }
           }
           // Close menu cleanly without triggering submission
-          document.dispatchEvent(
-            new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
-          );
-        } catch (_) {}
+          closeMenuSafely(picker);
+        } catch (_) {
+          closeMenuSafely(picker);
+        }
       }
     }
 
@@ -1269,8 +2207,11 @@
       return false;
     }
 
+    let menuOpened = false;
+    let optionClicked = false;
     try {
       picker.click();
+      menuOpened = true;
       const options = await waitForCondition(
         () => {
           const found = queryAllModelOptions(adapter);
@@ -1280,9 +2221,8 @@
         { childList: true, subtree: true, attributes: true }
       );
       if (!Array.isArray(options) || options.length === 0) {
-        document.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
-        );
+        closeMenuSafely(picker);
+        menuOpened = false;
         if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
         return false;
       }
@@ -1298,6 +2238,7 @@
       }
 
       if (bestOpt && bestScore >= 55) {
+        optionClicked = true;
         bestOpt.el.click();
         await waitForCondition(
           () => {
@@ -1307,6 +2248,10 @@
           350,
           { childList: true, subtree: true, characterData: true }
         );
+        if (isAnyOverlayMenuOpen()) {
+          closeMenuSafely(picker);
+        }
+        menuOpened = false;
         const afterLabel = readCurrentModelLabel(adapter) || bestOpt.label;
         state.lastDiscoveredActiveModel = afterLabel;
         state.lastSelectedModelKey = normRaw;
@@ -1321,12 +2266,14 @@
         return true;
       }
 
-      document.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })
-      );
+      closeMenuSafely(picker);
+      menuOpened = false;
       if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
       return false;
     } catch (_) {
+      if (menuOpened && !optionClicked) {
+        closeMenuSafely(picker);
+      }
       if (!silentIfAlreadySelected) emitSelected(currentLabel, []);
       return false;
     }
@@ -1401,7 +2348,12 @@
       // Place selection inside `el` before dispatching paste/insertText so Angular/Quill
       // (Gemini) and React/ProseMirror (ChatGPT/Claude) register the text change immediately.
       const isQuill = Boolean(el.classList && el.classList.contains("ql-editor"));
-      const populateQuillFragment = (str) => {
+      const isProseMirror = Boolean(
+        (el.classList && el.classList.contains("ProseMirror")) ||
+          el.id === "prompt-textarea" ||
+          (el.getAttribute && el.getAttribute("data-testid") === "prompt-textarea")
+      );
+      const populateParagraphFragment = (str, inputType) => {
         const frag = document.createDocumentFragment();
         const lines = String(str || "").split("\n");
         for (let i = 0; i < lines.length; i++) {
@@ -1419,22 +2371,24 @@
           el.textContent = "";
           el.appendChild(frag);
         }
-        if (el.classList && el.classList.contains("ql-blank")) {
+        if (isQuill && el.classList && el.classList.contains("ql-blank")) {
           el.classList.remove("ql-blank");
         }
         try {
           el.dispatchEvent(
-            new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" })
+            new InputEvent("input", { bubbles: true, inputType: inputType || "insertText", data: str })
           );
-        } catch (_) {}
-        try {
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-        } catch (_) {}
+        } catch (_) {
+          try {
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          } catch (_) {}
+        }
         try {
           el.dispatchEvent(new Event("change", { bubbles: true }));
           el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
         } catch (_) {}
       };
+      const populateQuillFragment = (str) => populateParagraphFragment(str, "insertFromPaste");
 
       if (isQuill && text.length > 8000) {
         populateQuillFragment(text);
@@ -1480,9 +2434,17 @@
       if (!inserted) {
         if (isQuill) {
           populateQuillFragment(text);
+        } else if (isProseMirror) {
+          populateParagraphFragment(text, "insertText");
         } else {
           el.textContent = text;
-          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+          try {
+            el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+          } catch (_) {
+            try {
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            } catch (_) {}
+          }
           try {
             el.dispatchEvent(new Event("change", { bubbles: true }));
             el.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
@@ -1493,8 +2455,12 @@
           el.classList.remove("ql-blank");
         }
         try {
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-        } catch (_) {}
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+        } catch (_) {
+          try {
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          } catch (_) {}
+        }
       }
     }
   }
@@ -1612,6 +2578,184 @@
     }
   }
 
+  const GEMINI_RESPONSE_NODE_SELECTORS = [
+    "model-response message-content",
+    "message-content .markdown",
+    "model-response .markdown",
+    "message-content",
+  ];
+
+  function queryGeminiResponseNodes() {
+    const seen = new Set();
+    const out = [];
+    for (const sel of GEMINI_RESPONSE_NODE_SELECTORS) {
+      let nodes = [];
+      try {
+        nodes = document.querySelectorAll(sel);
+      } catch (_) {
+        continue;
+      }
+      for (const node of nodes) {
+        if (!node || seen.has(node)) continue;
+        // Never pick user prompt nodes
+        let cur = node;
+        let isUser = false;
+        while (cur) {
+          const t = String(cur.tagName || "").toLowerCase();
+          const dt = (cur.getAttribute && (cur.getAttribute("data-test-id") || "")) || "";
+          if (t === "user-query" || t === "query-content" || dt.includes("user-query")) {
+            isUser = true;
+            break;
+          }
+          cur = cur.parentNode;
+        }
+        if (isUser) continue;
+        seen.add(node);
+        out.push(node);
+      }
+    }
+    return out;
+  }
+
+  function extractVisibleAssistantText(node) {
+    if (!node) return "";
+    // Clone-free traversal skipping thought/reasoning containers
+    const collect = (el) => {
+      if (!el) return "";
+      if (el.tagName) {
+        const tag = String(el.tagName).toLowerCase();
+        const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
+        const dt = (el.getAttribute && (el.getAttribute("data-test-id") || "").toLowerCase()) || "";
+        if (
+          tag === "model-thoughts" ||
+          tag === "mat-icon" ||
+          cls.includes("thoughts-container") ||
+          cls.includes("thinking-indicator") ||
+          dt.includes("thought")
+        ) {
+          return "";
+        }
+      }
+      if (Array.isArray(el.children) && el.children.length > 0) {
+        const parts = [];
+        for (const child of el.children) {
+          const t = collect(child);
+          if (t) parts.push(t);
+        }
+        return parts.join("\n").trim();
+      }
+      return String(el.innerText || el.textContent || "").trim();
+    };
+    return collect(node).trim();
+  }
+
+  function isGeminiStopButtonVisible() {
+    try {
+      const stop = document.querySelector(
+        "button[aria-label*='Stop'], button[aria-label*='Dừng'], .stop-icon, button[data-test-id='stop-button']"
+      );
+      return Boolean(stop && isVisible(stop));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function armGeminiDomFallback(reqId, promptStr, preSendNodes, adapter) {
+    clearDomFallback();
+    const domCtx = createStreamContext();
+    const trimmedPrompt = String(promptStr || "").trim();
+    let lastChangeAt = 0;
+
+    const findNewResponseNode = () => {
+      const candidates = queryGeminiResponseNodes();
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const node = candidates[i];
+        if (preSendNodes.has(node)) continue;
+        const txt = extractVisibleAssistantText(node);
+        if (!txt) continue;
+        if (trimmedPrompt && txt === trimmedPrompt) continue;
+        return { node, text: txt };
+      }
+      return null;
+    };
+
+    const checkAndStream = () => {
+      if (state.activeRequestId !== reqId || state.streamCompletedForRequest) {
+        clearDomFallback();
+        return;
+      }
+      if (state.hasEmittedFirstDelta && state.domFallbackActiveRequestId !== reqId) {
+        clearDomFallback();
+        return;
+      }
+      // Never fire on auth/CAPTCHA/error pages
+      const urlGate = isAuthOrConsentUrl(window.location.href, adapter);
+      if (urlGate || queryFirst(adapter.captchaSelectors) || queryFirst(adapter.loginDomSelectors)) {
+        clearDomFallback();
+        emitBridgeEvent(urlGate || "attention_needed", "Auth/CAPTCHA gate during DOM fallback");
+        emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+        return;
+      }
+
+      const found = findNewResponseNode();
+      if (!found) return;
+
+      // Only activate DOM fallback if network stream has not bound OR bound stream has produced zero text
+      if (state.domFallbackActiveRequestId !== reqId) {
+        if (state.streamBoundRequestId === reqId && state.hasEmittedFirstDelta) {
+          clearDomFallback();
+          return;
+        }
+        state.domFallbackActiveRequestId = reqId;
+        clearStreamStartWatchdog();
+      }
+
+      const delta = computeCumulativeDelta(found.text, domCtx);
+      if (delta) {
+        lastChangeAt = Date.now();
+        emitChunk(reqId, delta, false, null);
+        if (state.domFallbackIdleTimer) clearTimeout(state.domFallbackIdleTimer);
+        state.domFallbackIdleTimer = setTimeout(() => {
+          if (state.domFallbackActiveRequestId !== reqId || state.activeRequestId !== reqId) return;
+          if (!isGeminiStopButtonVisible()) {
+            clearDomFallback();
+            state.streamCompletedForRequest = true;
+            emitChunk(reqId, "", true, null);
+          }
+        }, 1200);
+      } else if (
+        lastChangeAt > 0 &&
+        Date.now() - lastChangeAt >= 1200 &&
+        !isGeminiStopButtonVisible()
+      ) {
+        clearDomFallback();
+        state.streamCompletedForRequest = true;
+        emitChunk(reqId, "", true, null);
+      }
+    };
+
+    // Wait briefly so XHR/fetch interception always takes priority when active.
+    state.domFallbackArmTimer = setTimeout(() => {
+      state.domFallbackArmTimer = null;
+      if (state.activeRequestId !== reqId || state.streamCompletedForRequest) return;
+      if (state.streamBoundRequestId === reqId && state.hasEmittedFirstDelta) return;
+      checkAndStream();
+      if (state.activeRequestId !== reqId || state.streamCompletedForRequest) return;
+      try {
+        const root = document.body || document.documentElement;
+        if (root && typeof MutationObserver === "function") {
+          state.domFallbackObserver = new MutationObserver(checkAndStream);
+          state.domFallbackObserver.observe(root, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        }
+      } catch (_) {}
+      state.domFallbackPollTimer = setInterval(checkAndStream, 250);
+    }, 3000);
+  }
+
   async function sendPrompt(requestId, promptText, isNewChat, targetModel) {
     const adapter = getAdapter();
     // Abort any stale reader from a previous request before starting a new one
@@ -1622,6 +2766,7 @@
     state.streamCompletedForRequest = false;
     state.hasEmittedFirstDelta = false;
     state.recentUnmatchedPostPaths = [];
+    state.recentUnmatchedGetPaths = [];
     state.lastSubmitDiag = null;
 
     try {
@@ -1720,33 +2865,43 @@
         }
       }
 
-      const sendBtn = await waitForCondition(
+      const inputLenBeforeClick = readInputText(inputEl).trim().length;
+      const overlayOpenBeforeClick = isAnyOverlayMenuOpen();
+      const sendLookup = await waitForCondition(
         () => {
-          const candidate = queryFirst(adapter.sendButtonSelectors);
-          if (
-            candidate &&
-            isVisible(candidate) &&
-            !candidate.disabled &&
-            candidate.getAttribute("aria-disabled") !== "true"
-          ) {
-            return candidate;
-          }
-          return null;
+          const found = findValidSendButton(adapter.sendButtonSelectors);
+          return found.el ? found : null;
         },
         2500,
         {
           childList: true,
           subtree: true,
           attributes: true,
-          attributeFilter: ["disabled", "aria-disabled", "class"],
+          attributeFilter: ["disabled", "aria-disabled", "class", "aria-label"],
         }
       );
+      const finalSendLookup = sendLookup || findValidSendButton(adapter.sendButtonSelectors);
+      const sendBtn = sendLookup ? sendLookup.el : null;
+      const candidateDiag = finalSendLookup ? finalSendLookup.candidateDiag : null;
 
       state.lastSubmitDiag = {
         sendBtnFound: Boolean(sendBtn),
         usedEnterFallback: !sendBtn,
         href: sanitizeUrlPath(window.location.href || ""),
+        matchedSelector: candidateDiag ? candidateDiag.selector : null,
+        btnTag: candidateDiag ? candidateDiag.tag : null,
+        btnAriaLabel: candidateDiag ? candidateDiag.ariaLabel : null,
+        btnDisabled: candidateDiag ? candidateDiag.disabled : null,
+        inputLenBefore: inputLenBeforeClick,
+        overlayOpen: overlayOpenBeforeClick,
       };
+      const preSendGeminiNodes = new WeakSet();
+      if (adapter.provider === "gemini_web") {
+        for (const node of queryGeminiResponseNodes()) {
+          preSendGeminiNodes.add(node);
+        }
+      }
+
       state.hasSentMessageInTab = true;
       if (sendBtn) {
         sendBtn.click();
@@ -1764,16 +2919,23 @@
         );
       }
 
+      // Safe DOM fallback for Gemini ONLY if a genuinely new assistant response node renders
+      // and fetch/XHR interception did not capture any text.
+      const submittedReqId = String(requestId);
+      if (adapter.provider === "gemini_web") {
+        armGeminiDomFallback(submittedReqId, promptStr, preSendGeminiNodes, adapter);
+      }
+
       // Event-driven stream-start watchdog: if no fetch/XHR stream endpoint matched within
       // 15s after submit, inspect page state and fail fast with diagnostics instead of hanging
       // until the gateway's 90s first-token timeout.
-      const submittedReqId = String(requestId);
       clearStreamStartWatchdog();
       state.streamStartWatchdog = setTimeout(() => {
         state.streamStartWatchdog = null;
         if (
           state.activeRequestId === submittedReqId &&
           state.streamBoundRequestId !== submittedReqId &&
+          state.domFallbackActiveRequestId !== submittedReqId &&
           !state.streamCompletedForRequest
         ) {
           let detected = null;
@@ -1800,19 +2962,36 @@
             diagParts.push(
               state.lastSubmitDiag.sendBtnFound ? "send=click" : "send=enter_fallback"
             );
+            if (state.lastSubmitDiag.matchedSelector) {
+              diagParts.push("sel=" + state.lastSubmitDiag.matchedSelector);
+            }
+            if (state.lastSubmitDiag.btnTag) {
+              diagParts.push(
+                "btn=" +
+                  state.lastSubmitDiag.btnTag +
+                  "(aria=" +
+                  (state.lastSubmitDiag.btnAriaLabel || "none") +
+                  ",disabled=" +
+                  String(Boolean(state.lastSubmitDiag.btnDisabled)) +
+                  ")"
+              );
+            }
+            diagParts.push("input_before=" + String(state.lastSubmitDiag.inputLenBefore));
+            diagParts.push("overlay_open=" + String(Boolean(state.lastSubmitDiag.overlayOpen)));
             diagParts.push("path=" + state.lastSubmitDiag.href);
           }
           try {
             const curInput = queryFirst(adapter.inputSelectors);
             if (curInput) {
               const remainingLen = readInputText(curInput).trim().length;
-              if (remainingLen > 0) {
-                diagParts.push("input_not_cleared=" + remainingLen);
-              }
+              diagParts.push("input_after=" + remainingLen);
             }
           } catch (_) {}
           if (state.recentUnmatchedPostPaths.length > 0) {
             diagParts.push("post_paths=" + state.recentUnmatchedPostPaths.join(","));
+          }
+          if (state.recentUnmatchedGetPaths.length > 0) {
+            diagParts.push("get_paths=" + state.recentUnmatchedGetPaths.join(","));
           }
           emitChunk(
             submittedReqId,
