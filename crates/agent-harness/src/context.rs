@@ -12,6 +12,83 @@ const STALE_EPHEMERAL_PRUNE_BYTES: usize = 400;
 const STALE_EPHEMERAL_KEEP_RECENT: usize = 4;
 const MICRO_COMPACT_KEEP_RECENT: usize = 2;
 
+/// Effective early-compaction trigger ratio cap (68% of window) applied when
+/// `HarnessConfig::compact_trigger_ratio` is at default (`0.72`) or higher, so compaction
+/// triggers inside the 60–70% pre-context-rot band while keeping explicit lower ratios intact.
+pub const EARLY_COMPACT_TRIGGER_RATIO_CAP: f64 = 0.68;
+
+/// Dynamic tail boundary markers separating the frozen KV-cacheable static prefix of
+/// `messages[0]` from mutable/ephemeral per-job or per-turn sections.
+pub const STATIC_DYNAMIC_BOUNDARY_MARKERS: &[&str] = &[
+    "\n<knowledge>\n",
+    "<knowledge>",
+    "\n<externalized_state>\n",
+    "<externalized_state>",
+    "\n<context_handoff>\n",
+    "<context_handoff>",
+    "\n<compacted_context>\n",
+    "<compacted_context>",
+    "\n<scratchpad>\n",
+    "<scratchpad>",
+    "\n<relevant_subtools>",
+    "<relevant_subtools>",
+    "\n\n[Runtime Model Identity]",
+    "[Runtime Model Identity]",
+    "\n[Turn Context]",
+    "[Turn Context]",
+    "\n\n[Save-Early",
+];
+
+/// Extracts the frozen static prefix of a system prompt (`messages[0]`), cutting at the
+/// earliest dynamic/ephemeral boundary marker so KV-cache prefix hashing stays invariant
+/// across `<knowledge>`, `<externalized_state>`, `<context_handoff>`, `<compacted_context>`,
+/// `<scratchpad>`, `<relevant_subtools>`, `[Runtime Model Identity]`, and `[Turn Context]`.
+pub fn extract_static_prompt_prefix(system_content: &str) -> &str {
+    let earliest = STATIC_DYNAMIC_BOUNDARY_MARKERS
+        .iter()
+        .filter_map(|marker| system_content.find(marker))
+        .min();
+    let slice = match earliest {
+        Some(idx) => &system_content[..idx],
+        None => system_content,
+    };
+    slice.trim_end()
+}
+
+/// Computes a deterministic BLAKE3 hex hash over [`extract_static_prompt_prefix`].
+pub fn static_prompt_prefix_hash(system_content: &str) -> String {
+    blake3::hash(extract_static_prompt_prefix(system_content).as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// Computes [`static_prompt_prefix_hash`] for `messages[0]` when it is a `System` message.
+pub fn messages_static_prefix_hash(messages: &[Message]) -> Option<String> {
+    messages
+        .first()
+        .filter(|m| m.role == MessageRole::System)
+        .map(|m| static_prompt_prefix_hash(&m.content))
+}
+
+/// Returns the effective compaction trigger ratio: caps default/higher ratios (`>= 0.70`)
+/// at [`EARLY_COMPACT_TRIGGER_RATIO_CAP`] (`0.68`) to avoid context rot, while preserving
+/// explicit lower ratios intact (and keeping `agent-types` default `0.72` unchanged).
+pub fn effective_compact_trigger_ratio(configured_ratio: f64) -> f64 {
+    let clamped = configured_ratio.clamp(0.4, 0.92);
+    if clamped >= 0.70 {
+        EARLY_COMPACT_TRIGGER_RATIO_CAP
+    } else {
+        clamped
+    }
+}
+
+/// Computes the pre-compaction Save-Early warning token threshold (~55–62% window band).
+pub fn pre_compaction_warning_tokens(context_window_tokens: usize, configured_ratio: f64) -> usize {
+    let effective = effective_compact_trigger_ratio(configured_ratio);
+    let warn_ratio = (effective - 0.10).clamp(0.45, 0.62);
+    (context_window_tokens.max(1) as f64 * warn_ratio) as usize
+}
+
 /// Maximum commands/lines emitted inline by [`compact_list_commands_scoped`] when no explicit filter is given.
 pub const SCOPED_LIST_COMMANDS_DEFAULT_CAP: usize = 24;
 /// Maximum commands/lines emitted inline by [`compact_list_commands_scoped`] when an explicit filter/query/category is given.
@@ -1022,14 +1099,22 @@ impl<'a> ContextManager<'a> {
         tools: &[ToolSpec],
         allow_scratch_offload: bool,
     ) -> CompactionReport {
-        let trigger_ratio = self.config.compact_trigger_ratio.clamp(0.4, 0.92);
+        let trigger_ratio = effective_compact_trigger_ratio(self.config.compact_trigger_ratio);
         let trigger_budget = (self.config.context_window_tokens as f64 * trigger_ratio) as usize;
-        // Hysteresis target: once compaction triggers (e.g. 72%), compact down to <= 55%
+        // Hysteresis target: once compaction triggers (e.g. 68%), compact down to <= 51-55%
         // so subsequent turns don't stay pinned at the trigger threshold.
         let target_ratio = (trigger_ratio - 0.17).clamp(0.35, 0.55);
         let target_budget = (self.config.context_window_tokens as f64 * target_ratio) as usize;
         let hard_budget = (self.config.context_window_tokens as f64 * 0.90) as usize;
         let before_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+        let state_summary_block =
+            crate::handoff::ExternalizedStateArtifact::load_from_scratch(
+                self.scratch_dir,
+                self.job_id,
+            )
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n{}", s.to_prompt_summary()))
+            .unwrap_or_default();
 
         let mut report = CompactionReport {
             compacted: false,
@@ -1196,14 +1281,14 @@ impl<'a> ContextManager<'a> {
                         "<compacted_context>\n\
                          Archived {archived_count} earlier message(s) ({archive_bytes} bytes) to {archive_location}.\n\
                          Use `scratch__read_chunk` with {{\"path\": \"{archive_rel}\", \"offset\": 0, \"max_bytes\": 4096}} or {{\"path\": \"{archive_rel}\", \"start_line\": 1, \"max_lines\": 100}} if you need exact earlier details.\n\
-                         {digest_lines}\n\
+                         {digest_lines}{state_summary_block}\n\
                          </compacted_context>"
                     )
                 } else {
                     format!(
                         "<compacted_context>\n\
                          Compacted {archived_count} earlier message(s):\n\
-                         {digest_lines}\n\
+                         {digest_lines}{state_summary_block}\n\
                          </compacted_context>"
                     )
                 };
@@ -1532,6 +1617,15 @@ impl<'a> ContextManager<'a> {
                     .trim_start()
                     .starts_with("<context_handoff>"));
 
+        let state_summary_block =
+            crate::handoff::ExternalizedStateArtifact::load_from_scratch(
+                self.scratch_dir,
+                self.job_id,
+            )
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n{}", s.to_prompt_summary()))
+            .unwrap_or_default();
+
         if middle_len > 0 && !single_existing_digest {
             let evicted = &messages[keep_head..tail_start];
             let archived_count = evicted.len();
@@ -1558,14 +1652,14 @@ impl<'a> ContextManager<'a> {
                     "<compacted_context>\n\
                      Archived {archived_count} earlier message(s) ({archive_bytes} bytes) to {archive_location}.\n\
                      Use `scratch__read_chunk` if needed.\n\
-                     {digest_lines}\n\
+                     {digest_lines}{state_summary_block}\n\
                      </compacted_context>"
                 )
             } else {
                 format!(
                     "<compacted_context>\n\
                      Compacted {archived_count} earlier message(s):\n\
-                     {digest_lines}\n\
+                     {digest_lines}{state_summary_block}\n\
                      </compacted_context>"
                 )
             };
@@ -2745,5 +2839,102 @@ mod tests {
                 "mismatch for {val}"
             );
         }
+    }
+
+    #[test]
+    fn static_prompt_prefix_hash_is_invariant_across_dynamic_tail_sections() {
+        let static_base = "You are Enterprise AI Agent.\n\n## Core Meta-Tools\n- `search_available_tools`\n- `activate_app_domain`\n- `commit_execution_plan`\n<active_tools>\n- `word__save_document`\n</active_tools>\n<active_skills>\nSkill body\n</active_skills>\n<user_rules>\nRule A\n</user_rules>";
+        let hash_base = static_prompt_prefix_hash(static_base);
+
+        let with_kb = format!("{static_base}\n<knowledge>\n[Citation: doc1]\nFact 1\n</knowledge>\n");
+        let with_state = format!(
+            "{with_kb}\n<externalized_state>\nSaved Files:\n- report.docx (1024 bytes, paragraphs=5, tables=1)\n</externalized_state>\n"
+        );
+        let with_identity = format!(
+            "{with_state}\n\n[Runtime Model Identity] You are executing on provider \"ollama-fallback\" using model \"gpt-oss:120b\"."
+        );
+        let with_turn_ctx = format!(
+            "{static_base}\n[Turn Context]\n<relevant_subtools>\npara.style\n</relevant_subtools>"
+        );
+        let with_handoff = format!(
+            "{static_base}\n<context_handoff>\nHandoff #2\n</context_handoff>"
+        );
+
+        assert_eq!(extract_static_prompt_prefix(&with_kb), static_base);
+        assert_eq!(static_prompt_prefix_hash(&with_kb), hash_base);
+        assert_eq!(static_prompt_prefix_hash(&with_state), hash_base);
+        assert_eq!(static_prompt_prefix_hash(&with_identity), hash_base);
+        assert_eq!(static_prompt_prefix_hash(&with_turn_ctx), hash_base);
+        assert_eq!(static_prompt_prefix_hash(&with_handoff), hash_base);
+
+        let msgs = vec![Message::system(with_identity), Message::user("hi")];
+        assert_eq!(messages_static_prefix_hash(&msgs), Some(hash_base));
+    }
+
+    #[test]
+    fn early_compaction_caps_default_ratio_and_embeds_state_artifact() {
+        assert!((agent_types::HarnessConfig::default().compact_trigger_ratio - 0.72).abs() < 1e-6);
+        assert!((effective_compact_trigger_ratio(0.72) - 0.68).abs() < 1e-6);
+        assert!((effective_compact_trigger_ratio(0.80) - 0.68).abs() < 1e-6);
+        assert!((effective_compact_trigger_ratio(0.70) - 0.68).abs() < 1e-6);
+        // Explicit lower ratios are preserved verbatim
+        assert!((effective_compact_trigger_ratio(0.65) - 0.65).abs() < 1e-6);
+        assert!((effective_compact_trigger_ratio(0.55) - 0.55).abs() < 1e-6);
+
+        // Pre-compaction warning band for default 0.72 -> effective 0.68 -> 0.58 (58% in 55-62%)
+        let warn = pre_compaction_warning_tokens(10_000, 0.72);
+        assert!((5_500..=6_200).contains(&warn), "warn={warn}");
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::handoff::ExternalizedStateArtifact {
+            saved_files: vec![crate::handoff::SavedFileState {
+                path: "D:\\ws\\summary.docx".into(),
+                size_bytes: 4096,
+                metrics: Some(crate::handoff::SavedFileMetrics {
+                    paragraphs: Some(12),
+                    tables: Some(2),
+                    ..Default::default()
+                }),
+            }],
+            unsaved_dirty_handles: vec!["grid doc: 1".into()],
+            checklist: crate::handoff::StateChecklist {
+                completed: vec!["summary.docx saved".into()],
+                pending: vec!["forecast.xlsx".into()],
+            },
+        };
+        state.save_to_scratch(tmp.path(), "j_early").unwrap();
+
+        // Construct messages sitting at ~70% of window=1000 (above 68% cap, below legacy 72%).
+        let cfg = test_config(1000, 0.72, 2);
+        let mgr = ContextManager::new(&cfg, tmp.path(), "j_early", "job");
+        let filler = "a".repeat(656); // ~164 tokens per message
+        let mut msgs = vec![
+            Message::system("System prompt"),
+            Message::user("Goal"),
+            Message::assistant(filler.clone(), vec![]),
+            Message::user(filler.clone()),
+            Message::assistant(filler.clone(), vec![]),
+            Message::user(filler.clone()),
+            Message::assistant("Recent ok", vec![]),
+            Message::user("Next"),
+        ];
+        let before = estimate_messages_tokens(&msgs);
+        assert!(
+            (681..=720).contains(&before),
+            "expected before in 681..=720 (between 68% early cap and 72% default), got {before}"
+        );
+        let report = mgr.prepare_messages(&mut msgs, &[]);
+        assert!(report.compacted);
+        assert_eq!(report.stage_reached, 2);
+        let digest = msgs
+            .iter()
+            .find(|m| m.content.contains("<compacted_context>"))
+            .expect("compacted_context message");
+        assert!(digest.content.contains("<externalized_state>"));
+        assert!(digest.content.contains("summary.docx"));
+        assert!(digest.content.contains("paragraphs=12"));
+        assert!(digest.content.contains("tables=2"));
+        assert!(digest.content.contains("forecast.xlsx"));
+        assert!(digest.content.contains("grid doc: 1"));
     }
 }

@@ -14,6 +14,392 @@ const MAX_FAILED: usize = 8;
 const MAX_FINDINGS: usize = 28;
 const MAX_FINDING_CHARS: usize = 280;
 
+pub const STATE_ARTIFACT_FILENAME: &str = "state_artifact.json";
+const MAX_STATE_SAVED_FILES: usize = 24;
+const MAX_STATE_CHECKLIST_ITEMS: usize = 24;
+const MAX_PDF_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFileMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paragraphs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheets: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slides: Option<usize>,
+}
+
+impl SavedFileMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.paragraphs.is_none()
+            && self.tables.is_none()
+            && self.pages.is_none()
+            && self.sheets.is_none()
+            && self.slides.is_none()
+    }
+
+    pub fn format_inline(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(p) = self.paragraphs {
+            parts.push(format!("paragraphs={p}"));
+        }
+        if let Some(t) = self.tables {
+            parts.push(format!("tables={t}"));
+        }
+        if let Some(pg) = self.pages {
+            parts.push(format!("pages={pg}"));
+        }
+        if let Some(sh) = self.sheets {
+            parts.push(format!("sheets={sh}"));
+        }
+        if let Some(sl) = self.slides {
+            parts.push(format!("slides={sl}"));
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFileState {
+    pub path: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<SavedFileMetrics>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StateChecklist {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
+}
+
+/// Externalized execution state persisted to `<scratch_dir>/<job_id>/state_artifact.json`
+/// and embedded into `<context_handoff>` and `<compacted_context>` summaries so saved
+/// deliverables, unsaved handles, and checklist progress survive compaction and restart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalizedStateArtifact {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_files: Vec<SavedFileState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsaved_dirty_handles: Vec<String>,
+    #[serde(default)]
+    pub checklist: StateChecklist,
+}
+
+impl ExternalizedStateArtifact {
+    pub fn is_empty(&self) -> bool {
+        self.saved_files.is_empty()
+            && self.unsaved_dirty_handles.is_empty()
+            && self.checklist.completed.is_empty()
+            && self.checklist.pending.is_empty()
+    }
+
+    pub fn save_to_scratch(
+        &self,
+        scratch_dir: &Path,
+        job_id: &str,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let dir = scratch_dir.join(job_id);
+        fs::create_dir_all(&dir)?;
+        let out_path = dir.join(STATE_ARTIFACT_FILENAME);
+        let json_text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        fs::write(&out_path, json_text)?;
+        Ok(out_path)
+    }
+
+    pub fn load_from_scratch(scratch_dir: &Path, job_id: &str) -> Option<Self> {
+        let path = scratch_dir.join(job_id).join(STATE_ARTIFACT_FILENAME);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Self>(&raw).ok()
+    }
+
+    pub fn to_prompt_summary(&self) -> String {
+        let mut out = String::from("<externalized_state>\n");
+        if self.saved_files.is_empty() {
+            out.push_str("Saved Files: none yet\n");
+        } else {
+            out.push_str("Saved Files:\n");
+            for f in &self.saved_files {
+                let metrics_inline = f
+                    .metrics
+                    .as_ref()
+                    .filter(|m| !m.is_empty())
+                    .map(|m| format!(", {}", m.format_inline()))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- {} ({} bytes{metrics_inline})\n",
+                    f.path, f.size_bytes
+                ));
+            }
+        }
+        if !self.unsaved_dirty_handles.is_empty() {
+            out.push_str(&format!(
+                "Unsaved Dirty Handles (SAVE IMMEDIATELY): {}\n",
+                self.unsaved_dirty_handles.join(", ")
+            ));
+        }
+        if !self.checklist.completed.is_empty() {
+            out.push_str("Checklist Completed:\n");
+            for item in &self.checklist.completed {
+                out.push_str(&format!("- [x] {item}\n"));
+            }
+        }
+        if !self.checklist.pending.is_empty() {
+            out.push_str("Checklist Pending:\n");
+            for item in &self.checklist.pending {
+                out.push_str(&format!("- [ ] {item}\n"));
+            }
+        }
+        out.push_str("</externalized_state>");
+        out
+    }
+}
+
+/// Inspects a file on disk for byte size and optional lightweight format metrics
+/// (`.docx` paragraphs/tables, `.xlsx` sheets, `.pptx` slides, `.pdf` pages).
+pub fn inspect_saved_file_state(path: &Path) -> Option<SavedFileState> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size_bytes = meta.len();
+    let metrics = if size_bytes > 0 {
+        extract_lightweight_file_metrics(path, size_bytes)
+    } else {
+        None
+    };
+    Some(SavedFileState {
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+        metrics,
+    })
+}
+
+fn extract_lightweight_file_metrics(path: &Path, size_bytes: u64) -> Option<SavedFileMetrics> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "docx" => {
+            let file = fs::File::open(path).ok()?;
+            let mut archive = zip::ZipArchive::new(file).ok()?;
+            let mut doc_xml = String::new();
+            use std::io::Read;
+            archive
+                .by_name("word/document.xml")
+                .ok()?
+                .read_to_string(&mut doc_xml)
+                .ok()?;
+            let paragraphs = count_xml_open_tags(&doc_xml, "w:p");
+            let tables = count_xml_open_tags(&doc_xml, "w:tbl");
+            Some(SavedFileMetrics {
+                paragraphs: Some(paragraphs),
+                tables: Some(tables),
+                ..Default::default()
+            })
+        }
+        "xlsx" => {
+            let file = fs::File::open(path).ok()?;
+            let archive = zip::ZipArchive::new(file).ok()?;
+            let sheets = archive
+                .file_names()
+                .filter(|name| {
+                    name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml")
+                })
+                .count();
+            Some(SavedFileMetrics {
+                sheets: Some(sheets),
+                ..Default::default()
+            })
+        }
+        "pptx" => {
+            let file = fs::File::open(path).ok()?;
+            let archive = zip::ZipArchive::new(file).ok()?;
+            let slides = archive
+                .file_names()
+                .filter(|name| name.starts_with("ppt/slides/slide") && name.ends_with(".xml"))
+                .count();
+            Some(SavedFileMetrics {
+                slides: Some(slides),
+                ..Default::default()
+            })
+        }
+        "pdf" if size_bytes <= MAX_PDF_SCAN_BYTES => {
+            let bytes = fs::read(path).ok()?;
+            let text = String::from_utf8_lossy(&bytes);
+            let pages_obj = count_pdf_type_token(&text, "/Type /Pages")
+                + count_pdf_type_token(&text, "/Type/Pages");
+            let page_obj = count_pdf_type_token(&text, "/Type /Page")
+                + count_pdf_type_token(&text, "/Type/Page");
+            let pages = page_obj.saturating_sub(pages_obj);
+            if pages > 0 {
+                Some(SavedFileMetrics {
+                    pages: Some(pages),
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn count_xml_open_tags(xml: &str, tag: &str) -> usize {
+    let needle = format!("<{tag}");
+    let mut count = 0usize;
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        let next = after.chars().next();
+        if matches!(next, Some('>') | Some(' ') | Some('/') | Some('\n') | Some('\r') | Some('\t')) {
+            count += 1;
+        }
+        rest = after;
+    }
+    count
+}
+
+fn count_pdf_type_token(text: &str, token: &str) -> usize {
+    let mut count = 0usize;
+    let mut rest = text;
+    while let Some(pos) = rest.find(token) {
+        let after = &rest[pos + token.len()..];
+        let next = after.chars().next();
+        if !matches!(next, Some('a'..='z') | Some('A'..='Z') | Some('0'..='9')) {
+            count += 1;
+        }
+        rest = after;
+    }
+    count
+}
+
+/// Builds an [`ExternalizedStateArtifact`] from disk-inspected saved files, dirty handles,
+/// promised deliverables, and completed actions (merging any prior artifact).
+pub fn build_externalized_state_artifact(
+    workspace: Option<&Path>,
+    artifact_paths: &[String],
+    promised_files: &[String],
+    unsaved_dirty_handles: &[String],
+    completed_actions: &[String],
+    existing: Option<&ExternalizedStateArtifact>,
+) -> ExternalizedStateArtifact {
+    let mut saved_files: Vec<SavedFileState> = Vec::new();
+    let mut seen_paths: Vec<String> = Vec::new();
+
+    let mut add_path = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let candidate = {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(ws) = workspace {
+                ws.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        };
+        if let Some(state) = inspect_saved_file_state(&candidate) {
+            let key = state.path.to_ascii_lowercase();
+            if !seen_paths.iter().any(|s| s == &key) {
+                seen_paths.push(key);
+                if saved_files.len() < MAX_STATE_SAVED_FILES {
+                    saved_files.push(state);
+                }
+            }
+        }
+    };
+
+    if let Some(prev) = existing {
+        for f in &prev.saved_files {
+            add_path(&f.path);
+        }
+    }
+    for p in artifact_paths {
+        add_path(p);
+    }
+    for p in promised_files {
+        add_path(p);
+    }
+
+    let mut dirty = Vec::new();
+    for h in unsaved_dirty_handles {
+        push_unique_bounded(&mut dirty, h.clone(), MAX_HANDLES);
+    }
+
+    let mut completed = Vec::new();
+    for f in &saved_files {
+        if f.size_bytes > 0 {
+            let label = Path::new(&f.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(f.path.as_str());
+            push_unique_bounded(
+                &mut completed,
+                format!("Saved `{label}` ({} bytes)", f.size_bytes),
+                MAX_STATE_CHECKLIST_ITEMS,
+            );
+        }
+    }
+    for act in completed_actions {
+        push_unique_bounded(&mut completed, act.clone(), MAX_STATE_CHECKLIST_ITEMS);
+    }
+
+    let mut pending = Vec::new();
+    for p in promised_files {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = {
+            let path = Path::new(trimmed);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Some(ws) = workspace {
+                ws.join(path)
+            } else {
+                path.to_path_buf()
+            }
+        };
+        let is_nonempty = fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if !is_nonempty {
+            let note = if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                format!("Save non-empty `{trimmed}` (currently 0 bytes on disk)")
+            } else {
+                format!("Create and save `{trimmed}`")
+            };
+            push_unique_bounded(&mut pending, note, MAX_STATE_CHECKLIST_ITEMS);
+        }
+    }
+    for h in &dirty {
+        push_unique_bounded(
+            &mut pending,
+            format!("Flush unsaved handle: {h}"),
+            MAX_STATE_CHECKLIST_ITEMS,
+        );
+    }
+
+    ExternalizedStateArtifact {
+        saved_files,
+        unsaved_dirty_handles: dirty,
+        checklist: StateChecklist { completed, pending },
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleRecord {
@@ -53,6 +439,8 @@ pub struct HandoffCheckpoint {
     pub failed_approaches: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub externalized_state: Option<ExternalizedStateArtifact>,
     pub remaining_guidance: String,
 }
 
@@ -172,6 +560,13 @@ impl HandoffCheckpoint {
             }
         }
 
+        if let Some(ref state) = self.externalized_state
+            && !state.is_empty()
+        {
+            out.push_str(&state.to_prompt_summary());
+            out.push('\n');
+        }
+
         out.push_str(&format!(
             "Remaining Guidance: {}\n\
              </context_handoff>",
@@ -220,6 +615,35 @@ pub fn perform_context_handoff_with_epochs(
     current_epochs: &BTreeMap<String, u64>,
     messages: &mut Vec<Message>,
 ) -> std::io::Result<Option<(HandoffCheckpoint, String)>> {
+    perform_context_handoff_with_state(
+        scratch_dir,
+        job_id,
+        handoff_no,
+        turn_step,
+        keep_recent_messages,
+        snapshot_paths,
+        current_epochs,
+        None,
+        &[],
+        &[],
+        messages,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn perform_context_handoff_with_state(
+    scratch_dir: &Path,
+    job_id: &str,
+    handoff_no: usize,
+    turn_step: usize,
+    keep_recent_messages: usize,
+    snapshot_paths: &[String],
+    current_epochs: &BTreeMap<String, u64>,
+    workspace: Option<&Path>,
+    promised_files: &[String],
+    unsaved_dirty_handles: &[String],
+    messages: &mut Vec<Message>,
+) -> std::io::Result<Option<(HandoffCheckpoint, String)>> {
     let sys_end = usize::from(messages.first().is_some_and(|m| m.role == MessageRole::System));
     let keep_recent = keep_recent_messages.clamp(2, 4);
     let mut tail_start = messages.len().saturating_sub(keep_recent).max(sys_end);
@@ -257,10 +681,16 @@ pub fn perform_context_handoff_with_epochs(
         turn_step,
         snapshot_paths,
         current_epochs,
+        workspace,
+        promised_files,
+        unsaved_dirty_handles,
         messages,
         scratch_dir,
         job_id,
     );
+    if let Some(ref state) = checkpoint.externalized_state {
+        let _ = state.save_to_scratch(scratch_dir, job_id);
+    }
     let rel_name = format!("handoff_{handoff_no}.json");
     let dir = scratch_dir.join(job_id);
     fs::create_dir_all(&dir)?;
@@ -282,11 +712,15 @@ pub fn perform_context_handoff_with_epochs(
     Ok(Some((checkpoint, out_path.to_string_lossy().to_string())))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_checkpoint(
     handoff_no: usize,
     turn_step: usize,
     snapshot_paths: &[String],
     current_epochs: &BTreeMap<String, u64>,
+    workspace: Option<&Path>,
+    promised_files: &[String],
+    unsaved_dirty_handles: &[String],
     messages: &[Message],
     scratch_dir: &Path,
     job_id: &str,
@@ -438,6 +872,24 @@ fn build_checkpoint(
             .to_string()
     };
 
+    let existing_state = prev_checkpoint
+        .as_ref()
+        .and_then(|p| p.externalized_state.clone())
+        .or_else(|| ExternalizedStateArtifact::load_from_scratch(scratch_dir, job_id));
+    let state_artifact = build_externalized_state_artifact(
+        workspace,
+        &artifacts,
+        promised_files,
+        unsaved_dirty_handles,
+        &completed,
+        existing_state.as_ref(),
+    );
+    let externalized_state = if state_artifact.is_empty() {
+        None
+    } else {
+        Some(state_artifact)
+    };
+
     HandoffCheckpoint {
         handoff_no,
         turn_step_at_handoff: turn_step,
@@ -450,6 +902,7 @@ fn build_checkpoint(
         artifacts_written: artifacts,
         failed_approaches: failed,
         key_findings,
+        externalized_state,
         remaining_guidance,
     }
 }
@@ -1315,5 +1768,122 @@ mod tests {
         let prompt = cp.to_prompt_message("handoff_1.json");
         assert!(prompt.contains("Key Findings Already Extracted"));
         assert!(prompt.contains("Công văn số 1548"));
+    }
+
+    fn write_minimal_zip(path: &Path, entries: &[(&str, &str)]) {
+        use std::io::Write;
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, body) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn externalized_state_artifact_inspects_office_metrics_persists_and_embeds_in_handoff() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir_all(&ws).unwrap();
+
+        let docx_path = ws.join("report.docx");
+        write_minimal_zip(
+            &docx_path,
+            &[(
+                "word/document.xml",
+                "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:p><w:r><w:t>World</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>",
+            )],
+        );
+        let xlsx_path = ws.join("data.xlsx");
+        write_minimal_zip(
+            &xlsx_path,
+            &[
+                ("xl/worksheets/sheet1.xml", "<worksheet/>"),
+                ("xl/worksheets/sheet2.xml", "<worksheet/>"),
+            ],
+        );
+        let pptx_path = ws.join("deck.pptx");
+        write_minimal_zip(
+            &pptx_path,
+            &[
+                ("ppt/slides/slide1.xml", "<p:sld/>"),
+                ("ppt/slides/slide2.xml", "<p:sld/>"),
+                ("ppt/slides/slide3.xml", "<p:sld/>"),
+            ],
+        );
+        let empty_docx = ws.join("empty.docx");
+        fs::write(&empty_docx, b"").unwrap();
+
+        let docx_meta = inspect_saved_file_state(&docx_path).unwrap();
+        assert_eq!(docx_meta.metrics.as_ref().and_then(|m| m.paragraphs), Some(3));
+        assert_eq!(docx_meta.metrics.as_ref().and_then(|m| m.tables), Some(1));
+
+        let xlsx_meta = inspect_saved_file_state(&xlsx_path).unwrap();
+        assert_eq!(xlsx_meta.metrics.as_ref().and_then(|m| m.sheets), Some(2));
+
+        let pptx_meta = inspect_saved_file_state(&pptx_path).unwrap();
+        assert_eq!(pptx_meta.metrics.as_ref().and_then(|m| m.slides), Some(3));
+
+        let mut messages = vec![
+            Message::system("Sys"),
+            Message::user("Generate report.docx, data.xlsx, deck.pptx, and empty.docx"),
+            Message::assistant("Drafting", vec![]),
+            Message::assistant("Working", vec![]),
+            Message::assistant("Saving", vec![]),
+            Message::assistant("Checking", vec![]),
+        ];
+
+        let (cp, _) = perform_context_handoff_with_state(
+            &scratch,
+            "job_state",
+            1,
+            6,
+            2,
+            &[
+                docx_path.to_string_lossy().to_string(),
+                xlsx_path.to_string_lossy().to_string(),
+                pptx_path.to_string_lossy().to_string(),
+            ],
+            &BTreeMap::new(),
+            Some(&ws),
+            &["report.docx".into(), "empty.docx".into()],
+            &["word doc: 2".into()],
+            &mut messages,
+        )
+        .unwrap()
+        .expect("expected handoff");
+
+        let state_path = scratch.join("job_state").join(STATE_ARTIFACT_FILENAME);
+        assert!(state_path.exists(), "state_artifact.json must be persisted");
+
+        let loaded = ExternalizedStateArtifact::load_from_scratch(&scratch, "job_state")
+            .expect("load state_artifact.json");
+        assert_eq!(loaded.saved_files.len(), 4);
+        assert!(loaded.unsaved_dirty_handles.iter().any(|h| h == "word doc: 2"));
+        assert!(
+            loaded
+                .checklist
+                .pending
+                .iter()
+                .any(|p| p.contains("empty.docx") && p.contains("0 bytes"))
+        );
+        assert!(
+            loaded
+                .checklist
+                .completed
+                .iter()
+                .any(|c| c.contains("report.docx"))
+        );
+
+        let prompt = cp.to_prompt_message("handoff_1.json");
+        assert!(prompt.contains("<externalized_state>"));
+        assert!(prompt.contains("paragraphs=3"));
+        assert!(prompt.contains("sheets=2"));
+        assert!(prompt.contains("slides=3"));
+        assert!(prompt.contains("word doc: 2"));
+        assert!(prompt.contains("empty.docx"));
     }
 }
