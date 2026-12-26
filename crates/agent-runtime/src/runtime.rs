@@ -89,10 +89,10 @@ use crate::knowledge_service::{
     default_workspace_name_for_folder, validate_restore_confirmed, workspace_id_for_folder,
 };
 use crate::llm::{
-    ProviderPurpose, VisionStatusDto, build_fast_provider, build_model_pool_with_options,
-    build_provider, build_provider_with_options, build_vision_provider_with_options,
-    check_vision_status, latest_served_route_for, latest_served_route_for_job, purpose_for_flow,
-    reset_gateway_route_circuit,
+    ProviderPurpose, VisionStatusDto, allow_gateway_route_half_open_probe, build_fast_provider,
+    build_model_pool_with_options, build_provider, build_provider_with_options,
+    build_vision_provider_with_options, check_vision_status, latest_served_route_for,
+    latest_served_route_for_job, purpose_for_flow, reset_gateway_route_circuit,
 };
 use crate::mail::{MailMessage, format_mail_prompt, parse_inbox_messages};
 use crate::optimization_pack::{
@@ -747,6 +747,10 @@ impl AgentRuntime {
 
     pub fn reset_web_route_circuit(&self, provider_or_route: &str) -> usize {
         reset_gateway_route_circuit(provider_or_route)
+    }
+
+    pub fn allow_web_route_half_open_probe(&self, provider_or_route: &str) -> usize {
+        allow_gateway_route_half_open_probe(provider_or_route)
     }
 
     fn ensure_dirs_cached(&self) -> Result<()> {

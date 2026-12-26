@@ -282,6 +282,11 @@ pub fn resolve_ollama_api_key() -> Option<String> {
 
 pub fn resolve_provider_api_key(provider: &str) -> Option<String> {
     let lower = provider.trim().to_ascii_lowercase();
+    if WebProviderKind::parse(&lower).is_some()
+        || matches!(lower.as_str(), "web_account" | "web-account" | "web")
+    {
+        return None;
+    }
     match lower.as_str() {
         "openai" | "openai_compatible" | "openai-compatible" | "openrouter" | "vllm"
         | "lmstudio" => {
@@ -303,6 +308,9 @@ pub fn resolve_provider_api_key(provider: &str) -> Option<String> {
 }
 
 fn resolve_route_api_key(route: &GatewayRouteConfig) -> Option<String> {
+    if ProviderKind::parse(&route.provider) == Some(ProviderKind::WebAccount) {
+        return None;
+    }
     if let Some(env_name) = route
         .api_key_env
         .as_deref()
@@ -504,8 +512,8 @@ pub fn build_gateway_with_options(
     Ok(built)
 }
 
-/// Resets the circuit breaker for a matching route/web provider across all cached gateways
-/// (e.g. immediately after a WebView signals `ready` following recovery or re-authentication).
+/// Resets the circuit breaker for a matching route/web provider across all cached gateways.
+/// Intended strictly for explicit manual user login completion, NOT automatic page load/recovery.
 pub fn reset_gateway_route_circuit(route_id_or_alias: &str) -> usize {
     let mut reset_count = 0usize;
     if let Ok(guard) = gateway_cache().read() {
@@ -516,6 +524,20 @@ pub fn reset_gateway_route_circuit(route_id_or_alias: &str) -> usize {
         }
     }
     reset_count
+}
+
+/// Allows a single half-open probe for a matching open route/web provider across all cached
+/// gateways without clearing `consecutive_failures` or `opened_at`.
+pub fn allow_gateway_route_half_open_probe(route_id_or_alias: &str) -> usize {
+    let mut allowed_count = 0usize;
+    if let Ok(guard) = gateway_cache().read() {
+        for gw in guard.values() {
+            if gw.allow_route_half_open_probe(route_id_or_alias) {
+                allowed_count += 1;
+            }
+        }
+    }
+    allowed_count
 }
 
 /// Returns the most recent `ServedRouteInfo` recorded for a specific `job_id` by the active
@@ -666,7 +688,11 @@ fn build_gateway_uncached(
             kind,
             base_url,
             model,
-            api_key: resolve_route_api_key(route),
+            api_key: if kind == ProviderKind::WebAccount {
+                None
+            } else {
+                resolve_route_api_key(route)
+            },
             timeout_secs: route.timeout_secs.unwrap_or(cfg.llm.timeout_secs),
             max_output_tokens: route.max_output_tokens,
             extra_headers: route.extra_headers.clone(),
@@ -2664,5 +2690,62 @@ mod tests {
             err.to_string().contains("web session transport not configured"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_provider_api_key_returns_none_for_all_web_aliases_even_with_ollama_key() {
+        struct OllamaKeyGuard(Option<String>);
+        impl Drop for OllamaKeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(ref prev) = self.0 {
+                        std::env::set_var("OLLAMA_API_KEY", prev);
+                    } else {
+                        std::env::remove_var("OLLAMA_API_KEY");
+                    }
+                }
+            }
+        }
+        let prev = std::env::var("OLLAMA_API_KEY").ok();
+        let _guard = OllamaKeyGuard(prev);
+        unsafe {
+            std::env::set_var("OLLAMA_API_KEY", "dummy-ollama-sentinel");
+        }
+
+        for alias in [
+            "web",
+            "web_account",
+            "web-account",
+            "gemini_web",
+            "chatgpt_web",
+            "claude_web",
+            "web/gemini-default",
+            "web/chatgpt-default",
+            "web/claude-default",
+            "web/gemini/4-hydrogen",
+        ] {
+            assert_eq!(
+                resolve_provider_api_key(alias),
+                None,
+                "expected None for web provider alias `{alias}`"
+            );
+        }
+        assert!(
+            resolve_provider_api_key("ollama").is_some(),
+            "expected Some for ollama when OS Keychain or OLLAMA_API_KEY is configured"
+        );
+
+        let web_route = GatewayRouteConfig {
+            id: "web/gemini-default".to_string(),
+            provider: "gemini_web".to_string(),
+            base_url: Some("https://ollama.com".to_string()),
+            model: "web/gemini-default".to_string(),
+            api_key_env: Some("OLLAMA_API_KEY".to_string()),
+            timeout_secs: Some(120),
+            max_output_tokens: None,
+            extra_headers: Default::default(),
+            enabled: true,
+        };
+        assert_eq!(resolve_route_api_key(&web_route), None);
     }
 }

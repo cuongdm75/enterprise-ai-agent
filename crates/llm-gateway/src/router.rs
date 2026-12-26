@@ -110,6 +110,7 @@ enum AcquireOutcome {
 struct CircuitBreakerState {
     consecutive_failures: u32,
     opened_at: Option<Instant>,
+    probe_allowed: bool,
     half_open_in_flight: bool,
 }
 
@@ -118,21 +119,31 @@ impl CircuitBreakerState {
         let Some(opened_at) = self.opened_at else {
             return true;
         };
-        opened_at.elapsed() >= cooldown && !self.half_open_in_flight
+        (opened_at.elapsed() >= cooldown || self.probe_allowed) && !self.half_open_in_flight
     }
 
     fn try_acquire(&mut self, cooldown: Duration) -> AcquireOutcome {
         let Some(opened_at) = self.opened_at else {
             return AcquireOutcome::AllowedClosed;
         };
-        if opened_at.elapsed() < cooldown {
+        if opened_at.elapsed() < cooldown && !self.probe_allowed {
             return AcquireOutcome::Blocked;
         }
         if self.half_open_in_flight {
             return AcquireOutcome::Blocked;
         }
+        self.probe_allowed = false;
         self.half_open_in_flight = true;
         AcquireOutcome::AllowedHalfOpen
+    }
+
+    fn mark_probe_allowed(&mut self) -> bool {
+        if self.opened_at.is_some() {
+            self.probe_allowed = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn release_half_open(&mut self) {
@@ -156,12 +167,14 @@ impl CircuitBreakerState {
     fn record_success(&mut self) {
         self.consecutive_failures = 0;
         self.opened_at = None;
+        self.probe_allowed = false;
         self.half_open_in_flight = false;
     }
 
     fn record_failure(&mut self, threshold: u32) -> bool {
         let was_half_open = self.half_open_in_flight;
         self.half_open_in_flight = false;
+        self.probe_allowed = false;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if was_half_open || (threshold > 0 && self.consecutive_failures >= threshold) {
             self.opened_at = Some(Instant::now());
@@ -242,6 +255,13 @@ impl RouteEntry {
         if let Ok(mut g) = self.circuit.lock() {
             g.release_half_open();
         }
+    }
+
+    fn mark_probe_allowed(&self) -> bool {
+        self.circuit
+            .lock()
+            .map(|mut g| g.mark_probe_allowed())
+            .unwrap_or(false)
     }
 
     fn is_circuit_open(&self, cooldown: Duration) -> bool {
@@ -513,8 +533,21 @@ impl LlmGateway {
             .is_some_and(|r| r.is_circuit_open(self.circuit_cooldown))
     }
 
-    /// Resets the circuit breaker for the matching route (or web provider alias) so
-    /// recovered sessions immediately resume serving traffic instead of waiting out cooldown.
+    fn route_matches_id_or_alias(
+        r: &RouteEntry,
+        needle: &str,
+        target_web: Option<WebProviderKind>,
+    ) -> bool {
+        r.backend.id().eq_ignore_ascii_case(needle)
+            || r.backend.model_name().eq_ignore_ascii_case(needle)
+            || (target_web.is_some()
+                && r.backend.kind() == ProviderKind::WebAccount
+                && (WebProviderKind::parse(r.backend.id()) == target_web
+                    || WebProviderKind::parse(r.backend.model_name()) == target_web))
+    }
+
+    /// Resets the circuit breaker for the matching route (or web provider alias).
+    /// Intended strictly for explicit manual user login completion, NOT automatic page load/recovery.
     pub fn reset_route_circuit(&self, route_id_or_alias: &str) -> bool {
         let needle = route_id_or_alias.trim();
         if needle.is_empty() {
@@ -523,18 +556,30 @@ impl LlmGateway {
         let target_web = WebProviderKind::parse(needle);
         let mut reset_any = false;
         for r in &self.routes {
-            let matches = r.backend.id().eq_ignore_ascii_case(needle)
-                || r.backend.model_name().eq_ignore_ascii_case(needle)
-                || (target_web.is_some()
-                    && r.backend.kind() == ProviderKind::WebAccount
-                    && (WebProviderKind::parse(r.backend.id()) == target_web
-                        || WebProviderKind::parse(r.backend.model_name()) == target_web));
-            if matches {
+            if Self::route_matches_id_or_alias(r, needle, target_web) {
                 r.record_success();
                 reset_any = true;
             }
         }
         reset_any
+    }
+
+    /// Allows a single half-open probe for the matching open route (or web provider alias)
+    /// without clearing `consecutive_failures` or `opened_at`. The circuit only resets when
+    /// a real stream receives its first non-empty token / completes with non-empty content.
+    pub fn allow_route_half_open_probe(&self, route_id_or_alias: &str) -> bool {
+        let needle = route_id_or_alias.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let target_web = WebProviderKind::parse(needle);
+        let mut allowed_any = false;
+        for r in &self.routes {
+            if Self::route_matches_id_or_alias(r, needle, target_web) && r.mark_probe_allowed() {
+                allowed_any = true;
+            }
+        }
+        allowed_any
     }
 
     fn emit_fallback_event(&self, event: GatewayFallbackEvent) {
@@ -1030,7 +1075,11 @@ impl LlmGateway {
                         continue;
                     }
 
-                    route.record_success();
+                    if is_empty_reply && !already_streamed {
+                        route.release_half_open();
+                    } else {
+                        route.record_success();
+                    }
                     probe_guard.disarm();
                     self.last_served_max_output_tokens.store(
                         route.backend.effective_max_output_tokens().unwrap_or(0),
@@ -3520,5 +3569,177 @@ mod tests {
         );
         assert!(after_second.contains("ollama-fallback"));
         assert!(!after_second.contains("web/gemini-default"));
+    }
+
+    #[tokio::test]
+    async fn allow_route_half_open_probe_does_not_clear_failures_until_real_token_and_reopens_on_fail()
+    {
+        let recorded = Arc::new(Mutex::new(Vec::<GatewayFallbackEvent>::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let fallback_cb: FallbackEventCallback = Arc::new(move |ev| {
+            recorded_cb.lock().unwrap().push(ev);
+        });
+
+        let primary = FakeBackend::new(
+            "web/gemini-default",
+            ProviderKind::WebAccount,
+            "web/gemini/4-hydrogen",
+            vec![
+                // Failure 1 (closed -> still closed, consecutive_failures = 1)
+                Err(GatewayError::Api {
+                    provider: "web/gemini-default".into(),
+                    status: 502,
+                    body: "STREAM_START_TIMEOUT".into(),
+                }),
+                // Failure 2 (consecutive_failures = 2 -> circuit opens)
+                Err(GatewayError::Api {
+                    provider: "web/gemini-default".into(),
+                    status: 502,
+                    body: "STREAM_START_TIMEOUT".into(),
+                }),
+                // Half-open probe #1 fails -> immediately re-opens circuit
+                Err(GatewayError::Api {
+                    provider: "web/gemini-default".into(),
+                    status: 502,
+                    body: "STREAM_START_TIMEOUT".into(),
+                }),
+                // Half-open probe #2 returns empty reply (0 tokens) -> must NOT reset circuit
+                Ok(NormalizedChatResponse {
+                    content: "   ".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "web/gemini/4-hydrogen".into(),
+                }),
+                // Half-open probe #3 returns real non-empty token -> resets circuit!
+                Ok(NormalizedChatResponse {
+                    content: "real token recovered".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: "web/gemini/4-hydrogen".into(),
+                }),
+            ],
+        );
+        let fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "qwen3:8b",
+            (0..5)
+                .map(|i| {
+                    Ok(NormalizedChatResponse {
+                        content: format!("fb-{i}"),
+                        tool_calls: Vec::new(),
+                        usage: Default::default(),
+                        finish_reason: Some("stop".into()),
+                        model: "qwen3:8b".into(),
+                    })
+                })
+                .collect(),
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(fallback, None)
+            .primary_route("web/gemini-default")
+            .fallback_routes(vec!["ollama-fallback".into()])
+            .circuit_breaker(2, Duration::from_secs(90))
+            .on_fallback(fallback_cb)
+            .build()
+            .unwrap();
+
+        let make_req = || ChatRequest {
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+        };
+
+        // Failure 1 -> circuit still closed with consecutive_failures = 1.
+        let r1 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.provider_id, "ollama-fallback");
+        assert!(!gw.is_route_circuit_open("web/gemini-default"));
+
+        // Calling allow_route_half_open_probe on a CLOSED route MUST return false and MUST NOT clear failures.
+        assert!(!gw.allow_route_half_open_probe("gemini_web"));
+        {
+            let guard = gw.routes[0].circuit.lock().unwrap();
+            assert_eq!(guard.consecutive_failures, 1);
+            assert!(guard.opened_at.is_none());
+            assert!(!guard.probe_allowed);
+        }
+
+        // Failure 2 -> opens circuit (consecutive_failures == 2).
+        let r2 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.provider_id, "ollama-fallback");
+        assert!(gw.is_route_circuit_open("web/gemini-default"));
+
+        // allow_route_half_open_probe on OPEN route allows 1 probe WITHOUT clearing failures/opened_at.
+        assert!(gw.allow_route_half_open_probe("gemini_web"));
+        assert!(gw.is_route_circuit_open("web/gemini-default"));
+        {
+            let guard = gw.routes[0].circuit.lock().unwrap();
+            assert_eq!(guard.consecutive_failures, 2);
+            assert!(guard.opened_at.is_some());
+            assert!(guard.probe_allowed);
+        }
+
+        // Probe #1 fails -> immediately re-opens circuit, clears probe_allowed, emits circuit_opened=true.
+        let r3 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r3.provider_id, "ollama-fallback");
+        assert!(gw.is_route_circuit_open("web/gemini-default"));
+        {
+            let guard = gw.routes[0].circuit.lock().unwrap();
+            assert_eq!(guard.consecutive_failures, 3);
+            assert!(!guard.probe_allowed);
+            assert!(!guard.half_open_in_flight);
+        }
+
+        // Next call skips primary in 0ms (no probe allowed).
+        let r4 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r4.provider_id, "ollama-fallback");
+        assert_eq!(r4.attempts, 1);
+
+        // Probe #2 returns empty reply (0 tokens) -> must NOT reset circuit.
+        assert!(gw.allow_route_half_open_probe("gemini_web"));
+        let r5 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r5.provider_id, "ollama-fallback");
+        assert!(gw.is_route_circuit_open("web/gemini-default"));
+        {
+            let guard = gw.routes[0].circuit.lock().unwrap();
+            assert_eq!(guard.consecutive_failures, 4);
+            assert!(guard.opened_at.is_some());
+            assert!(!guard.probe_allowed);
+        }
+
+        // Probe #3 receives real non-empty content -> resets circuit completely.
+        assert!(gw.allow_route_half_open_probe("gemini_web"));
+        let r6 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r6.provider_id, "web/gemini-default");
+        assert_eq!(r6.response.content, "real token recovered");
+        assert!(!gw.is_route_circuit_open("web/gemini-default"));
+        {
+            let guard = gw.routes[0].circuit.lock().unwrap();
+            assert_eq!(guard.consecutive_failures, 0);
+            assert!(guard.opened_at.is_none());
+            assert!(!guard.probe_allowed);
+            assert!(!guard.half_open_in_flight);
+        }
     }
 }

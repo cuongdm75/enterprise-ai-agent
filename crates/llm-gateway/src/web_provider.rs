@@ -33,6 +33,9 @@ pub const DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS: u64 = 600;
 /// GPT-5 Thinking, o3) can legitimately exceed 45s before output begins streaming.
 pub const DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS: u64 = 45;
+/// Per-provider cooldown window limiting automatic WebView session recoveries when no real
+/// token has been received. Cleared only once a stream delivers its first non-empty chunk.
+pub const WEB_AUTO_RECOVERY_COOLDOWN_SECS: u64 = 90;
 const MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET: Duration = Duration::from_secs(20);
 const RECOVERABLE_BRIDGE_ERROR_CODES: &[&str] = &[
     "STREAM_START_TIMEOUT",
@@ -332,6 +335,8 @@ pub struct WebAccountProvider {
     queue_wait_timeout_secs: u64,
     first_token_timeout_secs: u64,
     chunk_idle_timeout_secs: u64,
+    auto_recovery_cooldown_secs: u64,
+    last_auto_recovery_at: StdMutex<Option<Instant>>,
     request_lock: AsyncMutex<()>,
     sync_state: StdMutex<Option<ConversationSyncState>>,
 }
@@ -347,6 +352,8 @@ impl WebAccountProvider {
             queue_wait_timeout_secs: DEFAULT_WEB_QUEUE_WAIT_TIMEOUT_SECS,
             first_token_timeout_secs: DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS,
             chunk_idle_timeout_secs: DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS,
+            auto_recovery_cooldown_secs: WEB_AUTO_RECOVERY_COOLDOWN_SECS,
+            last_auto_recovery_at: StdMutex::new(None),
             request_lock: AsyncMutex::new(()),
             sync_state: StdMutex::new(None),
         }
@@ -380,6 +387,29 @@ impl WebAccountProvider {
     pub fn with_chunk_idle_timeout_secs(mut self, secs: u64) -> Self {
         self.chunk_idle_timeout_secs = secs.max(1);
         self
+    }
+
+    pub fn with_auto_recovery_cooldown_secs(mut self, secs: u64) -> Self {
+        self.auto_recovery_cooldown_secs = secs;
+        self
+    }
+
+    fn try_consume_auto_recovery_budget(&self) -> bool {
+        let cooldown = Duration::from_secs(self.auto_recovery_cooldown_secs);
+        let Ok(mut guard) = self.last_auto_recovery_at.lock() else {
+            return false;
+        };
+        if guard.is_some_and(|t| t.elapsed() < cooldown) {
+            return false;
+        }
+        *guard = Some(Instant::now());
+        true
+    }
+
+    fn clear_auto_recovery_budget(&self) {
+        if let Ok(mut guard) = self.last_auto_recovery_at.lock() {
+            *guard = None;
+        }
     }
 
     pub fn web_kind(&self) -> WebProviderKind {
@@ -574,6 +604,7 @@ impl WebAccountProvider {
                     if attempt == 0
                         && is_recoverable_pre_first_token_error(&err)
                         && remaining >= MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET
+                        && self.try_consume_auto_recovery_budget()
                     {
                         tracing::warn!(
                             provider = %self.id,
@@ -649,9 +680,10 @@ impl WebAccountProvider {
 
                     match event {
                         WebStreamEvent::Delta(chunk) => {
-                            if !saw_first_chunk {
+                            if !saw_first_chunk && !chunk.is_empty() {
                                 saw_first_chunk = true;
                                 ttft_ms = Some(send_started.elapsed().as_millis() as u64);
+                                self.clear_auto_recovery_budget();
                             }
                             completion_token_counter.push_str(&chunk);
                             for parsed in parser.push_chunk(&chunk) {
@@ -745,6 +777,7 @@ impl WebAccountProvider {
                     && !saw_first_chunk
                     && is_recoverable_pre_first_token_error(&err)
                     && remaining >= MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET
+                    && self.try_consume_auto_recovery_budget()
                 {
                     tracing::warn!(
                         provider = %self.id,

@@ -1919,3 +1919,178 @@ async fn probe_local_readiness_impl_returns_clean_web_llm_fallback_without_local
     assert!(json.get("numCtxWarnings").is_some());
     assert!(json.get("webLlmReadyNote").is_some());
 }
+
+#[test]
+fn get_llm_gateway_status_impl_forces_null_base_url_and_false_has_api_key_for_all_web_routes() {
+    use async_trait::async_trait;
+    use llm_gateway::{
+        GatewayResult, WebAccountInfo, WebProviderKind, WebProviderStatus, WebSessionTransport,
+        WebStreamEvent,
+    };
+    use tokio::sync::mpsc;
+
+    struct DummyEnvGuard(Option<String>);
+    impl Drop for DummyEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(ref prev) = self.0 {
+                    std::env::set_var("OLLAMA_API_KEY", prev);
+                } else {
+                    std::env::remove_var("OLLAMA_API_KEY");
+                }
+            }
+        }
+    }
+
+    struct DummyWebTransport;
+    #[async_trait]
+    impl WebSessionTransport for DummyWebTransport {
+        async fn send_prompt(
+            &self,
+            _provider: WebProviderKind,
+            _request_id: &str,
+            _prompt: &str,
+            _is_new_chat: bool,
+        ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+
+        async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+            WebAccountInfo {
+                provider,
+                status: WebProviderStatus::Connected,
+                display_name: Some("connected@example.com".to_string()),
+                last_verified_at: Some(1_735_000_000),
+            }
+        }
+    }
+
+    let prev = std::env::var("OLLAMA_API_KEY").ok();
+    let _env_guard = DummyEnvGuard(prev);
+    unsafe {
+        std::env::set_var("OLLAMA_API_KEY", "dummy-ollama-sentinel");
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state = open_scripted_state(&tmp, BTreeMap::new());
+    state
+        .runtime
+        .update_config(|cfg| {
+            cfg.gateway.enabled = true;
+            cfg.llm.provider = "gemini_web".to_string();
+            cfg.llm.model = "web/gemini-default".to_string();
+            cfg.llm.base_url = "https://ollama.com".to_string();
+            cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+            cfg.gateway.fallback_routes = vec![
+                "web/chatgpt-default".to_string(),
+                "web/claude-default".to_string(),
+            ];
+            cfg.gateway.routes = vec![
+                GatewayRouteConfig {
+                    id: "web/gemini-default".to_string(),
+                    provider: "gemini_web".to_string(),
+                    base_url: Some("https://ollama.com".to_string()),
+                    model: "web/gemini-default".to_string(),
+                    api_key_env: Some("OLLAMA_API_KEY".to_string()),
+                    ..Default::default()
+                },
+                GatewayRouteConfig {
+                    id: "web/chatgpt-default".to_string(),
+                    provider: "chatgpt_web".to_string(),
+                    base_url: Some("https://ollama.com".to_string()),
+                    model: "web/chatgpt-default".to_string(),
+                    api_key_env: Some("OLLAMA_API_KEY".to_string()),
+                    ..Default::default()
+                },
+                GatewayRouteConfig {
+                    id: "web/claude-default".to_string(),
+                    provider: "claude_web".to_string(),
+                    base_url: Some("https://ollama.com".to_string()),
+                    model: "web/claude-default".to_string(),
+                    api_key_env: Some("OLLAMA_API_KEY".to_string()),
+                    ..Default::default()
+                },
+            ];
+        })
+        .expect("configure web routes");
+
+    for wk in WebProviderKind::ALL {
+        state
+            .runtime
+            .storage()
+            .upsert_web_provider_account(
+                wk.as_str(),
+                WebProviderStatus::Connected.as_str(),
+                Some("user@example.com"),
+                Some(1_735_000_000),
+            )
+            .expect("seed connected web account");
+    }
+
+    // 1. Err(_) branch (no WebSessionTransport attached yet) + WebProviderKind::ALL loop
+    let status_err_branch =
+        get_llm_gateway_status_impl(&state).expect("status without web transport");
+    for alias in [
+        "web/gemini-default",
+        "web/chatgpt-default",
+        "web/claude-default",
+    ] {
+        let route = status_err_branch
+            .routes
+            .iter()
+            .find(|r| r.id == alias)
+            .unwrap_or_else(|| panic!("missing web route {alias} in Err branch"));
+        assert_eq!(route.base_url, None, "Err branch base_url for {alias}");
+        assert!(!route.has_api_key, "Err branch has_api_key for {alias}");
+    }
+
+    // 2. Ok(gw) branch (with WebSessionTransport attached) + WebProviderKind::ALL loop
+    state.runtime.set_web_transport(Arc::new(DummyWebTransport));
+    let status_ok_branch = get_llm_gateway_status_impl(&state).expect("status with web transport");
+    for alias in [
+        "web/gemini-default",
+        "web/chatgpt-default",
+        "web/claude-default",
+    ] {
+        let route = status_ok_branch
+            .routes
+            .iter()
+            .find(|r| r.id == alias)
+            .unwrap_or_else(|| panic!("missing web route {alias} in Ok branch"));
+        assert_eq!(route.base_url, None, "Ok branch base_url for {alias}");
+        assert!(!route.has_api_key, "Ok branch has_api_key for {alias}");
+    }
+
+    // 3. Single-route fallback branch (empty gateway.routes, cfg.llm = web/gemini-default)
+    let tmp_solo = TempDir::new().expect("tempdir solo");
+    let state_solo = open_scripted_state(&tmp_solo, BTreeMap::new());
+    state_solo
+        .runtime
+        .update_config(|cfg| {
+            cfg.gateway.routes.clear();
+            cfg.gateway.fallback_routes.clear();
+            cfg.llm.provider = "gemini_web".to_string();
+            cfg.llm.model = "web/gemini-default".to_string();
+            cfg.llm.base_url = "https://ollama.com".to_string();
+        })
+        .expect("configure solo web route");
+    state_solo
+        .runtime
+        .storage()
+        .upsert_web_provider_account(
+            WebProviderKind::GeminiWeb.as_str(),
+            WebProviderStatus::Connected.as_str(),
+            Some("user@example.com"),
+            Some(1_735_000_000),
+        )
+        .expect("seed solo web account");
+    let status_solo = get_llm_gateway_status_impl(&state_solo).expect("status solo web");
+    let gemini_solo = status_solo
+        .routes
+        .iter()
+        .find(|r| r.model.starts_with("web/gemini"))
+        .expect("solo gemini web route");
+    assert_eq!(gemini_solo.base_url, None, "solo branch base_url");
+    assert!(!gemini_solo.has_api_key, "solo branch has_api_key");
+}
