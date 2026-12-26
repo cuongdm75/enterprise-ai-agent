@@ -13,6 +13,7 @@
 //!   and produces actionable error feedback before hitting MCP processes.
 
 pub mod catalog_fixtures;
+pub mod command_guard;
 pub mod craft_catalog;
 pub mod diagnostics;
 pub mod domain;
@@ -32,6 +33,9 @@ pub mod subtool_index;
 pub mod validator;
 
 pub use catalog_fixtures::build_mock_catalog;
+pub use command_guard::{
+    CommandGuardOutcome, CommandGuardViolation, MAX_SUGGESTIONS, PreMcpCommandGuard,
+};
 pub use craft_catalog::{
     bundled_craft_overrides, bundled_craft_tools, bundled_craft_tools_for_servers,
 };
