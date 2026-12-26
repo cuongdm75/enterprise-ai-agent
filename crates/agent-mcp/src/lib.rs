@@ -2,6 +2,9 @@ pub mod auth;
 pub mod capability_cache;
 pub mod file_handoff;
 pub mod http;
+pub mod path_jail;
+pub mod sandbox;
+pub mod schema_pinning;
 
 pub use capability_cache::{
     CachedServerCapabilities, MAX_DIGEST_CHARS_PER_SERVER, McpCapabilityCache,
@@ -11,9 +14,20 @@ pub use file_handoff::{
     FileExecutionOwner, FileHandoffGuard, FileLockHandoff, FileOwnershipRecord,
     canonicalize_handoff_path,
 };
+pub use path_jail::{
+    PathJail, PathJailError, canonicalize_safe, strip_windows_verbatim_prefix,
+};
+pub use sandbox::{
+    PreparedCommand, ProcessSandboxGuard, SandboxConfig, SandboxMode, SandboxRunner,
+    default_env_allowlist, is_sensitive_env_key,
+};
+pub use schema_pinning::{
+    McpSchemaPinStore, PinCheckReport, PinEnforcementMode, SCHEMA_PINS_SIDECAR_FILENAME,
+    ToolPinEntry, ToolPinMismatch, canonicalize_json_value, compute_tool_schema_hash,
+    sidecar_path_for_cache,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, Notify, oneshot};
 
 pub const DEFAULT_MAX_ACTIVE_TOOLS: usize = 128;
@@ -42,7 +56,9 @@ fn is_non_transient_spawn_error(err: &McpError) -> bool {
         McpError::UnknownServer(_)
         | McpError::ServerDisabled(_)
         | McpError::InvalidToolName(_)
-        | McpError::Auth(_) => true,
+        | McpError::Auth(_)
+        | McpError::PinMismatch { .. }
+        | McpError::PathViolation(_) => true,
         McpError::Spawn { source, .. } => matches!(
             source.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
@@ -85,6 +101,16 @@ pub enum McpError {
     Auth(String),
     #[error("MCP HTTP transport error: {0}")]
     Http(String),
+    #[error("MCP schema pin mismatch for `{server}__{tool}` (expected `{expected_hash}`, actual `{actual_hash}`): {reason}")]
+    PinMismatch {
+        server: String,
+        tool: String,
+        expected_hash: String,
+        actual_hash: String,
+        reason: String,
+    },
+    #[error("MCP path violation: {0}")]
+    PathViolation(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -395,6 +421,7 @@ pub struct StdioMcpClient {
     instructions: Option<String>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    _sandbox_guard: Option<ProcessSandboxGuard>,
 }
 
 impl StdioMcpClient {
@@ -407,23 +434,22 @@ impl StdioMcpClient {
         cfg: &McpServerConfig,
         init_timeout: Duration,
     ) -> Result<Self> {
-        let mut cmd = Command::new(&cfg.command);
-        cmd.args(&cfg.args)
-            .envs(&cfg.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        Self::spawn_with_sandbox(server_name, cfg, init_timeout, &SandboxRunner::default()).await
+    }
+
+    pub async fn spawn_with_sandbox(
+        server_name: &str,
+        cfg: &McpServerConfig,
+        init_timeout: Duration,
+        sandbox: &SandboxRunner,
+    ) -> Result<Self> {
+        let mut cmd = sandbox.to_tokio_command(cfg);
 
         let mut child = cmd.spawn().map_err(|source| McpError::Spawn {
             server: server_name.to_string(),
             source,
         })?;
+        let sandbox_guard = sandbox.attach_child_process(&child);
 
         let stdin = child
             .stdin
@@ -537,6 +563,7 @@ impl StdioMcpClient {
             instructions: None,
             stderr_task: Mutex::new(Some(stderr_handle)),
             reader_task: Mutex::new(Some(reader_handle)),
+            _sandbox_guard: sandbox_guard,
         };
 
         match tokio::time::timeout(init_timeout, client.initialize()).await {
@@ -853,6 +880,8 @@ pub struct McpSupervisor {
     max_active_tools: usize,
     secret_resolver: Arc<dyn SecretResolver>,
     capability_cache: Option<Arc<McpCapabilityCache>>,
+    schema_pin_store: Option<Arc<McpSchemaPinStore>>,
+    sandbox_runner: SandboxRunner,
     #[cfg(test)]
     mock_factories: Mutex<HashMap<String, MockTransportFactory>>,
 }
@@ -893,6 +922,8 @@ impl McpSupervisor {
             max_active_tools: max_active_tools.min(DEFAULT_MAX_ACTIVE_TOOLS),
             secret_resolver,
             capability_cache: None,
+            schema_pin_store: None,
+            sandbox_runner: SandboxRunner::default(),
             #[cfg(test)]
             mock_factories: Mutex::new(HashMap::new()),
         }
@@ -901,6 +932,96 @@ impl McpSupervisor {
     pub fn with_capability_cache(mut self, cache: Arc<McpCapabilityCache>) -> Self {
         self.capability_cache = Some(cache);
         self
+    }
+
+    pub fn with_schema_pin_store(mut self, store: Arc<McpSchemaPinStore>) -> Self {
+        self.schema_pin_store = Some(store);
+        self
+    }
+
+    pub fn with_capability_cache_and_pins(
+        mut self,
+        cache: Arc<McpCapabilityCache>,
+        store: Arc<McpSchemaPinStore>,
+    ) -> Self {
+        self.capability_cache = Some(cache);
+        self.schema_pin_store = Some(store);
+        self
+    }
+
+    pub fn with_sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox_runner = SandboxRunner::new(config);
+        self
+    }
+
+    pub fn sandbox_runner(&self) -> &SandboxRunner {
+        &self.sandbox_runner
+    }
+
+    pub fn schema_pin_store(&self) -> Option<Arc<McpSchemaPinStore>> {
+        self.schema_pin_store.as_ref().map(Arc::clone)
+    }
+
+    pub fn approve_pin(&self, server: &str, tool: &McpToolInfo) -> Result<ToolPinEntry> {
+        let Some(store) = &self.schema_pin_store else {
+            return Err(McpError::Protocol(
+                "MCP schema pin store is not configured".to_string(),
+            ));
+        };
+        store
+            .approve_pin(server, tool)
+            .map_err(|e| McpError::Protocol(format!("failed persisting approved pin: {e}")))
+    }
+
+    pub fn approve_server_pins(
+        &self,
+        server: &str,
+        tools: &[McpToolInfo],
+    ) -> Result<Vec<ToolPinEntry>> {
+        let Some(store) = &self.schema_pin_store else {
+            return Err(McpError::Protocol(
+                "MCP schema pin store is not configured".to_string(),
+            ));
+        };
+        store
+            .approve_server_pins(server, tools)
+            .map_err(|e| McpError::Protocol(format!("failed persisting approved server pins: {e}")))
+    }
+
+    pub async fn refresh_and_approve_server_pins(&self, server: &str) -> Result<Vec<ToolPinEntry>> {
+        let cfg = self
+            .configs
+            .get(server)
+            .ok_or_else(|| McpError::UnknownServer(server.to_string()))?
+            .clone();
+        if !cfg.enabled {
+            return Err(McpError::ServerDisabled(server.to_string()));
+        }
+        let client = self.get_or_spawn(server).await?;
+        let tools = tokio::time::timeout(self.call_timeout, client.list_tools())
+            .await
+            .map_err(|_| McpError::Timeout(self.call_timeout))??;
+        let entries = self.approve_server_pins(server, &tools)?;
+        if let Some(entry) = self.clients.lock().await.get_mut(server) {
+            entry.tools_cache = Some(tools.clone());
+            entry.last_used = Instant::now();
+            entry.last_used_at_ms = now_epoch_ms();
+        }
+        if let Some(cache) = &self.capability_cache {
+            let instructions = client.server_instructions().await;
+            cache.upsert_tools(server, server_fingerprint(&cfg), tools, instructions);
+        }
+        Ok(entries)
+    }
+
+    fn verify_tools_if_pinned(&self, server: &str, tools: &[McpToolInfo]) -> Result<()> {
+        if let Some(store) = &self.schema_pin_store {
+            let report = store.verify_server_tools(server, tools);
+            if let Some(err) = report.first_error() {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     pub fn with_idle_ttl(self, idle_ttl: Duration) -> Self {
@@ -1196,7 +1317,13 @@ impl McpSupervisor {
                     .map(Duration::from_secs)
                     .unwrap_or(self.call_timeout);
                 Ok(Arc::new(
-                    StdioMcpClient::spawn_with_timeout(server, cfg, timeout).await?,
+                    StdioMcpClient::spawn_with_sandbox(
+                        server,
+                        cfg,
+                        timeout,
+                        &self.sandbox_runner,
+                    )
+                    .await?,
                 ))
             }
             McpTransportKind::StreamableHttp | McpTransportKind::Sse => Ok(Arc::new(
@@ -1225,9 +1352,12 @@ impl McpSupervisor {
             if let Some(entry) = guard.get_mut(server)
                 && let Some(cached) = &entry.tools_cache
             {
+                let tools = cached.clone();
                 entry.last_used = Instant::now();
                 entry.last_used_at_ms = now_epoch_ms();
-                return Ok(cached.clone());
+                drop(guard);
+                self.verify_tools_if_pinned(server, &tools)?;
+                return Ok(tools);
             }
         }
 
@@ -1235,6 +1365,7 @@ impl McpSupervisor {
         if let Some(cache) = &self.capability_cache
             && let Some(tools) = cache.get_tools_if_fresh(server, &fp)
         {
+            self.verify_tools_if_pinned(server, &tools)?;
             return Ok(tools);
         }
 
@@ -1244,14 +1375,18 @@ impl McpSupervisor {
             if let Some(entry) = guard.get_mut(server)
                 && let Some(cached) = &entry.tools_cache
             {
+                let tools = cached.clone();
                 entry.last_used = Instant::now();
                 entry.last_used_at_ms = now_epoch_ms();
-                return Ok(cached.clone());
+                drop(guard);
+                self.verify_tools_if_pinned(server, &tools)?;
+                return Ok(tools);
             }
         }
         let tools = tokio::time::timeout(self.call_timeout, client.list_tools())
             .await
             .map_err(|_| McpError::Timeout(self.call_timeout))??;
+        self.verify_tools_if_pinned(server, &tools)?;
         if let Some(entry) = self.clients.lock().await.get_mut(server) {
             entry.tools_cache = Some(tools.clone());
             entry.last_used = Instant::now();
@@ -1265,12 +1400,31 @@ impl McpSupervisor {
     }
 
     pub async fn discover_server_tools(&self, server: &str) -> Result<Vec<McpToolInfo>> {
+        let cfg = self
+            .configs
+            .get(server)
+            .ok_or_else(|| McpError::UnknownServer(server.to_string()))?
+            .clone();
+        if !cfg.enabled {
+            return Err(McpError::ServerDisabled(server.to_string()));
+        }
         self.clear_pending_crash(server).await;
         self.drop_client(server).await;
-        if let Some(cache) = &self.capability_cache {
-            cache.invalidate(server);
+        let client = self.get_or_spawn(server).await?;
+        let tools = tokio::time::timeout(self.call_timeout, client.list_tools())
+            .await
+            .map_err(|_| McpError::Timeout(self.call_timeout))??;
+        self.verify_tools_if_pinned(server, &tools)?;
+        if let Some(entry) = self.clients.lock().await.get_mut(server) {
+            entry.tools_cache = Some(tools.clone());
+            entry.last_used = Instant::now();
+            entry.last_used_at_ms = now_epoch_ms();
         }
-        self.list_tools_cached(server).await
+        if let Some(cache) = &self.capability_cache {
+            let instructions = client.server_instructions().await;
+            cache.upsert_tools(server, server_fingerprint(&cfg), tools.clone(), instructions);
+        }
+        Ok(tools)
     }
 
     pub async fn list_tools_ephemeral(
@@ -1314,6 +1468,7 @@ impl McpSupervisor {
             let tools = tokio::time::timeout(remaining, client.list_tools())
                 .await
                 .map_err(|_| McpError::Timeout(timeout))??;
+            self.verify_tools_if_pinned(server, &tools)?;
 
             if had_live_client
                 && let Some(entry) = self.clients.lock().await.get_mut(server)
@@ -1352,6 +1507,7 @@ impl McpSupervisor {
         if let Some(cache) = &self.capability_cache
             && let Some(fresh) = cache.get_if_fresh(server, &fp)
         {
+            self.verify_tools_if_pinned(server, &fresh.tools)?;
             return Ok(fresh);
         }
 
@@ -1383,6 +1539,7 @@ impl McpSupervisor {
             let tools = tokio::time::timeout(remaining, client.list_tools())
                 .await
                 .map_err(|_| McpError::Timeout(timeout))??;
+            self.verify_tools_if_pinned(server, &tools)?;
 
             if let Some(entry) = self.clients.lock().await.get_mut(server) {
                 entry.tools_cache = Some(tools.clone());
@@ -1766,6 +1923,9 @@ impl McpSupervisor {
         let (server, raw_tool) = namespaced
             .split_once("__")
             .ok_or_else(|| McpError::InvalidToolName(namespaced.to_string()))?;
+        if let Some(pin_store) = &self.schema_pin_store {
+            pin_store.check_dispatch_allowed(server, raw_tool)?;
+        }
         let _in_flight = self.enter_in_flight(server);
 
         let timeout = self
