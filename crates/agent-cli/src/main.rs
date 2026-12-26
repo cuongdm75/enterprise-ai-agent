@@ -2034,9 +2034,13 @@ async fn cmd_swarm_run(
         Some(llm_mode.as_str()),
     )?;
 
-    let detail = orchestrator
-        .execute_run(&run.id, &skills, auto_apply_skills)
-        .await?;
+    let detail = llm_gateway::scope_job_id(
+        run.job_id.clone(),
+        orchestrator.execute_run(&run.id, &skills, auto_apply_skills),
+    )
+    .await;
+    rt.persist_job_model_attribution(&run.job_id);
+    let detail = detail?;
     rt.mcp_arc().shutdown_all().await;
 
     println!("Swarm ID:        {}", detail.run.id);

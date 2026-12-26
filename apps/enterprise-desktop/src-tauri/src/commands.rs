@@ -1242,12 +1242,15 @@ pub fn start_swarm(
     let job_id = run.job_id.clone();
     emit_job_updated(&app, &job_id, "queued", None);
 
+    let rt_bg = Arc::clone(rt.inner());
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = job_guard;
-        let final_status = match orchestrator
-            .execute_run(&swarm_id, &skill_hints, auto_apply)
-            .await
+        let final_status = match llm_gateway::scope_job_id(
+            job_id.clone(),
+            orchestrator.execute_run(&swarm_id, &skill_hints, auto_apply),
+        )
+        .await
         {
             Ok(detail) => detail.run.status.as_str().to_string(),
             Err(e) => {
@@ -1255,6 +1258,7 @@ pub fn start_swarm(
                 "failed".to_string()
             }
         };
+        rt_bg.persist_job_model_attribution(&job_id);
         drop(_guard);
         let _ = app_bg.emit(
             "swarm-updated",
