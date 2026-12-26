@@ -167,6 +167,35 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Export QA-filtered, anonymized JSONL training traces from local Storage
+    ExportTrainingData {
+        #[arg(long, help = "Output JSONL path (default: <data_dir>/training_data.jsonl)")]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = 75, help = "Minimum swarm evaluation score")]
+        min_score: u32,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            default_value_t = true,
+            help = "Include standalone completed jobs"
+        )]
+        include_jobs: bool,
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            default_value_t = true,
+            help = "Include completed swarm runs meeting min-score"
+        )]
+        include_swarms: bool,
+        #[arg(long, help = "Maximum number of records to export")]
+        limit: Option<usize>,
+        #[arg(long, help = "Analyze and report without creating or modifying output file")]
+        dry_run: bool,
+        #[arg(long, help = "Output structured JSON report")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -488,7 +517,69 @@ async fn main() -> Result<()> {
             index,
             json,
         } => cmd_diagnose_routing(&paths, &prompt, top_k, domain.as_deref(), index.as_deref(), json),
+        Commands::ExportTrainingData {
+            output,
+            min_score,
+            include_jobs,
+            include_swarms,
+            limit,
+            dry_run,
+            json,
+        } => cmd_export_training_data(
+            &paths,
+            output,
+            min_score,
+            include_jobs,
+            include_swarms,
+            limit,
+            dry_run,
+            json,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_export_training_data(
+    paths: &DataPaths,
+    output: Option<PathBuf>,
+    min_score: u32,
+    include_jobs: bool,
+    include_swarms: bool,
+    limit: Option<usize>,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
+    let output_path = output.unwrap_or_else(|| paths.root.join("training_data.jsonl"));
+    let report = agent_runtime::export_training_data_from_storage(
+        &storage,
+        agent_runtime::TrainingExportOptions {
+            output_path,
+            min_score,
+            include_jobs,
+            include_swarms,
+            limit,
+            dry_run,
+        },
+    )?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let mode = if report.dry_run { " (dry-run)" } else { "" };
+        println!(
+            "Exported {} training record(s){} -> {}",
+            report.exported_records, mode, report.output_path
+        );
+        println!(
+            "Skipped: failed_qa={}, placeholder_leak={}, no_tool_calls={} | redactions_applied={}",
+            report.skipped_failed_qa,
+            report.skipped_placeholder_leak,
+            report.skipped_no_tool_calls,
+            report.redactions_applied
+        );
+    }
+    Ok(())
 }
 
 fn cmd_init(paths: &DataPaths) -> Result<()> {
@@ -2551,6 +2642,67 @@ mod tests {
                 assert_eq!(provider.as_deref(), Some("openai"));
                 assert!(json);
                 assert_eq!(output, Some(PathBuf::from("reports/bench.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_export_training_data_defaults_and_flags() {
+        let default_cmd = Cli::try_parse_from(["eaa", "export-training-data"]).unwrap();
+        match default_cmd.command {
+            Commands::ExportTrainingData {
+                output,
+                min_score,
+                include_jobs,
+                include_swarms,
+                limit,
+                dry_run,
+                json,
+            } => {
+                assert!(output.is_none());
+                assert_eq!(min_score, 75);
+                assert!(include_jobs);
+                assert!(include_swarms);
+                assert!(limit.is_none());
+                assert!(!dry_run);
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let toggled = Cli::try_parse_from([
+            "eaa",
+            "export-training-data",
+            "--output",
+            "out.jsonl",
+            "--min-score",
+            "85",
+            "--include-jobs=false",
+            "--include-swarms",
+            "--limit",
+            "10",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match toggled.command {
+            Commands::ExportTrainingData {
+                output,
+                min_score,
+                include_jobs,
+                include_swarms,
+                limit,
+                dry_run,
+                json,
+            } => {
+                assert_eq!(output, Some(PathBuf::from("out.jsonl")));
+                assert_eq!(min_score, 85);
+                assert!(!include_jobs);
+                assert!(include_swarms);
+                assert_eq!(limit, Some(10));
+                assert!(dry_run);
+                assert!(json);
             }
             other => panic!("unexpected command: {other:?}"),
         }

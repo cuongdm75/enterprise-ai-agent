@@ -113,6 +113,9 @@ use crate::self_tuning::{
     ApplyImprovementReport, RevertImprovementReport, SelfTuningEngine,
     strip_existing_append_description,
 };
+use crate::training_export::{
+    TrainingExportOptions, TrainingExportReport, export_training_data_from_storage,
+};
 
 /// Resolves MCP server secrets from OS Keychain with an in-memory fallback cache
 /// (so demo/headless environments without interactive keyring still function smoothly).
@@ -2707,6 +2710,14 @@ impl AgentRuntime {
     ) -> Result<ImportOptimizationPackReport> {
         self.self_tuning_engine()
             .import_optimization_pack(pack_path, mode)
+    }
+
+    /// Export QA-filtered, anonymized JSONL training traces from local `Storage`.
+    pub fn export_training_data(
+        &self,
+        opts: TrainingExportOptions,
+    ) -> Result<TrainingExportReport> {
+        export_training_data_from_storage(&self.storage, opts)
     }
 
     // ---- Multi-Agent Swarm Orchestration ----

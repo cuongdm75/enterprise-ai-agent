@@ -19,6 +19,7 @@ pub mod role_templates;
 pub mod roles;
 pub mod runtime;
 pub mod self_tuning;
+pub mod training_export;
 
 pub use agent_harness::skills::{
     SkillStore, format_active_skills_prompt, format_skills_catalog, match_skills_for_prompt,
@@ -34,6 +35,11 @@ pub use agent_storage::{
 pub use self_tuning::{
     ApplyImprovementReport, DEFAULT_SUGGESTION_CONFIDENCE_THRESHOLD, OverrideSnapshotMeta,
     RevertImprovementReport, SelfTuningEngine,
+};
+pub use training_export::{
+    Anonymizer, TrainingExportOptions, TrainingExportReport, TrainingRecord,
+    TrainingRecordMetadata, anonymize_training_text, anonymize_training_value,
+    contains_placeholder_leak, export_training_data_from_storage,
 };
 pub use optimization_pack::{
     ExportOptimizationPackReport, ExportPackOptions, ImportOptimizationPackReport,
