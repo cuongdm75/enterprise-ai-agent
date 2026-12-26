@@ -22,8 +22,8 @@ use crate::providers::{
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
-    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, RetryPolicy,
-    StreamEvent, StreamEventCallback, UsageStats,
+    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, ResponseFormat,
+    RetryPolicy, StreamEvent, StreamEventCallback, UsageStats,
 };
 
 pub struct OpenAiGatewayProvider {
@@ -152,13 +152,14 @@ impl GatewayBackend for OpenAiGatewayProvider {
             opts,
             model,
         ));
-        let payload = build_openai_payload(
+        let payload = build_openai_payload_with_options(
             model,
             &req.messages,
             &req.tools,
             max_tokens,
             opts.temperature,
             false,
+            opts.response_format.as_ref(),
         );
         let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
         let resp = send_request_with_retry(
@@ -188,13 +189,14 @@ impl GatewayBackend for OpenAiGatewayProvider {
             opts,
             model,
         ));
-        let mut payload = build_openai_payload(
+        let mut payload = build_openai_payload_with_options(
             model,
             &req.messages,
             &req.tools,
             max_tokens,
             opts.temperature,
             true,
+            opts.response_format.as_ref(),
         );
         let sent_stream_options = self.supports_stream_options;
         if !sent_stream_options
@@ -508,6 +510,26 @@ pub fn build_openai_payload(
     temperature: Option<f32>,
     stream: bool,
 ) -> Value {
+    build_openai_payload_with_options(
+        model,
+        messages,
+        tools,
+        max_output_tokens,
+        temperature,
+        stream,
+        None,
+    )
+}
+
+pub fn build_openai_payload_with_options(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    max_output_tokens: Option<u64>,
+    temperature: Option<f32>,
+    stream: bool,
+    response_format: Option<&ResponseFormat>,
+) -> Value {
     let mut pending_tool_calls: VecDeque<(String, String)> = VecDeque::new();
     let mut openai_messages: Vec<Value> = Vec::with_capacity(messages.len());
 
@@ -657,6 +679,9 @@ pub fn build_openai_payload(
     }
     if let Some(cache_key) = compute_openai_prompt_cache_key(model, messages, tools) {
         body["prompt_cache_key"] = Value::String(cache_key);
+    }
+    if let Some(format) = response_format {
+        body["response_format"] = format.to_openai_value();
     }
     body
 }

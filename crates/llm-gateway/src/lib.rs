@@ -33,8 +33,8 @@ pub use router::{
 pub use types::{
     EmbeddingRequest, EmbeddingResponse, FallbackEventCallback, FallbackPolicy,
     GatewayChatResponse, GatewayError, GatewayFallbackEvent, GatewayProviderConfig,
-    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, RetryPolicy,
-    ServedRouteInfo, StreamEvent, StreamEventCallback, UsageStats,
+    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, ResponseFormat,
+    RetryPolicy, ServedRouteInfo, StreamEvent, StreamEventCallback, UsageStats,
 };
 pub use web_provider::{
     DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS, DEFAULT_WEB_FIRST_TOKEN_TIMEOUT_SECS,

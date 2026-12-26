@@ -344,12 +344,106 @@ pub struct GatewayChatResponse {
     pub fallback_used: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    JsonObject,
+    JsonSchema {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        schema: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict: Option<bool>,
+    },
+}
+
+impl ResponseFormat {
+    /// Serializes this format for OpenAI-compatible APIs (OpenAI, vLLM, llama.cpp, LM Studio).
+    pub fn to_openai_value(&self) -> serde_json::Value {
+        match self {
+            Self::JsonObject => serde_json::json!({ "type": "json_object" }),
+            Self::JsonSchema {
+                name,
+                description,
+                schema,
+                strict,
+            } => {
+                let mut json_schema = serde_json::Map::new();
+                json_schema.insert("name".to_string(), serde_json::Value::String(name.clone()));
+                if let Some(desc) = description {
+                    json_schema.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(desc.clone()),
+                    );
+                }
+                json_schema.insert("schema".to_string(), schema.clone());
+                if let Some(is_strict) = strict {
+                    json_schema.insert("strict".to_string(), serde_json::Value::Bool(*is_strict));
+                }
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": serde_json::Value::Object(json_schema),
+                })
+            }
+        }
+    }
+
+    /// Serializes this format for Ollama native `/api/chat` (`"format": "json"` or `"format": <schema>`).
+    pub fn to_ollama_value(&self) -> serde_json::Value {
+        match self {
+            Self::JsonObject => serde_json::Value::String("json".to_string()),
+            Self::JsonSchema { schema, .. } => schema.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GatewayRequestOptions {
     pub provider_id: Option<String>,
     pub model_override: Option<String>,
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
+}
+
+impl GatewayRequestOptions {
+    pub fn with_json_object(mut self) -> Self {
+        self.response_format = Some(ResponseFormat::JsonObject);
+        self
+    }
+
+    pub fn with_json_schema(mut self, name: impl Into<String>, schema: serde_json::Value) -> Self {
+        self.response_format = Some(ResponseFormat::JsonSchema {
+            name: name.into(),
+            description: None,
+            schema,
+            strict: None,
+        });
+        self
+    }
+
+    pub fn with_json_schema_detailed(
+        mut self,
+        name: impl Into<String>,
+        description: Option<String>,
+        schema: serde_json::Value,
+        strict: Option<bool>,
+    ) -> Self {
+        self.response_format = Some(ResponseFormat::JsonSchema {
+            name: name.into(),
+            description,
+            schema,
+            strict,
+        });
+        self
+    }
+
+    pub fn with_response_format(mut self, response_format: ResponseFormat) -> Self {
+        self.response_format = Some(response_format);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,5 +539,69 @@ mod tests {
         };
         let llm_missing: LlmError = missing.into();
         assert!(matches!(llm_missing, LlmError::MissingProviderApiKey(p) if p == "anthropic"));
+    }
+
+    #[test]
+    fn response_format_backward_compat_and_builders() {
+        assert!(GatewayRequestOptions::default().response_format.is_none());
+
+        let old_json = r#"{"provider_id":"local","model_override":null,"max_output_tokens":512,"temperature":0.1}"#;
+        let parsed: GatewayRequestOptions = serde_json::from_str(old_json).unwrap();
+        assert!(parsed.response_format.is_none());
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized.get("response_format").is_none());
+
+        let json_obj_opts = GatewayRequestOptions::default().with_json_object();
+        let rf = json_obj_opts.response_format.as_ref().unwrap();
+        assert_eq!(rf.to_openai_value(), serde_json::json!({ "type": "json_object" }));
+        assert_eq!(rf.to_ollama_value(), serde_json::json!("json"));
+        let roundtrip: GatewayRequestOptions =
+            serde_json::from_str(&serde_json::to_string(&json_obj_opts).unwrap()).unwrap();
+        assert_eq!(roundtrip.response_format, Some(ResponseFormat::JsonObject));
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let minimal_schema_opts =
+            GatewayRequestOptions::default().with_json_schema("status", schema.clone());
+        let min_rf = minimal_schema_opts.response_format.as_ref().unwrap();
+        assert_eq!(
+            min_rf.to_openai_value(),
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "status",
+                    "schema": schema
+                }
+            })
+        );
+        assert_eq!(min_rf.to_ollama_value(), schema);
+
+        let detailed_opts = GatewayRequestOptions::default().with_json_schema_detailed(
+            "status",
+            Some("Status payload".to_string()),
+            schema.clone(),
+            Some(true),
+        );
+        let det_rf = detailed_opts.response_format.as_ref().unwrap();
+        assert_eq!(
+            det_rf.to_openai_value(),
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "status",
+                    "description": "Status payload",
+                    "schema": schema,
+                    "strict": true
+                }
+            })
+        );
+        assert_eq!(det_rf.to_ollama_value(), schema);
+        let det_roundtrip: ResponseFormat =
+            serde_json::from_str(&serde_json::to_string(det_rf).unwrap()).unwrap();
+        assert_eq!(&det_roundtrip, det_rf);
     }
 }

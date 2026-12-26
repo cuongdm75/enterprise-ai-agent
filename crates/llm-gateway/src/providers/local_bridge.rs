@@ -15,8 +15,9 @@ use crate::normalize::{
     is_local_url, normalize_tool_arguments,
 };
 use crate::providers::openai::{
-    build_openai_embeddings_payload, build_openai_payload, consume_openai_stream_response,
-    parse_openai_embeddings_response, parse_openai_response, supports_stream_options,
+    build_openai_embeddings_payload, build_openai_payload_with_options,
+    consume_openai_stream_response, parse_openai_embeddings_response, parse_openai_response,
+    supports_stream_options,
 };
 use crate::providers::{
     DEFAULT_EMBED_CONCURRENCY, GatewayBackend, apply_extra_headers, embed_chunks_concurrently,
@@ -25,8 +26,8 @@ use crate::providers::{
 };
 use crate::types::{
     EmbeddingRequest, EmbeddingResponse, GatewayError, GatewayProviderConfig,
-    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, RetryPolicy,
-    StreamEvent, StreamEventCallback, UsageStats,
+    GatewayRequestOptions, GatewayResult, NormalizedChatResponse, ProviderKind, ResponseFormat,
+    RetryPolicy, StreamEvent, StreamEventCallback, UsageStats,
 };
 
 #[derive(Clone)]
@@ -243,13 +244,14 @@ impl GatewayBackend for LocalBridgeProvider {
             }
             LocalBridgeProtocol::OpenAiCompatible => {
                 let headers = self.headers()?;
-                let payload = build_openai_payload(
+                let payload = build_openai_payload_with_options(
                     model,
                     &req.messages,
                     &req.tools,
                     max_tokens,
                     opts.temperature,
                     false,
+                    opts.response_format.as_ref(),
                 );
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let resp = send_request_with_retry(
@@ -270,6 +272,7 @@ impl GatewayBackend for LocalBridgeProvider {
                 let mut payload =
                     build_ollama_payload_with_options(model, &req.messages, &req.tools, max_tokens);
                 apply_ollama_temperature(&mut payload, opts.temperature);
+                apply_ollama_response_format(&mut payload, opts.response_format.as_ref());
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let resp = send_request_with_retry(
                     self.client,
@@ -339,13 +342,14 @@ impl GatewayBackend for LocalBridgeProvider {
             }
             LocalBridgeProtocol::OpenAiCompatible => {
                 let headers = self.headers()?;
-                let mut payload = build_openai_payload(
+                let mut payload = build_openai_payload_with_options(
                     model,
                     &req.messages,
                     &req.tools,
                     max_tokens,
                     opts.temperature,
                     true,
+                    opts.response_format.as_ref(),
                 );
                 if !self.supports_stream_options
                     && let Some(obj) = payload.as_object_mut()
@@ -371,6 +375,7 @@ impl GatewayBackend for LocalBridgeProvider {
                     build_ollama_payload_with_options(model, &req.messages, &req.tools, max_tokens);
                 payload["stream"] = Value::Bool(true);
                 apply_ollama_temperature(&mut payload, opts.temperature);
+                apply_ollama_response_format(&mut payload, opts.response_format.as_ref());
                 let body_bytes = check_payload_size_bytes(&payload, MAX_REQUEST_PAYLOAD_BYTES)?;
                 let mut resp = send_request_with_retry(
                     self.client,
@@ -560,6 +565,13 @@ fn apply_ollama_temperature(payload: &mut Value, temperature: Option<f32>) {
     } else {
         payload["options"] = json!({ "temperature": temp });
     }
+}
+
+fn apply_ollama_response_format(payload: &mut Value, response_format: Option<&ResponseFormat>) {
+    let Some(format) = response_format else {
+        return;
+    };
+    payload["format"] = format.to_ollama_value();
 }
 
 #[derive(Debug, Deserialize)]
