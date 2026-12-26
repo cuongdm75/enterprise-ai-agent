@@ -3,6 +3,7 @@ pub mod installed_apps;
 pub mod research_providers;
 pub mod routing_proposals;
 pub mod secrets;
+pub mod security_pins;
 pub mod swarm_store;
 pub mod task_checkpoints;
 pub mod tool_embeddings;
@@ -16,6 +17,10 @@ pub use installed_apps::{
 pub use research_providers::ResearchProviderRecord;
 pub use routing_proposals::{
     FrictionSignalKind, NewRoutingProposal, RoutingProposal, RoutingProposalStatus,
+};
+pub use security_pins::{
+    McpSchemaPinRecord, McpSchemaPinStatus, NewMcpSchemaPin, NewSecurityAuditEvent,
+    SecurityAuditEvent,
 };
 pub use task_checkpoints::{ExecutionPlan, NewTaskCheckpoint, TaskCheckpoint};
 pub use tool_embeddings::{
@@ -619,6 +624,34 @@ impl Storage {
                 last_account_url TEXT,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mcp_schema_pins (
+                id TEXT PRIMARY KEY,
+                server_id TEXT NOT NULL,
+                action_name TEXT NOT NULL,
+                schema_hash TEXT NOT NULL,
+                description_preview TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'approved',
+                approved_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(server_id, action_name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_schema_pins_server ON mcp_schema_pins(server_id, status);
+
+            CREATE TABLE IF NOT EXISTS security_audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT,
+                event_kind TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'warn',
+                server_id TEXT,
+                action_name TEXT,
+                summary TEXT NOT NULL,
+                details_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_security_audit_events_created ON security_audit_events(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_security_audit_events_job ON security_audit_events(job_id, created_at DESC);
             "#,
         )?;
 

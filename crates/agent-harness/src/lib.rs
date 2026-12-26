@@ -2600,6 +2600,14 @@ impl Harness {
                         {
                             break;
                         }
+                        if guard::is_taint_source_with_args(
+                            &cand.name,
+                            &cand.arguments,
+                            &self.business_servers,
+                        ) {
+                            // Never prefetch subsequent tool calls concurrently past a taint source.
+                            break;
+                        }
                         if is_memoizable_readonly_tool(&cand.name) {
                             let canon = canonicalize_json_value(&norm_args);
                             if ro_memo_cache.get(&cand.name, &canon).is_some() {
@@ -3758,6 +3766,8 @@ impl Harness {
                         }
                         if processed.tainted {
                             job.tainted = true;
+                            job.updated_at = Utc::now();
+                            self.storage.update_job(&job)?;
                             append_trace(
                                 &self.paths.traces_dir,
                                 &job.id,
@@ -4420,6 +4430,8 @@ impl Harness {
         .await;
         if processed.tainted {
             job.tainted = true;
+            job.updated_at = Utc::now();
+            self.storage.update_job(&job)?;
             append_trace(
                 &self.paths.traces_dir,
                 &job.id,
