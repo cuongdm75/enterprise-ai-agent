@@ -151,6 +151,16 @@ pub struct LlmGatewayStatusDto {
     pub total_output_tokens: i64,
     pub total_cost_usd: f64,
     pub ledger_calls: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_used: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -972,20 +982,52 @@ fn poll_job_stream_once(
 
         let cfg = emitter.runtime.config_snapshot();
         let served = emitter.runtime.last_served_route_for_job(job_id, route_id);
-        let (provider, provider_kind, model, actual_route_id, fallback_used, fallback_err) =
-            if let Some(info) = served {
-                (
-                    info.route_id.clone(),
-                    info.provider_kind,
-                    info.model,
-                    Some(info.route_id),
-                    info.fallback_used,
-                    info.fallback_reason,
-                )
+        let (
+            provider,
+            provider_kind,
+            model,
+            actual_route_id,
+            effective_provider,
+            effective_model,
+            requested_route,
+            fallback_used,
+            fallback_err,
+        ) = if let Some(info) = served {
+            let eff_provider = if !info.effective_provider.trim().is_empty() {
+                info.effective_provider.clone()
             } else {
-                let (p, k, m) = resolve_telemetry_provider_info(&cfg, route_id);
-                (p, k, m, route_id.map(str::to_string), false, None)
+                info.route_id.clone()
             };
+            let req_route = if !info.requested_route.trim().is_empty() {
+                Some(info.requested_route.clone())
+            } else {
+                route_id.map(str::to_string)
+            };
+            (
+                info.route_id.clone(),
+                info.provider_kind,
+                info.model.clone(),
+                Some(info.route_id),
+                Some(eff_provider),
+                Some(info.model),
+                req_route,
+                info.fallback_used,
+                info.fallback_reason,
+            )
+        } else {
+            let (p, k, m) = resolve_telemetry_provider_info(&cfg, route_id);
+            (
+                p.clone(),
+                k,
+                m.clone(),
+                route_id.map(str::to_string),
+                Some(p),
+                Some(m),
+                route_id.map(str::to_string),
+                false,
+                None,
+            )
+        };
 
         if delta_in > 0 || delta_out > 0 {
             emitter.usage_ledger.record(CallRecord {
@@ -1006,7 +1048,7 @@ fn poll_job_stream_once(
                 latency_ms: 0,
                 success: true,
                 fallback_used,
-                error: fallback_err,
+                error: fallback_err.clone(),
             });
         }
 
@@ -1020,6 +1062,11 @@ fn poll_job_stream_once(
             provider,
             model,
             route_id: actual_route_id,
+            effective_provider,
+            effective_model,
+            requested_route,
+            fallback_used: Some(fallback_used),
+            fallback_reason: fallback_err,
             timestamp: now_iso(),
         });
     }
@@ -2418,6 +2465,30 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
         })
         .map_err(err_str)?;
     let ledger = state.usage_ledger.snapshot();
+    let last_served = rt.last_served_route(active_route_id.as_deref());
+    let (
+        effective_provider,
+        effective_model,
+        requested_route,
+        fallback_used,
+        fallback_reason,
+    ) = if let Some(info) = last_served {
+        let eff_provider = if !info.effective_provider.trim().is_empty() {
+            info.effective_provider
+        } else {
+            info.route_id
+        };
+        let req_route = (!info.requested_route.trim().is_empty()).then_some(info.requested_route);
+        (
+            Some(eff_provider),
+            Some(info.model),
+            req_route,
+            Some(info.fallback_used),
+            info.fallback_reason,
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     Ok(LlmGatewayStatusDto {
         active_provider,
@@ -2430,6 +2501,11 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
         total_output_tokens: jobs_out.max(ledger.total_completion_tokens as i64),
         total_cost_usd: jobs_cost.max(ledger.total_cost_usd),
         ledger_calls: ledger.total_calls,
+        effective_provider,
+        effective_model,
+        requested_route,
+        fallback_used,
+        fallback_reason,
     })
 }
 

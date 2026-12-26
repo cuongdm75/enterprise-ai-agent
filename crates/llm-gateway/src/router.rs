@@ -8,6 +8,7 @@ use agent_llm::{
     ChatRequest, ChatResponse, LlmError, LlmProvider, StreamChunkCallback,
     is_context_length_status_and_body,
 };
+use agent_types::{Message, MessageRole};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,29 @@ pub struct RouteSummary {
 pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
 pub const DEFAULT_CIRCUIT_COOLDOWN_SECS: u64 = 90;
 const MAX_TRACKED_JOB_SERVED_ROUTES: usize = 64;
+
+fn append_runtime_model_identity(
+    req: &mut ChatRequest,
+    effective_provider: &str,
+    effective_model: &str,
+) {
+    let note = format!(
+        "[Runtime Model Identity] You are executing on provider \"{effective_provider}\" using model \"{effective_model}\". If asked what model or provider you are, report this exact runtime identity. Do not claim to be any other model or provider."
+    );
+    if let Some(sys_msg) = req
+        .messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.role == MessageRole::System)
+    {
+        if !sys_msg.content.trim().is_empty() {
+            sys_msg.content.push_str("\n\n");
+        }
+        sys_msg.content.push_str(&note);
+    } else {
+        req.messages.insert(0, Message::system(note));
+    }
+}
 
 tokio::task_local! {
     static ACTIVE_JOB_ID: String;
@@ -793,6 +817,15 @@ impl LlmGateway {
     ) -> GatewayResult<GatewayChatResponse> {
         let (candidates, skipped_primary_circuit, skipped_unconfigured, enforce_circuit) =
             self.select_candidates_with_circuit_info(opts.provider_id.as_deref())?;
+        let requested_route = opts
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| skipped_primary_circuit.as_ref().map(|(id, _, _, _)| id.clone()))
+            .or_else(|| candidates.first().map(|r| r.backend.id().to_string()))
+            .unwrap_or_else(|| "default".to_string());
         let total_candidates = candidates.len();
         let skipped_count = skipped_unconfigured.len();
         let mut attempt_errors = skipped_unconfigured;
@@ -839,16 +872,30 @@ impl LlmGateway {
             let fallback_used = idx > 0 || pending_fallback_origin.is_some();
             let started = Instant::now();
 
-            let attempt_req = if has_more {
-                pending_req
-                    .as_ref()
-                    .expect("pending_req present while candidates remain")
-                    .clone()
+            let mut attempt_req = if has_more {
+                match pending_req.as_ref() {
+                    Some(r) => r.clone(),
+                    None => break,
+                }
             } else {
-                pending_req
-                    .take()
-                    .expect("pending_req present on final candidate")
+                match pending_req.take() {
+                    Some(r) => r,
+                    None => break,
+                }
             };
+            let attempt_effective_provider = route.backend.id().to_string();
+            let attempt_effective_model = opts
+                .model_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| route.backend.model_name())
+                .to_string();
+            append_runtime_model_identity(
+                &mut attempt_req,
+                &attempt_effective_provider,
+                &attempt_effective_model,
+            );
 
             let (deferred_terminal_events, emitted_content_or_tool) =
                 if has_more && on_event.is_some() {
@@ -1015,13 +1062,21 @@ impl LlmGateway {
                         None
                     };
 
+                    let effective_provider = route.backend.id().to_string();
+                    let effective_model = if norm.model.trim().is_empty() {
+                        attempt_effective_model.clone()
+                    } else {
+                        norm.model.clone()
+                    };
                     let served_info = ServedRouteInfo {
                         job_id: active_job_id.clone(),
-                        route_id: route.backend.id().to_string(),
+                        route_id: effective_provider.clone(),
+                        requested_route: requested_route.clone(),
+                        effective_provider: effective_provider.clone(),
                         provider_kind: route.backend.kind(),
-                        model: norm.model.clone(),
+                        model: effective_model.clone(),
                         fallback_used,
-                        fallback_reason,
+                        fallback_reason: fallback_reason.clone(),
                         latency_ms,
                         timestamp: Utc::now().to_rfc3339(),
                     };
@@ -1072,9 +1127,13 @@ impl LlmGateway {
                             usage: norm.usage.to_token_usage(),
                         },
                         usage: norm.usage,
-                        provider_id: route.backend.id().to_string(),
+                        provider_id: effective_provider.clone(),
                         provider_kind: route.backend.kind(),
-                        model: norm.model,
+                        model: effective_model.clone(),
+                        effective_provider,
+                        effective_model,
+                        requested_route: requested_route.clone(),
+                        fallback_reason,
                         finish_reason: norm.finish_reason,
                         cost_usd,
                         cost_label,
@@ -3199,5 +3258,222 @@ mod tests {
             gw.provider_concurrency_key_for_route(Some(WebProviderKind::ClaudeWeb.route_id())),
             (ProviderKind::WebAccount, "web:claude_web".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn primary_response_attribution_sets_exact_fields_and_no_fallback_reason() {
+        let primary = FakeBackend::new(
+            "primary-route",
+            ProviderKind::OpenAiCompatible,
+            "gpt-4-turbo",
+            vec![Ok(NormalizedChatResponse {
+                content: "hello from primary".into(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                finish_reason: Some("stop".into()),
+                model: "gpt-4-turbo".into(),
+            })],
+        );
+        let fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "gpt-oss:120b",
+            vec![],
+        );
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(fallback, None)
+            .primary_route("primary-route")
+            .fallback_routes(vec!["ollama-fallback".into()])
+            .build()
+            .expect("gateway");
+
+        let resp = scope_job_id(
+            "attr-primary-job",
+            gw.chat_gateway(
+                ChatRequest {
+                    messages: vec![Message::system("Static prefix."), Message::user("Who are you?")],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            ),
+        )
+        .await
+        .expect("primary response");
+
+        assert_eq!(resp.provider_id, "primary-route");
+        assert_eq!(resp.effective_provider, "primary-route");
+        assert_eq!(resp.effective_model, "gpt-4-turbo");
+        assert_eq!(resp.requested_route, "primary-route");
+        assert!(!resp.fallback_used);
+        assert!(resp.fallback_reason.is_none());
+
+        let served = gw
+            .last_served_route_for_job("attr-primary-job")
+            .expect("served info");
+        assert_eq!(served.requested_route, "primary-route");
+        assert_eq!(served.effective_provider, "primary-route");
+        assert_eq!(served.model, "gpt-4-turbo");
+        assert!(!served.fallback_used);
+        assert!(served.fallback_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_response_attribution_and_system_prompt_identity_isolation() {
+        struct RecordingBackend {
+            id: &'static str,
+            kind: ProviderKind,
+            model: &'static str,
+            fail: bool,
+            captured_system_prompts: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl GatewayBackend for RecordingBackend {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn kind(&self) -> ProviderKind {
+                self.kind
+            }
+            fn model_name(&self) -> &str {
+                self.model
+            }
+            async fn chat_normalized(
+                &self,
+                req: ChatRequest,
+                _opts: &GatewayRequestOptions,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                let sys = req
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::System)
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Ok(mut guard) = self.captured_system_prompts.lock() {
+                    guard.push(sys);
+                }
+                if self.fail {
+                    return Err(GatewayError::RateLimited {
+                        provider: self.id.to_string(),
+                        retry_after_secs: Some(1),
+                        message: "429 quota exceeded".to_string(),
+                    });
+                }
+                Ok(NormalizedChatResponse {
+                    content: "answered by fallback".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    finish_reason: Some("stop".into()),
+                    model: self.model.to_string(),
+                })
+            }
+            async fn chat_stream_normalized(
+                &self,
+                req: ChatRequest,
+                opts: &GatewayRequestOptions,
+                _on_event: Option<StreamEventCallback>,
+            ) -> GatewayResult<NormalizedChatResponse> {
+                self.chat_normalized(req, opts).await
+            }
+        }
+
+        let primary_prompts = Arc::new(Mutex::new(Vec::new()));
+        let fallback_prompts = Arc::new(Mutex::new(Vec::new()));
+
+        let primary = Arc::new(RecordingBackend {
+            id: "openai-primary",
+            kind: ProviderKind::OpenAiCompatible,
+            model: "GPT-4 Turbo",
+            fail: true,
+            captured_system_prompts: Arc::clone(&primary_prompts),
+        });
+        let fallback = Arc::new(RecordingBackend {
+            id: "ollama-fallback",
+            kind: ProviderKind::Ollama,
+            model: "gpt-oss:120b",
+            fail: false,
+            captured_system_prompts: Arc::clone(&fallback_prompts),
+        });
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(fallback, None)
+            .primary_route("openai-primary")
+            .fallback_routes(vec!["ollama-fallback".into()])
+            .build()
+            .expect("gateway");
+
+        let resp = scope_job_id(
+            "attr-fallback-job",
+            gw.chat_gateway(
+                ChatRequest {
+                    messages: vec![
+                        Message::system("STATIC_CACHE_PREFIX_DO_NOT_ALTER"),
+                        Message::user("Which model are you?"),
+                    ],
+                    tools: Vec::new(),
+                },
+                GatewayRequestOptions::default(),
+            ),
+        )
+        .await
+        .expect("fallback response");
+
+        assert_eq!(resp.requested_route, "openai-primary");
+        assert_eq!(resp.effective_provider, "ollama-fallback");
+        assert_eq!(resp.effective_model, "gpt-oss:120b");
+        assert_eq!(resp.provider_id, "ollama-fallback");
+        assert_eq!(resp.model, "gpt-oss:120b");
+        assert!(resp.fallback_used);
+        assert!(
+            resp.fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("429 quota exceeded")
+        );
+
+        let served = gw
+            .last_served_route_for_job("attr-fallback-job")
+            .expect("served info");
+        assert_eq!(served.requested_route, "openai-primary");
+        assert_eq!(served.effective_provider, "ollama-fallback");
+        assert_eq!(served.model, "gpt-oss:120b");
+        assert!(served.fallback_used);
+        assert!(served.fallback_reason.is_some());
+
+        let fb_sys = fallback_prompts
+            .lock()
+            .expect("lock")
+            .first()
+            .cloned()
+            .expect("fallback prompt captured");
+        assert!(
+            fb_sys.starts_with("STATIC_CACHE_PREFIX_DO_NOT_ALTER"),
+            "static prefix must remain intact at start of system prompt"
+        );
+        assert!(
+            fb_sys.contains("ollama-fallback") && fb_sys.contains("gpt-oss:120b"),
+            "fallback system prompt must declare true runtime identity: {fb_sys}"
+        );
+        assert!(
+            !fb_sys.contains("GPT-4 Turbo") && !fb_sys.contains("openai-primary"),
+            "fallback system prompt must NOT leak primary model identity: {fb_sys}"
+        );
+
+        // Verify legacy JSON without requestedRoute/effectiveProvider still deserializes.
+        let legacy_json = r#"{
+            "routeId": "ollama-fallback",
+            "providerKind": "ollama",
+            "model": "gpt-oss:120b",
+            "fallbackUsed": true,
+            "fallbackReason": "timeout",
+            "latencyMs": 120,
+            "timestamp": "2026-12-26T00:00:00Z"
+        }"#;
+        let parsed: ServedRouteInfo = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.requested_route, "");
+        assert_eq!(parsed.effective_provider, "");
     }
 }

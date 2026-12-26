@@ -743,6 +743,10 @@ export interface ChatLogEntry {
   is_error: boolean;
   latency_ms: number;
   created_at: string;
+  effective_provider?: string | null;
+  effective_model?: string | null;
+  requested_route?: string | null;
+  fallback_reason?: string | null;
 }
 
 export type AgentStreamEvent =
@@ -790,6 +794,11 @@ export type AgentStreamEvent =
       provider: string;
       model: string;
       routeId?: string | null;
+      effectiveProvider?: string | null;
+      effectiveModel?: string | null;
+      requestedRoute?: string | null;
+      fallbackUsed?: boolean | null;
+      fallbackReason?: string | null;
       timestamp: string;
     }
   | {
@@ -1010,6 +1019,11 @@ export interface LlmGatewayStatusDto {
   totalOutputTokens: number;
   totalCostUsd: number;
   ledgerCalls: number;
+  effectiveProvider?: string | null;
+  effectiveModel?: string | null;
+  requestedRoute?: string | null;
+  fallbackUsed?: boolean | null;
+  fallbackReason?: string | null;
 }
 
 // ---- Session 9: One-Click Self-Tuning Routing Proposals ----

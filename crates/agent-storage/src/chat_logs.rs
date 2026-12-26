@@ -9,7 +9,30 @@ const CHAT_SESSION_COLS: &str =
     "id, job_id, workspace_id, title, model_route, status, created_at, updated_at";
 
 const CHAT_LOG_COLS: &str = "id, session_id, turn_no, role, content, tool_name, \
-    tool_args_json, tool_result_summary, is_error, latency_ms, created_at";
+    tool_args_json, tool_result_summary, is_error, latency_ms, created_at, \
+    effective_provider, effective_model, requested_route, fallback_reason";
+
+/// Runtime model attribution captured when an LLM executes a turn or step.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAttribution {
+    #[serde(default)]
+    pub effective_provider: Option<String>,
+    #[serde(default)]
+    pub effective_model: Option<String>,
+    #[serde(default)]
+    pub requested_route: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+impl ModelAttribution {
+    pub fn has_any(&self) -> bool {
+        self.effective_provider.is_some()
+            || self.effective_model.is_some()
+            || self.requested_route.is_some()
+            || self.fallback_reason.is_some()
+    }
+}
 
 /// Persisted chat session metadata in `chat_sessions`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,6 +108,14 @@ pub struct ChatLogEntry {
     pub is_error: bool,
     pub latency_ms: i64,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub effective_provider: Option<String>,
+    #[serde(default)]
+    pub effective_model: Option<String>,
+    #[serde(default)]
+    pub requested_route: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 /// Input payload for appending a new record to `chat_logs`.
@@ -99,6 +130,14 @@ pub struct NewChatLogEntry {
     pub tool_result_summary: Option<String>,
     pub is_error: bool,
     pub latency_ms: i64,
+    #[serde(default)]
+    pub effective_provider: Option<String>,
+    #[serde(default)]
+    pub effective_model: Option<String>,
+    #[serde(default)]
+    pub requested_route: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 impl NewChatLogEntry {
@@ -119,6 +158,10 @@ impl NewChatLogEntry {
             tool_result_summary: None,
             is_error: false,
             latency_ms: 0,
+            effective_provider: None,
+            effective_model: None,
+            requested_route: None,
+            fallback_reason: None,
         }
     }
 
@@ -140,7 +183,19 @@ impl NewChatLogEntry {
             tool_result_summary: None,
             is_error: false,
             latency_ms: 0,
+            effective_provider: None,
+            effective_model: None,
+            requested_route: None,
+            fallback_reason: None,
         }
+    }
+
+    pub fn with_model_attribution(mut self, attribution: ModelAttribution) -> Self {
+        self.effective_provider = attribution.effective_provider;
+        self.effective_model = attribution.effective_model;
+        self.requested_route = attribution.requested_route;
+        self.fallback_reason = attribution.fallback_reason;
+        self
     }
 
     pub fn with_tool_args_json(mut self, args_json: impl Into<String>) -> Self {
@@ -356,8 +411,9 @@ impl Storage {
             r#"
             INSERT INTO chat_logs (
                 session_id, turn_no, role, content, tool_name,
-                tool_args_json, tool_result_summary, is_error, latency_ms, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                tool_args_json, tool_result_summary, is_error, latency_ms, created_at,
+                effective_provider, effective_model, requested_route, fallback_reason
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             "#,
             params![
                 entry.session_id,
@@ -370,6 +426,10 @@ impl Storage {
                 if entry.is_error { 1 } else { 0 },
                 entry.latency_ms,
                 created_str,
+                entry.effective_provider,
+                entry.effective_model,
+                entry.requested_route,
+                entry.fallback_reason,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -386,6 +446,10 @@ impl Storage {
             is_error: entry.is_error,
             latency_ms: entry.latency_ms,
             created_at,
+            effective_provider: entry.effective_provider.clone(),
+            effective_model: entry.effective_model.clone(),
+            requested_route: entry.requested_route.clone(),
+            fallback_reason: entry.fallback_reason.clone(),
         })
     }
 
@@ -419,6 +483,39 @@ impl Storage {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Backfills missing runtime model attribution on assistant rows in `chat_logs`
+    /// for `session_id` and returns the number of updated rows.
+    pub fn backfill_chat_logs_attribution(
+        &self,
+        session_id: &str,
+        attribution: &ModelAttribution,
+    ) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            r#"
+            UPDATE chat_logs
+            SET effective_provider = ?2,
+                effective_model = ?3,
+                requested_route = ?4,
+                fallback_reason = ?5
+            WHERE session_id = ?1
+              AND role = 'assistant'
+              AND effective_provider IS NULL
+              AND effective_model IS NULL
+              AND requested_route IS NULL
+              AND fallback_reason IS NULL
+            "#,
+            params![
+                session_id,
+                attribution.effective_provider,
+                attribution.effective_model,
+                attribution.requested_route,
+                attribution.fallback_reason,
+            ],
+        )?;
+        Ok(affected)
     }
 
     /// Deletes all `chat_logs` entries for `session_id` and returns the number of deleted rows.
@@ -689,6 +786,10 @@ fn row_to_chat_log(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatLogEntry> {
         is_error: is_error_int != 0,
         latency_ms: r.get(9)?,
         created_at: parse_dt(&created_str),
+        effective_provider: r.get(11)?,
+        effective_model: r.get(12)?,
+        requested_route: r.get(13)?,
+        fallback_reason: r.get(14)?,
     })
 }
 

@@ -459,7 +459,15 @@ async fn anthropic_headers_tool_use_and_sse_streaming() {
         Some("trace-42")
     );
     let body0: Value = serde_json::from_str(&reqs[0].body).unwrap();
-    assert_eq!(body0["system"][0]["text"], "System prompt");
+    let sys_text = body0["system"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        sys_text.starts_with("System prompt"),
+        "static system prompt prefix must be preserved: {sys_text}"
+    );
+    assert!(
+        sys_text.contains("ant") && sys_text.contains("claude-sonnet-4"),
+        "runtime model identity must be appended: {sys_text}"
+    );
     assert_eq!(body0["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body0["max_tokens"], 16_384);
 }
