@@ -64,7 +64,7 @@
           "type": "boolean"
         },
         "style": {
-          "description": "Table style name (default GridTable1Light)",
+          "description": "Table style name (GridTable1Light if present, otherwise the standard insert-table style)",
           "type": "string"
         },
         "values": {
@@ -1533,7 +1533,7 @@
   {
     "server_id": "deck",
     "name": "open_presentation",
-    "description": "Open a .deckcraft or .pptx file by path.",
+    "description": "Open a .deckcraft or .pptx file by path. A file that is already open is shown with its unsaved edits (alreadyOpen: true).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -1554,8 +1554,22 @@
   },
   {
     "server_id": "deck",
+    "name": "list_presentations",
+    "description": "List the open presentations: index, title, path (null when the document has no file), dirty, active.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "deck",
     "name": "save_presentation",
-    "description": "Save the active presentation (.deckcraft or .pptx by extension).",
+    "description": "Save the active editable presentation (.deckcraft, .pptx, .potx or .ppsx by extension). Use export for PDF, outlines and other copies.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -1574,7 +1588,7 @@
   {
     "server_id": "deck",
     "name": "export",
-    "description": "Export slides: png/jpeg (one slide, or all with all:true), pptx, deckcraft, outline text, pdf (slides, notes pages or handouts), or an animated gif of the deck (one frame per slide).",
+    "description": "Export slides: png/jpeg (one slide, or all with all:true), pptx, deckcraft, outline text (outline, or txt with CRLF), pdf (slides, notes pages or handouts), or an animated gif of the deck (one frame per slide).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -1594,6 +1608,7 @@
             "pptx",
             "deckcraft",
             "outline",
+            "txt",
             "rtf",
             "pdf",
             "gif"
@@ -1644,15 +1659,7 @@
           "type": "string"
         },
         "perPage": {
-          "description": "PDF handouts: slides per page (default 6)",
-          "enum": [
-            1,
-            2,
-            3,
-            4,
-            6,
-            9
-          ],
+          "description": "PDF handouts: slides per page (1, 2, 3, 4, 6 or 9; default 6)",
           "type": "integer"
         },
         "scale": {
@@ -2312,7 +2319,7 @@
   {
     "server_id": "deck",
     "name": "screenshot",
-    "description": "Screenshot of the whole DeckCraft window (UI included). Desktop app only (`deckcraft-cli mcp --connect PORT`).",
+    "description": "Screenshot of the whole DeckCraft window (UI included). Needs the open DeckCraft window (AI agents on in ArtCraft Launcher › Settings › AI agents).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {},
@@ -2326,7 +2333,7 @@
   {
     "server_id": "deck",
     "name": "call_app",
-    "description": "Call any control-channel method (ui.click, ui.set, ui.dialog.*, ui.inspect…). Desktop app only (`deckcraft-cli mcp --connect PORT`).",
+    "description": "Call any control-channel method (ui.click, ui.set, ui.dialog.*, ui.inspect…). Needs the open DeckCraft window (AI agents on in ArtCraft Launcher › Settings › AI agents).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -2345,6 +2352,20 @@
     },
     "annotations": {
       "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "deck",
+    "name": "agent_folders",
+    "description": "Where this app opens and saves files for agents. Put files the app should open in read_folder (or a folder below it) and find what it saves in write_folder. Both are usually the app's agent folder in Documents/ArtCraft/Agents; the person may have set others. null means the app has no such folder now.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
       "openWorldHint": false
     }
   },
@@ -3786,7 +3807,7 @@
   {
     "server_id": "cad",
     "name": "query_entities",
-    "description": "Entities filtered by type (Line, Circle, Polyline…), layer, current selection (selected:true; active space only) and/or a window [[x0,y0],[x1,y1]] (objects whose geometry is inside or crosses it; crossing:false = entirely inside). Returns count (all matches), returned (this page) and entities; page with offset and limit (default 500).",
+    "description": "Entities filtered by type (Line, Circle, Polyline…), layer, current selection (selected:true; active space only) and/or a window [[x0,y0],[x1,y1]] (objects whose geometry is inside or crosses it; crossing:false = entirely inside). xdata:true adds each entity's extended data {APP: [[code, value], …]}; an application name (or a list of names) keeps only the entities carrying that application's data and shows it. Returns count (all matches), returned (this page) and entities; page with offset and limit (default 500).",
     "input_schema": {
       "properties": {
         "crossing": {
@@ -3821,6 +3842,16 @@
           "maxItems": 2,
           "minItems": 2,
           "type": "array"
+        },
+        "xdata": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "boolean",
+            "string",
+            "array"
+          ]
         }
       },
       "type": "object"
@@ -4022,7 +4053,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "params": {
           "description": "Command parameters (see list_commands)",
@@ -4079,7 +4110,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "label": {
           "description": "Undo history label (default \"Batch\")",
@@ -4131,7 +4162,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "fields": {
           "description": "Exact, case-sensitive top-level node keys to include at every level, pages too (e.g. name, type, x, fills, characters, pluginData). Omit for all properties; [] keeps only ids and structure. id, children, childCount and the transport's truncated marker are always kept. Selecting visible emits an explicit boolean for every node. Unknown keys are an error.",
@@ -4165,6 +4196,8 @@
               "devNote",
               "devResources",
               "devStatus",
+              "docsUrl",
+              "dynamicStroke",
               "effects",
               "endCap",
               "exports",
@@ -4179,6 +4212,7 @@
               "fontVariations",
               "gridCell",
               "grids",
+              "guid",
               "hangingList",
               "hangingPunctuation",
               "height",
@@ -4200,6 +4234,7 @@
               "locked",
               "mainComponent",
               "mainComponentName",
+              "markdown",
               "maskType",
               "maxHeight",
               "maxLines",
@@ -4217,9 +4252,11 @@
               "pluginData",
               "pointCount",
               "propertyReferences",
+              "repeat",
               "rotation",
               "sectionContentsHidden",
               "segments",
+              "showMask",
               "sizing",
               "slot",
               "startCap",
@@ -4358,8 +4395,8 @@
   },
   {
     "server_id": "fig",
-    "name": "set_properties",
-    "description": "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font, and `warnings` says so and where to get it. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node.",
+    "name": "mermaid_to_board",
+    "description": "Turn a Mermaid flowchart into editable board objects on the open board: each node becomes a shape with its text (rectangle, rounded, stadium, circle, diamond, hexagon, database, subroutine, parallelograms, trapezoids) and each link a connector joining them, with its label, arrowheads and dotted or thick line, laid out along the diagram's direction (TD, TB, BT, LR, RL). The connectors follow the shapes when they move; it is one undo step and comes back selected, with `nodes` mapping each diagram id to its layer. Other diagram kinds, subgraphs, classes and styles are refused with the reason, and nothing is placed. Boards only (file.newBoard makes one).",
     "input_schema": {
       "properties": {
         "document": {
@@ -4371,7 +4408,48 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+        },
+        "source": {
+          "description": "The diagram's Mermaid text, starting with `flowchart` or `graph` and its direction",
+          "type": "string"
+        },
+        "x": {
+          "description": "Its left edge on the page (default centred in the view)",
+          "type": "number"
+        },
+        "y": {
+          "description": "Its top edge on the page (default centred in the view)",
+          "type": "number"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "fig",
+    "name": "set_properties",
+    "description": "Set properties on one or more layers as one undo step (engine `node.set`). Keys: name, visible, locked, opacity (0-1), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page), fill (colour) / fills (array of paints: \"#hex\" or {\"type\":\"solid\",\"color\":\"#hex\"} or {\"type\":\"linearGradient\",\"stops\":[\"#hex\",\"#hex\"]} or stops [{\"position\":0..1,\"color\":\"#hex\"}], optional from/to handles in the unit box; radialGradient too), stroke / strokes, strokeWeight, strokeAlign (inside|center|outside), cornerRadius (n or [tl,tr,br,bl]), effects (array, e.g. {\"type\":\"dropShadow\",\"color\":\"#00000040\",\"offset\":[0,4],\"radius\":8}), clip, layout (null|horizontal|vertical|grid), gap, padding (n or [t,r,b,l]), mainAlign (min|center|max|spaceBetween|spaceAround|spaceEvenly), crossAlign, wrap, contentAlign (auto|spaceBetween: wrapped lines), sizingH / sizingV (fixed|hug|fill), constraints {horizontal, vertical}, characters, fontFamily, fontStyle, fontSize, lineHeight, letterSpacing, textAlign, textAutoResize. Auto layout keys (gap, padding, mainAlign, crossAlign, wrap, …) apply to frames, components and instances only: other layers among the ids are skipped and named in `warnings`, and with none that can take them the call is an error. A fontFamily that isn't installed draws in a fallback font in the face nearest its fontStyle, and `warnings` says so, where to get it, and which face draws when the fallback lacks that weight or slant. A fontStyle draws in the family's nearest face; `warnings` says when that face has another weight or slant than the name asks for. Run list_commands with filter \"node.set\" for the full list. Unknown keys are an error. Returns the updated layers (up to 20); `fields` / `outline` shrink them as they do for get_node.",
+    "input_schema": {
+      "properties": {
+        "document": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "fields": {
           "description": "Exact, case-sensitive top-level node keys to include at every level, pages too (e.g. name, type, x, fills, characters, pluginData). Omit for all properties; [] keeps only ids and structure. id, children, childCount and the transport's truncated marker are always kept. Selecting visible emits an explicit boolean for every node. Unknown keys are an error.",
@@ -4405,6 +4483,8 @@
               "devNote",
               "devResources",
               "devStatus",
+              "docsUrl",
+              "dynamicStroke",
               "effects",
               "endCap",
               "exports",
@@ -4419,6 +4499,7 @@
               "fontVariations",
               "gridCell",
               "grids",
+              "guid",
               "hangingList",
               "hangingPunctuation",
               "height",
@@ -4440,6 +4521,7 @@
               "locked",
               "mainComponent",
               "mainComponentName",
+              "markdown",
               "maskType",
               "maxHeight",
               "maxLines",
@@ -4457,9 +4539,11 @@
               "pluginData",
               "pointCount",
               "propertyReferences",
+              "repeat",
               "rotation",
               "sectionContentsHidden",
               "segments",
+              "showMask",
               "sizing",
               "slot",
               "startCap",
@@ -4558,7 +4642,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "fields": {
           "description": "Exact, case-sensitive top-level node keys to include at every level, pages too (e.g. name, type, x, fills, characters, pluginData). Omit for all properties; [] keeps only ids and structure. id, children, childCount and the transport's truncated marker are always kept. Selecting visible emits an explicit boolean for every node. Unknown keys are an error.",
@@ -4592,6 +4676,8 @@
               "devNote",
               "devResources",
               "devStatus",
+              "docsUrl",
+              "dynamicStroke",
               "effects",
               "endCap",
               "exports",
@@ -4606,6 +4692,7 @@
               "fontVariations",
               "gridCell",
               "grids",
+              "guid",
               "hangingList",
               "hangingPunctuation",
               "height",
@@ -4627,6 +4714,7 @@
               "locked",
               "mainComponent",
               "mainComponentName",
+              "markdown",
               "maskType",
               "maxHeight",
               "maxLines",
@@ -4644,9 +4732,11 @@
               "pluginData",
               "pointCount",
               "propertyReferences",
+              "repeat",
               "rotation",
               "sectionContentsHidden",
               "segments",
+              "showMask",
               "sizing",
               "slot",
               "startCap",
@@ -4725,7 +4815,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "fields": {
           "description": "Exact, case-sensitive top-level node keys to include at every level, pages too (e.g. name, type, x, fills, characters, pluginData). Omit for all properties; [] keeps only ids and structure. id, children, childCount and the transport's truncated marker are always kept. Selecting visible emits an explicit boolean for every node. Unknown keys are an error.",
@@ -4759,6 +4849,8 @@
               "devNote",
               "devResources",
               "devStatus",
+              "docsUrl",
+              "dynamicStroke",
               "effects",
               "endCap",
               "exports",
@@ -4773,6 +4865,7 @@
               "fontVariations",
               "gridCell",
               "grids",
+              "guid",
               "hangingList",
               "hangingPunctuation",
               "height",
@@ -4794,6 +4887,7 @@
               "locked",
               "mainComponent",
               "mainComponentName",
+              "markdown",
               "maskType",
               "maxHeight",
               "maxLines",
@@ -4811,9 +4905,11 @@
               "pluginData",
               "pointCount",
               "propertyReferences",
+              "repeat",
               "rotation",
               "sectionContentsHidden",
               "segments",
+              "showMask",
               "sizing",
               "slot",
               "startCap",
@@ -4893,6 +4989,43 @@
   },
   {
     "server_id": "fig",
+    "name": "design_documents",
+    "description": "The file's design-language documents: its Markdown document layers, where the team writes the rules for this design (voice, spacing, which component to use when). Each comes back with its id, name, page and Markdown source whole; the guideline documents of the libraries the file uses follow, each with the name of its `library` instead of an id and page; `unavailable` names a library whose guidelines couldn't be read, and why. Follow them when designing in this file. `id` reads one document of the file.",
+    "input_schema": {
+      "properties": {
+        "document": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "A document layer (default every document in the file)"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "fig",
     "name": "design_context",
     "description": "Everything needed to build a design, in one read: the selection (or `ids`, or `scope`) as a tree where each layer separates `explicit` values the designer set, `derived` ones layout worked out and `unsupported` ones CSS can't say directly, plus the variables, styles, components, fonts and assets it uses and what the design leaves `missing`. Implement connected instances with their `code`, never by rebuilding their layers. Large trees come back with `truncated`: ask again for the parts you need.",
     "input_schema": {
@@ -4911,7 +5044,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "ids": {
           "description": "Layers (default the selection)",
@@ -4974,7 +5107,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "dryRun": {
           "description": "List the files without writing them",
@@ -5022,7 +5155,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "id": {
           "anyOf": [
@@ -5070,7 +5203,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "ids": {
           "description": "Layers: the components they are, use or hold (default every component in the file)",
@@ -5126,7 +5259,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "path": {
           "description": "The file (default figcraft.connect.json where this server runs)",
@@ -5159,7 +5292,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "ids": {
           "description": "Layer ids to select",
@@ -5190,7 +5323,7 @@
   {
     "server_id": "fig",
     "name": "export",
-    "description": "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file) (PDF: with `bleed`, `cropMarks`, `bleedMarks` and `cmyk` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+    "description": "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file), or the page's Motion timeline as a `webm` video with its audio tracks mixed in (of the one layer in `ids`, else of the whole current page; desktop only) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
     "input_schema": {
       "properties": {
         "bleed": {
@@ -5234,7 +5367,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "format": {
           "description": "Format (default png, or from the path's extension)",
@@ -5245,7 +5378,8 @@
             "webp",
             "pdf",
             "xml",
-            "fig"
+            "fig",
+            "webm"
           ],
           "type": "string"
         },
@@ -5265,6 +5399,10 @@
         },
         "includeBoundingBox": {
           "description": "Export the layers' own boxes, cutting off shadows and outside strokes (default false)",
+          "type": "boolean"
+        },
+        "outputIntent": {
+          "description": "PDF: CMYK colour (turns `cmyk` on) with the profile of its conversion as the file's output intent, so viewers and print software know which colours the CMYK stands for",
           "type": "boolean"
         },
         "path": {
@@ -5330,7 +5468,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "ids": {
           "description": "Layers to render (default: the whole current page)",
@@ -5419,7 +5557,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         },
         "path": {
           "description": "Output .figcraft path, or a .fig path for an experimental export copy",
@@ -5449,7 +5587,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         }
       },
       "type": "object"
@@ -5475,7 +5613,7 @@
               "type": "string"
             }
           ],
-          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
+          "description": "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front"
         }
       },
       "type": "object"
@@ -5527,6 +5665,10 @@
         },
         "shift": {
           "description": "Shift held",
+          "type": "boolean"
+        },
+        "space": {
+          "description": "Space held: moved layers keep their parent instead of going into the frame under the pointer",
           "type": "boolean"
         },
         "steps": {
@@ -8244,5 +8386,4338 @@
       "idempotentHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "server_id": "solid",
+    "name": "find_commands",
+    "description": "Search SolidCraft's commands (sketch, solid, surface, sheet metal, assembly joints, parameters, file, view…) by words. Returns the best matches, each {id, label, input, types, doc}: `input` is its parameters as a short signature (`name?` optional, `a|b` the choices, `T[]` a list), `types` spells out each named type once, and `doc` is the start of its parameter notes (`detail: true` for all of them). Run one with call_command or as a batch step.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "description": "Each match's full parameter notes (default false)",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "At most this many matches (default 5)",
+          "maximum": 25,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Words to look for in command ids, labels and notes, e.g. \"fillet\", \"sketch circle\", \"revolute joint\"",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "call_command",
+    "description": "Run any SolidCraft command by id (find_commands finds it) with JSON params, exactly as the toolbar does; never opens a dialog. The params are checked against the command's schema first: a mismatch is refused, naming the field, and nothing runs. Lengths are mm; numbers may be expressions (\"w / 2\", \"30 deg\"). Feature commands return the feature's id and the bodies it created, changed and removed; sketch commands return the ids they created, usable right away. A failure leaves the design unchanged.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_rollback": {
+          "description": "Roll back automatically and return corrective hints if the command leaves an open solid or failing feature (default true in Conjure mode, false otherwise)",
+          "type": "boolean"
+        },
+        "delta": {
+          "description": "Add `delta`: what the command did to the design, measured before and after. {bodies: {added: [{name, closed, volume_mm3, area_mm2, faces, edges, bbox}], removed: [names], changed: [{name, and of each figure that moved its new value and change: volume_mm3 and volume_change_mm3, area_mm2 and area_change_mm2, faces and faces_change, edges and edges_change, bbox, closed}]}, total: {bodies, volume_mm3, volume_change_mm3}, valid, problems: [a body that no longer encloses a volume or can no longer be measured, a feature that fails now and did not before], warnings: [the command's warning, note or notice and the measure's notes on the bodies it touched]}. A command that keeps no undo step (a read, a view change) gets none. Costs one measure and one timeline read before and after; bodies the command did not touch keep their measure, so on a design measured at the step before only new geometry is measured (default false)",
+          "type": "boolean"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate` (refused once that tab is closed))"
+        },
+        "id": {
+          "description": "Command id, e.g. \"solid.box\"",
+          "type": "string"
+        },
+        "params": {
+          "description": "The command's parameters",
+          "type": "object"
+        },
+        "screenshot": {
+          "description": "Attach an isometric model screenshot after a geometry mutation (default true in Conjure mode unless --conjure-text-only, false otherwise)",
+          "type": "boolean"
+        },
+        "wait_s": {
+          "description": "Only with render.status: wait up to this many seconds (at most 300) for the render to end (the job's phase completed, cancelled or failed; with no job, an empty queue) before replying, instead of asking again and again; not in a batch step",
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "batch",
+    "description": "Run commands in order, stopping at the first error. Each step is {command, params}: an engine command id (as list_commands lists them). A step may also name one of these tools with that tool's arguments as params, and runs the engine command it stands for: set_parameter (parameters.change; `value` or `expression`), list_commands (engine.commands, narrowed by its arguments), describe_command (engine.describe), execute ({command, params}), measure (inspect.measure), compare_picture (inspect.compare_picture, numbers only: no overlay PNG), inspect_design (document.inspect), undo, redo, export, save, open, new_design, crash_reports; screenshot, body_topology, batch and pending can't be steps. Before the first step runs, every step's params are checked against its command's schema as call_command checks them: a mismatch refuses the batch, naming the step and the field (a server run with --param-check warn runs such steps and adds param_warnings instead). On an error the steps already run are undone (unless rollback: false). Connected to the desktop, rollback batches refuse known commands that open or switch design tabs. If the steps must run one at a time, this server must recognize every command in a rollback batch. The reply names the failing step (index from 0), its error, every result before it, whether the design really went back (rolled_back), the steps whose changes are in the design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing that did not fail before the batch (a parameter change can) make an error that names it first (failing); the design stays as built (a dry run is still rolled back). The usual way to build a part: sketch, draw, dimension, finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON file and passed as `path` instead of `commands`. Give `expect` {volume_mm3, tol, bodies, bbox} with the numbers you computed beforehand: after the last step the design is measured and compared, so no separate measure call is needed; a mismatch is flagged as an error naming it, and the design is kept as built (unless `dry_run: true`). With `dry_run: true`, every step runs normally (so measure and inspect steps see the edits, and `expect` checks the simulated result) and then all document, model and undo/redo history changes are unconditionally rolled back (`dry_run: true`, `rolled_back: true`); commands with disk or external side effects (such as `save` and `export`), application layout steps and `rollback: false` are refused before anything runs.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_rollback": {
+          "description": "In Conjure mode, roll back the batch automatically if it leaves newly failing features or an open solid (default true in Conjure mode, false otherwise)",
+          "type": "boolean"
+        },
+        "coalesce_parameters": {
+          "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)",
+          "type": "boolean"
+        },
+        "commands": {
+          "description": "Steps: [{\"command\": id, \"params\": {...}}, ...]",
+          "items": {
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "params": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "delta": {
+          "description": "Add `delta` to the result of every step that keeps an undo step: what that step did, as `execute`'s `delta` gives it, measured against the step before (step N's after is step N+1's before, so each step costs one read of the design). A step that opens or switches to another design gets none. A run of parameter edits that `coalesce_parameters` sets together gets one delta, on its last step. Bridged, the steps then go one by one, not as one request; a batch with application layout steps and a rollback runs as one request and gets no per-step delta (`delta_note` says so) (default false)",
+          "type": "boolean"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate` (refused once that tab is closed))"
+        },
+        "dry_run": {
+          "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)",
+          "type": "boolean"
+        },
+        "expect": {
+          "additionalProperties": false,
+          "description": "Check the design after the call against the numbers you computed: {volume_mm3?, tol? (relative, default 0.002), bodies?, bbox?: {min: [x,y,z], max: [x,y,z]} (each coordinate within 0.05 mm)}. The reply gains `expectation`: {ok, measured: {volume_mm3, bodies, bbox}, expected, mismatch: [\"volume: measured X, expected Y (+Z %)\", ...]}. A mismatch is a tool error that names it first; the design is kept as built, so inspect it and fix it or carry on",
+          "properties": {
+            "bbox": {
+              "additionalProperties": false,
+              "description": "Bounding box of all bodies together, mm, each coordinate within 0.05 mm",
+              "properties": {
+                "max": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "min": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "min",
+                "max"
+              ],
+              "type": "object"
+            },
+            "bodies": {
+              "description": "Number of bodies",
+              "type": "integer"
+            },
+            "tol": {
+              "description": "Relative tolerance on the volume (default 0.002)",
+              "type": "number"
+            },
+            "volume_mm3": {
+              "description": "Total volume of the closed bodies, mm³",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "path": {
+          "description": "Instead of `commands`: a JSON file holding the steps, an array or {\"commands\": [...]} (as `solidcraft-cli run` takes and `solidcraft-cli script` writes), read by this server within the folders the agent may use; the steps run as if they had been sent here",
+          "type": "string"
+        },
+        "profile": {
+          "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)",
+          "type": "boolean"
+        },
+        "report": {
+          "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)",
+          "type": "boolean"
+        },
+        "rollback": {
+          "description": "Undo completed steps when one fails (default true)",
+          "type": "boolean"
+        },
+        "screenshot": {
+          "description": "Attach an isometric model screenshot after the batch (default true in Conjure mode unless --conjure-text-only, false otherwise)",
+          "type": "boolean"
+        },
+        "timings": {
+          "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took",
+          "type": "boolean"
+        },
+        "verbose": {
+          "description": "false: a compact reply. Feature steps leave out the full body list (created_bodies, changed_bodies and removed_bodies stay), sketch steps the ids they repeat outside `created`, and `created.points` becomes `created.point_count` when there are more points than the new curves have ends; a `created` list of more than 20 ids is left out and counted instead (`curve_count` and the like); `sketch.inspect` lists every id. An export's repeated mesh warnings become one line per kind with their count and the worst, and `warning_count` then gives how many lines there were (it is absent when no two warnings were of one kind: use the length of `warnings`). `timeline.export_script` with a `path` leaves the script out when the reply has `bytes` (the file's size); a reply without `bytes`, from an older app, keeps the script (default true)",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "run_script",
+    "description": "Run one TypeScript program inside SolidCraft that builds or edits the model with many commands, its own maths, loops and checks, in one call. Commands are functions taking one object: `solid.box({length: 100, width: 60, height: 8})`; a failure throws (`e.error.message`). Checked steps: `solid.extrude({...}, {expect: {bodies: 1, volume_mm3: 48000}})`, `expect({...})` anywhere, `check(ok, \"what\")`. The run stops at the first wrong step (uncaught error, failed expectation, a step that leaves a feature failing), names its line in `error` and `failed_step`, and rolls the design back. The reply lists each step's line and delta, `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. Guide and examples: skill_reference {skill: \"solidcraft-modeling\", file: \"code-mode.md\"}; typed signatures: engine.script_types.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_invalid": {
+          "description": "Carry on past a step that leaves the design invalid (default false)",
+          "type": "boolean"
+        },
+        "deltas": {
+          "description": "A delta per step (default true)",
+          "type": "boolean"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate` (refused once that tab is closed))"
+        },
+        "dry_run": {
+          "description": "Measure every step, then put the design back; no files written (default false)",
+          "type": "boolean"
+        },
+        "report": {
+          "description": "Add batch's `report` of what changed (default false)",
+          "type": "boolean"
+        },
+        "rollback": {
+          "description": "Go back to the start when the script fails (default true)",
+          "type": "boolean"
+        },
+        "source": {
+          "description": "The TypeScript program",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "inspect_design",
+    "description": "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex counts), sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve status), assembly joints (what each origin is attached to: occurrence, the feature, face, edge or sketch curve its face names refer to, whether it resolves and why not; `execute` `joint.inspect {joint}` gives one; with `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in `joint_summary`), the active sketch, selection and undo depth. On a large design keep the reply small with `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, `bodies: \"names\"` or false, and `limit`/`offset`.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "bodies": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "true (default): every body as `measure` says; \"names\": only the body names, nothing measured; false: no bodies"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate` (refused once that tab is closed))"
+        },
+        "joints": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Joint definitions as joint.inspect gives them, when the design has joints: true (every joint, the default), \"summary\" (every joint but the rigid joints holding an imported assembly's contents, which `joint_summary` counts per component) or false (none)"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "measure": {
+          "description": "Measure bodies (default true)",
+          "type": "boolean"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "sketches": {
+          "description": "Full sketch contents (default true; false = summary only)",
+          "type": "boolean"
+        },
+        "timeline": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "true (default): every feature with its state and timing; \"summary\": each feature as id, name and type, with error, warning, suppressed and rolled_back only when set; false: no timeline"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "measure",
+    "description": "Volume (mm³), surface area (mm²), centre of mass, bounding box and face/edge/vertex counts of one body or all bodies, with totals. With `items` (one or two selections, as `execute` takes them: faces, edges, vertices, sketch curves, profiles): one item's length, area or position, a circle's, arc's or cylinder's `diameter` and `radius` (with `circumference`, or an arc's `arc_length` and `angle_deg`), a slot's `slot` sizes; two items' `min` and `max` distance and, where one is round, `center_distance` (centre to centre, or from its axis). `summary: true` keeps one short object per body (name, volume_mm3, bbox, faces, closed) and the total volume: enough to check a stage against the numbers you computed, at a fraction of the size.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Body name (default: all bodies)",
+          "type": "string"
+        },
+        "count_only": {
+          "type": "boolean"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate` (refused once that tab is closed))"
+        },
+        "items": {
+          "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "mode": {
+          "description": "With within: include boxes that touch or overlap (intersects, default), or only boxes fully inside",
+          "enum": [
+            "intersects",
+            "inside"
+          ],
+          "type": "string"
+        },
+        "names_only": {
+          "description": "Only each body's name (assembly occurrences included) and its definition's, without measuring (default false)",
+          "type": "boolean"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "summary": {
+          "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)",
+          "type": "boolean"
+        },
+        "within": {
+          "additionalProperties": false,
+          "description": "Filter bodies by their world-coordinate bounding box (mm)",
+          "properties": {
+            "max": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "min": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "required": [
+            "min",
+            "max"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "body_topology",
+    "description": "The edges (index, midpoint, length, endpoints) and faces (index, name, area, centroid, plane normal, a `point` that lies on the face, and for a cylindrical face its `cylinder`: origin, axis, radius; `surface_type`: plane, cylinder, cone, sphere, torus, spline or other; for a cone, sphere or torus face its `cone` {apex, axis, half_angle_deg}, `sphere` {center, radius} or `torus` {center, axis, major, minor}) of a body. Use an edge midpoint as the [x,y,z] point that picks the edge for fillet and chamfer; a face's point or its name picks the face for the face commands. `faces: \"cylinders\"` lists only the cylindrical faces, as `cylinders`, with the halves the kernel splits one cylinder into merged: {radius, origin, axis, extent, names}, `extent` the [min, max] distance along `axis` from `origin` that the cylinder spans, and no edges. That is enough to check where every hole and boss is, at a fraction of the size.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Body name, e.g. \"Body1\"",
+          "type": "string"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with `document.activate` (refused once that tab is closed))"
+        },
+        "edges": {
+          "additionalProperties": false,
+          "description": "Edge length range in mm, inclusive; omit faces unless requested",
+          "minProperties": 1,
+          "properties": {
+            "max_length": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "min_length": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "face_normal": {
+          "description": "Only planar faces with this outward normal [x,y,z]; omit edges unless requested",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "faces": {
+          "description": "\"all\" (default): every edge and face. \"cylinders\": only the cylindrical faces, merged, with their extent along the axis, and no edges",
+          "enum": [
+            "all",
+            "cylinders"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "screenshot",
+    "description": "A picture of the SolidCraft design: renders it and returns the PNG in the reply as an image, to look at or show the user. Call it with no arguments whenever an image, render, preview or screenshot of the part is wanted; it needs no window. Headless: the whole model fitted to a 960 x 600 picture from the iso view, drawn on a GPU with the viewport's pipelines (a software GPU driver where there is no GPU), or by the CPU rasterizer, without analysis colours, where no GPU driver can draw it or SOLIDCRAFT_GPU=cpu. Connected to the app: a screenshot of the window (source \"window\", the default) or a render of the model with the app's camera (source \"model\"). Both show an active section (inspect.section) with its cut face capped. A model render's reply names what drew it in `renderer` (`gpu`, `gpu-software` or `cpu`, with a `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), `camera` to any camera (as view.apply). `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. A model render shows the bodies the design shows, as browser.visibility and browser.opacity set them; `isolate`, `hide` and `opacity` change that for this one picture only (the design, what it shows and its undo history stay as they are): to look at parts inside others, hide the outer bodies or fade them with `opacity`. A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "axes": {
+          "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden",
+          "type": "boolean"
+        },
+        "camera": {
+          "description": "Look from this camera instead of `view`: {eye, target, up?} in world mm, or {target, yaw, pitch, distance} in radians, not degrees (yaw 0 looks along +Y, π/2 along +X; pitch π/2 is Top); fov? radians, 0 orthographic",
+          "else": {
+            "properties": {
+              "eye": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "if": {
+            "required": [
+              "target",
+              "yaw",
+              "pitch",
+              "distance"
+            ]
+          },
+          "properties": {
+            "distance": {
+              "type": "number"
+            },
+            "eye": {
+              "description": "The point the camera looks from in world mm."
+            },
+            "fov": {
+              "type": "number"
+            },
+            "pitch": {
+              "type": "number"
+            },
+            "roll": {
+              "type": "number"
+            },
+            "target": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "up": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "yaw": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: the active tab)"
+        },
+        "fit": {
+          "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed",
+          "type": "boolean"
+        },
+        "grid": {
+          "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error",
+          "type": "boolean"
+        },
+        "height": {
+          "description": "Render height in pixels (model renders; default 600)",
+          "type": "integer"
+        },
+        "hide": {
+          "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"",
+          "items": {},
+          "type": "array"
+        },
+        "isolate": {
+          "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"",
+          "items": {},
+          "type": "array"
+        },
+        "labels": {
+          "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error",
+          "enum": [
+            "bodies"
+          ],
+          "type": "string"
+        },
+        "opacity": {
+          "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "Also keep the PNG at this path",
+          "type": "string"
+        },
+        "source": {
+          "description": "window = app screenshot, model = model render",
+          "enum": [
+            "window",
+            "model"
+          ],
+          "type": "string"
+        },
+        "transparent": {
+          "description": "true: no background, clear pixels around the model (as `solidcraft-cli snapshot --transparent`). Implies source \"model\"; source \"window\" and `labels` are errors",
+          "type": "boolean"
+        },
+        "view": {
+          "description": "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)",
+          "type": "string"
+        },
+        "width": {
+          "description": "Render width in pixels (model renders; default 960)",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "conjure_mode",
+    "description": "Switch this MCP session into Conjure mode in memory (or back out with `enable: false`), replacing the standard MCP toolset in memory and emitting `notifications/tools/list_changed` so the client drops the previous MCP tool list and loads Conjure mode (`capture_views`, `cross_section`, `compare_picture`, `checkpoint`, `restore_checkpoint`, `finalize_part`, auto step `delta`, auto isometric screenshots, and automatic rollback on broken solids). Call this immediately whenever the user asks to use Conjure mode.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "enable": {
+          "description": "Enable (true, default) or disable (false) Conjure mode for this session",
+          "type": "boolean"
+        },
+        "text_only": {
+          "description": "Keep Conjure mode's numeric loop, rollback and tools while skipping automatic per-step screenshots (default false)",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "pending",
+    "description": "Bridged to the app: the result of a request that was still running when its tool call returned (an error starting \"still running:\"). Waits for it up to 60 s: then its own result (or error), or done: false while it still runs (call again). pending: null when nothing is running. A request still running was not cancelled (`cancel` cancels it): don't send it again; other calls wait for it before they are sent.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "solid",
+    "name": "skill_reference",
+    "description": "Read a document of SolidCraft's bundled agent skills (solidcraft-conjure, solidcraft-modeling, solidcraft-mechanisms, solidcraft-editing, solidcraft-checking, solidcraft-reporting, solidcraft-sheetmetal) from the copy built into SolidCraft. `file` defaults to reference.md, or SKILL.md for skills without reference.md; each skill also has SKILL.md. Unknown skills or files are refused with the available ones.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)",
+          "type": "string"
+        },
+        "skill": {
+          "description": "Skill name, such as solidcraft-modeling or solidcraft-conjure",
+          "type": "string"
+        }
+      },
+      "required": [
+        "skill"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "command_list",
+    "description": "Discover command ids, labels, parameter descriptions and enabled state. Lists engine and plug-in commands, and desktop UI menu commands (ui: true; running a UI-only id needs the open window). A command with a parameter schema also lists it as schema (JSON Schema 2020-12) and as inputSchema (the same schema with an object root, the form of a tool's inputSchema). Returns an array. The whole catalogue is large: narrow it with filter (or query), menu, and brief. list_commands lists the same commands; it takes enabledOnly instead of enabled_only and returns {count, commands}. Effect ids (effect.list) are not command ids.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "brief": {
+          "description": "Leave out each command's params description and its schema and inputSchema (the bulk of the catalogue); run command_list with the id as filter to read them",
+          "type": "boolean"
+        },
+        "enabled_only": {
+          "type": "boolean"
+        },
+        "filter": {
+          "description": "Case-insensitive id, label or menu substring",
+          "type": "string"
+        },
+        "menu": {
+          "description": "Case-insensitive substring of the menu path, its levels joined with \" > \" (e.g. \"Object\", \"Object > Path\")",
+          "type": "string"
+        },
+        "query": {
+          "description": "Same as filter",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "command_run",
+    "description": "Run an engine command by id with its JSON params. Command parameters follow the registry's descriptions. run_command runs it the same way; it takes the id as command instead of id.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Command id",
+          "type": "string"
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "command_batch",
+    "description": "Run steps in order; each edit is its own undo step, or with atomic:true the whole batch is one (named `label`, else after its first edit; `atomic` says which documents). A step's id is a command id, or draw_path / draw_shape with that tool's arguments as params (its result is the tool's: the new object's `id`). A param string that is exactly \"$N.path\" (N: 0-based step index) or \"$last.path\" takes that value from an earlier step's result, e.g. {\"id\":\"$1.id\"}; \"$$\" starts a literal \"$\". Returns completed, failed, results and created (the ids draw_path / draw_shape steps made, in order). Stops on the first error by default. At most 256 steps; kept step results total at most 8 MiB, past which the batch stops with the reason.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "atomic": {
+          "default": false,
+          "description": "Make the batch's edits one undo step in the active document and in each document a step opens or creates; in a document open before the batch that a step switches to, each edit stays its own undo step",
+          "type": "boolean"
+        },
+        "label": {
+          "description": "The undo step's name with atomic",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "description": "Command id, or draw_path / draw_shape",
+                "type": "string"
+              },
+              "params": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "stop_on_error": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "doc_inspect",
+    "description": "Summary of the active document, including artboards, layer tree, selection and history. A node below full opacity reports `opacity` as a 0–1 fraction and `opacityPct` in the 0–100 % scale the drawing tools and object.setProps take: pass `opacityPct` back, never `opacity`. On a large document scope it: depth 0 for the layer skeleton, ids for just those nodes, kind for every node of one kind, limit/offset to page. inspect_document returns the same summary.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "childLimit": {
+          "description": "Children shown per node (default all; a level that shows fewer reports childCount)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "depth": {
+          "description": "Child levels of the layer tree to include (default all; 0 = top layers with counts)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ids": {
+          "description": "List just these nodes (any level) as `nodes` instead of the whole layer tree; an unknown id is an error",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 10000,
+          "type": "array"
+        },
+        "kind": {
+          "description": "List every node of this panel label (Layer, Group, Path, Type, Image, ...; ignores case) as `nodes`, each with its ancestor `path`; searches the subtrees of `ids` when given",
+          "type": "string"
+        },
+        "limit": {
+          "description": "At most this many layers or nodes (the reply adds `total`)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Layers or nodes skipped first (default 0)",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "render_preview",
+    "description": "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096. The text block's `warnings`, when present, say an image couldn't be decoded or a Rasterize image was made at the resolution of the drawing around it, as a PNG export says.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "artboard": {
+          "description": "0-based artboard (default 0)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_side": {
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "traceViews": {
+          "description": "Draw Image Trace objects in the view set with imageTrace.setView (outlines, the source image…), as the app's window does; by default they draw their tracing result, as exports do",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "ui_inspect",
+    "description": "Inspect the connected desktop interface; returns a tool error in headless mode. The same call as inspect_ui.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "ui_screenshot",
+    "description": "Capture the connected desktop window as inline PNG; requires a running desktop app. The same call as screenshot with window:true. max_side scales the returned image down to at most that many pixels on its longer side (1..4096; default: the full capture). viewport picks the window: the main window (default), the Preferences window or a floating panel's window.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_side": {
+          "description": "Window capture only: longest side of the returned image in pixels; a larger capture is scaled down to it (default: the full capture)",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "viewport": {
+          "description": "Window capture only: the window to capture: \"main\" (default), \"preferences\" for the Preferences window, or the id of a panel in a floating window (\"swatches\"); a window that is not open is an error",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "list_commands",
+    "description": "List VectorCraft commands (id, label, menu path, shortcut, parameter description, enabled state, and schema and inputSchema for a command with a parameter schema). Includes engine commands and desktop UI menu commands (ui: true; a UI-only id needs the open window). Every editing action is a command; run any of them with run_command (or invoke_menu for a menu path). Coordinates are points in document space, y down, origin at the first artboard's top-left. command_list lists the same commands as a bare array and takes enabled_only. Effect ids (effect.list) are not command ids.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "brief": {
+          "description": "Leave out each command's params description and its schema and inputSchema (the bulk of the catalogue); run command_list with the id as filter to read them",
+          "type": "boolean"
+        },
+        "enabledOnly": {
+          "description": "Only commands that can run right now",
+          "type": "boolean"
+        },
+        "filter": {
+          "description": "Case-insensitive substring matched against id, label and menu path (e.g. \"align\", \"Object\")",
+          "type": "string"
+        },
+        "menu": {
+          "description": "Case-insensitive substring of the menu path, its levels joined with \" > \" (e.g. \"Object\", \"Object > Path\")",
+          "type": "string"
+        },
+        "query": {
+          "description": "Same as filter",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "run_command",
+    "description": "Execute any VectorCraft command by id with JSON params (see list_commands for ids and params). Examples: {\"command\":\"object.group\"}, {\"command\":\"object.align\",\"params\":{\"horizontal\":\"left\"}}, {\"command\":\"file.new\",\"params\":{\"width\":800,\"height\":600}}. Returns the command's result (e.g. {id} for creation commands). command_run runs it the same way and takes the id as id.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Command id, e.g. shape.rectangle, object.group, paint.setFill",
+          "type": "string"
+        },
+        "params": {
+          "description": "Command parameters",
+          "type": "object"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "inspect_document",
+    "description": "Summary of the active document: artboards, layer tree (ids, names, kinds, bounds, fill/stroke; `opacity` as a 0–1 fraction and `opacityPct` in the 0–100 % scale the drawing tools take), selection, undo history, current tool and default paint. On a large document pass depth: 0 for the layer skeleton (truncated levels report childCount), then locate objects with run_command document.find and read them with document.node. doc_inspect returns the same summary.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "childLimit": {
+          "description": "Children shown per node (default all; a level that shows fewer reports childCount)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "depth": {
+          "description": "Child levels of the layer tree to include (default all; 0 = top layers with counts)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ids": {
+          "description": "List just these nodes (any level) as `nodes` instead of the whole layer tree; an unknown id is an error",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 10000,
+          "type": "array"
+        },
+        "kind": {
+          "description": "List every node of this panel label (Layer, Group, Path, Type, Image, ...; ignores case) as `nodes`, each with its ancestor `path`; searches the subtrees of `ids` when given",
+          "type": "string"
+        },
+        "limit": {
+          "description": "At most this many layers or nodes (the reply adds `total`)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Layers or nodes skipped first (default 0)",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "inspect_ui",
+    "description": "UI state of the running desktop app: tool and options, panels, dialogs, view (zoom/center), window, documents, perf. Desktop app only. The same call as ui_inspect.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "select_tool",
+    "description": "Switch the active tool (as clicking it in the Tools panel). Ids: selection, directSelection, groupSelection, pen, rectangle, roundedRectangle, ellipse, polygon, star, lineSegment, …",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "tool": {
+          "description": "Tool id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "pointer_gesture",
+    "description": "Drive the active tool with mouse events in document coordinates, exactly like the mouse would (e.g. a rectangle drag: down at (100,100), drag to (200,150), up at (200,150)). Optionally selects `tool` first.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "backquote": {
+          "description": "Default backquote held state for events: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn",
+          "type": "boolean"
+        },
+        "events": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "backquote": {
+                "description": "Backquote held for this event: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn",
+                "type": "boolean"
+              },
+              "holdMs": {
+                "description": "Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying",
+                "type": "number"
+              },
+              "kind": {
+                "enum": [
+                  "down",
+                  "drag",
+                  "up",
+                  "move",
+                  "doubleclick",
+                  "tripleclick"
+                ],
+                "type": "string"
+              },
+              "mods": {
+                "additionalProperties": false,
+                "description": "Modifier keys held (cmd = Command on macOS / Ctrl elsewhere; alt = Option)",
+                "properties": {
+                  "alt": {
+                    "type": "boolean"
+                  },
+                  "cmd": {
+                    "type": "boolean"
+                  },
+                  "ctrl": {
+                    "type": "boolean"
+                  },
+                  "shift": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "pressure": {
+                "description": "Pen pressure 0..1 (default 1): the Liquify tools' intensity with Use Pressure Pen on, and the pressure the Paintbrush records",
+                "type": "number"
+              },
+              "rotation": {
+                "description": "Pen barrel rotation in degrees clockwise: the rotation the Paintbrush records for Rotation brushes",
+                "type": "number"
+              },
+              "tiltX": {
+                "description": "Pen tilt in degrees −90..90, positive leaning right (document axes); with tiltY, the tilt the Paintbrush records for Tilt and Bearing brushes. One without the other is 0",
+                "type": "number"
+              },
+              "tiltY": {
+                "description": "Pen tilt in degrees −90..90, positive leaning down the page",
+                "type": "number"
+              },
+              "wheel": {
+                "description": "Airbrush pen finger wheel 0..1 (clamped): the wheel the Paintbrush records for Stylus Wheel brushes",
+                "type": "number"
+              },
+              "x": {
+                "description": "Document x (pt)",
+                "type": "number"
+              },
+              "y": {
+                "description": "Document y (pt)",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind",
+              "x",
+              "y"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "mods": {
+          "additionalProperties": false,
+          "description": "Modifier keys held (cmd = Command on macOS / Ctrl elsewhere; alt = Option)",
+          "properties": {
+            "alt": {
+              "type": "boolean"
+            },
+            "cmd": {
+              "type": "boolean"
+            },
+            "ctrl": {
+              "type": "boolean"
+            },
+            "shift": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "tool": {
+          "description": "Optional tool to select before the gesture",
+          "type": "string"
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "draw_path",
+    "description": "Create a path from points ([[x,y],…] or [{x,y,in?:[x,y],out?:[x,y]},…] with Bézier handles) or SVG path data `d`, then apply optional paint, stroke dash/cap/join, opacity, name and live effects. Omitted paint fields inherit the current new-art appearance (initially white fill and 1 pt black stroke). For a filled path without an outline, pass an explicit fill and stroke:\"none\". Returns the new object id.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "cap": {
+          "description": "Stroke cap",
+          "enum": [
+            "butt",
+            "round",
+            "square",
+            "projecting"
+          ],
+          "type": "string"
+        },
+        "closed": {
+          "description": "Close the path (points only)",
+          "type": "boolean"
+        },
+        "d": {
+          "description": "SVG path data (alternative to points), e.g. \"M0 0 L100 0 L50 80 Z\"",
+          "type": "string"
+        },
+        "dash": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dash and gap lengths in pt ([d, g, …]), or null for a solid stroke (stroke.set `dash`)"
+        },
+        "effects": {
+          "description": "Live effects applied in order, as apply_effect: [{effect: id (effect.list), params?: {…}}]",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "effect": {
+                "description": "Effect id, e.g. \"blur.gaussian\"",
+                "type": "string"
+              },
+              "params": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "effect"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "fill": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Fill: \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "join": {
+          "description": "Stroke corner join",
+          "enum": [
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "description": "Name in the Layers panel",
+          "type": "string"
+        },
+        "opacity": {
+          "description": "Opacity in % (object.setProps `opacity`); doc_inspect reads it back as `opacityPct` (its `opacity` is a 0–1 fraction)",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "number"
+        },
+        "points": {
+          "description": "Anchors: [x,y] pairs or {x, y, in?, out?, smooth?} objects",
+          "items": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              {
+                "type": "object"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Stroke: \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "strokeWidth": {
+          "description": "Stroke weight in pt",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "draw_shape",
+    "description": "Create a live shape and apply optional paint. rectangle/ellipse: x, y, width, height (rectangle: radius = corner radius; ellipse: anchors, default 4, where any other count from 2 to 1000 draws a plain path rather than a live shape). polygon: cx, cy, radius, sides. star: cx, cy, radius1, radius2, points. line: x1, y1, x2, y2. Omitted paint fields inherit the current new-art appearance (initially white fill and 1 pt black stroke); lines start with no fill and a visible stroke. For a filled shape without an outline, pass an explicit fill and stroke:\"none\". Stroke dash/cap/join, opacity, name and live effects apply to the new shape as in draw_path. Returns the new object id.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "anchors": {
+          "description": "Ellipse anchors, spaced evenly by angle (default 4, a live ellipse; any other count draws a plain path)",
+          "maximum": 1000,
+          "minimum": 2,
+          "type": "integer"
+        },
+        "cap": {
+          "description": "Stroke cap",
+          "enum": [
+            "butt",
+            "round",
+            "square",
+            "projecting"
+          ],
+          "type": "string"
+        },
+        "cx": {
+          "description": "Centre x (polygon/star)",
+          "type": "number"
+        },
+        "cy": {
+          "description": "Centre y (polygon/star)",
+          "type": "number"
+        },
+        "dash": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dash and gap lengths in pt ([d, g, …]), or null for a solid stroke (stroke.set `dash`)"
+        },
+        "effects": {
+          "description": "Live effects applied in order, as apply_effect: [{effect: id (effect.list), params?: {…}}]",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "effect": {
+                "description": "Effect id, e.g. \"blur.gaussian\"",
+                "type": "string"
+              },
+              "params": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "effect"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "fill": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Fill: \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "height": {
+          "description": "Height (rectangle/ellipse)",
+          "type": "number"
+        },
+        "join": {
+          "description": "Stroke corner join",
+          "enum": [
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "description": "Name in the Layers panel",
+          "type": "string"
+        },
+        "opacity": {
+          "description": "Opacity in % (object.setProps `opacity`); doc_inspect reads it back as `opacityPct` (its `opacity` is a 0–1 fraction)",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "number"
+        },
+        "points": {
+          "description": "Star points (default 5)",
+          "minimum": 3,
+          "type": "integer"
+        },
+        "radius": {
+          "description": "Corner radius (rectangle) or radius (polygon)",
+          "type": "number"
+        },
+        "radius1": {
+          "description": "Star outer radius",
+          "type": "number"
+        },
+        "radius2": {
+          "description": "Star inner radius",
+          "type": "number"
+        },
+        "rotation": {
+          "description": "Rotation in degrees clockwise about the centre (rectangle/ellipse: 0 upright; polygon/star: 0 a corner or point straight up)",
+          "type": "number"
+        },
+        "shape": {
+          "enum": [
+            "rectangle",
+            "ellipse",
+            "polygon",
+            "star",
+            "line"
+          ],
+          "type": "string"
+        },
+        "sides": {
+          "description": "Polygon sides (default 6)",
+          "minimum": 3,
+          "type": "integer"
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Stroke: \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "strokeWidth": {
+          "description": "Stroke weight in pt",
+          "type": "number"
+        },
+        "width": {
+          "description": "Width (rectangle/ellipse)",
+          "type": "number"
+        },
+        "x": {
+          "description": "Left (rectangle/ellipse)",
+          "type": "number"
+        },
+        "x1": {
+          "description": "Line start x",
+          "type": "number"
+        },
+        "x2": {
+          "description": "Line end x",
+          "type": "number"
+        },
+        "y": {
+          "description": "Top (rectangle/ellipse)",
+          "type": "number"
+        },
+        "y1": {
+          "description": "Line start y",
+          "type": "number"
+        },
+        "y2": {
+          "description": "Line end y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "shape"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "set_paint",
+    "description": "Set fill, stroke and/or stroke weight on the selection (or `ids`) and as the default for new art. Returns {applied, objects}: `objects` counts the objects painted, as paint.setFill, paint.setStroke and stroke.set report them (the largest of their counts); when it is 0, a `note` says that only the default for new art changed, and when only some of those commands painted no object, `unpainted` lists them with a `note`.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "fill": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Fill: \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "ids": {
+          "description": "Object ids (default: the selection)",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Stroke: \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "strokeWidth": {
+          "description": "Stroke weight in pt",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "press_key",
+    "description": "Send a key press with modifiers, e.g. {key:\"Z\", mods:{cmd:true}} (undo), {key:\"Escape\"}, {key:\"Enter\"}. In the desktop app it goes through the real keyboard path; headless, it runs the command or tool bound to that shortcut.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "description": "Key name: A–Z, 0–9, Enter, Escape, Delete, Backspace, Tab, Space, Left/Right/Up/Down, [ ]…",
+          "type": "string"
+        },
+        "mods": {
+          "additionalProperties": false,
+          "description": "Modifier keys held (cmd = Command on macOS / Ctrl elsewhere; alt = Option)",
+          "properties": {
+            "alt": {
+              "type": "boolean"
+            },
+            "cmd": {
+              "type": "boolean"
+            },
+            "ctrl": {
+              "type": "boolean"
+            },
+            "shift": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "type_text",
+    "description": "Type text into the focused widget (text tool, dialog field). Desktop app only.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "Text to type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "answer_dialog",
+    "description": "Set fields of the desktop app's open dialog in order, then confirm (OK) or cancel it, as the control protocol's ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel do. The app stores all the fields or none and answers that same dialog in the same request (ui.dialog.set with action). When the app refuses the ui.dialog.set, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. inspect_ui shows the open dialog and its fields (ui.dialog). After invoke_menu app.quit, file.close or file.closeAll replies {\"pending\":\"saveChanges\"}: {action:\"confirm\"} saves, {set:[{field:\"choice\",value:\"dontSave\"}]} followed by a second call with {action:\"confirm\"} closes without saving, and {action:\"cancel\"} cancels the close or quit. choice takes save, dontSave or cancel; while more modified documents wait to be asked about, adding {field:\"applyToAll\",value:true} to set gives the same answer for each of them. Give set and action in separate calls for this question. The second call answers whichever dialog is open when it arrives. Returns {dialog, result}: the dialog after the fields were set, and the reply to confirm or cancel. When OK in Swatch Conflict moves to the next conflict, result is null and the dialog stays open, so use inspect_ui to see whether another answer is needed and check the paste separately (for example, with inspect_document). Desktop app only.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "Then confirm (OK) or cancel the dialog the fields were set in. Until the next pass closes a dialog whose OK the app accepted, it is unreachable: \"top\" names the dialog under it; with no other dialog open, \"top\" goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.",
+          "enum": [
+            "confirm",
+            "cancel"
+          ],
+          "type": "string"
+        },
+        "set": {
+          "description": "Fields to set, in order (one ui.dialog.set that sets all of them or none)",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "description": "Dialog field",
+                "type": "string"
+              },
+              "value": {
+                "description": "The field's new value (any JSON; default null)"
+              }
+            },
+            "required": [
+              "field"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "invoke_menu",
+    "description": "Invoke a menu item by its command id (same ids as list_commands, including UI-only commands like view.zoomIn or window.* in the desktop app).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Menu command id",
+          "type": "string"
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "open_panel",
+    "description": "Open a panel in the desktop app's dock by id (layers, swatches, stroke, align, pathfinder, transform, …; case-insensitive, display labels like \"Layers\" work too). Desktop app only.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "panel": {
+          "description": "Panel id or display label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "panel"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "screenshot",
+    "description": "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`); the text block's `warnings`, when present, say an image couldn't be decoded or a Rasterize image was made at the resolution of the drawing around it, as a PNG export says. With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "artboard": {
+          "description": "Artboard index (default 0)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_side": {
+          "description": "Window capture only: longest side of the returned image in pixels; a larger capture is scaled down to it (default: the full capture)",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Also write the PNG here",
+          "type": "string"
+        },
+        "scale": {
+          "description": "Pixels per point (default 1)",
+          "type": "number"
+        },
+        "traceViews": {
+          "description": "Draw Image Trace objects in the view set with imageTrace.setView (outlines, the source image…), as the app's window does; by default they draw their tracing result, as exports do",
+          "type": "boolean"
+        },
+        "viewport": {
+          "description": "Window capture only: the window to capture: \"main\" (default), \"preferences\" for the Preferences window, or the id of a panel in a floating window (\"swatches\"); a window that is not open is an error",
+          "type": "string"
+        },
+        "window": {
+          "description": "Capture the app window (desktop app only)",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "open_file",
+    "description": "Open a file as a new, active document: .vectorcraft, .drawcraft, .svg, .svgz, .pdf, .ai, .ait, .png, .pns, .jpg, .jpeg, .jpe, .jfif, .jfi, .jif, .gif, .webp, .tif, .tiff, .bmp, .dib, .rle, .tga, .vda, .icb, .vst, .pcx, .pxr, .jpf, .jpx, .jp2, .j2k, .j2c, .jpc, .heic, .heif, .psd, .pdd, .psb, .jxl, .vctemplate, .dxf, .emf, .wmf, .pct, .pic, .pict, .cgm, .plt, .hpgl, .hgl, .hpg, .eps, .epsf, .ps, .af, .afdesign, .afpub, .cdr, .cdt, .cmx, .pcraft, .dwg, .dws, .dwt (see run_command document.formats). Templates (.ait, native templates) open as a new untitled document. A text, RTF or Word file (.txt, .rtf, .docx, .doc) opens as a new letter-size document of its text as area type. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. The reply's `warnings` say what didn't come in as it was (an EPS shown as its preview image says why its PostScript couldn't be read). A file of an extension no built-in format reads opens with the installed importer plug-in that lists it; `importer` names the importer to use (File › Open With), also for an extension a built-in format reads, and `params` gives that importer's parameters.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "importer": {
+          "description": "An importer plug-in's format id, plugin.<id> (see run_command document.formats), which must list the file's extension (default: the built-in format that reads the file, else the first importer by id that lists its extension)",
+          "type": "string"
+        },
+        "params": {
+          "description": "The importer plug-in's parameters (see run_command plugin.list; default: the defaults its manifest declares)",
+          "type": "object"
+        },
+        "path": {
+          "description": "File path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "save_file",
+    "description": "Save the active document with the engine's document.save: by default to its own file in its own format (native .vectorcraft unless it was opened from or saved as SVG, PDF or a restorable .ai). With `path`, the extension picks the format: .vectorcraft, .vctemplate, .pdf, .svg, .svgz, .ai, .eps. Other formats are exports (see export). A native file is gzipped when `compress` is true (default: the useCompression preference, Preferences > File Handling > Use Compression); `version` writes it for an older VectorCraft, `preview` embeds a PNG of the first artboard, and `precision` rounds path anchors and handles to that many decimal places for that save only. `options` carries the format's save options (see run_command document.formats); giving `compress`, `version`, `preview` or `precision` both at the top level and in `options` with different values is an error. The reply's `format` says what was written and `warnings` what that format loses and each option given that the format doesn't read (such as `compress` for .svg). In the running app the call returns once the file is written, or with the error, even with Background Save on. When the save asks first (before replacing a file that opened with losses, or with a file dialog for an untitled document without `path`), the reply is `pending` or \"cancelled\" as before.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "compress": {
+          "description": "Native files: gzip the file (default: the useCompression preference)",
+          "type": "boolean"
+        },
+        "options": {
+          "description": "The format's save options, passed through (see run_command document.formats); default: as last saved",
+          "type": "object"
+        },
+        "path": {
+          "description": "Destination; its extension picks the format (default: the document's own file)",
+          "type": "string"
+        },
+        "precision": {
+          "description": "Native files: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact (default: exact)",
+          "maximum": 9,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "preview": {
+          "description": "Native files: embed a PNG of the first artboard, at most 1024 px (default: as last saved, else true; false leaves it out)",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Native files: the format version to write (default: the current one; 1 and 2 are never compressed)",
+          "maximum": 5,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "export",
+    "description": "Export the active document with the engine's document.export (the same bytes in the app and headless), in any format of the `format` enum: vectors (svg/svgz with the artboard as viewBox, eps, dxf, dwg (the DXF drawing as a DWG file, versions 2000 to 2018), emf, wmf, hpgl pen moves for plotters and cutters, cmx exchange files of fills and strokes, pict QuickDraw pictures as .pct), pdf and ai (one page per artboard: all, or `artboard` / `range`; ai is the PDF-compatible .ai file that Save writes, which carries the document when every artboard is written in order), rasters (one rendered artboard: png, jpg, webp, gif, png8 as an indexed .png, tiff, bmp, tga, psd with its layers), txt (the stories, back to front), vectorcraft or template (a native copy or template; the document keeps its path). run_command document.formats lists each format's options. For SVG/SVGZ, top-level `outlineText: true` writes text as paths; DXF and DWG take it too (its type is outlined anyway unless `preserve: editability`). PDF instead uses `options.advanced.outlineText: true`, default false (live text). `selection: true` exports only the selected objects, cropped to their bounds. Template layers are left out; live effects are kept (geometry baked, SVG filters for shadows/glows/blur). Without `path` the bytes come back as dataBase64.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "artboard": {
+          "description": "0-based artboard (default: the first; PDF and .ai default: all)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "format": {
+          "description": "Default: from the path's extension",
+          "enum": [
+            "vectorcraft",
+            "svg",
+            "svgz",
+            "pdf",
+            "ai",
+            "png",
+            "jpg",
+            "gif",
+            "webp",
+            "tiff",
+            "bmp",
+            "template",
+            "png8",
+            "txt",
+            "dxf",
+            "eps",
+            "emf",
+            "wmf",
+            "hpgl",
+            "tga",
+            "psd",
+            "cmx",
+            "pict",
+            "dwg"
+          ],
+          "type": "string"
+        },
+        "options": {
+          "description": "More format options, passed through (see run_command document.formats), e.g. {\"quality\": 80} for jpg or {\"advanced\": {\"outlineText\": true}} for PDF text as outlines (default false: live text)",
+          "type": "object"
+        },
+        "outlineText": {
+          "description": "SVG/SVGZ: true writes text as outlines (viewable without the fonts). DXF and DWG take it too (type outlined anyway unless preserve: editability). PDF uses options.advanced.outlineText instead (default false: live text)",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Destination file (omit to get dataBase64)",
+          "type": "string"
+        },
+        "range": {
+          "description": "1-based artboards such as \"1-3, 5\" (PDF and .ai: one page each; SVG and SVGZ: one file each; EPS: one file each, after a central file of the whole document when there are two or more and art shows; rasters, DXF, DWG, EMF, WMF and HP-GL: one, or one file each with options.useArtboards: true; CMX: one, or one page each in one file with options.useArtboards: true)",
+          "type": "string"
+        },
+        "scale": {
+          "description": "Raster pixels per point (without scale or options.ppi, uses the document's raster effects resolution; options.ppi wins)",
+          "type": "number"
+        },
+        "selection": {
+          "description": "Export only the selection, cropped to it",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "add_text",
+    "description": "Create point type at (x, y) (the first baseline), area type when width/height are given (`fit` autoHeight grows the frame to the text, shrinkText scales the text down to fit), or type in/on an existing path (`path` id + `mode` area|onPath; `pathEffect` rainbow|skew|3dRibbon|stairStep|gravity). Returns the text object id, with `overflow: true` when the text doesn't fit its frame or path (the lines past it aren't drawn: enlarge the frame, shrink the text or give `fit`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Text colour (#rrggbb): \"#rrggbb\", \"none\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"}, {\"gray\"}, or a full paint.setFill params object ({\"gradient\":…} / {\"swatch\":name})"
+        },
+        "fit": {
+          "description": "Area type: keep the frame (none), fit its height to the text (autoHeight) or scale overflowing text down (shrinkText)",
+          "enum": [
+            "none",
+            "autoHeight",
+            "shrinkText"
+          ],
+          "type": "string"
+        },
+        "fitMinPercent": {
+          "description": "shrinkText: the smallest scale in percent, 10 to 100 (default 50)",
+          "type": "number"
+        },
+        "font": {
+          "description": "Font family",
+          "type": "string"
+        },
+        "height": {
+          "description": "Area type frame height",
+          "type": "number"
+        },
+        "justify": {
+          "description": "Paragraph alignment (default auto: the start of the text's direction). Point type lines up on x: center centres each line on it, right ends it there",
+          "enum": [
+            "auto",
+            "left",
+            "center",
+            "right",
+            "justifyAll"
+          ],
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "area",
+            "onPath"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "Existing path id to flow the text in (area) or along (onPath)",
+          "type": "integer"
+        },
+        "pathEffect": {
+          "enum": [
+            "rainbow",
+            "skew",
+            "3dRibbon",
+            "stairStep",
+            "gravity"
+          ],
+          "type": "string"
+        },
+        "size": {
+          "description": "Font size in pt",
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        },
+        "vertical": {
+          "description": "Vertical writing for point, area or path type (default false, horizontal), as text.create / text.createInPath",
+          "type": "boolean"
+        },
+        "width": {
+          "description": "Area type frame width",
+          "type": "number"
+        },
+        "x": {
+          "description": "Baseline origin x (area type: left; point type: where the line starts, or its centre or end with justify center/right)",
+          "type": "number"
+        },
+        "y": {
+          "description": "First baseline y (area type: top)",
+          "type": "number"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "apply_effect",
+    "description": "Append a live effect (Effect menu) to the selection or `ids`. Omit `effect` to get the catalogue (ids, parameters, defaults). Examples: stylize.dropShadow {x, y, blur, opacity}, distort.roughen, warp.arc {bend}, path.offsetPath {offset}, pathfinder.add (on groups), blur.gaussian {radius}.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "effect": {
+          "description": "Effect id (see the catalogue)",
+          "type": "string"
+        },
+        "ids": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "params": {
+          "description": "Effect parameters; missing keys take the dialog defaults",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "pathfinder",
+    "description": "Combine the selected (or `ids`) objects destructively, back to front: unite, minusFront, intersect, exclude, divide, trim, merge, crop, outline, minusBack. For a non-destructive version apply the pathfinder.* effect to a group.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "ids": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "operation": {
+          "enum": [
+            "unite",
+            "minusFront",
+            "intersect",
+            "exclude",
+            "divide",
+            "trim",
+            "merge",
+            "crop",
+            "outline",
+            "minusBack"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "transform",
+    "description": "Move, rotate, scale, reflect or shear the selection (or `ids`); several may be combined and run in that order. Angles in degrees (counter-clockwise), scale in %. Scale and reflect act along the selection's bounding box, turned with rotated objects until Reset Bounding Box. `origin` [x,y] defaults to the selection center; `copy` transforms a copy. A scale, reflect or shear its command refuses, or an argument of the wrong type, returns that error before any step runs, and nothing changes.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "copy": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dx": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Move right (null: 0)"
+        },
+        "dy": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Move down (null: 0)"
+        },
+        "ids": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reflect": {
+          "anyOf": [
+            {
+              "enum": [
+                "vertical",
+                "horizontal"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rotate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Rotation in degrees counter-clockwise"
+        },
+        "scale": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniform scale in %"
+        },
+        "scaleX": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Horizontal scale in %"
+        },
+        "scaleY": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Vertical scale in %"
+        },
+        "shear": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shear angle in degrees (horizontal axis: positive moves the top to the right, turning the vertical edges clockwise)"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "create_graph",
+    "description": "Create a graph (graph tools) in the plot rectangle. Data as `csv` (first row: empty cell then series names; then one row per category: label, values…) or `series`/`categories`/`rows`. An empty CSV cell or a null in `rows` is a blank value (no column; lines break around it); a number in straight quotes is a label. Edit later with run_command graph.setData / graph.setType.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "categories": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "csv": {
+          "type": "string"
+        },
+        "height": {
+          "description": "Plot height",
+          "type": "number"
+        },
+        "rows": {
+          "items": {
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "series": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "enum": [
+            "column",
+            "stackedColumn",
+            "bar",
+            "stackedBar",
+            "line",
+            "area",
+            "scatter",
+            "pie",
+            "radar"
+          ],
+          "type": "string"
+        },
+        "width": {
+          "description": "Plot width",
+          "type": "number"
+        },
+        "x": {
+          "description": "Plot left",
+          "type": "number"
+        },
+        "y": {
+          "description": "Plot top",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "text_wrap",
+    "description": "Make the selected (or `ids`) objects wrap objects: area type below them in the same layer flows around them (offset in pt, invert = flow inside). A type object in `ids` below another of them is the text to wrap, not a wrap object. A `warning` says when no area type lies below them. `release: true` removes the wrap. An offset outside -1000 to 1000 or not a number, or an invert or release that is not true or false, is an error and changes nothing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "ids": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "invert": {
+          "type": "boolean"
+        },
+        "offset": {
+          "description": "Gap between text and object in pt, -1000 to 1000 (default 6 pt); a negative gap lets text that far into the object",
+          "type": "number"
+        },
+        "release": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "undo",
+    "description": "Undo the last change (Edit → Undo). redo reapplies it.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "redo",
+    "description": "Redo the last undone change (Edit → Redo): the change the last undo took back.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "vector",
+    "name": "agent_folders",
+    "description": "Where this app opens and saves files for agents. Put files the app should open in read_folder (or a folder below it) and find what it saves in write_folder. Both are usually the app's agent folder in Documents/ArtCraft/Agents; the person may have set others. null means the app has no such folder now.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_target_close",
+    "description": "Close the active target (or the one named). Evidence stays in the project.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "target_id": {
+          "default": null,
+          "description": "Target to close; the active one when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "CloseParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_session_show",
+    "description": "What's open, which target is active, Clean room or Deep mode, evidence and unknown counts, version.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_targets_list",
+    "description": "Every open target with its id, kind and sha256.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_target_select",
+    "description": "Make another open target the active one.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "target_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_id"
+      ],
+      "title": "SelectParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_evidence_show",
+    "description": "All evidence recorded in this session (detail=summary for a compact list; filter by operation or evidence_id).",
+    "input_schema": {
+      "$defs": {
+        "Detail": {
+          "enum": [
+            "complete",
+            "summary"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "$ref": "#/$defs/Detail"
+        },
+        "evidence_id": {
+          "default": null,
+          "description": "Only this record.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation": {
+          "default": null,
+          "description": "Only records produced by this operation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "BundleParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_evidence_export",
+    "description": "Write every evidence record and unknown to a JSON bundle file.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "overwrite": {
+          "default": false,
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Absolute path of the bundle file to write.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "ExportParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_evidence_import",
+    "description": "Load a bundle written by core_evidence_export. Tampered records are rejected.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Absolute path of a bundle file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "ImportParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_unknowns_show",
+    "description": "Recorded unknowns, filtered by status, severity or domain.",
+    "input_schema": {
+      "$defs": {
+        "SeverityParam": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "type": "string"
+        },
+        "UnknownStatusParam": {
+          "description": "Mirrors [`UnknownStatus`] for the schema.",
+          "enum": [
+            "open",
+            "investigating",
+            "blocked",
+            "contradicted",
+            "resolved"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeverityParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnknownStatusParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "title": "ListUnknownsParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_unknown_add",
+    "description": "Record something not yet known, with what would settle it.",
+    "input_schema": {
+      "$defs": {
+        "SeverityParam": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "default": "general",
+          "type": "string"
+        },
+        "evidence_against": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "evidence_for": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "probes": {
+          "default": [],
+          "description": "What would settle it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "type": "string"
+        },
+        "severity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeverityParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "title": "RecordUnknownParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_unknown_edit",
+    "description": "Change an unknown's status, evidence or resolution. Pass based_on_revision; a stale revision gives stale_revision.",
+    "input_schema": {
+      "$defs": {
+        "SeverityParam": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "type": "string"
+        },
+        "UnknownStatusParam": {
+          "description": "Mirrors [`UnknownStatus`] for the schema.",
+          "enum": [
+            "open",
+            "investigating",
+            "blocked",
+            "contradicted",
+            "resolved"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "based_on_revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evidence_against": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "evidence_for": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "probes": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "resolution": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeverityParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnknownStatusParam"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unknown_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "unknown_id",
+        "based_on_revision"
+      ],
+      "title": "UpdateUnknownParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_unknown_verify",
+    "description": "Check that a resolved unknown has a resolution and cites evidence that exists and is intact.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "unknown_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "unknown_id"
+      ],
+      "title": "UnknownIdParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_evidence_groups_list",
+    "description": "Saved evidence grouped by what it shows (functions, strings, imports, call_graph, decompiled, other), with a count per group and a page of one group's records. Runs no analysis; page a record's rows with core_evidence_browse.",
+    "input_schema": {
+      "$defs": {
+        "Group": {
+          "description": "A kind of saved evidence.",
+          "enum": [
+            "functions",
+            "strings",
+            "imports",
+            "call_graph",
+            "decompiled",
+            "other"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "group": {
+          "$ref": "#/$defs/Group",
+          "default": "functions",
+          "description": "The group whose records to list (default: functions)."
+        },
+        "limit": {
+          "default": 100,
+          "description": "At most 500.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "title": "GroupsParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_person_ask",
+    "description": "Ask the person a question in the app and wait for the answer: a short question, up to six suggested answers shown as buttons, and optionally a typed reply. Use it when a choice changes the result (scope, style, which feature first) and you can't decide from the evidence. Returns the answer text, or a note to continue with your best judgement if nobody answers within 30 minutes.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "allow_text": {
+          "default": true,
+          "description": "Accept a typed answer too (default true).",
+          "type": "boolean"
+        },
+        "choices": {
+          "default": [],
+          "description": "Up to six short suggested answers, best first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context": {
+          "default": "",
+          "description": "One or two sentences of context shown under the question.",
+          "type": "string"
+        },
+        "question": {
+          "description": "The question, in plain words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "title": "AskParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_action_approve",
+    "description": "Permission check for a coding agent's action (tool name and input). Edits inside the workspace's app folder and common build commands are allowed; dev servers are refused with a hint; anything else asks the person. Returns {behavior: allow, updatedInput} or {behavior: deny, message}.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The shape coding agents send for a permission check.",
+      "properties": {
+        "input": {
+          "default": null,
+          "description": "The tool's input, passed back unchanged when allowed."
+        },
+        "tool_name": {
+          "description": "The agent's tool, e.g. `Bash`, `Write`, `WebFetch`.",
+          "type": "string"
+        },
+        "tool_use_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "tool_name"
+      ],
+      "title": "ApproveParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "assets_image_generate",
+    "description": "Make a picture with fal.ai (Nano Banana Pro) and save it as a PNG inside app/: a texture, a sky or background, an icon, a title screen or concept art. shape: square (1024x1024, default), wide (1024x576) or tall (576x1024). Costs about $0.15, counted against the project's asset budget. Describe original designs in the original's style; never ask for recognisable characters, logos or brand artwork. Returns where it was saved, the cost and the budget left.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "prompt": {
+          "description": "What to draw, in detail (subject, style, colours, lighting).",
+          "type": "string"
+        },
+        "save_as": {
+          "description": "Where to save it, relative to app/, ending in .png (e.g. Assets/Textures/crate.png).",
+          "type": "string"
+        },
+        "shape": {
+          "default": null,
+          "description": "square (default), wide or tall.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "prompt",
+        "save_as"
+      ],
+      "title": "ImageParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "assets_model_generate",
+    "description": "Make a game-ready, low-poly 3D model (GLB) with fal.ai (Tripo P1) and save it inside app/. Give a prompt (a picture is made first, then turned into the model) or an image (a web address, or a picture inside the project such as reference/picture-1.png). faces caps the face count (48 to 20000, default 3000): about 500-1500 for small props and pickups, 2000-5000 for weapons, furniture and vehicles, 6000-15000 for main characters; fewer faces run faster, so use the fewest that still look right. textured (default true) gives colours and surfaces. A textured model costs $0.50 plus $0.15 for the picture, counted against the project's asset budget; it takes a minute or two. Describe one original object per model; never ask for recognisable characters, logos or brand artwork. Returns where it was saved, the cost and the budget left.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "faces": {
+          "default": null,
+          "description": "Most faces the model may have, 48 to 20000 (default 3000). Fewer faces run faster.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "image": {
+          "default": "",
+          "description": "A picture to turn into the model: a web address, or a picture inside the project.",
+          "type": "string"
+        },
+        "prompt": {
+          "default": "",
+          "description": "What to make: one object, described in detail. Used when no image is given.",
+          "type": "string"
+        },
+        "save_as": {
+          "description": "Where to save it, relative to app/, ending in .glb (e.g. Assets/Models/crate.glb).",
+          "type": "string"
+        },
+        "textured": {
+          "default": null,
+          "description": "Colours and surfaces (default true); false makes a plain grey model for $0.40 instead of $0.50.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "save_as"
+      ],
+      "title": "ModelParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_investigation_show",
+    "description": "The working memory of this investigation: brief, plan with step status, hypotheses, findings (with evidence ids) and the latest handoff. Read it first when starting or resuming.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_brief_write",
+    "description": "Set the investigation brief: the question, purpose, targets, constraints and what 'done' means. Write it before the first analysis call on a new question.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "constraints": {
+          "default": [],
+          "description": "Constraints (clean room, no running the target, time budget…).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "done_when": {
+          "default": null,
+          "description": "What a finished answer looks like.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "purpose": {
+          "default": null,
+          "description": "Why the user is asking (interoperability, security review, learning…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "description": "The question being answered, in one or two sentences.",
+          "type": "string"
+        },
+        "targets": {
+          "default": [],
+          "description": "Targets involved (paths, packages, URLs).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "title": "BriefParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_plan_update",
+    "description": "Replace the plan with a numbered list of steps, each todo/doing/done/blocked with a short why. Pass based_on_revision to avoid overwriting someone else's update.",
+    "input_schema": {
+      "$defs": {
+        "PlanStep": {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/StepStatus",
+              "default": "todo"
+            },
+            "title": {
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "title"
+          ],
+          "type": "object"
+        },
+        "StepStatus": {
+          "enum": [
+            "todo",
+            "doing",
+            "done",
+            "blocked"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "based_on_revision": {
+          "default": null,
+          "description": "The revision your change is based on (from core_investigation_show); omit to overwrite.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "steps": {
+          "description": "The whole plan, in order (replaces the previous one).",
+          "items": {
+            "$ref": "#/$defs/PlanStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "title": "PlanParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_hypothesis_record",
+    "description": "Record a claim being tested, ideally with the prediction that would confirm or refute it, plus any supporting/contradicting evidence ids.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "claim": {
+          "description": "The claim being tested.",
+          "type": "string"
+        },
+        "evidence_against": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "evidence_for": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prediction": {
+          "default": null,
+          "description": "What we expect to observe if the claim is true.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "claim"
+      ],
+      "title": "HypothesisParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_hypothesis_update",
+    "description": "Change a hypothesis's status (testing/supported/refuted/abandoned) and attach supporting or contradicting evidence ids and notes.",
+    "input_schema": {
+      "$defs": {
+        "HypothesisStatus": {
+          "enum": [
+            "testing",
+            "supported",
+            "refuted",
+            "abandoned"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "add_contradicting_evidence_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "add_supporting_evidence_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hypothesis_id": {
+          "type": "string"
+        },
+        "note": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HypothesisStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "hypothesis_id"
+      ],
+      "title": "UpdateHypothesisParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_finding_record",
+    "description": "Record a settled answer. Requires at least one evidence id; every id is checked against the ledger. Findings are the source for reports.",
+    "input_schema": {
+      "$defs": {
+        "ConfidenceParam": {
+          "enum": [
+            "observed",
+            "derived",
+            "inferred"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "confidence": {
+          "$ref": "#/$defs/ConfidenceParam",
+          "description": "observed (read directly), derived (computed from observations) or inferred (best guess)."
+        },
+        "evidence_ids": {
+          "description": "Evidence ids that establish it (at least one).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "statement": {
+          "description": "The settled answer, in one or two sentences.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "evidence_ids"
+      ],
+      "title": "FindingParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_finding_edit",
+    "description": "Correct a recorded finding without changing its id. Requires a statement and existing evidence ids; pass based_on_revision to refuse a stale investigation update.",
+    "input_schema": {
+      "$defs": {
+        "ConfidenceParam": {
+          "enum": [
+            "observed",
+            "derived",
+            "inferred"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "based_on_revision": {
+          "default": null,
+          "description": "The investigation revision read before editing; a stale revision is refused.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfidenceParam"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omit to keep the finding's current confidence."
+        },
+        "evidence_ids": {
+          "description": "Evidence ids that establish the corrected answer (at least one).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "finding_id": {
+          "description": "An existing finding id from core_investigation_show.",
+          "type": "string"
+        },
+        "statement": {
+          "description": "The corrected settled answer.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding_id",
+        "statement",
+        "evidence_ids"
+      ],
+      "title": "EditFindingParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_handoff_write",
+    "description": "Rewrite the handoff note: where we are, what's next, traps to avoid. Write it at the end of every turn so the next turn (or agent) resumes without re-deriving.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "Where we are, what's next, and traps to avoid. Replaces the previous handoff.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "HandoffParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_journal_read",
+    "description": "Page through the project's append-only journal (tool calls, model turns, consents, errors), filtered by day, kind or tool. Needs an open project.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "day": {
+          "default": null,
+          "description": "Day to read (`YYYY-MM-DD`); the latest day when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "description": "Only entries of this kind (`tool_call`, `model_turn`, `consent`, `user_message`, `error`…).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "At most 500; default 50.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool": {
+          "default": null,
+          "description": "Only calls of this tool.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "JournalParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_report_save",
+    "description": "Save a report a client composed (Markdown, HTML or plain text) to an absolute path the person chose. Only .md, .html, .htm or .txt files.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Where to save it: an absolute path ending in .md, .html, .htm or .txt.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The report's text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "text"
+      ],
+      "title": "SaveParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_report_write",
+    "description": "Turn the investigation (brief, plan, findings, hypotheses, handoff) and the evidence ledger into a readable report: what we looked at, what we found (each finding with its plain-English summary, confidence and cited evidence), open questions, and how it was done. format=markdown (default) or html. With an absolute path it writes the file (WRITES_FILESYSTEM); otherwise it returns the text.",
+    "input_schema": {
+      "$defs": {
+        "ReportFormat": {
+          "enum": [
+            "markdown",
+            "html"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ReportFormat",
+          "default": "markdown",
+          "description": "markdown (default) or html. HTML is a self-contained styled page."
+        },
+        "include_evidence": {
+          "default": true,
+          "description": "Include the full evidence ledger as an appendix (default true). Findings always cite ids.",
+          "type": "boolean"
+        },
+        "path": {
+          "default": null,
+          "description": "Absolute path to write the report to. When omitted the text is returned instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "ReportParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "core_evidence_browse",
+    "description": "View part of a stored (or inline) evidence record: the summary, one part, one row of a list, a page of a list's rows (optionally only the rows matching given field values, cut to chosen fields, with the field names listed), or a part of a function dossier (pseudocode, assembly, basic_blocks, callers, callees, flow_*…), with coverage and next_offset. Nothing is analysed again.",
+    "input_schema": {
+      "$defs": {
+        "RecordSource": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Evidence already recorded in this session or project.",
+              "properties": {
+                "evidence_id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "saved",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "evidence_id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A full evidence record passed inline.",
+              "properties": {
+                "evidence": true,
+                "kind": {
+                  "const": "inline",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "evidence"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Show": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The record without its result.",
+              "properties": {
+                "kind": {
+                  "const": "summary",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "One named part of the result (e.g. mitigations, linkage).",
+              "properties": {
+                "kind": {
+                  "const": "part",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "One row of a list: by index, or the first whose name/address equals `pick`.",
+              "properties": {
+                "kind": {
+                  "const": "row",
+                  "type": "string"
+                },
+                "list": {
+                  "type": "string"
+                },
+                "pick": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "list",
+                "pick"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A page of a list (sections, symbols, functions…).",
+              "properties": {
+                "field_names": {
+                  "default": false,
+                  "description": "Also list the field names of the matching rows, to see what to match or pick.",
+                  "type": "boolean"
+                },
+                "fields": {
+                  "default": [],
+                  "description": "Return only these fields of each row (`a.b` reaches inside); a row without one leaves it out.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "kind": {
+                  "const": "rows",
+                  "type": "string"
+                },
+                "limit": {
+                  "default": 64,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "list": {
+                  "type": "string"
+                },
+                "matching": {
+                  "additionalProperties": true,
+                  "default": {},
+                  "description": "Keep only the rows whose fields equal these values, e.g. `{\"kind\": \"require\", \"path\":\n[\"main.js\", \"preload.js\"]}`: every field must match, a list means any of its values,\n`a.b` reaches inside a row and null matches a field the row doesn't have.",
+                  "type": "object"
+                },
+                "offset": {
+                  "default": 0,
+                  "description": "Counts matching rows when `matching` is given.",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "list"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A part of a native function dossier (pseudocode, assembly, basic_blocks, callers, callees,\nincoming_references, outgoing_references, unresolved_calls, referenced_strings,\nreferenced_names, native_api, flow_summary, flow_nodes,\nflow_edges, flow_effects, flow_parameters, flow_parameter_uses,\ncomments, function). Text facets page by UTF-16 units.",
+              "properties": {
+                "kind": {
+                  "const": "function-part",
+                  "type": "string"
+                },
+                "limit": {
+                  "default": 64,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "offset": {
+                  "default": 0,
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "show": {
+          "$ref": "#/$defs/Show",
+          "description": "What part of it to show."
+        },
+        "source": {
+          "$ref": "#/$defs/RecordSource",
+          "description": "Where the evidence comes from."
+        }
+      },
+      "required": [
+        "source",
+        "show"
+      ],
+      "title": "ShowParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "rebuild_check",
+    "description": "For the builder: test the project's current build against the original now, with the same checks Craft Anything runs after each turn (a website's likeness at each width with the padding, colour, font and layout differences; an app's or game's picture against the original's; whether it builds; the mechanics sheet; credits). The project's running build answers it, so the builder can fix what it lists and check again before replying. Not counted as a round. project defaults to the project this tool server works for.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "default": null,
+          "description": "The project's folder; default: the project this tool server was started for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wait_minutes": {
+          "default": 35,
+          "description": "Longest wait for the result, in minutes (1..=60, default 35): a website with several pages\nor a game's engine build takes a few minutes, and the run stops a check at 30.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "title": "CheckParams",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "list_toolsets",
+    "description": "List the groups of tools (native code, Android, web, Electron, runtime…) with how many tools each has and whether it is enabled in this connection.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "craft-anything",
+    "name": "enable_toolset",
+    "description": "Add a group of tools to this connection's tool list (the list then changes). Use list_toolsets to see what each group covers.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "toolset": {
+          "description": "Toolset id, or \"all\".",
+          "enum": [
+            "core",
+            "native",
+            "apple",
+            "formats",
+            "managed",
+            "android",
+            "java",
+            "adb",
+            "browser",
+            "javascript",
+            "runtime",
+            "frida",
+            "application",
+            "database",
+            "projects",
+            "setup",
+            "build",
+            "all"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "toolset"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_status",
+    "description": "Kiểm tra trạng thái phiên đăng nhập ctdozlite và thống kê dữ liệu cục bộ",
+    "input_schema": {
+      "properties": {},
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_list_threads",
+    "description": "Liệt kê danh sách hội thoại (cá nhân, nhóm, Cloud của tôi)",
+    "input_schema": {
+      "properties": {
+        "limit": {
+          "description": "Số hội thoại tối đa (mặc định 50)",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_get_messages",
+    "description": "Đọc lịch sử tin nhắn của một hội thoại từ cơ sở dữ liệu cục bộ",
+    "input_schema": {
+      "properties": {
+        "limit": {
+          "description": "Số tin nhắn gần nhất (mặc định 50)",
+          "type": "integer"
+        },
+        "thread_id": {
+          "description": "ID hội thoại hoặc nhóm",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread_id"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_search_messages",
+    "description": "Tìm kiếm tin nhắn theo từ khóa trên toàn bộ lịch sử lưu trữ",
+    "input_schema": {
+      "properties": {
+        "limit": {
+          "description": "Số kết quả tối đa (mặc định 50)",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Từ khóa cần tìm",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_send_message",
+    "description": "Gửi tin nhắn văn bản tới người dùng hoặc nhóm Zalo",
+    "input_schema": {
+      "properties": {
+        "is_group": {
+          "description": "true nếu gửi vào nhóm",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "Nội dung tin nhắn",
+          "type": "string"
+        },
+        "to_id": {
+          "description": "ID người nhận hoặc nhóm",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to_id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_schedule_message",
+    "description": "Hẹn giờ gửi tin nhắn vào một thời điểm trong tương lai",
+    "input_schema": {
+      "properties": {
+        "is_group": {
+          "description": "true nếu gửi vào nhóm",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "Nội dung tin nhắn",
+          "type": "string"
+        },
+        "thread_name": {
+          "description": "Tên hiển thị của hội thoại",
+          "type": "string"
+        },
+        "to_id": {
+          "description": "ID người nhận hoặc nhóm",
+          "type": "string"
+        },
+        "when": {
+          "description": "Thời điểm phát tin: +15m, +2h, HH:MM, hoặc YYYY-MM-DD HH:MM",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to_id",
+        "text",
+        "when"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_list_scheduled",
+    "description": "Liệt kê các tin nhắn hẹn giờ chưa gửi (lọc theo hội thoại nếu có)",
+    "input_schema": {
+      "properties": {
+        "thread_id": {
+          "description": "ID hội thoại cần lọc (tùy chọn)",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_cancel_scheduled",
+    "description": "Hủy một tin nhắn hẹn giờ chưa gửi theo ID",
+    "input_schema": {
+      "properties": {
+        "id": {
+          "description": "ID tin nhắn hẹn giờ (lấy từ zalo_list_scheduled)",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_list_unread",
+    "description": "Liệt kê hội thoại có tin nhắn chưa đọc (theo mốc đã đọc lưu cục bộ)",
+    "input_schema": {
+      "properties": {
+        "limit": {
+          "description": "Số hội thoại tối đa (mặc định 50)",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_mark_read",
+    "description": "Đánh dấu đã đọc một hội thoại (gửi xác nhận đã xem lên Zalo và lưu mốc đã đọc)",
+    "input_schema": {
+      "properties": {
+        "is_group": {
+          "description": "true nếu là nhóm (mặc định: tra trong lịch sử)",
+          "type": "boolean"
+        },
+        "msg_id": {
+          "description": "ID tin cuối đã đọc (mặc định: tin mới nhất đã lưu)",
+          "type": "string"
+        },
+        "thread_id": {
+          "description": "ID hội thoại hoặc nhóm",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread_id"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_send_file",
+    "description": "Gửi ảnh/video/tệp từ máy tới người dùng hoặc nhóm. Chỉ cho phép tệp nằm trong thư mục khai báo ở CTDOZLITE_MCP_FILE_ROOTS",
+    "input_schema": {
+      "properties": {
+        "caption": {
+          "description": "Chú thích kèm theo (tùy chọn)",
+          "type": "string"
+        },
+        "file_path": {
+          "description": "Đường dẫn tuyệt đối tới tệp, ví dụ C:\\Users\\ban\\Documents\\baocao.pdf",
+          "type": "string"
+        },
+        "is_group": {
+          "description": "true nếu gửi vào nhóm",
+          "type": "boolean"
+        },
+        "to_id": {
+          "description": "ID người nhận hoặc nhóm",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to_id",
+        "file_path"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_privacy",
+    "description": "Xem hoặc bật/tắt quyền LLM đọc ảnh/file của 1 thread (mặc định TẮT)",
+    "input_schema": {
+      "properties": {
+        "action": {
+          "description": "'status', 'on', hoặc 'off'",
+          "type": "string"
+        },
+        "thread_id": {
+          "description": "ID hội thoại",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "thread_id"
+      ],
+      "type": "object"
+    },
+    "annotations": null
+  },
+  {
+    "server_id": "zalo",
+    "name": "zalo_configure_autoreply",
+    "description": "Xem hoặc thêm quy tắc tự động trả lời tin nhắn theo từ khóa",
+    "input_schema": {
+      "properties": {
+        "action": {
+          "description": "'list', 'add', hoặc 'clear'",
+          "type": "string"
+        },
+        "keyword": {
+          "description": "Từ khóa kích hoạt (khi action='add')",
+          "type": "string"
+        },
+        "match_mode": {
+          "description": "'contains', 'exact', hoặc 'prefix'",
+          "type": "string"
+        },
+        "reply_text": {
+          "description": "Nội dung tự động trả lời (khi action='add')",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "annotations": null
   }
 ]

@@ -1,0 +1,50 @@
+id = "video-vfx-pipeline"
+name = "Video VFX Pipeline: EffectCraft -> FilmCraft"
+description = "Tạo overlay chuyển động/VFX trong suốt bằng EffectCraft (ProRes 4444 RGBA hoặc PNG Sequence RGBA), ghép lên track V2+ trong FilmCraft cùng footage gốc, chỉnh màu Lumetri/âm thanh/phụ đề SRT và xuất MP4 H.264."
+tainted_input = false
+servers = ["effect", "film"]
+
+[tool_tiers]
+# EffectCraft (v0.27.0 verified)
+"effect__doc_inspect" = "ReadOnly"
+"effect__get_comp" = "ReadOnly"
+"effect__describe_command" = "ReadOnly"
+"effect__list_effects" = "ReadOnly"
+"effect__render_frame" = "ReadOnly"
+"effect__render_preview" = "ReadOnly"
+"effect__open_project" = "DraftWrite"
+"effect__save_project" = "DraftWrite"
+"effect__execute_command" = "DraftWrite"
+"effect__command_run" = "DraftWrite"
+"effect__batch" = "DraftWrite"
+"effect__add_keyframe" = "DraftWrite"
+"effect__add_effect" = "DraftWrite"
+# FilmCraft (v0.21.1 verified)
+"film__project_inspect" = "ReadOnly"
+"film__sequence_inspect" = "ReadOnly"
+"film__command_list" = "ReadOnly"
+"film__render_frame" = "ReadOnly"
+"film__render_preview" = "ReadOnly"
+"film__media_import" = "DraftWrite"
+"film__command_run" = "DraftWrite"
+"film__command_batch" = "DraftWrite"
+# Local file verification
+"file__inspect" = "ReadOnly"
+
+[[steps]]
+id = "effect_overlay"
+description = "Tạo comp không nền solid (`comp.new` -> `layer.newText` / `layer.newShape` -> `effect__add_keyframe` với `timeBase: \"comp\"` -> `effect__add_effect` vd `ec.stylize.glow`), kiểm tra bằng `effect__render_frame {transparent:true}` và lưu `.ecproj` (hoặc CLI `effectcraft-cli render --format prores --prores 4444 --channels rgba --out overlay.mov`; nếu xuất PNG sequence phải lọc `*.png` để né `.effectcraft-cleanup-*`)."
+server = "effect"
+expected_output = "overlay.mov"
+
+[[steps]]
+id = "film_assemble"
+description = "Import footage + `overlay.mov` qua `film__media_import`, dựng timeline (`timeline.place`, `timeline.razor`, `sequence.applyVideoTransition`), chỉnh màu `lumetri`, ducking `essentialSound.generateDucking`, tạo phụ đề `captions.newTrack` / `captions.add` / `captions.export` (ticks = `254016000000`/s)."
+server = "film"
+expected_output = "project.fcproj"
+
+[[steps]]
+id = "film_export"
+description = "Kiểm tra frame bằng `film__render_frame`, sau đó xuất H.264 MP4 qua `film__command_run` (`file.exportMedia`) hoặc CLI `filmcraft-cli export final.mp4 --format h264` (trên Windows hiện `hevc`/`av1` unavailable). Xác nhận file đích bằng `file__inspect`."
+server = "film"
+expected_output = "final.mp4"

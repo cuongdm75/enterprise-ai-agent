@@ -117,28 +117,57 @@ mod tests {
     use crate::overrides::ToolOverride;
 
     #[test]
-    fn bundled_catalog_and_overrides_cover_all_eleven_craft_apps() {
+    fn bundled_catalog_and_overrides_cover_all_fifteen_craft_apps() {
         let tools = bundled_craft_tools().unwrap();
-        assert_eq!(tools.len(), 217);
+        assert_eq!(tools.len(), 310);
 
         let overrides = bundled_craft_overrides().unwrap();
         assert_eq!(overrides.len(), 220);
 
         let embedder = default_embedder();
         let registry = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
-        assert_eq!(registry.len(), 217);
+        assert_eq!(registry.len(), 310);
         assert_eq!(registry.embedder_dim, 384);
 
         for app in [
-            "word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film", "effect",
+            "word",
+            "grid",
+            "deck",
+            "mail",
+            "note",
+            "pdf",
+            "cad",
+            "fig",
+            "photo",
+            "film",
+            "effect",
+            "solid",
+            "vector",
+            "craft-anything",
+            "zalo",
         ] {
             let count = registry.entries.iter().filter(|e| e.server_id == app).count();
             assert!(count > 0, "expected bundled tools for app `{app}`");
         }
-        assert!(
-            registry.entries.iter().all(|e| e.domain.is_some()),
-            "every bundled Tier-1 Craft tool must map to an AppDomain"
-        );
+        // Specialized apps outside AppDomain (currently `zalo` and `craft-anything`) are explicitly
+        // allowlisted as `domain: None`; every other bundled Craft server MUST map to an AppDomain.
+        for entry in &registry.entries {
+            if matches!(entry.server_id.as_str(), "zalo" | "craft-anything") {
+                assert!(
+                    entry.domain.is_none(),
+                    "expected non-AppDomain server `{}` tool `{}` to stay domain=None",
+                    entry.server_id,
+                    entry.full_name
+                );
+            } else {
+                assert!(
+                    entry.domain.is_some(),
+                    "bundled Tier-1 Craft tool `{}` (server `{}`) must map to an AppDomain",
+                    entry.full_name,
+                    entry.server_id
+                );
+            }
+        }
 
         // Core execution/lifecycle tools are marked core; discovery/UI tools are non-core.
         assert!(registry.get_entry("photo__command_run").unwrap().is_core);

@@ -149,9 +149,23 @@ pub fn default_pdf_grid_word_graph() -> FlowGraph {
 
 pub fn default_mail_triage_graph() -> FlowGraph {
     let mut tool_tiers = BTreeMap::new();
+    // Live MailCraft 0.19.0 MCP tool names
+    tool_tiers.insert("mail__status".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("mail__list_messages".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("mail__read_message".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("mail__list_contacts".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("mail__open_mailbox".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("mail__inspect_mailbox".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("mail__list_folders".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("board__create_task".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("mail__save_mailbox".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert(
+        "mail__send_message".into(),
+        PermissionTier::ExternalSideEffect,
+    );
+    // Legacy / mock-craft-mcp compatibility aliases
     tool_tiers.insert("mail__read_inbox".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("mail__get_message".into(), PermissionTier::ReadOnly);
-    tool_tiers.insert("board__create_task".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("mail__save_draft".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("mail__send".into(), PermissionTier::ExternalSideEffect);
 
@@ -214,8 +228,8 @@ pub fn default_mail_triage_graph() -> FlowGraph {
                 y: 210.0,
                 config: json!({
                     "server": "mail",
-                    "tool": "mail__save_draft",
-                    "description": "Soạn bản nháp thư phản hồi trong workspace (chưa gửi).",
+                    "tool": "mail__save_mailbox",
+                    "description": "Soạn bản nháp thư phản hồi trong workspace qua `mail__save_mailbox` / `file__write_text` (hoặc `mail__save_draft` trên mock — chưa gửi).",
                     "expected_output": "reply_draft.md"
                 }),
             },
@@ -228,8 +242,8 @@ pub fn default_mail_triage_graph() -> FlowGraph {
                 config: json!({
                     "gate_mode": "approval",
                     "server": "mail",
-                    "tool": "mail__send",
-                    "description": "Đề xuất gửi email phản hồi qua MailCraft (bắt buộc chờ quản lý phê duyệt)."
+                    "tool": "mail__send_message",
+                    "description": "Đề xuất gửi email phản hồi qua MailCraft `mail__send_message` (hoặc `mail__send` trên mock; bắt buộc chờ quản lý phê duyệt)."
                 }),
             },
         ],
@@ -504,7 +518,7 @@ pub fn default_cad_qto_graph() -> FlowGraph {
                 config: json!({
                     "server": "grid",
                     "tool": "doc__spec_to_xlsx",
-                    "description": "Ưu tiên `doc__spec_to_xlsx` dựng 3 sheet (`Input`, `Detail`, `Summary`) có công thức `=` và `GRAND_TOTAL` + kiểm toán `doc__xlsx_audit`. Hoặc GridCraft: `grid__new_workbook` -> `grid__write_range` (không truyền `sheet`) / `grid__set_cell {cell, input}` -> `grid__save_workbook`.",
+                    "description": "Ưu tiên `doc__spec_to_xlsx` dựng 3 sheet (`Input`, `Detail`, `Summary`) có công thức `=` và `GRAND_TOTAL` tại `<workspace>/khoi_luong_du_toan.xlsx` (kiểm toán `doc__xlsx_audit` + `doc__ooxml_validate`). Đồng thời xuất `<workspace>/khoi_luong_du_toan.csv` qua GridCraft (`grid__new_workbook` -> `grid__write_range` không truyền `sheet` / `grid__set_cell {cell, input}` -> `grid__save_workbook`; mock: `grid__write_sheet`).",
                     "expected_output": "khoi_luong_du_toan.csv"
                 }),
             },
@@ -805,6 +819,14 @@ pub fn default_video_vfx_pipeline_graph() -> FlowGraph {
 
 pub fn default_meeting_notes_actions_graph() -> FlowGraph {
     let mut tool_tiers = BTreeMap::new();
+    // Live NoteCraft 0.0.44 MCP tool names
+    tool_tiers.insert("note__tree".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("note__search".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("note__read_page".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("note__write_page".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("note__new_notebook".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("note__new_node".into(), PermissionTier::DraftWrite);
+    // Legacy / mock-craft-mcp compatibility aliases
     tool_tiers.insert("note__list_notes".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("note__read_note".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("note__write_note".into(), PermissionTier::DraftWrite);
@@ -839,8 +861,8 @@ pub fn default_meeting_notes_actions_graph() -> FlowGraph {
                 y: 120.0,
                 config: json!({
                     "server": "note",
-                    "tool": "note__write_note",
-                    "description": "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_note`.",
+                    "tool": "note__write_page",
+                    "description": "Chuẩn hóa bối cảnh, quyết định chính và action items bằng `note__write_page` / `file__write_text` (hoặc `note__write_note` trên mock).",
                     "expected_output": "meeting_notes.md"
                 }),
             },

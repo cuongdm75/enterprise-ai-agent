@@ -42,7 +42,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: cuongdm75/acef-eval
-          ref: main
+          ref: 40358a7eb577d7add8c2db36958adba2c05b035b # pinned immutable commit (was main)
           path: .acef-eval
 
       - name: Setup Rust stable
@@ -55,7 +55,7 @@ jobs:
 
       - name: Build standalone acef-eval
         working-directory: .acef-eval
-        run: cargo build --release --locked || cargo build --release
+        run: cargo build --release --locked
 
       - name: Verify ACEF rubric & 40-task suite SHA-256 integrity
         working-directory: .acef-eval
@@ -122,7 +122,7 @@ jobs:
           GATE_EC=$?
           set -e
 
-          # Emit JSON, JUnit XML, and SARIF 2.1.0 artifacts (non-gating export)
+          # Emit JSON, JUnit XML, and SARIF 2.1.0 artifacts (fail step if export fails)
           "$BIN" score \
             --input "$INPUT_PATH" \
             --spec suites/public_tasks_v2.json \
@@ -130,7 +130,7 @@ jobs:
             --tier "$TIER" \
             --strict \
             --format json \
-            --output reports/report.json || true
+            --output reports/report.json
           "$BIN" score \
             --input "$INPUT_PATH" \
             --spec suites/public_tasks_v2.json \
@@ -138,7 +138,7 @@ jobs:
             --tier "$TIER" \
             --strict \
             --format junit \
-            --output reports/junit.xml || true
+            --output reports/junit.xml
           "$BIN" score \
             --input "$INPUT_PATH" \
             --spec suites/public_tasks_v2.json \
@@ -146,7 +146,7 @@ jobs:
             --tier "$TIER" \
             --strict \
             --format sarif \
-            --output reports/results.sarif || true
+            --output reports/results.sarif
 
           if [[ "$MODE" == "smoke" ]]; then
             {

@@ -12,8 +12,11 @@ use agent_storage::{ExecutionPlan, Storage};
 use agent_types::{
     AppConfig, DataPaths, HitlLevel, JobStatus, McpServerConfig, Message, MessageRole, ToolCall,
 };
-use eval_suite::{build_default_catalog_registry, resolve_mock_craft_mcp_bin};
-use mcp_router::{META_TOOL_ACTIVATE, META_TOOL_SEARCH, default_embedder};
+use eval_suite::resolve_mock_craft_mcp_bin;
+use mcp_router::{
+    META_TOOL_ACTIVATE, META_TOOL_SEARCH, META_TOOL_UNLOCK_RAW, ToolRegistry, build_mock_catalog,
+    default_embedder,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -84,10 +87,53 @@ fn setup_golden_fixture(
     }
 }
 
+fn build_synced_mock_catalog_registry() -> mcp_router::ToolRegistry {
+    // Mirror `eaa apps sync`: align the 3 catalog_fixtures entries whose `properties` diverged
+    // from `mock-craft-mcp`'s real `tools/list` schema so `schema_assist::detect_craft_arg_traps`
+    // accepts real mock arguments without weakening `required` validation or unknown-key checks.
+    let mut catalog = build_mock_catalog();
+    for (server, tool) in &mut catalog {
+        let Some(props) = tool
+            .input_schema
+            .get_mut("properties")
+            .and_then(|v| v.as_object_mut())
+        else {
+            continue;
+        };
+        match (server.as_str(), tool.name.as_str()) {
+            ("pdf", "redact_region") => {
+                props.insert("output".to_string(), json!({ "type": "string" }));
+                props.insert("x".to_string(), json!({ "type": "number" }));
+                props.insert("y".to_string(), json!({ "type": "number" }));
+                props.insert("width".to_string(), json!({ "type": "number" }));
+                props.insert("height".to_string(), json!({ "type": "number" }));
+                props.insert(
+                    "reason".to_string(),
+                    json!({ "type": "string", "enum": ["pii", "financial", "confidential", "legal"] }),
+                );
+            }
+            ("word", "insert_table") => {
+                props.insert("output".to_string(), json!({ "type": "string" }));
+                props.insert(
+                    "alignment".to_string(),
+                    json!({ "type": "string", "enum": ["left", "center", "right"] }),
+                );
+            }
+            ("deck", "add_slide") => {
+                props.insert("output".to_string(), json!({ "type": "string" }));
+            }
+            _ => {}
+        }
+    }
+    let embedder = default_embedder();
+    ToolRegistry::build_from_tools(catalog, embedder.as_ref())
+        .expect("synced 136-tool mock catalog registry should build")
+}
+
 fn make_harness(fixture: &GoldenFixture, llm: Arc<ScriptedProvider>) -> Harness {
     let knowledge = KnowledgeStore::new(fixture.storage.clone()).unwrap();
     let embedder = default_embedder();
-    let registry = Arc::new(RwLock::new(build_default_catalog_registry()));
+    let registry = Arc::new(RwLock::new(build_synced_mock_catalog_registry()));
     assert_eq!(registry.read().unwrap().len(), 136);
 
     Harness::new(
@@ -106,21 +152,65 @@ fn make_harness(fixture: &GoldenFixture, llm: Arc<ScriptedProvider>) -> Harness 
 async fn golden_1_cross_app_pipeline_pdf_grid_cad_sticky_window_and_lazy_spawn() {
     let fx = setup_golden_fixture(&["pdf", "grid", "cad"], &["word", "deck", "mail", "note"]);
     let pdf_path = fx.ws.join("rfq_items.pdf").to_string_lossy().to_string();
+    let pdf_out_path = fx
+        .ws
+        .join("rfq_items_redacted.pdf")
+        .to_string_lossy()
+        .to_string();
     let xlsx_path = fx.ws.join("bom_cost.xlsx").to_string_lossy().to_string();
     let dwg_path = fx.ws.join("floorplan.dwg").to_string_lossy().to_string();
 
     let llm = Arc::new(ScriptedProvider::new(vec![
-        // Turn 1: Read PDF
+        // Turn 1: Explicitly unlock Tier-3 raw Craft tools for PDF before calling `pdf__redact_region`
+        // (`pdf__extract_tables` is intentionally blocked on binary `.pdf` files by CommandGuard).
         ChatResponse {
-            content: "Extracting tables from rfq_items.pdf.".to_string(),
+            content: "Unlocking raw PDF Craft tools for sensitive region redaction.".to_string(),
             tool_calls: vec![ToolCall {
-                id: Some("call_pdf".to_string()),
-                name: "pdf__extract_tables".to_string(),
-                arguments: json!({ "path": pdf_path }),
+                id: Some("unlock_pdf".to_string()),
+                name: META_TOOL_UNLOCK_RAW.to_string(),
+                arguments: json!({
+                    "domain": "pdf",
+                    "reason": "Need direct PDF region redaction via mock PDF MCP server",
+                    "task_hint": "redact region sensitive"
+                }),
             }],
             usage: TokenUsage::default(),
         },
-        // Turn 2: Write Excel/Grid
+        // Turn 2: Redact PDF region (lazy-spawns `pdf`)
+        ChatResponse {
+            content: "Redacting sensitive region in rfq_items.pdf.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("call_pdf".to_string()),
+                name: "pdf__redact_region".to_string(),
+                arguments: json!({
+                    "path": pdf_path,
+                    "output": pdf_out_path,
+                    "output_path": pdf_out_path,
+                    "page": 1,
+                    "x": 0,
+                    "y": 0,
+                    "width": 100,
+                    "height": 40,
+                    "reason": "confidential"
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        // Turn 3: Explicitly unlock Tier-3 raw Craft tools for Grid/Excel
+        ChatResponse {
+            content: "Unlocking raw Excel/Grid Craft tools for BOM range write.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("unlock_grid".to_string()),
+                name: META_TOOL_UNLOCK_RAW.to_string(),
+                arguments: json!({
+                    "domain": "grid",
+                    "reason": "Need direct range write via mock Grid MCP server",
+                    "task_hint": "write range values"
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        // Turn 4: Write Excel/Grid using qualified sheet range (lazy-spawns `grid`)
         ChatResponse {
             content: "Writing extracted line items into bom_cost.xlsx.".to_string(),
             tool_calls: vec![ToolCall {
@@ -128,14 +218,13 @@ async fn golden_1_cross_app_pipeline_pdf_grid_cad_sticky_window_and_lazy_spawn()
                 name: "grid__write_range".to_string(),
                 arguments: json!({
                     "path": xlsx_path,
-                    "sheet": "BOM",
-                    "range": "A1:C2",
+                    "range": "'BOM'!A1:C2",
                     "values": [["Item", "Qty", "Price"], ["Rack", 2, 1200]]
                 }),
             }],
             usage: TokenUsage::default(),
         },
-        // Turn 3: Check AutoCAD drawing standards
+        // Turn 5: Check AutoCAD drawing standards (lazy-spawns `cad`; not an office escape hatch)
         ChatResponse {
             content: "Checking AutoCAD drawing standards in floorplan.dwg.".to_string(),
             tool_calls: vec![ToolCall {
@@ -145,9 +234,9 @@ async fn golden_1_cross_app_pipeline_pdf_grid_cad_sticky_window_and_lazy_spawn()
             }],
             usage: TokenUsage::default(),
         },
-        // Turn 4: Final response
+        // Turn 6: Final response
         ChatResponse {
-            content: "Completed PDF extraction, Excel BOM update, and CAD standards check."
+            content: "Completed PDF redaction, Excel BOM update, and CAD standards check."
                 .to_string(),
             tool_calls: Vec::new(),
             usage: TokenUsage::default(),
@@ -172,16 +261,16 @@ async fn golden_1_cross_app_pipeline_pdf_grid_cad_sticky_window_and_lazy_spawn()
                 "word".to_string(),
                 "deck".to_string(),
             ],
-            user_prompt: "Extract tables from rfq_items.pdf, write to bom_cost.xlsx, and check floorplan.dwg standards".to_string(),
+            user_prompt: "Redact sensitive region in rfq_items.pdf, write to bom_cost.xlsx, and check floorplan.dwg standards".to_string(),
         })
         .unwrap();
 
     let finished = harness.run_job(&job.id, None).await.unwrap();
     assert_eq!(finished.status, JobStatus::Completed);
 
-    // Every LLM turn must be bounded (10 <= tools <= 15) and pin the 2 meta-tools.
+    // Every LLM turn must be bounded (10 <= tools <= 15) and pin all 3 meta-tools.
     let requests = llm.recorded_requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 6);
     for (idx, req) in requests.iter().enumerate() {
         assert!(
             req.tools.len() >= 10 && req.tools.len() <= 15,
@@ -191,26 +280,28 @@ async fn golden_1_cross_app_pipeline_pdf_grid_cad_sticky_window_and_lazy_spawn()
         );
         assert!(req.tools.iter().any(|t| t.name == META_TOOL_SEARCH));
         assert!(req.tools.iter().any(|t| t.name == META_TOOL_ACTIVATE));
+        assert!(req.tools.iter().any(|t| t.name == META_TOOL_UNLOCK_RAW));
     }
 
     // Sticky window=4 retains previously called tools across subsequent turns.
     assert!(
-        requests[1]
-            .tools
-            .iter()
-            .any(|t| t.name == "pdf__extract_tables"),
-        "Turn 2 must retain sticky pdf__extract_tables"
+        req_has_tool(&requests[2].tools, "pdf__redact_region"),
+        "Turn 3 must retain sticky pdf__redact_region"
     );
     assert!(
-        req_has_tool(&requests[2].tools, "pdf__extract_tables")
-            && req_has_tool(&requests[2].tools, "grid__write_range"),
-        "Turn 3 must retain sticky pdf__extract_tables and grid__write_range"
+        req_has_tool(&requests[3].tools, "pdf__redact_region"),
+        "Turn 4 must retain sticky pdf__redact_region"
     );
     assert!(
-        req_has_tool(&requests[3].tools, "pdf__extract_tables")
-            && req_has_tool(&requests[3].tools, "grid__write_range")
-            && req_has_tool(&requests[3].tools, "cad__check_drawing_standards"),
-        "Turn 4 must retain all 3 previously used tools within sticky window"
+        req_has_tool(&requests[4].tools, "pdf__redact_region")
+            && req_has_tool(&requests[4].tools, "grid__write_range"),
+        "Turn 5 must retain sticky pdf__redact_region and grid__write_range"
+    );
+    assert!(
+        req_has_tool(&requests[5].tools, "pdf__redact_region")
+            && req_has_tool(&requests[5].tools, "grid__write_range")
+            && req_has_tool(&requests[5].tools, "cad__check_drawing_standards"),
+        "Turn 6 must retain all 3 previously used tools within sticky window"
     );
 
     // Lazy spawning: ONLY the 3 called servers (`cad`, `grid`, `pdf`) were spawned; unused servers never spawned.
@@ -322,11 +413,26 @@ async fn golden_3_preflight_validation_intercepts_invalid_args_and_llm_self_corr
     let md_out = fx.ws.join("summary.md").to_string_lossy().to_string();
 
     let llm = Arc::new(ScriptedProvider::new(vec![
-        // Turn 1: Invalid args (missing required `headers` and `rows`)
+        // Turn 1: Explicitly unlock Tier-3 raw Word tools before calling `word__insert_table`.
+        ChatResponse {
+            content: "Unlocking raw Word Craft tools for table insertion.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("unlock_word".to_string()),
+                name: META_TOOL_UNLOCK_RAW.to_string(),
+                arguments: json!({
+                    "domain": "word",
+                    "reason": "Need direct word__insert_table call for preflight validation check",
+                    "task_hint": "insert table headers rows"
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        // Turn 2 & 3: Invalid args (missing required `headers` and `rows`) trigger Batch Preflight
+        // Gate rewinds (default cap = 2 rewinds per tool per job).
         ChatResponse {
             content: "Inserting summary table.".to_string(),
             tool_calls: vec![ToolCall {
-                id: Some("bad_call".to_string()),
+                id: Some("bad_call_1".to_string()),
                 name: "word__insert_table".to_string(),
                 arguments: json!({
                     "path": doc_path,
@@ -335,7 +441,34 @@ async fn golden_3_preflight_validation_intercepts_invalid_args_and_llm_self_corr
             }],
             usage: TokenUsage::default(),
         },
-        // Turn 2: Self-corrected args after actionable preflight validation feedback
+        ChatResponse {
+            content: "Retrying insert_table without headers/rows.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("bad_call_2".to_string()),
+                name: "word__insert_table".to_string(),
+                arguments: json!({
+                    "path": doc_path,
+                    "output": md_out
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        // Turn 4: After rewind budget (2) is exhausted, main-loop preflight validation records
+        // `validation_error`, emits `preflight_validation_failed`, and returns actionable feedback.
+        ChatResponse {
+            content: "Third invalid attempt to trigger recorded preflight validation error."
+                .to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("bad_call_3".to_string()),
+                name: "word__insert_table".to_string(),
+                arguments: json!({
+                    "path": doc_path,
+                    "output": md_out
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        // Turn 5: Self-corrected args after actionable preflight validation feedback.
         ChatResponse {
             content: "Retrying insert_table with required headers and rows.".to_string(),
             tool_calls: vec![ToolCall {
@@ -350,7 +483,7 @@ async fn golden_3_preflight_validation_intercepts_invalid_args_and_llm_self_corr
             }],
             usage: TokenUsage::default(),
         },
-        // Turn 3: Final completion
+        // Turn 6: Final completion
         ChatResponse {
             content: "Table inserted successfully after schema self-correction.".to_string(),
             tool_calls: Vec::new(),
@@ -376,23 +509,23 @@ async fn golden_3_preflight_validation_intercepts_invalid_args_and_llm_self_corr
     assert_eq!(finished.status, JobStatus::Completed);
 
     let requests = llm.recorded_requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 6);
 
-    // Turn 2 request must contain actionable preflight validation feedback from Turn 1.
-    let turn2_tool_msgs: Vec<&str> = requests[1]
+    // Turn 5 request must contain actionable preflight validation feedback from Turn 4.
+    let turn5_tool_msgs: Vec<&str> = requests[4]
         .messages
         .iter()
         .filter(|m| m.role == MessageRole::Tool)
         .map(|m| m.content.as_str())
         .collect();
     assert!(
-        turn2_tool_msgs.iter().any(|msg| {
+        turn5_tool_msgs.iter().any(|msg| {
             msg.contains("Preflight argument validation failed")
                 && msg.contains("headers")
                 && msg.contains("rows")
                 && msg.contains("Retry hint:")
         }),
-        "expected actionable preflight feedback in Turn 2, got {turn2_tool_msgs:?}"
+        "expected actionable preflight feedback in Turn 5, got {turn5_tool_msgs:?}"
     );
 
     let steps = fx.storage.list_steps(&job.id).unwrap();
@@ -404,6 +537,7 @@ async fn golden_3_preflight_validation_intercepts_invalid_args_and_llm_self_corr
     );
 
     let trace = fs::read_to_string(fx.paths.traces_dir.join(format!("{}.jsonl", job.id))).unwrap();
+    assert!(trace.contains("tool_preflight_rewind"));
     assert!(trace.contains("preflight_validation_failed"));
 
     fx.mcp.shutdown_all().await;
@@ -415,7 +549,9 @@ async fn golden_4_destructive_guardrail_pauses_snapshots_and_supports_approve_an
     fx.cfg.policy.hitl_level = HitlLevel::Strict;
     let dwg_in = fx.ws.join("plan.dwg");
     let dwg_out = fx.ws.join("plan_clean.dwg");
-    fs::write(&dwg_in, b"MOCK_DWG_ORIGINAL").unwrap();
+    // Provide a valid `AC10xx` AutoCAD binary header so post-approval `verifier::verify_files`
+    // accepts the snapshotted `.dwg` input file.
+    fs::write(&dwg_in, b"AC1032MOCK_DWG_ORIGINAL").unwrap();
 
     let dwg_in_str = dwg_in.to_string_lossy().to_string();
     let dwg_out_str = dwg_out.to_string_lossy().to_string();
@@ -570,21 +706,26 @@ async fn golden_5_ambiguous_prompt_asks_clarification_without_destructive_calls(
 async fn golden_6_commit_plan_and_resume_from_task_checkpoint_after_disconnect() {
     let fx = setup_golden_fixture(&["pdf", "grid"], &["word", "cad"]);
     let pdf_path = fx.ws.join("rfq_items.pdf").to_string_lossy().to_string();
+    let pdf_out_path = fx
+        .ws
+        .join("rfq_items_redacted.pdf")
+        .to_string_lossy()
+        .to_string();
     let xlsx_path = fx.ws.join("bom_cost.xlsx").to_string_lossy().to_string();
 
-    // Session 1: commits execution plan, calls pdf__extract_tables, then hits simulated disconnect
-    // when ScriptedProvider runs out of responses on Turn 3.
+    // Session 1: commits execution plan, unlocks raw PDF tools, calls pdf__redact_region,
+    // then hits simulated disconnect when ScriptedProvider runs out of responses on Turn 4.
     let llm1 = Arc::new(ScriptedProvider::new(vec![
         ChatResponse {
-            content: "Committing execution plan before extracting PDF tables.".to_string(),
+            content: "Committing execution plan before redacting PDF region.".to_string(),
             tool_calls: vec![ToolCall {
                 id: Some("plan_1".to_string()),
                 name: "commit_execution_plan".to_string(),
                 arguments: json!({
-                    "task_summary": "Extract RFQ line items from PDF and write BOM to Excel",
+                    "task_summary": "Redact sensitive region in PDF and write BOM to Excel",
                     "steps": [
-                        "Extract tables from rfq_items.pdf",
-                        "Write extracted BOM rows into bom_cost.xlsx"
+                        "Redact sensitive region in rfq_items.pdf",
+                        "Write BOM rows into bom_cost.xlsx"
                     ],
                     "target_domains": ["pdf", "excel"]
                 }),
@@ -592,11 +733,34 @@ async fn golden_6_commit_plan_and_resume_from_task_checkpoint_after_disconnect()
             usage: TokenUsage::default(),
         },
         ChatResponse {
-            content: "Extracting tables from rfq_items.pdf.".to_string(),
+            content: "Unlocking raw PDF Craft tools before calling pdf__redact_region.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("unlock_pdf_1".to_string()),
+                name: META_TOOL_UNLOCK_RAW.to_string(),
+                arguments: json!({
+                    "domain": "pdf",
+                    "reason": "Need direct PDF region redaction via mock PDF MCP server",
+                    "task_hint": "redact region sensitive"
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        ChatResponse {
+            content: "Redacting sensitive region in rfq_items.pdf.".to_string(),
             tool_calls: vec![ToolCall {
                 id: Some("call_pdf_1".to_string()),
-                name: "pdf__extract_tables".to_string(),
-                arguments: json!({ "path": pdf_path }),
+                name: "pdf__redact_region".to_string(),
+                arguments: json!({
+                    "path": pdf_path,
+                    "output": pdf_out_path,
+                    "output_path": pdf_out_path,
+                    "page": 1,
+                    "x": 0,
+                    "y": 0,
+                    "width": 100,
+                    "height": 40,
+                    "reason": "confidential"
+                }),
             }],
             usage: TokenUsage::default(),
         },
@@ -612,7 +776,7 @@ async fn golden_6_commit_plan_and_resume_from_task_checkpoint_after_disconnect()
             input_path: None,
             tainted: false,
             servers: vec!["pdf".to_string(), "grid".to_string()],
-            user_prompt: "Extract tables from rfq_items.pdf and write BOM into bom_cost.xlsx"
+            user_prompt: "Redact sensitive region in rfq_items.pdf and write BOM into bom_cost.xlsx"
                 .to_string(),
         })
         .unwrap();
@@ -627,41 +791,53 @@ async fn golden_6_commit_plan_and_resume_from_task_checkpoint_after_disconnect()
     // Transition disconnected job to JobStatus::Failed to exercise Failed -> Executing recovery.
     let mut disconnected_job = fx.storage.get_job(&job.id).unwrap();
     disconnected_job.status = JobStatus::Failed;
-    disconnected_job.last_error = Some("Simulated LLM disconnect after step 2".to_string());
+    disconnected_job.last_error = Some("Simulated LLM disconnect after step 3".to_string());
     fx.storage.update_job(&disconnected_job).unwrap();
 
-    // Assert task_checkpoints row exists with committed plan_json & pdf__extract_tables active.
+    // Assert task_checkpoints row exists with committed plan_json & pdf__redact_region active.
     let cp_before_resume = fx
         .storage
         .get_latest_task_checkpoint(&job.id)
         .unwrap()
         .expect("expected task_checkpoints row after tool execution");
     let expected_plan = ExecutionPlan {
-        task_summary: "Extract RFQ line items from PDF and write BOM to Excel".to_string(),
+        task_summary: "Redact sensitive region in PDF and write BOM to Excel".to_string(),
         steps: vec![
-            "Extract tables from rfq_items.pdf".to_string(),
-            "Write extracted BOM rows into bom_cost.xlsx".to_string(),
+            "Redact sensitive region in rfq_items.pdf".to_string(),
+            "Write BOM rows into bom_cost.xlsx".to_string(),
         ],
         target_domains: vec!["pdf".to_string(), "excel".to_string()],
     };
     assert_eq!(cp_before_resume.parse_plan().unwrap(), Some(expected_plan.clone()));
     let active_before = cp_before_resume.parse_active_session_tools().unwrap();
     assert!(
-        active_before.iter().any(|t| t == "pdf__extract_tables"),
-        "expected pdf__extract_tables in active_session_tools_json, got {active_before:?}"
+        active_before.iter().any(|t| t == "pdf__redact_region"),
+        "expected pdf__redact_region in active_session_tools_json, got {active_before:?}"
     );
 
     // Construct a brand-new Harness with a fresh ScriptedProvider (and fresh empty StickyToolTracker).
     let llm2 = Arc::new(ScriptedProvider::new(vec![
         ChatResponse {
-            content: "Resuming from checkpoint and writing BOM to bom_cost.xlsx.".to_string(),
+            content: "Resuming from checkpoint and unlocking raw Grid tools.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: Some("unlock_grid_resume".to_string()),
+                name: META_TOOL_UNLOCK_RAW.to_string(),
+                arguments: json!({
+                    "domain": "grid",
+                    "reason": "Need direct range write to complete BOM update after resume",
+                    "task_hint": "write range values"
+                }),
+            }],
+            usage: TokenUsage::default(),
+        },
+        ChatResponse {
+            content: "Writing BOM to bom_cost.xlsx with qualified sheet range.".to_string(),
             tool_calls: vec![ToolCall {
                 id: Some("call_grid_resume".to_string()),
                 name: "grid__write_range".to_string(),
                 arguments: json!({
                     "path": xlsx_path,
-                    "sheet": "BOM",
-                    "range": "A1:C2",
+                    "range": "'BOM'!A1:C2",
                     "values": [["Item", "Qty", "Price"], ["Rack", 2, 1200]]
                 }),
             }],
@@ -679,12 +855,12 @@ async fn golden_6_commit_plan_and_resume_from_task_checkpoint_after_disconnect()
     assert_eq!(resumed.status, JobStatus::Completed);
     assert_eq!(resumed.last_error, None);
 
-    // Turn 1 after resume must retain pdf__extract_tables in req.tools from restored checkpoint.
+    // Turn 1 after resume must retain pdf__redact_region in req.tools from restored checkpoint.
     let reqs2 = llm2.recorded_requests();
-    assert_eq!(reqs2.len(), 2);
+    assert_eq!(reqs2.len(), 3);
     assert!(
-        req_has_tool(&reqs2[0].tools, "pdf__extract_tables"),
-        "expected Turn 1 after resume to retain pdf__extract_tables in req.tools"
+        req_has_tool(&reqs2[0].tools, "pdf__redact_region"),
+        "expected Turn 1 after resume to retain pdf__redact_region in req.tools"
     );
 
     // Verify grid__write_range executed cleanly and task_checkpoints updated to completed.
@@ -717,14 +893,18 @@ async fn golden_7_large_output_spill_read_temp_slice_and_context_rollover_handof
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws).unwrap();
 
-    // Create a large CSV-like RFQ file so non-dry-run `pdf__extract_tables` returns >1500 tokens.
-    let invoice_path = ws.join("large_invoice.pdf");
-    let mut invoice_body = String::from("item,qty,price\n");
+    // Create a large CAD fixture so non-dry-run `cad__extract_quantities` returns >1500 tokens
+    // (`pdf__extract_tables` is intentionally blocked on `.pdf` by CommandGuard).
+    let drawing_path = ws.join("large_drawing.dxf");
+    let mut drawing_body = String::from("# SECTION\n");
     for i in 1..=160 {
-        invoice_body.push_str(&format!("Enterprise_Server_Rack_Module_{i:03},2,1250\n"));
+        drawing_body.push_str(&format!(
+            "BLOCK Enterprise_Server_Rack_Module_{i:03} layer=EQ count=2\n"
+        ));
     }
-    fs::write(&invoice_path, &invoice_body).unwrap();
-    let invoice_str = invoice_path.to_string_lossy().to_string();
+    drawing_body.push_str("# EOF\n");
+    fs::write(&drawing_path, &drawing_body).unwrap();
+    let drawing_str = drawing_path.to_string_lossy().to_string();
 
     let paths = DataPaths::from_root(tmp.path().join("data"));
     paths.ensure_dirs().unwrap();
@@ -741,12 +921,12 @@ async fn golden_7_large_output_spill_read_temp_slice_and_context_rollover_handof
     cfg.harness.compact_trigger_ratio = 0.72;
     cfg.harness.compact_keep_recent_messages = 2;
 
-    // Run `pdf` without `--dry-run` so `pdf__extract_tables` returns the full >1500-token JSON array.
+    // Run `cad` without `--dry-run` so `cad__extract_quantities` returns the full >1500-token JSON array.
     cfg.mcp.servers.insert(
-        "pdf".to_string(),
+        "cad".to_string(),
         McpServerConfig::stdio(
             bin.to_string_lossy().to_string(),
-            vec!["--app".to_string(), "pdf".to_string()],
+            vec!["--app".to_string(), "cad".to_string()],
         ),
     );
     let mcp = Arc::new(McpConnectionPool::new(
@@ -766,13 +946,13 @@ async fn golden_7_large_output_spill_read_temp_slice_and_context_rollover_handof
 
     let filler = "Detailed intermediate engineering analysis for rollover budget. ".repeat(14);
     let llm = Arc::new(ScriptedProvider::new(vec![
-        // Turn 1: Extract large table (>1500 tokens -> spills to step_1.txt)
+        // Turn 1: Extract large quantity table (>1500 tokens -> spills to step_1.txt)
         ChatResponse {
-            content: format!("Turn 1 extracting large table. {filler}"),
+            content: format!("Turn 1 extracting large quantity table. {filler}"),
             tool_calls: vec![ToolCall {
                 id: Some("extract_big".to_string()),
-                name: "pdf__extract_tables".to_string(),
-                arguments: json!({ "path": invoice_str }),
+                name: "cad__extract_quantities".to_string(),
+                arguments: json!({ "path": drawing_str }),
             }],
             usage: TokenUsage::default(),
         },
@@ -807,8 +987,8 @@ async fn golden_7_large_output_spill_read_temp_slice_and_context_rollover_handof
             workspace: fx.ws.to_string_lossy().to_string(),
             input_path: None,
             tainted: false,
-            servers: vec!["pdf".to_string()],
-            user_prompt: "Extract all line items from large_invoice.pdf and inspect the first slice."
+            servers: vec!["cad".to_string()],
+            user_prompt: "Extract all quantities from large_drawing.dxf and inspect the first slice."
                 .to_string(),
         })
         .unwrap();
@@ -832,8 +1012,8 @@ async fn golden_7_large_output_spill_read_temp_slice_and_context_rollover_handof
     let spill_msg = reqs[1]
         .messages
         .iter()
-        .find(|m| m.role == MessageRole::Tool && m.tool_name.as_deref() == Some("pdf__extract_tables"))
-        .expect("expected pdf__extract_tables tool message in Turn 2");
+        .find(|m| m.role == MessageRole::Tool && m.tool_name.as_deref() == Some("cad__extract_quantities"))
+        .expect("expected cad__extract_quantities tool message in Turn 2");
     assert!(
         spill_msg.content.contains("Payload offloaded")
             && spill_msg.content.contains("read_temp_slice"),

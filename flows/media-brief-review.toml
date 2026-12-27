@@ -2,7 +2,7 @@ id = "media-brief-review"
 name = "Nhận brief -> Xử lý tài nguyên -> Trình duyệt"
 description = "Nhận brief chiến dịch (dữ liệu không tin cậy), tạo banner SVG đa kích thước, phụ đề SRT, storyboard, deck trình bày có kiểm chứng tệp thực tế và trình duyệt gửi khách hàng."
 tainted_input = true
-servers = ["vector", "photo", "film", "deck", "mail"]
+servers = ["vector", "photo", "film", "effect", "deck", "mail"]
 
 [tool_tiers]
 "vector__read_svg" = "ReadOnly"
@@ -27,10 +27,20 @@ servers = ["vector", "photo", "film", "deck", "mail"]
 "film__media_import" = "DraftWrite"
 "film__command_run" = "DraftWrite"
 "film__command_batch" = "DraftWrite"
-# Optional EffectCraft alpha-overlay interop (v0.27.0 verified; see docs/filmcraft_effectcraft_guide.md)
+# EffectCraft alpha-overlay interop (v0.27.0 verified; see docs/filmcraft_effectcraft_guide.md)
+"effect__doc_inspect" = "ReadOnly"
+"effect__get_comp" = "ReadOnly"
+"effect__describe_command" = "ReadOnly"
+"effect__list_effects" = "ReadOnly"
 "effect__render_frame" = "ReadOnly"
-"effect__batch" = "DraftWrite"
+"effect__render_preview" = "ReadOnly"
+"effect__open_project" = "DraftWrite"
+"effect__save_project" = "DraftWrite"
 "effect__execute_command" = "DraftWrite"
+"effect__command_run" = "DraftWrite"
+"effect__batch" = "DraftWrite"
+"effect__add_keyframe" = "DraftWrite"
+"effect__add_effect" = "DraftWrite"
 "deck__new_presentation" = "DraftWrite"
 "deck__add_slide" = "DraftWrite"
 "deck__add_shape" = "DraftWrite"

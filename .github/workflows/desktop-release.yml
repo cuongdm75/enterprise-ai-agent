@@ -42,6 +42,9 @@ jobs:
           npm ci
           npm run build
 
+      - name: Run web bridge unit tests
+        run: node --test apps/enterprise-desktop/src-tauri/assets/web_bridge.test.mjs
+
       - name: Pre-build mock-craft-mcp binary
         run: cargo build -p mock-craft-mcp
 
@@ -49,6 +52,18 @@ jobs:
         env:
           OLLAMA_API_KEY: ""
         run: cargo test --workspace --exclude eval-suite
+
+      - name: Run non-perf eval-suite tests
+        env:
+          OLLAMA_API_KEY: ""
+        run: >-
+          cargo test -p eval-suite
+          --test atomic_facade_evals
+          --test sqlite_isolation
+          --test golden_evals
+          --test offline_tool_calling_benchmark
+          --test session7_llm_gateway_e2e
+          --test session10_optimization_pack_e2e
 
   prepare-release:
     needs: rust-checks
@@ -178,6 +193,23 @@ jobs:
         working-directory: apps/enterprise-desktop
         run: npm ci
 
+      - name: Build standalone eaa CLI binary
+        shell: bash
+        env:
+          EAA_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          cargo build --release -p agent-cli --locked
+          mkdir -p dist-cli
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            cp target/release/eaa.exe dist-cli/eaa.exe
+          elif [[ "${RUNNER_OS}" == "macOS" ]]; then
+            arch="$(uname -m)"
+            cp target/release/eaa "dist-cli/eaa-macos-${arch}"
+          else
+            arch="$(uname -m)"
+            cp target/release/eaa "dist-cli/eaa-linux-${arch}"
+          fi
+
       - name: Patch desktop app version
         shell: bash
         env:
@@ -222,6 +254,7 @@ jobs:
             target/release/bundle/nsis/*.exe
             target/release/bundle/dmg/*.dmg
             target/release/bundle/appimage/*.AppImage
+            dist-cli/*
           if-no-files-found: error
 
   publish-release:
@@ -268,7 +301,9 @@ jobs:
             printf '%s' "${CHANGELOG_B64}" | base64 -d
             echo ""
             echo "---"
-            echo "Verified installers and SHA-256 checksums (\`checksums-sha256.txt\`) for Windows, macOS, and Linux are attached to \`${TAG}\`."
+            echo "> **Windows Signing Notice:** Windows NSIS installer and standalone \`eaa.exe\` are currently unsigned (\`Authenticode: NotSigned\`). Windows SmartScreen may display an \"Unknown publisher\" prompt — verify downloaded files against \`checksums-sha256.txt\` before running."
+            echo ""
+            echo "Verified desktop installers, standalone \`eaa\` CLI binaries (\`eaa.exe\`, \`eaa-macos-*\`, \`eaa-linux-*\`), and SHA-256 checksums (\`checksums-sha256.txt\`) for Windows, macOS, and Linux are attached to \`${TAG}\`."
           } > "${RUNNER_TEMP}/release-body.md"
           cat "${RUNNER_TEMP}/release-body.md"
 

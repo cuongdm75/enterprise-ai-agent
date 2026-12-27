@@ -4,25 +4,25 @@
 [[apps]]
 app = "word"
 display_name = "WordCraft"
-version = "0.21.0"
+version = "0.22.0"
 repo = "cuongdm75/wordcraft"
 upstream_repo = "storytold/wordcraft"
 asset_stem = "wordcraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-windows-x64-portable.zip"
-sha256 = "84a967c288c661a6ed08575501e33608cc975da788725a1a3fce170a714b66e0"
+url = "https://github.com/storytold/wordcraft/releases/download/v0.22.0/wordcraft-0.22.0-windows-x64-portable.zip"
+sha256 = "a1776c0ae0f90b652f9a9d2c1a8c25badd793ba0bc1ca4f2f2d63b35755451c6"
 binary_name = "wordcraft-cli.exe"
 
 [apps.targets.macos]
-url = "https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-cli-0.21.0-macos-universal.zip"
-sha256 = "10affbdc798ba17bd5d136422ac94d460fe006fa738412f2d0fcc76b387dcfd0"
+url = "https://github.com/storytold/wordcraft/releases/download/v0.22.0/wordcraft-cli-0.22.0-macos-universal.zip"
+sha256 = "931a40ef3999a34d699b1cc0c8aa84b5458c7a0d11c08d15d9273febdda62d46"
 binary_name = "wordcraft-cli"
 
 [apps.targets.linux]
-url = "https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-linux-x86_64.tar.gz"
-sha256 = "c2528a92a18eed37bd19439323cf86fb67d05088b5c9ef925a5105c2e9b5dde7"
+url = "https://github.com/storytold/wordcraft/releases/download/v0.22.0/wordcraft-0.22.0-linux-x86_64.tar.gz"
+sha256 = "44e619c10939af38dc94b10a5092f3d427899b1dafad6119a5b82aea800d6293"
 binary_name = "wordcraft-cli"
 
 [[apps]]
@@ -52,39 +52,42 @@ binary_name = "gridcraft-cli"
 [[apps]]
 app = "deck"
 display_name = "DeckCraft"
-version = "0.20.0"
+version = "0.21.0"
 repo = "cuongdm75/deckcraft"
 upstream_repo = "storytold/deckcraft"
 asset_stem = "deckcraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-windows-x64-portable.zip"
-sha256 = "742230a2cc80460cac8346d91454e80bdde6b3d722055a517cf61ab8aa9e14b5"
+url = "https://github.com/storytold/deckcraft/releases/download/v0.21.0/deckcraft-0.21.0-windows-x64-portable.zip"
+sha256 = "9944088af847e7a94fba365bc5665849037db074f34556d161e3612ceb1a1661"
 binary_name = "deckcraft-cli.exe"
 
 [apps.targets.macos]
-url = "https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-cli-0.20.0-macos-universal.zip"
-sha256 = "bf4bbf5e44cc6f764c6ef8b6c1aad1479e7ea10871177b0aee752aeeec567dc0"
+url = "https://github.com/storytold/deckcraft/releases/download/v0.21.0/deckcraft-cli-0.21.0-macos-universal.zip"
+sha256 = "a757ee8e2c6abbe29ceff53d4b2945511dd8a2bb27c3772d4602fab63fb082a3"
 binary_name = "deckcraft-cli"
 
 [apps.targets.linux]
-url = "https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.tar.gz"
-sha256 = "3ba276cb994b598aa20dfc3d32aaa39a025deeac59aeaba2c55c120b07d920c8"
+url = "https://github.com/storytold/deckcraft/releases/download/v0.21.0/deckcraft-0.21.0-linux-x86_64.tar.gz"
+sha256 = "d2a1687892d614aa22e727b9b90d459ce563fc2709c7a3f47462cf70e164a65e"
 binary_name = "deckcraft-cli"
 
 [[apps]]
 app = "pdf"
 display_name = "PdfCraft"
-version = "0.23.2"
+# Preserves personal fork cuongdm75/pdfcraft v0.23.1-vector.1 (224 MCP tools + vectors/export-dxf)
+# on Windows. Upstream storytold/pdfcraft v0.23.2 only exposes 217 tools and lacks vectors/export-dxf,
+# so macOS/Linux remain pinned to upstream v0.23.2 fallback because the fork publishes Windows only.
+version = "0.23.1-vector.1"
 repo = "cuongdm75/pdfcraft"
 upstream_repo = "storytold/pdfcraft"
 asset_stem = "pdfcraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-windows-x64-portable.zip"
-sha256 = "8ff837be2c27953da6e22eea943915e491352eb0c7e70440850d88712ab17f4d"
+url = "https://github.com/cuongdm75/pdfcraft/releases/download/v0.23.1-vector.1/pdfcraft-0.23.1-vector.1-windows-x86_64.zip"
+sha256 = "d8177421b2913ca39efcba84b62ea46192ae61c868864ebe4309d0b07f57f342"
 binary_name = "pdfcraft-cli.exe"
 
 [apps.targets.macos]
@@ -100,49 +103,49 @@ binary_name = "pdfcraft-cli"
 [[apps]]
 app = "mail"
 display_name = "MailCraft"
-version = "0.18.0"
+version = "0.19.0"
 repo = "cuongdm75/mailcraft"
 upstream_repo = "UCSLabs/mailcraft"
 asset_stem = "mailcraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.18.0/mailcraft-0.18.0-windows-x64-portable.zip"
-sha256 = "f5bfa067e502ea788eab080f65794a786b4ab1f06125c8b8240c7a661ac4c4a8"
+url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.19.0/mailcraft-0.19.0-windows-x64-portable.zip"
+sha256 = "915b91ac7f718c5ef4df01010b27ca3fafb9f42afb4bf87d37cae511a1216b4e"
 binary_name = "mailcraft-cli.exe"
 
 [apps.targets.macos]
-url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.18.0/mailcraft-cli-0.18.0-macos-universal.zip"
-sha256 = "3e78079ce7f1d6097dce08e32b909e22c73559d6b9cd47fb22745f9bfca41966"
+url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.19.0/mailcraft-cli-0.19.0-macos-universal.zip"
+sha256 = "957ab0af738d4af95998e8f23132c0e92af4fe5bffd7f4bfde9ee2c54438f4a9"
 binary_name = "mailcraft-cli"
 
 [apps.targets.linux]
-url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.18.0/mailcraft-0.18.0-linux-x86_64.tar.gz"
-sha256 = "d2330f50b41c6a86dd2c4fad7f422b3bc2dd233a89122213e8735b27c33e0a70"
+url = "https://github.com/UCSLabs/mailcraft/releases/download/v0.19.0/mailcraft-0.19.0-linux-x86_64.tar.gz"
+sha256 = "8f6bfa75e051297578236c586096dfd519d4f5f26c5ac35829190635119fce5e"
 binary_name = "mailcraft-cli"
 
 [[apps]]
 app = "note"
 display_name = "NoteCraft"
-version = "0.0.37"
+version = "0.0.44"
 repo = "cuongdm75/notecraft"
 upstream_repo = "AlienTechSoftware/notecraft"
 asset_stem = "notecraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.37/notecraft-0.0.37-windows-x64-portable.zip"
-sha256 = "ee20fd89d496fc99e66a93edb9efff694e1cc6556831804a444a8cb5c870ec5c"
+url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.44/notecraft-0.0.44-windows-x64-portable.zip"
+sha256 = "48955bd421f47faa438c00f593bcf994fecf5c627bb775797ae8a25a3983d241"
 binary_name = "notecraft-cli.exe"
 
 [apps.targets.macos]
-url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.37/NoteCraft-cli-0.0.37-macos-aarch64.zip"
-sha256 = "4149748c231ce5ede8e6f5470127acd38627ce3a38f940e3b61d5a04caab04d2"
+url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.44/NoteCraft-cli-0.0.44-macos-aarch64.zip"
+sha256 = "4ed89bb89067a73ac7df0c5ba7a854fa16987ebd209cfe575ab5907b3301aa7d"
 binary_name = "notecraft-cli"
 
 [apps.targets.linux]
-url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.37/notecraft-0.0.37-linux-x86_64.tar.gz"
-sha256 = "da7231cda26bc82a8ff43dc50eb931a1d9c25916e3e41b74e7b42619be320c4f"
+url = "https://github.com/AlienTechSoftware/notecraft/releases/download/v0.0.44/notecraft-0.0.44-linux-x86_64.tar.gz"
+sha256 = "83766d29c6c89759da46f5390662021f18c5dfabd4524115f61f31da65cd6b6d"
 binary_name = "notecraft-cli"
 
 [[apps]]
@@ -172,25 +175,25 @@ binary_name = "cadcraft-cli"
 [[apps]]
 app = "solid"
 display_name = "SolidCraft"
-version = "0.66.0"
+version = "0.74.0"
 repo = "cuongdm75/solidcraft"
 upstream_repo = "tangency-labs/solidcraft"
 asset_stem = "solidcraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.66.0/solidcraft-0.66.0-windows-x64-portable.zip"
-sha256 = "6835af0a86cbfdf87f9f285c583e1d326f9bbb9b0f91fc834b683901b21acaf6"
+url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.74.0/solidcraft-0.74.0-windows-x64-portable.zip"
+sha256 = "f31ffdb93febad0e421023c2df1cd7e802dadfc4194354f7ecb02ff52e70b350"
 binary_name = "solidcraft-cli.exe"
 
 [apps.targets.macos]
-url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.66.0/solidcraft-cli-0.66.0-macos-aarch64.zip"
-sha256 = "e4a473681498b1aba05de5b4bdb0efb05a2352acd449a00dac277aac2487311d"
+url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.74.0/solidcraft-cli-0.74.0-macos-aarch64.zip"
+sha256 = "bd7e82417c5ac42bdaf0a63391d8a3bd970e428a3519d78ada57f900726da250"
 binary_name = "solidcraft-cli"
 
 [apps.targets.linux]
-url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.66.0/solidcraft-0.66.0-linux-x86_64.tar.gz"
-sha256 = "bc07f47aafc4f66679dee2bb9a06318bcc966722e041fcfd4064a3724d91afe6"
+url = "https://github.com/tangency-labs/solidcraft/releases/download/v0.74.0/solidcraft-0.74.0-linux-x86_64.tar.gz"
+sha256 = "4528a29f08244d22d89a0626cee2c8e5ac3c7cfd8abfcddc176be99badd9beee"
 binary_name = "solidcraft-cli"
 
 [[apps]]
@@ -220,25 +223,25 @@ binary_name = "photocraft-cli"
 [[apps]]
 app = "vector"
 display_name = "VectorCraft"
-version = "0.26.0"
+version = "0.27.0"
 repo = "cuongdm75/vectorcraft"
 upstream_repo = "storytold/vectorcraft"
 asset_stem = "vectorcraft"
 mcp_args = ["mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/storytold/vectorcraft/releases/download/v0.26.0/vectorcraft-0.26.0-windows-x64-portable.zip"
-sha256 = "ec1311ff6348cc181fab9789f03f8b9efcce1495ff723554d8baf63d7285d764"
+url = "https://github.com/storytold/vectorcraft/releases/download/v0.27.0/vectorcraft-0.27.0-windows-x64-portable.zip"
+sha256 = "266fddfe5984af7d2d67183237dae39714e0439e0dcc752afadce85b6728f1e3"
 binary_name = "vectorcraft-cli.exe"
 
 [apps.targets.macos]
-url = "https://github.com/storytold/vectorcraft/releases/download/v0.26.0/vectorcraft-cli-0.26.0-macos-universal.zip"
-sha256 = "10a773d0fe76f002b8636823c1a4b1018235e650273530e0c2fe3c782de72b0e"
+url = "https://github.com/storytold/vectorcraft/releases/download/v0.27.0/vectorcraft-cli-0.27.0-macos-universal.zip"
+sha256 = "b9ec8f70eeb06ce7f3cab01f6018d52cab72d0b0c2f3839ab284138ab82b3329"
 binary_name = "vectorcraft-cli"
 
 [apps.targets.linux]
-url = "https://github.com/storytold/vectorcraft/releases/download/v0.26.0/vectorcraft-0.26.0-linux-x86_64.tar.gz"
-sha256 = "46af105429dbf799e1150123ed19e40c546ecfe2a77a9b790a29b7438ce48691"
+url = "https://github.com/storytold/vectorcraft/releases/download/v0.27.0/vectorcraft-0.27.0-linux-x86_64.tar.gz"
+sha256 = "1d1beaa36fb701c503a2b4973bd9d9a402f355779b6b688e3755a8483a2e18f7"
 binary_name = "vectorcraft-cli"
 
 [[apps]]
@@ -305,20 +308,20 @@ binary_name = "Skylark.exe"
 [[apps]]
 app = "zalo"
 display_name = "Zalo Lite"
-version = "0.1.8"
+version = "0.2.0"
 repo = "cuongdm75/ctdozlite"
 upstream_repo = "ctdoteam1110/ctdozlite"
 asset_stem = "ctdozlite"
 mcp_args = ["--mcp"]
 
 [apps.targets.windows]
-url = "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.8/ctdozlite-0.1.8-portable-windows-x86_64.zip"
-sha256 = "9707053f2a8e3c23fc0327425eb2ba8c01fc00dc23666beb678662d53297e010"
+url = "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.0/ctdozlite-0.2.0-portable-windows-x86_64.zip"
+sha256 = "d8362810382fcbf85a9c804f62c800a1d96ae2c1e02b5ef63868a7a449078ad9"
 binary_name = "ctdozlite.exe"
 
 [apps.targets.linux]
-url = "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.8/ctdozlite-0.1.8-linux-x86_64.tar.gz"
-sha256 = "13da92354ccf0c1859656773dc72b6ec43077befb406921133c0dbfeaa9a25cc"
+url = "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.0/ctdozlite-0.2.0-linux-x86_64.tar.gz"
+sha256 = "0252b8c44e0e601f491665d719a7e6a204b30f3b36c0fc445c96e0fdd4293190"
 binary_name = "ctdozlite"
 
 # --- Extra 10 ArtCraft Suite Apps ---
@@ -326,25 +329,25 @@ binary_name = "ctdozlite"
 [[extra_apps]]
 app = "light"
 display_name = "LightCraft"
-version = "0.23.0"
+version = "0.24.0"
 repo = "cuongdm75/lightcraft"
 upstream_repo = "storytold/lightcraft"
 asset_stem = "lightcraft"
 mcp_args = ["mcp"]
 
 [extra_apps.targets.windows]
-url = "https://github.com/storytold/lightcraft/releases/download/v0.23.0/lightcraft-0.23.0-windows-x64-portable.zip"
-sha256 = "e2098447cfe78dbbf4e0a52e73ea63f75eaa543b93ee5a3571cbbb0373965fe6"
+url = "https://github.com/storytold/lightcraft/releases/download/v0.24.0/lightcraft-0.24.0-windows-x64-portable.zip"
+sha256 = "c5e574d2b5740d30c55ae7b29ebeb6f2adaf0d97d76cd411c7b24b4f3256158b"
 binary_name = "lightcraft-cli.exe"
 
 [extra_apps.targets.macos]
-url = "https://github.com/storytold/lightcraft/releases/download/v0.23.0/lightcraft-cli-0.23.0-macos-universal.zip"
-sha256 = "bfbc70891314a1f6486d23c1e2f0264d3b6b294cd0531041be4097fadc76b0ba"
+url = "https://github.com/storytold/lightcraft/releases/download/v0.24.0/lightcraft-cli-0.24.0-macos-universal.zip"
+sha256 = "86146f61052007796b433d8e8e06a5de44379bbfa70c9699af7afe283fcfad53"
 binary_name = "lightcraft-cli"
 
 [extra_apps.targets.linux]
-url = "https://github.com/storytold/lightcraft/releases/download/v0.23.0/lightcraft-0.23.0-linux-x86_64.tar.gz"
-sha256 = "228e148d98f8efc39ff762b5266d44aea65a302778018f871b617c5ce017f16b"
+url = "https://github.com/storytold/lightcraft/releases/download/v0.24.0/lightcraft-0.24.0-linux-x86_64.tar.gz"
+sha256 = "d350154b80d9f28b03f3f7df3d3d252c425a5934005fcee23aed6d1609739f87"
 binary_name = "lightcraft-cli"
 
 [[extra_apps]]
@@ -398,25 +401,25 @@ binary_name = "anicraft-cli"
 [[extra_apps]]
 app = "design"
 display_name = "DesignCraft"
-version = "0.22.0"
+version = "0.23.0"
 repo = "cuongdm75/designcraft"
 upstream_repo = "storytold/designcraft"
 asset_stem = "designcraft"
 mcp_args = ["mcp"]
 
 [extra_apps.targets.windows]
-url = "https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-0.22.0-windows-x64-portable.zip"
-sha256 = "975b67734e1c8f681d31ee070811d30655d7443ece5dafa2598783af818c2b9c"
+url = "https://github.com/storytold/designcraft/releases/download/v0.23.0/designcraft-0.23.0-windows-x64-portable.zip"
+sha256 = "e03b9799bfb778c29c17e7fa39c3763095597701bc243fd988bfda85900a0f47"
 binary_name = "designcraft-cli.exe"
 
 [extra_apps.targets.macos]
-url = "https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-cli-0.22.0-macos-universal.zip"
-sha256 = "f960151bfabac87b6aa413a7ebe92722127db3c9ce2d02b2b6353627ef0e5680"
+url = "https://github.com/storytold/designcraft/releases/download/v0.23.0/designcraft-cli-0.23.0-macos-universal.zip"
+sha256 = "c8ebd8a51514d32f5947359c9b7acd9d00832525d7448b7ecedddab7d009cabf"
 binary_name = "designcraft-cli"
 
 [extra_apps.targets.linux]
-url = "https://github.com/storytold/designcraft/releases/download/v0.22.0/designcraft-0.22.0-linux-x86_64.tar.gz"
-sha256 = "cef3956cbbd4df1087bc845200e59e5c478666a40b1829d4b96592e007fd9ba6"
+url = "https://github.com/storytold/designcraft/releases/download/v0.23.0/designcraft-0.23.0-linux-x86_64.tar.gz"
+sha256 = "571fbaac477cabaf8f4d65a9a03e00d14fd355dbaccbd54107c9c56ded4f5c14"
 binary_name = "designcraft-cli"
 
 [[extra_apps]]
@@ -446,25 +449,25 @@ binary_name = "soundcraft-cli"
 [[extra_apps]]
 app = "texture"
 display_name = "TextureCraft"
-version = "0.7.3"
+version = "0.7.4"
 repo = "cuongdm75/texturecraft"
 upstream_repo = "storytold/texturecraft"
 asset_stem = "texturecraft"
 mcp_args = ["mcp"]
 
 [extra_apps.targets.windows]
-url = "https://github.com/storytold/texturecraft/releases/download/v0.7.3/texturecraft-0.7.3-windows-x64-portable.zip"
-sha256 = "20ed7848d24b342f05bd3491c4ac5593b244a21ff7b2f798f4934a68528d02cd"
+url = "https://github.com/storytold/texturecraft/releases/download/v0.7.4/texturecraft-0.7.4-windows-x64-portable.zip"
+sha256 = "f46c6180e237eaad0a5b07ee509c1ea6f55fcbb837f74f527076e3fdee3b64d5"
 binary_name = "texturecraft-cli.exe"
 
 [extra_apps.targets.macos]
-url = "https://github.com/storytold/texturecraft/releases/download/v0.7.3/texturecraft-cli-0.7.3-macos-universal.zip"
-sha256 = "cd4c28da16e2b053eba2c0f7366bda4f060d00bf0d6fd7f5ace961f8339b7e42"
+url = "https://github.com/storytold/texturecraft/releases/download/v0.7.4/texturecraft-cli-0.7.4-macos-universal.zip"
+sha256 = "b2cfaf5bab0a61dc567dc21af169e9972ceb2a5047c5408ed6cc4cbe0df96a32"
 binary_name = "texturecraft-cli"
 
 [extra_apps.targets.linux]
-url = "https://github.com/storytold/texturecraft/releases/download/v0.7.3/texturecraft-0.7.3-linux-x86_64.tar.gz"
-sha256 = "f60e0afed85e8a9a8eac5d8f880f1e0762c04ea36733cc2bd65ff2beac1e2d4e"
+url = "https://github.com/storytold/texturecraft/releases/download/v0.7.4/texturecraft-0.7.4-linux-x86_64.tar.gz"
+sha256 = "7a7c7bfdb5acd432bf98ef8059b958700e5aa5fa6860a226ac2902127f46c332"
 binary_name = "texturecraft-cli"
 
 [[extra_apps]]
@@ -518,47 +521,48 @@ binary_name = "craft-anything-cli"
 [[extra_apps]]
 app = "stencil"
 display_name = "StencilCraft"
-version = "0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b"
+version = "0.1.1"
 repo = "cuongdm75/stencilcraft"
 upstream_repo = "storytold/stencilcraft"
 asset_stem = "stencilcraft"
 mcp_args = ["mcp"]
 
 [extra_apps.targets.windows]
-url = "https://github.com/storytold/stencilcraft/releases/download/v0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b/stencilcraft-0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b-windows-x86_64-nightly.zip"
-sha256 = "01b6f73af5c33f0461297ffc02c5adbf634ec34fdf87519b9721beda4a9acabf"
+url = "https://github.com/storytold/stencilcraft/releases/download/v0.1.1/stencilcraft-0.1.1-windows-x64-portable.zip"
+sha256 = "f630c0ab67393cc4f63b91941b7bce599593ef6b3e45bf4025f304f05b51db60"
 binary_name = "stencilcraft-cli.exe"
 
 [extra_apps.targets.macos]
-url = "https://github.com/storytold/stencilcraft/releases/download/v0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b/stencilcraft-0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b-macos-aarch64-nightly.zip"
-sha256 = "a76c613bc97a41994bfd59a19909e7d6c2ec954b1778d81d0d23c09ad964b25b"
+url = "https://github.com/storytold/stencilcraft/releases/download/v0.1.1/stencilcraft-cli-0.1.1-macos-universal.zip"
+sha256 = "a14ce496a6374bcc2db0db20c4096b5a20ca4cd2073ddce24dffbd32ec438674"
 binary_name = "stencilcraft-cli"
 
 [extra_apps.targets.linux]
-url = "https://github.com/storytold/stencilcraft/releases/download/v0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b/stencilcraft-0.1.0-nightly.20261216.49755057770.1.gf2a045b8249b-linux-x86_64-nightly.tar.gz"
-sha256 = "5a3bd1a0b0d1cc105222e234cf2247b39c785ad332c5240a2db4782fa2906992"
+url = "https://github.com/storytold/stencilcraft/releases/download/v0.1.1/stencilcraft-0.1.1-linux-x86_64.tar.gz"
+sha256 = "4aa994f8d767f2621b50035d128fad9d424b00945b1591e2132136441d604d36"
 binary_name = "stencilcraft-cli"
 
 [[extra_apps]]
 app = "loop"
 display_name = "LoopCraft"
-version = "0.1.1-nightly.20261214.49229209906.1.g85dd66a75516"
+# Nightly-only upstream (storytold/loopcraft has no stable release yet).
+version = "0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36"
 repo = "cuongdm75/loopcraft"
 upstream_repo = "storytold/loopcraft"
 asset_stem = "loopcraft"
 mcp_args = ["mcp"]
 
 [extra_apps.targets.windows]
-url = "https://github.com/storytold/loopcraft/releases/download/v0.1.1-nightly.20261214.49229209906.1.g85dd66a75516/loopcraft-0.1.1-nightly.20261214.49229209906.1.g85dd66a75516-windows-x86_64-nightly.zip"
-sha256 = "67c396dfb90719e731ccefc44e06d8f4a15ff8a15c80f743078f3b22cf10c5e4"
+url = "https://github.com/storytold/loopcraft/releases/download/v0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36/loopcraft-0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36-windows-x86_64-nightly.zip"
+sha256 = "e48631928c035b27a9791a41c8ccf03cef00c9e5d9cabb4c68d0fd83313e579a"
 binary_name = "loopcraft-cli.exe"
 
 [extra_apps.targets.macos]
-url = "https://github.com/storytold/loopcraft/releases/download/v0.1.1-nightly.20261214.49229209906.1.g85dd66a75516/loopcraft-0.1.1-nightly.20261214.49229209906.1.g85dd66a75516-macos-aarch64-nightly.zip"
-sha256 = "2fcaefc87dd764f860b58f9873a3750b82d53102b944ffd906fa163641b9e9f8"
+url = "https://github.com/storytold/loopcraft/releases/download/v0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36/loopcraft-0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36-macos-aarch64-nightly.zip"
+sha256 = "b865a6bf484215aa0a482500aaf579e49e6b0df1152cf9d0687997047de154f2"
 binary_name = "loopcraft-cli"
 
 [extra_apps.targets.linux]
-url = "https://github.com/storytold/loopcraft/releases/download/v0.1.1-nightly.20261214.49229209906.1.g85dd66a75516/loopcraft-0.1.1-nightly.20261214.49229209906.1.g85dd66a75516-linux-x86_64-nightly.tar.gz"
-sha256 = "b6bb4a13a61b622f376bb8da0c05f1a833782441c0ced40e81f70e78835c9f55"
+url = "https://github.com/storytold/loopcraft/releases/download/v0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36/loopcraft-0.1.1-nightly.20261225.51739432259.1.gb8c44d83bc36-linux-x86_64-nightly.tar.gz"
+sha256 = "6c3aaf23a79b41d141087f78a51e7c564bc0ba4e4fc67978cc93ad7b15c9bd71"
 binary_name = "loopcraft-cli"

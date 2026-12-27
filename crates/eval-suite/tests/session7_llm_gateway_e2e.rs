@@ -134,6 +134,52 @@ async fn spawn_openai_tool_and_final_mock(xlsx_path: String) -> (String, Arc<Ato
                     let tools = req_json["tools"].as_array().expect("routed tools array");
                     assert!(!tools.is_empty(), "expected routed tools on turn 0");
                     assert!(tools.len() <= 12, "dynamic_tool_limit exceeded: {}", tools.len());
+                    assert!(
+                        tools.iter().any(|t| t["function"]["name"] == "unlock_raw_craft_tools"),
+                        "expected unlock_raw_craft_tools exposed on turn 0"
+                    );
+                    json!({
+                        "id": "chatcmpl-s7-0",
+                        "object": "chat.completion",
+                        "model": "gpt-4o",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "Unlocking raw Grid Craft tools for direct range write.",
+                                "tool_calls": [{
+                                    "id": "call_unlock_grid",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "unlock_raw_craft_tools",
+                                        "arguments": json!({
+                                            "domain": "grid",
+                                            "reason": "Direct grid__write_range requested by prompt",
+                                            "task_hint": "write range values"
+                                        }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 1000,
+                            "completion_tokens": 150,
+                            "total_tokens": 1150
+                        }
+                    })
+                } else if turn == 1 {
+                    let msgs = req_json["messages"].as_array().expect("messages array");
+                    assert!(
+                        msgs.iter().any(|m| m["role"] == "tool"),
+                        "expected unlock tool result message on turn {turn}"
+                    );
+                    let tools = req_json["tools"].as_array().expect("routed tools array");
+                    assert!(tools.len() <= 12, "dynamic_tool_limit exceeded: {}", tools.len());
+                    assert!(
+                        tools.iter().any(|t| t["function"]["name"] == "grid__write_range"),
+                        "expected grid__write_range unlocked on turn {turn}"
+                    );
                     json!({
                         "id": "chatcmpl-s7-1",
                         "object": "chat.completion",
@@ -150,8 +196,7 @@ async fn spawn_openai_tool_and_final_mock(xlsx_path: String) -> (String, Arc<Ato
                                         "name": "grid__write_range",
                                         "arguments": json!({
                                             "path": xlsx,
-                                            "sheet": "BOM",
-                                            "range": "A1:C2",
+                                            "range": "'BOM'!A1:C2",
                                             "values": [["Item", "Qty", "Price"], ["Server Rack", 2, 1200]]
                                         }).to_string()
                                     }
@@ -167,9 +212,20 @@ async fn spawn_openai_tool_and_final_mock(xlsx_path: String) -> (String, Arc<Ato
                     })
                 } else {
                     let msgs = req_json["messages"].as_array().expect("messages array");
+                    let tool_msgs: Vec<&Value> =
+                        msgs.iter().filter(|m| m["role"] == "tool").collect();
                     assert!(
-                        msgs.iter().any(|m| m["role"] == "tool"),
-                        "expected tool result message on turn {turn}"
+                        tool_msgs.len() >= 2,
+                        "expected unlock + grid__write_range tool result messages on turn {turn}, got {}",
+                        tool_msgs.len()
+                    );
+                    assert!(
+                        tool_msgs.iter().any(|m| {
+                            m["content"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("\"dry_run\":true") || s.contains("\"dry_run\": true"))
+                        }),
+                        "expected grid__write_range dry_run tool result on turn {turn}"
                     );
                     json!({
                         "id": "chatcmpl-s7-2",
@@ -301,8 +357,8 @@ async fn session7_gateway_anthropic_fallback_to_openai_with_harness_and_router_e
     mcp.shutdown_all().await;
 
     assert_eq!(completed.status, JobStatus::Completed);
-    assert_eq!(completed.token_in, 2600);
-    assert_eq!(completed.token_out, 600);
+    assert_eq!(completed.token_in, 3600);
+    assert_eq!(completed.token_out, 750);
     assert!(
         completed.cost_usd > 0.0,
         "expected job.cost_usd > 0.0, got {}",
@@ -310,8 +366,8 @@ async fn session7_gateway_anthropic_fallback_to_openai_with_harness_and_router_e
     );
 
     let persisted = storage.get_job(&job.id).expect("reload job");
-    assert_eq!(persisted.token_in, 2600);
-    assert_eq!(persisted.token_out, 600);
+    assert_eq!(persisted.token_in, 3600);
+    assert_eq!(persisted.token_out, 750);
     assert!(
         (persisted.cost_usd - completed.cost_usd).abs() < 1e-12,
         "persisted cost_usd {} != returned {}",
@@ -319,20 +375,22 @@ async fn session7_gateway_anthropic_fallback_to_openai_with_harness_and_router_e
         completed.cost_usd
     );
 
-    // Primary Anthropic failed (with retry) on both LLM turns, and OpenAI succeeded on both.
-    assert!(anthropic_hits.load(Ordering::SeqCst) >= 2);
-    assert_eq!(openai_hits.load(Ordering::SeqCst), 2);
+    // Primary Anthropic fails with 503 on Turns 1 & 2, opening the circuit breaker
+    // (`DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 2`, 90s cooldown); Turn 3 skips Anthropic cleanly
+    // without an HTTP hit or failed ledger entry, while OpenAI serves all 3 turns.
+    assert_eq!(anthropic_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(openai_hits.load(Ordering::SeqCst), 3);
 
     // Verify UsageLedger stats.
     let snap = gateway.ledger().snapshot();
-    assert_eq!(snap.successful_calls, 2);
+    assert_eq!(snap.successful_calls, 3);
     assert_eq!(snap.failed_calls, 2);
-    assert_eq!(snap.fallback_calls, 2);
-    assert_eq!(snap.total_prompt_tokens, 2600);
-    assert_eq!(snap.total_completion_tokens, 600);
+    assert_eq!(snap.fallback_calls, 3);
+    assert_eq!(snap.total_prompt_tokens, 3600);
+    assert_eq!(snap.total_completion_tokens, 750);
     assert!(snap.total_cost_usd > 0.0);
     assert_eq!(snap.by_provider["anthropic-primary"].failed_calls, 2);
-    assert_eq!(snap.by_provider["openai-fallback"].successful_calls, 2);
+    assert_eq!(snap.by_provider["openai-fallback"].successful_calls, 3);
 
     // Verify only expected system catalog tables (`mcp_tools`, `tool_embeddings`) exist in SQLite sqlite_master.
     let master_objects: Vec<(String, String)> = storage

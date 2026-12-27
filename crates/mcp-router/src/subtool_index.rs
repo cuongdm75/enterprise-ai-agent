@@ -2609,7 +2609,7 @@ mod tests {
     #[test]
     fn inferred_domain_affinity_prevents_cross_app_subtool_crosstalk() {
         let index = bundled_craft_subtools().unwrap();
-        assert_eq!(index.len(), 6572);
+        assert_eq!(index.len(), 9638);
         assert!(index.iter().all(|e| e.domain.is_some() && !e.subdomain.is_empty()));
         assert_eq!(encode_opt_domain(Some(AppDomain::WebResearch)), 13);
         assert_eq!(encode_opt_domain(Some(AppDomain::Effect)), 14);
@@ -2822,7 +2822,7 @@ mod tests {
             .iter()
             .all(|h| h.subdomain == "formulas_lookup_text_logic"));
 
-        // Strict empty domain (Solid has 0 bundled entries) leaks 0 items.
+        // Solid now ships 1,211 bundled subtools; strict filtering returns only Solid entries.
         let solid_hits = index.search(
             "extrude",
             &SubtoolSearchOptions {
@@ -2832,11 +2832,26 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(solid_hits.is_empty());
+        assert!(!solid_hits.is_empty(), "expected Solid subtool hits for `extrude`");
+        assert!(solid_hits
+            .iter()
+            .all(|h| h.domain == Some(AppDomain::Solid) && h.server_id == "solid"));
+
+        // Strict empty domain (WebResearch has 0 bundled entries) leaks 0 items.
+        let empty_domain_hits = index.search(
+            "search",
+            &SubtoolSearchOptions {
+                top_k: 6,
+                domain: Some(AppDomain::WebResearch),
+                strict_domain_filter: true,
+                ..Default::default()
+            },
+        );
+        assert!(empty_domain_hits.is_empty());
 
         // snapshot_for_servers shares Arc<SubtoolDomainShard> pointers and isolates servers.
         let snap = index.snapshot_for_servers(&["word", "pdf"]);
-        assert_eq!(snap.len(), 685 + 462);
+        assert_eq!(snap.len(), 686 + 462);
         assert_eq!(snap.shards().len(), 2);
         assert!(Arc::ptr_eq(
             snap.shard_for_domain(AppDomain::Word).unwrap(),

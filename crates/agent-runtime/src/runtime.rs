@@ -9050,7 +9050,7 @@ enabled = false
         // Writing to custom output path must NOT mutate runtime's in-memory registry or subtool_index
         assert!(rt.tool_registry().read().unwrap().is_empty());
         assert!(rt.subtool_index().read().unwrap().is_empty());
-        assert_eq!(report.subtool_count, 685);
+        assert_eq!(report.subtool_count, 686);
         assert!(
             report
                 .subtools_index_path
@@ -9221,7 +9221,7 @@ tags = ["runtime-photo-tag"]
         assert!(photo_open.is_core);
         assert!(seeded_rt.paths().tools_index_path.is_file());
         assert!(seeded_rt.paths().subtools_index_path().is_file());
-        assert_eq!(seeded_rt.subtool_index().read().unwrap().len(), 961 + 685);
+        assert_eq!(seeded_rt.subtool_index().read().unwrap().len(), 961 + 686);
     }
 
     #[tokio::test]

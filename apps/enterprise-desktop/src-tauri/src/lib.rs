@@ -109,6 +109,35 @@ fn begin_app_shutdown(app_handle: &tauri::AppHandle, shutdown: &AppShutdownState
     true
 }
 
+/// Resolves an optional isolated data directory override for the desktop app.
+/// Precedence: `--data-dir <path>` / `--data-dir=<path>` CLI flag, then `EAA_DATA_DIR` env var.
+/// Blank or whitespace-only values are ignored.
+pub fn resolve_desktop_data_dir(
+    args: &[String],
+    env_val: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(std::path::PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    env_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -118,7 +147,15 @@ pub fn run() {
         )
         .try_init();
 
-    let runtime = match AgentRuntime::open(None) {
+    let cli_args: Vec<String> = std::env::args().collect();
+    let env_data_dir = std::env::var("EAA_DATA_DIR").ok();
+    let data_dir_override =
+        resolve_desktop_data_dir(cli_args.get(1..).unwrap_or(&[]), env_data_dir.as_deref());
+    if let Some(ref dir) = data_dir_override {
+        tracing::info!(data_dir = %dir.display(), "using isolated data directory override");
+    }
+
+    let runtime = match AgentRuntime::open(data_dir_override) {
         Ok(rt) => rt,
         Err(err) => {
             tracing::error!(error = %err, "failed to initialize AgentRuntime");
@@ -511,5 +548,55 @@ pub fn run() {
             tracing::error!(error = %err, "error while building Enterprise AI Agent desktop application");
             eprintln!("error while building Enterprise AI Agent desktop application: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_desktop_data_dir;
+    use std::path::PathBuf;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_desktop_data_dir_prefers_cli_then_env_and_ignores_blanks() {
+        assert_eq!(resolve_desktop_data_dir(&args(&[]), None), None);
+        assert_eq!(resolve_desktop_data_dir(&args(&[]), Some("   ")), None);
+        assert_eq!(
+            resolve_desktop_data_dir(&args(&["--data-dir", "   "]), Some("")),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_data_dir(&args(&["--data-dir="]), Some("  \t ")),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_data_dir(&args(&["--data-dir"]), None),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_data_dir(&args(&[]), Some("  C:\\tmp\\eaa-env  ")),
+            Some(PathBuf::from("C:\\tmp\\eaa-env"))
+        );
+        assert_eq!(
+            resolve_desktop_data_dir(
+                &args(&["--data-dir", "C:\\tmp\\eaa-cli"]),
+                Some("C:\\tmp\\eaa-env"),
+            ),
+            Some(PathBuf::from("C:\\tmp\\eaa-cli"))
+        );
+        assert_eq!(
+            resolve_desktop_data_dir(
+                &args(&["--other", "--data-dir= C:\\tmp\\eaa-eq "]),
+                Some("C:\\tmp\\eaa-env"),
+            ),
+            Some(PathBuf::from("C:\\tmp\\eaa-eq"))
+        );
+        assert_eq!(
+            resolve_desktop_data_dir(&args(&["--data-dir", "   "]), Some("C:\\tmp\\eaa-env")),
+            Some(PathBuf::from("C:\\tmp\\eaa-env"))
+        );
     }
 }

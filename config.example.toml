@@ -47,10 +47,10 @@ enable_visual_verifier = true
 vision_model = "gemma4:31b"
 # Dynamic semantic/hybrid tool routing (reduces per-turn tool schema tokens):
 dynamic_routing_enabled = true
-dynamic_tool_limit = 16
+dynamic_tool_limit = 12
 # Context window, auto-compaction, tool/file chunking, and optional token budgets:
 context_window_tokens = 32768
-compact_trigger_ratio = 0.72
+compact_trigger_ratio = 0.68
 compact_keep_recent_messages = 8
 max_tool_result_bytes = 8192
 max_file_chunk_bytes = 16384
@@ -69,9 +69,10 @@ max_read_file_bytes = 33554432
 # - "strict": Legacy strict mode; also requires approval for destructive/print Craft App tools.
 hitl_level = "balanced"
 # Allow agent to read files outside the job workspace (read-only; writes are always sandboxed).
-# Note: CADCraft, DeckCraft, and FigCraft support repeatable --automation-read-root CLI flags for external dirs;
-# single-root ArtCraft CLIs (WordCraft, PdfCraft) reject repeated --automation-read-root and confine reads to workspaces_dir,
-# and GridCraft uses `mcp` without root flags.
+# Note: CADCraft, DeckCraft, FigCraft, EffectCraft, PhotoCraft, and VectorCraft support repeatable
+# --automation-read-root CLI flags for external dirs; SolidCraft uses repeatable --allow-path;
+# single-root ArtCraft CLIs (WordCraft, PdfCraft) reject repeated --automation-read-root and confine
+# reads to workspaces_dir, and GridCraft uses `mcp` without root flags.
 allow_external_read = false
 # Optional directory whitelist when allow_external_read is true (empty = any readable path).
 allowed_read_dirs = []

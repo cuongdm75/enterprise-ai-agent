@@ -6,6 +6,7 @@ const FLOW_CAD_QTO: &str = include_str!("../../../flows/cad-qto.toml");
 const FLOW_MEDIA_BRIEF: &str = include_str!("../../../flows/media-brief-review.toml");
 const FLOW_MEETING_NOTES: &str = include_str!("../../../flows/meeting-notes-actions.toml");
 const FLOW_DOC_TO_DECK: &str = include_str!("../../../flows/doc-to-deck.toml");
+const FLOW_VIDEO_VFX_PIPELINE: &str = include_str!("../../../flows/video-vfx-pipeline.toml");
 
 pub fn builtin_flows() -> Vec<FlowDefinition> {
     vec![
@@ -15,6 +16,7 @@ pub fn builtin_flows() -> Vec<FlowDefinition> {
         toml::from_str(FLOW_MEDIA_BRIEF).expect("valid embedded media-brief-review.toml"),
         toml::from_str(FLOW_MEETING_NOTES).expect("valid embedded meeting-notes-actions.toml"),
         toml::from_str(FLOW_DOC_TO_DECK).expect("valid embedded doc-to-deck.toml"),
+        toml::from_str(FLOW_VIDEO_VFX_PIPELINE).expect("valid embedded video-vfx-pipeline.toml"),
     ]
 }
 
@@ -29,7 +31,7 @@ mod tests {
     #[test]
     fn builtin_flows_parse_with_real_artcraft_tools() {
         let flows = builtin_flows();
-        assert_eq!(flows.len(), 6);
+        assert_eq!(flows.len(), 7);
 
         let f1 = get_flow("pdf-grid-word").unwrap();
         assert!(f1.tool_tiers.contains_key("pdf__doc_open"));
@@ -41,7 +43,16 @@ mod tests {
         assert!(f3.tool_tiers.contains_key("grid__save_workbook"));
 
         let f4 = get_flow("media-brief-review").unwrap();
+        assert!(f4.servers.contains(&"effect".to_string()));
         assert!(f4.tool_tiers.contains_key("deck__new_presentation"));
         assert!(f4.tool_tiers.contains_key("deck__save_presentation"));
+
+        let f7 = get_flow("video-vfx-pipeline").unwrap();
+        assert!(!f7.tainted_input);
+        assert!(f7.servers.contains(&"effect".to_string()));
+        assert!(f7.servers.contains(&"film".to_string()));
+        assert!(f7.tool_tiers.contains_key("effect__batch"));
+        assert!(f7.tool_tiers.contains_key("film__command_batch"));
+        assert_eq!(f7.steps.len(), 3);
     }
 }

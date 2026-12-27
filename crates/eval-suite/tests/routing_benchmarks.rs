@@ -10,7 +10,7 @@ use mcp_router::{
     SUBTOOL_INDEX_VERSION, SemanticRoutingCache, StickyToolTracker, SubtoolIndex, SubtoolKind,
     SubtoolSearchOptions, ToolRegistry, build_mock_catalog, bundled_craft_subtools,
     default_embedder, format_relevant_subtools_block, meta_tool_specs, minify_tool_specs,
-    select_turn_tools,
+    select_turn_tools, META_TOOL_ACTIVATE, META_TOOL_SEARCH, META_TOOL_UNLOCK_RAW,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -477,7 +477,9 @@ fn hybrid_routing_benchmark_60_vn_en_queries_recall_at_8_and_sub_2ms_latency() {
         "average retrieval latency {avg_latency_ms:.3}ms exceeded 2.0ms budget"
     );
 
-    // Also verify select_turn_tools pins the 2 meta-tools + sticky + retrieved <= limit.
+    // Also verify select_turn_tools pins the 3 discovery/escape-hatch meta-tools
+    // (`search_available_tools`, `activate_app_domain`, `unlock_raw_craft_tools`)
+    // + sticky + retrieved <= limit.
     let mut tracker = StickyToolTracker::new(5);
     tracker.record_used("grid__read_range");
     let turn = select_turn_tools(
@@ -489,7 +491,10 @@ fn hybrid_routing_benchmark_60_vn_en_queries_recall_at_8_and_sub_2ms_latency() {
         12,
     )
     .unwrap();
-    assert_eq!(turn.meta_tool_count, 2);
+    assert_eq!(turn.meta_tool_count, 3);
+    assert_eq!(turn.tools[0].name, META_TOOL_SEARCH);
+    assert_eq!(turn.tools[1].name, META_TOOL_ACTIVATE);
+    assert_eq!(turn.tools[2].name, META_TOOL_UNLOCK_RAW);
     assert!(turn.tools.len() <= 12);
     assert!(turn.tools.iter().any(|t| t.name == "grid__read_range"));
     assert!(turn.tools.iter().any(|t| t.name == "cad__draw_polyline"));
@@ -728,16 +733,16 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
     let tier1_path = tmp.path().join("tools_index.bin");
     let tier2_path = tmp.path().join("subtools_index.bin");
 
-    // 1. Build & save Tier-1 (217 bundled Craft tools) and Tier-2 (6500+ Craft subtools).
+    // 1. Build & save Tier-1 (310 bundled Craft tools) and Tier-2 (9600+ Craft subtools).
     let embedder = default_embedder();
     let tier1 = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
-    assert_eq!(tier1.len(), 217);
+    assert_eq!(tier1.len(), 310);
     tier1.save_bincode(&tier1_path).unwrap();
 
     let tier2 = bundled_craft_subtools().unwrap();
     assert!(
-        tier2.len() >= 5500,
-        "expected >= 5500 bundled Craft subtools, got {}",
+        tier2.len() >= 9600,
+        "expected >= 9600 bundled Craft subtools, got {}",
         tier2.len()
     );
     tier2.save_bincode(&tier2_path).unwrap();
@@ -760,7 +765,7 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
         let s1 = Instant::now();
         let loaded1 = ToolRegistry::load_bincode(&tier1_path).unwrap();
         t1_load_ns += s1.elapsed().as_nanos();
-        assert_eq!(loaded1.len(), 217);
+        assert_eq!(loaded1.len(), 310);
 
         let s2 = Instant::now();
         let loaded2 = SubtoolIndex::load_bincode(&tier2_path).unwrap();
@@ -860,7 +865,7 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
         "Tier-2 search average {t2_search_avg_ms:.3}ms exceeded {tier2_search_budget_ms}ms budget"
     );
 
-    // Formula vs Command cue verification on real 5800+ catalog.
+    // Formula vs Command cue verification on real 9600+ catalog.
     let formula_hits = loaded_t2.search(
         "hàm VLOOKUP tính tổng excel",
         &SubtoolSearchOptions {

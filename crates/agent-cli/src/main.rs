@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 
 #[derive(Debug, Parser)]
-#[command(name = "eaa", about = "Enterprise AI Agent CLI")]
+#[command(name = "eaa", version, about = "Enterprise AI Agent CLI")]
 struct Cli {
     #[arg(long, global = true, help = "Override user-space data directory")]
     data_dir: Option<PathBuf>,
@@ -327,7 +327,7 @@ enum AppsCmd {
 enum FlowsCmd {
     /// List available Visual DAG Flows
     List,
-    /// Validate and compile a Flow JSON/YAML file
+    /// Validate and compile a Flow JSON/YAML/TOML file
     Validate { file: PathBuf },
     /// Run a saved or built-in Flow by ID
     Run {
@@ -336,6 +336,8 @@ enum FlowsCmd {
         input: Option<PathBuf>,
         #[arg(long)]
         prompt: Option<String>,
+        #[arg(long, help = "Override workspace directory for this flow run")]
+        workspace: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "scripted")]
         llm: LlmMode,
     },
@@ -570,8 +572,19 @@ async fn main() -> Result<()> {
                 flow_id,
                 input,
                 prompt,
+                workspace,
                 llm,
-            } => cmd_flows_run(&paths, &flow_id, input.as_deref(), prompt.as_deref(), llm).await,
+            } => {
+                cmd_flows_run(
+                    &paths,
+                    &flow_id,
+                    input.as_deref(),
+                    prompt.as_deref(),
+                    workspace.as_deref(),
+                    llm,
+                )
+                .await
+            }
         },
         Commands::Mcp { sub } => match sub {
             McpCmd::List => cmd_mcp_list(&paths),
@@ -1006,37 +1019,54 @@ fn cmd_kb_health(paths: &DataPaths, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_run(
+async fn execute_flow_in_workspace(
     paths: &DataPaths,
-    flow_path: &Path,
-    input_path: &Path,
+    flow: &FlowDefinition,
+    input_path: Option<&Path>,
     workspace: &Path,
+    prompt_override: Option<&str>,
     llm_mode: LlmMode,
-) -> Result<()> {
+    source: &str,
+) -> Result<agent_types::Job> {
     paths.ensure_dirs()?;
     fs::create_dir_all(workspace)?;
     let cfg = load_config(paths)?;
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
     let kb = KnowledgeStore::new(storage.clone())?;
 
-    let flow_raw = fs::read_to_string(flow_path)
-        .with_context(|| format!("failed to read flow {}", flow_path.display()))?;
-    let flow: FlowDefinition = toml::from_str(&flow_raw)?;
-
     let ws_canon = normalize_absolute_path(workspace)?;
-    let input_canon = normalize_absolute_path(input_path)?;
+    let input_canon = input_path
+        .map(normalize_absolute_path)
+        .transpose()?;
 
     let ws_str = ws_canon.to_string_lossy().to_string();
-    let input_str = input_canon.to_string_lossy().to_string();
-    let user_prompt = format!(
-        "Execute flow `{}` on input file `{}` and save outputs in workspace `{}`.",
-        flow.name,
-        input_canon.display(),
-        ws_canon.display()
-    );
+    let input_str = input_canon
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+    let user_prompt = prompt_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if let Some(ref inp) = input_canon {
+                format!(
+                    "Execute flow `{}` on input file `{}` and save outputs in workspace `{}`.",
+                    flow.name,
+                    inp.display(),
+                    ws_canon.display()
+                )
+            } else {
+                format!(
+                    "Execute flow `{}` ({}) in workspace `{}`.",
+                    flow.name,
+                    flow.description,
+                    ws_canon.display()
+                )
+            }
+        });
     let llm = build_provider(
         &cfg,
-        purpose_for_flow(&flow, Some(&input_str), &ws_str, &user_prompt),
+        purpose_for_flow(flow, input_str.as_deref(), &ws_str, &user_prompt),
         Some(llm_mode.as_str()),
     )?;
     let cap_cache = Arc::new(McpCapabilityCache::load_or_new(
@@ -1067,22 +1097,33 @@ async fn cmd_run(
     }
     let job = harness.create_job(CreateJobRequest {
         title: flow.name.clone(),
-        source: "cli".to_string(),
+        source: source.to_string(),
         flow: Some(flow.clone()),
-        workspace: ws_canon.to_string_lossy().to_string(),
-        input_path: Some(input_canon.to_string_lossy().to_string()),
+        workspace: ws_str,
+        input_path: input_str,
         tainted: flow.tainted_input,
         servers: flow.servers.clone(),
-        user_prompt: format!(
-            "Execute flow `{}` on input file `{}` and save outputs in workspace `{}`.",
-            flow.name,
-            input_canon.display(),
-            ws_canon.display()
-        ),
+        user_prompt,
     })?;
 
-    let res = harness.run_job(&job.id, Some(&flow)).await?;
+    let res = harness.run_job(&job.id, Some(flow)).await?;
     mcp.shutdown_all().await;
+    Ok(res)
+}
+
+async fn cmd_run(
+    paths: &DataPaths,
+    flow_path: &Path,
+    input_path: &Path,
+    workspace: &Path,
+    llm_mode: LlmMode,
+) -> Result<()> {
+    let flow_raw = fs::read_to_string(flow_path)
+        .with_context(|| format!("failed to read flow {}", flow_path.display()))?;
+    let flow: FlowDefinition = toml::from_str(flow_raw.strip_prefix('\u{feff}').unwrap_or(&flow_raw))?;
+    let res =
+        execute_flow_in_workspace(paths, &flow, Some(input_path), workspace, None, llm_mode, "cli")
+            .await?;
 
     println!("Job ID: {}", res.id);
     println!("Status: {}", res.status.as_str());
@@ -1751,13 +1792,51 @@ fn cmd_flows_list(paths: &DataPaths) -> Result<()> {
     Ok(())
 }
 
+fn validate_flow_definition(def: &FlowDefinition) -> Result<()> {
+    if def.id.trim().is_empty() || def.name.trim().is_empty() {
+        bail!("flow id and name must not be empty");
+    }
+    if def.steps.is_empty() {
+        bail!("flow `{}` must contain at least one step", def.id);
+    }
+    let mut seen_steps = std::collections::HashSet::new();
+    for step in &def.steps {
+        if step.id.trim().is_empty() {
+            bail!("flow `{}` contains a step with an empty id", def.id);
+        }
+        if !seen_steps.insert(step.id.as_str()) {
+            bail!("flow `{}` contains duplicate step id `{}`", def.id, step.id);
+        }
+    }
+    Ok(())
+}
+
+fn validate_flow_file(store: &FlowStore, file: &Path) -> Result<(FlowDefinition, bool)> {
+    let raw = fs::read_to_string(file)
+        .with_context(|| format!("failed to read flow file {}", file.display()))?;
+    let is_toml = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if is_toml {
+        let raw_clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let def: FlowDefinition = toml::from_str(raw_clean)
+            .with_context(|| format!("failed to parse TOML flow {}", file.display()))?;
+        validate_flow_definition(&def)?;
+        Ok((def, true))
+    } else {
+        let graph = store.import_flow(&raw, None)?;
+        let compiled = compile_graph(&graph)?;
+        Ok((compiled, false))
+    }
+}
+
 fn cmd_flows_validate(paths: &DataPaths, file: &Path) -> Result<()> {
     let store = FlowStore::new(paths.flows_dir.clone());
-    let raw = fs::read_to_string(file)?;
-    let graph = store.import_flow(&raw, None)?;
-    let compiled = compile_graph(&graph)?;
+    let (compiled, is_toml) = validate_flow_file(&store, file)?;
+    let kind = if is_toml { "flow" } else { "DAG" };
     println!(
-        "Valid DAG `{}` ({}): {} steps, servers={:?}",
+        "Valid {kind} `{}` ({}): {} steps, servers={:?}",
         compiled.id,
         compiled.name,
         compiled.steps.len(),
@@ -1766,27 +1845,45 @@ fn cmd_flows_validate(paths: &DataPaths, file: &Path) -> Result<()> {
     Ok(())
 }
 
+fn resolve_flow_definition_for_cli(paths: &DataPaths, flow_id: &str) -> Result<FlowDefinition> {
+    let store = FlowStore::new(paths.flows_dir.clone());
+    if let Some(compiled) = store.get_compiled(flow_id)? {
+        return Ok(compiled);
+    }
+    agent_runtime::get_flow(flow_id).ok_or_else(|| anyhow::anyhow!("flow `{flow_id}` not found"))
+}
+
 async fn cmd_flows_run(
     paths: &DataPaths,
     flow_id: &str,
     input: Option<&Path>,
     prompt: Option<&str>,
+    workspace: Option<&Path>,
     llm_mode: LlmMode,
 ) -> Result<()> {
-    let rt = AgentRuntime::open_with_options(
-        Some(paths.root.clone()),
-        RuntimeOpenOptions {
-            background_warmup: false,
-            load_tool_indices: true,
-            open_knowledge: true,
-        },
-    )?;
-    let job_id = rt.start_custom_flow(flow_id, input, prompt, Some(llm_mode.as_str()))?;
-    let res = rt.run(&job_id).await?;
-    rt.mcp_arc().shutdown_all().await;
+    let res = if let Some(ws) = workspace {
+        let flow = resolve_flow_definition_for_cli(paths, flow_id)?;
+        execute_flow_in_workspace(paths, &flow, input, ws, prompt, llm_mode, "flow").await?
+    } else {
+        let rt = AgentRuntime::open_with_options(
+            Some(paths.root.clone()),
+            RuntimeOpenOptions {
+                background_warmup: false,
+                load_tool_indices: true,
+                open_knowledge: true,
+            },
+        )?;
+        let job_id = rt.start_custom_flow(flow_id, input, prompt, Some(llm_mode.as_str()))?;
+        let res = rt.run(&job_id).await?;
+        rt.mcp_arc().shutdown_all().await;
+        res
+    };
     println!("Job ID: {}", res.id);
     println!("Status: {}", res.status.as_str());
     println!("Steps: {}", res.step_count);
+    if let Some(err) = res.last_error {
+        println!("Error: {err}");
+    }
     if res.status == JobStatus::WaitingApproval {
         println!("Pending approval — run: eaa approve {}", res.id);
     }
@@ -2748,7 +2845,7 @@ mod tests {
         )
         .unwrap();
         let fallback_parsed: serde_json::Value = serde_json::from_str(&fallback_json).unwrap();
-        assert_eq!(fallback_parsed["subtools"]["index_total_subtools"], 685);
+        assert_eq!(fallback_parsed["subtools"]["index_total_subtools"], 686);
         assert_eq!(
             fallback_parsed["subtools"]["rows"][0]["server_id"],
             "word"
@@ -3011,5 +3108,88 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_supports_version_and_flows_run_workspace_flag() {
+        let ver_err = Cli::try_parse_from(["eaa", "--version"]).unwrap_err();
+        assert_eq!(ver_err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(ver_err.to_string().contains(env!("CARGO_PKG_VERSION")));
+
+        let parsed = Cli::try_parse_from([
+            "eaa",
+            "flows",
+            "run",
+            "cad-qto",
+            "--workspace",
+            "tmp/flow-ws",
+            "--llm",
+            "scripted",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Flows {
+                sub:
+                    FlowsCmd::Run {
+                        flow_id,
+                        workspace,
+                        llm,
+                        ..
+                    },
+            } => {
+                assert_eq!(flow_id, "cad-qto");
+                assert_eq!(workspace, Some(PathBuf::from("tmp/flow-ws")));
+                assert_eq!(llm.as_str(), "scripted");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flows_validate_accepts_toml_json_and_rejects_invalid_specs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = FlowStore::new(tmp.path().join("flows"));
+        let flows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../flows");
+
+        let (cad, is_toml) = validate_flow_file(&store, &flows_dir.join("cad-qto.toml")).unwrap();
+        assert!(is_toml);
+        assert_eq!(cad.id, "cad-qto");
+        assert!(!cad.steps.is_empty());
+
+        let (vfx, is_toml) =
+            validate_flow_file(&store, &flows_dir.join("video-vfx-pipeline.toml")).unwrap();
+        assert!(is_toml);
+        assert_eq!(vfx.id, "video-vfx-pipeline");
+        assert_eq!(vfx.steps.len(), 3);
+
+        // JSON FlowGraph path still validates via DAG compiler
+        let graph = agent_flows::default_doc_to_deck_graph();
+        let json_path = tmp.path().join("doc-to-deck.json");
+        fs::write(&json_path, serde_json::to_string_pretty(&graph).unwrap()).unwrap();
+        let (compiled, is_toml) = validate_flow_file(&store, &json_path).unwrap();
+        assert!(!is_toml);
+        assert_eq!(compiled.id, "doc-to-deck");
+
+        // Reject TOML with duplicate step IDs
+        let dup_toml = tmp.path().join("dup.toml");
+        fs::write(
+            &dup_toml,
+            r#"
+id = "dup"
+name = "Dup"
+description = "bad"
+servers = ["word"]
+[[steps]]
+id = "s1"
+description = "first"
+server = "word"
+[[steps]]
+id = "s1"
+description = "second"
+server = "word"
+"#,
+        )
+        .unwrap();
+        assert!(validate_flow_file(&store, &dup_toml).is_err());
     }
 }

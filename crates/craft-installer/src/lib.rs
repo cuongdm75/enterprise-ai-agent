@@ -288,14 +288,12 @@ impl CraftInstaller {
         manifest: &AppManifest,
         app_name: &str,
     ) -> Result<InstalledApp> {
-        let policy = manifest
-            .find_entry(app_name)
-            .and_then(|e| e.targets.get(current_os_key()))
-            .filter(|a| !a.sha256.trim().is_empty())
-            .map(|_| ChecksumPolicy::RequireSha256)
-            .unwrap_or(ChecksumPolicy::AllowUnverified);
-        self.install_from_manifest_with_policy(manifest, app_name, policy)
-            .await
+        self.install_from_manifest_with_policy(
+            manifest,
+            app_name,
+            ChecksumPolicy::RequireSha256,
+        )
+        .await
     }
 
     pub async fn install_from_manifest_with_policy(
@@ -2016,9 +2014,8 @@ async fn download_to_temp_and_verify(
     checksum_policy: ChecksumPolicy,
     parent_dir: &Path,
 ) -> Result<(TempDownloadGuard, String)> {
-    let guard = TempDownloadGuard::new_in(parent_dir)?;
-    let actual_sha =
-        stream_url_to_file_and_hash(&resolved.download_url, guard.path(), DOWNLOAD_TIMEOUT).await?;
+    // Resolve expected SHA-256 (manifest/resolved digest or sidecar) before downloading
+    // so missing checksums fail immediately under RequireSha256 without fetching large archives.
     let expected_sha = match resolved
         .sha256
         .as_deref()
@@ -2035,23 +2032,24 @@ async fn download_to_temp_and_verify(
         }
     };
 
-    match expected_sha {
-        Some(exp) => {
-            if actual_sha != exp {
-                return Err(InstallerError::ChecksumMismatch {
-                    expected: exp,
-                    actual: actual_sha,
-                });
-            }
-        }
-        None => {
-            if checksum_policy == ChecksumPolicy::RequireSha256 {
-                return Err(InstallerError::MissingChecksum {
-                    app: entry.app.clone(),
-                    url: resolved.download_url.clone(),
-                });
-            }
-        }
+    if expected_sha.is_none() && checksum_policy == ChecksumPolicy::RequireSha256 {
+        return Err(InstallerError::MissingChecksum {
+            app: entry.app.clone(),
+            url: resolved.download_url.clone(),
+        });
+    }
+
+    let guard = TempDownloadGuard::new_in(parent_dir)?;
+    let actual_sha =
+        stream_url_to_file_and_hash(&resolved.download_url, guard.path(), DOWNLOAD_TIMEOUT).await?;
+
+    if let Some(exp) = expected_sha
+        && actual_sha != exp
+    {
+        return Err(InstallerError::ChecksumMismatch {
+            expected: exp,
+            actual: actual_sha,
+        });
     }
 
     Ok((guard, actual_sha))
@@ -3263,7 +3261,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, InstallerError::MissingChecksum { .. }));
 
-        // Publish bad SHA256SUMS sidecar -> even AllowUnverified must reject mismatch!
+        // Publish bad SHA256SUMS sidecar -> must reject mismatch even without manifest sha256
         let sums_path = dist_dir.join("SHA256SUMS");
         fs::write(
             &sums_path,
@@ -3293,6 +3291,43 @@ mod tests {
         // Deleting binary makes resolve_mcp_command return None instead of stale broken path
         fs::remove_file(&installed.binary_path).unwrap();
         assert!(installer.resolve_mcp_command("grid").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn install_from_manifest_defaults_to_require_sha256_before_download() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let missing_archive = tmp.path().join("missing-archive.zip");
+        let os = current_os_key();
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            os.to_string(),
+            OsArtifact {
+                url: make_file_url(&missing_archive),
+                sha256: String::new(),
+                binary_name: Some("gridcraft-cli.exe".to_string()),
+            },
+        );
+        let manifest = AppManifest {
+            apps: vec![AppManifestEntry {
+                app: "grid".to_string(),
+                version: "0.20.0".to_string(),
+                mcp_args: vec!["mcp".to_string()],
+                targets,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        let err = installer
+            .install_from_manifest(&manifest, "grid")
+            .await
+            .unwrap_err();
+        // Fails with MissingChecksum rather than InvalidFileUrl, proving no download was attempted.
+        assert!(matches!(err, InstallerError::MissingChecksum { .. }));
+        assert_eq!(fs::read_dir(apps_dir.join("grid")).unwrap().count(), 0);
     }
 
     #[test]

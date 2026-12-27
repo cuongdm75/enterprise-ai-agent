@@ -489,20 +489,56 @@ const SOLID_SUBDOMAINS: &[SubtoolSubdomain] = &[
     SubtoolSubdomain {
         domain: Some(AppDomain::Solid),
         id: "model_assembly",
-        label: "3D Features, Sketches & Assemblies",
-        keywords: &["extrude", "revolve", "sketch", "assembly", "mate", "part", "khoi 3d"],
+        label: "3D Features, Bodies, Joints & Assemblies",
+        keywords: &["extrude", "revolve", "solid", "assembly", "joint", "mate", "part", "khoi 3d"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Solid),
+        id: "sketching_constraints",
+        label: "2D Sketches, Profiles & Geometric Constraints",
+        keywords: &["sketch", "profile", "constraint", "dimension", "phac thao", "rang buoc"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Solid),
+        id: "surface_sheet_frame",
+        label: "Surfaces, Freeform, Sheet Metal, Weldments & Frames",
+        keywords: &["surface", "form", "sheet", "weld", "frame", "plastic", "route", "be mat"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Solid),
+        id: "timeline_parameters",
+        label: "Parametric Timeline, Expressions & Configurations",
+        keywords: &["timeline", "parameter", "expr", "config", "tham so", "lich su"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Solid),
+        id: "drawing_annotation",
+        label: "2D Engineering Drawings, Annotations & Markups",
+        keywords: &["drawing", "annotation", "markup", "note", "bend", "ban ve ky thuat"],
     },
     SubtoolSubdomain {
         domain: Some(AppDomain::Solid),
         id: "inspection_bom",
         label: "Interference, Mass Properties & BOM",
-        keywords: &["interference", "mass", "bom", "measure", "inspect", "kiem tra"],
+        keywords: &["interference", "mass", "bom", "measure", "inspect", "diagnostics", "kiem tra"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Solid),
+        id: "rendering_appearance",
+        label: "Rendering, Materials, Appearances & Lighting",
+        keywords: &["render", "appearance", "material", "canvas", "light", "camera", "decal", "vat lieu"],
     },
     SubtoolSubdomain {
         domain: Some(AppDomain::Solid),
         id: "export_mesh",
-        label: "STEP/STL Export & Mesh Conversion",
-        keywords: &["step", "stl", "iges", "mesh", "export", "xuat"],
+        label: "STEP/STL Export, Mesh, File & Document I/O",
+        keywords: &["step", "stl", "iges", "mesh", "export", "file", "document", "xuat"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Solid),
+        id: "workspace_view_ui",
+        label: "Views, Panels, Selection, Libraries & Plugins",
+        keywords: &["view", "tab", "panel", "browser", "library", "plugin", "settings", "select"],
     },
 ];
 
@@ -510,20 +546,56 @@ const VECTOR_SUBDOMAINS: &[SubtoolSubdomain] = &[
     SubtoolSubdomain {
         domain: Some(AppDomain::Vector),
         id: "vector_paths",
-        label: "Bezier Paths, Shapes & Boolean Ops",
-        keywords: &["path", "bezier", "anchor", "shape", "boolean", "curve", "duong ve"],
+        label: "Bezier Paths, Shapes, Objects & Boolean Ops",
+        keywords: &["path", "bezier", "anchor", "shape", "object", "boolean", "curve", "duong ve"],
     },
     SubtoolSubdomain {
         domain: Some(AppDomain::Vector),
         id: "styling_brand",
-        label: "Stroke, Fill, Typography & Brand Swatches",
-        keywords: &["stroke", "fill", "color", "gradient", "font", "swatch", "mau"],
+        label: "Stroke, Fill, Paint, Brushes & Brand Swatches",
+        keywords: &["stroke", "fill", "color", "gradient", "paint", "brush", "swatch", "mau"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Vector),
+        id: "typography_text",
+        label: "Typography, Text Frames, Fonts & Styles",
+        keywords: &["type", "text", "font", "glyph", "charstyle", "parastyle", "chu"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Vector),
+        id: "effects_symbols_3d",
+        label: "Effects, Symbols, Graphs, Perspective & Trace",
+        keywords: &["effect", "symbol", "graph", "perspective", "3d", "trace", "variable", "hieu ung"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Vector),
+        id: "layers_selection",
+        label: "Layers, Selection, Alignment, Guides & Grids",
+        keywords: &["layer", "select", "align", "guide", "grid", "ruler", "snap", "lop"],
     },
     SubtoolSubdomain {
         domain: Some(AppDomain::Vector),
         id: "export_raster",
-        label: "SVG/EPS/PDF & Raster Export",
-        keywords: &["svg", "eps", "export", "raster", "png", "artboard", "xuat"],
+        label: "SVG/EPS/PDF Export, Print, Artboards & File I/O",
+        keywords: &["svg", "eps", "export", "raster", "png", "artboard", "file", "print", "xuat"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Vector),
+        id: "window_view_panels",
+        label: "Workspace Windows, Views & Inspector Panels",
+        keywords: &["window", "view", "panel", "zoom", "workspace", "cua so"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Vector),
+        id: "ui_tools_prefs",
+        label: "UI Controls, Toolbars, Shortcuts & Preferences",
+        keywords: &["ui", "tool", "toolbar", "shortcut", "pref", "help", "learn"],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Vector),
+        id: "addons_edit_automation",
+        label: "Add-ons, Plugins, Libraries, Scripts & Edit History",
+        keywords: &["addon", "plugin", "library", "script", "action", "edit", "clipboard", "batch"],
     },
 ];
 
@@ -624,9 +696,8 @@ pub fn normalize_subdomain_filter(domain: Option<AppDomain>, raw: &str) -> Optio
 /// Deterministically classifies a Tier-2 subtool `(domain, server_id, subtool_id, category, kind)`
 /// into a canonical functional sub-domain identifier.
 ///
-/// Covers 100% of all 6,572 bundled Craft subtools across all 11 bundled Craft apps as well as
-/// `solid` and `vector`, falling back to [`GENERAL_SUBDOMAIN`] (`"general"`) only for
-/// unknown/custom external servers.
+/// Covers 100% of all 9,638 bundled Craft subtools across all 13 Tier-2 bundled Craft apps,
+/// falling back to [`GENERAL_SUBDOMAIN`] (`"general"`) only for unknown/custom external servers.
 pub fn classify_subdomain(
     domain: Option<AppDomain>,
     server_id: &str,
@@ -1937,29 +2008,223 @@ fn classify_note(sid: &str, cat: &str) -> &'static str {
 }
 
 fn classify_solid(sid: &str, cat: &str) -> &'static str {
-    if contains_any(cat, &["export", "mesh", "step", "stl", "iges"])
-        || starts_with_any(sid, &["export", "mesh", "step", "stl"])
+    if starts_with_any(sid, &["sketch.", "profile.", "constraint."]) || contains_any(cat, &["sketch"]) {
+        return "sketching_constraints";
+    }
+    if starts_with_any(
+        sid,
+        &["drawing.", "annotation.", "bend_note.", "design_notes.", "note.", "markup."],
+    ) || contains_any(cat, &["drawing", "annotation"])
+    {
+        return "drawing_annotation";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "export.",
+            "mesh.",
+            "step.",
+            "stl.",
+            "file.",
+            "document.",
+            "doc.",
+            "storage.",
+            "pointcloud.",
+            "scan.",
+        ],
+    ) || contains_any(cat, &["export", "mesh", "step", "stl", "iges"])
     {
         return "export_mesh";
     }
-    if contains_any(cat, &["inspect", "bom", "mass", "interference", "measure"])
-        || starts_with_any(sid, &["inspect", "bom", "mass", "interference", "measure"])
+    if starts_with_any(
+        sid,
+        &[
+            "inspect.",
+            "inspect_",
+            "bom.",
+            "bom_",
+            "mass.",
+            "mass_",
+            "interference.",
+            "interference_",
+            "measure.",
+            "measure_",
+            "diagnostics.",
+            "generator.",
+        ],
+    ) || contains_any(cat, &["inspect", "bom", "mass", "interference", "measure"])
     {
         return "inspection_bom";
+    }
+    if starts_with_any(
+        sid,
+        &["form.", "surface.", "sheet.", "weld.", "frame.", "plastic.", "route.", "gear."],
+    ) || contains_any(cat, &["surface", "sheet metal", "weldment", "frame", "form"])
+    {
+        return "surface_sheet_frame";
+    }
+    if starts_with_any(
+        sid,
+        &["render.", "appearance.", "material.", "canvas.", "light.", "camera.", "decal.", "environment."],
+    ) || contains_any(cat, &["render", "appearance", "material"])
+    {
+        return "rendering_appearance";
+    }
+    if starts_with_any(sid, &["parameters.", "timeline.", "config.", "expr."])
+        || contains_any(cat, &["timeline", "parameter", "configuration"])
+    {
+        return "timeline_parameters";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "view.",
+            "tab.",
+            "panel.",
+            "browser.",
+            "library.",
+            "plugin.",
+            "settings.",
+            "ui.",
+            "select.",
+            "selection.",
+            "named_selection.",
+            "layout.",
+            "edit.",
+            "engine.",
+            "help.",
+            "app.",
+            "pref.",
+            "window.",
+        ],
+    ) || contains_any(cat, &["view", "panel", "tab", "browser", "settings"])
+    {
+        return "workspace_view_ui";
     }
     "model_assembly"
 }
 
 fn classify_vector(sid: &str, cat: &str) -> &'static str {
-    if contains_any(cat, &["export", "raster", "svg", "eps", "png"])
-        || starts_with_any(sid, &["export", "raster", "svg", "eps"])
-    {
+    if starts_with_any(
+        sid,
+        &[
+            "export.",
+            "webexport.",
+            "svginteractivity.",
+            "file.",
+            "document.",
+            "artboard.",
+            "print.",
+            "pdf.",
+            "css.",
+            "assets.",
+            "links.",
+            "dataset.",
+            "raster.",
+            "slice.",
+        ],
+    ) || contains_any(
+        cat,
+        &["export", "raster", "svg", "eps", "print", "document setup", "artboard"],
+    ) {
         return "export_raster";
     }
-    if contains_any(cat, &["style", "brand", "color", "stroke", "fill", "swatch", "font"])
-        || starts_with_any(sid, &["style", "color", "stroke", "fill", "swatch"])
+    if starts_with_any(sid, &["type.", "text.", "charstyle.", "parastyle.", "font.", "glyph."])
+        || contains_any(cat, &["type", "text", "font", "character", "paragraph"])
     {
+        return "typography_text";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "paint.",
+            "swatch.",
+            "brush.",
+            "stroke.",
+            "graphicstyle.",
+            "transparency.",
+            "appearance.",
+            "color.",
+            "recolor.",
+            "gradient.",
+            "livepaint.",
+            "pattern.",
+            "fill.",
+        ],
+    ) || contains_any(
+        cat,
+        &[
+            "style",
+            "brand",
+            "color",
+            "stroke",
+            "fill",
+            "swatch",
+            "gradient",
+            "appearance",
+            "brush",
+            "transparency",
+        ],
+    ) {
         return "styling_brand";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "effect.",
+            "svgfilter.",
+            "imagetrace.",
+            "symbol.",
+            "graph.",
+            "perspective.",
+            "threed.",
+            "variable.",
+            "flattener.",
+            "warp.",
+            "envelope.",
+        ],
+    ) || contains_any(cat, &["effect", "symbol", "graph", "perspective", "trace", "variables"])
+    {
+        return "effects_symbols_3d";
+    }
+    if starts_with_any(sid, &["select.", "layer.", "align.", "guide.", "grid.", "ruler.", "snap."])
+        || contains_any(cat, &["select", "layers"])
+    {
+        return "layers_selection";
+    }
+    if starts_with_any(
+        sid,
+        &["ui.", "toolbar.", "tool.", "shortcuts.", "shortcutset.", "prefs.", "help.", "learn."],
+    ) || sid == "ui"
+    {
+        return "ui_tools_prefs";
+    }
+    if starts_with_any(sid, &["window.", "view.", "panel."])
+        || contains_any(cat, &["window", "view"])
+    {
+        return "window_view_panels";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "addon.",
+            "plugin.",
+            "library.",
+            "script.",
+            "edit.",
+            "clipboard.",
+            "action.",
+            "actionset.",
+            "history.",
+            "batch.",
+            "macro.",
+            "app.",
+            "command.",
+            "engine.",
+        ],
+    ) || contains_any(cat, &["addon", "plugin", "script", "edit"])
+    {
+        return "addons_edit_automation";
     }
     "vector_paths"
 }
@@ -1974,7 +2239,7 @@ mod tests {
     #[test]
     fn classify_subdomain_covers_100_percent_of_bundled_subtools_with_balanced_buckets() {
         let seeds = bundled_craft_seeds().unwrap();
-        assert_eq!(seeds.len(), 6572);
+        assert_eq!(seeds.len(), 9638);
 
         let mut per_app_counts: BTreeMap<String, HashMap<&'static str, usize>> = BTreeMap::new();
         for seed in &seeds {
@@ -2008,7 +2273,7 @@ mod tests {
                 .or_insert(0) += 1;
         }
 
-        assert_eq!(per_app_counts.len(), 11);
+        assert_eq!(per_app_counts.len(), 13);
         for (app, buckets) in &per_app_counts {
             assert!(
                 buckets.len() >= 4,

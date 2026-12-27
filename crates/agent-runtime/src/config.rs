@@ -187,31 +187,62 @@ pub fn repair_mcp_servers_with_workspace(
     repair_mcp_servers_with_policy(apps_dir, workspaces_dir, &[], servers)
 }
 
+fn parse_allow_mock_flag(val: Option<&str>) -> bool {
+    val.map(str::trim)
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
+fn allow_mock_mcp_from_env() -> bool {
+    let val = std::env::var("EAA_ALLOW_MOCK").ok();
+    parse_allow_mock_flag(val.as_deref())
+}
+
+fn is_mock_craft_mcp_command(command: &str) -> bool {
+    Path::new(command)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("mock-craft-mcp"))
+}
+
 pub fn repair_mcp_servers_with_policy(
     apps_dir: &Path,
     workspaces_dir: &Path,
     allowed_read_dirs: &[String],
     servers: &mut BTreeMap<String, McpServerConfig>,
 ) -> bool {
+    repair_mcp_servers_with_policy_and_mock(
+        apps_dir,
+        workspaces_dir,
+        allowed_read_dirs,
+        servers,
+        allow_mock_mcp_from_env(),
+    )
+}
+
+pub(crate) fn repair_mcp_servers_with_policy_and_mock(
+    apps_dir: &Path,
+    workspaces_dir: &Path,
+    allowed_read_dirs: &[String],
+    servers: &mut BTreeMap<String, McpServerConfig>,
+    allow_mock: bool,
+) -> bool {
     let mut changed = false;
     let installer = CraftInstaller::new(apps_dir.to_path_buf());
     let _ = fs::create_dir_all(workspaces_dir);
 
-    // Remove legacy non-business mock-craft-mcp entries from persisted configs.
-    let before_len = servers.len();
-    servers.retain(|_, entry| {
-        if entry.is_business {
-            return true;
+    // Remove legacy non-business mock-craft-mcp entries from persisted configs
+    // unless explicitly opted in via `EAA_ALLOW_MOCK=1` (or `true`) for scripted CLI tests.
+    if !allow_mock {
+        let before_len = servers.len();
+        servers.retain(|_, entry| {
+            if entry.is_business {
+                return true;
+            }
+            !is_mock_craft_mcp_command(&entry.command)
+        });
+        if servers.len() != before_len {
+            changed = true;
         }
-        let is_mock_stem = Path::new(&entry.command)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.eq_ignore_ascii_case("mock-craft-mcp"))
-            .unwrap_or(false);
-        !is_mock_stem
-    });
-    if servers.len() != before_len {
-        changed = true;
     }
 
     // Upgrade installed registry entries (GUI .exe -> *-cli.exe and automation roots -> workspaces_dir + allowed_read_dirs).
@@ -258,7 +289,8 @@ pub fn repair_mcp_servers_with_policy(
 
     for &app in CRAFT_APPS {
         if let Some(existing) = servers.get(app)
-            && existing.is_business
+            && (existing.is_business
+                || (allow_mock && is_mock_craft_mcp_command(&existing.command)))
         {
             continue;
         }
@@ -552,5 +584,57 @@ mod tests {
         );
         assert!(effect_args.contains(&canon_extra));
         assert_eq!(servers["effect"].call_timeout_secs, Some(120));
+    }
+
+    #[test]
+    fn repair_strips_mock_by_default_and_preserves_when_allow_mock_enabled() {
+        assert!(!parse_allow_mock_flag(None));
+        assert!(!parse_allow_mock_flag(Some("")));
+        assert!(!parse_allow_mock_flag(Some("0")));
+        assert!(!parse_allow_mock_flag(Some("false")));
+        assert!(!parse_allow_mock_flag(Some("yes")));
+        assert!(parse_allow_mock_flag(Some("1")));
+        assert!(parse_allow_mock_flag(Some(" 1 ")));
+        assert!(parse_allow_mock_flag(Some("true")));
+        assert!(parse_allow_mock_flag(Some("TRUE")));
+
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let ws_dir = tmp.path().join("workspaces");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let make_servers = || {
+            let mut servers = BTreeMap::new();
+            servers.insert(
+                "cad".to_string(),
+                McpServerConfig::stdio(
+                    "C:\\tools\\mock-craft-mcp.exe".to_string(),
+                    vec!["--app".to_string(), "cad".to_string()],
+                ),
+            );
+            let mut biz = McpServerConfig::stdio(
+                "C:\\tools\\mock-craft-mcp.exe".to_string(),
+                vec!["--app".to_string(), "jira".to_string()],
+            );
+            biz.is_business = true;
+            servers.insert("jira".to_string(), biz);
+            servers
+        };
+
+        let mut stripped = make_servers();
+        let changed_off =
+            repair_mcp_servers_with_policy_and_mock(&apps_dir, &ws_dir, &[], &mut stripped, false);
+        assert!(changed_off);
+        assert!(!stripped.contains_key("cad"));
+        assert!(stripped.contains_key("jira"));
+
+        let mut kept = make_servers();
+        let changed_on =
+            repair_mcp_servers_with_policy_and_mock(&apps_dir, &ws_dir, &[], &mut kept, true);
+        assert!(!changed_on);
+        assert!(kept.contains_key("cad"));
+        assert!(kept.contains_key("jira"));
+        assert_eq!(kept["cad"].args, vec!["--app".to_string(), "cad".to_string()]);
     }
 }

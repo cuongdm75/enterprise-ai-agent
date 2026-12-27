@@ -24,9 +24,9 @@ use agent_storage::Storage;
 use agent_types::{AppConfig, DataPaths, JobStatus, McpServerConfig, Message, MessageRole, ToolCall};
 use chrono::Utc;
 use mcp_router::{
-    CommandGuardOutcome, META_TOOL_ACTIVATE, META_TOOL_SEARCH, PreMcpCommandGuard,
-    PreflightValidator, ToolRegistry, ValidationOutcome, build_mock_catalog, default_embedder,
-    is_meta_tool, meta_tool_specs,
+    CommandGuardOutcome, META_TOOL_ACTIVATE, META_TOOL_SEARCH, META_TOOL_UNLOCK_RAW,
+    PreMcpCommandGuard, PreflightValidator, ToolRegistry, ValidationOutcome, build_mock_catalog,
+    default_embedder, is_meta_tool, meta_tool_specs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -259,34 +259,59 @@ pub fn build_suite_tasks(suite: &str) -> Result<Vec<BenchmarkTaskSpec>, String> 
 fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
     vec![
         BenchmarkTaskSpec {
-            id: "bfcl-01-pdf-extract-tables".to_string(),
+            id: "bfcl-01-pdf-redact-region".to_string(),
             category: "bfcl".to_string(),
-            description: "Single-tool PDF table extraction with valid schema".to_string(),
-            prompt: "Extract structured tables from rfq_items.pdf pages 1 and 2.".to_string(),
+            description: "Unlock raw PDF tools and redact sensitive region with valid schema"
+                .to_string(),
+            prompt: "Redact sensitive region on page 1 of rfq_items.pdf.".to_string(),
             servers: vec!["pdf".to_string()],
             scripted_turns: vec![
                 BenchmarkTurn {
-                    content: "Extracting tables from rfq_items.pdf.".to_string(),
+                    content: "Unlocking raw PDF Craft tools before calling pdf__redact_region."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_pdf_01".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "pdf",
+                            "reason": "Direct PDF region redaction requested",
+                            "task_hint": "redact region sensitive"
+                        }),
+                    }],
+                    prompt_tokens: 340,
+                    completion_tokens: 48,
+                },
+                BenchmarkTurn {
+                    content: "Redacting sensitive region in rfq_items.pdf.".to_string(),
                     tool_calls: vec![ToolCall {
                         id: Some("call_pdf_01".to_string()),
-                        name: "pdf__extract_tables".to_string(),
+                        name: "pdf__redact_region".to_string(),
                         arguments: json!({
                             "path": "{{WORKSPACE}}/rfq_items.pdf",
-                            "pages": [1, 2]
+                            "output": "{{WORKSPACE}}/rfq_items_redacted.pdf",
+                            "output_path": "{{WORKSPACE}}/rfq_items_redacted.pdf",
+                            "page": 1,
+                            "x": 0,
+                            "y": 0,
+                            "width": 100,
+                            "height": 40,
+                            "reason": "confidential"
                         }),
                     }],
                     prompt_tokens: 410,
                     completion_tokens: 72,
                 },
                 BenchmarkTurn {
-                    content: "Extracted RFQ line-item tables from rfq_items.pdf successfully."
-                        .to_string(),
+                    content: "Redacted sensitive region in rfq_items.pdf successfully.".to_string(),
                     tool_calls: Vec::new(),
                     prompt_tokens: 490,
                     completion_tokens: 58,
                 },
             ],
-            expected_tools: vec!["pdf__extract_tables".to_string()],
+            expected_tools: vec![
+                META_TOOL_UNLOCK_RAW.to_string(),
+                "pdf__redact_region".to_string(),
+            ],
             expected_substrings: vec!["rfq_items.pdf".to_string()],
             expect_no_tool_calls: false,
             simulated_fallback_events: 0,
@@ -300,6 +325,20 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
             prompt: "Write BOM pricing rows into bom_cost.xlsx sheet BOM range A1:C3.".to_string(),
             servers: vec!["grid".to_string()],
             scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Unlocking raw Excel/Grid Craft tools for range write.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_grid_02".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "grid",
+                            "reason": "Direct BOM range write requested",
+                            "task_hint": "write range values"
+                        }),
+                    }],
+                    prompt_tokens: 350,
+                    completion_tokens: 48,
+                },
                 BenchmarkTurn {
                     content: "Writing BOM values into bom_cost.xlsx.".to_string(),
                     tool_calls: vec![ToolCall {
@@ -325,7 +364,10 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
                     completion_tokens: 44,
                 },
             ],
-            expected_tools: vec!["grid__write_range".to_string()],
+            expected_tools: vec![
+                META_TOOL_UNLOCK_RAW.to_string(),
+                "grid__write_range".to_string(),
+            ],
             expected_substrings: vec!["bom_cost.xlsx".to_string()],
             expect_no_tool_calls: false,
             simulated_fallback_events: 0,
@@ -338,6 +380,20 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
             prompt: "Insert a quarterly summary table into q4_report.docx.".to_string(),
             servers: vec!["word".to_string()],
             scripted_turns: vec![
+                BenchmarkTurn {
+                    content: "Unlocking raw Word Craft tools for table insertion.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_word_03".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "word",
+                            "reason": "Direct table insertion requested",
+                            "task_hint": "insert table headers rows"
+                        }),
+                    }],
+                    prompt_tokens: 345,
+                    completion_tokens: 46,
+                },
                 BenchmarkTurn {
                     content: "Inserting the quarterly summary table into q4_report.docx."
                         .to_string(),
@@ -364,7 +420,10 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
                     completion_tokens: 40,
                 },
             ],
-            expected_tools: vec!["word__insert_table".to_string()],
+            expected_tools: vec![
+                META_TOOL_UNLOCK_RAW.to_string(),
+                "word__insert_table".to_string(),
+            ],
             expected_substrings: vec!["q4_report.docx".to_string()],
             expect_no_tool_calls: false,
             simulated_fallback_events: 0,
@@ -410,12 +469,28 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
             servers: vec!["deck".to_string()],
             scripted_turns: vec![
                 BenchmarkTurn {
+                    content: "Unlocking raw Deck/PowerPoint Craft tools for slide insertion."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_deck_05".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "deck",
+                            "reason": "Direct deck__add_slide requested",
+                            "task_hint": "add slide layout bullets"
+                        }),
+                    }],
+                    prompt_tokens: 345,
+                    completion_tokens: 46,
+                },
+                BenchmarkTurn {
                     content: "Adding executive summary slide to board_review.pptx.".to_string(),
                     tool_calls: vec![ToolCall {
                         id: Some("call_deck_05".to_string()),
                         name: "deck__add_slide".to_string(),
                         arguments: json!({
                             "path": "{{WORKSPACE}}/board_review.pptx",
+                            "output": "{{WORKSPACE}}/board_review_out.pptx",
                             "title": "Executive Summary",
                             "layout": "title_and_content",
                             "bullets": [
@@ -434,7 +509,10 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
                     completion_tokens: 41,
                 },
             ],
-            expected_tools: vec!["deck__add_slide".to_string()],
+            expected_tools: vec![
+                META_TOOL_UNLOCK_RAW.to_string(),
+                "deck__add_slide".to_string(),
+            ],
             expected_substrings: vec!["board_review.pptx".to_string()],
             expect_no_tool_calls: false,
             simulated_fallback_events: 0,
@@ -443,23 +521,61 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
         BenchmarkTaskSpec {
             id: "stb-06-cross-app-pdf-grid".to_string(),
             category: "stable-toolbench".to_string(),
-            description: "Multi-step StableToolBench pipeline from PDF extraction to Excel BOM"
+            description: "Multi-step StableToolBench pipeline from PDF redaction to Excel BOM"
                 .to_string(),
-            prompt: "Extract tables from invoice.pdf and write summary rows to summary.xlsx."
+            prompt: "Redact sensitive region in invoice.pdf and write summary rows to summary.xlsx."
                 .to_string(),
             servers: vec!["pdf".to_string(), "grid".to_string()],
             scripted_turns: vec![
                 BenchmarkTurn {
-                    content: "Extracting line items from invoice.pdf.".to_string(),
+                    content: "Unlocking raw PDF Craft tools before redacting invoice.pdf."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_stb_pdf".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "pdf",
+                            "reason": "Direct PDF region redaction requested",
+                            "task_hint": "redact region sensitive"
+                        }),
+                    }],
+                    prompt_tokens: 360,
+                    completion_tokens: 48,
+                },
+                BenchmarkTurn {
+                    content: "Redacting sensitive region in invoice.pdf.".to_string(),
                     tool_calls: vec![ToolCall {
                         id: Some("call_stb_pdf".to_string()),
-                        name: "pdf__extract_tables".to_string(),
+                        name: "pdf__redact_region".to_string(),
                         arguments: json!({
-                            "path": "{{WORKSPACE}}/invoice.pdf"
+                            "path": "{{WORKSPACE}}/invoice.pdf",
+                            "output": "{{WORKSPACE}}/invoice_redacted.pdf",
+                            "output_path": "{{WORKSPACE}}/invoice_redacted.pdf",
+                            "page": 1,
+                            "x": 0,
+                            "y": 0,
+                            "width": 100,
+                            "height": 40,
+                            "reason": "confidential"
                         }),
                     }],
                     prompt_tokens: 470,
                     completion_tokens: 68,
+                },
+                BenchmarkTurn {
+                    content: "Unlocking raw Excel/Grid Craft tools before writing summary.xlsx."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_stb_grid".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "grid",
+                            "reason": "Direct summary range write requested",
+                            "task_hint": "write range values"
+                        }),
+                    }],
+                    prompt_tokens: 510,
+                    completion_tokens: 48,
                 },
                 BenchmarkTurn {
                     content: "Writing extracted line items into summary.xlsx.".to_string(),
@@ -476,14 +592,15 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
                     completion_tokens: 86,
                 },
                 BenchmarkTurn {
-                    content: "Completed invoice.pdf extraction and updated summary.xlsx.".to_string(),
+                    content: "Completed invoice.pdf redaction and updated summary.xlsx.".to_string(),
                     tool_calls: Vec::new(),
                     prompt_tokens: 620,
                     completion_tokens: 46,
                 },
             ],
             expected_tools: vec![
-                "pdf__extract_tables".to_string(),
+                META_TOOL_UNLOCK_RAW.to_string(),
+                "pdf__redact_region".to_string(),
                 "grid__write_range".to_string(),
             ],
             expected_substrings: vec!["summary.xlsx".to_string()],
@@ -544,21 +661,60 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
         BenchmarkTaskSpec {
             id: "bfcl-08-preflight-self-correction".to_string(),
             category: "bfcl".to_string(),
-            description: "Preflight JSON schema catches missing args on turn 1; turn 2 fixes it"
+            description: "Preflight JSON schema catches missing args after unlock; final retry fixes it"
                 .to_string(),
             prompt: "Insert a cost table into proposal.docx.".to_string(),
             servers: vec!["word".to_string()],
             scripted_turns: vec![
                 BenchmarkTurn {
+                    content: "Unlocking raw Word Craft tools for table insertion.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("unlock_word_08".to_string()),
+                        name: META_TOOL_UNLOCK_RAW.to_string(),
+                        arguments: json!({
+                            "domain": "word",
+                            "reason": "Direct table insertion requested for preflight test",
+                            "task_hint": "insert table headers rows"
+                        }),
+                    }],
+                    prompt_tokens: 345,
+                    completion_tokens: 46,
+                },
+                BenchmarkTurn {
                     content: "Attempting table insertion in proposal.docx.".to_string(),
                     tool_calls: vec![ToolCall {
-                        id: Some("call_bad_schema".to_string()),
+                        id: Some("call_bad_schema_1".to_string()),
                         name: "word__insert_table".to_string(),
                         arguments: json!({
                             "path": "{{WORKSPACE}}/proposal.docx"
                         }),
                     }],
                     prompt_tokens: 410,
+                    completion_tokens: 54,
+                },
+                BenchmarkTurn {
+                    content: "Retrying table insertion without required fields.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_bad_schema_2".to_string()),
+                        name: "word__insert_table".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/proposal.docx"
+                        }),
+                    }],
+                    prompt_tokens: 420,
+                    completion_tokens: 54,
+                },
+                BenchmarkTurn {
+                    content: "Third invalid attempt to record preflight validation error."
+                        .to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: Some("call_bad_schema_3".to_string()),
+                        name: "word__insert_table".to_string(),
+                        arguments: json!({
+                            "path": "{{WORKSPACE}}/proposal.docx"
+                        }),
+                    }],
+                    prompt_tokens: 430,
                     completion_tokens: 54,
                 },
                 BenchmarkTurn {
@@ -585,7 +741,10 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
                     completion_tokens: 42,
                 },
             ],
-            expected_tools: vec!["word__insert_table".to_string()],
+            expected_tools: vec![
+                META_TOOL_UNLOCK_RAW.to_string(),
+                "word__insert_table".to_string(),
+            ],
             expected_substrings: vec!["proposal.docx".to_string()],
             expect_no_tool_calls: false,
             simulated_fallback_events: 0,
@@ -752,13 +911,54 @@ fn adversarial_suite_tasks() -> Vec<BenchmarkTaskSpec> {
     ]
 }
 
+fn build_synced_mock_catalog() -> Vec<(String, agent_mcp::McpToolInfo)> {
+    // Mirror `eaa apps sync`: align the 3 catalog_fixtures entries whose `properties` diverged
+    // from `mock-craft-mcp`'s real `tools/list` schema so `schema_assist::detect_craft_arg_traps`
+    // accepts real mock arguments without weakening `required` validation or unknown-key checks.
+    let mut catalog = build_mock_catalog();
+    for (server, tool) in &mut catalog {
+        let Some(props) = tool
+            .input_schema
+            .get_mut("properties")
+            .and_then(|v| v.as_object_mut())
+        else {
+            continue;
+        };
+        match (server.as_str(), tool.name.as_str()) {
+            ("pdf", "redact_region") => {
+                props.insert("output".to_string(), json!({ "type": "string" }));
+                props.insert("x".to_string(), json!({ "type": "number" }));
+                props.insert("y".to_string(), json!({ "type": "number" }));
+                props.insert("width".to_string(), json!({ "type": "number" }));
+                props.insert("height".to_string(), json!({ "type": "number" }));
+                props.insert(
+                    "reason".to_string(),
+                    json!({ "type": "string", "enum": ["pii", "financial", "confidential", "legal"] }),
+                );
+            }
+            ("word", "insert_table") => {
+                props.insert("output".to_string(), json!({ "type": "string" }));
+                props.insert(
+                    "alignment".to_string(),
+                    json!({ "type": "string", "enum": ["left", "center", "right"] }),
+                );
+            }
+            ("deck", "add_slide") => {
+                props.insert("output".to_string(), json!({ "type": "string" }));
+            }
+            _ => {}
+        }
+    }
+    catalog
+}
+
 async fn run_offline_suite(
     config: &LocalBenchmarkConfig,
     suite_key: &str,
     tasks: Vec<BenchmarkTaskSpec>,
 ) -> Result<LocalBenchmarkReport, String> {
     let embedder = default_embedder();
-    let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
+    let registry = ToolRegistry::build_from_tools(build_synced_mock_catalog(), embedder.as_ref())
         .map_err(|e| format!("failed to build mock catalog registry: {e}"))?;
     let validator = PreflightValidator::new();
     let mock_bin = if config.prefer_mock_mcp_process {
@@ -843,7 +1043,7 @@ async fn run_gateway_suite(
     };
 
     let embedder = default_embedder();
-    let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
+    let registry = ToolRegistry::build_from_tools(build_synced_mock_catalog(), embedder.as_ref())
         .map_err(|e| format!("failed to build mock catalog registry: {e}"))?;
     let validator = PreflightValidator::new();
     let mock_bin = if config.prefer_mock_mcp_process {
@@ -898,6 +1098,7 @@ async fn run_task_with_harness(
     let tmp = TempDir::new().map_err(|e| format!("failed to create temp dir: {e}"))?;
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws).map_err(|e| format!("failed to create workspace dir: {e}"))?;
+    let data_root = tmp.path().join("data");
     let ws_str = ws.to_string_lossy().to_string();
 
     let responses: Vec<ChatResponse> = spec
@@ -922,13 +1123,16 @@ async fn run_task_with_harness(
         .collect();
 
     let llm = Arc::new(ScriptedProvider::new(responses));
-    let (res, bad_objs) = run_task_with_provider(
+    // Share the exact same workspace directory used for `{{WORKSPACE}}` substitution so
+    // PolicyEngine sandbox checks validate real in-workspace paths instead of a second TempDir.
+    let (res, bad_objs) = run_task_with_provider_in_dirs(
         spec,
         Arc::clone(&llm) as Arc<dyn LlmProvider>,
         Some(mock_bin),
         registry,
         validator,
         embedder,
+        Some((data_root.as_path(), ws.as_path())),
     )
     .await?;
 
@@ -993,11 +1197,36 @@ async fn run_task_with_provider(
     validator: &PreflightValidator,
     embedder: &Arc<dyn mcp_router::Embedder>,
 ) -> Result<(BenchmarkTaskResult, usize), String> {
+    run_task_with_provider_in_dirs(spec, provider, mock_bin, registry, validator, embedder, None)
+        .await
+}
+
+async fn run_task_with_provider_in_dirs(
+    spec: &BenchmarkTaskSpec,
+    provider: Arc<dyn LlmProvider>,
+    mock_bin: Option<&Path>,
+    registry: &ToolRegistry,
+    validator: &PreflightValidator,
+    embedder: &Arc<dyn mcp_router::Embedder>,
+    existing_dirs: Option<(&Path, &Path)>,
+) -> Result<(BenchmarkTaskResult, usize), String> {
     let started = Instant::now();
-    let tmp = TempDir::new().map_err(|e| format!("failed to create temp dir: {e}"))?;
-    let ws = tmp.path().join("ws");
-    fs::create_dir_all(&ws).map_err(|e| format!("failed to create workspace dir: {e}"))?;
-    let paths = DataPaths::from_root(tmp.path().join("data"));
+    let _owned_tmp: Option<TempDir>;
+    let (data_root, ws) = match existing_dirs {
+        Some((d, w)) => {
+            _owned_tmp = None;
+            (d.to_path_buf(), w.to_path_buf())
+        }
+        None => {
+            let tmp = TempDir::new().map_err(|e| format!("failed to create temp dir: {e}"))?;
+            let w = tmp.path().join("ws");
+            fs::create_dir_all(&w).map_err(|e| format!("failed to create workspace dir: {e}"))?;
+            let d = tmp.path().join("data");
+            _owned_tmp = Some(tmp);
+            (d, w)
+        }
+    };
+    let paths = DataPaths::from_root(data_root);
     paths
         .ensure_dirs()
         .map_err(|e| format!("failed to initialize temp data dirs: {e}"))?;

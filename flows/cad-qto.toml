@@ -67,7 +67,7 @@ server = "cad"
 
 [[steps]]
 id = "cad_sheet"
-description = "Ưu tiên **`doc__spec_to_xlsx`** để lập sổ cái dự toán 3 sheet (`Input`, `Detail`, `Summary`) có công thức động `=` và dòng `GRAND_TOTAL`, sau đó kiểm toán qua `doc__xlsx_audit` + `doc__ooxml_validate`. Nếu cần chỉnh sửa tương tác bằng GridCraft: `grid__new_workbook` -> `grid__write_range` (KHÔNG truyền `sheet`, dùng ký hiệu A1 `'Sheet1'!A1:F20`) / `grid__set_cell {cell, input}` (KHÔNG dùng `value`) -> `grid__read_range` kiểm tra số tổng -> `grid__save_workbook` ra `<workspace>/khoi_luong_du_toan.csv` (hoặc `.xlsx`). Xác nhận tệp tồn tại và có dữ liệu thật bằng `file__inspect` + `file__read_chunk`."
+description = "Ưu tiên **`doc__spec_to_xlsx`** để lập sổ cái dự toán 3 sheet (`Input`, `Detail`, `Summary`) có công thức động `=` và dòng `GRAND_TOTAL` tại `<workspace>/khoi_luong_du_toan.xlsx` (kiểm toán qua `doc__xlsx_audit` + `doc__ooxml_validate`). Đồng thời xuất bảng tổng hợp CSV bắt buộc `<workspace>/khoi_luong_du_toan.csv` qua GridCraft (`grid__new_workbook` -> `grid__write_range` không truyền `sheet`, dùng ký hiệu A1 `'Sheet1'!A1:F20` / `grid__set_cell {cell, input}` không dùng `value` -> `grid__read_range` kiểm tra số tổng -> `grid__save_workbook` ra `<workspace>/khoi_luong_du_toan.csv`; trên mock dùng `grid__write_sheet`). Xác nhận tệp tồn tại và có dữ liệu thật bằng `file__inspect` + `file__read_chunk`."
 server = "grid"
 expected_output = "khoi_luong_du_toan.csv"
 

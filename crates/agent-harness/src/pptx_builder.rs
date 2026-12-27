@@ -5485,8 +5485,9 @@ mod tests {
     #[test]
     fn generates_deterministic_quality_samples_covering_all_7_layouts_json_and_markdown() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let samples_dir = manifest_dir.join("../../target/quality-samples/pptx");
-        fs::create_dir_all(&samples_dir).unwrap();
+        let raw_samples_dir = manifest_dir.join("../../target/quality-samples/pptx");
+        fs::create_dir_all(&raw_samples_dir).unwrap();
+        let samples_dir = agent_mcp::canonicalize_safe(&raw_samples_dir).unwrap();
 
         // Render a crisp Vietnamese SVG chart asset in samples_dir for `image_with_caption`
         let chart_svg_path = samples_dir.join("vietnam_macro_chart.svg");
