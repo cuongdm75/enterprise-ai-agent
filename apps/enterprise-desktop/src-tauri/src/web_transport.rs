@@ -252,6 +252,13 @@ pub fn oauth_popup_label_for_provider(provider: WebProviderKind) -> &'static str
     }
 }
 
+/// Returns `true` only when closing a connected secondary WebView window while the app
+/// is still running (keeps the session warm and hidden for reuse). Never prevents closing
+/// the `"main"` window or any window while the application is shutting down.
+pub fn should_hide_instead_of_close(label: &str, app_quitting: bool, connected: bool) -> bool {
+    !app_quitting && connected && label != crate::MAIN_WINDOW_LABEL
+}
+
 pub fn profile_dir_for_provider(app_data_dir: &Path, provider: WebProviderKind) -> PathBuf {
     app_data_dir
         .join("web_profiles")
@@ -605,9 +612,18 @@ impl TauriWebSessionTransport {
         transport
     }
 
+    fn is_app_quitting(&self) -> bool {
+        self.app
+            .try_state::<Arc<crate::AppShutdownState>>()
+            .is_some_and(|state| state.is_quitting())
+    }
+
     async fn prewarm_connected_providers(&self) {
         let mut handles = Vec::new();
         for kind in WebProviderKind::ALL {
+            if self.is_app_quitting() {
+                break;
+            }
             if self.read_account_info_async(kind).await.status == WebProviderStatus::Connected
                 && self
                     .app
@@ -616,6 +632,9 @@ impl TauriWebSessionTransport {
             {
                 let transport_clone = self.clone();
                 handles.push(tokio::task::spawn_blocking(move || {
+                    if transport_clone.is_app_quitting() {
+                        return;
+                    }
                     if let Err(err) = transport_clone.ensure_webview_window(kind, false, false) {
                         tracing::debug!(
                             provider = kind.as_str(),
@@ -634,6 +653,9 @@ impl TauriWebSessionTransport {
     /// Pre-warms a single connected WebView window in the background when the user switches
     /// active route or selects a model variant so the next prompt hits a warm tab (0ms startup).
     pub async fn prewarm_provider(&self, kind: WebProviderKind) {
+        if self.is_app_quitting() {
+            return;
+        }
         if self.read_account_info_async(kind).await.status != WebProviderStatus::Connected {
             return;
         }
@@ -1120,6 +1142,9 @@ impl TauriWebSessionTransport {
         show_window: bool,
         use_login_url: bool,
     ) -> Result<WebviewWindow, String> {
+        if self.is_app_quitting() {
+            return Err("Ứng dụng đang đóng.".to_string());
+        }
         let label = window_label_for_provider(provider);
         if let Some(existing) = self.app.get_webview_window(label) {
             if show_window {
@@ -1213,6 +1238,9 @@ impl TauriWebSessionTransport {
             builder = builder.user_agent(ua);
         }
 
+        if self.is_app_quitting() {
+            return Err("Ứng dụng đang đóng.".to_string());
+        }
         let window = builder
             .on_navigation(move |nav_url| {
                 let url_str = nav_url.as_str();
@@ -1323,12 +1351,19 @@ impl TauriWebSessionTransport {
             .map_err(|e| format!("Không thể khởi tạo cửa sổ WebView `{label}`: {e}"))?;
 
         // Keep connected webviews warm in background if user clicks the window close button
+        // while the main application window remains open.
         let app_for_close = self.app.clone();
         let account_cache_for_close = Arc::clone(&self.account_cache);
         let runtime_for_close = Arc::clone(&self.runtime);
         let label_for_close = label.to_string();
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app_quitting = app_for_close
+                    .try_state::<Arc<crate::AppShutdownState>>()
+                    .is_some_and(|state| state.is_quitting());
+                if app_quitting {
+                    return;
+                }
                 let cached_status = account_cache_for_close[provider_index(provider)]
                     .lock()
                     .ok()
@@ -1342,7 +1377,8 @@ impl TauriWebSessionTransport {
                         .and_then(|r| WebProviderStatus::parse(&r.status))
                         .unwrap_or(WebProviderStatus::Disconnected)
                 });
-                if status == WebProviderStatus::Connected {
+                let connected = status == WebProviderStatus::Connected;
+                if should_hide_instead_of_close(&label_for_close, app_quitting, connected) {
                     api.prevent_close();
                     if let Some(win) = app_for_close.get_webview_window(&label_for_close) {
                         let _ = win.set_skip_taskbar(true);
@@ -2678,5 +2714,39 @@ mod tests {
         assert!(script.contains("BRIDGE_NOT_READY"));
         assert!(script.contains("BRIDGE_EVAL_ERROR"));
         assert!(script.contains("window.__TAURI__.core.invoke"));
+    }
+
+    #[test]
+    fn should_hide_instead_of_close_respects_quitting_connected_and_main_window() {
+        assert!(should_hide_instead_of_close("web-gemini", false, true));
+        assert!(should_hide_instead_of_close("web-chatgpt", false, true));
+        assert!(should_hide_instead_of_close("web-claude", false, true));
+        assert!(!should_hide_instead_of_close("web-gemini", true, true));
+        assert!(!should_hide_instead_of_close("web-gemini", false, false));
+        assert!(!should_hide_instead_of_close("web-gemini", true, false));
+        assert!(!should_hide_instead_of_close(
+            crate::MAIN_WINDOW_LABEL,
+            false,
+            true
+        ));
+        assert!(!should_hide_instead_of_close(
+            crate::MAIN_WINDOW_LABEL,
+            false,
+            false
+        ));
+        assert!(!should_hide_instead_of_close(
+            crate::MAIN_WINDOW_LABEL,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn app_shutdown_state_transitions_once_to_quitting() {
+        let state = crate::AppShutdownState::new();
+        assert!(!state.is_quitting());
+        assert!(state.begin_quit());
+        assert!(state.is_quitting());
+        assert!(!state.begin_quit());
     }
 }

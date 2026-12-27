@@ -42,6 +42,23 @@ const BASELINE_ENV_ALLOWLIST: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "SYSTEMDRIVE",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "PROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "FONTCONFIG_PATH",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_SYSROOT",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -317,8 +334,9 @@ impl SandboxRunner {
         let clear_env = self.config.scrub_env;
 
         if self.config.scrub_env {
+            // Strict allowlist: only explicitly allowlisted inherited vars pass through.
             for (k, v) in inherited_env {
-                if self.is_allowlisted(k) || !is_sensitive_env_key(k) {
+                if self.is_allowlisted(k) {
                     envs.insert(k.clone(), v.clone());
                 }
             }
@@ -477,6 +495,10 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("PATH".to_string(), "/usr/bin".to_string());
         map.insert("TEMP".to_string(), "/tmp".to_string());
+        map.insert(
+            "LOCALAPPDATA".to_string(),
+            "C:\\Users\\demo\\AppData\\Local".to_string(),
+        );
         map.insert("OPENAI_API_KEY".to_string(), "sk-secret".to_string());
         map.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant".to_string());
         map.insert("GEMINI_API_KEY".to_string(), "gm-key".to_string());
@@ -491,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn env_scrubbing_drops_secrets_and_keeps_allowlist_and_explicit_env() {
+    fn env_scrubbing_uses_strict_allowlist_and_keeps_explicit_env() {
         let runner = SandboxRunner::default();
         let mut cfg = McpServerConfig::stdio("mock-mcp", vec!["--dry-run".to_string()]);
         cfg.env
@@ -502,7 +524,10 @@ mod tests {
         let prepared = runner.prepare_command_with_env(&cfg, &sample_inherited_env());
         assert!(prepared.clear_env);
         assert_eq!(prepared.envs.get("PATH").map(String::as_str), Some("/usr/bin"));
-        assert_eq!(prepared.envs.get("MY_SAFE_FLAG").map(String::as_str), Some("1"));
+        assert_eq!(
+            prepared.envs.get("LOCALAPPDATA").map(String::as_str),
+            Some("C:\\Users\\demo\\AppData\\Local")
+        );
         assert_eq!(
             prepared.envs.get("MOCK_MODE").map(String::as_str),
             Some("deterministic")
@@ -520,8 +545,58 @@ mod tests {
             "DATABASE_URL",
             "CUSTOM_PASSWORD",
             "APP_CREDENTIAL_FILE",
+            "MY_SAFE_FLAG",
         ] {
             assert!(!prepared.envs.contains_key(dropped), "{dropped} must be scrubbed");
+        }
+    }
+
+    #[test]
+    fn env_scrubbing_blocks_all_canary_secrets_while_preserving_runtime_and_cfg_env() {
+        let canaries = [
+            "OPENROUTER_KEY",
+            "DEEPSEEK_KEY",
+            "DB_PASS",
+            "SESSION_COOKIE",
+            "MY_AUTH_HEADER",
+            "REDIS_URL",
+            "MONGO_URL",
+            "SENTRY_DSN",
+            "SIDCC",
+        ];
+        let mut inherited = BTreeMap::new();
+        inherited.insert("PATH".to_string(), "C:\\Windows\\System32".to_string());
+        inherited.insert(
+            "LOCALAPPDATA".to_string(),
+            "C:\\Users\\demo\\AppData\\Local".to_string(),
+        );
+        for key in canaries {
+            inherited.insert(key.to_string(), format!("canary-{key}"));
+        }
+
+        let mut cfg = McpServerConfig::stdio("dummy-mcp", vec![]);
+        cfg.env
+            .insert("EXPLICIT_SERVER_VAR".to_string(), "allowed".to_string());
+
+        let prepared = SandboxRunner::default().prepare_command_with_env(&cfg, &inherited);
+        assert!(prepared.clear_env);
+        assert_eq!(
+            prepared.envs.get("PATH").map(String::as_str),
+            Some("C:\\Windows\\System32")
+        );
+        assert_eq!(
+            prepared.envs.get("LOCALAPPDATA").map(String::as_str),
+            Some("C:\\Users\\demo\\AppData\\Local")
+        );
+        assert_eq!(
+            prepared.envs.get("EXPLICIT_SERVER_VAR").map(String::as_str),
+            Some("allowed")
+        );
+        for key in canaries {
+            assert!(
+                !prepared.envs.contains_key(key),
+                "canary env var {key} must be scrubbed under strict allowlist"
+            );
         }
     }
 

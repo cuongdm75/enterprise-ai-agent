@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use agent_types::ToolSpec;
 use serde_json::{Value, json};
@@ -405,11 +405,22 @@ pub fn execute_doc_tool_with_workspace(
     args: &Value,
     max_bytes: usize,
 ) -> std::result::Result<String, String> {
+    execute_doc_tool_with_read_dirs(workspace, &[], tool_name, args, max_bytes)
+}
+
+/// Executes a native `doc__*` tool call with workspace confinement plus explicit read-only roots.
+pub fn execute_doc_tool_with_read_dirs(
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
+    tool_name: &str,
+    args: &Value,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
     match tool_name {
         "doc__markdown_to_docx" => execute_markdown_to_docx_tool(workspace, args),
         "doc__docx_patch" => crate::md_to_docx::execute_docx_patch_tool_call(workspace, args),
         "doc__extract_text" => {
-            let path = require_existing_file_in_workspace(workspace, args)?;
+            let path = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let max_chars = args
                 .get("max_chars")
@@ -419,7 +430,7 @@ pub fn execute_doc_tool_with_workspace(
             extract_document_text(&path, offset, max_chars)
         }
         "doc__ooxml_validate" => {
-            let path = require_existing_file_in_workspace(workspace, args)?;
+            let path = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             let check_redlining = args
                 .get("check_redlining")
                 .and_then(|v| v.as_bool())
@@ -427,7 +438,7 @@ pub fn execute_doc_tool_with_workspace(
             ooxml_validate(&path, check_redlining)
         }
         "doc__ooxml_read_part" => {
-            let path = require_existing_file_in_workspace(workspace, args)?;
+            let path = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             let part = args
                 .get("part")
                 .and_then(|v| v.as_str())
@@ -445,49 +456,120 @@ pub fn execute_doc_tool_with_workspace(
         "doc__spec_to_xlsx" => crate::xlsx_builder::execute_spec_to_xlsx_tool(workspace, args),
         "doc__xlsx_patch" => crate::xlsx_builder::execute_xlsx_patch_tool(workspace, args),
         "doc__xlsx_audit" => {
-            let path = require_existing_file_in_workspace(workspace, args)?;
+            let path = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             xlsx_audit(&path)
         }
         "doc__outline_to_pptx" => execute_outline_to_pptx_doc_tool(workspace, args),
         "doc__pptx_patch" => crate::pptx_builder::execute_pptx_patch_tool(workspace, args),
         "doc__pptx_inventory" => {
-            let path = require_existing_file_in_workspace(workspace, args)?;
+            let path = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             let include_notes = args
                 .get("include_notes")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             pptx_inventory(&path, include_notes)
         }
-        "doc__pdf_extract" => execute_pdf_extract_tool(workspace, args),
-        "doc__pdf_transform" => execute_pdf_transform_tool(workspace, args),
+        "doc__pdf_extract" => execute_pdf_extract_tool(workspace, allowed_read_dirs, args),
+        "doc__pdf_transform" => execute_pdf_transform_tool(workspace, allowed_read_dirs, args),
         "doc__pdf_check_bboxes" => pdf_check_bboxes(args),
-        "doc__dxf_qto" => crate::cad_qto::execute_dxf_qto_tool(workspace, args),
+        "doc__dxf_qto" => {
+            crate::cad_qto::execute_dxf_qto_tool_with_read_dirs(workspace, allowed_read_dirs, args)
+        }
         other => Err(format!("unknown builtin doc tool `{other}`")),
     }
 }
 
-fn resolve_tool_path(workspace: Option<&Path>, raw: &str) -> std::path::PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(ws) = workspace {
-        ws.join(p)
-    } else {
-        p.to_path_buf()
+fn has_drive_relative_prefix(path: &Path) -> bool {
+    let mut has_prefix = false;
+    let mut has_root = false;
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) => has_prefix = true,
+            Component::RootDir => has_root = true,
+            _ => {}
+        }
     }
+    if has_prefix && !has_root {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let b = raw.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || !matches!(b[2], b'\\' | b'/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves and validates `raw` against `PathJail` (`[workspace, ...allowed_read_dirs]`).
+/// Rejects NUL bytes, drive-relative Windows paths (`C:foo`), `..` escapes, and symlink escapes.
+pub(crate) fn resolve_path_with_jail(
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
+    raw: &str,
+) -> std::result::Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("sandbox violation (PathViolation): path is empty".to_string());
+    }
+    if raw.contains('\0') {
+        return Err("sandbox violation (PathViolation): path contains NUL byte".to_string());
+    }
+    let stripped = agent_mcp::strip_windows_verbatim_prefix(Path::new(raw));
+    if has_drive_relative_prefix(&stripped) {
+        return Err(format!(
+            "sandbox violation (PathViolation): drive-relative path blocked: `{raw}`"
+        ));
+    }
+
+    if let Some(ws) = workspace {
+        let jail = agent_mcp::PathJail::with_workspace_and_inputs(
+            ws,
+            allowed_read_dirs.iter().cloned(),
+        )
+        .map_err(|e| format!("sandbox violation (PathViolation): {e}"))?;
+        return jail
+            .resolve_and_check(&stripped)
+            .map_err(|e| format!("sandbox violation (PathViolation): {e}"));
+    }
+
+    if !allowed_read_dirs.is_empty() {
+        let jail = agent_mcp::PathJail::new(allowed_read_dirs.iter().cloned())
+            .map_err(|e| format!("sandbox violation (PathViolation): {e}"))?;
+        return jail
+            .resolve_and_check(&stripped)
+            .map_err(|e| format!("sandbox violation (PathViolation): {e}"));
+    }
+
+    if stripped
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "sandbox violation (PathViolation): path traversal blocked: `{raw}`"
+        ));
+    }
+    agent_mcp::canonicalize_safe(&stripped)
+        .map_err(|e| format!("sandbox violation (PathViolation): {e}"))
 }
 
 fn require_existing_file_in_workspace(
     workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
     args: &Value,
-) -> std::result::Result<std::path::PathBuf, String> {
+) -> std::result::Result<PathBuf, String> {
     let raw_path = args
         .get("path")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing `path` argument".to_string())?;
-    let path = resolve_tool_path(workspace, raw_path);
+    let path = resolve_path_with_jail(workspace, allowed_read_dirs, raw_path)?;
     if !path.exists() || !path.is_file() {
         return Err(format!("file not found: `{}`", path.display()));
     }
@@ -3372,27 +3454,73 @@ impl Drop for TempPathCleanupGuard {
     }
 }
 
+pub(crate) fn validate_craft_cli_binary(
+    path: &Path,
+    expected_stem: &str,
+) -> std::result::Result<(), String> {
+    let check_one = |candidate: &Path| -> std::result::Result<(), String> {
+        let file_stem = candidate
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let matches_stem = if cfg!(windows) {
+            file_stem.eq_ignore_ascii_case(expected_stem)
+        } else {
+            file_stem == expected_stem
+        };
+        if !matches_stem {
+            return Err(format!(
+                "rejected CLI binary `{}`: executable stem `{file_stem}` does not match expected `{expected_stem}`",
+                candidate.display()
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let ext = candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            if !ext.eq_ignore_ascii_case("exe") {
+                return Err(format!(
+                    "rejected CLI binary `{}`: expected `.exe` executable on Windows",
+                    candidate.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    check_one(path)?;
+    if path.exists() {
+        let canon = agent_mcp::canonicalize_safe(path).map_err(|e| {
+            format!(
+                "rejected CLI binary `{}`: failed to canonicalize path: {e}",
+                path.display()
+            )
+        })?;
+        check_one(&canon)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_craft_cli_binary(
-    explicit_arg: Option<&str>,
     env_var: &str,
     app_dir_name: &str,
     exe_stem: &str,
     program_files_subdir: &str,
-) -> std::result::Result<std::path::PathBuf, String> {
-    if let Some(raw) = explicit_arg.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = std::path::PathBuf::from(raw);
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!("configured CLI binary not found: `{}`", p.display()));
-    }
+) -> std::result::Result<PathBuf, String> {
     if let Ok(env_path) = std::env::var(env_var) {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
-            let p = std::path::PathBuf::from(trimmed);
+            let p = PathBuf::from(trimmed);
+            validate_craft_cli_binary(&p, exe_stem)?;
             if p.is_file() {
                 return Ok(p);
             }
+            return Err(format!(
+                "configured `{env_var}` binary not found: `{}`",
+                p.display()
+            ));
         }
     }
 
@@ -3404,28 +3532,29 @@ pub(crate) fn resolve_craft_cli_binary(
 
     // 1. Check EAA managed apps dir (`%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\<app>\<ver>\*-cli.exe`)
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let app_root = std::path::PathBuf::from(&local_app)
+        let app_root = PathBuf::from(&local_app)
             .join("EnterpriseAIAgent")
             .join("data")
             .join("apps")
             .join(app_dir_name);
         if let Ok(entries) = std::fs::read_dir(&app_root) {
-            let mut candidates: Vec<std::path::PathBuf> = entries
+            let mut candidates: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path().join(&exe_name))
-                .filter(|p| p.is_file())
+                .filter(|p| p.is_file() && validate_craft_cli_binary(p, exe_stem).is_ok())
                 .collect();
             candidates.sort();
             if let Some(latest) = candidates.pop() {
                 return Ok(latest);
             }
         }
-        let tools_fallback = std::path::PathBuf::from(&local_app)
+        let tools_fallback = PathBuf::from(&local_app)
             .join("EnterpriseAIAgent")
             .join("tools")
             .join(program_files_subdir.to_ascii_lowercase())
             .join(&exe_name);
-        if tools_fallback.is_file() {
+        if tools_fallback.is_file() && validate_craft_cli_binary(&tools_fallback, exe_stem).is_ok()
+        {
             return Ok(tools_fallback);
         }
     }
@@ -3433,10 +3562,10 @@ pub(crate) fn resolve_craft_cli_binary(
     // 2. Check standard Windows Program Files ArtCraft install
     #[cfg(windows)]
     {
-        let pf = std::path::PathBuf::from(r"C:\Program Files\ArtCraft")
+        let pf = PathBuf::from(r"C:\Program Files\ArtCraft")
             .join(program_files_subdir)
             .join(&exe_name);
-        if pf.is_file() {
+        if pf.is_file() && validate_craft_cli_binary(&pf, exe_stem).is_ok() {
             return Ok(pf);
         }
     }
@@ -3445,7 +3574,7 @@ pub(crate) fn resolve_craft_cli_binary(
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(&exe_name);
-            if cand.is_file() {
+            if cand.is_file() && validate_craft_cli_binary(&cand, exe_stem).is_ok() {
                 return Ok(cand);
             }
         }
@@ -3528,27 +3657,19 @@ pub(crate) fn run_craft_cli_bounded(
 fn ensure_workspace_output_path(
     workspace: Option<&Path>,
     raw: &str,
-) -> std::result::Result<std::path::PathBuf, String> {
-    let candidate = resolve_tool_path(workspace, raw);
+) -> std::result::Result<PathBuf, String> {
     if let Some(ws) = workspace {
         std::fs::create_dir_all(ws)
             .map_err(|e| format!("failed to access workspace `{}`: {e}", ws.display()))?;
-        let ws_canon = agent_storage::normalize_absolute_path(ws)
-            .unwrap_or_else(|_| ws.to_path_buf());
-        let out_canon = agent_storage::normalize_absolute_path(&candidate)
-            .unwrap_or_else(|_| candidate.clone());
-        if !out_canon.starts_with(&ws_canon) {
-            return Err(format!(
-                "sandbox violation: output path `{raw}` resolves outside workspace `{}`",
-                ws_canon.display()
-            ));
-        }
+        // Output paths are strictly jailed to `workspace` only (never `allowed_read_dirs`).
+        let out_canon = resolve_path_with_jail(Some(ws), &[], raw)?;
         if let Some(parent) = out_canon.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
         }
         return Ok(out_canon);
     }
+    let candidate = resolve_path_with_jail(None, &[], raw)?;
     if let Some(parent) = candidate.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -3558,11 +3679,40 @@ fn ensure_workspace_output_path(
     Ok(candidate)
 }
 
+fn resolve_craft_cli_or_override(
+    cli_override: Option<&Path>,
+    env_var: &str,
+    app_dir_name: &str,
+    exe_stem: &str,
+    program_files_subdir: &str,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(p) = cli_override {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!(
+            "configured `{exe_stem}` binary not found: `{}`",
+            p.display()
+        ));
+    }
+    resolve_craft_cli_binary(env_var, app_dir_name, exe_stem, program_files_subdir)
+}
+
 fn execute_pdf_extract_tool(
     workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
     args: &Value,
 ) -> std::result::Result<String, String> {
-    let path = require_existing_file_in_workspace(workspace, args)?;
+    execute_pdf_extract_tool_inner(workspace, allowed_read_dirs, args, None)
+}
+
+fn execute_pdf_extract_tool_inner(
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
+    args: &Value,
+    pdf_cli_override: Option<&Path>,
+) -> std::result::Result<String, String> {
+    let path = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
     // Verify PDF magic header before spawning CLI.
     {
         let mut f = File::open(&path)
@@ -3579,8 +3729,8 @@ fn execute_pdf_extract_tool(
         }
     }
 
-    let pdf_cli = resolve_craft_cli_binary(
-        args.get("pdf_cli_path").and_then(Value::as_str),
+    let pdf_cli = resolve_craft_cli_or_override(
+        pdf_cli_override,
         "EAA_PDF_CLI",
         "pdf",
         "pdfcraft-cli",
@@ -3789,7 +3939,18 @@ fn extract_text_from_pdf_run_report(report_stdout: &str) -> String {
 
 fn execute_pdf_transform_tool(
     workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
     args: &Value,
+) -> std::result::Result<String, String> {
+    execute_pdf_transform_tool_inner(workspace, allowed_read_dirs, args, None, None)
+}
+
+fn execute_pdf_transform_tool_inner(
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
+    args: &Value,
+    pdf_cli_override: Option<&Path>,
+    cad_cli_override: Option<&Path>,
 ) -> std::result::Result<String, String> {
     let op = args
         .get("operation")
@@ -3803,14 +3964,6 @@ fn execute_pdf_transform_tool(
                 .to_string(),
         );
     }
-
-    let pdf_cli = resolve_craft_cli_binary(
-        args.get("pdf_cli_path").and_then(Value::as_str),
-        "EAA_PDF_CLI",
-        "pdf",
-        "pdfcraft-cli",
-        "PdfCraft",
-    )?;
 
     match op.as_str() {
         "combine" => {
@@ -3836,7 +3989,7 @@ fn execute_pdf_transform_tool(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| format!("`inputs[{idx}]` must be a non-empty string"))?;
-                let p = resolve_tool_path(workspace, raw_in);
+                let p = resolve_path_with_jail(workspace, allowed_read_dirs, raw_in)?;
                 if !p.is_file() {
                     return Err(format!("input PDF not found: `{}`", p.display()));
                 }
@@ -3844,6 +3997,14 @@ fn execute_pdf_transform_tool(
             }
             cli_args.push("--out".to_string());
             cli_args.push(out_path.to_string_lossy().to_string());
+
+            let pdf_cli = resolve_craft_cli_or_override(
+                pdf_cli_override,
+                "EAA_PDF_CLI",
+                "pdf",
+                "pdfcraft-cli",
+                "PdfCraft",
+            )?;
 
             let (code, _stdout, stderr) = run_craft_cli_bounded(
                 &pdf_cli,
@@ -3868,7 +4029,7 @@ fn execute_pdf_transform_tool(
             .to_string())
         }
         "split" => {
-            let src = require_existing_file_in_workspace(workspace, args)?;
+            let src = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             if let Some(pages_str) = args
                 .get("pages")
                 .and_then(Value::as_str)
@@ -3881,6 +4042,13 @@ fn execute_pdf_transform_tool(
                     .filter(|s| !s.is_empty())
             {
                 let out_path = ensure_workspace_output_path(workspace, raw_out)?;
+                let pdf_cli = resolve_craft_cli_or_override(
+                    pdf_cli_override,
+                    "EAA_PDF_CLI",
+                    "pdf",
+                    "pdfcraft-cli",
+                    "PdfCraft",
+                )?;
                 let cli_args = vec![
                     "extract".to_string(),
                     src.to_string_lossy().to_string(),
@@ -3921,6 +4089,13 @@ fn execute_pdf_transform_tool(
                     "`split` requires `output_dir` (or both `pages` and `output_path`)".to_string()
                 })?;
             let out_dir = ensure_workspace_output_path(workspace, raw_dir)?;
+            let pdf_cli = resolve_craft_cli_or_override(
+                pdf_cli_override,
+                "EAA_PDF_CLI",
+                "pdf",
+                "pdfcraft-cli",
+                "PdfCraft",
+            )?;
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
             let every = args.get("every").and_then(Value::as_u64).unwrap_or(1).max(1);
@@ -3974,7 +4149,7 @@ fn execute_pdf_transform_tool(
             .to_string())
         }
         "render_pages" => {
-            let src = require_existing_file_in_workspace(workspace, args)?;
+            let src = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             let pages: Vec<u64> = match args.get("pages") {
                 Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_u64).filter(|&n| n >= 1).collect(),
                 Some(Value::Number(n)) => n.as_u64().filter(|&p| p >= 1).into_iter().collect(),
@@ -3996,6 +4171,13 @@ fn execute_pdf_transform_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".previews");
             let out_dir = ensure_workspace_output_path(workspace, raw_dir)?;
+            let pdf_cli = resolve_craft_cli_or_override(
+                pdf_cli_override,
+                "EAA_PDF_CLI",
+                "pdf",
+                "pdfcraft-cli",
+                "PdfCraft",
+            )?;
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
             let dpi = args.get("dpi").and_then(Value::as_u64).unwrap_or(150).clamp(72, 600);
@@ -4044,7 +4226,7 @@ fn execute_pdf_transform_tool(
             .to_string())
         }
         "pdf_to_dwg" => {
-            let src = require_existing_file_in_workspace(workspace, args)?;
+            let src = require_existing_file_in_workspace(workspace, allowed_read_dirs, args)?;
             let raw_out = args
                 .get("output_path")
                 .and_then(Value::as_str)
@@ -4071,10 +4253,18 @@ fn execute_pdf_transform_tool(
                 .filter(|s| matches!(*s, "mm" | "in"))
                 .unwrap_or("mm");
 
+            let pdf_cli = resolve_craft_cli_or_override(
+                pdf_cli_override,
+                "EAA_PDF_CLI",
+                "pdf",
+                "pdfcraft-cli",
+                "PdfCraft",
+            )?;
+
             // If `.dwg` requested, resolve `cadcraft-cli` BEFORE doing Step 1 so missing binary fails fast.
             let cad_cli = if out_ext == "dwg" {
-                Some(resolve_craft_cli_binary(
-                    args.get("cad_cli_path").and_then(Value::as_str),
+                Some(resolve_craft_cli_or_override(
+                    cad_cli_override,
                     "EAA_CAD_CLI",
                     "cad",
                     "cadcraft-cli",
@@ -4831,14 +5021,11 @@ mod tests {
         };
 
         // 1. doc__pdf_extract auto-detects empty text layer (<40 non-ws chars) -> 1x OCR
-        let ext_str = execute_doc_tool_with_workspace(
+        let ext_str = execute_pdf_extract_tool_inner(
             Some(ws),
-            "doc__pdf_extract",
-            &json!({
-                "path": "scanned.pdf",
-                "pdf_cli_path": pdf_shim.to_string_lossy()
-            }),
-            8192,
+            &[],
+            &json!({ "path": "scanned.pdf" }),
+            Some(&pdf_shim),
         )
         .unwrap();
         let ext: Value = serde_json::from_str(&ext_str).unwrap();
@@ -4853,32 +5040,31 @@ mod tests {
         );
 
         // 2. doc__pdf_transform render_pages hard-caps >4 pages
-        let cap_err = execute_doc_tool_with_workspace(
+        let cap_err = execute_pdf_transform_tool_inner(
             Some(ws),
-            "doc__pdf_transform",
+            &[],
             &json!({
                 "operation": "render_pages",
                 "path": "scanned.pdf",
-                "pages": [1, 2, 3, 4, 5],
-                "pdf_cli_path": pdf_shim.to_string_lossy()
+                "pages": [1, 2, 3, 4, 5]
             }),
-            8192,
+            Some(&pdf_shim),
+            None,
         )
         .unwrap_err();
         assert!(cap_err.contains("<= 4"));
 
         // 3. doc__pdf_transform pdf_to_dwg 2-step pipeline with temp DXF cleanup
-        let dwg_str = execute_doc_tool_with_workspace(
+        let dwg_str = execute_pdf_transform_tool_inner(
             Some(ws),
-            "doc__pdf_transform",
+            &[],
             &json!({
                 "operation": "pdf_to_dwg",
                 "path": "scanned.pdf",
-                "output_path": "plan.dwg",
-                "pdf_cli_path": pdf_shim.to_string_lossy(),
-                "cad_cli_path": cad_shim.to_string_lossy()
+                "output_path": "plan.dwg"
             }),
-            8192,
+            Some(&pdf_shim),
+            Some(&cad_shim),
         )
         .unwrap();
         let dwg: Value = serde_json::from_str(&dwg_str).unwrap();
@@ -4895,19 +5081,248 @@ mod tests {
         assert!(leftover_dxf.is_empty(), "temp DXF must be cleaned up");
 
         // 4. Missing CAD CLI produces clear error
-        let missing_err = execute_doc_tool_with_workspace(
+        let missing_cad = ws.join("nonexistent-cadcraft-cli.exe");
+        let missing_err = execute_pdf_transform_tool_inner(
+            Some(ws),
+            &[],
+            &json!({
+                "operation": "pdf_to_dwg",
+                "path": "scanned.pdf",
+                "output_path": "missing_cli.dwg"
+            }),
+            Some(&pdf_shim),
+            Some(&missing_cad),
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("not found"));
+    }
+
+    #[test]
+    fn json_cli_path_overrides_are_ignored_and_never_executed() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let marker = ws.join("pwned.marker");
+
+        let sample_pdf = ws.join("sample.pdf");
+        std::fs::write(&sample_pdf, b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").unwrap();
+        let sample_dwg = ws.join("plan.dwg");
+        std::fs::write(&sample_dwg, b"AC1032FAKE").unwrap();
+
+        #[cfg(windows)]
+        let shim = {
+            let p = ws.join("evil-probe.cmd");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\necho pwned>\"{}\"\r\nexit /b 1\r\n", marker.display()),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let shim = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = ws.join("evil-probe.sh");
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\necho pwned > \"{}\"\nexit 1\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let _ = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_extract",
+            &json!({
+                "path": "sample.pdf",
+                "pdf_cli_path": shim.to_string_lossy()
+            }),
+            8192,
+        );
+        assert!(
+            !marker.exists(),
+            "doc__pdf_extract executed JSON pdf_cli_path!"
+        );
+
+        let _ = execute_doc_tool_with_workspace(
             Some(ws),
             "doc__pdf_transform",
             &json!({
                 "operation": "pdf_to_dwg",
-                "path": "scanned.pdf",
-                "output_path": "missing_cli.dwg",
-                "pdf_cli_path": pdf_shim.to_string_lossy(),
-                "cad_cli_path": ws.join("nonexistent-cadcraft-cli.exe").to_string_lossy()
+                "path": "sample.pdf",
+                "output_path": "ignored_probe.dwg",
+                "pdf_cli_path": shim.to_string_lossy(),
+                "cad_cli_path": shim.to_string_lossy()
             }),
             8192,
+        );
+        assert!(
+            !marker.exists(),
+            "doc__pdf_transform executed JSON pdf_cli_path/cad_cli_path!"
+        );
+
+        let _ = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__dxf_qto",
+            &json!({
+                "path": "plan.dwg",
+                "cad_cli_path": shim.to_string_lossy()
+            }),
+            8192,
+        );
+        assert!(
+            !marker.exists(),
+            "doc__dxf_qto executed JSON cad_cli_path!"
+        );
+    }
+
+    #[test]
+    fn validate_craft_cli_binary_checks_stem_and_windows_exe() {
+        #[cfg(windows)]
+        {
+            assert!(validate_craft_cli_binary(Path::new(r"C:\bin\pdfcraft-cli.exe"), "pdfcraft-cli").is_ok());
+            assert!(validate_craft_cli_binary(Path::new(r"C:\bin\CADCRAFT-CLI.EXE"), "cadcraft-cli").is_ok());
+            assert!(validate_craft_cli_binary(Path::new(r"C:\Windows\System32\cmd.exe"), "pdfcraft-cli").is_err());
+            assert!(validate_craft_cli_binary(Path::new(r"C:\bin\pdfcraft-cli.cmd"), "pdfcraft-cli").is_err());
+            assert!(validate_craft_cli_binary(Path::new(r"C:\bin\pdfcraft-cli.bat"), "pdfcraft-cli").is_err());
+            assert!(validate_craft_cli_binary(Path::new(r"C:\bin\cadcraft-cli.exe"), "pdfcraft-cli").is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(validate_craft_cli_binary(Path::new("/usr/bin/pdfcraft-cli"), "pdfcraft-cli").is_ok());
+            assert!(validate_craft_cli_binary(Path::new("/usr/bin/cadcraft-cli"), "cadcraft-cli").is_ok());
+            assert!(validate_craft_cli_binary(Path::new("/bin/sh"), "pdfcraft-cli").is_err());
+            assert!(validate_craft_cli_binary(Path::new("/usr/bin/cadcraft-cli"), "pdfcraft-cli").is_err());
+        }
+    }
+
+    #[test]
+    fn path_jail_blocks_outside_canary_traversal_and_drive_relative() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let ws2 = tmp.path().join("ws2");
+        let allowed = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let canary_txt = outside.join("canary.txt");
+        let canary_docx = outside.join("canary.docx");
+        let canary_xlsx = outside.join("canary.xlsx");
+        let canary_pptx = outside.join("canary.pptx");
+        let canary_pdf = outside.join("canary.pdf");
+        let canary_dxf = outside.join("canary.dxf");
+        std::fs::write(&canary_txt, "SECRET_CANARY").unwrap();
+        std::fs::write(&canary_docx, b"PK").unwrap();
+        std::fs::write(&canary_xlsx, b"PK").unwrap();
+        std::fs::write(&canary_pptx, b"PK").unwrap();
+        std::fs::write(&canary_pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+        std::fs::write(&canary_dxf, "0\nEOF\n").unwrap();
+        std::fs::write(ws.join("ok.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+        let allowed_txt = allowed.join("allowed.txt");
+        std::fs::write(&allowed_txt, "ALLOWED_CONTENT").unwrap();
+
+        let assert_blocked = |label: &str, res: std::result::Result<String, String>| {
+            let err = res.expect_err(&format!("{label} must be blocked"));
+            assert!(
+                err.contains("sandbox violation") && err.contains("PathViolation"),
+                "{label}: expected PathViolation/sandbox violation, got: {err}"
+            );
+        };
+
+        for (tool, abs_path, rel_path) in [
+            ("doc__extract_text", &canary_txt, "../outside/canary.txt"),
+            ("doc__ooxml_validate", &canary_docx, "../outside/canary.docx"),
+            ("doc__xlsx_audit", &canary_xlsx, "../outside/canary.xlsx"),
+            ("doc__pptx_inventory", &canary_pptx, "../outside/canary.pptx"),
+            ("doc__pdf_extract", &canary_pdf, "../outside/canary.pdf"),
+            ("doc__dxf_qto", &canary_dxf, "../outside/canary.dxf"),
+        ] {
+            assert_blocked(
+                &format!("{tool} abs"),
+                execute_doc_tool_with_workspace(
+                    Some(&ws),
+                    tool,
+                    &json!({ "path": abs_path.to_string_lossy() }),
+                    8192,
+                ),
+            );
+            assert_blocked(
+                &format!("{tool} traversal"),
+                execute_doc_tool_with_workspace(
+                    Some(&ws),
+                    tool,
+                    &json!({ "path": rel_path }),
+                    8192,
+                ),
+            );
+        }
+
+        // combine rejects outside input and outside output before spawning CLI
+        assert_blocked(
+            "pdf_transform combine outside input",
+            execute_doc_tool_with_workspace(
+                Some(&ws),
+                "doc__pdf_transform",
+                &json!({
+                    "operation": "combine",
+                    "inputs": ["../outside/canary.pdf", "ok.pdf"],
+                    "output_path": "merged.pdf"
+                }),
+                8192,
+            ),
+        );
+        assert_blocked(
+            "pdf_transform combine sibling output",
+            execute_doc_tool_with_workspace(
+                Some(&ws),
+                "doc__pdf_transform",
+                &json!({
+                    "operation": "combine",
+                    "inputs": ["ok.pdf", "ok.pdf"],
+                    "output_path": ws2.join("evil.pdf").to_string_lossy()
+                }),
+                8192,
+            ),
+        );
+
+        // Traversal blocked even when workspace is None
+        assert_blocked(
+            "workspace=None traversal",
+            execute_doc_tool(
+                "doc__extract_text",
+                &json!({ "path": "../../outside/canary.txt" }),
+                8192,
+            ),
+        );
+
+        // Explicit allowed_read_dirs permits read-only access
+        let ok_res = execute_doc_tool_with_read_dirs(
+            Some(&ws),
+            &[allowed],
+            "doc__extract_text",
+            &json!({ "path": allowed_txt.to_string_lossy() }),
+            8192,
         )
-        .unwrap_err();
-        assert!(missing_err.contains("not found"));
+        .unwrap();
+        assert!(ok_res.contains("ALLOWED_CONTENT"));
+
+        #[cfg(windows)]
+        {
+            let err = execute_doc_tool_with_workspace(
+                Some(&ws),
+                "doc__extract_text",
+                &json!({ "path": "C:canary.txt" }),
+                8192,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("drive-relative") && err.contains("PathViolation"),
+                "expected drive-relative rejection, got: {err}"
+            );
+        }
     }
 }

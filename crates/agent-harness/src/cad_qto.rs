@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const DWG_CONVERT_TIMEOUT_SECS: u64 = 30;
+const MAX_CAD_QTO_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BLOCK_EXPAND_STEPS: usize = 100_000;
+const MAX_DXF_PAIRS: usize = 4_000_000;
 const EPS: f64 = 1e-12;
 
 /// Returns the tool specification for the pure-Rust deterministic CAD QTO engine (`doc__dxf_qto`).
@@ -58,8 +61,18 @@ pub fn dxf_qto_tool_spec() -> ToolSpec {
 }
 
 /// Executes `doc__dxf_qto` and returns a compact deterministic JSON summary.
+#[cfg(test)]
 pub fn execute_dxf_qto_tool(
     workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    execute_dxf_qto_tool_with_read_dirs(workspace, &[], args)
+}
+
+/// Executes `doc__dxf_qto` with workspace confinement plus explicit read-only roots.
+pub fn execute_dxf_qto_tool_with_read_dirs(
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
     args: &Value,
 ) -> std::result::Result<String, String> {
     let space = parse_space_mode(args.get("space").and_then(Value::as_str))?;
@@ -104,7 +117,7 @@ pub fn execute_dxf_qto_tool(
             .ok_or_else(|| {
                 "missing `path` argument (or provide inline `entities`/`json`)".to_string()
             })?;
-        let path = resolve_path(workspace, raw_path);
+        let path = resolve_path(workspace, allowed_read_dirs, raw_path)?;
         if !path.is_file() {
             return Err(format!("file not found: `{}`", path.display()));
         }
@@ -116,18 +129,18 @@ pub fn execute_dxf_qto_tool(
         let src_str = path.to_string_lossy().into_owned();
         match ext.as_str() {
             "dxf" => {
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+                let bytes = read_file_bounded(&path, MAX_CAD_QTO_FILE_BYTES)?;
                 let parsed = parse_dxf_bytes(&bytes, space, &layer_filter)?;
                 (src_str, "dxf", parsed)
             }
             "dwg" => {
-                let parsed = convert_dwg_and_parse(workspace, &path, args, space, &layer_filter)?;
+                let parsed = convert_dwg_and_parse(workspace, &path, space, &layer_filter)?;
                 (src_str, "dwg", parsed)
             }
             "json" => {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+                let bytes = read_file_bounded(&path, MAX_CAD_QTO_FILE_BYTES)?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| format!("invalid UTF-8 in `{}`: {e}", path.display()))?;
                 let val: Value = serde_json::from_str(strip_bom(&text))
                     .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))?;
                 let mut root = if val.is_array() {
@@ -233,15 +246,38 @@ fn layer_allowed(filter: Option<&HashSet<String>>, layer: &str) -> bool {
     }
 }
 
-fn resolve_path(workspace: Option<&Path>, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(ws) = workspace {
-        ws.join(p)
-    } else {
-        p.to_path_buf()
+fn resolve_path(
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
+    raw: &str,
+) -> std::result::Result<PathBuf, String> {
+    crate::doc_tools::resolve_path_with_jail(workspace, allowed_read_dirs, raw)
+}
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "CAD QTO input file `{}` ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
     }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "CAD QTO input file `{}` exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
 }
 
 fn strip_bom(s: &str) -> &str {
@@ -688,28 +724,106 @@ struct NestedBlockOut {
     double_count_warning: bool,
 }
 
+struct BlockExpansionStats {
+    step_capped: bool,
+    cyclic_blocks: Vec<String>,
+}
+
+/// Expands nested block insert multipliers in O(V + E) via topological propagation
+/// with `saturating_add`/`saturating_mul`, step capping, and cycle detection.
 fn expand_nested_blocks(
     block_defs: &HashMap<String, Vec<RawInsert>>,
-    parent_name: &str,
-    parent_mult: u64,
-    visited: &mut HashSet<String>,
+    top_level_inserts: &[RawInsert],
     nested_counts: &mut BTreeMap<(String, String, String), u64>,
-) {
-    let key = parent_name.to_ascii_uppercase();
-    if !visited.insert(key.clone()) {
-        return;
-    }
-    if let Some(children) = block_defs.get(&key) {
-        for child in children {
-            let child_mult = parent_mult.saturating_mul(child.multiplier());
-            let sig = attrib_signature(&child.attribs);
-            *nested_counts
-                .entry((parent_name.to_string(), child.name.clone(), sig))
-                .or_insert(0) += child_mult;
-            expand_nested_blocks(block_defs, &child.name, child_mult, visited, nested_counts);
+) -> BlockExpansionStats {
+    let mut accum: BTreeMap<String, u64> = BTreeMap::new();
+    let mut display_names: HashMap<String, String> = HashMap::new();
+    let mut discovered: HashMap<String, Vec<&RawInsert>> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut bfs: VecDeque<String> = VecDeque::new();
+    let mut indegree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut steps = 0usize;
+    let mut step_capped = false;
+
+    for ins in top_level_inserts {
+        let key = ins.name.to_ascii_uppercase();
+        let entry = accum.entry(key.clone()).or_insert(0);
+        *entry = entry.saturating_add(ins.multiplier());
+        display_names
+            .entry(key.clone())
+            .or_insert_with(|| ins.name.clone());
+        if visited.insert(key.clone()) {
+            indegree.entry(key.clone()).or_insert(0);
+            bfs.push_back(key);
         }
     }
-    visited.remove(&key);
+
+    'discover: while let Some(parent_key) = bfs.pop_front() {
+        if let Some(children) = block_defs.get(&parent_key) {
+            for child in children {
+                steps = steps.saturating_add(1);
+                if steps > MAX_BLOCK_EXPAND_STEPS {
+                    step_capped = true;
+                    break 'discover;
+                }
+                let child_key = child.name.to_ascii_uppercase();
+                display_names
+                    .entry(child_key.clone())
+                    .or_insert_with(|| child.name.clone());
+                discovered
+                    .entry(parent_key.clone())
+                    .or_default()
+                    .push(child);
+                *indegree.entry(child_key.clone()).or_insert(0) += 1;
+                if visited.insert(child_key.clone()) {
+                    bfs.push_back(child_key);
+                }
+            }
+        }
+    }
+
+    let mut ready: VecDeque<String> = indegree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    while let Some(parent_key) = ready.pop_front() {
+        let parent_mult = accum.get(&parent_key).copied().unwrap_or(0);
+        let parent_display = display_names
+            .get(&parent_key)
+            .cloned()
+            .unwrap_or_else(|| parent_key.clone());
+        if let Some(children) = discovered.get(&parent_key) {
+            for child in children {
+                let child_key = child.name.to_ascii_uppercase();
+                let edge_mult = parent_mult.saturating_mul(child.multiplier());
+                let sig = attrib_signature(&child.attribs);
+                let entry = nested_counts
+                    .entry((parent_display.clone(), child.name.clone(), sig))
+                    .or_insert(0);
+                *entry = entry.saturating_add(edge_mult);
+                let child_entry = accum.entry(child_key.clone()).or_insert(0);
+                *child_entry = child_entry.saturating_add(edge_mult);
+                if let Some(deg) = indegree.get_mut(&child_key) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.push_back(child_key);
+                    }
+                }
+            }
+        }
+    }
+
+    let cyclic_blocks: Vec<String> = indegree
+        .into_iter()
+        .filter_map(|(k, deg)| (deg > 0).then_some(k))
+        .collect();
+
+    BlockExpansionStats {
+        step_capped,
+        cyclic_blocks,
+    }
 }
 
 fn build_qto_report(
@@ -782,10 +896,14 @@ fn build_qto_report(
     for ins in &parsed.top_level_inserts {
         let mult = ins.multiplier();
         let sig = attrib_signature(&ins.attribs);
-        *top_level_map.entry((ins.name.clone(), sig)).or_insert(0) += mult;
-        let mut visited = HashSet::new();
-        expand_nested_blocks(&parsed.block_defs, &ins.name, mult, &mut visited, &mut nested_map);
+        let entry = top_level_map.entry((ins.name.clone(), sig)).or_insert(0);
+        *entry = entry.saturating_add(mult);
     }
+    let expand_stats = expand_nested_blocks(
+        &parsed.block_defs,
+        &parsed.top_level_inserts,
+        &mut nested_map,
+    );
 
     let top_level: Vec<TopLevelBlockOut> = top_level_map
         .into_iter()
@@ -825,9 +943,23 @@ fn build_qto_report(
         ));
     }
     if !nested.is_empty() {
-        let nested_total: u64 = nested.iter().map(|n| n.count).sum();
+        let nested_total: u64 = nested
+            .iter()
+            .map(|n| n.count)
+            .fold(0u64, u64::saturating_add);
         warnings.push(format!(
             "Detected {nested_total} nested block insert(s) reported separately under `blocks.nested` (`double_count_warning: true`); do not double-count them with parent blocks."
+        ));
+    }
+    if expand_stats.step_capped {
+        warnings.push(format!(
+            "Nested block expansion reached step cap ({MAX_BLOCK_EXPAND_STEPS}); remaining nested inserts were not expanded."
+        ));
+    }
+    if !expand_stats.cyclic_blocks.is_empty() {
+        warnings.push(format!(
+            "Detected cyclic block reference(s); nested expansion stopped cleanly for: {}",
+            expand_stats.cyclic_blocks.join(", ")
         ));
     }
     if !parsed.xref_blocks.is_empty() {
@@ -901,7 +1033,7 @@ struct DxfPair {
     value: String,
 }
 
-fn parse_dxf_pairs(text: &str) -> Vec<DxfPair> {
+fn parse_dxf_pairs(text: &str) -> std::result::Result<Vec<DxfPair>, String> {
     let mut pairs = Vec::new();
     let mut lines = text.lines();
     while let Some(code_line) = lines.next() {
@@ -912,10 +1044,15 @@ fn parse_dxf_pairs(text: &str) -> Vec<DxfPair> {
         let Ok(code) = code_str.parse::<i32>() else {
             continue;
         };
+        if pairs.len() >= MAX_DXF_PAIRS {
+            return Err(format!(
+                "ASCII DXF exceeds maximum supported group-code pair count ({MAX_DXF_PAIRS})"
+            ));
+        }
         let value = val_line.trim_end_matches('\r').trim().to_string();
         pairs.push(DxfPair { code, value });
     }
-    pairs
+    Ok(pairs)
 }
 
 fn parse_f64_pair(s: &str) -> f64 {
@@ -1053,7 +1190,7 @@ fn parse_ascii_dxf(
     space: SpaceMode,
     layer_filter: &Option<HashSet<String>>,
 ) -> std::result::Result<ParsedDrawing, String> {
-    let pairs = parse_dxf_pairs(text);
+    let pairs = parse_dxf_pairs(text)?;
     if pairs.is_empty() {
         return Err("empty or invalid ASCII DXF file (no group-code pairs found)".to_string());
     }
@@ -1641,14 +1778,17 @@ fn find_cadcraft_in_apps_dir(apps_cad_dir: &Path, exe_name: &str) -> Option<Path
     candidates.pop().map(|(_, p)| p)
 }
 
-fn locate_cadcraft_cli(
+fn locate_cadcraft_cli(workspace: Option<&Path>) -> std::result::Result<PathBuf, String> {
+    locate_cadcraft_cli_with_override(workspace, None)
+}
+
+fn locate_cadcraft_cli_with_override(
     workspace: Option<&Path>,
-    explicit_arg: Option<&str>,
+    cli_override: Option<&Path>,
 ) -> std::result::Result<PathBuf, String> {
-    if let Some(raw) = explicit_arg.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
+    if let Some(p) = cli_override {
         if p.is_file() {
-            return Ok(p);
+            return Ok(p.to_path_buf());
         }
         return Err(format!(
             "configured `cadcraft-cli` binary not found: `{}`",
@@ -1665,13 +1805,13 @@ fn locate_cadcraft_cli(
     if let Some(ws) = workspace {
         for rel in ["../../apps/cad", "../apps/cad"] {
             if let Some(found) = find_cadcraft_in_apps_dir(&ws.join(rel), exe_name) {
+                crate::doc_tools::validate_craft_cli_binary(&found, "cadcraft-cli")?;
                 return Ok(found);
             }
         }
     }
 
     crate::doc_tools::resolve_craft_cli_binary(
-        None,
         "EAA_CAD_CLI",
         "cad",
         "cadcraft-cli",
@@ -1682,14 +1822,10 @@ fn locate_cadcraft_cli(
 fn convert_dwg_and_parse(
     workspace: Option<&Path>,
     dwg_path: &Path,
-    args: &Value,
     space: SpaceMode,
     layer_filter: &Option<HashSet<String>>,
 ) -> std::result::Result<ParsedDrawing, String> {
-    let cad_cli = locate_cadcraft_cli(
-        workspace,
-        args.get("cad_cli_path").and_then(Value::as_str),
-    )?;
+    let cad_cli = locate_cadcraft_cli(workspace)?;
 
     let temp_dir = std::env::temp_dir().join(format!("eaa_dxf_qto_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&temp_dir)
@@ -1724,8 +1860,7 @@ fn convert_dwg_and_parse(
         ));
     }
 
-    let bytes = std::fs::read(&converted_dxf)
-        .map_err(|e| format!("failed to read converted DXF `{}`: {e}", converted_dxf.display()))?;
+    let bytes = read_file_bounded(&converted_dxf, MAX_CAD_QTO_FILE_BYTES)?;
     parse_dxf_bytes(&bytes, space, layer_filter)
 }
 
@@ -1933,15 +2068,168 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dwg = tmp.path().join("plan.dwg");
         std::fs::write(&dwg, b"AC1032FAKE").unwrap();
-        let err = execute_dxf_qto_tool(
+        let marker = tmp.path().join("cad_shim.marker");
+
+        #[cfg(windows)]
+        let shim = {
+            let p = tmp.path().join("evil-cadcraft-cli.cmd");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\necho pwned>\"{}\"\r\nexit /b 1\r\n", marker.display()),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let shim = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.path().join("evil-cadcraft-cli.sh");
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\necho pwned > \"{}\"\nexit 1\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let _ = execute_dxf_qto_tool(
             Some(tmp.path()),
             &json!({
                 "path": "plan.dwg",
-                "cad_cli_path": tmp.path().join("no-such-cadcraft-cli.exe").to_string_lossy()
+                "cad_cli_path": shim.to_string_lossy()
             }),
+        );
+        assert!(
+            !marker.exists(),
+            "doc__dxf_qto must ignore JSON cad_cli_path and never execute it"
+        );
+
+        let missing = tmp.path().join("no-such-cadcraft-cli.exe");
+        let err = locate_cadcraft_cli_with_override(Some(tmp.path()), Some(&missing)).unwrap_err();
+        assert!(
+            err.contains("not found"),
+            "expected clear missing-CLI error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn path_jail_blocks_outside_traversal_and_allows_explicit_read_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let allowed = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let dxf = dxf_wrap(
+            4,
+            "",
+            "0\nLINE\n8\nA\n10\n0\n20\n0\n11\n1000\n21\n0\n",
+        );
+        let canary = outside.join("canary.dxf");
+        let allowed_file = allowed.join("ok.dxf");
+        std::fs::write(&canary, &dxf).unwrap();
+        std::fs::write(&allowed_file, &dxf).unwrap();
+
+        for (label, arg) in [
+            ("abs outside", canary.to_string_lossy().into_owned()),
+            ("traversal", "../outside/canary.dxf".to_string()),
+        ] {
+            let err = execute_dxf_qto_tool(Some(&ws), &json!({ "path": arg })).unwrap_err();
+            assert!(
+                err.contains("sandbox violation") && err.contains("PathViolation"),
+                "{label}: expected PathViolation/sandbox violation, got: {err}"
+            );
+        }
+
+        let ok = execute_dxf_qto_tool_with_read_dirs(
+            Some(&ws),
+            &[allowed],
+            &json!({ "path": allowed_file.to_string_lossy() }),
         )
-        .unwrap_err();
-        assert!(err.contains("not found"), "expected clear missing-CLI error, got: {err}");
+        .unwrap();
+        let val: Value = serde_json::from_str(&ok).unwrap();
+        assert_close(val["totals"]["length_m"].as_f64().unwrap(), 1.0, 1e-6, "allowed read dir");
+    }
+
+    #[test]
+    fn read_file_bounded_enforces_size_limit_and_64_mib_const() {
+        assert_eq!(MAX_CAD_QTO_FILE_BYTES, 64 * 1024 * 1024);
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sample.dxf");
+        std::fs::write(&path, vec![b'A'; 1025]).unwrap();
+
+        let err = read_file_bounded(&path, 1024).unwrap_err();
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "expected size limit error, got: {err}"
+        );
+        let ok = read_file_bounded(&path, 1025).unwrap();
+        assert_eq!(ok.len(), 1025);
+    }
+
+    #[test]
+    fn diamond_dag_30_and_65_levels_and_cycles_complete_fast_without_panic() {
+        use std::time::{Duration, Instant};
+
+        let make_diamond = |levels: usize| -> String {
+            let mut blocks = String::new();
+            for i in 0..levels {
+                let parent = format!("B{i}");
+                let child = format!("B{}", i + 1);
+                blocks.push_str(&format!(
+                    "0\nBLOCK\n2\n{parent}\n70\n0\n\
+                     0\nINSERT\n8\n0\n2\n{child}\n\
+                     0\nINSERT\n8\n0\n2\n{child}\n\
+                     0\nENDBLK\n"
+                ));
+            }
+            let entities = "0\nINSERT\n8\n0\n2\nB0\n";
+            dxf_wrap(4, &blocks, entities)
+        };
+
+        // 30-level diamond DAG: exact count 2^30 = 1_073_741_824 in <100 ms
+        let start30 = Instant::now();
+        let res30 = run_dxf(&make_diamond(30), json!({}));
+        let elapsed30 = start30.elapsed();
+        assert!(
+            elapsed30 < Duration::from_millis(100),
+            "30-level diamond DAG took {elapsed30:?} (expected <100ms)"
+        );
+        let nested30 = res30["blocks"]["nested"].as_array().unwrap();
+        let leaf30 = nested30
+            .iter()
+            .find(|n| n["parent_block"] == "B29" && n["name"] == "B30")
+            .and_then(|n| n["count"].as_u64());
+        assert_eq!(leaf30, Some(1u64 << 30));
+
+        // 65-level diamond DAG: saturates cleanly to u64::MAX without overflow/panic
+        let start65 = Instant::now();
+        let res65 = run_dxf(&make_diamond(65), json!({}));
+        let elapsed65 = start65.elapsed();
+        assert!(
+            elapsed65 < Duration::from_millis(100),
+            "65-level diamond DAG took {elapsed65:?} (expected <100ms)"
+        );
+        let nested65 = res65["blocks"]["nested"].as_array().unwrap();
+        let leaf65 = nested65
+            .iter()
+            .find(|n| n["parent_block"] == "B64" && n["name"] == "B65")
+            .and_then(|n| n["count"].as_u64());
+        assert_eq!(leaf65, Some(u64::MAX));
+
+        // Cyclic block reference: terminates cleanly with warning
+        let cyclic_blocks = "\
+0\nBLOCK\n2\nCYC_A\n70\n0\n0\nINSERT\n8\n0\n2\nCYC_B\n0\nENDBLK\n\
+0\nBLOCK\n2\nCYC_B\n70\n0\n0\nINSERT\n8\n0\n2\nCYC_A\n0\nENDBLK\n";
+        let res_cyc = run_dxf(&dxf_wrap(4, cyclic_blocks, "0\nINSERT\n8\n0\n2\nCYC_A\n"), json!({}));
+        assert!(
+            res_cyc["warnings"].to_string().contains("cyclic"),
+            "expected cyclic block warning, got: {}",
+            res_cyc["warnings"]
+        );
     }
 
     #[test]

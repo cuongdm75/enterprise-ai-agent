@@ -403,17 +403,43 @@ impl CliExecutor {
             )
         })?;
 
-        if let Some(bytes) = stdin_bytes
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            stdin
-                .write_all(&bytes)
-                .await
-                .context("failed to write payload to CLI stdin")?;
-            stdin.shutdown().await.ok();
-        }
+        let mut stdin_task = stdin_bytes.and_then(|bytes| {
+            child.stdin.take().map(|mut stdin| {
+                tokio::spawn(async move {
+                    let res = stdin.write_all(&bytes).await;
+                    let _ = stdin.shutdown().await;
+                    res
+                })
+            })
+        });
 
-        let output_res = tokio::time::timeout(req.timeout, child.wait_with_output()).await;
+        let output_res = tokio::time::timeout(req.timeout, async {
+            let out = child.wait_with_output().await;
+            let stdin_res = if out.is_ok() {
+                if let Some(handle) = stdin_task.as_mut() {
+                    match handle.await {
+                        Ok(r) => Some(r),
+                        Err(join_err) => {
+                            tracing::debug!("CLI stdin writer task join error: {join_err}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (out, stdin_res)
+        })
+        .await;
+
+        let should_abort_stdin = matches!(&output_res, Err(_) | Ok((Err(_), _)));
+        if should_abort_stdin
+            && let Some(handle) = stdin_task
+        {
+            handle.abort();
+        }
         let duration_ms = start.elapsed().as_millis() as u64;
 
         // Release handoff guards only after process finishes (and before returning).
@@ -421,14 +447,29 @@ impl CliExecutor {
         drop(_temp_guard);
 
         let (success, exit_code, stdout, stderr, timed_out) = match output_res {
-            Ok(Ok(out)) => (
-                out.status.success(),
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout).to_string(),
-                String::from_utf8_lossy(&out.stderr).to_string(),
-                false,
-            ),
-            Ok(Err(err)) => {
+            Ok((Ok(out), stdin_res)) => {
+                if let Some(Err(write_err)) = stdin_res
+                    && !is_broken_pipe_error(&write_err)
+                {
+                    if out.status.success() {
+                        return Err(write_err).context("failed to write payload to CLI stdin");
+                    }
+                    tracing::debug!(
+                        app = %req.app_name,
+                        error = %write_err,
+                        "ignoring CLI stdin write error after non-zero exit {:?}",
+                        out.status.code()
+                    );
+                }
+                (
+                    out.status.success(),
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).to_string(),
+                    String::from_utf8_lossy(&out.stderr).to_string(),
+                    false,
+                )
+            }
+            Ok((Err(err), _)) => {
                 return Err(err).context("failed waiting for CLI child process");
             }
             Err(_) => (
@@ -759,6 +800,11 @@ impl PreFileSnapshot {
     }
 }
 
+fn is_broken_pipe_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::BrokenPipe
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(109 | 232)))
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -931,5 +977,139 @@ mod tests {
         // Verify streaming helper respects explicit cap
         let capped = stream_blake3_capped(&f, 1024).expect("capped hash");
         assert_eq!(capped, blake3::hash(&payload[..1024]).to_hex().as_str());
+    }
+
+    #[tokio::test]
+    async fn stdin_pipe_large_payload_echoes_without_deadlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec = CliExecutor::new(
+            dir.path().join("scratch"),
+            Arc::new(FileLockHandoff::new()),
+        );
+        let payload: String = (0..4096)
+            .map(|i| {
+                format!(
+                    "row-{i:05}-abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\n"
+                )
+            })
+            .collect();
+        assert!(payload.len() >= 256 * 1024);
+
+        #[cfg(windows)]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("word", PathBuf::from("powershell"));
+            r.base_args = vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())".into(),
+            ];
+            r
+        };
+        #[cfg(not(windows))]
+        let mut req = CliExecutionRequest::new("word", PathBuf::from("cat"));
+
+        req.strategy = CliPayloadStrategy::StdinPipe {
+            payload: payload.clone(),
+        };
+        req.timeout = Duration::from_secs(15);
+
+        let res = exec.execute(&req, None).await.expect("execute");
+        assert!(res.success, "stderr: {}", res.stderr);
+        assert_eq!(res.stdout.len(), payload.len());
+        assert_eq!(res.stdout, payload);
+    }
+
+    #[tokio::test]
+    async fn stdin_pipe_early_exit_preserves_stderr_and_actionable_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec = CliExecutor::new(
+            dir.path().join("scratch"),
+            Arc::new(FileLockHandoff::new()),
+        );
+        let large_payload = "x".repeat(300_000);
+
+        #[cfg(windows)]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("word", PathBuf::from("powershell"));
+            r.base_args = vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "[Console]::Error.WriteLine('early-exit-detail'); exit 7".into(),
+            ];
+            r
+        };
+        #[cfg(not(windows))]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("word", PathBuf::from("sh"));
+            r.base_args = vec!["-c".into(), "echo early-exit-detail >&2; exit 7".into()];
+            r
+        };
+
+        req.strategy = CliPayloadStrategy::StdinPipe {
+            payload: large_payload,
+        };
+        req.timeout = Duration::from_secs(15);
+
+        let res = exec.execute(&req, None).await.expect("execute");
+        assert!(!res.success);
+        assert_eq!(res.exit_code, Some(7));
+        assert!(
+            res.stderr.contains("early-exit-detail"),
+            "expected stderr to be preserved, got: {}",
+            res.stderr
+        );
+        let err = res.actionable_error.expect("actionable_error");
+        assert_eq!(err.exit_code, Some(7));
+        assert!(
+            err.summary.contains("early-exit-detail"),
+            "expected actionable error summary to include stderr, got: {}",
+            err.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn stdin_pipe_timeout_fires_cleanly_when_child_does_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec = CliExecutor::new(
+            dir.path().join("scratch"),
+            Arc::new(FileLockHandoff::new()),
+        );
+        let large_payload = "y".repeat(512 * 1024);
+
+        #[cfg(windows)]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("word", PathBuf::from("powershell"));
+            r.base_args = vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 10".into(),
+            ];
+            r
+        };
+        #[cfg(not(windows))]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("word", PathBuf::from("sh"));
+            r.base_args = vec!["-c".into(), "sleep 10".into()];
+            r
+        };
+
+        req.strategy = CliPayloadStrategy::StdinPipe {
+            payload: large_payload,
+        };
+        req.timeout = Duration::from_millis(500);
+
+        let res = exec.execute(&req, None).await.expect("execute");
+        assert!(!res.success);
+        assert_eq!(res.exit_code, None);
+        assert!(
+            res.duration_ms < 5_000,
+            "expected timeout well before 10s sleep, got {}ms",
+            res.duration_ms
+        );
+        let err = res.actionable_error.expect("actionable_error");
+        assert_eq!(err.category, "timeout");
     }
 }

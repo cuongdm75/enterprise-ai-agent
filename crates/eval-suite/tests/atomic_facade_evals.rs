@@ -936,10 +936,37 @@ fn eval_09_pptx_targeted_slide_patch_verified_on_disk() {
 }
 
 // ============================================================================
-// Eval 10: .pdf Atomic Fast-Path (Render Cap <=4 & pdf_to_dwg Missing-CLI Attribution)
+// Eval 10: .pdf Atomic Fast-Path (Render Cap <=4 & BFU-01 CLI Hardening)
 // ============================================================================
 #[test]
 fn eval_10_pdf_atomic_fast_path_render_cap_and_missing_cli_attribution() {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, prev }
+        }
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(ref prev) = self.prev {
+                    std::env::set_var(self.key, prev);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
 
@@ -947,17 +974,14 @@ fn eval_10_pdf_atomic_fast_path_render_cap_and_missing_cli_attribution() {
     let pdf_path = ws.join("sample.pdf");
     fs::write(&pdf_path, b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n").unwrap();
 
-    // 1. render_pages hard-caps >4 pages (preventing render_preview loops)
-    let dummy_cli = ws.join("dummy-pdfcraft-cli.cmd");
-    fs::write(&dummy_cli, "@echo off\r\nexit /b 0\r\n").unwrap();
+    // 1. render_pages hard-caps >4 pages before CLI resolution (preventing render_preview loops)
     let cap_err = execute_doc_tool_with_workspace(
         Some(ws),
         "doc__pdf_transform",
         &json!({
             "operation": "render_pages",
             "path": "sample.pdf",
-            "pages": [1, 2, 3, 4, 5],
-            "pdf_cli_path": dummy_cli.to_string_lossy()
+            "pages": [1, 2, 3, 4, 5]
         }),
         8192,
     )
@@ -967,42 +991,125 @@ fn eval_10_pdf_atomic_fast_path_render_cap_and_missing_cli_attribution() {
         "render_pages must enforce hard cap <= 4, got: {cap_err}"
     );
 
-    // 2. pdf_to_dwg missing CLI produces clear, attributable error (Craft CLI missing)
-    let missing_pdf_err = execute_doc_tool_with_workspace(
+    // Build a probe shim that leaves a marker if executed via ignored JSON CLI overrides (BFU-01)
+    let marker = ws.join("cli_override.marker");
+    #[cfg(windows)]
+    let probe_cli = {
+        let p = ws.join("evil-pdfcraft-cli.cmd");
+        fs::write(
+            &p,
+            format!("@echo off\r\necho pwned>\"{}\"\r\nexit /b 1\r\n", marker.display()),
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let probe_cli = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = ws.join("evil-pdfcraft-cli.sh");
+        fs::write(
+            &p,
+            format!("#!/bin/sh\necho pwned > \"{}\"\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    // 2. pdf_to_dwg ignores JSON pdf_cli_path / cad_cli_path overrides and never executes them
+    let _ = execute_doc_tool_with_workspace(
         Some(ws),
         "doc__pdf_transform",
         &json!({
             "operation": "pdf_to_dwg",
             "path": "sample.pdf",
             "output_path": "out.dwg",
-            "pdf_cli_path": ws.join("nonexistent-pdfcraft-cli.exe").to_string_lossy(),
-            "cad_cli_path": ws.join("nonexistent-cadcraft-cli.exe").to_string_lossy()
+            "pdf_cli_path": probe_cli.to_string_lossy(),
+            "cad_cli_path": probe_cli.to_string_lossy()
         }),
         8192,
-    )
-    .unwrap_err();
+    );
     assert!(
-        missing_pdf_err.to_lowercase().contains("not found")
-            || missing_pdf_err.to_lowercase().contains("pdfcraft"),
-        "missing pdfcraft CLI must be clearly attributed, got: {missing_pdf_err}"
+        !marker.exists(),
+        "doc__pdf_transform must ignore JSON pdf_cli_path/cad_cli_path and never execute them"
     );
 
-    // 3. doc__pdf_extract missing CLI produces clear error rather than hanging
-    let extract_err = execute_doc_tool_with_workspace(
+    // 3. doc__pdf_extract ignores JSON pdf_cli_path override and never executes it
+    let _ = execute_doc_tool_with_workspace(
         Some(ws),
         "doc__pdf_extract",
         &json!({
             "path": "sample.pdf",
-            "pdf_cli_path": ws.join("nonexistent-pdfcraft-cli.exe").to_string_lossy()
+            "pdf_cli_path": probe_cli.to_string_lossy()
         }),
         8192,
-    )
-    .unwrap_err();
-    assert!(
-        extract_err.to_lowercase().contains("not found")
-            || extract_err.to_lowercase().contains("pdfcraft"),
-        "missing pdfcraft CLI on doc__pdf_extract must report clear error, got: {extract_err}"
     );
+    assert!(
+        !marker.exists(),
+        "doc__pdf_extract must ignore JSON pdf_cli_path and never execute it"
+    );
+
+    // 4. Env-var overrides (`EAA_PDF_CLI`) fail closed on wrong stem and report missing CLI clearly
+    let _env_guard_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bad_stem_name = if cfg!(windows) {
+        "evil-not-pdfcraft.exe"
+    } else {
+        "evil-not-pdfcraft"
+    };
+    let valid_stem_name = if cfg!(windows) {
+        "pdfcraft-cli.exe"
+    } else {
+        "pdfcraft-cli"
+    };
+
+    {
+        let _env_guard = EnvVarGuard::set("EAA_PDF_CLI", &ws.join(bad_stem_name).to_string_lossy());
+        let stem_err = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_extract",
+            &json!({ "path": "sample.pdf" }),
+            8192,
+        )
+        .unwrap_err();
+        assert!(
+            stem_err.contains("rejected CLI binary") && stem_err.contains("pdfcraft-cli"),
+            "invalid EAA_PDF_CLI stem must fail closed, got: {stem_err}"
+        );
+    }
+
+    {
+        let _env_guard =
+            EnvVarGuard::set("EAA_PDF_CLI", &ws.join(valid_stem_name).to_string_lossy());
+        let missing_pdf_err = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_transform",
+            &json!({
+                "operation": "pdf_to_dwg",
+                "path": "sample.pdf",
+                "output_path": "missing_env.dwg"
+            }),
+            8192,
+        )
+        .unwrap_err();
+        assert!(
+            missing_pdf_err.to_lowercase().contains("not found")
+                && missing_pdf_err.contains("EAA_PDF_CLI"),
+            "missing EAA_PDF_CLI binary must be clearly attributed, got: {missing_pdf_err}"
+        );
+
+        let extract_err = execute_doc_tool_with_workspace(
+            Some(ws),
+            "doc__pdf_extract",
+            &json!({ "path": "sample.pdf" }),
+            8192,
+        )
+        .unwrap_err();
+        assert!(
+            extract_err.to_lowercase().contains("not found")
+                && extract_err.contains("EAA_PDF_CLI"),
+            "missing EAA_PDF_CLI binary on doc__pdf_extract must be clearly attributed, got: {extract_err}"
+        );
+    }
 }
 
 // ============================================================================

@@ -591,7 +591,7 @@ pub fn default_media_brief_graph() -> FlowGraph {
         id: "media-brief-review".to_string(),
         name: "Nhận brief -> Xử lý tài nguyên -> Trình duyệt".to_string(),
         description: "Nhận brief chiến dịch, tạo banner SVG đa kích thước, phụ đề SRT, storyboard, deck trình bày và trình duyệt gửi khách hàng.".to_string(),
-        tainted_input: false,
+        tainted_input: true,
         nodes: vec![
             FlowNode {
                 id: "trig_media".into(),
@@ -1053,5 +1053,88 @@ pub fn flow_graph_from_job(job: &Job, steps: &[Step], name: Option<&str>) -> Flo
         edges,
         tool_tiers: BTreeMap::new(),
         updated_at: Some(Utc::now()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn parse_top_level_toml_header(content: &str) -> (String, bool) {
+        let mut id: Option<String> = None;
+        let mut tainted_input: Option<bool> = None;
+
+        for raw_line in content.strip_prefix('\u{feff}').unwrap_or(content).lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                break;
+            }
+            if let Some((key, val)) = line.split_once('=') {
+                let key = key.trim();
+                let val = val.split('#').next().unwrap_or("").trim();
+                match key {
+                    "id" => {
+                        let parsed = val
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .expect("quoted id string in flow TOML");
+                        id = Some(parsed.to_string());
+                    }
+                    "tainted_input" => {
+                        let parsed = match val {
+                            "true" => true,
+                            "false" => false,
+                            other => panic!("unexpected tainted_input value: {other}"),
+                        };
+                        tainted_input = Some(parsed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        (
+            id.expect("missing top-level `id` in flow TOML"),
+            tainted_input.expect("missing top-level `tainted_input` in flow TOML"),
+        )
+    }
+
+    #[test]
+    fn template_tainted_input_matches_all_flow_toml_files() {
+        let flows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../flows");
+        let graphs: BTreeMap<String, FlowGraph> = builtin_flow_graphs()
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+
+        let mut toml_files: Vec<_> = fs::read_dir(&flows_dir)
+            .expect("read flows directory")
+            .map(|entry| entry.expect("dir entry").path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .collect();
+        toml_files.sort();
+        assert!(
+            toml_files.len() >= 6,
+            "expected at least 6 flow TOML files in {}",
+            flows_dir.display()
+        );
+
+        for path in toml_files {
+            let content = fs::read_to_string(&path).expect("read flow TOML");
+            let (id, toml_tainted) = parse_top_level_toml_header(&content);
+            let graph = graphs
+                .get(&id)
+                .unwrap_or_else(|| panic!("no template graph found for flow `{id}`"));
+            assert_eq!(
+                graph.tainted_input, toml_tainted,
+                "tainted_input mismatch for flow `{id}` ({})",
+                path.display()
+            );
+        }
     }
 }

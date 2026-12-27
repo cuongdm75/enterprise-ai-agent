@@ -2644,16 +2644,22 @@ impl Harness {
                         let scratch_ref = &self.paths.scratch_dir;
                         let ws_path = Path::new(&job.workspace);
                         let job_id_ref = job.id.as_str();
+                        let allowed_reads_for_job = build_allowed_read_dirs_for_job(
+                            &self.allowed_read_dirs,
+                            job.input_path.as_deref(),
+                        );
+                        let allowed_reads_ref = allowed_reads_for_job.as_slice();
                         let max_chunk = self.config.max_file_chunk_bytes;
                         let futs = batch.into_iter().map(|(idx, name, args)| async move {
                             let t0 = Instant::now();
-                            let res = dispatch_tool_call(
+                            let res = dispatch_tool_call_with_read_dirs(
                                 storage_ref,
                                 mcp_ref,
                                 hybrid_ref,
                                 research_ref,
                                 scratch_ref,
                                 Some(ws_path),
+                                allowed_reads_ref,
                                 job_id_ref,
                                 max_chunk,
                                 &name,
@@ -3694,13 +3700,18 @@ impl Harness {
                         .await;
                     (Ok(res), started.elapsed().as_millis() as i64)
                 } else {
-                    let res = dispatch_tool_call(
+                    let allowed_reads = build_allowed_read_dirs_for_job(
+                        &self.allowed_read_dirs,
+                        job.input_path.as_deref(),
+                    );
+                    let res = dispatch_tool_call_with_read_dirs(
                         &self.storage,
                         &self.mcp,
                         &self.hybrid_executor,
                         self.research_executor.as_deref(),
                         &self.paths.scratch_dir,
                         Some(Path::new(&job.workspace)),
+                        &allowed_reads,
                         &job.id,
                         self.config.max_file_chunk_bytes,
                         &tc.name,
@@ -4350,13 +4361,18 @@ impl Harness {
                 }
             };
 
-            let res = dispatch_tool_call(
+            let allowed_reads = build_allowed_read_dirs_for_job(
+                &self.allowed_read_dirs,
+                job.input_path.as_deref(),
+            );
+            let res = dispatch_tool_call_with_read_dirs(
                 &self.storage,
                 &self.mcp,
                 &self.hybrid_executor,
                 self.research_executor.as_deref(),
                 &self.paths.scratch_dir,
                 Some(Path::new(&job.workspace)),
+                &allowed_reads,
                 &job.id,
                 self.config.max_file_chunk_bytes,
                 &pending.tool_name,
@@ -5348,6 +5364,17 @@ fn check_command_guard_with_live_tools(
     outcome
 }
 
+fn build_allowed_read_dirs_for_job(
+    allowed_read_dirs: &[PathBuf],
+    input_path: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = allowed_read_dirs.to_vec();
+    if let Some(inp) = input_path.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(PathBuf::from(inp));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_tool_call(
     storage: &Storage,
@@ -5356,6 +5383,38 @@ pub(crate) async fn dispatch_tool_call(
     research_executor: Option<&dyn research_tools::ResearchToolExecutor>,
     scratch_dir: &Path,
     workspace: Option<&Path>,
+    job_id: &str,
+    max_file_chunk_bytes: usize,
+    tool_name: &str,
+    normalized_args: &Value,
+    is_read_only: bool,
+) -> std::result::Result<McpCallResult, McpError> {
+    dispatch_tool_call_with_read_dirs(
+        storage,
+        mcp,
+        hybrid_executor,
+        research_executor,
+        scratch_dir,
+        workspace,
+        &[],
+        job_id,
+        max_file_chunk_bytes,
+        tool_name,
+        normalized_args,
+        is_read_only,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_tool_call_with_read_dirs(
+    storage: &Storage,
+    mcp: &McpSupervisor,
+    hybrid_executor: &hybrid_dispatch::HybridExecutor,
+    research_executor: Option<&dyn research_tools::ResearchToolExecutor>,
+    scratch_dir: &Path,
+    workspace: Option<&Path>,
+    allowed_read_dirs: &[PathBuf],
     job_id: &str,
     max_file_chunk_bytes: usize,
     tool_name: &str,
@@ -5462,11 +5521,13 @@ pub(crate) async fn dispatch_tool_call(
         })
     } else if tool_name.starts_with("doc__") {
         let ws_bg = workspace.map(Path::to_path_buf);
+        let read_dirs_bg = allowed_read_dirs.to_vec();
         let tool_bg = tool_name.to_string();
         let args_bg = normalized_args.clone();
         let res = tokio::task::spawn_blocking(move || {
-            builtin::execute_doc_tool_with_workspace(
+            doc_tools::execute_doc_tool_with_read_dirs(
                 ws_bg.as_deref(),
+                &read_dirs_bg,
                 &tool_bg,
                 &args_bg,
                 max_file_chunk_bytes,

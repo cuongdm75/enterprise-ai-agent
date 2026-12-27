@@ -7,6 +7,7 @@ pub mod self_updater;
 pub mod state;
 pub mod web_transport;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +65,50 @@ use web_transport::{
     select_web_provider_model, web_bridge_plugin,
 };
 
+/// Default window label created from `tauri.conf.json`.
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Tracks whether the application has begun shutting down so secondary hidden WebView
+/// windows (e.g. `web-gemini`) stop preventing close and background pre-warm tasks exit early.
+#[derive(Debug, Default)]
+pub struct AppShutdownState {
+    quitting: AtomicBool,
+}
+
+impl AppShutdownState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
+    }
+
+    /// Marks the app as quitting and returns `true` only on the first call.
+    pub fn begin_quit(&self) -> bool {
+        !self.quitting.swap(true, Ordering::AcqRel)
+    }
+}
+
+fn begin_app_shutdown(app_handle: &tauri::AppHandle, shutdown: &AppShutdownState) -> bool {
+    if !shutdown.begin_quit() {
+        return false;
+    }
+    tracing::info!("application shutdown requested; destroying secondary WebView windows");
+    for (label, win) in app_handle.webview_windows() {
+        if label != MAIN_WINDOW_LABEL
+            && let Err(err) = win.destroy()
+        {
+            tracing::debug!(
+                window = %label,
+                error = %err,
+                "failed to destroy secondary WebView window during shutdown"
+            );
+        }
+    }
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -84,6 +129,7 @@ pub fn run() {
     let app_state = Arc::new(AppState::new(Arc::clone(&runtime)));
     let self_updater = Arc::new(EaaSelfUpdater::new());
     let self_updater_setup = Arc::clone(&self_updater);
+    let shutdown_state = Arc::new(AppShutdownState::new());
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -92,6 +138,7 @@ pub fn run() {
         .manage(Arc::clone(&runtime))
         .manage(Arc::clone(&app_state))
         .manage(Arc::clone(&self_updater))
+        .manage(Arc::clone(&shutdown_state))
         .setup(move |app| {
             let web_transport = Arc::new(TauriWebSessionTransport::new(
                 app.handle().clone(),
@@ -441,8 +488,28 @@ pub fn run() {
             eaa_save_update_settings,
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        tracing::error!(error = %err, "error while running Enterprise AI Agent desktop application");
-        eprintln!("error while running Enterprise AI Agent desktop application: {err}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            let shutdown_for_run = Arc::clone(&shutdown_state);
+            app.run(move |app_handle, event| match event {
+                tauri::RunEvent::WindowEvent {
+                    ref label,
+                    event: tauri::WindowEvent::CloseRequested { .. },
+                    ..
+                } if label == MAIN_WINDOW_LABEL => {
+                    if begin_app_shutdown(app_handle, &shutdown_for_run) {
+                        app_handle.exit(0);
+                    }
+                }
+                tauri::RunEvent::ExitRequested { .. } => {
+                    let _ = begin_app_shutdown(app_handle, &shutdown_for_run);
+                }
+                _ => {}
+            });
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "error while building Enterprise AI Agent desktop application");
+            eprintln!("error while building Enterprise AI Agent desktop application: {err}");
+        }
     }
 }
