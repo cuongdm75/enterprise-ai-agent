@@ -250,7 +250,8 @@ fn allow_mock_mcp_from_env() -> bool {
 }
 
 fn is_mock_craft_mcp_command(command: &str) -> bool {
-    Path::new(command)
+    let file_name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("mock-craft-mcp"))

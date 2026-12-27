@@ -149,6 +149,12 @@ pub fn find_binary_in_dir(dir: &Path, binary_name_or_stem: &str) -> Option<PathB
         if exact.is_file() {
             return Some(exact);
         }
+        if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = dir.join(format!("{trimmed}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
         None
     }
 }
