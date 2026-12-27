@@ -41,8 +41,14 @@
 }
 
 html,
-body {
+body,
+#root {
+  width: 100%;
   height: 100%;
+}
+
+#root {
+  overflow: hidden;
 }
 
 body {
@@ -195,13 +201,19 @@ textarea:focus {
 /* App Shell & Pearl-White Collapsible Sidebar */
 .app-shell {
   display: flex;
+  width: 100%;
   height: 100vh;
-  overflow: hidden;
+  height: 100%;
+  min-height: 0;
+  overflow: clip;
   background: var(--bg);
 }
 
 .sidebar {
   width: 252px;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
   background: var(--sidebar-bg);
   color: var(--sidebar-text);
   border-right: 1px solid var(--sidebar-border);
@@ -301,6 +313,7 @@ textarea:focus {
 
 .sidebar-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 12px 10px;
@@ -670,7 +683,8 @@ textarea:focus {
 }
 
 .sidebar.collapsed .sidebar-scroll {
-  overflow: visible;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px 8px;
   align-items: center;
 }
@@ -701,16 +715,8 @@ textarea:focus {
   align-items: center;
 }
 
-.sidebar.collapsed [data-tooltip]:not([data-tooltip=""]) {
-  position: relative;
-}
-
-.sidebar.collapsed [data-tooltip]:not([data-tooltip=""]):hover::after,
-.sidebar.collapsed [data-tooltip]:not([data-tooltip=""]):focus-visible::after {
-  content: attr(data-tooltip);
-  position: absolute;
-  left: calc(100% + 10px);
-  top: 50%;
+.sidebar-floating-tooltip {
+  position: fixed;
   transform: translateY(-50%);
   background: #0f172a;
   color: #ffffff;
@@ -721,7 +727,7 @@ textarea:focus {
   border-radius: 8px;
   white-space: nowrap;
   pointer-events: none;
-  z-index: 120;
+  z-index: 200;
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
 }
 
@@ -740,8 +746,20 @@ textarea:focus {
     var(--bg);
 }
 
+.main-area.is-chat {
+  overflow: hidden;
+}
+
+.main-area > .alert-box,
+.main-area > .warn-box,
+.main-area > .ok-box {
+  flex-shrink: 0;
+}
+
 /* Settings Hub & Embedded Pages */
 .settings-hub {
+  width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -836,8 +854,8 @@ textarea:focus {
 }
 
 .embedded-page .flow-workspace {
-  height: calc(100vh - 265px);
-  min-height: 460px;
+  height: calc(100vh - 280px);
+  min-height: 380px;
 }
 
 @keyframes eaaSpin {
@@ -976,9 +994,16 @@ textarea:focus {
 }
 
 /* Kanban Board & Job Cards */
+.kanban-grid-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
 .kanban-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(175px, 1fr));
+  grid-template-columns: repeat(5, minmax(160px, 1fr));
   gap: 12px;
   align-items: start;
 }
@@ -1050,7 +1075,7 @@ textarea:focus {
 
 .drawer {
   width: min(640px, 92vw);
-  height: 100vh;
+  height: 100%;
   background: var(--surface);
   border-left: 1px solid var(--border);
   padding: 22px 24px;
@@ -1099,9 +1124,11 @@ textarea:focus {
 
 /* Setup Wizard */
 .wizard-wrap {
-  min-height: 100vh;
+  height: 100%;
+  min-height: 100%;
+  overflow-y: auto;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   padding: 24px;
   background:
@@ -1112,6 +1139,7 @@ textarea:focus {
 
 .wizard-card {
   width: min(760px, 100%);
+  margin: auto 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -1208,14 +1236,19 @@ textarea:focus {
   grid-template-columns: 274px 1fr;
   gap: 14px;
   flex: 1;
+  width: 100%;
   height: 100%;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .chat-sidebar {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  min-height: 0;
   overflow: hidden;
   padding: 12px;
 }
@@ -1291,6 +1324,7 @@ textarea:focus {
   min-width: 0;
   min-height: 0;
   height: 100%;
+  overflow: hidden;
   position: relative;
 }
 
@@ -1330,11 +1364,10 @@ textarea:focus {
 
 /* Floating Expandable Chat Composer */
 .chat-composer-float {
-  position: sticky;
-  bottom: 16px;
+  position: relative;
   z-index: 20;
   flex-shrink: 0;
-  margin-bottom: 10px;
+  margin-bottom: 0;
   background: rgba(255, 255, 255, 0.97);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
@@ -1387,8 +1420,8 @@ textarea:focus {
 }
 
 .chat-composer-float.expanded .chat-composer-textarea {
-  min-height: 220px;
-  max-height: 48vh;
+  min-height: 180px;
+  max-height: min(44vh, 360px);
   resize: vertical;
 }
 
@@ -1479,10 +1512,11 @@ textarea:focus {
 /* Flow Designer (M3) */
 .flow-workspace {
   display: grid;
-  grid-template-columns: 224px 1fr 274px;
+  grid-template-columns: minmax(180px, 224px) minmax(300px, 1fr) minmax(220px, 274px);
   gap: 12px;
   height: calc(100vh - 135px);
-  min-height: 480px;
+  min-height: 400px;
+  min-width: 0;
 }
 
 .flow-palette,
@@ -1788,10 +1822,11 @@ input[type="checkbox"] {
 
 .swarm-shell {
   display: grid;
-  grid-template-columns: 290px 1fr;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
   gap: 14px;
-  height: calc(100vh - 108px);
-  min-height: 580px;
+  height: calc(100vh - 120px);
+  min-height: 420px;
+  min-width: 0;
 }
 
 .swarm-sidebar {
@@ -2005,24 +2040,6 @@ input[type="checkbox"] {
   grid-template-columns: 230px minmax(360px, 1fr) minmax(360px, 450px);
 }
 
-@media (max-width: 1400px) {
-  .chat-layout.with-artifact {
-    grid-template-columns: 230px 1fr;
-    position: relative;
-  }
-
-  .chat-layout.with-artifact .artifact-bubble {
-    position: fixed;
-    top: 16px;
-    right: 16px;
-    bottom: 16px;
-    width: min(460px, 90vw);
-    height: auto;
-    z-index: 70;
-    background: var(--surface);
-  }
-}
-
 .chat-human-gate {
   border: 1px solid #fcd34d;
   background: var(--warn-bg);
@@ -2115,7 +2132,7 @@ input[type="checkbox"] {
 
 .artifact-drawer {
   width: min(660px, 94vw);
-  height: 100vh;
+  height: 100%;
   background: var(--surface);
   border-left: 1px solid var(--border);
   display: flex;
@@ -2623,53 +2640,53 @@ input[type="checkbox"] {
 /* ---- Session 8: 3-Pane CopilotChat, ExecutionPlanTracker, HitlApprovalModal & RightInspectorPane ---- */
 
 .chat-layout.three-pane {
-  grid-template-columns: 260px minmax(360px, 1fr) 310px;
+  grid-template-columns: minmax(220px, 260px) minmax(320px, 1fr) minmax(260px, 310px);
   gap: 12px;
 }
 
 .chat-layout.three-pane.left-collapsed {
-  grid-template-columns: minmax(360px, 1fr) 310px;
+  grid-template-columns: minmax(320px, 1fr) minmax(260px, 310px);
 }
 
 .chat-layout.three-pane.right-collapsed {
-  grid-template-columns: 260px minmax(360px, 1fr);
+  grid-template-columns: minmax(220px, 260px) minmax(320px, 1fr);
 }
 
 .chat-layout.three-pane.left-collapsed.right-collapsed {
-  grid-template-columns: minmax(360px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .chat-layout.three-pane.with-artifact {
-  grid-template-columns: 248px minmax(360px, 1fr) 300px minmax(330px, 400px);
+  grid-template-columns: minmax(210px, 248px) minmax(320px, 1fr) minmax(260px, 300px) minmax(320px, 400px);
 }
 
 .chat-layout.three-pane.left-collapsed.with-artifact {
-  grid-template-columns: minmax(360px, 1fr) 300px minmax(330px, 400px);
+  grid-template-columns: minmax(320px, 1fr) minmax(260px, 300px) minmax(320px, 400px);
 }
 
 .chat-layout.three-pane.right-collapsed.with-artifact {
-  grid-template-columns: 248px minmax(360px, 1fr) minmax(350px, 430px);
+  grid-template-columns: minmax(210px, 248px) minmax(320px, 1fr) minmax(330px, 430px);
 }
 
 .chat-layout.three-pane.left-collapsed.right-collapsed.with-artifact {
-  grid-template-columns: minmax(360px, 1fr) minmax(350px, 440px);
+  grid-template-columns: minmax(320px, 1fr) minmax(330px, 440px);
 }
 
 @media (max-width: 1580px) {
   .chat-layout.three-pane.with-artifact {
-    grid-template-columns: 250px minmax(340px, 1fr) 300px;
+    grid-template-columns: minmax(210px, 250px) minmax(300px, 1fr) minmax(260px, 300px);
   }
 
   .chat-layout.three-pane.left-collapsed.with-artifact {
-    grid-template-columns: minmax(340px, 1fr) 300px;
+    grid-template-columns: minmax(300px, 1fr) minmax(260px, 300px);
   }
 
   .chat-layout.three-pane.right-collapsed.with-artifact {
-    grid-template-columns: 250px minmax(340px, 1fr);
+    grid-template-columns: minmax(210px, 250px) minmax(300px, 1fr);
   }
 
   .chat-layout.three-pane.left-collapsed.right-collapsed.with-artifact {
-    grid-template-columns: minmax(340px, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .chat-layout.three-pane.with-artifact .artifact-bubble {
@@ -2686,7 +2703,8 @@ input[type="checkbox"] {
 
 @media (max-width: 1180px) {
   .chat-layout.three-pane {
-    grid-template-columns: 230px minmax(320px, 1fr);
+    grid-template-columns: minmax(200px, 230px) minmax(0, 1fr);
+    overflow-y: auto;
   }
 
   .chat-layout.three-pane .right-inspector-pane {
@@ -2695,7 +2713,7 @@ input[type="checkbox"] {
   }
 
   .chat-layout.three-pane.left-collapsed {
-    grid-template-columns: minmax(320px, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -3214,6 +3232,7 @@ input[type="checkbox"] {
   gap: 12px;
   overflow-y: auto;
   min-width: 0;
+  min-height: 0;
   height: 100%;
   padding-right: 2px;
 }
@@ -5543,6 +5562,7 @@ input[type="checkbox"] {
 }
 
 .eaa-update-notice {
+  flex-shrink: 0;
   margin-bottom: 12px;
   padding: 12px 14px;
   border-radius: var(--radius);

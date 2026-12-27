@@ -499,7 +499,7 @@ export default function App() {
         updateAvailable={updateAvailable}
       />
 
-      <main className="main-area">
+      <main className={`main-area${tab === "chat" ? " is-chat" : ""}`}>
         <EaaUpdateNotice
           event={eaaUpdateEvent}
           dismissedVersion={eaaUpdateSettings?.dismissedVersion ?? null}
@@ -613,7 +613,9 @@ export default function App() {
             display: tab === "chat" ? "flex" : "none",
             flexDirection: "column",
             flex: 1,
+            minWidth: 0,
             minHeight: 0,
+            overflow: "hidden",
           }}
         >
           <CopilotChat

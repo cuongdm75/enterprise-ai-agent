@@ -15,7 +15,9 @@
       {
         "title": "Enterprise AI Agent",
         "width": 1280,
-        "height": 800
+        "height": 800,
+        "minWidth": 1024,
+        "minHeight": 640
       }
     ],
     "security": {

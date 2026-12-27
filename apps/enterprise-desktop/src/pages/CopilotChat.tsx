@@ -1384,7 +1384,7 @@ export default function CopilotChat({
       if (isStreamingDeltaGrowth) {
         box.scrollTop = box.scrollHeight;
       } else {
-        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
       }
       forceScrollBottomRef.current = false;
     }
@@ -2432,8 +2432,8 @@ export default function CopilotChat({
 
       {/* Center Pane: Execution Timeline, Plan Tracker, HITL, Composer */}
       <section className="chat-main">
-        <div className="page-header" style={{ marginBottom: 4 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+        <div className="page-header" style={{ marginBottom: 4, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 180px", minWidth: 0 }}>
             {leftCollapsed && (
               <button
                 type="button"

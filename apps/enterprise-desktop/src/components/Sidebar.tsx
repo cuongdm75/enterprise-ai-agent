@@ -75,6 +75,33 @@ export default function Sidebar({
       return true;
     }
   });
+  const [floatingTooltip, setFloatingTooltip] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!collapsed) {
+      setFloatingTooltip(null);
+    }
+  }, [collapsed]);
+
+  const showCollapsedTooltip = (el: HTMLElement | null) => {
+    if (!collapsed || !el) return;
+    const text = el.getAttribute("data-tooltip");
+    if (!text) return;
+    const rect = el.getBoundingClientRect();
+    setFloatingTooltip({
+      text,
+      top: rect.top + rect.height / 2,
+      left: rect.right + 10,
+    });
+  };
+
+  const hideCollapsedTooltip = () => {
+    setFloatingTooltip(null);
+  };
 
   useEffect(() => {
     try {
@@ -105,7 +132,26 @@ export default function Sidebar({
     : "Thu gọn thanh điều hướng (Ctrl+B)";
 
   return (
-    <aside className={`sidebar${collapsed ? " collapsed" : ""}`} aria-label="Điều hướng chính">
+    <aside
+      className={`sidebar${collapsed ? " collapsed" : ""}`}
+      aria-label="Điều hướng chính"
+      onMouseOver={(e) => {
+        if (!collapsed) return;
+        const target = (e.target as HTMLElement | null)?.closest("[data-tooltip]") as HTMLElement | null;
+        if (target) {
+          showCollapsedTooltip(target);
+        } else {
+          hideCollapsedTooltip();
+        }
+      }}
+      onMouseLeave={hideCollapsedTooltip}
+      onFocusCapture={(e) => {
+        if (!collapsed) return;
+        const target = (e.target as HTMLElement | null)?.closest("[data-tooltip]") as HTMLElement | null;
+        if (target) showCollapsedTooltip(target);
+      }}
+      onBlurCapture={hideCollapsedTooltip}
+    >
       <div className="sidebar-header">
         <div className="sidebar-brand" title="Enterprise AI Agent">
           <div className="brand-mark">
@@ -133,7 +179,7 @@ export default function Sidebar({
         </button>
       </div>
 
-      <div className="sidebar-scroll">
+      <div className="sidebar-scroll" onScroll={hideCollapsedTooltip}>
         <div className="sidebar-section">
           <div className="sidebar-section-header">
             <span className="sidebar-section-label">Không gian làm việc</span>
@@ -277,6 +323,15 @@ export default function Sidebar({
           <span className="nav-item-label">{modelName}</span>
         </div>
       </div>
+      {collapsed && floatingTooltip && (
+        <div
+          className="sidebar-floating-tooltip"
+          style={{ top: floatingTooltip.top, left: floatingTooltip.left }}
+          role="tooltip"
+        >
+          {floatingTooltip.text}
+        </div>
+      )}
     </aside>
   );
 }

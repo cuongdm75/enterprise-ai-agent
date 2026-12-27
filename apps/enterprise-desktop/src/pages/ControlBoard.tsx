@@ -658,7 +658,8 @@ export default function ControlBoard({
             </div>
           </div>
 
-          <div className="kanban-grid">
+          <div className="kanban-grid-wrap">
+            <div className="kanban-grid">
             {COLUMNS.map((col) => {
               const items = filteredCards.filter((c) => classifyCard(c) === col.key);
               return (
@@ -748,6 +749,7 @@ export default function ControlBoard({
                 </div>
               );
             })}
+            </div>
           </div>
         </>
       )}

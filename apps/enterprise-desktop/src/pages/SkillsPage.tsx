@@ -525,10 +525,10 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "330px 1fr",
+          gridTemplateColumns: "minmax(250px, 310px) minmax(0, 1fr)",
           gap: 14,
           alignItems: "stretch",
-          minHeight: 520,
+          minHeight: 420,
         }}
       >
         {/* Left Master Sidebar */}
@@ -539,7 +539,8 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
             flexDirection: "column",
             gap: 10,
             padding: 12,
-            maxHeight: "calc(100vh - 220px)",
+            minWidth: 0,
+            maxHeight: "calc(100vh - 260px)",
             overflow: "hidden",
           }}
         >
