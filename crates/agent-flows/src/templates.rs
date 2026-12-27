@@ -381,7 +381,10 @@ pub fn default_business_jira_triage_graph() -> FlowGraph {
 
 pub fn default_cad_qto_graph() -> FlowGraph {
     let mut tool_tiers = BTreeMap::new();
+    // CADCraft 0.22.1
     tool_tiers.insert("cad__open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__new_drawing".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__agent_folders".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("cad__inspect_drawing".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("cad__query_entities".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("cad__find_text".into(), PermissionTier::ReadOnly);
@@ -390,11 +393,34 @@ pub fn default_cad_qto_graph() -> FlowGraph {
     tool_tiers.insert("cad__execute".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("cad__render".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("cad__save".into(), PermissionTier::DraftWrite);
+    // PdfCraft 0.23.1-vector.1 (PDF vector/scan triage)
+    tool_tiers.insert("pdf__doc_open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__doc_info".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__text_extract".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__page_render".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__tool_search".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__tool_call".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__doc_close".into(), PermissionTier::DraftWrite);
+    // GridCraft
     tool_tiers.insert("grid__new_workbook".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("grid__write_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__set_cell".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("grid__format_range".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("grid__read_range".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__evaluate_formula".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("grid__save_workbook".into(), PermissionTier::DraftWrite);
+    // WordCraft
+    tool_tiers.insert("word__new_document".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__open_document".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__batch".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__save_document".into(), PermissionTier::DraftWrite);
+    // Deterministic builders & QA
+    tool_tiers.insert("doc__dxf_qto".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("doc__spec_to_xlsx".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("doc__markdown_to_docx".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("doc__extract_text".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("doc__xlsx_audit".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("doc__ooxml_validate".into(), PermissionTier::ReadOnly);
     // Mock-craft-mcp compatibility
     tool_tiers.insert(
         "cad__check_drawing_standards".into(),
@@ -407,25 +433,25 @@ pub fn default_cad_qto_graph() -> FlowGraph {
     FlowGraph {
         id: "cad-qto".to_string(),
         name: "Kiểm tra bản vẽ -> Bóc tách khối lượng".to_string(),
-        description: "Kiểm tra tiêu chuẩn bản vẽ CAD, bóc tách khối lượng vật tư sang bảng tính GridCraft và xuất biên bản review CADCraft.".to_string(),
+        description: "Phân loại bản vẽ CAD/PDF (vector hoặc scan), kiểm tra tiêu chuẩn trên CADCraft 0.22.1, bóc tách khối lượng xác định qua `doc__dxf_qto`, lập bảng tính dự toán (.xlsx/.csv) và xuất biên bản review (.md/.docx).".to_string(),
         tainted_input: false,
         nodes: vec![
             FlowNode {
                 id: "trig_cad".into(),
                 kind: FlowNodeKind::Trigger,
-                label: "Nhận bản vẽ CAD".into(),
+                label: "Nhận bản vẽ CAD/PDF".into(),
                 x: 40.0,
                 y: 120.0,
                 config: json!({
                     "trigger_type": "manual",
-                    "extensions": ["txt", "dxf", "dwg"]
+                    "extensions": ["txt", "dxf", "dwg", "pdf"]
                 }),
             },
             FlowNode {
                 id: "kb_cad".into(),
                 kind: FlowNodeKind::Knowledge,
                 label: "Tra cứu Tiêu chuẩn & Đơn giá".into(),
-                x: 260.0,
+                x: 240.0,
                 y: 120.0,
                 config: json!({
                     "query": "tiêu chuẩn bản vẽ kỹ thuật đơn giá vật tư",
@@ -433,62 +459,88 @@ pub fn default_cad_qto_graph() -> FlowGraph {
                 }),
             },
             FlowNode {
+                id: "pdf_triage".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "PdfCraft: Phân loại PDF vector/scan".into(),
+                x: 440.0,
+                y: 120.0,
+                config: json!({
+                    "server": "pdf",
+                    "tool": "pdf__tool_call",
+                    "description": "Nếu đầu vào là `.pdf`, mở bằng `pdf__doc_open` -> `pdf__tool_search` + `pdf__tool_call` gọi `doc_extract_vectors {summary_only:true}`. Vector (`polylines>0`): xuất `doc_export_dxf` + hiệu chuẩn tỷ lệ 2 điểm. Scan tiếng Việt (`polylines==0`, `skipped_images>0`): `pdf__page_render` + Vision LLM + HITL (KHÔNG dùng `ocrs` EN-only cho BOQ)."
+                }),
+            },
+            FlowNode {
                 id: "cad_check".into(),
                 kind: FlowNodeKind::CraftAction,
                 label: "CADCraft: Kiểm tra tiêu chuẩn".into(),
-                x: 480.0,
+                x: 640.0,
                 y: 120.0,
                 config: json!({
                     "server": "cad",
                     "tool": "cad__inspect_drawing",
-                    "description": "Mở bản vẽ bằng `cad__open` và kiểm tra khung tên, đơn vị mm, tỷ lệ, layer, text bằng `cad__inspect_drawing` / `cad__query_entities` / `cad__find_text` (hoặc `cad__check_drawing_standards` nếu dùng mock)."
+                    "description": "Mở bản vẽ `.dxf`/`.dwg` bằng `cad__open` (dùng `cad__agent_folders` nếu cần), kiểm tra `getvar INSUNITS` (cảnh báo nếu `0`), rà soát tiêu chuẩn qua `cad__inspect_drawing {entities:false}`, `cad__find_text` (`limit<=50`), và `cad__query_entities` (lọc `layer`/`type`/`limit<=50`)."
                 }),
             },
             FlowNode {
                 id: "cad_qto".into(),
                 kind: FlowNodeKind::CraftAction,
-                label: "CADCraft: Bóc tách khối lượng".into(),
-                x: 700.0,
+                label: "QTO xác định: doc__dxf_qto".into(),
+                x: 840.0,
                 y: 120.0,
                 config: json!({
                     "server": "cad",
-                    "tool": "cad__query_entities",
-                    "description": "Thống kê số lượng block và tổng chiều dài tường A-WALL bằng `cad__query_entities` / `cad__inspect_drawing` (hoặc `cad__extract_quantities` nếu dùng mock)."
+                    "tool": "doc__dxf_qto",
+                    "description": "Bóc tách khối lượng xác định bằng `doc__dxf_qto` (`space:\"model\"`): chiều dài line/arc/bulge polyline, diện tích chỉ polyline đóng (`closed==true`), block tách `top_level` vs `nested`. Đối chiếu chéo `countlist {space:\"model\", nested:false}`."
                 }),
             },
             FlowNode {
                 id: "cad_sheet".into(),
                 kind: FlowNodeKind::CraftAction,
-                label: "GridCraft: Bảng khối lượng dự toán".into(),
-                x: 920.0,
+                label: "GridCraft / XLSX: Bảng khối lượng dự toán".into(),
+                x: 1040.0,
                 y: 120.0,
                 config: json!({
                     "server": "grid",
-                    "tool": "grid__write_range",
-                    "description": "Lập bảng tính khối lượng và đơn giá vật tư bằng `grid__new_workbook` + `grid__write_range` + `grid__save_workbook` (hoặc `grid__write_sheet` nếu dùng mock).",
+                    "tool": "doc__spec_to_xlsx",
+                    "description": "Ưu tiên `doc__spec_to_xlsx` dựng 3 sheet (`Input`, `Detail`, `Summary`) có công thức `=` và `GRAND_TOTAL` + kiểm toán `doc__xlsx_audit`. Hoặc GridCraft: `grid__new_workbook` -> `grid__write_range` (không truyền `sheet`) / `grid__set_cell {cell, input}` -> `grid__save_workbook`.",
                     "expected_output": "khoi_luong_du_toan.csv"
                 }),
             },
             FlowNode {
                 id: "cad_markup".into(),
                 kind: FlowNodeKind::CraftAction,
-                label: "CADCraft: Xuất biên bản kiểm tra".into(),
-                x: 1140.0,
+                label: "CADCraft: Render đối chiếu & review".into(),
+                x: 1240.0,
                 y: 120.0,
                 config: json!({
                     "server": "cad",
-                    "tool": "cad__save",
-                    "description": "Ghi biên bản / bản vẽ review bằng `cad__render` / `cad__save` (hoặc `cad__write_markup` nếu dùng mock).",
+                    "tool": "cad__render",
+                    "description": "Kết xuất đối chiếu bằng `cad__render {background:\"white\", plot_style:\"monochrome.ctb\", width:1600}` (và `cad__save` nếu cần) rồi xuất biên bản `ban_ve_review.md` khớp 100% bảng tính.",
                     "expected_output": "ban_ve_review.md"
+                }),
+            },
+            FlowNode {
+                id: "word_report".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "WordCraft: Thuyết minh DOCX (tùy chọn)".into(),
+                x: 1440.0,
+                y: 120.0,
+                config: json!({
+                    "server": "word",
+                    "tool": "doc__markdown_to_docx",
+                    "description": "Khi yêu cầu thuyết minh `.docx`, xuất qua `doc__markdown_to_docx` (hoặc `word__open_document` -> `word__batch` -> `word__save_document`) và kiểm chứng `doc__ooxml_validate`."
                 }),
             },
         ],
         edges: vec![
             FlowEdge { id: "c1".into(), source: "trig_cad".into(), target: "kb_cad".into(), condition: None },
-            FlowEdge { id: "c2".into(), source: "kb_cad".into(), target: "cad_check".into(), condition: None },
-            FlowEdge { id: "c3".into(), source: "cad_check".into(), target: "cad_qto".into(), condition: None },
-            FlowEdge { id: "c4".into(), source: "cad_qto".into(), target: "cad_sheet".into(), condition: None },
-            FlowEdge { id: "c5".into(), source: "cad_sheet".into(), target: "cad_markup".into(), condition: None },
+            FlowEdge { id: "c2".into(), source: "kb_cad".into(), target: "pdf_triage".into(), condition: None },
+            FlowEdge { id: "c3".into(), source: "pdf_triage".into(), target: "cad_check".into(), condition: None },
+            FlowEdge { id: "c4".into(), source: "cad_check".into(), target: "cad_qto".into(), condition: None },
+            FlowEdge { id: "c5".into(), source: "cad_qto".into(), target: "cad_sheet".into(), condition: None },
+            FlowEdge { id: "c6".into(), source: "cad_sheet".into(), target: "cad_markup".into(), condition: None },
+            FlowEdge { id: "c7".into(), source: "cad_markup".into(), target: "word_report".into(), condition: None },
         ],
         tool_tiers,
         updated_at: None,

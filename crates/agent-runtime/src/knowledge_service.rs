@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_knowledge::{
-    BackupMode, BackupReport, DocumentRecord, DocumentSourceKind, ExportReport, IndexingQueueItem,
-    MergeReport, RestoreReport, WorkspaceRecord,
+    BackupMode, BackupReport, ChunkRecord, DocumentRecord, DocumentSourceKind, ExportReport,
+    IndexingQueueItem, IngestOutcome, KbHealthReport, KbRepairReport, KnowledgeStore, MergeReport,
+    RestoreReport, WorkspaceRecord,
 };
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -191,6 +192,263 @@ impl From<MergeReport> for KbMergeResponse {
 pub struct KbIndexingUpdatedEvent {
     pub workspace_id: Option<String>,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbDocumentDto {
+    pub id: String,
+    pub workspace_id: String,
+    pub file_path: String,
+    pub rel_path: Option<String>,
+    pub file_name: String,
+    pub ext: String,
+    pub app_source: String,
+    pub blake3_hash: String,
+    pub size_bytes: i64,
+    pub mtime_secs: i64,
+    pub tag: String,
+    pub index_status: String,
+    pub required_app: Option<String>,
+    pub error_message: Option<String>,
+    pub chunk_count: i64,
+    pub indexed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub source_type: String,
+    pub source_url: Option<String>,
+    pub domain: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbDocumentListPageDto {
+    pub items: Vec<KbDocumentDto>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbChunkDto {
+    pub id: i64,
+    pub chunk_uid: String,
+    pub doc_id: String,
+    pub workspace_id: String,
+    pub chunk_index: i64,
+    pub structural_path: String,
+    pub heading: String,
+    pub content: String,
+    pub token_estimate: i64,
+    pub char_count: i64,
+    pub metadata_json: Option<String>,
+    pub created_at: String,
+}
+
+impl From<ChunkRecord> for KbChunkDto {
+    fn from(c: ChunkRecord) -> Self {
+        Self {
+            id: c.id,
+            chunk_uid: c.chunk_uid,
+            doc_id: c.doc_id,
+            workspace_id: c.workspace_id,
+            chunk_index: c.chunk_index,
+            structural_path: c.structural_path,
+            heading: c.heading,
+            content: c.content,
+            token_estimate: c.token_estimate,
+            char_count: c.char_count,
+            metadata_json: c.metadata_json,
+            created_at: c.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbHealthDto {
+    pub total_workspaces: usize,
+    pub total_documents: usize,
+    pub indexed_documents: usize,
+    pub failed_documents: usize,
+    pub pending_cli_documents: usize,
+    pub total_chunks: usize,
+    pub total_vec_rows: usize,
+    pub total_fts_rows: usize,
+    pub orphan_vec_rows: usize,
+    pub embedder_id: String,
+    pub embedder_dim: usize,
+    pub healthy: bool,
+}
+
+impl From<KbHealthReport> for KbHealthDto {
+    fn from(r: KbHealthReport) -> Self {
+        Self {
+            total_workspaces: r.total_workspaces,
+            total_documents: r.total_documents,
+            indexed_documents: r.indexed_documents,
+            failed_documents: r.failed_documents,
+            pending_cli_documents: r.pending_cli_documents,
+            total_chunks: r.total_chunks,
+            total_vec_rows: r.total_vec_rows,
+            total_fts_rows: r.total_fts_rows,
+            orphan_vec_rows: r.orphan_vec_rows,
+            embedder_id: r.embedder_id,
+            embedder_dim: r.embedder_dim,
+            healthy: r.healthy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbRepairDto {
+    pub orphan_vecs_removed: usize,
+    pub fts_rebuilt: bool,
+    pub doc_counts_reconciled: usize,
+}
+
+impl From<KbRepairReport> for KbRepairDto {
+    fn from(r: KbRepairReport) -> Self {
+        Self {
+            orphan_vecs_removed: r.orphan_vecs_removed,
+            fts_rebuilt: r.fts_rebuilt,
+            doc_counts_reconciled: r.doc_counts_reconciled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbAddFileResultDto {
+    pub doc_id: String,
+    pub status: String,
+    pub total_chunks: usize,
+    pub embedded_chunks: usize,
+    pub reused_chunks: usize,
+    pub required_app: Option<String>,
+}
+
+type DocExtraCols = (Option<String>, Option<String>, String, String);
+
+/// Enriches a list of [`DocumentRecord`]s into [`KbDocumentDto`]s by fetching
+/// `rel_path`, `error_message`, `created_at`, and `updated_at` from `documents`.
+pub fn enrich_document_dtos(
+    store: &KnowledgeStore,
+    docs: Vec<DocumentRecord>,
+) -> Result<Vec<KbDocumentDto>> {
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let extras_map: HashMap<String, DocExtraCols> = store.with_conn(|conn| {
+        let mut map = HashMap::with_capacity(docs.len());
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, error_message, created_at, updated_at FROM documents WHERE id = ?1",
+        )?;
+        for doc in &docs {
+            if let Ok(cols) = stmt.query_row([doc.id.as_str()], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                map.insert(doc.id.clone(), cols);
+            }
+        }
+        Ok(map)
+    })?;
+
+    Ok(docs
+        .into_iter()
+        .map(|doc| {
+            let (rel_path, error_message, created_at, updated_at) = extras_map
+                .get(&doc.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let ts = doc.indexed_at.clone().unwrap_or_default();
+                    (None, None, ts.clone(), ts)
+                });
+            KbDocumentDto {
+                id: doc.id,
+                workspace_id: doc.workspace_id,
+                file_path: doc.file_path,
+                rel_path,
+                file_name: doc.file_name,
+                ext: doc.ext,
+                app_source: doc.app_source,
+                blake3_hash: doc.blake3_hash,
+                size_bytes: doc.size_bytes,
+                mtime_secs: doc.mtime_secs,
+                tag: doc.tag,
+                index_status: doc.index_status,
+                required_app: doc.required_app,
+                error_message,
+                chunk_count: doc.chunk_count,
+                indexed_at: doc.indexed_at,
+                created_at,
+                updated_at,
+                source_type: doc.source_type,
+                source_url: doc.source_url,
+                domain: doc.domain,
+            }
+        })
+        .collect())
+}
+
+pub fn enrich_document_dto(store: &KnowledgeStore, doc: DocumentRecord) -> Result<KbDocumentDto> {
+    let mut items = enrich_document_dtos(store, vec![doc])?;
+    items
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("failed to enrich document DTO"))
+}
+
+pub fn ingest_outcome_to_dto(outcome: IngestOutcome) -> KbAddFileResultDto {
+    match outcome {
+        IngestOutcome::Indexed {
+            doc_id,
+            total_chunks,
+            embedded_chunks,
+            reused_chunks,
+        } => KbAddFileResultDto {
+            doc_id,
+            status: "indexed".to_string(),
+            total_chunks,
+            embedded_chunks,
+            reused_chunks,
+            required_app: None,
+        },
+        IngestOutcome::Unchanged {
+            doc_id,
+            chunk_count,
+        } => KbAddFileResultDto {
+            doc_id,
+            status: "unchanged".to_string(),
+            total_chunks: chunk_count,
+            embedded_chunks: 0,
+            reused_chunks: chunk_count,
+            required_app: None,
+        },
+        IngestOutcome::QueuedMissingCli {
+            doc_id,
+            required_app,
+        } => KbAddFileResultDto {
+            doc_id,
+            status: "pending_cli".to_string(),
+            total_chunks: 0,
+            embedded_chunks: 0,
+            reused_chunks: 0,
+            required_app: Some(required_app),
+        },
+        IngestOutcome::UnsupportedExtension { file_path } => KbAddFileResultDto {
+            doc_id: file_path,
+            status: "unsupported".to_string(),
+            total_chunks: 0,
+            embedded_chunks: 0,
+            reused_chunks: 0,
+            required_app: None,
+        },
+    }
 }
 
 /// Computes a deterministic, URL/SQL-safe workspace ID for a watched folder path.

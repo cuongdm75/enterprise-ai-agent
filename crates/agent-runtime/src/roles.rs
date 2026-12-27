@@ -65,6 +65,7 @@ pub fn role_packs() -> Vec<RolePack> {
                 "solid".to_string(),
                 "pdf".to_string(),
                 "grid".to_string(),
+                "word".to_string(),
                 "mail".to_string(),
             ],
             flows: vec!["cad-qto".to_string(), "pdf-grid-word".to_string()],

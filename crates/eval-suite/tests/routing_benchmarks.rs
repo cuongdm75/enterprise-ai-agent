@@ -728,10 +728,10 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
     let tier1_path = tmp.path().join("tools_index.bin");
     let tier2_path = tmp.path().join("subtools_index.bin");
 
-    // 1. Build & save Tier-1 (188 bundled Craft tools) and Tier-2 (5800+ Craft subtools).
+    // 1. Build & save Tier-1 (189 bundled Craft tools) and Tier-2 (5800+ Craft subtools).
     let embedder = default_embedder();
     let tier1 = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
-    assert_eq!(tier1.len(), 188);
+    assert_eq!(tier1.len(), 189);
     tier1.save_bincode(&tier1_path).unwrap();
 
     let tier2 = bundled_craft_subtools().unwrap();
@@ -760,7 +760,7 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
         let s1 = Instant::now();
         let loaded1 = ToolRegistry::load_bincode(&tier1_path).unwrap();
         t1_load_ns += s1.elapsed().as_nanos();
-        assert_eq!(loaded1.len(), 188);
+        assert_eq!(loaded1.len(), 189);
 
         let s2 = Instant::now();
         let loaded2 = SubtoolIndex::load_bincode(&tier2_path).unwrap();

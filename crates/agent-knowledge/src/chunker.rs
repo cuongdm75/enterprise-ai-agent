@@ -12,9 +12,58 @@ use serde_json::Value;
 use crate::{KnowledgeError, Result};
 
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 2_400;
+pub const DEFAULT_MAX_CHUNK_TOKENS: usize = 420;
 pub const DEFAULT_WORD_OVERLAP_CHARS: usize = 200;
 pub const DEFAULT_GRID_ROWS_PER_CHUNK: usize = 30;
 pub const DEFAULT_PDF_OVERLAP_RATIO: f64 = 0.12;
+
+/// Vietnamese-aware token estimator for multilingual embedding models (e.g. Multilingual-E5 / BGE-M3).
+///
+/// Uses ~2.5 chars/token for Vietnamese diacritic-heavy text and ~4.0 chars/token for ASCII text.
+pub fn estimate_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut total_chars: usize = 0;
+    let mut ascii_chars: usize = 0;
+    let mut non_ascii_alpha: usize = 0;
+    let mut total_alpha: usize = 0;
+
+    for ch in trimmed.chars() {
+        total_chars += 1;
+        if ch.is_ascii() {
+            ascii_chars += 1;
+            if ch.is_ascii_alphabetic() {
+                total_alpha += 1;
+            }
+        } else if ch.is_alphabetic() {
+            non_ascii_alpha += 1;
+            total_alpha += 1;
+        }
+    }
+
+    let is_diacritic_heavy = total_alpha > 0 && (non_ascii_alpha as f64 / total_alpha as f64) >= 0.08;
+    let est = if is_diacritic_heavy {
+        (total_chars as f64) / 2.5
+    } else {
+        let non_ascii_chars = total_chars.saturating_sub(ascii_chars);
+        (ascii_chars as f64) / 4.0 + (non_ascii_chars as f64) / 2.2
+    };
+    (est.ceil() as usize).max(1)
+}
+
+/// Returns a safe character budget for `text` so chunks never exceed `max_tokens` on 512-token models.
+pub fn safe_char_budget(text: &str, max_chars: usize, max_tokens: usize) -> usize {
+    let tokens = estimate_tokens(text);
+    if tokens == 0 || tokens <= max_tokens {
+        return max_chars;
+    }
+    let total_chars = text.chars().count();
+    let ratio = (max_tokens as f64) / (tokens as f64);
+    let token_capped = ((total_chars as f64) * ratio).floor() as usize;
+    token_capped.max(180).min(max_chars)
+}
 
 /// Configuration knobs for structure-aware chunking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +134,19 @@ impl StructuredChunk {
             content,
             content_hash,
             metadata_json,
+        }
+    }
+
+    /// Formats this chunk with a deterministic contextual header (`[{file_name} > {structural_path}]`)
+    /// for embedding / indexing while keeping [`Self::content`] clean for UI display.
+    pub fn contextual_text_for_embedding(&self, file_name: &str) -> String {
+        let clean_file = file_name.trim();
+        let clean_path = self.structural_path.trim();
+        match (clean_file.is_empty(), clean_path.is_empty()) {
+            (false, false) => format!("[{clean_file} > {clean_path}]\n{}", self.content),
+            (false, true) => format!("[{clean_file}]\n{}", self.content),
+            (true, false) => format!("[{clean_path}]\n{}", self.content),
+            (true, true) => self.content.clone(),
         }
     }
 }
@@ -264,8 +326,71 @@ fn flush_word_section(
     ));
 }
 
-/// Splits Markdown text by ATX Heading tree (`#`..`######`), ignoring headings inside
-/// fenced code blocks (` ``` ` / `~~~`), preserving full ancestor breadcrumbs in `structural_path`.
+/// Detects Vietnamese legal/SOP structural anchors (`Chương`, `Mục`, `Điều`, `Khoản`) at line start.
+///
+/// Returns `(hierarchy_level, trimmed_heading)` where:
+/// - `Chương` -> level 2
+/// - `Mục`    -> level 3
+/// - `Điều`   -> level 4
+/// - `Khoản`  -> level 5
+fn parse_vietnamese_legal_anchor(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let (level, prefix_len, allow_roman) = if lower.starts_with("chương ") {
+        (2, "chương ".len(), true)
+    } else if lower.starts_with("mục ") {
+        (3, "mục ".len(), true)
+    } else if lower.starts_with("điều ") {
+        (4, "điều ".len(), false)
+    } else if lower.starts_with("khoản ") {
+        (5, "khoản ".len(), false)
+    } else {
+        return None;
+    };
+
+    // Safely advance past prefix using char count (avoids UTF-8 lowercasing length mismatches)
+    let prefix_chars = lower[..prefix_len].chars().count();
+    let after: String = trimmed.chars().skip(prefix_chars).collect();
+    let token: String = after
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '.' | ':' | '-' | '–' | '—'))
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    let valid_token = if allow_roman {
+        token
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M' | 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
+    } else {
+        token.chars().all(|c| c.is_ascii_digit())
+    };
+    if !valid_token {
+        return None;
+    }
+
+    let rest: String = after.chars().skip(token.chars().count()).collect();
+    let has_explicit_sep = rest
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '.' | ':' | '-' | '–' | '—'));
+    // Avoid splitting ordinary prose sentences starting with "Điều 1 của hợp đồng này..."
+    let looks_like_heading = has_explicit_sep
+        || (rest.is_empty() && trimmed.chars().count() <= 40)
+        || (rest.starts_with(' ')
+            && trimmed.chars().count() <= 80
+            && !trimmed.ends_with('.')
+            && !lower.contains(" của "));
+
+    looks_like_heading.then(|| (level, trimmed.to_string()))
+}
+
+/// Splits Markdown text by ATX Heading tree (`#`..`######`) and Vietnamese legal/SOP structural
+/// anchors (`Chương`, `Mục`, `Điều`, `Khoản`), ignoring headings inside fenced code blocks,
+/// preserving full ancestor breadcrumbs in `structural_path`.
 pub fn chunk_markdown(text: &str, config: &ChunkerConfig) -> Vec<StructuredChunk> {
     let mut sections: Vec<(String, String, String)> = Vec::new();
     let mut heading_stack: Vec<(usize, String)> = Vec::new();
@@ -323,13 +448,154 @@ pub fn chunk_markdown(text: &str, config: &ChunkerConfig) -> Vec<StructuredChunk
                     .join(" > ");
                 continue;
             }
+        } else if let Some((lvl, anchor_heading)) = parse_vietnamese_legal_anchor(trimmed) {
+            flush_word_section(&mut sections, &current_path, &current_heading, &current_body);
+            current_body.clear();
+
+            while heading_stack.last().is_some_and(|(l, _)| *l >= lvl) {
+                heading_stack.pop();
+            }
+            heading_stack.push((lvl, anchor_heading.clone()));
+            current_heading = anchor_heading;
+            current_path = heading_stack
+                .iter()
+                .map(|(_, h)| h.as_str())
+                .collect::<Vec<_>>()
+                .join(" > ");
+            continue;
         }
         current_body.push_str(line);
         current_body.push('\n');
     }
 
     flush_word_section(&mut sections, &current_path, &current_heading, &current_body);
+
+    // If a document consisted solely of headings/anchors with no body text, emit the headings.
+    if sections.is_empty() && !heading_stack.is_empty() {
+        let path = heading_stack
+            .iter()
+            .map(|(_, h)| h.as_str())
+            .collect::<Vec<_>>()
+            .join(" > ");
+        if let Some((_, last_h)) = heading_stack.last() {
+            sections.push((path.clone(), last_h.clone(), path));
+        }
+    }
+
     finalize_prose_sections(sections, config, "markdown")
+}
+
+fn is_markdown_table_row(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') && t.ends_with('|') && t.len() >= 3
+}
+
+fn is_markdown_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !is_markdown_table_row(t) {
+        return false;
+    }
+    let inner = &t[1..t.len() - 1];
+    let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':')))
+}
+
+enum SectionBlock {
+    Prose(String),
+    Table {
+        header: String,
+        separator: String,
+        rows: Vec<String>,
+    },
+}
+
+fn parse_section_blocks(body: &str) -> Vec<SectionBlock> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut blocks: Vec<SectionBlock> = Vec::new();
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        if i + 1 < lines.len()
+            && is_markdown_table_row(lines[i])
+            && is_markdown_table_separator(lines[i + 1])
+        {
+            if !prose_lines.is_empty() {
+                let text = prose_lines.join("\n");
+                if !text.trim().is_empty() {
+                    blocks.push(SectionBlock::Prose(text.trim().to_string()));
+                }
+                prose_lines.clear();
+            }
+            let header = lines[i].trim().to_string();
+            let separator = lines[i + 1].trim().to_string();
+            let mut rows = Vec::new();
+            i += 2;
+            while i < lines.len() && is_markdown_table_row(lines[i]) {
+                rows.push(lines[i].trim().to_string());
+                i += 1;
+            }
+            blocks.push(SectionBlock::Table {
+                header,
+                separator,
+                rows,
+            });
+            continue;
+        }
+        prose_lines.push(lines[i]);
+        i += 1;
+    }
+
+    if !prose_lines.is_empty() {
+        let text = prose_lines.join("\n");
+        if !text.trim().is_empty() {
+            blocks.push(SectionBlock::Prose(text.trim().to_string()));
+        }
+    }
+    blocks
+}
+
+fn split_table_with_repeated_header(
+    header: &str,
+    separator: &str,
+    rows: &[String],
+    max_chars: usize,
+    max_tokens: usize,
+) -> Vec<String> {
+    let full = if rows.is_empty() {
+        format!("{header}\n{separator}")
+    } else {
+        format!("{header}\n{separator}\n{}", rows.join("\n"))
+    };
+    if full.chars().count() <= max_chars && estimate_tokens(&full) <= max_tokens {
+        return vec![full];
+    }
+
+    let mut chunks = Vec::new();
+    let header_block = format!("{header}\n{separator}");
+    let mut current = header_block.clone();
+    let mut row_count = 0usize;
+
+    for row in rows {
+        let candidate = format!("{current}\n{row}");
+        let over_budget =
+            candidate.chars().count() > max_chars || estimate_tokens(&candidate) > max_tokens;
+        if row_count > 0 && over_budget {
+            chunks.push(current);
+            current = format!("{header_block}\n{row}");
+            row_count = 1;
+        } else {
+            current = candidate;
+            row_count += 1;
+        }
+    }
+    if row_count > 0 || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 fn finalize_prose_sections(
@@ -338,11 +604,42 @@ fn finalize_prose_sections(
     source_kind: &str,
 ) -> Vec<StructuredChunk> {
     let max_chars = config.effective_max_chars();
+    let max_tokens = DEFAULT_MAX_CHUNK_TOKENS;
     let overlap = config.prose_overlap_chars.min(max_chars / 2);
     let mut out = Vec::new();
 
     for (structural_path, heading, body) in sections {
-        let parts = split_text_with_overlap(&body, max_chars, overlap);
+        let blocks = parse_section_blocks(&body);
+        let mut parts: Vec<String> = Vec::new();
+
+        // Keep short combined sections (prose + small table) together when they fit comfortably.
+        let total_chars = body.chars().count();
+        let total_tokens = estimate_tokens(&body);
+        if total_chars <= max_chars && total_tokens <= max_tokens {
+            if !body.trim().is_empty() {
+                parts.push(body.trim().to_string());
+            }
+        } else {
+            for block in blocks {
+                match block {
+                    SectionBlock::Prose(p) => {
+                        let eff_max = safe_char_budget(&p, max_chars, max_tokens);
+                        let eff_overlap = overlap.min(eff_max / 2);
+                        parts.extend(split_text_with_overlap(&p, eff_max, eff_overlap));
+                    }
+                    SectionBlock::Table {
+                        header,
+                        separator,
+                        rows,
+                    } => {
+                        parts.extend(split_table_with_repeated_header(
+                            &header, &separator, &rows, max_chars, max_tokens,
+                        ));
+                    }
+                }
+            }
+        }
+
         let total_parts = parts.len();
         for (part_idx, part_body) in parts.into_iter().enumerate() {
             let chunk_heading = if total_parts > 1 {
@@ -354,6 +651,7 @@ fn finalize_prose_sections(
                 "source": source_kind,
                 "part": part_idx + 1,
                 "total_parts": total_parts,
+                "token_estimate": estimate_tokens(&part_body),
             })
             .to_string();
             out.push(StructuredChunk::new(
@@ -798,12 +1096,21 @@ pub fn chunk_deck_slides(slides: &[DeckSlideData]) -> Vec<StructuredChunk> {
             }
         }
         for table in &slide.tables {
-            let rendered_rows: Vec<String> = table
-                .iter()
-                .map(|r| format!("| {} |", r.join(" | ")))
-                .collect();
-            if !rendered_rows.is_empty() {
-                parts.push(rendered_rows.join("\n"));
+            if let Some(first_row) = table.first() {
+                let col_count = table.iter().map(Vec::len).max().unwrap_or(first_row.len());
+                if col_count > 0 {
+                    let mut rendered_rows: Vec<String> = Vec::with_capacity(table.len() + 1);
+                    for (r_idx, r) in table.iter().enumerate() {
+                        let mut cells = r.clone();
+                        cells.resize(col_count, String::new());
+                        rendered_rows.push(format!("| {} |", cells.join(" | ")));
+                        if r_idx == 0 {
+                            let sep = vec!["---"; col_count].join(" | ");
+                            rendered_rows.push(format!("| {sep} |"));
+                        }
+                    }
+                    parts.push(rendered_rows.join("\n"));
+                }
             }
         }
         if !slide.notes.trim().is_empty() {
@@ -999,7 +1306,9 @@ pub fn chunk_pdf_pages(
             continue;
         }
         let section = active_bookmark_for_page(page.page_number, &sorted_bookmarks);
-        let parts = split_text_with_overlap(trimmed, max_chars, intra_overlap_chars);
+        let eff_max = safe_char_budget(trimmed, max_chars, DEFAULT_MAX_CHUNK_TOKENS);
+        let eff_overlap = ((eff_max as f64) * overlap_ratio).round() as usize;
+        let parts = split_text_with_overlap(trimmed, eff_max, eff_overlap.max(intra_overlap_chars.min(eff_max / 2)));
         for part in parts {
             raw_chunks.push((page.page_number, section.clone(), part));
         }

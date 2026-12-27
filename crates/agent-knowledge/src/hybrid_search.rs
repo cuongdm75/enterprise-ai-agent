@@ -1,17 +1,23 @@
-//! Phase 3 Hybrid Search Engine (`chunks_fts` BM25 + `chunks_vec` Cosine KNN fused via RRF).
+//! Phase 3 Hybrid Search Engine (`chunks_fts` BM25 + `chunks_vec` Cosine KNN fused via RRF),
+//! Stage 2 deterministic cross-signal reranking, Stage 3 post-rerank MMR deduplication, and
+//! prompt-budgeted context formatting.
 //!
 //! Designed for sub-30ms retrieval latency over 10,000+ chunks in `eaa_knowledge.db`,
 //! supporting exact codes/form IDs/numbers, Vietnamese diacritic-folded + raw queries,
-//! workspace partitioning, and rich citation metadata.
+//! workspace partitioning, bounded LRU vector caching, and rich citation metadata.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use llm_gateway::{EmbeddingMode, EmbeddingService, LocalFallbackEmbedder};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 
-use crate::{KnowledgeError, KnowledgeStore, Result, fold_vi_ascii, normalize_vec_nonzero};
+use crate::{
+    DEFAULT_MAX_CHUNKS_PER_DOC, DEFAULT_RAG_MAX_CHARS, KnowledgeError, KnowledgeStore, Result,
+    fold_vi_ascii, normalize_vec_nonzero, trim_chunk_overlap, truncate_chars_clean,
+};
 
 pub const DEFAULT_RRF_K: f64 = 60.0;
 pub const DEFAULT_CANDIDATE_MULTIPLIER: usize = 4;
@@ -21,8 +27,12 @@ pub const DEFAULT_MIN_VEC_SIM_SEMANTIC: f32 = 0.25;
 pub const DEFAULT_MIN_VEC_SIM_FALLBACK: f32 = 0.02;
 /// Default minimum RRF score cutoff (scales safely when `min_rrf_score` is `None`).
 pub const DEFAULT_MIN_RRF_SCORE: f64 = 0.008;
+/// Default MMR trade-off parameter balancing relevance vs diversity.
+pub const DEFAULT_MMR_LAMBDA: f32 = 0.7;
 /// Maximum number of primary high-signal terms emitted by `build_hybrid_fts_query`.
 pub const MAX_HYBRID_FTS_TERMS: usize = 10;
+/// Maximum number of workspaces held in RAM by `HybridSearchEngine::vec_cache`.
+pub const MAX_CACHED_WORKSPACES: usize = 16;
 
 /// Top-K hybrid search result with full document & structural citation metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +72,19 @@ impl HybridCitationHit {
     }
 }
 
+/// Prompt-budgeted hybrid search output containing selected hits, formatted citation blocks,
+/// and ordered unique citation labels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetedHybridContext {
+    pub hits: Vec<HybridCitationHit>,
+    pub formatted_context: String,
+    pub citations: Vec<String>,
+}
+
+fn default_mmr_lambda() -> Option<f32> {
+    Some(DEFAULT_MMR_LAMBDA)
+}
+
 /// Query configuration for [`HybridSearchEngine`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HybridSearchOptions {
@@ -72,12 +95,25 @@ pub struct HybridSearchOptions {
     pub candidate_multiplier: usize,
     /// Optional minimum cosine similarity cutoff for vector KNN candidates.
     /// When `None`, defaults to `DEFAULT_MIN_VEC_SIM_SEMANTIC` (0.25) for semantic embedders
-    /// and `DEFAULT_MIN_VEC_SIM_FALLBACK` (0.08) for local hash fallback embedders.
+    /// and `DEFAULT_MIN_VEC_SIM_FALLBACK` (0.02) for local hash fallback embedders.
     #[serde(default)]
     pub min_vec_sim: Option<f32>,
     /// Optional minimum RRF score cutoff. When `None`, uses a small adaptive cutoff based on `rrf_k`.
     #[serde(default)]
     pub min_rrf_score: Option<f64>,
+    #[serde(default)]
+    pub source_type_filter: Option<String>,
+    #[serde(default)]
+    pub doc_id_filter: Option<String>,
+    #[serde(default)]
+    pub exclude_workspaces: Vec<String>,
+    /// Post-rerank MMR diversity parameter (`0.0` = max diversity, `1.0` = pure relevance).
+    /// Defaults to `Some(0.7)`.
+    #[serde(default = "default_mmr_lambda")]
+    pub mmr_lambda: Option<f32>,
+    /// Optional per-document chunk cap applied during MMR selection / budgeted packing.
+    #[serde(default)]
+    pub max_chunks_per_doc: Option<usize>,
 }
 
 impl Default for HybridSearchOptions {
@@ -90,6 +126,11 @@ impl Default for HybridSearchOptions {
             candidate_multiplier: DEFAULT_CANDIDATE_MULTIPLIER,
             min_vec_sim: None,
             min_rrf_score: None,
+            source_type_filter: None,
+            doc_id_filter: None,
+            exclude_workspaces: Vec::new(),
+            mmr_lambda: Some(DEFAULT_MMR_LAMBDA),
+            max_chunks_per_doc: None,
         }
     }
 }
@@ -121,6 +162,31 @@ impl HybridSearchOptions {
         self.min_rrf_score = Some(min_rrf_score);
         self
     }
+
+    pub fn with_source_type(mut self, source_type: impl Into<String>) -> Self {
+        self.source_type_filter = Some(source_type.into());
+        self
+    }
+
+    pub fn with_doc_id(mut self, doc_id: impl Into<String>) -> Self {
+        self.doc_id_filter = Some(doc_id.into());
+        self
+    }
+
+    pub fn with_exclude_workspaces(mut self, workspaces: Vec<String>) -> Self {
+        self.exclude_workspaces = workspaces;
+        self
+    }
+
+    pub fn with_mmr_lambda(mut self, lambda: f32) -> Self {
+        self.mmr_lambda = Some(lambda);
+        self
+    }
+
+    pub fn with_max_chunks_per_doc(mut self, max_chunks: usize) -> Self {
+        self.max_chunks_per_doc = Some(max_chunks);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,24 +201,30 @@ struct WorkspaceVecFingerprint {
 struct CachedWorkspaceVec {
     fingerprint: WorkspaceVecFingerprint,
     snapshot: Arc<WorkspaceVecSnapshot>,
+    last_used: AtomicU64,
 }
 
 struct WorkspaceVecSnapshot {
     dim: usize,
     chunk_ids: Vec<i64>,
+    doc_ids: Vec<String>,
     tags: Vec<String>,
+    source_types: Vec<String>,
     expires_at: Vec<Option<String>>,
+    chunk_pos_by_id: HashMap<i64, usize>,
     /// Contiguous row-major L2-normalized embeddings (`chunk_ids.len() * dim`) loaded from `chunks_vec`.
     flat_embeddings: Vec<f32>,
 }
 
-/// Hybrid FTS5 BM25 + `sqlite-vec` Cosine KNN search engine fused with Reciprocal Rank Fusion (RRF).
+/// Hybrid FTS5 BM25 + `sqlite-vec` Cosine KNN search engine fused with Reciprocal Rank Fusion (RRF),
+/// deterministic cross-signal reranking, and post-rerank MMR deduplication.
 #[derive(Clone)]
 pub struct HybridSearchEngine {
     store: KnowledgeStore,
-    /// Coherency-checked per-workspace vector cache hydrated directly from `chunks_vec`
+    /// Bounded-LRU, coherency-checked per-workspace vector cache hydrated directly from `chunks_vec`
     /// (invalidated automatically via SQLite `data_version`, chunk count/max-id, and doc timestamp).
     vec_cache: Arc<RwLock<HashMap<String, CachedWorkspaceVec>>>,
+    lru_clock: Arc<AtomicU64>,
 }
 
 impl HybridSearchEngine {
@@ -160,11 +232,16 @@ impl HybridSearchEngine {
         Self {
             store,
             vec_cache: Arc::new(RwLock::new(HashMap::new())),
+            lru_clock: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub fn store(&self) -> &KnowledgeStore {
         &self.store
+    }
+
+    fn next_lru_tick(&self) -> u64 {
+        self.lru_clock.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Executes Hybrid RRF search using `llm_gateway::EmbeddingService` to embed the query.
@@ -223,6 +300,106 @@ impl HybridSearchEngine {
         self.search_with_vector_inner(query, query_vec, options, DEFAULT_MIN_VEC_SIM_FALLBACK)
     }
 
+    /// Runs hybrid search + rerank + MMR and packs hits into a prompt-safe character budget,
+    /// enforcing per-document chunk caps, trimming overlapping adjacent boundaries, and
+    /// formatting `[Citation: {file_name} > {structural_path}]\n{content}\n\n`.
+    pub fn search_with_budget(
+        &self,
+        query: &str,
+        opts: &HybridSearchOptions,
+        max_chars: usize,
+    ) -> Result<BudgetedHybridContext> {
+        if query.trim().is_empty() || opts.top_k == 0 {
+            return Ok(BudgetedHybridContext {
+                hits: Vec::new(),
+                formatted_context: String::new(),
+                citations: Vec::new(),
+            });
+        }
+        let budget = if max_chars == 0 {
+            DEFAULT_RAG_MAX_CHARS
+        } else {
+            max_chars
+        };
+        let max_per_doc = opts
+            .max_chunks_per_doc
+            .unwrap_or(DEFAULT_MAX_CHUNKS_PER_DOC)
+            .max(1);
+
+        let mut fetch_opts = opts.clone();
+        fetch_opts.top_k = opts.top_k.saturating_mul(2).max(opts.top_k);
+        fetch_opts.max_chunks_per_doc = Some(max_per_doc);
+
+        let candidates = self.search(query, &fetch_opts)?;
+
+        let mut selected: Vec<HybridCitationHit> = Vec::with_capacity(opts.top_k.min(candidates.len()));
+        let mut per_doc_counts: HashMap<String, usize> = HashMap::new();
+        let mut citations: Vec<String> = Vec::new();
+        let mut seen_citations: HashSet<String> = HashSet::new();
+        let mut formatted_context = String::new();
+        let mut used_chars = 0usize;
+
+        for mut hit in candidates {
+            if selected.len() >= opts.top_k {
+                break;
+            }
+            let doc_count = per_doc_counts.get(&hit.doc_id).copied().unwrap_or(0);
+            if doc_count >= max_per_doc {
+                continue;
+            }
+
+            if doc_count > 0 {
+                let mut trimmed = hit.content.clone();
+                for prev in selected.iter().filter(|p| p.doc_id == hit.doc_id) {
+                    trimmed = trim_chunk_overlap(&prev.content, &trimmed);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                hit.content = trimmed;
+            }
+
+            let citation_label = hit.citation();
+            let header = format!("[Citation: {citation_label}]\n");
+            let block = format!("{header}{}\n\n", hit.content);
+            let block_chars = block.chars().count();
+
+            if used_chars + block_chars <= budget {
+                used_chars += block_chars;
+                formatted_context.push_str(&block);
+                *per_doc_counts.entry(hit.doc_id.clone()).or_insert(0) += 1;
+                if seen_citations.insert(citation_label.clone()) {
+                    citations.push(citation_label);
+                }
+                selected.push(hit);
+            } else if selected.is_empty() {
+                let header_chars = header.chars().count();
+                let keep = budget.saturating_sub(header_chars + 2).max(16);
+                let truncated_content = truncate_chars_clean(&hit.content, keep);
+                hit.content = truncated_content;
+                let truncated_block = format!("{header}{}\n\n", hit.content);
+                formatted_context.push_str(&truncated_block);
+                *per_doc_counts.entry(hit.doc_id.clone()).or_insert(0) += 1;
+                if seen_citations.insert(citation_label.clone()) {
+                    citations.push(citation_label);
+                }
+                selected.push(hit);
+                break;
+            } else {
+                break;
+            }
+        }
+
+        Ok(BudgetedHybridContext {
+            hits: selected,
+            formatted_context,
+            citations,
+        })
+    }
+
     fn search_with_vector_inner(
         &self,
         query: &str,
@@ -247,6 +424,28 @@ impl HybridSearchEngine {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let source_type_opt = options
+            .source_type_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
+        let doc_id_opt = options
+            .doc_id_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let excluded_ws: HashSet<String> = options
+            .exclude_workspaces
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if let Some(ws) = ws_opt
+            && excluded_ws.contains(ws)
+        {
+            return Ok(Vec::new());
+        }
 
         let fts_query = build_hybrid_fts_query(query);
         let mut normalized_q = query_vec.to_vec();
@@ -278,6 +477,9 @@ impl HybridSearchEngine {
                     &fts_query,
                     ws_opt,
                     tag_opt,
+                    source_type_opt,
+                    doc_id_opt,
+                    &excluded_ws,
                     &now,
                     candidate_k,
                     &mut fts_ranks,
@@ -291,6 +493,7 @@ impl HybridSearchEngine {
                 ws_stmt
                     .query_map([], |r| r.get::<_, String>(0))?
                     .filter_map(|r| r.ok())
+                    .filter(|ws| !excluded_ws.contains(ws))
                     .collect()
             };
 
@@ -306,7 +509,7 @@ impl HybridSearchEngine {
                     data_version,
                 )?;
                 if !snapshot.chunk_ids.is_empty() {
-                    snapshots.push(snapshot);
+                    snapshots.push((ws.clone(), snapshot));
                 }
             }
             Ok((fts_ranks, snapshots))
@@ -315,11 +518,13 @@ impl HybridSearchEngine {
         // Phase 2 (DB lock released): brute-force cosine top-K scan + RRF fusion + relevance cutoffs.
         let mut all_scored: Vec<(i64, f32)> =
             Vec::with_capacity(candidate_k * snapshots.len().max(1));
-        for snapshot in &snapshots {
+        for (_, snapshot) in &snapshots {
             score_workspace_topk(
                 snapshot,
                 &normalized_q,
                 tag_opt,
+                source_type_opt,
+                doc_id_opt,
                 &now,
                 candidate_k,
                 min_vec_sim,
@@ -369,19 +574,17 @@ impl HybridSearchEngine {
             return Ok(Vec::new());
         }
 
-        // Sort by RRF score descending (tie-break by chunk_id ascending for determinism)
         scored.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
 
-        // Over-fetch slightly to account for tag filtering or expired ephemeral web docs.
         let hydrate_limit = scored.len().min((options.top_k * 3).max(32));
         scored.truncate(hydrate_limit);
 
         // Phase 3 (short DB lock): single batch-hydration query using `WHERE c.id IN (...)`.
-        let hydrated_map = self.store.with_conn(|conn| {
+        let mut hydrated_map = self.store.with_conn(|conn| {
             let placeholders = (0..scored.len())
                 .map(|i| format!("?{}", i + 2))
                 .collect::<Vec<_>>()
@@ -398,10 +601,10 @@ impl HybridSearchEngine {
                 "#
             );
             let mut stmt = conn.prepare(&sql)?;
-            let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(scored.len() + 1);
-            sql_params.push(rusqlite::types::Value::Text(now.clone()));
+            let mut sql_params: Vec<SqlValue> = Vec::with_capacity(scored.len() + 1);
+            sql_params.push(SqlValue::Text(now.clone()));
             for (chunk_id, _, _, _) in &scored {
-                sql_params.push(rusqlite::types::Value::Integer(*chunk_id));
+                sql_params.push(SqlValue::Integer(*chunk_id));
             }
             let mut rows = stmt.query(rusqlite::params_from_iter(sql_params.iter()))?;
             let mut by_id: HashMap<i64, HydratedChunkMeta> = HashMap::with_capacity(scored.len());
@@ -430,18 +633,30 @@ impl HybridSearchEngine {
             Ok(by_id)
         })?;
 
-        let mut hits = Vec::with_capacity(options.top_k);
-        let mut hydrated_map = hydrated_map;
+        let mut candidates: Vec<HybridCitationHit> = Vec::with_capacity(scored.len());
         for (chunk_id, rrf_score, fts_rank, vec_rank) in scored {
             let Some(meta) = hydrated_map.remove(&chunk_id) else {
                 continue;
             };
-            if let Some(required_tag) = tag_opt
-                && meta.tag != required_tag
+            if excluded_ws.contains(&meta.workspace_id) {
+                continue;
+            }
+            if let Some(req_tag) = tag_opt
+                && meta.tag != req_tag
             {
                 continue;
             }
-            hits.push(HybridCitationHit {
+            if let Some(req_source) = source_type_opt
+                && meta.source_type != req_source
+            {
+                continue;
+            }
+            if let Some(req_doc) = doc_id_opt
+                && meta.doc_id != req_doc
+            {
+                continue;
+            }
+            candidates.push(HybridCitationHit {
                 chunk_id,
                 chunk_uid: meta.chunk_uid,
                 doc_id: meta.doc_id,
@@ -460,12 +675,36 @@ impl HybridSearchEngine {
                 source_url: meta.source_url,
                 domain: meta.domain,
             });
-            if hits.len() >= options.top_k {
-                break;
-            }
         }
 
-        Ok(hits)
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Stage 2: deterministic cross-signal reranker (preserves rrf_score / fts_rank / vec_rank).
+        let reranked = rerank_candidates(query, candidates);
+
+        // Stage 3: post-rerank MMR deduplication with optional per-document cap.
+        let snapshot_by_ws: HashMap<&str, &Arc<WorkspaceVecSnapshot>> = snapshots
+            .iter()
+            .map(|(ws, snap)| (ws.as_str(), snap))
+            .collect();
+        let lambda = options
+            .mmr_lambda
+            .filter(|v| v.is_finite())
+            .unwrap_or(DEFAULT_MMR_LAMBDA)
+            .clamp(0.0, 1.0);
+        let max_per_doc = options.max_chunks_per_doc.filter(|&n| n > 0);
+
+        let selected = mmr_select(
+            reranked,
+            options.top_k,
+            lambda,
+            max_per_doc,
+            &snapshot_by_ws,
+        );
+
+        Ok(selected)
     }
 }
 
@@ -485,109 +724,514 @@ struct HydratedChunkMeta {
     domain: Option<String>,
 }
 
+struct QuerySignals {
+    folded_phrase: String,
+    tokens: Vec<String>,
+    code_tokens: Vec<String>,
+}
+
+fn extract_query_signals(query: &str) -> QuerySignals {
+    const STOP_WORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "into", "this", "that", "your", "have", "will",
+        "are", "was", "were", "what", "when", "where", "which", "about", "please", "cua", "cho",
+        "voi", "cac", "trong", "mot", "nhung", "duoc", "theo", "hay", "lam", "tao", "tu", "va",
+        "de", "la", "co", "den", "ve", "nay", "khi", "sau", "khong", "nhu", "tai", "tren",
+    ];
+    let folded_full = fold_vi_ascii(query).to_ascii_lowercase();
+    let normalized_phrase = folded_full
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut code_tokens = Vec::new();
+    let mut seen_code = HashSet::new();
+    for word in query.split_whitespace() {
+        let cleaned = fold_vi_ascii(word)
+            .to_ascii_lowercase()
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_string();
+        let has_code_punct = cleaned.contains('-') || cleaned.contains('/') || cleaned.contains('.');
+        let has_digit = cleaned.chars().any(|c| c.is_ascii_digit());
+        if (has_code_punct || has_digit)
+            && cleaned.chars().count() >= 2
+            && seen_code.insert(cleaned.clone())
+        {
+            code_tokens.push(cleaned);
+        }
+    }
+
+    let mut all_tokens = Vec::new();
+    let mut non_stop_tokens = Vec::new();
+    let mut seen_tok = HashSet::new();
+    for tok in folded_full.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if tok.chars().count() < 2 || !seen_tok.insert(tok.to_string()) {
+            continue;
+        }
+        all_tokens.push(tok.to_string());
+        if !STOP_WORDS.contains(&tok) {
+            non_stop_tokens.push(tok.to_string());
+        }
+    }
+
+    let tokens = if non_stop_tokens.is_empty() {
+        all_tokens
+    } else {
+        non_stop_tokens
+    };
+
+    QuerySignals {
+        folded_phrase: normalized_phrase,
+        tokens,
+        code_tokens,
+    }
+}
+
+/// Deterministic Stage 2 cross-signal reranker.
+/// Computes an ordering score blending RRF base score with exact phrase/code/number hits,
+/// heading/`structural_path` overlap, and Vietnamese folded token coverage without mutating
+/// `hit.rrf_score`, `hit.fts_rank`, or `hit.vec_rank`.
+fn rerank_candidates(
+    query: &str,
+    candidates: Vec<HybridCitationHit>,
+) -> Vec<(HybridCitationHit, f64)> {
+    let signals = extract_query_signals(query);
+    let max_rrf = candidates
+        .iter()
+        .map(|h| h.rrf_score)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+    let has_multi_word_phrase = signals.folded_phrase.contains(' ')
+        && signals.folded_phrase.chars().count() >= 5;
+
+    let mut scored: Vec<(HybridCitationHit, f64)> = candidates
+        .into_iter()
+        .map(|hit| {
+            let base_norm = hit.rrf_score / max_rrf;
+            let folded_heading = fold_vi_ascii(&hit.heading).to_ascii_lowercase();
+            let folded_path = fold_vi_ascii(&hit.structural_path).to_ascii_lowercase();
+            let folded_content = fold_vi_ascii(&hit.content).to_ascii_lowercase();
+            let folded_header = format!("{folded_heading} {folded_path}");
+
+            let mut bonus = 0.0_f64;
+
+            // 1. Exact phrase match bonus (stronger in heading/path)
+            if has_multi_word_phrase {
+                if folded_header.contains(&signals.folded_phrase) {
+                    bonus += 0.35;
+                } else if folded_content.contains(&signals.folded_phrase) {
+                    bonus += 0.22;
+                }
+            }
+
+            // 2. Exact code / form ID / number bonus
+            if !signals.code_tokens.is_empty() {
+                let mut code_hits = 0usize;
+                for code in &signals.code_tokens {
+                    if folded_header.contains(code.as_str())
+                        || folded_content.contains(code.as_str())
+                    {
+                        code_hits += 1;
+                    }
+                }
+                let code_ratio = code_hits as f64 / signals.code_tokens.len() as f64;
+                bonus += 0.30 * code_ratio;
+            }
+
+            // 3. Heading / structural_path overlap + folded full-text token coverage
+            if !signals.tokens.is_empty() {
+                let mut header_hits = 0usize;
+                let mut doc_hits = 0usize;
+                for tok in &signals.tokens {
+                    let in_header = folded_header.contains(tok.as_str());
+                    if in_header {
+                        header_hits += 1;
+                        doc_hits += 1;
+                    } else if folded_content.contains(tok.as_str()) {
+                        doc_hits += 1;
+                    }
+                }
+                let denom = signals.tokens.len() as f64;
+                bonus += 0.18 * (header_hits as f64 / denom);
+                bonus += 0.16 * (doc_hits as f64 / denom);
+            }
+
+            // 4. Dual-channel agreement bonus (both FTS5 and vector KNN retrieved this chunk)
+            if hit.fts_rank.is_some() && hit.vec_rank.is_some() {
+                bonus += 0.06;
+            }
+
+            let rerank_score = base_norm + bonus;
+            (hit, rerank_score)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.0.rrf_score
+                    .partial_cmp(&a.0.rrf_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+    });
+
+    scored
+}
+
+fn candidate_token_set(hit: &HybridCitationHit) -> HashSet<String> {
+    let folded = fold_vi_ascii(&format!("{} {}", hit.heading, hit.content)).to_ascii_lowercase();
+    folded
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| t.chars().count() >= 2)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn jaccard_sim(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|t| large.contains(*t)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f32 / union as f32
+    }
+}
+
+fn lookup_cached_vec<'a>(
+    hit: &HybridCitationHit,
+    snapshot_by_ws: &'a HashMap<&str, &Arc<WorkspaceVecSnapshot>>,
+) -> Option<&'a [f32]> {
+    let snap = snapshot_by_ws.get(hit.workspace_id.as_str())?;
+    let &pos = snap.chunk_pos_by_id.get(&hit.chunk_id)?;
+    let start = pos * snap.dim;
+    snap.flat_embeddings.get(start..start + snap.dim)
+}
+
+/// Stage 3 post-rerank Maximal Marginal Relevance (MMR) selector.
+/// Uses cached L2-normalized embedding cosine similarity when available, falling back to
+/// folded-token Jaccard similarity.
+fn mmr_select(
+    reranked: Vec<(HybridCitationHit, f64)>,
+    top_k: usize,
+    lambda: f32,
+    max_per_doc: Option<usize>,
+    snapshot_by_ws: &HashMap<&str, &Arc<WorkspaceVecSnapshot>>,
+) -> Vec<HybridCitationHit> {
+    if top_k == 0 || reranked.is_empty() {
+        return Vec::new();
+    }
+
+    // Fast path when MMR diversity penalty is disabled.
+    if lambda >= 0.999 || reranked.len() == 1 {
+        let mut out = Vec::with_capacity(top_k.min(reranked.len()));
+        let mut per_doc: HashMap<String, usize> = HashMap::new();
+        for (hit, _) in reranked {
+            if let Some(cap) = max_per_doc {
+                let c = per_doc.entry(hit.doc_id.clone()).or_insert(0);
+                if *c >= cap {
+                    continue;
+                }
+                *c += 1;
+            }
+            out.push(hit);
+            if out.len() >= top_k {
+                break;
+            }
+        }
+        return out;
+    }
+
+    let max_score = reranked.iter().map(|(_, s)| *s).fold(0.0_f64, f64::max);
+    let min_score = reranked.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+    let span = (max_score - min_score).max(1e-9);
+
+    let norm_rels: Vec<f32> = reranked
+        .iter()
+        .map(|(_, s)| {
+            if (max_score - min_score).abs() <= 1e-9 {
+                1.0
+            } else {
+                ((*s - min_score) / span) as f32
+            }
+        })
+        .collect();
+
+    let vec_refs: Vec<Option<&[f32]>> = reranked
+        .iter()
+        .map(|(h, _)| lookup_cached_vec(h, snapshot_by_ws))
+        .collect();
+    let token_sets: Vec<Option<HashSet<String>>> = reranked
+        .iter()
+        .enumerate()
+        .map(|(i, (h, _))| {
+            if vec_refs[i].is_none() {
+                Some(candidate_token_set(h))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut lazy_tokens: Vec<Option<HashSet<String>>> = token_sets;
+
+    let mut chosen_indices: Vec<usize> = Vec::with_capacity(top_k.min(reranked.len()));
+    let mut used: Vec<bool> = vec![false; reranked.len()];
+    let mut per_doc: HashMap<&str, usize> = HashMap::new();
+
+    // Always seed with the highest-ranked eligible item.
+    chosen_indices.push(0);
+    used[0] = true;
+    *per_doc.entry(reranked[0].0.doc_id.as_str()).or_insert(0) += 1;
+
+    while chosen_indices.len() < top_k {
+        let mut best_idx: Option<usize> = None;
+        let mut best_mmr = f32::NEG_INFINITY;
+
+        for i in 0..reranked.len() {
+            if used[i] {
+                continue;
+            }
+            if let Some(cap) = max_per_doc {
+                let c = per_doc
+                    .get(reranked[i].0.doc_id.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                if c >= cap {
+                    continue;
+                }
+            }
+
+            let mut max_sim = 0.0_f32;
+            for &j in &chosen_indices {
+                let sim = match (vec_refs[i], vec_refs[j]) {
+                    (Some(va), Some(vb)) => dot_product_fast(va, vb).clamp(0.0, 1.0),
+                    _ => {
+                        if lazy_tokens[i].is_none() {
+                            lazy_tokens[i] = Some(candidate_token_set(&reranked[i].0));
+                        }
+                        if lazy_tokens[j].is_none() {
+                            lazy_tokens[j] = Some(candidate_token_set(&reranked[j].0));
+                        }
+                        match (&lazy_tokens[i], &lazy_tokens[j]) {
+                            (Some(ta), Some(tb)) => jaccard_sim(ta, tb),
+                            _ => 0.0,
+                        }
+                    }
+                };
+                if sim > max_sim {
+                    max_sim = sim;
+                }
+            }
+
+            let mmr = lambda * norm_rels[i] - (1.0 - lambda) * max_sim;
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_idx = Some(i);
+            }
+        }
+
+        let Some(pick) = best_idx else {
+            break;
+        };
+        used[pick] = true;
+        chosen_indices.push(pick);
+        *per_doc.entry(reranked[pick].0.doc_id.as_str()).or_insert(0) += 1;
+    }
+
+    let mut slots: Vec<Option<HybridCitationHit>> =
+        reranked.into_iter().map(|(h, _)| Some(h)).collect();
+    let mut out = Vec::with_capacity(chosen_indices.len());
+    for idx in chosen_indices {
+        if let Some(hit) = slots[idx].take() {
+            out.push(hit);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_fts_candidates(
     conn: &Connection,
     fts_query: &str,
     ws_opt: Option<&str>,
     tag_opt: Option<&str>,
+    source_type_opt: Option<&str>,
+    doc_id_opt: Option<&str>,
+    excluded_ws: &HashSet<String>,
     now: &str,
     limit: usize,
     out_ranks: &mut HashMap<i64, usize>,
 ) -> Result<()> {
     let mut rank = 1usize;
-    match (ws_opt, tag_opt) {
-        (Some(ws), Some(tag)) => {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT c.id, bm25(chunks_fts) AS score
-                FROM chunks_fts
-                JOIN document_chunks c ON c.id = chunks_fts.rowid
-                JOIN documents d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ?1 AND c.workspace_id = ?2 AND d.tag = ?3
-                  AND (d.expires_at IS NULL OR d.expires_at > ?4)
-                ORDER BY score ASC
-                LIMIT ?5
-                "#,
-            )?;
-            let mut rows = stmt.query(params![fts_query, ws, tag, now, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                out_ranks.entry(id).or_insert_with(|| {
-                    let assigned = rank;
-                    rank += 1;
-                    assigned
-                });
+
+    // Fast path using cached prepared statements when no extended filters are set.
+    if source_type_opt.is_none() && doc_id_opt.is_none() && excluded_ws.is_empty() {
+        match (ws_opt, tag_opt) {
+            (Some(ws), Some(tag)) => {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                    SELECT c.id, bm25(chunks_fts) AS score
+                    FROM chunks_fts
+                    JOIN document_chunks c ON c.id = chunks_fts.rowid
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE chunks_fts MATCH ?1 AND c.workspace_id = ?2 AND d.tag = ?3
+                      AND (d.expires_at IS NULL OR d.expires_at > ?4)
+                    ORDER BY score ASC
+                    LIMIT ?5
+                    "#,
+                )?;
+                let mut rows = stmt.query(params![fts_query, ws, tag, now, limit as i64])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    out_ranks.entry(id).or_insert_with(|| {
+                        let assigned = rank;
+                        rank += 1;
+                        assigned
+                    });
+                }
+            }
+            (Some(ws), None) => {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                    SELECT c.id, bm25(chunks_fts) AS score
+                    FROM chunks_fts
+                    JOIN document_chunks c ON c.id = chunks_fts.rowid
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE chunks_fts MATCH ?1 AND c.workspace_id = ?2
+                      AND (d.expires_at IS NULL OR d.expires_at > ?3)
+                    ORDER BY score ASC
+                    LIMIT ?4
+                    "#,
+                )?;
+                let mut rows = stmt.query(params![fts_query, ws, now, limit as i64])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    out_ranks.entry(id).or_insert_with(|| {
+                        let assigned = rank;
+                        rank += 1;
+                        assigned
+                    });
+                }
+            }
+            (None, Some(tag)) => {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                    SELECT c.id, bm25(chunks_fts) AS score
+                    FROM chunks_fts
+                    JOIN document_chunks c ON c.id = chunks_fts.rowid
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE chunks_fts MATCH ?1 AND d.tag = ?2
+                      AND (d.expires_at IS NULL OR d.expires_at > ?3)
+                    ORDER BY score ASC
+                    LIMIT ?4
+                    "#,
+                )?;
+                let mut rows = stmt.query(params![fts_query, tag, now, limit as i64])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    out_ranks.entry(id).or_insert_with(|| {
+                        let assigned = rank;
+                        rank += 1;
+                        assigned
+                    });
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare_cached(
+                    r#"
+                    SELECT c.id, bm25(chunks_fts) AS score
+                    FROM chunks_fts
+                    JOIN document_chunks c ON c.id = chunks_fts.rowid
+                    JOIN documents d ON d.id = c.doc_id
+                    WHERE chunks_fts MATCH ?1
+                      AND (d.expires_at IS NULL OR d.expires_at > ?2)
+                    ORDER BY score ASC
+                    LIMIT ?3
+                    "#,
+                )?;
+                let mut rows = stmt.query(params![fts_query, now, limit as i64])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    out_ranks.entry(id).or_insert_with(|| {
+                        let assigned = rank;
+                        rank += 1;
+                        assigned
+                    });
+                }
             }
         }
-        (Some(ws), None) => {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT c.id, bm25(chunks_fts) AS score
-                FROM chunks_fts
-                JOIN document_chunks c ON c.id = chunks_fts.rowid
-                JOIN documents d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ?1 AND c.workspace_id = ?2
-                  AND (d.expires_at IS NULL OR d.expires_at > ?3)
-                ORDER BY score ASC
-                LIMIT ?4
-                "#,
-            )?;
-            let mut rows = stmt.query(params![fts_query, ws, now, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                out_ranks.entry(id).or_insert_with(|| {
-                    let assigned = rank;
-                    rank += 1;
-                    assigned
-                });
-            }
+        return Ok(());
+    }
+
+    // Dynamic parameterized path when source_type, doc_id, or exclude_workspaces filters are active.
+    let mut bind_vals: Vec<SqlValue> = Vec::with_capacity(6 + excluded_ws.len());
+    bind_vals.push(SqlValue::Text(fts_query.to_string()));
+    bind_vals.push(SqlValue::Text(now.to_string()));
+
+    let mut clauses: Vec<String> = vec![
+        "chunks_fts MATCH ?1".to_string(),
+        "(d.expires_at IS NULL OR d.expires_at > ?2)".to_string(),
+    ];
+
+    if let Some(ws) = ws_opt {
+        bind_vals.push(SqlValue::Text(ws.to_string()));
+        clauses.push(format!("c.workspace_id = ?{}", bind_vals.len()));
+    }
+    if let Some(tag) = tag_opt {
+        bind_vals.push(SqlValue::Text(tag.to_string()));
+        clauses.push(format!("d.tag = ?{}", bind_vals.len()));
+    }
+    if let Some(st) = source_type_opt {
+        bind_vals.push(SqlValue::Text(st.to_string()));
+        clauses.push(format!("d.source_type = ?{}", bind_vals.len()));
+    }
+    if let Some(doc_id) = doc_id_opt {
+        bind_vals.push(SqlValue::Text(doc_id.to_string()));
+        clauses.push(format!("c.doc_id = ?{}", bind_vals.len()));
+    }
+    if !excluded_ws.is_empty() {
+        let mut placeholders = Vec::with_capacity(excluded_ws.len());
+        for ws in excluded_ws {
+            bind_vals.push(SqlValue::Text(ws.clone()));
+            placeholders.push(format!("?{}", bind_vals.len()));
         }
-        (None, Some(tag)) => {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT c.id, bm25(chunks_fts) AS score
-                FROM chunks_fts
-                JOIN document_chunks c ON c.id = chunks_fts.rowid
-                JOIN documents d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ?1 AND d.tag = ?2
-                  AND (d.expires_at IS NULL OR d.expires_at > ?3)
-                ORDER BY score ASC
-                LIMIT ?4
-                "#,
-            )?;
-            let mut rows = stmt.query(params![fts_query, tag, now, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                out_ranks.entry(id).or_insert_with(|| {
-                    let assigned = rank;
-                    rank += 1;
-                    assigned
-                });
-            }
-        }
-        (None, None) => {
-            let mut stmt = conn.prepare_cached(
-                r#"
-                SELECT c.id, bm25(chunks_fts) AS score
-                FROM chunks_fts
-                JOIN document_chunks c ON c.id = chunks_fts.rowid
-                JOIN documents d ON d.id = c.doc_id
-                WHERE chunks_fts MATCH ?1
-                  AND (d.expires_at IS NULL OR d.expires_at > ?2)
-                ORDER BY score ASC
-                LIMIT ?3
-                "#,
-            )?;
-            let mut rows = stmt.query(params![fts_query, now, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                out_ranks.entry(id).or_insert_with(|| {
-                    let assigned = rank;
-                    rank += 1;
-                    assigned
-                });
-            }
-        }
+        clauses.push(format!(
+            "c.workspace_id NOT IN ({})",
+            placeholders.join(", ")
+        ));
+    }
+
+    bind_vals.push(SqlValue::Integer(limit as i64));
+    let limit_idx = bind_vals.len();
+
+    let sql = format!(
+        r#"
+        SELECT c.id, bm25(chunks_fts) AS score
+        FROM chunks_fts
+        JOIN document_chunks c ON c.id = chunks_fts.rowid
+        JOIN documents d ON d.id = c.doc_id
+        WHERE {}
+        ORDER BY score ASC
+        LIMIT ?{limit_idx}
+        "#,
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        out_ranks.entry(id).or_insert_with(|| {
+            let assigned = rank;
+            rank += 1;
+            assigned
+        });
     }
     Ok(())
 }
@@ -609,6 +1253,9 @@ impl HybridSearchEngine {
             && cached.fingerprint.data_version == data_version
             && cached.snapshot.dim == dim
         {
+            cached
+                .last_used
+                .store(self.next_lru_tick(), Ordering::Relaxed);
             return Ok(Arc::clone(&cached.snapshot));
         }
 
@@ -628,22 +1275,14 @@ impl HybridSearchEngine {
             None
         };
         if let Some(snapshot) = unchanged_snapshot {
-            if let Ok(mut guard) = self.vec_cache.write() {
-                guard.insert(
-                    workspace_id.to_string(),
-                    CachedWorkspaceVec {
-                        fingerprint: fp,
-                        snapshot: Arc::clone(&snapshot),
-                    },
-                );
-            }
+            self.insert_cached_workspace(workspace_id.to_string(), fp, Arc::clone(&snapshot));
             return Ok(snapshot);
         }
 
-        // Hydrate contiguous L2-normalized vectors + doc tag/TTL metadata from `chunks_vec`
+        // Hydrate contiguous L2-normalized vectors + doc metadata from `chunks_vec`
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT v.chunk_id, v.embedding, d.tag, d.expires_at
+            SELECT v.chunk_id, v.embedding, d.tag, d.expires_at, d.source_type, c.doc_id
             FROM chunks_vec v
             JOIN document_chunks c ON c.id = v.chunk_id
             JOIN documents d ON d.id = c.doc_id
@@ -653,8 +1292,11 @@ impl HybridSearchEngine {
         let expected_bytes = dim * 4;
         let cap = usize::try_from(fp.chunk_count).unwrap_or(0);
         let mut chunk_ids = Vec::with_capacity(cap);
+        let mut doc_ids = Vec::with_capacity(cap);
         let mut tags = Vec::with_capacity(cap);
+        let mut source_types = Vec::with_capacity(cap);
         let mut expires_at = Vec::with_capacity(cap);
+        let mut chunk_pos_by_id = HashMap::with_capacity(cap);
         let mut flat_embeddings = Vec::with_capacity(cap.saturating_mul(dim));
 
         let mut rows = stmt.query(params![workspace_id])?;
@@ -666,6 +1308,8 @@ impl HybridSearchEngine {
             }
             let tag: String = r.get(2)?;
             let exp: Option<String> = r.get(3)?;
+            let source_type: Option<String> = r.get(4)?;
+            let doc_id: String = r.get(5)?;
             let start = flat_embeddings.len();
             let mut norm_sq = 0.0_f32;
             for chunk in blob.chunks_exact(4) {
@@ -681,30 +1325,55 @@ impl HybridSearchEngine {
                     }
                 }
             }
+            let pos = chunk_ids.len();
+            chunk_pos_by_id.insert(chunk_id, pos);
             chunk_ids.push(chunk_id);
+            doc_ids.push(doc_id);
             tags.push(tag);
+            source_types.push(source_type.unwrap_or_else(crate::default_source_type));
             expires_at.push(exp);
         }
 
         let snapshot = Arc::new(WorkspaceVecSnapshot {
             dim,
             chunk_ids,
+            doc_ids,
             tags,
+            source_types,
             expires_at,
+            chunk_pos_by_id,
             flat_embeddings,
         });
 
+        self.insert_cached_workspace(workspace_id.to_string(), fp, Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    fn insert_cached_workspace(
+        &self,
+        workspace_id: String,
+        fingerprint: WorkspaceVecFingerprint,
+        snapshot: Arc<WorkspaceVecSnapshot>,
+    ) {
         if let Ok(mut guard) = self.vec_cache.write() {
+            if !guard.contains_key(&workspace_id) && guard.len() >= MAX_CACHED_WORKSPACES {
+                if let Some(evict_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&evict_key);
+                }
+            }
             guard.insert(
-                workspace_id.to_string(),
+                workspace_id,
                 CachedWorkspaceVec {
-                    fingerprint: fp,
-                    snapshot: Arc::clone(&snapshot),
+                    fingerprint,
+                    snapshot,
+                    last_used: AtomicU64::new(self.next_lru_tick()),
                 },
             );
         }
-
-        Ok(snapshot)
     }
 }
 
@@ -755,10 +1424,13 @@ fn dot_product_fast(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_workspace_topk(
     snapshot: &WorkspaceVecSnapshot,
     query_vec: &[f32],
     tag_opt: Option<&str>,
+    source_type_opt: Option<&str>,
+    doc_id_opt: Option<&str>,
     now: &str,
     k: usize,
     min_vec_sim: f32,
@@ -775,6 +1447,16 @@ fn score_workspace_topk(
     for (idx, &chunk_id) in snapshot.chunk_ids.iter().enumerate() {
         if let Some(req_tag) = tag_opt
             && snapshot.tags[idx] != req_tag
+        {
+            continue;
+        }
+        if let Some(req_source) = source_type_opt
+            && snapshot.source_types[idx] != req_source
+        {
+            continue;
+        }
+        if let Some(req_doc) = doc_id_opt
+            && snapshot.doc_ids[idx] != req_doc
         {
             continue;
         }
@@ -819,9 +1501,28 @@ fn find_min_entry(items: &[(i64, f32)]) -> (usize, f32) {
     (min_idx, min_val)
 }
 
-/// Builds a tightened FTS5 MATCH query that preserves exact codes, form IDs, and numbers
+fn sanitize_fts_atom(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn is_fts5_reserved_keyword(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_uppercase().as_str(),
+        "AND" | "OR" | "NOT" | "NEAR"
+    )
+}
+
+/// Builds a 100%-safe FTS5 MATCH query that preserves exact codes, form IDs, and numbers
 /// (e.g. `BM-04/KT`, `ISO-9001`, `2026`) alongside top-N highest-signal Vietnamese
-/// diacritic-folded and raw tokens, avoiding unbounded `OR` explosion on long prompts.
+/// diacritic-folded (`đ`/`Đ` -> `d`/`D`) and raw tokens.
+///
+/// Every emitted term is sanitized and double-quoted so punctuation (quotes, colons, dashes,
+/// parens, slashes) and FTS5 reserved keywords (`AND`/`OR`/`NOT`/`NEAR`) can never trigger
+/// an `fts5: syntax error`.
 pub fn build_hybrid_fts_query(raw: &str) -> String {
     const STOP_WORDS: &[&str] = &[
         "the", "and", "for", "with", "from", "into", "this", "that", "your", "have", "will",
@@ -829,29 +1530,39 @@ pub fn build_hybrid_fts_query(raw: &str) -> String {
         "would", "should", "there", "their", "them", "they", "been", "being", "also", "just",
         "cua", "cho", "voi", "cac", "trong", "mot", "nhung", "duoc", "theo", "hay", "lam", "tao",
         "tu", "va", "de", "la", "co", "den", "ve", "nguoi", "nay", "khi", "sau", "khong", "nhu",
-        "tai", "tren", "duoi", "giua", "bang", "cac", "nhieu", "hon", "nhat", "phan", "muc",
+        "tai", "tren", "duoi", "giua", "bang", "nhieu", "hon", "nhat", "phan", "muc",
     ];
 
     let mut primary_terms: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     // 1. Highest-signal: exact codes, form IDs, and numeric tokens (e.g. "BM-04/KT", "ISO-9001", "2026")
-    let mut code_subparts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut code_subparts: HashSet<String> = HashSet::new();
     for word in raw.split_whitespace() {
-        let cleaned = word
-            .trim_matches(|c: char| !c.is_alphanumeric())
-            .replace('"', "");
+        let cleaned = sanitize_fts_atom(
+            word.trim_matches(|c: char| !c.is_alphanumeric()),
+        );
         if cleaned.is_empty() {
             continue;
         }
-        let has_code_punct = cleaned.contains('-') || cleaned.contains('/') || cleaned.contains('.');
-        let has_digit = cleaned.chars().any(|c| c.is_ascii_digit());
-        if (has_code_punct || has_digit) && cleaned.chars().count() >= 2 {
-            let quoted = format!("\"{cleaned}\"");
+        // Reject unbalanced/internal syntax characters except safe code separators.
+        let safe_code: String = cleaned
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '/' | '.' | '_'))
+            .collect();
+        let trimmed_code = safe_code.trim_matches(|c: char| !c.is_alphanumeric());
+        if trimmed_code.chars().count() < 2 {
+            continue;
+        }
+        let has_code_punct =
+            trimmed_code.contains('-') || trimmed_code.contains('/') || trimmed_code.contains('.');
+        let has_digit = trimmed_code.chars().any(|c| c.is_ascii_digit());
+        if has_code_punct || has_digit {
+            let quoted = format!("\"{trimmed_code}\"");
             if seen.insert(quoted.to_ascii_lowercase()) {
                 primary_terms.push(quoted);
                 if has_code_punct {
-                    for part in fold_vi_ascii(&cleaned)
+                    for part in fold_vi_ascii(trimmed_code)
                         .to_ascii_lowercase()
                         .split(|c: char| !c.is_alphanumeric() && c != '_')
                         .filter(|p| p.chars().count() >= 2)
@@ -866,19 +1577,19 @@ pub fn build_hybrid_fts_query(raw: &str) -> String {
         }
     }
 
-    // 2. Collect folded tokens and prioritize highest-signal non-stop terms (longer & numeric-bearing first).
+    // 2. Collect folded tokens and prioritize highest-signal non-stop terms.
     let mut folded_candidates: Vec<(usize, String, Option<String>)> = Vec::new();
-    let mut seen_folded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_folded: HashSet<String> = HashSet::new();
     for (pos, raw_tok) in raw
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .enumerate()
     {
-        let clean_raw = raw_tok.replace('"', "");
+        let clean_raw = sanitize_fts_atom(raw_tok);
         if clean_raw.chars().count() < 2 {
             continue;
         }
-        let folded_tok = fold_vi_ascii(&clean_raw).to_ascii_lowercase();
+        let folded_tok = sanitize_fts_atom(&fold_vi_ascii(&clean_raw).to_ascii_lowercase());
         if folded_tok.chars().count() < 2
             || code_subparts.contains(&folded_tok)
             || !seen_folded.insert(folded_tok.clone())
@@ -891,7 +1602,9 @@ pub fn build_hybrid_fts_query(raw: &str) -> String {
 
     let non_stop: Vec<&(usize, String, Option<String>)> = folded_candidates
         .iter()
-        .filter(|(_, tok, _)| !STOP_WORDS.contains(&tok.as_str()))
+        .filter(|(_, tok, _)| {
+            !STOP_WORDS.contains(&tok.as_str()) && !is_fts5_reserved_keyword(tok)
+        })
         .collect();
 
     let mut ranked: Vec<&(usize, String, Option<String>)> = if !non_stop.is_empty() {

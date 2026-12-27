@@ -1,8 +1,10 @@
 pub mod chunker;
+pub mod crud;
 pub mod documents_rag;
 pub mod hybrid_search;
 pub mod ingestor;
 pub mod ooxml_fast;
+pub mod pdf_fast;
 #[cfg(test)]
 mod phase23_tests;
 pub mod storage_manager;
@@ -13,16 +15,25 @@ pub use chunker::{
     chunk_deck_slides, chunk_delimited_sheet, chunk_grid_sheet_csv, chunk_markdown,
     chunk_pdf_pages, chunk_word_inspect_json, compute_chunk_content_hash,
 };
+pub use crud::{
+    ChunkRecord, DocumentListFilter, DocumentListPage, KbHealthReport, KbRepairReport,
+    ManualKnowledgeInput,
+};
 pub use hybrid_search::{
-    DEFAULT_CANDIDATE_MULTIPLIER, DEFAULT_MIN_RRF_SCORE, DEFAULT_MIN_VEC_SIM_FALLBACK,
-    DEFAULT_MIN_VEC_SIM_SEMANTIC, DEFAULT_RRF_K, HybridCitationHit, HybridSearchEngine,
-    HybridSearchOptions, build_hybrid_fts_query,
+    BudgetedHybridContext, DEFAULT_CANDIDATE_MULTIPLIER, DEFAULT_MIN_RRF_SCORE,
+    DEFAULT_MIN_VEC_SIM_FALLBACK, DEFAULT_MIN_VEC_SIM_SEMANTIC, DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K,
+    HybridCitationHit, HybridSearchEngine, HybridSearchOptions, MAX_CACHED_WORKSPACES,
+    build_hybrid_fts_query,
 };
 pub use ingestor::{
     ActiveCliLookup, CraftDocumentIngestor, DocumentSourceKind, DrainReport, IngestOutcome,
     StaticCliLookup, StorageCliLookup,
 };
 pub use ooxml_fast::{is_ooxml_fast_path_eligible, try_extract_ooxml_chunks};
+pub use pdf_fast::{
+    PdfFastOutcome, detect_page_needs_ocr, is_pdf_fast_path_eligible, normalize_vietnamese_nfc,
+    try_extract_pdf_chunks,
+};
 pub use storage_manager::{
     BackupMode, BackupReport, BundleManifest, ConflictPolicy, ExportReport, ExportScope,
     KnowledgeStorageManager, MergeReport, RestoreReport,
@@ -56,8 +67,8 @@ const RRF_K: f64 = 60.0;
 const MAX_KNOWLEDGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CHUNK_CHARS: usize = 2_400;
 const CHUNK_OVERLAP_CHARS: usize = 200;
-const DEFAULT_RAG_MAX_CHARS: usize = 5_600;
-const DEFAULT_MAX_CHUNKS_PER_DOC: usize = 3;
+pub(crate) const DEFAULT_RAG_MAX_CHARS: usize = 5_600;
+pub(crate) const DEFAULT_MAX_CHUNKS_PER_DOC: usize = 3;
 
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
@@ -2274,7 +2285,7 @@ pub(crate) fn blake3_file_hex(path: &Path) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn map_doc_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> {
+pub(crate) fn map_doc_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> {
     let source_type: Option<String> = r.get(14)?;
     Ok(DocumentRecord {
         id: r.get(0)?,
@@ -2416,7 +2427,7 @@ pub(crate) fn file_stamp(path: &Path) -> (i64, i64) {
 
 /// Trims overlapping boundary text (up to `CHUNK_OVERLAP_CHARS * 2` chars) between two chunks
 /// from the same document so adjacent chunks do not repeat overlap text in prompt budgets.
-fn trim_chunk_overlap(existing: &str, candidate: &str) -> String {
+pub(crate) fn trim_chunk_overlap(existing: &str, candidate: &str) -> String {
     const MIN_OVERLAP_CHARS: usize = 24;
     const MAX_OVERLAP_CHARS: usize = CHUNK_OVERLAP_CHARS * 2;
 
@@ -2452,7 +2463,7 @@ fn trim_chunk_overlap(existing: &str, candidate: &str) -> String {
     candidate.to_string()
 }
 
-fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars_clean(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
@@ -2481,105 +2492,33 @@ fn is_supported_doc(path: &Path) -> bool {
     )
 }
 
-/// Returns `(heading, structural_path, body)` tuples.
+/// Returns `(heading, structural_path, body)` tuples by delegating to [`chunker::chunk_markdown`].
 fn split_by_headings(text: &str) -> Vec<(String, String, String)> {
-    let mut sections: Vec<(String, String, String)> = Vec::new();
-    let mut heading_stack: Vec<(usize, String)> = Vec::new();
-    let mut current_heading = "Overview".to_string();
-    let mut current_parent_hint: Option<String> = None;
-    let mut current_body = String::new();
-    let mut in_fence = false;
-    let mut fence_marker = "";
-
-    let push_section =
-        |sections: &mut Vec<(String, String, String)>,
-         heading: &str,
-         parent_hint: Option<&str>,
-         body: &str| {
-            let trimmed = body.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            let (structural_path, full_body) = match parent_hint {
-                Some(parent) if !parent.is_empty() && parent != heading => (
-                    format!("{parent} > {heading}"),
-                    format!("[Mục: {parent} > {heading}]\n{trimmed}"),
-                ),
-                _ => (heading.to_string(), trimmed.to_string()),
-            };
-            sections.push((heading.to_string(), structural_path, full_body));
-        };
-
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if in_fence {
-            if trimmed.starts_with(fence_marker) {
-                in_fence = false;
-                fence_marker = "";
-            }
-            current_body.push_str(line);
-            current_body.push('\n');
-            continue;
-        }
-        if trimmed.starts_with("```") {
-            in_fence = true;
-            fence_marker = "```";
-            current_body.push_str(line);
-            current_body.push('\n');
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            in_fence = true;
-            fence_marker = "~~~";
-            current_body.push_str(line);
-            current_body.push('\n');
-            continue;
-        }
-
-        if trimmed.starts_with('#') {
-            let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-            let rest = trimmed[hashes..].trim();
-            if hashes > 0
-                && hashes <= 6
-                && !rest.is_empty()
-                && trimmed.chars().nth(hashes) == Some(' ')
+    let config = ChunkerConfig {
+        max_chunk_chars: MAX_CHUNK_CHARS.saturating_sub(16),
+        prose_overlap_chars: CHUNK_OVERLAP_CHARS,
+        ..ChunkerConfig::default()
+    };
+    chunk_markdown(text, &config)
+        .into_iter()
+        .map(|chunk| {
+            let prefix = format!("[{}]\n", chunk.structural_path);
+            let body = if chunk.structural_path != chunk.heading
+                && !chunk.structural_path.is_empty()
             {
-                push_section(
-                    &mut sections,
-                    &current_heading,
-                    current_parent_hint.as_deref(),
-                    &current_body,
-                );
-                while heading_stack.last().is_some_and(|(lvl, _)| *lvl >= hashes) {
-                    heading_stack.pop();
-                }
-                current_parent_hint = if heading_stack.is_empty() {
-                    None
+                if let Some(rest) = chunk.content.strip_prefix(&prefix) {
+                    format!("[Mục: {}]\n{}", chunk.structural_path, rest)
+                } else if chunk.content.starts_with("[Mục: ") {
+                    chunk.content
                 } else {
-                    Some(
-                        heading_stack
-                            .iter()
-                            .map(|(_, h)| h.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" > "),
-                    )
-                };
-                heading_stack.push((hashes, rest.to_string()));
-                current_heading = rest.to_string();
-                current_body.clear();
-                continue;
-            }
-        }
-        current_body.push_str(line);
-        current_body.push('\n');
-    }
-    push_section(
-        &mut sections,
-        &current_heading,
-        current_parent_hint.as_deref(),
-        &current_body,
-    );
-    sections
+                    format!("[Mục: {}]\n{}", chunk.structural_path, chunk.content)
+                }
+            } else {
+                chunk.content
+            };
+            (chunk.heading, chunk.structural_path, body)
+        })
+        .collect()
 }
 
 pub(crate) fn read_knowledge_file_bounded(abs: &Path) -> std::io::Result<String> {

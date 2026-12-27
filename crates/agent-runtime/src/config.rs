@@ -6,7 +6,7 @@ use agent_types::{AppConfig, DataPaths, McpServerConfig};
 use anyhow::{Context, Result};
 use craft_installer::{
     CraftInstaller, default_artcraft_mcp_args, is_artcraft_app_binary, resolve_cli_sibling,
-    sha256_hex,
+    resolve_gui_sibling, sha256_hex,
 };
 
 use crate::paths::default_mcp_servers;
@@ -61,7 +61,8 @@ fn expected_args_for_app(
 ) -> Vec<String> {
     let mut args =
         default_artcraft_mcp_args(app, binary_path, workspaces_dir, workspaces_dir);
-    if matches!(app, "deck" | "fig") && is_artcraft_app_binary(app, binary_path) {
+    // Note: pdfcraft-cli 0.23.1-vector.1 rejects repeated --automation-read-root (exits 1).
+    if matches!(app, "cad" | "deck" | "fig") && is_artcraft_app_binary(app, binary_path) {
         let ws_key = fs::canonicalize(workspaces_dir)
             .unwrap_or_else(|_| workspaces_dir.to_path_buf())
             .to_string_lossy()
@@ -133,6 +134,14 @@ fn should_upgrade_artcraft_args(app: &str, args: &[String], expected_args: &[Str
     if args == ["mcp".to_string()] && expected_args.len() > 1 {
         return true;
     }
+    if app == "cad"
+        && args.first().map(String::as_str) == Some("mcp")
+        && !args
+            .iter()
+            .any(|a| a == "--fontfallback" || a.starts_with("--fontfallback="))
+    {
+        return true;
+    }
     if matches!(app, "word" | "cad" | "deck" | "pdf" | "fig") {
         // Also upgrade when user changed workspaces_dir or allowed_read_dirs.
         return args.first().map(String::as_str) == Some("mcp")
@@ -196,6 +205,18 @@ pub fn repair_mcp_servers_with_policy(
                     inst.sha256 = sha256_hex(&bytes);
                 }
                 inst.binary_path = resolved;
+                reg_dirty = true;
+            }
+            let gui_missing = inst
+                .gui_binary_path
+                .as_ref()
+                .map(|p| !p.is_file())
+                .unwrap_or(true);
+            if gui_missing
+                && let Some(gui) = resolve_gui_sibling(&inst.binary_path)
+                && gui.is_file()
+            {
+                inst.gui_binary_path = Some(gui);
                 reg_dirty = true;
             }
             if is_artcraft_app_binary(app, &inst.binary_path) {
@@ -350,5 +371,95 @@ mod tests {
         assert_eq!(servers["word"].call_timeout_secs, Some(120));
         assert_eq!(servers["deck"].call_timeout_secs, Some(120));
         assert_eq!(servers["grid"].call_timeout_secs, Some(120));
+        // pdfcraft-cli rejects repeated --automation-read-root, so keep only ws_dir.
+        assert_eq!(
+            servers["pdf"]
+                .args
+                .iter()
+                .filter(|a| a.as_str() == "--automation-read-root")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn repair_upgrades_cad_args_with_fontfallback_extra_roots_and_backfills_gui_path() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let ws_dir = tmp.path().join("workspaces");
+        let extra_read = tmp.path().join("external_dwg");
+        let cad_dir = apps_dir.join("cad").join("0.22.1");
+        fs::create_dir_all(&cad_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&extra_read).unwrap();
+
+        let cad_cli = cad_dir.join("cadcraft-cli.exe");
+        let cad_gui = cad_dir.join("cadcraft.exe");
+        fs::write(&cad_cli, b"cad-cli").unwrap();
+        fs::write(&cad_gui, b"cad-gui").unwrap();
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        // Seed registry with legacy args (no --fontfallback) and gui_binary_path = None
+        let mut reg = craft_installer::InstalledRegistry::default();
+        reg.apps.insert(
+            "cad".to_string(),
+            craft_installer::InstalledApp {
+                app: "cad".to_string(),
+                version: "0.22.1".to_string(),
+                binary_path: cad_cli.clone(),
+                gui_binary_path: None,
+                mcp_args: vec![
+                    "mcp".to_string(),
+                    "--automation-read-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                    "--automation-write-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                ],
+                sha256: "abc".to_string(),
+                installed_at: chrono::Utc::now(),
+                repo: None,
+                release_source: Some("upstream".to_string()),
+                companion_repo: None,
+                companion_version: None,
+            },
+        );
+        installer.save_registry(&reg).unwrap();
+
+        let mut servers = BTreeMap::new();
+        let allowed = vec![extra_read.to_string_lossy().to_string()];
+        let changed =
+            repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
+        assert!(changed);
+
+        let canon_extra = fs::canonicalize(&extra_read)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let cad_args = &servers["cad"].args;
+        assert!(cad_args.contains(&"--fontfallback".to_string()));
+        assert!(
+            cad_args.contains(&craft_installer::CADCRAFT_DEFAULT_FONT_FALLBACK.to_string())
+        );
+        assert_eq!(
+            cad_args
+                .iter()
+                .filter(|a| a.as_str() == "--automation-read-root")
+                .count(),
+            2
+        );
+        assert!(cad_args.contains(&canon_extra));
+        assert_eq!(servers["cad"].call_timeout_secs, Some(120));
+
+        let reloaded = installer.load_registry().unwrap();
+        assert_eq!(reloaded.apps["cad"].gui_binary_path, Some(cad_gui.clone()));
+
+        // Also verify backfill when gui_binary_path points to a missing file
+        let mut stale = reloaded;
+        stale.apps.get_mut("cad").unwrap().gui_binary_path =
+            Some(tmp.path().join("missing-cadcraft.exe"));
+        installer.save_registry(&stale).unwrap();
+        let _ = repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
+        let reloaded2 = installer.load_registry().unwrap();
+        assert_eq!(reloaded2.apps["cad"].gui_binary_path, Some(cad_gui));
     }
 }

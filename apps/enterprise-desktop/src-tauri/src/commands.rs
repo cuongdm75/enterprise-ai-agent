@@ -6,9 +6,9 @@ use agent_knowledge::KnowledgeHit;
 use agent_llm::ProviderPingResult;
 use agent_runtime::{
     AgentRuntime, AppStatusDto, AppUpdateSummaryDto, ArtifactDto, ArtifactPreviewDto,
-    BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto, RolePack,
-    SaveBusinessMcpInput, SwarmEventSink, VisionStatusDto, ping_llm_with_web_transport,
-    resolve_provider_api_key,
+    BusinessMcpDto, BusinessMcpToolDto, ConversationSummaryDto, JobDetailDto,
+    KB_INDEXING_UPDATED_EVENT, KbIndexingUpdatedEvent, RolePack, SaveBusinessMcpInput,
+    SwarmEventSink, VisionStatusDto, ping_llm_with_web_transport, resolve_provider_api_key,
     role_packs,
 };
 use agent_storage::secrets;
@@ -406,7 +406,8 @@ pub async fn complete_setup(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        rt.knowledge_index(PathBuf::from(dir).as_path())
+        rt.knowledge_index_with_worker(PathBuf::from(dir).as_path(), None, "SOP")
+            .await
             .map_err(err_str)?;
         knowledge_dirs.push(dir.to_string());
     }
@@ -674,23 +675,29 @@ pub fn assign_task(
 }
 
 #[tauri::command]
-pub async fn knowledge_index(rt: State<'_, AppRuntime>, dir: String) -> Result<usize, String> {
-    let runtime = Arc::clone(rt.inner());
-    tokio::task::spawn_blocking(move || {
-        let count = runtime
-            .knowledge_index(PathBuf::from(&dir).as_path())
-            .map_err(err_str)?;
-        runtime
-            .update_config(|cfg| {
-                if !cfg.setup.knowledge_dirs.contains(&dir) {
-                    cfg.setup.knowledge_dirs.push(dir);
-                }
-            })
-            .map_err(err_str)?;
-        Ok(count)
+pub async fn knowledge_index(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    dir: String,
+) -> Result<usize, String> {
+    let count = rt
+        .knowledge_index_with_worker(PathBuf::from(&dir).as_path(), None, "SOP")
+        .await
+        .map_err(err_str)?;
+    rt.update_config(|cfg| {
+        if !cfg.setup.knowledge_dirs.contains(&dir) {
+            cfg.setup.knowledge_dirs.push(dir);
+        }
     })
-    .await
-    .map_err(|e| format!("knowledge_index join error: {e}"))?
+    .map_err(err_str)?;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: None,
+            reason: "directory_indexed".to_string(),
+        },
+    );
+    Ok(count)
 }
 
 #[tauri::command]
@@ -706,26 +713,29 @@ pub async fn knowledge_search(
 
 #[tauri::command]
 pub async fn knowledge_index_tagged(
+    app: AppHandle,
     rt: State<'_, AppRuntime>,
     dir: String,
     tag: String,
 ) -> Result<usize, String> {
-    let runtime = Arc::clone(rt.inner());
-    tokio::task::spawn_blocking(move || {
-        let count = runtime
-            .knowledge_index_tagged(PathBuf::from(&dir).as_path(), &tag)
-            .map_err(err_str)?;
-        runtime
-            .update_config(|cfg| {
-                if !cfg.setup.knowledge_dirs.contains(&dir) {
-                    cfg.setup.knowledge_dirs.push(dir);
-                }
-            })
-            .map_err(err_str)?;
-        Ok(count)
+    let count = rt
+        .knowledge_index_with_worker(PathBuf::from(&dir).as_path(), None, &tag)
+        .await
+        .map_err(err_str)?;
+    rt.update_config(|cfg| {
+        if !cfg.setup.knowledge_dirs.contains(&dir) {
+            cfg.setup.knowledge_dirs.push(dir);
+        }
     })
-    .await
-    .map_err(|e| format!("knowledge_index_tagged join error: {e}"))?
+    .map_err(err_str)?;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: None,
+            reason: "directory_indexed".to_string(),
+        },
+    );
+    Ok(count)
 }
 
 #[tauri::command]

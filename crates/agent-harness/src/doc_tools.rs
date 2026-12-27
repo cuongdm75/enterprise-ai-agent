@@ -63,6 +63,9 @@ pub fn doc_tool_specs_for_servers(active_servers: &[String]) -> Vec<ToolSpec> {
         push_unique("doc__pdf_transform");
         push_unique("doc__pdf_check_bboxes");
     }
+    if active.contains("cad") {
+        push_unique("doc__dxf_qto");
+    }
 
     wanted.into_iter().map(spec_for_doc_tool).collect()
 }
@@ -99,6 +102,7 @@ pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
         "doc__pdf_extract",
         "doc__pdf_transform",
         "doc__pdf_check_bboxes",
+        "doc__dxf_qto",
     ]
     .into_iter()
     .map(spec_for_doc_tool)
@@ -380,6 +384,7 @@ fn spec_for_doc_tool(name: &str) -> ToolSpec {
                 "required": ["fields"]
             }),
         },
+        "doc__dxf_qto" => crate::cad_qto::dxf_qto_tool_spec(),
         other => unreachable!("unknown doc tool spec `{other}`"),
     }
 }
@@ -456,6 +461,7 @@ pub fn execute_doc_tool_with_workspace(
         "doc__pdf_extract" => execute_pdf_extract_tool(workspace, args),
         "doc__pdf_transform" => execute_pdf_transform_tool(workspace, args),
         "doc__pdf_check_bboxes" => pdf_check_bboxes(args),
+        "doc__dxf_qto" => crate::cad_qto::execute_dxf_qto_tool(workspace, args),
         other => Err(format!("unknown builtin doc tool `{other}`")),
     }
 }
@@ -3366,7 +3372,7 @@ impl Drop for TempPathCleanupGuard {
     }
 }
 
-fn resolve_craft_cli_binary(
+pub(crate) fn resolve_craft_cli_binary(
     explicit_arg: Option<&str>,
     env_var: &str,
     app_dir_name: &str,
@@ -3450,7 +3456,7 @@ fn resolve_craft_cli_binary(
     ))
 }
 
-fn run_craft_cli_bounded(
+pub(crate) fn run_craft_cli_bounded(
     bin: &Path,
     args: &[String],
     timeout_secs: u64,
@@ -4248,9 +4254,17 @@ mod tests {
                 "doc__pdf_extract",
                 "doc__pdf_transform",
                 "doc__pdf_check_bboxes",
+                "doc__dxf_qto",
             ]
         );
-        assert!(doc_tool_specs_for_servers(&["cad".into(), "mail".into()]).is_empty());
+        assert_eq!(
+            doc_tool_specs_for_servers(&["cad".into(), "mail".into()])
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["doc__dxf_qto"]
+        );
+        assert!(doc_tool_specs_for_servers(&["mail".into()]).is_empty());
     }
 
     #[test]

@@ -884,14 +884,14 @@ tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "k�
 
 [tools."cad__query_entities"]
 domain = "autocad"
-append_description = "Truy vấn các đối tượng CAD theo loại, layer, vùng chọn hoặc cửa sổ (`type`, `layer`, `window`, `limit`)."
+append_description = "Truy vấn đối tượng CAD theo loại (`type`: Line/Circle/Polyline/\"Block Reference\"/\"Insert\"), `layer`, `window`, phân trang `offset`/`limit` (khuyến nghị `limit<=50` tránh vượt ngưỡng payload; ưu tiên `doc__dxf_qto` để bóc tách số liệu)."
 is_core = true
 is_destructive = false
 tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "truy vấn đối tượng", "truy van doi tuong", "query entities", "bóc tách", "boc tach", "đếm đối tượng", "dem doi tuong"]
 
 [tools."cad__render"]
 domain = "autocad"
-append_description = "Kết xuất bản vẽ CAD ra ảnh PNG hoặc lưu file (`path`, `width`, `height`, `window`, `plot_style`)."
+append_description = "Kết xuất bản vẽ CAD ra ảnh PNG hoặc lưu file (nên dùng `background:\"white\"`, `plot_style:\"monochrome.ctb\"`, `width:1600` để nét sáng dễ đọc; tham số: `path`, `width`, `height`, `window`, `plot_style`, `background`)."
 is_core = true
 is_destructive = false
 tags = ["cad", "cadcraft", "autocad", "dwg", "dxf", "bản vẽ", "ban ve", "kỹ thuật", "ky thuat", "mặt bằng", "mat bang", "render bản vẽ", "render ban ve", "xuất ảnh cad", "xuat anh cad", "cad render"]
@@ -931,6 +931,38 @@ is_core = false
 is_destructive = false
 replace_tags = true
 tags = ["cancel"]
+
+[tools."cad__agent_folders"]
+domain = "autocad"
+append_description = "Query permitted read/write folders for CADCraft (`read_folder`, `write_folder`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["agent_folders"]
+
+[tools."cad__screenshot"]
+domain = "autocad"
+append_description = "Capture live CADCraft GUI desktop window screenshot."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["screenshot", "ui_automation"]
+
+[tools."cad__ui_inspect"]
+domain = "autocad"
+append_description = "Inspect live CADCraft GUI desktop window UI state."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation"]
+
+[tools."cad__ui_click"]
+domain = "autocad"
+append_description = "Click a live CADCraft GUI desktop window element or coordinate."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["ui_automation", "click"]
 
 # ==================== FIG ====================
 

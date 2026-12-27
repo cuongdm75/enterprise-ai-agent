@@ -1,0 +1,2009 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::f64::consts::{PI, TAU};
+use std::path::{Path, PathBuf};
+
+use agent_types::ToolSpec;
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const DWG_CONVERT_TIMEOUT_SECS: u64 = 30;
+const EPS: f64 = 1e-12;
+
+/// Returns the tool specification for the pure-Rust deterministic CAD QTO engine (`doc__dxf_qto`).
+pub fn dxf_qto_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "doc__dxf_qto".to_string(),
+        description: "Deterministic pure-Rust CAD quantity takeoff (QTO) for `.dxf`, `.dwg` (auto-converted via `cadcraft-cli convert`), and CADCraft `query_entities` JSON (file or inline `entities` array). Computes exact bulge-aware polyline lengths/areas, arc/circle lengths & areas, per-layer rollups, top-level vs nested block counts with attribute signatures, open-polyline area trap guards, INSUNITS/scale checks, Model/Paper space filtering, and XREF warnings.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to a `.dxf`, `.dwg`, or CADCraft `query_entities` `.json` file inside `<workspace>` (optional when inline `entities` or `json` is passed)"
+                },
+                "entities": {
+                    "type": "array",
+                    "description": "Optional inline CADCraft `query_entities` entity array (Arc `start`/`end` in radians)",
+                    "items": { "type": "object" }
+                },
+                "json": {
+                    "description": "Optional inline CADCraft `query_entities` JSON object (`{entities:[...]}`) or array"
+                },
+                "unit_override": {
+                    "description": "Override drawing units (`\"mm\"`, `\"cm\"`, `\"m\"`, `\"in\"`, `\"ft\"`, or numeric INSUNITS code 1/2/4/5/6)"
+                },
+                "insunits": {
+                    "type": "integer",
+                    "description": "Optional INSUNITS hint for JSON inputs when no `$INSUNITS` header exists (1=in, 2=ft, 4=mm, 5=cm, 6=m)"
+                },
+                "scale_factor": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Drawing scale multiplier applied on top of units (default: 1.0)"
+                },
+                "layer_filter": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional case-insensitive layer allow-list"
+                },
+                "space": {
+                    "type": "string",
+                    "enum": ["model", "paper", "all"],
+                    "description": "DXF space to include (default: \"model\", skipping group `67 == 1` Paper Space entities)"
+                }
+            }
+        }),
+    }
+}
+
+/// Executes `doc__dxf_qto` and returns a compact deterministic JSON summary.
+pub fn execute_dxf_qto_tool(
+    workspace: Option<&Path>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let space = parse_space_mode(args.get("space").and_then(Value::as_str))?;
+    let scale_factor = parse_scale_factor(args.get("scale_factor"))?;
+    let unit_override_raw = args.get("unit_override");
+    let layer_filter = parse_layer_filter(args.get("layer_filter"));
+
+    let (source_path, format, parsed) = if let Some(inline_entities) =
+        args.get("entities").and_then(Value::as_array)
+    {
+        let mut root = json!({ "entities": inline_entities });
+        if let Some(u) = args.get("insunits") {
+            root["insunits"] = u.clone();
+        }
+        let parsed = parse_query_entities_json(&root, space, &layer_filter)?;
+        ("<inline>".to_string(), "json", parsed)
+    } else if let Some(inline_json) = args.get("json") {
+        let parsed_val = if let Some(s) = inline_json.as_str() {
+            serde_json::from_str::<Value>(s)
+                .map_err(|e| format!("invalid inline `json` payload: {e}"))?
+        } else {
+            inline_json.clone()
+        };
+        let mut root = if parsed_val.is_array() {
+            json!({ "entities": parsed_val })
+        } else {
+            parsed_val
+        };
+        if root.get("insunits").is_none()
+            && let Some(u) = args.get("insunits")
+        {
+            root["insunits"] = u.clone();
+        }
+        let parsed = parse_query_entities_json(&root, space, &layer_filter)?;
+        ("<inline>".to_string(), "json", parsed)
+    } else {
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "missing `path` argument (or provide inline `entities`/`json`)".to_string()
+            })?;
+        let path = resolve_path(workspace, raw_path);
+        if !path.is_file() {
+            return Err(format!("file not found: `{}`", path.display()));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let src_str = path.to_string_lossy().into_owned();
+        match ext.as_str() {
+            "dxf" => {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+                let parsed = parse_dxf_bytes(&bytes, space, &layer_filter)?;
+                (src_str, "dxf", parsed)
+            }
+            "dwg" => {
+                let parsed = convert_dwg_and_parse(workspace, &path, args, space, &layer_filter)?;
+                (src_str, "dwg", parsed)
+            }
+            "json" => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+                let val: Value = serde_json::from_str(strip_bom(&text))
+                    .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))?;
+                let mut root = if val.is_array() {
+                    json!({ "entities": val })
+                } else {
+                    val
+                };
+                if root.get("insunits").is_none()
+                    && let Some(u) = args.get("insunits")
+                {
+                    root["insunits"] = u.clone();
+                }
+                let parsed = parse_query_entities_json(&root, space, &layer_filter)?;
+                (src_str, "json", parsed)
+            }
+            other => {
+                return Err(format!(
+                    "unsupported CAD QTO input extension `.{other}` (expected `.dxf`, `.dwg`, or `.json`)"
+                ));
+            }
+        }
+    };
+
+    let unit_info = resolve_units(parsed.insunits, unit_override_raw, scale_factor)?;
+    let report = build_qto_report(source_path, format, space, unit_info, parsed);
+    serde_json::to_string(&report).map_err(|e| format!("failed to serialize QTO report: {e}"))
+}
+
+// ============================================================================
+// Units, Space, Scaling & Path Helpers
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceMode {
+    Model,
+    Paper,
+    All,
+}
+
+impl SpaceMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Paper => "paper",
+            Self::All => "all",
+        }
+    }
+
+    fn allows_paper_flag(self, paper_flag: i32) -> bool {
+        let is_paper = paper_flag == 1;
+        match self {
+            Self::Model => !is_paper,
+            Self::Paper => is_paper,
+            Self::All => true,
+        }
+    }
+}
+
+fn parse_space_mode(raw: Option<&str>) -> std::result::Result<SpaceMode, String> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("model") => Ok(SpaceMode::Model),
+        Some("paper") => Ok(SpaceMode::Paper),
+        Some("all") => Ok(SpaceMode::All),
+        Some(other) => Err(format!(
+            "invalid `space` `{other}` (expected \"model\", \"paper\", or \"all\")"
+        )),
+    }
+}
+
+fn parse_scale_factor(raw: Option<&Value>) -> std::result::Result<f64, String> {
+    let Some(val) = raw else {
+        return Ok(1.0);
+    };
+    if val.is_null() {
+        return Ok(1.0);
+    }
+    let scale = val
+        .as_f64()
+        .ok_or_else(|| format!("invalid `scale_factor` `{val}` (expected positive number)"))?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "invalid `scale_factor` `{scale}` (must be finite and > 0)"
+        ));
+    }
+    Ok(scale)
+}
+
+fn parse_layer_filter(raw: Option<&Value>) -> Option<HashSet<String>> {
+    let arr = raw?.as_array()?;
+    let set: HashSet<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if set.is_empty() { None } else { Some(set) }
+}
+
+fn layer_allowed(filter: Option<&HashSet<String>>, layer: &str) -> bool {
+    match filter {
+        None => true,
+        Some(set) => set.contains(&layer.trim().to_ascii_lowercase()),
+    }
+}
+
+fn resolve_path(workspace: Option<&Path>, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(ws) = workspace {
+        ws.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn round6(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let r = (x * 1_000_000.0).round() / 1_000_000.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn insunits_to_spec(code: i32) -> Option<(&'static str, f64)> {
+    match code {
+        1 => Some(("in", 0.0254)),
+        2 => Some(("ft", 0.3048)),
+        4 => Some(("mm", 0.001)),
+        5 => Some(("cm", 0.01)),
+        6 => Some(("m", 1.0)),
+        _ => None,
+    }
+}
+
+fn parse_unit_override(val: &Value) -> std::result::Result<(i32, &'static str, f64), String> {
+    if let Some(code) = val.as_i64() {
+        let code32 = code as i32;
+        if let Some((name, factor)) = insunits_to_spec(code32) {
+            return Ok((code32, name, factor));
+        }
+        return Err(format!(
+            "unsupported `unit_override` code `{code}` (supported: 1=in, 2=ft, 4=mm, 5=cm, 6=m)"
+        ));
+    }
+    if let Some(s) = val.as_str() {
+        let norm = s.trim().to_ascii_lowercase();
+        if let Ok(code) = norm.parse::<i32>()
+            && let Some((name, factor)) = insunits_to_spec(code)
+        {
+            return Ok((code, name, factor));
+        }
+        return match norm.as_str() {
+            "in" | "inch" | "inches" => Ok((1, "in", 0.0254)),
+            "ft" | "foot" | "feet" => Ok((2, "ft", 0.3048)),
+            "mm" | "millimeter" | "millimeters" => Ok((4, "mm", 0.001)),
+            "cm" | "centimeter" | "centimeters" => Ok((5, "cm", 0.01)),
+            "m" | "meter" | "meters" => Ok((6, "m", 1.0)),
+            other => Err(format!(
+                "unsupported `unit_override` `{other}` (expected mm, cm, m, in, ft, or INSUNITS 1/2/4/5/6)"
+            )),
+        };
+    }
+    Err(format!("invalid `unit_override` `{val}`"))
+}
+
+struct UnitResolution {
+    insunits: i32,
+    unit_name: &'static str,
+    unit_override: Option<String>,
+    scale_factor: f64,
+    to_meters: Option<f64>,
+    requires_unit_confirmation: bool,
+    warning: Option<String>,
+}
+
+fn resolve_units(
+    insunits: i32,
+    unit_override_raw: Option<&Value>,
+    scale_factor: f64,
+) -> std::result::Result<UnitResolution, String> {
+    if let Some(ov) = unit_override_raw.filter(|v| !v.is_null()) {
+        let (_code, name, factor) = parse_unit_override(ov)?;
+        return Ok(UnitResolution {
+            insunits,
+            unit_name: name,
+            unit_override: Some(name.to_string()),
+            scale_factor,
+            to_meters: Some(factor),
+            requires_unit_confirmation: false,
+            warning: None,
+        });
+    }
+
+    if let Some((name, factor)) = insunits_to_spec(insunits) {
+        Ok(UnitResolution {
+            insunits,
+            unit_name: name,
+            unit_override: None,
+            scale_factor,
+            to_meters: Some(factor),
+            requires_unit_confirmation: false,
+            warning: None,
+        })
+    } else if insunits == 0 {
+        Ok(UnitResolution {
+            insunits: 0,
+            unit_name: "unitless",
+            unit_override: None,
+            scale_factor,
+            to_meters: None,
+            requires_unit_confirmation: true,
+            warning: Some(
+                "Drawing `$INSUNITS` is 0 (unitless) and no `unit_override` was provided; `length_m`/`area_m2` withheld (`null`) until units are confirmed."
+                    .to_string(),
+            ),
+        })
+    } else {
+        Ok(UnitResolution {
+            insunits,
+            unit_name: "unknown",
+            unit_override: None,
+            scale_factor,
+            to_meters: None,
+            requires_unit_confirmation: true,
+            warning: Some(format!(
+                "Drawing `$INSUNITS` value `{insunits}` is not in the supported set (1=in, 2=ft, 4=mm, 5=cm, 6=m); provide `unit_override`."
+            )),
+        })
+    }
+}
+
+// ============================================================================
+// Geometry Math (Exact Bulge Arcs & Shoelace + Circular Segment Area)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct Vertex2D {
+    x: f64,
+    y: f64,
+    bulge: f64,
+}
+
+/// Computes `(total_length, Option<area>)` for a polyline.
+/// When `closed == false`, ALWAYS returns `None` for area (open-polyline trap guard).
+fn polyline_metrics(vertices: &[Vertex2D], closed: bool) -> (f64, Option<f64>) {
+    let n = vertices.len();
+    if n < 2 {
+        return (0.0, None);
+    }
+
+    let seg_count = if closed { n } else { n - 1 };
+    let mut total_len = 0.0f64;
+    let mut area_2x = 0.0f64;
+    let mut bulge_area = 0.0f64;
+
+    for i in 0..seg_count {
+        let p0 = vertices[i];
+        let p1 = vertices[(i + 1) % n];
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let chord = dx.hypot(dy);
+        if chord <= EPS {
+            continue;
+        }
+
+        if closed {
+            area_2x += p0.x * p1.y - p1.x * p0.y;
+        }
+
+        let b = p0.bulge;
+        if b.abs() <= EPS {
+            total_len += chord;
+        } else {
+            let theta = 4.0 * b.abs().atan();
+            let sin_half = (theta / 2.0).sin();
+            if sin_half.abs() <= EPS {
+                total_len += chord;
+            } else {
+                let r = chord / (2.0 * sin_half);
+                total_len += r * theta;
+                if closed {
+                    bulge_area += 0.5 * r * r * (theta - theta.sin()) * b.signum();
+                }
+            }
+        }
+    }
+
+    let area = if closed && n >= 2 {
+        Some((0.5 * area_2x + bulge_area).abs())
+    } else {
+        None
+    };
+
+    (total_len, area)
+}
+
+fn arc_length_deg(radius: f64, start_deg: f64, end_deg: f64) -> f64 {
+    if radius <= 0.0 || !radius.is_finite() {
+        return 0.0;
+    }
+    let mut sweep = (end_deg - start_deg).rem_euclid(360.0);
+    if sweep == 0.0 && (end_deg - start_deg).abs() > EPS {
+        sweep = 360.0;
+    }
+    radius * sweep.to_radians()
+}
+
+fn arc_length_rad(radius: f64, start_rad: f64, end_rad: f64) -> f64 {
+    if radius <= 0.0 || !radius.is_finite() {
+        return 0.0;
+    }
+    let mut sweep = (end_rad - start_rad).rem_euclid(TAU);
+    if sweep == 0.0 && (end_rad - start_rad).abs() > EPS {
+        sweep = TAU;
+    }
+    radius * sweep
+}
+
+fn attrib_signature(attribs: &BTreeMap<String, String>) -> String {
+    attribs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+// ============================================================================
+// Parsed Accumulator & Compact JSON Output Structs
+// ============================================================================
+
+#[derive(Debug, Default, Clone)]
+struct RawInsert {
+    name: String,
+    layer: String,
+    paper_flag: i32,
+    cols: u64,
+    rows: u64,
+    attribs: BTreeMap<String, String>,
+}
+
+impl RawInsert {
+    fn multiplier(&self) -> u64 {
+        self.cols.max(1).saturating_mul(self.rows.max(1))
+    }
+}
+
+#[derive(Debug, Default)]
+struct LayerAcc {
+    entity_count: u64,
+    line_count: u64,
+    polyline_count: u64,
+    closed_polyline_count: u64,
+    open_polyline_count: u64,
+    excluded_open_polylines_from_area: u64,
+    circle_count: u64,
+    arc_count: u64,
+    insert_count: u64,
+    text_count: u64,
+    mtext_count: u64,
+    dimension_count: u64,
+    length_raw: f64,
+    area_raw: f64,
+}
+
+#[derive(Debug, Default)]
+struct ParsedDrawing {
+    insunits: i32,
+    paper_space_skipped_count: u64,
+    underlay_count: u64,
+    xref_blocks: Vec<(String, String)>,
+    block_defs: HashMap<String, Vec<RawInsert>>,
+    top_level_inserts: Vec<RawInsert>,
+    layers: BTreeMap<String, LayerAcc>,
+    warnings: Vec<String>,
+}
+
+impl ParsedDrawing {
+    fn layer_mut(&mut self, layer: &str) -> &mut LayerAcc {
+        let key = if layer.trim().is_empty() {
+            "0"
+        } else {
+            layer.trim()
+        };
+        self.layers.entry(key.to_string()).or_default()
+    }
+
+    fn record_line(&mut self, layer: &str, len: f64) {
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.line_count += 1;
+        acc.length_raw += len;
+    }
+
+    fn record_polyline(&mut self, layer: &str, vertices: &[Vertex2D], closed: bool) {
+        let (len, area) = polyline_metrics(vertices, closed);
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.polyline_count += 1;
+        acc.length_raw += len;
+        if closed {
+            acc.closed_polyline_count += 1;
+            if let Some(a) = area {
+                acc.area_raw += a;
+            }
+        } else {
+            acc.open_polyline_count += 1;
+            acc.excluded_open_polylines_from_area += 1;
+        }
+    }
+
+    fn record_circle(&mut self, layer: &str, radius: f64) {
+        if !radius.is_finite() || radius < 0.0 {
+            return;
+        }
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.circle_count += 1;
+        acc.length_raw += TAU * radius;
+        acc.area_raw += PI * radius * radius;
+    }
+
+    fn record_arc(&mut self, layer: &str, len: f64) {
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.arc_count += 1;
+        acc.length_raw += len;
+    }
+
+    fn record_insert(&mut self, insert: RawInsert) {
+        let mult = insert.multiplier();
+        let acc = self.layer_mut(&insert.layer);
+        acc.entity_count += 1;
+        acc.insert_count += mult;
+        self.top_level_inserts.push(insert);
+    }
+
+    fn record_text(&mut self, layer: &str) {
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.text_count += 1;
+    }
+
+    fn record_mtext(&mut self, layer: &str) {
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.mtext_count += 1;
+    }
+
+    fn record_dimension(&mut self, layer: &str) {
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.dimension_count += 1;
+    }
+}
+
+#[derive(Serialize)]
+struct QtoReport {
+    source_path: String,
+    format: &'static str,
+    space: &'static str,
+    units: UnitsOut,
+    totals: TotalsOut,
+    by_layer: BTreeMap<String, LayerOut>,
+    blocks: BlocksOut,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UnitsOut {
+    insunits: i32,
+    unit_name: &'static str,
+    unit_override: Option<String>,
+    scale_factor: f64,
+    to_meters: Option<f64>,
+    requires_unit_confirmation: bool,
+}
+
+#[derive(Serialize)]
+struct TotalsOut {
+    entity_count: u64,
+    line_count: u64,
+    polyline_count: u64,
+    closed_polyline_count: u64,
+    open_polyline_count: u64,
+    excluded_open_polylines_from_area: u64,
+    circle_count: u64,
+    arc_count: u64,
+    insert_count: u64,
+    text_count: u64,
+    mtext_count: u64,
+    dimension_count: u64,
+    paper_space_skipped_count: u64,
+    length_raw: f64,
+    area_raw: f64,
+    length_m: Option<f64>,
+    area_m2: Option<f64>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Serialize)]
+struct LayerOut {
+    entity_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    line_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    polyline_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    closed_polyline_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    open_polyline_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    excluded_open_polylines_from_area: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    circle_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    arc_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    insert_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    text_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    mtext_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    dimension_count: u64,
+    length_raw: f64,
+    area_raw: f64,
+    length_m: Option<f64>,
+    area_m2: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct BlocksOut {
+    top_level: Vec<TopLevelBlockOut>,
+    nested: Vec<NestedBlockOut>,
+}
+
+#[derive(Serialize)]
+struct TopLevelBlockOut {
+    name: String,
+    attribute_signature: String,
+    count: u64,
+}
+
+#[derive(Serialize)]
+struct NestedBlockOut {
+    parent_block: String,
+    name: String,
+    attribute_signature: String,
+    count: u64,
+    double_count_warning: bool,
+}
+
+fn expand_nested_blocks(
+    block_defs: &HashMap<String, Vec<RawInsert>>,
+    parent_name: &str,
+    parent_mult: u64,
+    visited: &mut HashSet<String>,
+    nested_counts: &mut BTreeMap<(String, String, String), u64>,
+) {
+    let key = parent_name.to_ascii_uppercase();
+    if !visited.insert(key.clone()) {
+        return;
+    }
+    if let Some(children) = block_defs.get(&key) {
+        for child in children {
+            let child_mult = parent_mult.saturating_mul(child.multiplier());
+            let sig = attrib_signature(&child.attribs);
+            *nested_counts
+                .entry((parent_name.to_string(), child.name.clone(), sig))
+                .or_insert(0) += child_mult;
+            expand_nested_blocks(block_defs, &child.name, child_mult, visited, nested_counts);
+        }
+    }
+    visited.remove(&key);
+}
+
+fn build_qto_report(
+    source_path: String,
+    format: &'static str,
+    space: SpaceMode,
+    units: UnitResolution,
+    parsed: ParsedDrawing,
+) -> QtoReport {
+    let linear_factor = units.to_meters.map(|u| u * units.scale_factor);
+    let area_factor = linear_factor.map(|f| f * f);
+
+    let mut entity_count = 0u64;
+    let mut line_count = 0u64;
+    let mut polyline_count = 0u64;
+    let mut closed_polyline_count = 0u64;
+    let mut open_polyline_count = 0u64;
+    let mut excluded_open = 0u64;
+    let mut circle_count = 0u64;
+    let mut arc_count = 0u64;
+    let mut insert_count = 0u64;
+    let mut text_count = 0u64;
+    let mut mtext_count = 0u64;
+    let mut dimension_count = 0u64;
+    let mut total_length_raw = 0.0f64;
+    let mut total_area_raw = 0.0f64;
+
+    let mut by_layer = BTreeMap::new();
+    for (layer_name, acc) in &parsed.layers {
+        entity_count += acc.entity_count;
+        line_count += acc.line_count;
+        polyline_count += acc.polyline_count;
+        closed_polyline_count += acc.closed_polyline_count;
+        open_polyline_count += acc.open_polyline_count;
+        excluded_open += acc.excluded_open_polylines_from_area;
+        circle_count += acc.circle_count;
+        arc_count += acc.arc_count;
+        insert_count += acc.insert_count;
+        text_count += acc.text_count;
+        mtext_count += acc.mtext_count;
+        dimension_count += acc.dimension_count;
+        total_length_raw += acc.length_raw;
+        total_area_raw += acc.area_raw;
+
+        by_layer.insert(
+            layer_name.clone(),
+            LayerOut {
+                entity_count: acc.entity_count,
+                line_count: acc.line_count,
+                polyline_count: acc.polyline_count,
+                closed_polyline_count: acc.closed_polyline_count,
+                open_polyline_count: acc.open_polyline_count,
+                excluded_open_polylines_from_area: acc.excluded_open_polylines_from_area,
+                circle_count: acc.circle_count,
+                arc_count: acc.arc_count,
+                insert_count: acc.insert_count,
+                text_count: acc.text_count,
+                mtext_count: acc.mtext_count,
+                dimension_count: acc.dimension_count,
+                length_raw: round6(acc.length_raw),
+                area_raw: round6(acc.area_raw),
+                length_m: linear_factor.map(|f| round6(acc.length_raw * f)),
+                area_m2: area_factor.map(|f| round6(acc.area_raw * f)),
+            },
+        );
+    }
+
+    let mut top_level_map: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut nested_map: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    for ins in &parsed.top_level_inserts {
+        let mult = ins.multiplier();
+        let sig = attrib_signature(&ins.attribs);
+        *top_level_map.entry((ins.name.clone(), sig)).or_insert(0) += mult;
+        let mut visited = HashSet::new();
+        expand_nested_blocks(&parsed.block_defs, &ins.name, mult, &mut visited, &mut nested_map);
+    }
+
+    let top_level: Vec<TopLevelBlockOut> = top_level_map
+        .into_iter()
+        .map(|((name, attribute_signature), count)| TopLevelBlockOut {
+            name,
+            attribute_signature,
+            count,
+        })
+        .collect();
+
+    let nested: Vec<NestedBlockOut> = nested_map
+        .into_iter()
+        .map(
+            |((parent_block, name, attribute_signature), count)| NestedBlockOut {
+                parent_block,
+                name,
+                attribute_signature,
+                count,
+                double_count_warning: true,
+            },
+        )
+        .collect();
+
+    let mut warnings = parsed.warnings;
+    if let Some(w) = units.warning {
+        warnings.push(w);
+    }
+    if excluded_open > 0 {
+        warnings.push(format!(
+            "Excluded {excluded_open} open polyline(s) from area calculation (lengths included; areas strictly require closed flag)."
+        ));
+    }
+    if parsed.paper_space_skipped_count > 0 {
+        warnings.push(format!(
+            "Skipped {} Paper Space entity/entities (`67 == 1`) because `space == \"model\"`.",
+            parsed.paper_space_skipped_count
+        ));
+    }
+    if !nested.is_empty() {
+        let nested_total: u64 = nested.iter().map(|n| n.count).sum();
+        warnings.push(format!(
+            "Detected {nested_total} nested block insert(s) reported separately under `blocks.nested` (`double_count_warning: true`); do not double-count them with parent blocks."
+        ));
+    }
+    if !parsed.xref_blocks.is_empty() {
+        let names: Vec<String> = parsed
+            .xref_blocks
+            .iter()
+            .map(|(n, p)| {
+                if p.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{n} ({p})")
+                }
+            })
+            .collect();
+        warnings.push(format!(
+            "External reference (XREF) block(s) detected and not expanded: {}",
+            names.join(", ")
+        ));
+    }
+    if parsed.underlay_count > 0 {
+        warnings.push(format!(
+            "Detected {} raster/underlay reference entity/entities (IMAGE/UNDERLAY) excluded from vector QTO.",
+            parsed.underlay_count
+        ));
+    }
+
+    QtoReport {
+        source_path,
+        format,
+        space: space.as_str(),
+        units: UnitsOut {
+            insunits: units.insunits,
+            unit_name: units.unit_name,
+            unit_override: units.unit_override,
+            scale_factor: units.scale_factor,
+            to_meters: units.to_meters,
+            requires_unit_confirmation: units.requires_unit_confirmation,
+        },
+        totals: TotalsOut {
+            entity_count,
+            line_count,
+            polyline_count,
+            closed_polyline_count,
+            open_polyline_count,
+            excluded_open_polylines_from_area: excluded_open,
+            circle_count,
+            arc_count,
+            insert_count,
+            text_count,
+            mtext_count,
+            dimension_count,
+            paper_space_skipped_count: parsed.paper_space_skipped_count,
+            length_raw: round6(total_length_raw),
+            area_raw: round6(total_area_raw),
+            length_m: linear_factor.map(|f| round6(total_length_raw * f)),
+            area_m2: area_factor.map(|f| round6(total_area_raw * f)),
+        },
+        by_layer,
+        blocks: BlocksOut { top_level, nested },
+        warnings,
+    }
+}
+
+// ============================================================================
+// ASCII DXF Parser (HEADER, BLOCKS, ENTITIES)
+// ============================================================================
+
+#[derive(Debug)]
+struct DxfPair {
+    code: i32,
+    value: String,
+}
+
+fn parse_dxf_pairs(text: &str) -> Vec<DxfPair> {
+    let mut pairs = Vec::new();
+    let mut lines = text.lines();
+    while let Some(code_line) = lines.next() {
+        let Some(val_line) = lines.next() else {
+            break;
+        };
+        let code_str = code_line.trim();
+        let Ok(code) = code_str.parse::<i32>() else {
+            continue;
+        };
+        let value = val_line.trim_end_matches('\r').trim().to_string();
+        pairs.push(DxfPair { code, value });
+    }
+    pairs
+}
+
+fn parse_f64_pair(s: &str) -> f64 {
+    s.trim().parse::<f64>().unwrap_or(0.0)
+}
+
+fn parse_i32_pair(s: &str) -> i32 {
+    s.trim().parse::<i32>().unwrap_or(0)
+}
+
+fn is_system_space_block(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "*MODEL_SPACE" || upper.starts_with("*PAPER_SPACE")
+}
+
+#[derive(Debug)]
+struct RawEntity {
+    kind: String,
+    pairs: Vec<DxfPair>,
+}
+
+fn parse_entity_common_layer_space(pairs: &[DxfPair]) -> (String, i32) {
+    let mut layer = "0".to_string();
+    let mut paper_flag = 0i32;
+    for p in pairs {
+        match p.code {
+            8 => layer = p.value.clone(),
+            67 => paper_flag = parse_i32_pair(&p.value),
+            _ => {}
+        }
+    }
+    (layer, paper_flag)
+}
+
+fn parse_insert_base(pairs: &[DxfPair]) -> RawInsert {
+    let mut name = String::new();
+    let mut layer = "0".to_string();
+    let mut paper_flag = 0i32;
+    let mut cols = 1u64;
+    let mut rows = 1u64;
+    for p in pairs {
+        match p.code {
+            2 => name = p.value.clone(),
+            8 => layer = p.value.clone(),
+            67 => paper_flag = parse_i32_pair(&p.value),
+            70 => {
+                let c = parse_i32_pair(&p.value);
+                if c > 0 {
+                    cols = c as u64;
+                }
+            }
+            71 => {
+                let r = parse_i32_pair(&p.value);
+                if r > 0 {
+                    rows = r as u64;
+                }
+            }
+            _ => {}
+        }
+    }
+    RawInsert {
+        name,
+        layer,
+        paper_flag,
+        cols,
+        rows,
+        attribs: BTreeMap::new(),
+    }
+}
+
+fn parse_attrib(pairs: &[DxfPair]) -> Option<(String, String)> {
+    let mut tag = String::new();
+    let mut val = String::new();
+    for p in pairs {
+        match p.code {
+            2 => tag = p.value.clone(),
+            1 => val = p.value.clone(),
+            _ => {}
+        }
+    }
+    if tag.trim().is_empty() {
+        None
+    } else {
+        Some((tag.trim().to_string(), val))
+    }
+}
+
+fn split_entities(pairs: &[DxfPair]) -> Vec<RawEntity> {
+    let mut out = Vec::new();
+    let mut cur_kind: Option<String> = None;
+    let mut cur_pairs: Vec<DxfPair> = Vec::new();
+
+    for p in pairs {
+        if p.code == 0 {
+            if let Some(kind) = cur_kind.take() {
+                out.push(RawEntity {
+                    kind,
+                    pairs: std::mem::take(&mut cur_pairs),
+                });
+            }
+            cur_kind = Some(p.value.to_ascii_uppercase());
+        } else if cur_kind.is_some() {
+            cur_pairs.push(DxfPair {
+                code: p.code,
+                value: p.value.clone(),
+            });
+        }
+    }
+    if let Some(kind) = cur_kind {
+        out.push(RawEntity {
+            kind,
+            pairs: cur_pairs,
+        });
+    }
+    out
+}
+
+fn parse_dxf_bytes(
+    bytes: &[u8],
+    space: SpaceMode,
+    layer_filter: &Option<HashSet<String>>,
+) -> std::result::Result<ParsedDrawing, String> {
+    if bytes.starts_with(b"AutoCAD Binary DXF") {
+        return Err(
+            "binary DXF is not supported by pure-Rust parser; export ASCII DXF or provide the `.dwg` file for `cadcraft-cli` conversion."
+                .to_string(),
+        );
+    }
+    let text = String::from_utf8_lossy(bytes);
+    parse_ascii_dxf(strip_bom(&text), space, layer_filter)
+}
+
+fn parse_ascii_dxf(
+    text: &str,
+    space: SpaceMode,
+    layer_filter: &Option<HashSet<String>>,
+) -> std::result::Result<ParsedDrawing, String> {
+    let pairs = parse_dxf_pairs(text);
+    if pairs.is_empty() {
+        return Err("empty or invalid ASCII DXF file (no group-code pairs found)".to_string());
+    }
+
+    let mut drawing = ParsedDrawing::default();
+    let mut i = 0usize;
+
+    while i < pairs.len() {
+        if pairs[i].code == 0 && pairs[i].value.eq_ignore_ascii_case("SECTION") {
+            let mut section_name = String::new();
+            let mut j = i + 1;
+            if j < pairs.len() && pairs[j].code == 2 {
+                section_name = pairs[j].value.to_ascii_uppercase();
+                j += 1;
+            }
+            let start = j;
+            while j < pairs.len()
+                && !(pairs[j].code == 0 && pairs[j].value.eq_ignore_ascii_case("ENDSEC"))
+            {
+                j += 1;
+            }
+            let body = &pairs[start..j];
+            match section_name.as_str() {
+                "HEADER" => parse_header_section(body, &mut drawing),
+                "BLOCKS" => parse_blocks_section(body, &mut drawing),
+                "ENTITIES" => parse_entities_section(body, space, layer_filter, &mut drawing),
+                _ => {}
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    Ok(drawing)
+}
+
+fn parse_header_section(pairs: &[DxfPair], drawing: &mut ParsedDrawing) {
+    let mut cur_var: Option<String> = None;
+    for p in pairs {
+        if p.code == 9 {
+            cur_var = Some(p.value.to_ascii_uppercase());
+        } else if cur_var.as_deref() == Some("$INSUNITS") && p.code == 70 {
+            drawing.insunits = parse_i32_pair(&p.value);
+        }
+    }
+}
+
+fn parse_blocks_section(pairs: &[DxfPair], drawing: &mut ParsedDrawing) {
+    let entities = split_entities(pairs);
+    let mut i = 0usize;
+    while i < entities.len() {
+        if entities[i].kind != "BLOCK" {
+            i += 1;
+            continue;
+        }
+        let mut block_name = String::new();
+        let mut block_flags = 0i32;
+        let mut xref_path = String::new();
+        for p in &entities[i].pairs {
+            match p.code {
+                2 if block_name.is_empty() => block_name = p.value.clone(),
+                3 if block_name.is_empty() => block_name = p.value.clone(),
+                70 => block_flags = parse_i32_pair(&p.value),
+                1 => xref_path = p.value.clone(),
+                _ => {}
+            }
+        }
+        let is_xref = (block_flags & 4) != 0 || (block_flags & 8) != 0 || !xref_path.is_empty();
+        if is_xref && !block_name.is_empty() {
+            drawing.xref_blocks.push((block_name.clone(), xref_path));
+        }
+
+        let mut nested_inserts = Vec::new();
+        i += 1;
+        while i < entities.len() && entities[i].kind != "ENDBLK" {
+            if entities[i].kind == "INSERT" {
+                let mut ins = parse_insert_base(&entities[i].pairs);
+                let mut j = i + 1;
+                while j < entities.len() {
+                    match entities[j].kind.as_str() {
+                        "ATTRIB" => {
+                            if let Some((tag, val)) = parse_attrib(&entities[j].pairs) {
+                                ins.attribs.insert(tag, val);
+                            }
+                            j += 1;
+                        }
+                        "SEQEND" => {
+                            j += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !ins.name.is_empty() {
+                    nested_inserts.push(ins);
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        if !block_name.is_empty()
+            && !is_system_space_block(&block_name)
+            && !nested_inserts.is_empty()
+        {
+            drawing
+                .block_defs
+                .insert(block_name.to_ascii_uppercase(), nested_inserts);
+        }
+        if i < entities.len() && entities[i].kind == "ENDBLK" {
+            i += 1;
+        }
+    }
+}
+
+fn parse_entities_section(
+    pairs: &[DxfPair],
+    space: SpaceMode,
+    layer_filter: &Option<HashSet<String>>,
+    drawing: &mut ParsedDrawing,
+) {
+    let entities = split_entities(pairs);
+    let mut i = 0usize;
+
+    while i < entities.len() {
+        let ent = &entities[i];
+        match ent.kind.as_str() {
+            "LINE" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if layer_allowed(layer_filter.as_ref(), &layer) {
+                    let (mut x1, mut y1, mut z1) = (0.0, 0.0, 0.0);
+                    let (mut x2, mut y2, mut z2) = (0.0, 0.0, 0.0);
+                    for p in &ent.pairs {
+                        match p.code {
+                            10 => x1 = parse_f64_pair(&p.value),
+                            20 => y1 = parse_f64_pair(&p.value),
+                            30 => z1 = parse_f64_pair(&p.value),
+                            11 => x2 = parse_f64_pair(&p.value),
+                            21 => y2 = parse_f64_pair(&p.value),
+                            31 => z2 = parse_f64_pair(&p.value),
+                            _ => {}
+                        }
+                    }
+                    let dx = x2 - x1;
+                    let dy = y2 - y1;
+                    let dz = z2 - z1;
+                    drawing.record_line(&layer, (dx * dx + dy * dy + dz * dz).sqrt());
+                }
+                i += 1;
+            }
+            "LWPOLYLINE" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if layer_allowed(layer_filter.as_ref(), &layer) {
+                    let mut flags = 0i32;
+                    let mut verts: Vec<Vertex2D> = Vec::new();
+                    for p in &ent.pairs {
+                        match p.code {
+                            70 => flags = parse_i32_pair(&p.value),
+                            10 => verts.push(Vertex2D {
+                                x: parse_f64_pair(&p.value),
+                                y: 0.0,
+                                bulge: 0.0,
+                            }),
+                            20 => {
+                                if let Some(v) = verts.last_mut() {
+                                    v.y = parse_f64_pair(&p.value);
+                                }
+                            }
+                            42 => {
+                                if let Some(v) = verts.last_mut() {
+                                    v.bulge = parse_f64_pair(&p.value);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let closed = (flags & 1) != 0;
+                    drawing.record_polyline(&layer, &verts, closed);
+                }
+                i += 1;
+            }
+            "POLYLINE" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                let mut flags = 0i32;
+                for p in &ent.pairs {
+                    if p.code == 70 {
+                        flags = parse_i32_pair(&p.value);
+                    }
+                }
+                let closed = (flags & 1) != 0;
+                let is_polyface = (flags & 64) != 0;
+                let mut verts: Vec<Vertex2D> = Vec::new();
+                let mut j = i + 1;
+                while j < entities.len() {
+                    match entities[j].kind.as_str() {
+                        "VERTEX" => {
+                            let mut x = 0.0;
+                            let mut y = 0.0;
+                            let mut bulge = 0.0;
+                            let mut v_flags = 0i32;
+                            for p in &entities[j].pairs {
+                                match p.code {
+                                    10 => x = parse_f64_pair(&p.value),
+                                    20 => y = parse_f64_pair(&p.value),
+                                    42 => bulge = parse_f64_pair(&p.value),
+                                    70 => v_flags = parse_i32_pair(&p.value),
+                                    _ => {}
+                                }
+                            }
+                            let skip_spline_ctrl = (v_flags & 16) != 0;
+                            let skip_face_record = is_polyface && (v_flags & 128) != 0 && (v_flags & 64) == 0;
+                            if !skip_spline_ctrl && !skip_face_record {
+                                verts.push(Vertex2D { x, y, bulge });
+                            }
+                            j += 1;
+                        }
+                        "SEQEND" => {
+                            j += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                } else if layer_allowed(layer_filter.as_ref(), &layer) && !verts.is_empty() {
+                    drawing.record_polyline(&layer, &verts, closed);
+                }
+                i = j;
+            }
+            "CIRCLE" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if layer_allowed(layer_filter.as_ref(), &layer) {
+                    let mut radius = 0.0;
+                    for p in &ent.pairs {
+                        if p.code == 40 {
+                            radius = parse_f64_pair(&p.value);
+                        }
+                    }
+                    drawing.record_circle(&layer, radius);
+                }
+                i += 1;
+            }
+            "ARC" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if layer_allowed(layer_filter.as_ref(), &layer) {
+                    let mut radius = 0.0;
+                    let mut start_deg = 0.0;
+                    let mut end_deg = 0.0;
+                    for p in &ent.pairs {
+                        match p.code {
+                            40 => radius = parse_f64_pair(&p.value),
+                            50 => start_deg = parse_f64_pair(&p.value),
+                            51 => end_deg = parse_f64_pair(&p.value),
+                            _ => {}
+                        }
+                    }
+                    drawing.record_arc(&layer, arc_length_deg(radius, start_deg, end_deg));
+                }
+                i += 1;
+            }
+            "INSERT" => {
+                let mut ins = parse_insert_base(&ent.pairs);
+                let mut j = i + 1;
+                while j < entities.len() {
+                    match entities[j].kind.as_str() {
+                        "ATTRIB" => {
+                            if let Some((tag, val)) = parse_attrib(&entities[j].pairs) {
+                                ins.attribs.insert(tag, val);
+                            }
+                            j += 1;
+                        }
+                        "SEQEND" => {
+                            j += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !space.allows_paper_flag(ins.paper_flag) {
+                    if ins.paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                } else if layer_allowed(layer_filter.as_ref(), &ins.layer) && !ins.name.is_empty()
+                {
+                    drawing.record_insert(ins);
+                }
+                i = j;
+            }
+            "TEXT" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                } else if layer_allowed(layer_filter.as_ref(), &layer) {
+                    drawing.record_text(&layer);
+                }
+                i += 1;
+            }
+            "MTEXT" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                } else if layer_allowed(layer_filter.as_ref(), &layer) {
+                    drawing.record_mtext(&layer);
+                }
+                i += 1;
+            }
+            "DIMENSION" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                } else if layer_allowed(layer_filter.as_ref(), &layer) {
+                    drawing.record_dimension(&layer);
+                }
+                i += 1;
+            }
+            "IMAGE" | "PDFUNDERLAY" | "DWFUNDERLAY" | "DGNUNDERLAY" => {
+                let (_, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if space.allows_paper_flag(paper_flag) {
+                    drawing.underlay_count += 1;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// CADCraft `query_entities` JSON Parser (Arc angles in RADIANS!)
+// ============================================================================
+
+fn point_xyz(v: &Value) -> Option<(f64, f64, f64)> {
+    let x = v.get("x")?.as_f64()?;
+    let y = v.get("y")?.as_f64()?;
+    let z = v.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+    Some((x, y, z))
+}
+
+fn parse_query_entities_json(
+    root: &Value,
+    space: SpaceMode,
+    layer_filter: &Option<HashSet<String>>,
+) -> std::result::Result<ParsedDrawing, String> {
+    let entities = root
+        .get("entities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "JSON input must contain an `entities` array".to_string())?;
+
+    let mut drawing = ParsedDrawing::default();
+    if let Some(ins) = root.get("insunits").and_then(Value::as_i64) {
+        drawing.insunits = ins as i32;
+    }
+
+    for ent in entities {
+        let layer = ent
+            .get("layer")
+            .and_then(Value::as_str)
+            .unwrap_or("0")
+            .to_string();
+        let paper_flag = ent
+            .get("space")
+            .and_then(Value::as_str)
+            .map(|s| i32::from(s.eq_ignore_ascii_case("paper")))
+            .or_else(|| ent.get("paper_space").and_then(Value::as_bool).map(i32::from))
+            .unwrap_or(0);
+        if !space.allows_paper_flag(paper_flag) {
+            if paper_flag == 1 {
+                drawing.paper_space_skipped_count += 1;
+            }
+            continue;
+        }
+        if !layer_allowed(layer_filter.as_ref(), &layer) {
+            continue;
+        }
+
+        let ent_type = ent
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let geom = ent.get("geometry").unwrap_or(ent);
+        let geom_type = geom
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if ent_type == "line" || geom_type == "line" {
+            let p1 = geom
+                .get("a")
+                .or_else(|| geom.get("start"))
+                .and_then(point_xyz);
+            let p2 = geom
+                .get("b")
+                .or_else(|| geom.get("end"))
+                .and_then(point_xyz);
+            if let (Some((x1, y1, z1)), Some((x2, y2, z2))) = (p1, p2) {
+                let dx = x2 - x1;
+                let dy = y2 - y1;
+                let dz = z2 - z1;
+                drawing.record_line(&layer, (dx * dx + dy * dy + dz * dz).sqrt());
+            }
+        } else if matches!(
+            ent_type.as_str(),
+            "polyline" | "lwpolyline" | "lw_polyline"
+        ) || matches!(
+            geom_type.as_str(),
+            "polyline" | "lwpolyline" | "lw_polyline"
+        ) {
+            let closed = geom.get("closed").and_then(Value::as_bool).unwrap_or(false);
+            let mut verts = Vec::new();
+            if let Some(arr) = geom.get("vertices").and_then(Value::as_array) {
+                for v in arr {
+                    let pt = v.get("p").unwrap_or(v);
+                    if let (Some(x), Some(y)) = (
+                        pt.get("x").and_then(Value::as_f64),
+                        pt.get("y").and_then(Value::as_f64),
+                    ) {
+                        let bulge = v.get("bulge").and_then(Value::as_f64).unwrap_or(0.0);
+                        verts.push(Vertex2D { x, y, bulge });
+                    }
+                }
+            }
+            drawing.record_polyline(&layer, &verts, closed);
+        } else if ent_type == "circle" || geom_type == "circle" {
+            if let Some(r) = geom.get("radius").and_then(Value::as_f64) {
+                drawing.record_circle(&layer, r);
+            }
+        } else if ent_type == "arc" || geom_type == "arc" {
+            if let (Some(r), Some(start_rad), Some(end_rad)) = (
+                geom.get("radius").and_then(Value::as_f64),
+                geom.get("start")
+                    .or_else(|| geom.get("start_angle"))
+                    .and_then(Value::as_f64),
+                geom.get("end")
+                    .or_else(|| geom.get("end_angle"))
+                    .and_then(Value::as_f64),
+            ) {
+                // CADCraft query_entities JSON stores arc angles in RADIANS.
+                drawing.record_arc(&layer, arc_length_rad(r, start_rad, end_rad));
+            }
+        } else if matches!(ent_type.as_str(), "block reference" | "insert")
+            || geom_type == "insert"
+        {
+            let name = geom
+                .get("block")
+                .or_else(|| geom.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let cols = geom.get("cols").and_then(Value::as_u64).unwrap_or(1).max(1);
+            let rows = geom.get("rows").and_then(Value::as_u64).unwrap_or(1).max(1);
+            let mut attribs = BTreeMap::new();
+            if let Some(arr) = geom.get("attribs").and_then(Value::as_array) {
+                for a in arr {
+                    let tag = a
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if tag.is_empty() {
+                        continue;
+                    }
+                    let val = a
+                        .get("text")
+                        .and_then(|t| t.get("value"))
+                        .or_else(|| a.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    attribs.insert(tag.to_string(), val);
+                }
+            }
+            drawing.record_insert(RawInsert {
+                name,
+                layer,
+                paper_flag,
+                cols,
+                rows,
+                attribs,
+            });
+        } else if ent_type == "text" || geom_type == "text" {
+            drawing.record_text(&layer);
+        } else if ent_type == "mtext" || geom_type == "mtext" {
+            drawing.record_mtext(&layer);
+        } else if ent_type == "dimension" || geom_type == "dimension" {
+            drawing.record_dimension(&layer);
+        }
+    }
+
+    Ok(drawing)
+}
+
+// ============================================================================
+// `.dwg` Conversion via `cadcraft-cli convert` (30s timeout + temp cleanup)
+// ============================================================================
+
+struct TempDirCleanupGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn version_dir_sort_key(dir_name: &str) -> (Vec<u64>, String) {
+    let nums: Vec<u64> = dir_name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    (nums, dir_name.to_string())
+}
+
+fn find_cadcraft_in_apps_dir(apps_cad_dir: &Path, exe_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(apps_cad_dir).ok()?;
+    let mut candidates: Vec<((Vec<u64>, String), PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path().join(exe_name);
+            if p.is_file() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((version_dir_sort_key(&name), p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Also check binary directly inside apps/cad/
+    let direct = apps_cad_dir.join(exe_name);
+    if direct.is_file() {
+        return candidates
+            .into_iter()
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, p)| p)
+            .or(Some(direct));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.pop().map(|(_, p)| p)
+}
+
+fn locate_cadcraft_cli(
+    workspace: Option<&Path>,
+    explicit_arg: Option<&str>,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(raw) = explicit_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "configured `cadcraft-cli` binary not found: `{}`",
+            p.display()
+        ));
+    }
+
+    let exe_name = if cfg!(windows) {
+        "cadcraft-cli.exe"
+    } else {
+        "cadcraft-cli"
+    };
+
+    if let Some(ws) = workspace {
+        for rel in ["../../apps/cad", "../apps/cad"] {
+            if let Some(found) = find_cadcraft_in_apps_dir(&ws.join(rel), exe_name) {
+                return Ok(found);
+            }
+        }
+    }
+
+    crate::doc_tools::resolve_craft_cli_binary(
+        None,
+        "EAA_CAD_CLI",
+        "cad",
+        "cadcraft-cli",
+        "CADCraft",
+    )
+}
+
+fn convert_dwg_and_parse(
+    workspace: Option<&Path>,
+    dwg_path: &Path,
+    args: &Value,
+    space: SpaceMode,
+    layer_filter: &Option<HashSet<String>>,
+) -> std::result::Result<ParsedDrawing, String> {
+    let cad_cli = locate_cadcraft_cli(
+        workspace,
+        args.get("cad_cli_path").and_then(Value::as_str),
+    )?;
+
+    let temp_dir = std::env::temp_dir().join(format!("eaa_dxf_qto_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("failed to create temp dir for DWG conversion: {e}"))?;
+    let _cleanup = TempDirCleanupGuard {
+        path: temp_dir.clone(),
+    };
+    let converted_dxf = temp_dir.join("converted.dxf");
+
+    let cli_args = vec![
+        "convert".to_string(),
+        dwg_path.to_string_lossy().into_owned(),
+        converted_dxf.to_string_lossy().into_owned(),
+    ];
+    let (code, _stdout, stderr) = crate::doc_tools::run_craft_cli_bounded(
+        &cad_cli,
+        &cli_args,
+        DWG_CONVERT_TIMEOUT_SECS,
+        "cadcraft-cli convert",
+    )?;
+    if code != 0 {
+        return Err(format!(
+            "`cadcraft-cli convert` failed (exit {code}) for `{}`: {}",
+            dwg_path.display(),
+            stderr.trim()
+        ));
+    }
+    if !converted_dxf.is_file() {
+        return Err(format!(
+            "`cadcraft-cli convert` completed without writing `{}`",
+            converted_dxf.display()
+        ));
+    }
+
+    let bytes = std::fs::read(&converted_dxf)
+        .map_err(|e| format!("failed to read converted DXF `{}`: {e}", converted_dxf.display()))?;
+    parse_dxf_bytes(&bytes, space, layer_filter)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{label}: expected {expected}, got {actual} (diff {})",
+            (actual - expected).abs()
+        );
+    }
+
+    fn dxf_wrap(insunits: i32, blocks: &str, entities: &str) -> String {
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{insunits}\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n\
+             0\nEOF\n"
+        )
+    }
+
+    fn run_dxf(dxf: &str, extra: Value) -> Value {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("test.dxf");
+        std::fs::write(&p, dxf).unwrap();
+        let mut args = extra;
+        args["path"] = json!(p.to_string_lossy());
+        let out = execute_dxf_qto_tool(Some(tmp.path()), &args).unwrap();
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[test]
+    fn exact_rect_lshape_and_circle_metrics() {
+        let entities = "\
+0\nLWPOLYLINE\n8\nA-AREA\n90\n4\n70\n1\n\
+10\n0\n20\n0\n10\n6000\n20\n0\n10\n6000\n20\n4000\n10\n0\n20\n4000\n\
+0\nLWPOLYLINE\n8\nA-LSHAPE\n90\n6\n70\n1\n\
+10\n6000\n20\n0\n10\n10000\n20\n0\n10\n10000\n20\n6000\n\
+10\n4000\n20\n6000\n10\n4000\n20\n4000\n10\n6000\n20\n4000\n\
+0\nCIRCLE\n8\nM-EQUIP\n10\n1500\n20\n3000\n30\n0\n40\n400\n";
+        let res = run_dxf(&dxf_wrap(4, "", entities), json!({}));
+
+        assert_close(res["by_layer"]["A-AREA"]["area_m2"].as_f64().unwrap(), 24.0, 1e-6, "rect area");
+        assert_close(res["by_layer"]["A-AREA"]["length_m"].as_f64().unwrap(), 20.0, 1e-6, "rect perim");
+        assert_close(res["by_layer"]["A-LSHAPE"]["area_m2"].as_f64().unwrap(), 28.0, 1e-6, "lshape area");
+        assert_close(res["by_layer"]["A-LSHAPE"]["length_m"].as_f64().unwrap(), 24.0, 1e-6, "lshape perim");
+        assert_close(res["by_layer"]["M-EQUIP"]["area_m2"].as_f64().unwrap(), 0.502655, 1e-6, "circle area");
+        assert_close(res["by_layer"]["M-EQUIP"]["length_raw"].as_f64().unwrap(), 2513.274123, 1e-6, "circle circumf mm");
+    }
+
+    #[test]
+    fn exact_bulge_open_polyline_arc_deg_and_total_pipe() {
+        // tan(pi/8) = 90 deg bulge
+        let bulge = (PI / 8.0).tan();
+        let entities = format!(
+            "0\nLINE\n8\nM-PIPE-CW\n10\n500\n20\n1000\n11\n4000\n21\n1000\n\
+             0\nLINE\n8\nM-PIPE-CW\n10\n4000\n20\n1000\n11\n4000\n21\n3500\n\
+             0\nLWPOLYLINE\n8\nM-PIPE-CW\n90\n4\n70\n0\n\
+             10\n1000\n20\n2000\n\
+             10\n4000\n20\n2000\n42\n{bulge}\n\
+             10\n4500\n20\n2500\n\
+             10\n4500\n20\n4500\n\
+             0\nARC\n8\nM-PIPE-CW\n10\n7000\n20\n1500\n40\n1000\n50\n0\n51\n90\n"
+        );
+        let res = run_dxf(&dxf_wrap(4, "", &entities), json!({}));
+
+        assert_eq!(res["totals"]["excluded_open_polylines_from_area"], 1);
+        assert_close(res["totals"]["area_raw"].as_f64().unwrap(), 0.0, 1e-6, "open poly zero area");
+        assert_close(res["totals"]["length_m"].as_f64().unwrap(), 13.356194, 1e-6, "total pipe m");
+        assert!(res["warnings"].to_string().contains("open polyline"));
+
+        // Isolate bulge polyline alone (5785.398163 mm)
+        let poly_only = format!(
+            "0\nLWPOLYLINE\n8\nM-PIPE-CW\n90\n4\n70\n0\n\
+             10\n1000\n20\n2000\n\
+             10\n4000\n20\n2000\n42\n{bulge}\n\
+             10\n4500\n20\n2500\n\
+             10\n4500\n20\n4500\n"
+        );
+        let res_poly = run_dxf(&dxf_wrap(4, "", &poly_only), json!({}));
+        assert_close(res_poly["totals"]["length_raw"].as_f64().unwrap(), 5785.398163, 1e-6, "bulge poly mm");
+        assert_close(res_poly["totals"]["area_raw"].as_f64().unwrap(), 0.0, 1e-6, "open bulge zero area");
+
+        // Isolate 90° arc R=1000 in DXF degrees (1570.796327 mm)
+        let arc_only = "0\nARC\n8\nA\n10\n0\n20\n0\n40\n1000\n50\n0\n51\n90\n";
+        let res_arc = run_dxf(&dxf_wrap(4, "", arc_only), json!({}));
+        assert_close(res_arc["totals"]["length_raw"].as_f64().unwrap(), 1570.796327, 1e-6, "arc 90 deg mm");
+
+        // Same 90° arc via inline query_entities JSON (start/end in RADIANS!)
+        let out_json = execute_dxf_qto_tool(
+            None,
+            &json!({
+                "insunits": 4,
+                "entities": [
+                    {
+                        "type": "Arc",
+                        "layer": "A",
+                        "geometry": {
+                            "type": "arc",
+                            "center": { "x": 0.0, "y": 0.0, "z": 0.0 },
+                            "radius": 1000.0,
+                            "start": 0.0,
+                            "end": PI / 2.0
+                        }
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        let res_json: Value = serde_json::from_str(&out_json).unwrap();
+        assert_close(res_json["totals"]["length_raw"].as_f64().unwrap(), 1570.796327, 1e-6, "arc 90 rad mm");
+    }
+
+    #[test]
+    fn closed_bulged_polyline_area_exact_and_winding_invariant() {
+        // Closed semicircle-capped stadium / circle made of two b=1.0 semicircles, R=1000
+        let circle_ccw = "0\nLWPOLYLINE\n8\nS\n90\n2\n70\n1\n\
+                          10\n0\n20\n0\n42\n1.0\n\
+                          10\n2000\n20\n0\n42\n1.0\n";
+        let res = run_dxf(&dxf_wrap(4, "", circle_ccw), json!({}));
+        assert_close(res["totals"]["length_raw"].as_f64().unwrap(), TAU * 1000.0, 1e-4, "2-bulge perim");
+        assert_close(res["totals"]["area_m2"].as_f64().unwrap(), PI, 1e-6, "2-bulge area m2");
+
+        // Closed classic POLYLINE + VERTEX + SEQEND
+        let classic = "0\nPOLYLINE\n8\nP\n70\n1\n\
+                       0\nVERTEX\n8\nP\n10\n0\n20\n0\n\
+                       0\nVERTEX\n8\nP\n10\n6000\n20\n0\n\
+                       0\nVERTEX\n8\nP\n10\n6000\n20\n4000\n\
+                       0\nVERTEX\n8\nP\n10\n0\n20\n4000\n\
+                       0\nSEQEND\n8\nP\n";
+        let res_p = run_dxf(&dxf_wrap(4, "", classic), json!({}));
+        assert_close(res_p["totals"]["area_m2"].as_f64().unwrap(), 24.0, 1e-6, "classic poly area");
+        assert_close(res_p["totals"]["length_m"].as_f64().unwrap(), 20.0, 1e-6, "classic poly perim");
+    }
+
+    #[test]
+    fn nested_blocks_paper_space_insunits0_scale_factor_and_xref_warnings() {
+        let blocks = "\
+0\nBLOCK\n2\nSKID_PUMP\n70\n0\n\
+0\nINSERT\n8\nM-EQUIP\n66\n1\n2\nVALVE_GATE\n\
+0\nATTRIB\n1\nDN100\n2\nSIZE\n\
+0\nATTRIB\n1\nPN16\n2\nSPEC\n\
+0\nSEQEND\n\
+0\nINSERT\n8\nM-EQUIP\n66\n1\n2\nVALVE_GATE\n\
+0\nATTRIB\n1\nDN100\n2\nSIZE\n\
+0\nATTRIB\n1\nPN16\n2\nSPEC\n\
+0\nSEQEND\n\
+0\nENDBLK\n\
+0\nBLOCK\n2\nARCH_BG\n70\n4\n1\n./xref/arch.dwg\n\
+0\nENDBLK\n";
+        let entities = "\
+0\nINSERT\n8\nM-EQUIP\n2\nSKID_PUMP\n\
+0\nINSERT\n8\nM-EQUIP\n66\n1\n2\nVALVE_GATE\n\
+0\nATTRIB\n1\nDN100\n2\nSIZE\n\
+0\nATTRIB\n1\nPN16\n2\nSPEC\n\
+0\nSEQEND\n\
+0\nLINE\n8\nM-PIPE\n10\n0\n20\n0\n11\n1000\n21\n0\n\
+0\nLINE\n8\nPS-TITLE\n67\n1\n10\n0\n20\n0\n11\n5000\n21\n0\n";
+
+        let res_model = run_dxf(&dxf_wrap(4, blocks, entities), json!({}));
+        assert_close(res_model["totals"]["length_m"].as_f64().unwrap(), 1.0, 1e-6, "paper excluded");
+        assert_eq!(res_model["totals"]["paper_space_skipped_count"], 1);
+        assert_eq!(res_model["blocks"]["top_level"].as_array().unwrap().len(), 2);
+        let nested = res_model["blocks"]["nested"].as_array().unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["parent_block"], "SKID_PUMP");
+        assert_eq!(nested[0]["name"], "VALVE_GATE");
+        assert_eq!(nested[0]["attribute_signature"], "SIZE=DN100;SPEC=PN16");
+        assert_eq!(nested[0]["count"], 2);
+        assert_eq!(nested[0]["double_count_warning"], true);
+        assert!(res_model["warnings"].to_string().contains("XREF"));
+
+        // space = "all" includes Paper Space line
+        let res_all = run_dxf(&dxf_wrap(4, blocks, entities), json!({ "space": "all" }));
+        assert_close(res_all["totals"]["length_m"].as_f64().unwrap(), 6.0, 1e-6, "all spaces");
+
+        // scale_factor = 2.0 multiplies linear by 2 and area by 4
+        let rect = "0\nLWPOLYLINE\n8\nA\n90\n4\n70\n1\n10\n0\n20\n0\n10\n6000\n20\n0\n10\n6000\n20\n4000\n10\n0\n20\n4000\n";
+        let res_scaled = run_dxf(&dxf_wrap(4, "", rect), json!({ "scale_factor": 2.0 }));
+        assert_close(res_scaled["totals"]["length_m"].as_f64().unwrap(), 40.0, 1e-6, "scaled perim");
+        assert_close(res_scaled["totals"]["area_m2"].as_f64().unwrap(), 96.0, 1e-6, "scaled area");
+
+        // INSUNITS=0 without unit_override sets requires_unit_confirmation + warning
+        let res_u0 = run_dxf(&dxf_wrap(0, "", rect), json!({}));
+        assert_eq!(res_u0["units"]["requires_unit_confirmation"], true);
+        assert!(res_u0["totals"]["area_m2"].is_null());
+        assert!(res_u0["warnings"].to_string().contains("unitless"));
+
+        // INSUNITS=0 WITH unit_override="mm" resolves cleanly
+        let res_ov = run_dxf(&dxf_wrap(0, "", rect), json!({ "unit_override": "mm" }));
+        assert_eq!(res_ov["units"]["requires_unit_confirmation"], false);
+        assert_close(res_ov["totals"]["area_m2"].as_f64().unwrap(), 24.0, 1e-6, "override mm");
+    }
+
+    #[test]
+    fn dwg_missing_cli_returns_clear_error() {
+        let tmp = TempDir::new().unwrap();
+        let dwg = tmp.path().join("plan.dwg");
+        std::fs::write(&dwg, b"AC1032FAKE").unwrap();
+        let err = execute_dxf_qto_tool(
+            Some(tmp.path()),
+            &json!({
+                "path": "plan.dwg",
+                "cad_cli_path": tmp.path().join("no-such-cadcraft-cli.exe").to_string_lossy()
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("not found"), "expected clear missing-CLI error, got: {err}");
+    }
+
+    #[test]
+    fn live_mep_floorplan_dxf_if_present() {
+        let path = Path::new(
+            r"C:\Users\cuong\.gemini\antigravity\brain\ba2ede87-587e-4c90-b209-364a98164b8f\scratch\cad_work\mep_floorplan.dxf",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let raw = execute_dxf_qto_tool(None, &json!({ "path": path.to_string_lossy() })).unwrap();
+        assert!(
+            raw.len() < 4096,
+            "expected compact JSON (<4 KB), got {} bytes: {raw}",
+            raw.len()
+        );
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(res["format"], "dxf");
+        assert_eq!(res["units"]["insunits"], 4);
+        assert_eq!(res["units"]["requires_unit_confirmation"], false);
+
+        assert_close(
+            res["by_layer"]["A-AREA"]["area_m2"].as_f64().unwrap(),
+            52.0,
+            1e-6,
+            "live A-AREA total m2",
+        );
+        assert_close(
+            res["by_layer"]["M-PIPE-CW"]["length_m"].as_f64().unwrap(),
+            13.356194,
+            1e-6,
+            "live M-PIPE-CW total m",
+        );
+        assert_close(
+            res["by_layer"]["M-PIPE-CW"]["area_m2"].as_f64().unwrap(),
+            0.0,
+            1e-6,
+            "live M-PIPE-CW zero area",
+        );
+        assert_eq!(
+            res["by_layer"]["M-PIPE-CW"]["excluded_open_polylines_from_area"],
+            1
+        );
+
+        let top = res["blocks"]["top_level"].as_array().unwrap();
+        let find_top = |name: &str, sig: &str| {
+            top.iter()
+                .find(|b| b["name"] == name && b["attribute_signature"] == sig)
+                .and_then(|b| b["count"].as_u64())
+        };
+        assert_eq!(find_top("DOOR_900", ""), Some(2));
+        assert_eq!(find_top("LED_PANEL_600", ""), Some(6));
+        assert_eq!(find_top("SKID_PUMP", ""), Some(1));
+        assert_eq!(find_top("VALVE_GATE", "SIZE=DN100;SPEC=PN16"), Some(3));
+        assert_eq!(find_top("VALVE_GATE", "SIZE=DN65;SPEC=PN25"), Some(1));
+
+        let nested = res["blocks"]["nested"].as_array().unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["parent_block"], "SKID_PUMP");
+        assert_eq!(nested[0]["name"], "VALVE_GATE");
+        assert_eq!(nested[0]["attribute_signature"], "SIZE=DN100;SPEC=PN16");
+        assert_eq!(nested[0]["count"], 2);
+        assert_eq!(nested[0]["double_count_warning"], true);
+    }
+}

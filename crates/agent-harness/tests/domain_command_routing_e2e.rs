@@ -59,9 +59,9 @@ fn resolve_mock_craft_bin() -> PathBuf {
 }
 
 #[test]
-fn bundled_188_tools_and_5802_subtools_100pct_domain_and_subdomain_coverage() {
+fn bundled_189_tools_and_5802_subtools_100pct_domain_and_subdomain_coverage() {
     let tier1 = bundled_craft_tools().expect("bundled_craft_tools");
-    assert_eq!(tier1.len(), 188);
+    assert_eq!(tier1.len(), 189);
     let mut tier1_servers = HashSet::new();
     for (server_id, _info) in &tier1 {
         let dom = AppDomain::from_server_id(server_id);

@@ -58,7 +58,7 @@
 
 | App (`server_id`) | Domain | Đường dẫn chuẩn (Active) | Phiên bản (`--version`) | Kích thước (bytes) | Mtime | Bản khác / Ghi chú |
 |---|---|---|---|---:|---|---|
-| **CADCraft** (`cad`) | `cad` | `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\cad\0.21.0\cadcraft-cli.exe` | `cadcraft-cli 0.21.0 (8c0f7658...)` | `77,749,616` | `2026-12-10 08:52:17` | Trùng bản `C:\Program Files\ArtCraft\CADCraft\cadcraft-cli.exe` |
+| **CADCraft** (`cad`) | `cad` | `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\cad\0.22.1\cadcraft-cli.exe` | `cadcraft-cli 0.22.1 (298515c6...)` | `81,547,112` | `2026-12-17 21:01:50` | Đi kèm `cadcraft.exe` (`140,086,128` B) + `portable.txt` (`cadcraft-cli` bỏ qua `portable.txt`, dùng `--config-dir`) |
 | **FigCraft** (`fig`) | `fig` | `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\fig\0.20.0\figcraft-cli.exe` | `figcraft-cli 0.20.0` | `119,034,224` | `2026-12-10 08:55:49` | Trùng bản `C:\Program Files\ArtCraft\FigCraft\figcraft-cli.exe` |
 | **MailCraft** (`mail`) | `mail` | `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\mail\0.18.0\mailcraft-cli.exe` | `mailcraft-cli 0.18.0` | `55,424,888` | `2026-12-14 18:18:43` | `C:\Program Files\MailCraft\mailcraft-cli.exe` là `0.16.0` (`44,769,792` B) — **cũ hơn** |
 | **NoteCraft** (`note`) | `note` | `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\note\0.0.34\notecraft-cli.exe` | `notecraft-cli 0.0.34` | `11,590,480` | `2026-12-14 18:18:53` | Không có trong Program Files; đi kèm `voice\whisper-cli.exe` |
@@ -176,28 +176,29 @@
 | `batch` | `<files or dirs...>`, `--steps convert,ocr,optimize`, `--out-dir DIR` | `[--recursive]`, `[--root DIR]`, `[--stop-on-error]`, `[--ppi 150]`, `[--quality 60]`, `[--dpi 300]`, `[--language en]`, `[--ocr-all-pages]`, `[--log FILE]`, `[--dry-run]` | Xử lý pipeline hàng loạt trên thư mục |
 | `tools` | — | — | **224** automation tools + **JSON Schema đầy đủ** (`341,011` B: `command, description, input_schema, name, read_only`) |
 | `run` | `<tool> [key=value ...]` hoặc `--script steps.json` | `[--root DIR]`, `[--out image.png]`, `[--report]` | Batch qua file JSON array `[{"tool":"doc_open","args":{...}}, ...]`; `--report` in 1 JSON tổng hợp. **KHÔNG hỗ trợ `--script -`**. |
-| `mcp` | — | `[--root DIR]`, `[--compact]`, `[--automation-read-root DIR]`, `[--automation-write-root DIR]`, `[--headless]`, `[--when-closed launch\|headless\|error]` | MCP stdio (**17** tools với `--compact`, **224** tools khi không `--compact`) |
+| `mcp` | — | `[--root DIR]`, `[--compact]`, `[--automation-read-root DIR]`, `[--automation-write-root DIR]`, `[--headless]`, `[--when-closed launch\|headless\|error]` | MCP stdio (**17** tools với `--compact`, **224** tools khi không `--compact`). **Lưu ý OCR (`ocr_status`)**: engine `ocrs` tích hợp **chỉ hỗ trợ tiếng Anh (`en`)**; máy chưa cài Tesseract `vie` nên bản vẽ scan tiếng Việt phải kết xuất `page_render` + Vision LLM + HITL (không dùng `ocrs` EN-only cho BOQ). |
 | `ui` | `--control PORT`, `(--control-token-file FILE \| --control-token TOKEN)`, `<method>` | `[key=value ...]`, `[--out shot.png]` | Điều khiển GUI PdfCraft |
 
 - **Kiểm chứng thực nghiệm stdin**: `pdfcraft-cli run --script - --report` → **`exit 1`**, stderr: `pdfcraft-cli: -: The system cannot find the file specified. (os error 2)`.
 
 ---
 
-### 4.5. CADCraft — `cadcraft-cli.exe` (`0.21.0`)
+### 4.5. CADCraft — `cadcraft-cli.exe` (`0.22.1`)
 
 - **Domain đề xuất**: `cad.drawing`
-- **Parser**: `clap` chuẩn (`-h`/`--help`, subcommand help đầy đủ). Biến môi trường: `CADCRAFT_CONFIG_DIR`, `CADCRAFT_FONTALT`, `CADCRAFT_FONTFALLBACK`.
-- **Subcommands & Tham số**:
+- **Parser**: `clap` chuẩn (`-h`/`--help`, subcommand help đầy đủ). Biến môi trường: `CADCRAFT_CONFIG_DIR`, `CADCRAFT_FONTALT`, `CADCRAFT_FONTFALLBACK`. **8 subcommands**: `info`, `convert`, `run`, `commands`, `mcp`, `perf`, `sample`, `roundtrip`.
+- **Lưu ý PDF / Font / Đơn vị**: Đọc vector PDF trang 1 (`info`/`convert`/`run`; `execute pdfimport` hỗ trợ `page`). Không đọc SHX font (dùng TTF hệ thống qua `--fontalt` / `--fontfallback`). Mặc định `new_drawing`/`run` dùng hệ **imperial** nếu không truyền `metric: true`/`--metric` (`INSUNITS=4` mm).
 
 | Subcommand | Tham số bắt buộc | Tham số tùy chọn & Kiểu | Output / Ghi chú |
 |---|---|---|---|
-| `info` | `<FILE>` (`dxf, dwg, svg, svgz`, hoặc trang 1 PDF vector) | `[--compact]` | JSON tóm tắt bản vẽ (1 dòng với `--compact`) |
+| `info` | `<FILE>` (`dxf, dwg, svg, svgz`, hoặc trang 1 PDF vector) | `[--compact]` | JSON tóm tắt bản vẽ (1 dòng với `--compact`); báo `skipped`/`readNotes` |
 | `convert` | `<IN>`, `<OUT>` (`dxf, dwg, dwt, svg, png, pdf`) | `[--window x0,y0,x1,y1]`, `[--view extents\|current]`, `[--in-place]`, `[--config-dir DIR]`, `[--fontalt F]`, `[--fontfallback F]` | Render mặc định PNG 2400×1600 |
-| `run` | — *(mở `[FILE]...` hoặc tạo bản vẽ mới)* | `[--sample]`, `[--metric]`, `[--script <TEXT>]`, `[--script-file <F.scr>]`, `[--cmd 'id {json}']`, `[--save OUT]`, `[--export OUT]`, `[--window ...]`, `[--view ...]`, `[--in-place]` | Mỗi `--cmd` in 1 dòng JSONL. **Không hỗ trợ stdin `-`** (`run --script-file -` → `exit 1`, `os error 2`); dùng temp-file `.scr` hoặc `--script TEXT` / repeatable `--cmd`. |
-| `commands` | — | `[FILTER]`, `[--compact]` | **483** lệnh **JSON mặc định** (`aliases, enabled, id, interactive, label, menu, params, shortcut`, `165,048` B) |
-| `roundtrip` | `<DXF/DWG...>` | — | Kiểm chứng lưu/mở lại DXF/DWG, xuất `report.md` và `report.json` |
-| `sample` / `perf` | — | — | Xuất bản vẽ mẫu / benchmark engine |
-| `mcp` | — | `[--connect HOST:PORT]`, `[--lazy]`, `[--launch]`, `[--automation-read-root DIR]`, `[--automation-write-root DIR]` | MCP stdio (**12** tools, `6,045` B schema / ~`1,511` tok) |
+| `run` | — *(mở `[FILE]...` hoặc tạo bản vẽ mới)* | `[--sample]`, `[--metric]`, `[--script <TEXT>]`, `[--script-file <F.scr>]`, `[--cmd 'id {json}']`, `[--save OUT]`, `[--export OUT]`, `[--window ...]`, `[--view ...]`, `[--in-place]`, `[--config-dir DIR]`, `[--fontalt F]`, `[--fontfallback F]` | Mỗi `--cmd` in 1 dòng JSONL (hỗ trợ `"{last}"` handle chaining). **Không hỗ trợ stdin `-`** (`run --script-file -` → `exit 1`, `os error 2`); dùng temp-file `.scr` hoặc `--script TEXT` / repeatable `--cmd`. |
+| `commands` | — | `[FILTER]`, `[--compact]` | **495** lệnh **JSON mặc định** (`aliases, enabled, id, interactive, label, menu, params, shortcut`, `179,291` B) |
+| `roundtrip` | `[FILE\|FOLDER]` *(mặc định `$CADCRAFT_CORPUS_DIR`)* | `[--out DIR]`, `[--keep-saved]`, `[--same-format]`, `[--no-census]`, `[--tolerance T]` (default `0.000001`) | Kiểm chứng lưu/mở lại DXF/DWG, xuất `report.md` và `report.json` |
+| `sample` | `<bracket\|floorplan>`, `<OUT>` | `[--config-dir DIR]`, `[--fontalt F]`, `[--fontfallback F]` | Xuất bản vẽ mẫu (`dxf, dwg, dwt, svg, png, pdf`) |
+| `perf` | `[N\|FILE]` | — | Benchmark engine tổng hợp (mặc định 200,000 entity) hoặc display-list zoom |
+| `mcp` | — | `[--connect HOST:PORT]` *(deprecated)*, `[--headless]`, `[--when-closed launch\|headless\|error]`, `[--lazy]`, `[--launch]`, `[--automation-read-root DIR]` *(repeatable, headless only)*, `[--automation-write-root DIR]` *(repeatable, headless only)*, `[--config-dir DIR]`, `[--fontalt F]`, `[--fontfallback F]` | MCP stdio (**13 headless** tools incl. `agent_folders`, `6,523` B schema / ~`1,631` tok; **+3 GUI tools** `screenshot`, `ui_inspect`, `ui_click` khi gắn cửa sổ `cadcraft.exe` qua Launcher/AI agents) |
 
 ---
 
@@ -340,7 +341,7 @@ Toàn bộ **13 MCP server** (10 app trong `config.toml` + `pdf` full mode + `cr
 | **`grid`** | `office.spreadsheet` | 22 | `22,163` B (~`5,540` tok) | **907** (`391` cmd + `516` fn) | `execute_command`, `list_commands`, `list_functions`, `inspect_workbook`, `read/write_range`, `set/get_cell`, `evaluate_formula`, `format_range`, `insert_chart`, `create_table`, `sort_range`, `filter`, `undo/redo` |
 | **`deck`** | `office.presentation` | 25 | `16,988` B (~`4,247` tok) | **331** commands | `list_commands`, `run_command`, `batch`, `new/open/save_presentation`, `export`, `inspect_document/slide`, `render_slide`, `add_slide/shape/text_box`, `insert_picture/table/chart`, `pointer`, `key`, `call_app` |
 | **`pdf`** | `office.pdf` | 17 (`--compact`) / 224 (full) | `16,767` B (~`4,191` tok) / `287,215` B (~`71,803` tok) | **224** tools + 15 CLI subcmds | `doc_open/info/save/close`, `page_render`, `text_extract/find`, `doc_combine/split`, `edit_undo`, `command_list/run/batch`, `doc_inspect`, `render_preview`, `tool_search`, `tool_call` |
-| **`cad`** | `cad.drawing` | 12 | `6,045` B (~`1,511` tok) | **483** commands | `command_line`, `script`, `execute`, `list_commands`, `inspect_drawing`, `query_entities`, `render`, `find_text`, `new_drawing`, `open`, `save`, `cancel` |
+| **`cad`** | `cad.drawing` | 13 *(headless)* + 3 *(GUI)* | `6,523` B (~`1,631` tok) | **495** commands | `command_line`, `script`, `execute`, `list_commands`, `inspect_drawing`, `query_entities`, `render`, `find_text`, `new_drawing`, `open`, `save`, `cancel`, `agent_folders` *(+ live GUI: `screenshot`, `ui_inspect`, `ui_click`)* |
 | **`fig`** | `design.ui` | 25 | **`48,518` B (~`12,129` tok)** | **716** commands | `list_commands`, `run_command`, `batch`, `create_node`, `set_properties`, `inspect_document`, `get_node`, `design_context`, `export_assets`, `compare_design`, `component_mappings`, `sync_mappings`, `undo/redo`, `wait_for_changes` |
 | **`mail`** | `comm.mail` | 21 | `11,461` B (~`2,865` tok) | **436** commands | `list_commands`, `execute`, `batch`, `open/save/inspect_mailbox`, `import_file`, `list_folders/messages/events/contacts/tasks`, `read_message`, `save_attachment`, `send_message`, `ui_inspect` |
 | **`note`** | `knowledge.note` | 10 | `4,400` B (~`1,100` tok) | **73** commands | `list_commands`, `execute`, `tree`, `search`, `read_page`, `write_page`, `new_notebook`, `new_node`, `check`, `open` |

@@ -23,10 +23,11 @@ use agent_harness::swarm::{
 };
 use agent_harness::{CreateJobRequest, Harness};
 use agent_knowledge::{
-    BackupMode, BackupReport, ConflictPolicy, CraftDocumentIngestor, ExportReport, ExportScope,
+    BackupMode, BackupReport, ConflictPolicy, CraftDocumentIngestor, DEFAULT_WORKSPACE_ID,
+    DocumentListFilter, EPHEMERAL_RESEARCH_WORKSPACE_ID, ExportReport, ExportScope,
     HybridCitationHit, HybridSearchEngine, HybridSearchOptions, IngestionWorker,
-    IngestionWorkerConfig, KnowledgeHit, KnowledgeStorageManager, KnowledgeStore, MergeReport,
-    RestoreReport, StorageCliLookup,
+    IngestionWorkerConfig, KnowledgeHit, KnowledgeStorageManager, KnowledgeStore,
+    ManualKnowledgeInput, MergeReport, RestoreReport, StorageCliLookup,
 };
 use agent_llm::LlmProvider;
 use agent_mcp::{
@@ -84,9 +85,11 @@ use crate::intent::{
 };
 use crate::introspection::IntrospectionEngine;
 use crate::knowledge_service::{
-    KbIndexingProgressDto, KbWorkspaceProgressDto, build_indexing_progress,
+    KbAddFileResultDto, KbChunkDto, KbDocumentDto, KbDocumentListPageDto, KbHealthDto,
+    KbIndexingProgressDto, KbRepairDto, KbWorkspaceProgressDto, build_indexing_progress,
     build_workspace_progress, count_supported_files, default_manual_backup_path,
-    default_workspace_name_for_folder, validate_restore_confirmed, workspace_id_for_folder,
+    default_workspace_name_for_folder, enrich_document_dto, enrich_document_dtos,
+    ingest_outcome_to_dto, validate_restore_confirmed, workspace_id_for_folder,
 };
 use crate::llm::{
     ProviderPurpose, VisionStatusDto, allow_gateway_route_half_open_probe, build_fast_provider,
@@ -326,6 +329,7 @@ pub struct RuntimeStreamDelta {
 #[derive(Debug, Clone, Default)]
 struct TraceSummary {
     citations: Vec<String>,
+    citation_hits: Vec<HybridCitationHit>,
     previews: Vec<PreviewImageDto>,
     compaction_count: usize,
 }
@@ -370,6 +374,7 @@ pub struct AgentRuntime {
     cron_last_fired: Mutex<HashMap<String, Instant>>,
     seen_trigger_files: Mutex<HashSet<String>>,
     latest_releases: RwLock<HashMap<String, ResolvedRelease>>,
+    job_citation_hits: RwLock<HashMap<String, Vec<HybridCitationHit>>>,
     rag_citation_cache: Mutex<HashMap<String, (String, Vec<HybridCitationHit>)>>,
     trace_summary_cache: Mutex<HashMap<String, (Option<SystemTime>, u64, TraceSummary)>>,
     conv_summary_cache: Mutex<HashMap<String, (String, i64, usize, String)>>,
@@ -612,6 +617,7 @@ impl AgentRuntime {
             cron_last_fired: Mutex::new(HashMap::new()),
             seen_trigger_files: Mutex::new(HashSet::new()),
             latest_releases: RwLock::new(HashMap::new()),
+            job_citation_hits: RwLock::new(HashMap::new()),
             rag_citation_cache: Mutex::new(HashMap::new()),
             trace_summary_cache: Mutex::new(HashMap::new()),
             conv_summary_cache: Mutex::new(HashMap::new()),
@@ -1989,6 +1995,7 @@ impl AgentRuntime {
             self.paths.clone(),
             cfg,
         )
+        .with_hybrid_search(Arc::clone(&self.hybrid_search))
     }
 
     fn harness_for(&self, cfg: &AppConfig, provider: Arc<dyn LlmProvider>) -> Result<Harness> {
@@ -2035,6 +2042,7 @@ impl AgentRuntime {
         .with_shared_retriever(Arc::clone(&self.cached_retriever))
         .with_embedder(Arc::clone(&self.embedder))
         .with_stream_callback(stream_cb)
+        .with_hybrid_search(Arc::clone(&self.hybrid_search))
         .with_research_executor(Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>))
     }
 
@@ -2824,6 +2832,7 @@ impl AgentRuntime {
             .with_shared_retriever(Arc::clone(&self.cached_retriever))
             .with_embedder(Arc::clone(&self.embedder))
             .with_file_lock_handoff(Arc::clone(&self.file_lock_handoff))
+            .with_hybrid_search(Arc::clone(&self.hybrid_search))
             .with_research_executor(Some(
                 Arc::clone(&self.research_service) as Arc<dyn agent_harness::ResearchToolExecutor>
             )),
@@ -3303,6 +3312,7 @@ impl AgentRuntime {
                 .map(|m| m.content.clone())
                 .collect();
             trim_job_system_prompt(&mut messages, &servers, &prompt_history);
+            self.refresh_followup_rag_context(&job.id, text, &mut messages);
             job.status = JobStatus::Queued;
             job.verify_attempts = 0;
             job.last_error = None;
@@ -3390,6 +3400,7 @@ impl AgentRuntime {
             user_prompt: user_prompt.clone(),
         })?;
         self.trim_persisted_job_system_prompt(&mut job, &servers, &[user_prompt])?;
+        self.sync_job_citation_hits_after_trim(&job);
 
         self.providers
             .lock()
@@ -4172,7 +4183,11 @@ impl AgentRuntime {
         let swarm_agents = records.swarm_agents;
         let trace_summary = self.read_trace_summary_cached(job_id);
         let citations = trace_summary.citations;
-        let citation_hits = self.retrieve_rag_citations_for_job(&job, &citations);
+        let citation_hits = self.retrieve_rag_citations_for_job(
+            &job,
+            &citations,
+            &trace_summary.citation_hits,
+        );
         let previews = trace_summary.previews;
         let artifacts = collect_job_artifacts(&job, &snapshots, &previews, &swarm_agents);
         let total_tokens = job.token_in + job.token_out;
@@ -4472,20 +4487,173 @@ impl AgentRuntime {
         workspace_id: Option<&str>,
         top_k: usize,
     ) -> Result<Vec<HybridCitationHit>> {
+        self.retrieve_rag_citations_filtered(query, workspace_id, top_k, None, None)
+    }
+
+    /// Runs Phase 3 Hybrid RRF search with optional `tag_filter` and `source_type_filter`,
+    /// excluding `ephemeral_research` unless explicitly requested as `workspace_id`.
+    pub fn retrieve_rag_citations_filtered(
+        &self,
+        query: &str,
+        workspace_id: Option<&str>,
+        top_k: usize,
+        tag_filter: Option<&str>,
+        source_type_filter: Option<&str>,
+    ) -> Result<Vec<HybridCitationHit>> {
         let mut opts = HybridSearchOptions::new(top_k.clamp(1, 50));
-        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_clean = workspace_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(ws) = ws_clean {
             opts = opts.with_workspace(ws);
+        } else {
+            opts = opts.with_exclude_workspaces(vec![EPHEMERAL_RESEARCH_WORKSPACE_ID.to_string()]);
+        }
+        if let Some(tag) = tag_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+        {
+            opts = opts.with_tag(tag);
+        }
+        if let Some(st) = source_type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+        {
+            opts = opts.with_source_type(st);
         }
         Ok(self.hybrid_search.search(query, &opts)?)
     }
 
-    /// Surfaces structured RAG citation chips metadata for a job/chat session based on
-    /// its user prompts and recorded trace citations.
+    fn record_job_citation_hits(&self, job_id: &str, hits: Vec<HybridCitationHit>) {
+        if let Ok(mut guard) = self.job_citation_hits.write() {
+            if guard.len() >= 128 && !guard.contains_key(job_id) {
+                guard.clear();
+            }
+            guard.insert(job_id.to_string(), hits);
+        }
+    }
+
+    /// Reconciles persisted `job_created` citation hits with the surviving `<knowledge>` block
+    /// right after initial prompt trimming so `job_detail` mirrors what the LLM actually received.
+    fn sync_job_citation_hits_after_trim(&self, job: &Job) {
+        let summary = self.read_trace_summary_cached(&job.id);
+        let messages: Vec<Message> =
+            serde_json::from_str(&job.messages_json).unwrap_or_default();
+        let sys_content = messages
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+        let kb_section = extract_xml_section(sys_content, "<knowledge>", "</knowledge>");
+        let surviving: Vec<HybridCitationHit> = match kb_section {
+            Some(kb) if !kb.trim().is_empty() => summary
+                .citation_hits
+                .into_iter()
+                .filter(|hit| kb.contains(&hit.file_name) || kb.contains(&hit.citation()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let citations: Vec<String> = surviving.iter().map(|h| h.citation()).collect();
+        self.record_job_citation_hits(&job.id, surviving.clone());
+        let _ = agent_harness::trace::append_trace(
+            &self.paths.traces_dir,
+            &job.id,
+            "knowledge_refreshed",
+            json!({
+                "source": "chat_initial_trim",
+                "knowledge_citations": citations,
+                "knowledge_citation_hits": surviving,
+            }),
+        );
+    }
+
+    /// On multi-turn `chat_send` follow-ups, re-runs `HybridSearchEngine::search_with_budget`
+    /// when the new turn asks a fresh knowledge query (or differs significantly from the
+    /// current `<knowledge>` block), refreshes `<knowledge>...</knowledge>`, and persists hits.
+    fn refresh_followup_rag_context(
+        &self,
+        job_id: &str,
+        user_text: &str,
+        messages: &mut [Message],
+    ) {
+        let trimmed = user_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) else {
+            return;
+        };
+        let current_kb = extract_xml_section(&sys.content, "<knowledge>", "</knowledge>")
+            .map(str::to_string)
+            .unwrap_or_default();
+        let is_cont = Self::is_continuation_followup(trimmed);
+        let should_refresh = !is_cont
+            || current_kb.trim().is_empty()
+            || !query_overlaps_section(trimmed, &current_kb);
+        if !should_refresh {
+            return;
+        }
+
+        let opts = HybridSearchOptions::new(6)
+            .with_exclude_workspaces(vec![EPHEMERAL_RESEARCH_WORKSPACE_ID.to_string()]);
+        let Ok(rag_ctx) = self.hybrid_search.search_with_budget(trimmed, &opts, 4_500) else {
+            return;
+        };
+        if rag_ctx.hits.is_empty() || rag_ctx.formatted_context.trim().is_empty() {
+            return;
+        }
+
+        let mut candidate_sys = sys.content.clone();
+        agent_harness::refresh_knowledge_block(&mut candidate_sys, &rag_ctx.formatted_context);
+        prune_irrelevant_knowledge_block(&mut candidate_sys, &[trimmed.to_string()]);
+
+        let next_kb = extract_xml_section(&candidate_sys, "<knowledge>", "</knowledge>")
+            .map(str::to_string)
+            .unwrap_or_default();
+        if next_kb.trim().is_empty() {
+            return;
+        }
+
+        let surviving_hits: Vec<HybridCitationHit> = rag_ctx
+            .hits
+            .into_iter()
+            .filter(|hit| next_kb.contains(&hit.file_name) || next_kb.contains(&hit.citation()))
+            .collect();
+        let surviving_citations: Vec<String> =
+            surviving_hits.iter().map(|h| h.citation()).collect();
+
+        sys.content = candidate_sys;
+        self.record_job_citation_hits(job_id, surviving_hits.clone());
+        let _ = agent_harness::trace::append_trace(
+            &self.paths.traces_dir,
+            job_id,
+            "knowledge_refreshed",
+            json!({
+                "source": "chat_followup",
+                "knowledge_citations": surviving_citations,
+                "knowledge_citation_hits": surviving_hits,
+            }),
+        );
+    }
+
+    /// Surfaces structured RAG citation chips metadata for a job/chat session.
+    /// Prefers actual persisted hits (`job_citation_hits` cache -> trace JSONL
+    /// `job_created`/`knowledge_refreshed`) and falls back to live search only for
+    /// legacy jobs without persisted hits.
     fn retrieve_rag_citations_for_job(
         &self,
         job: &Job,
         trace_citations: &[String],
+        trace_hits: &[HybridCitationHit],
     ) -> Vec<HybridCitationHit> {
+        if let Ok(guard) = self.job_citation_hits.read()
+            && let Some(hits) = guard.get(&job.id)
+        {
+            return hits.clone();
+        }
+        if !trace_hits.is_empty() {
+            let owned = trace_hits.to_vec();
+            self.record_job_citation_hits(&job.id, owned.clone());
+            return owned;
+        }
         // Skip synchronous Hybrid RAG search (and messages_json parsing) during active streaming
         // when there are no trace citations yet; final citations are computed once the turn settles.
         if trace_citations.is_empty()
@@ -4495,6 +4663,19 @@ impl AgentRuntime {
             )
         {
             return Vec::new();
+        }
+        // If trace explicitly recorded empty citations after a knowledge refresh, trust it.
+        if trace_citations.is_empty()
+            && self.paths.traces_dir.join(format!("{}.jsonl", job.id)).is_file()
+        {
+            let has_persisted_kb_event = fs::read_to_string(
+                self.paths.traces_dir.join(format!("{}.jsonl", job.id)),
+            )
+            .map(|raw| raw.contains("\"knowledge_citation_hits\""))
+            .unwrap_or(false);
+            if has_persisted_kb_event {
+                return Vec::new();
+            }
         }
         // Check cache before deserializing multi-MB `job.messages_json`.
         let cache_sig = format!(
@@ -4702,6 +4883,247 @@ impl AgentRuntime {
             target_ws,
             ConflictPolicy::KeepNewer,
         )?)
+    }
+
+    pub fn kb_list_documents(&self, filter: &DocumentListFilter) -> Result<KbDocumentListPageDto> {
+        let page = self.knowledge_store.list_documents_paginated(filter)?;
+        let items = enrich_document_dtos(&self.knowledge_store, page.items)?;
+        Ok(KbDocumentListPageDto {
+            items,
+            total: page.total,
+        })
+    }
+
+    pub fn kb_get_document_chunks(&self, doc_id: &str) -> Result<Vec<KbChunkDto>> {
+        let trimmed = doc_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("doc_id must not be empty");
+        }
+        let chunks = self.knowledge_store.list_document_chunks(trimmed)?;
+        Ok(chunks.into_iter().map(KbChunkDto::from).collect())
+    }
+
+    pub async fn kb_add_file(
+        &self,
+        file_path: &Path,
+        workspace_id: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<KbAddFileResultDto> {
+        if !file_path.is_file() {
+            anyhow::bail!("File not found: {}", file_path.display());
+        }
+        let canonical = normalize_absolute_path(file_path)?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_WORKSPACE_ID)
+            .to_string();
+        if ws_id == DEFAULT_WORKSPACE_ID {
+            let _ = self
+                .knowledge_store
+                .ensure_workspace(DEFAULT_WORKSPACE_ID, "Default", None)?;
+        }
+        let tag_str = tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SOP")
+            .to_string();
+        let outcome = self
+            .ingestion_worker
+            .run_job(agent_knowledge::IngestionJob::new(
+                &ws_id, &canonical, &tag_str,
+            ))
+            .await?;
+        Ok(ingest_outcome_to_dto(outcome))
+    }
+
+    pub fn kb_add_manual_note(&self, input: ManualKnowledgeInput) -> Result<KbDocumentDto> {
+        let ws_id = input.workspace_id.trim();
+        if ws_id.is_empty() {
+            anyhow::bail!("workspace_id must not be empty");
+        }
+        if ws_id == DEFAULT_WORKSPACE_ID {
+            let _ = self
+                .knowledge_store
+                .ensure_workspace(DEFAULT_WORKSPACE_ID, "Default", None)?;
+        }
+        if input.title.trim().is_empty() {
+            anyhow::bail!("title must not be empty");
+        }
+        if input.content.trim().is_empty() {
+            anyhow::bail!("content must not be empty");
+        }
+        let doc = self.knowledge_store.add_manual_knowledge(&input)?;
+        enrich_document_dto(&self.knowledge_store, doc)
+    }
+
+    pub fn kb_update_document_metadata(
+        &self,
+        doc_id: &str,
+        title: Option<&str>,
+        tag: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> Result<KbDocumentDto> {
+        let trimmed = doc_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("doc_id must not be empty");
+        }
+        let doc = self
+            .knowledge_store
+            .update_document_metadata(trimmed, title, tag, workspace_id)?
+            .ok_or_else(|| anyhow::anyhow!("Document not found: {trimmed}"))?;
+        enrich_document_dto(&self.knowledge_store, doc)
+    }
+
+    pub fn kb_update_document_content(
+        &self,
+        doc_id: &str,
+        content: &str,
+        title: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<KbDocumentDto> {
+        let trimmed = doc_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("doc_id must not be empty");
+        }
+        let doc = self
+            .knowledge_store
+            .update_document_content(trimmed, content, title, tag)?
+            .ok_or_else(|| anyhow::anyhow!("Document not found: {trimmed}"))?;
+        enrich_document_dto(&self.knowledge_store, doc)
+    }
+
+    pub fn kb_update_chunk(
+        &self,
+        chunk_id: i64,
+        heading: Option<&str>,
+        content: &str,
+    ) -> Result<KbChunkDto> {
+        let chunk = self
+            .knowledge_store
+            .update_chunk_content(chunk_id, heading, content)?
+            .ok_or_else(|| anyhow::anyhow!("Chunk not found: {chunk_id}"))?;
+        Ok(KbChunkDto::from(chunk))
+    }
+
+    pub fn kb_delete_document(&self, doc_id: &str) -> Result<bool> {
+        let trimmed = doc_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("doc_id must not be empty");
+        }
+        Ok(self.knowledge_store.delete_document(trimmed)?)
+    }
+
+    pub fn kb_delete_chunk(&self, chunk_id: i64) -> Result<bool> {
+        Ok(self.knowledge_store.delete_chunk(chunk_id)?)
+    }
+
+    pub async fn kb_reindex_document(&self, doc_id: &str) -> Result<KbAddFileResultDto> {
+        let trimmed = doc_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("doc_id must not be empty");
+        }
+        let doc = self
+            .knowledge_store
+            .get_document(trimmed)?
+            .ok_or_else(|| anyhow::anyhow!("Document not found: {trimmed}"))?;
+        if doc.file_path.starts_with("manual://") {
+            anyhow::bail!(
+                "Manual knowledge entry cannot be reindexed from disk; edit its content instead."
+            );
+        }
+        let path = PathBuf::from(&doc.file_path);
+        if !path.is_file() {
+            anyhow::bail!("Source file not found on disk: {}", path.display());
+        }
+        let outcome = self
+            .ingestion_worker
+            .reindex_file(&doc.workspace_id, &path, &doc.tag)
+            .await?;
+        Ok(ingest_outcome_to_dto(outcome))
+    }
+
+    pub async fn kb_retry_failed(&self, workspace_id: Option<&str>) -> Result<usize> {
+        let ws_ids: Vec<String> = match workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ws) => vec![ws.to_string()],
+            None => self
+                .knowledge_store
+                .list_workspaces()?
+                .into_iter()
+                .map(|w| w.id)
+                .collect(),
+        };
+        let mut retried = 0usize;
+        for ws in ws_ids {
+            let results = self.ingestion_worker.retry_failed_in_workspace(&ws).await?;
+            retried += results.len();
+        }
+        Ok(retried)
+    }
+
+    pub fn kb_rename_workspace(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<bool> {
+        let ws_id = workspace_id.trim();
+        let new_name = name.trim();
+        if ws_id.is_empty() {
+            anyhow::bail!("workspace_id must not be empty");
+        }
+        if new_name.is_empty() {
+            anyhow::bail!("name must not be empty");
+        }
+        Ok(self
+            .knowledge_store
+            .rename_workspace(ws_id, new_name, description)?)
+    }
+
+    pub fn kb_get_health(&self) -> Result<KbHealthDto> {
+        Ok(KbHealthDto::from(self.knowledge_store.get_kb_health()?))
+    }
+
+    pub fn kb_repair_index(&self) -> Result<KbRepairDto> {
+        Ok(KbRepairDto::from(self.knowledge_store.repair_kb_index()?))
+    }
+
+    /// Indexes a directory into the default workspace via `IngestionWorker` so Office/PDF
+    /// documents (`.pdf`, `.docx`, `.xlsx`, `.pptx`) are extracted alongside Markdown/TXT/CSV.
+    pub async fn knowledge_index_with_worker(
+        &self,
+        dir: &Path,
+        workspace_id: Option<&str>,
+        tag: &str,
+    ) -> Result<usize> {
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_WORKSPACE_ID);
+        if ws_id == DEFAULT_WORKSPACE_ID {
+            let _ = self
+                .knowledge_store
+                .ensure_workspace(DEFAULT_WORKSPACE_ID, "Default", None)?;
+        }
+        let outcomes = self
+            .ingestion_worker
+            .ingest_directory(ws_id, dir, tag)
+            .await?;
+        let mut total_chunks = 0usize;
+        for (_, res) in outcomes {
+            if let Ok(outcome) = res {
+                match outcome {
+                    agent_knowledge::IngestOutcome::Indexed { total_chunks: c, .. } => {
+                        total_chunks += c;
+                    }
+                    agent_knowledge::IngestOutcome::Unchanged { chunk_count, .. } => {
+                        total_chunks += chunk_count;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(total_chunks)
     }
 
     // ---- Visual Flow Designer CRUD & Export/Import ----
@@ -5654,6 +6076,27 @@ impl AgentRuntime {
         }
         if normalized == "zalo" {
             cmd.arg("--gui");
+        } else if normalized == "cad" {
+            let control_port = std::env::var("CADCRAFT_CONTROL_PORT")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .or_else(|| {
+                    let default_port = craft_installer::CADCRAFT_DEFAULT_CONTROL_PORT;
+                    std::net::TcpListener::bind(("127.0.0.1", default_port))
+                        .ok()
+                        .map(|_| default_port)
+                });
+            cmd.args(craft_installer::cadcraft_gui_launch_args(control_port));
+            let has_fontfallback = std::env::var("CADCRAFT_FONTFALLBACK")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            if !has_fontfallback {
+                cmd.env(
+                    "CADCRAFT_FONTFALLBACK",
+                    craft_installer::CADCRAFT_DEFAULT_FONT_FALLBACK,
+                );
+            }
         }
         cmd.spawn().with_context(|| {
             format!("Không thể khởi chạy {display_name} ({})", gui_bin.display())
@@ -6015,9 +6458,10 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
             continue;
         };
         let has_compacted = line.contains("context_compacted");
-        let has_created = summary.citations.is_empty() && line.contains("job_created");
+        let has_created = line.contains("job_created");
+        let has_kb_refreshed = line.contains("knowledge_refreshed");
         let has_preview = line.contains("visual_preview_rendered");
-        if !has_compacted && !has_created && !has_preview {
+        if !has_compacted && !has_created && !has_kb_refreshed && !has_preview {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -6027,7 +6471,7 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
             Some("context_compacted") => {
                 summary.compaction_count += 1;
             }
-            Some("job_created") if summary.citations.is_empty() => {
+            Some("job_created") if summary.citations.is_empty() && summary.citation_hits.is_empty() => {
                 if let Some(arr) = v
                     .get("data")
                     .and_then(|d| d.get("knowledge_citations"))
@@ -6037,6 +6481,30 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
                         .iter()
                         .filter_map(|x| x.as_str().map(|s| s.to_string()))
                         .collect();
+                }
+                if let Some(hits_val) = v.get("data").and_then(|d| d.get("knowledge_citation_hits"))
+                    && let Ok(hits) =
+                        serde_json::from_value::<Vec<HybridCitationHit>>(hits_val.clone())
+                {
+                    summary.citation_hits = hits;
+                }
+            }
+            Some("knowledge_refreshed") => {
+                if let Some(arr) = v
+                    .get("data")
+                    .and_then(|d| d.get("knowledge_citations"))
+                    .and_then(|c| c.as_array())
+                {
+                    summary.citations = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+                if let Some(hits_val) = v.get("data").and_then(|d| d.get("knowledge_citation_hits"))
+                    && let Ok(hits) =
+                        serde_json::from_value::<Vec<HybridCitationHit>>(hits_val.clone())
+                {
+                    summary.citation_hits = hits;
                 }
             }
             Some("visual_preview_rendered") => {
@@ -6081,6 +6549,30 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
         }
     }
     summary
+}
+
+fn extract_xml_section<'a>(content: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    let start = content.find(open_tag)? + open_tag.len();
+    let rel_end = content[start..].find(close_tag)?;
+    Some(&content[start..start + rel_end])
+}
+
+fn query_overlaps_section(query: &str, section: &str) -> bool {
+    let section_folded = fold_vietnamese_ascii(section);
+    let mut query_terms: HashSet<String> = HashSet::new();
+    for tok in fold_vietnamese_ascii(query).split(|c: char| !c.is_alphanumeric()) {
+        if tok.len() >= 3 {
+            query_terms.insert(tok.to_string());
+        }
+    }
+    if query_terms.is_empty() {
+        return true;
+    }
+    let matched = query_terms
+        .iter()
+        .filter(|t| section_folded.contains(t.as_str()))
+        .count();
+    matched * 2 >= query_terms.len()
 }
 
 fn strip_xml_tag_block(content: &mut String, open_tag: &str, close_tag: &str) {

@@ -297,21 +297,49 @@ fn decode_xml_entities(input: &str) -> String {
 // 2. DOCX Pure-Rust Extractor (`word/document.xml` -> Markdown -> Chunks)
 // ============================================================================
 
-fn extract_docx_fast(path: &Path, config: &ChunkerConfig) -> Option<Vec<StructuredChunk>> {
-    let mut archive = open_zip(path)?;
-    let xml = read_zip_utf8_bounded(&mut archive, "word/document.xml")?;
-    let tokens = tokenize_xml(&xml);
+struct DocxTableFrame {
+    rows: Vec<Vec<String>>,
+    current_row: Vec<String>,
+    current_cell_paras: Vec<String>,
+}
 
+impl DocxTableFrame {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            current_row: Vec::new(),
+            current_cell_paras: Vec::new(),
+        }
+    }
+
+    fn render_markdown(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let col_count = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        if col_count == 0 {
+            return lines;
+        }
+        for (r_idx, row) in self.rows.iter().enumerate() {
+            let mut cells = row.clone();
+            cells.resize(col_count, String::new());
+            lines.push(format!("| {} |", cells.join(" | ")));
+            if r_idx == 0 {
+                let sep = vec!["---"; col_count].join(" | ");
+                lines.push(format!("| {sep} |"));
+            }
+        }
+        lines
+    }
+}
+
+fn parse_docx_xml_to_markdown(xml: &str) -> Vec<String> {
+    let tokens = tokenize_xml(xml);
     let mut md_lines: Vec<String> = Vec::new();
 
-    let mut in_tbl = false;
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_cell_paras: Vec<String> = Vec::new();
-    let mut tbl_rows: Vec<Vec<String>> = Vec::new();
+    let mut tbl_stack: Vec<DocxTableFrame> = Vec::new();
+    let mut deferred_nested_tables: Vec<Vec<String>> = Vec::new();
 
-    let mut in_p = false;
-    let mut p_text = String::new();
-    let mut p_heading_level: Option<u8> = None;
+    let mut p_depth: usize = 0;
+    let mut p_stack: Vec<(String, Option<u8>)> = Vec::new();
     let mut in_t = false;
     let mut del_depth: usize = 0;
 
@@ -329,52 +357,61 @@ fn extract_docx_fast(path: &Path, config: &ChunkerConfig) -> Option<Vec<Structur
                 }
                 "tbl" => {
                     if !self_closing {
-                        in_tbl = true;
-                        tbl_rows.clear();
+                        tbl_stack.push(DocxTableFrame::new());
                     }
                 }
-                "tr" if in_tbl => {
-                    if !self_closing {
-                        current_row.clear();
+                "tr" if !tbl_stack.is_empty() => {
+                    if !self_closing
+                        && let Some(frame) = tbl_stack.last_mut()
+                    {
+                        frame.current_row.clear();
                     }
                 }
-                "tc" if in_tbl => {
-                    if !self_closing {
-                        current_cell_paras.clear();
+                "tc" if !tbl_stack.is_empty() => {
+                    if !self_closing
+                        && let Some(frame) = tbl_stack.last_mut()
+                    {
+                        frame.current_cell_paras.clear();
                     }
                 }
                 "p" => {
                     if !self_closing {
-                        in_p = true;
-                        p_text.clear();
-                        p_heading_level = None;
+                        p_depth += 1;
+                        p_stack.push((String::new(), None));
                     }
                 }
-                "pStyle" if in_p => {
+                "pStyle" if p_depth > 0 => {
                     if let Some(val) = get_attr(attrs, "val")
                         && let Some(lvl) = parse_docx_heading_style(&val)
+                        && let Some((_, h)) = p_stack.last_mut()
                     {
-                        p_heading_level = Some(lvl);
+                        *h = Some(lvl);
                     }
                 }
-                "outlineLvl" if in_p && p_heading_level.is_none() => {
+                "outlineLvl" if p_depth > 0 => {
                     if let Some(val) = get_attr(attrs, "val")
                         && let Ok(lvl) = val.parse::<u8>()
                         && lvl < 6
+                        && let Some((_, h)) = p_stack.last_mut()
+                        && h.is_none()
                     {
-                        p_heading_level = Some(lvl + 1);
+                        *h = Some(lvl + 1);
                     }
                 }
-                "t" if in_p && del_depth == 0 => {
+                "t" if p_depth > 0 && del_depth == 0 => {
                     if !self_closing {
                         in_t = true;
                     }
                 }
-                "tab" if in_p && del_depth == 0 => {
-                    p_text.push('\t');
+                "tab" if p_depth > 0 && del_depth == 0 => {
+                    if let Some((buf, _)) = p_stack.last_mut() {
+                        buf.push('\t');
+                    }
                 }
-                "br" | "cr" if in_p && del_depth == 0 => {
-                    p_text.push('\n');
+                "br" | "cr" if p_depth > 0 && del_depth == 0 => {
+                    if let Some((buf, _)) = p_stack.last_mut() {
+                        buf.push('\n');
+                    }
                 }
                 _ => {}
             },
@@ -385,57 +422,150 @@ fn extract_docx_fast(path: &Path, config: &ChunkerConfig) -> Option<Vec<Structur
                 "t" => {
                     in_t = false;
                 }
-                "p" if in_p => {
-                    in_p = false;
-                    let trimmed = p_text.trim();
-                    if !trimmed.is_empty() {
-                        if in_tbl {
-                            current_cell_paras.push(trimmed.replace('\n', " "));
-                        } else if let Some(lvl) = p_heading_level {
-                            let hashes = "#".repeat((lvl as usize).clamp(1, 6));
-                            md_lines.push(format!("{hashes} {trimmed}"));
-                        } else {
-                            md_lines.push(trimmed.to_string());
+                "p" if p_depth > 0 => {
+                    p_depth = p_depth.saturating_sub(1);
+                    if let Some((p_text, p_heading_level)) = p_stack.pop() {
+                        let trimmed = p_text.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(frame) = tbl_stack.last_mut() {
+                                frame.current_cell_paras.push(trimmed.replace('\n', " "));
+                            } else if let Some(lvl) = p_heading_level {
+                                let hashes = "#".repeat((lvl as usize).clamp(1, 6));
+                                md_lines.push(format!("{hashes} {trimmed}"));
+                            } else {
+                                md_lines.push(trimmed.to_string());
+                            }
                         }
                     }
-                    p_text.clear();
-                    p_heading_level = None;
                 }
-                "tc" if in_tbl => {
-                    let joined = current_cell_paras.join(" ").replace('|', "\\|");
-                    current_row.push(joined);
-                    current_cell_paras.clear();
-                }
-                "tr" if in_tbl => {
-                    if !current_row.is_empty() {
-                        tbl_rows.push(std::mem::take(&mut current_row));
+                "tc" if !tbl_stack.is_empty() => {
+                    if let Some(frame) = tbl_stack.last_mut() {
+                        let joined = frame.current_cell_paras.join(" ").replace('|', "\\|");
+                        frame.current_row.push(joined);
+                        frame.current_cell_paras.clear();
                     }
                 }
-                "tbl" if in_tbl => {
-                    in_tbl = false;
-                    if !tbl_rows.is_empty() {
-                        let col_count = tbl_rows.iter().map(Vec::len).max().unwrap_or(0);
-                        if col_count > 0 {
-                            for (r_idx, row) in tbl_rows.iter().enumerate() {
-                                let mut cells = row.clone();
-                                cells.resize(col_count, String::new());
-                                md_lines.push(format!("| {} |", cells.join(" | ")));
-                                if r_idx == 0 {
-                                    let sep = vec!["---"; col_count].join(" | ");
-                                    md_lines.push(format!("| {sep} |"));
+                "tr" if !tbl_stack.is_empty() => {
+                    if let Some(frame) = tbl_stack.last_mut()
+                        && !frame.current_row.is_empty()
+                    {
+                        let row = std::mem::take(&mut frame.current_row);
+                        frame.rows.push(row);
+                    }
+                }
+                "tbl" if !tbl_stack.is_empty() => {
+                    if let Some(finished) = tbl_stack.pop() {
+                        let rendered = finished.render_markdown();
+                        if !rendered.is_empty() {
+                            if let Some(parent) = tbl_stack.last_mut() {
+                                // Preserve compact inline summary in parent cell AND emit full
+                                // nested table cleanly after the outer table closes.
+                                let summary = finished
+                                    .rows
+                                    .iter()
+                                    .map(|r| r.join(" "))
+                                    .collect::<Vec<_>>()
+                                    .join("; ");
+                                if !summary.trim().is_empty() {
+                                    parent.current_cell_paras.push(summary);
+                                }
+                                deferred_nested_tables.push(rendered);
+                            } else {
+                                md_lines.push(rendered.join("\n"));
+                                for nested in deferred_nested_tables.drain(..) {
+                                    md_lines.push(nested.join("\n"));
                                 }
                             }
-                            md_lines.push(String::new());
                         }
                     }
-                    tbl_rows.clear();
                 }
                 _ => {}
             },
             XmlToken::Text(t) if in_t && del_depth == 0 => {
-                p_text.push_str(&decode_xml_entities(t));
+                if let Some((buf, _)) = p_stack.last_mut() {
+                    buf.push_str(&decode_xml_entities(t));
+                }
             }
             _ => {}
+        }
+    }
+
+    // Flush any unclosed tables safely (defensive against malformed OOXML).
+    while let Some(frame) = tbl_stack.pop() {
+        let rendered = frame.render_markdown();
+        if !rendered.is_empty() {
+            md_lines.push(rendered.join("\n"));
+        }
+    }
+    for nested in deferred_nested_tables {
+        md_lines.push(nested.join("\n"));
+    }
+
+    md_lines
+}
+
+fn extract_docx_fast(path: &Path, config: &ChunkerConfig) -> Option<Vec<StructuredChunk>> {
+    let mut archive = open_zip(path)?;
+    let xml = read_zip_utf8_bounded(&mut archive, "word/document.xml")?;
+    let mut md_lines = parse_docx_xml_to_markdown(&xml);
+
+    // Collect header, footnote, and endnote XML parts deterministically.
+    let mut header_parts: Vec<String> = Vec::new();
+    let mut has_footnotes = false;
+    let mut has_endnotes = false;
+    for idx in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(idx) {
+            let name = entry.name();
+            if name.starts_with("word/header") && name.ends_with(".xml") {
+                header_parts.push(name.to_string());
+            } else if name == "word/footnotes.xml" {
+                has_footnotes = true;
+            } else if name == "word/endnotes.xml" {
+                has_endnotes = true;
+            }
+        }
+    }
+    header_parts.sort();
+
+    let mut header_lines: Vec<String> = Vec::new();
+    for hp in header_parts {
+        if let Some(hxml) = read_zip_utf8_bounded(&mut archive, &hp) {
+            for line in parse_docx_xml_to_markdown(&hxml) {
+                let t = line.trim();
+                if !t.is_empty() && !header_lines.contains(&t.to_string()) {
+                    header_lines.push(t.to_string());
+                }
+            }
+        }
+    }
+    if !header_lines.is_empty() {
+        md_lines.push("## Document Headers".to_string());
+        md_lines.extend(header_lines);
+    }
+
+    if has_footnotes
+        && let Some(fxml) = read_zip_utf8_bounded(&mut archive, "word/footnotes.xml")
+    {
+        let fn_lines: Vec<String> = parse_docx_xml_to_markdown(&fxml)
+            .into_iter()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if !fn_lines.is_empty() {
+            md_lines.push("## Footnotes".to_string());
+            md_lines.extend(fn_lines);
+        }
+    }
+
+    if has_endnotes
+        && let Some(exml) = read_zip_utf8_bounded(&mut archive, "word/endnotes.xml")
+    {
+        let en_lines: Vec<String> = parse_docx_xml_to_markdown(&exml)
+            .into_iter()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if !en_lines.is_empty() {
+            md_lines.push("## Endnotes".to_string());
+            md_lines.extend(en_lines);
         }
     }
 
@@ -475,7 +605,95 @@ struct XlsxSheetMeta {
     visible: bool,
 }
 
+fn format_calamine_cell(cell: &calamine::Data) -> String {
+    match cell {
+        calamine::Data::Empty | calamine::Data::Error(_) => String::new(),
+        calamine::Data::Int(n) => n.to_string(),
+        calamine::Data::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{:.0}", f)
+            } else {
+                f.to_string()
+            }
+        }
+        calamine::Data::String(s) => s.trim().to_string(),
+        calamine::Data::Bool(b) => {
+            if *b {
+                "TRUE".to_string()
+            } else {
+                "FALSE".to_string()
+            }
+        }
+        calamine::Data::DateTime(dt) => {
+            if let Some(ndt) = dt.as_datetime() {
+                if ndt.time() == chrono::NaiveTime::MIN {
+                    ndt.date().format("%Y-%m-%d").to_string()
+                } else {
+                    ndt.format("%Y-%m-%d %H:%M:%S").to_string()
+                }
+            } else {
+                dt.as_f64().to_string()
+            }
+        }
+        calamine::Data::DateTimeIso(s) | calamine::Data::DurationIso(s) => s.trim().to_string(),
+    }
+}
+
+fn try_extract_xlsx_calamine(path: &Path, config: &ChunkerConfig) -> Option<Vec<StructuredChunk>> {
+    use calamine::{Reader, SheetVisible, Xlsx, open_workbook};
+
+    let mut workbook: Xlsx<_> = open_workbook(path).ok()?;
+    let visible_sheets: Vec<String> = workbook
+        .sheets_metadata()
+        .iter()
+        .filter(|s| s.visible == SheetVisible::Visible)
+        .map(|s| s.name.clone())
+        .collect();
+    if visible_sheets.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut all_chunks: Vec<StructuredChunk> = Vec::new();
+    for sheet_name in visible_sheets {
+        let Ok(range) = workbook.worksheet_range(&sheet_name) else {
+            continue;
+        };
+        let mut csv_lines: Vec<String> = Vec::new();
+        for row in range.rows() {
+            let formatted: Vec<String> = row.iter().map(format_calamine_cell).collect();
+            if formatted.iter().any(|c| !c.trim().is_empty()) {
+                let line = formatted
+                    .iter()
+                    .map(|c| escape_csv_cell(c))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                csv_lines.push(line);
+            }
+        }
+        if csv_lines.is_empty() {
+            continue;
+        }
+        let csv_text = csv_lines.join("\n");
+        let mut sheet_chunks = chunk_grid_sheet_csv(&sheet_name, &csv_text, Some(1), config);
+        for chunk in &mut sheet_chunks {
+            chunk.chunk_index = all_chunks.len();
+            all_chunks.push(chunk.clone());
+        }
+    }
+
+    Some(all_chunks)
+}
+
 fn extract_xlsx_fast(path: &Path, config: &ChunkerConfig) -> Option<Vec<StructuredChunk>> {
+    if let Some(chunks) = try_extract_xlsx_calamine(path, config)
+        && !chunks.is_empty()
+    {
+        return Some(chunks);
+    }
+    extract_xlsx_xml_fallback(path, config)
+}
+
+fn extract_xlsx_xml_fallback(path: &Path, config: &ChunkerConfig) -> Option<Vec<StructuredChunk>> {
     let mut archive = open_zip(path)?;
     let wb_xml = read_zip_utf8_bounded(&mut archive, "xl/workbook.xml")?;
     let rels_xml = read_zip_utf8_bounded(&mut archive, "xl/_rels/workbook.xml.rels")?;
@@ -742,13 +960,81 @@ fn parse_xlsx_sheet_to_csv(sheet_xml: &str, shared_strings: &[String]) -> (Strin
 // 4. PPTX Pure-Rust Extractor (`ppt/slides/slideN.xml` -> `DeckSlideData` -> Chunks)
 // ============================================================================
 
-fn extract_pptx_fast(path: &Path) -> Option<Vec<StructuredChunk>> {
-    let mut archive = open_zip(path)?;
-    // Validate required presentation root part exists.
-    if archive.by_name("ppt/presentation.xml").is_err() {
-        return None;
+fn normalize_pptx_rel_target(base_dir: &str, target: &str) -> String {
+    let cleaned = target.trim().replace('\\', "/");
+    if let Some(abs) = cleaned.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in cleaned.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn find_linked_notes_target(rels_xml: &str) -> Option<String> {
+    for tok in tokenize_xml(rels_xml) {
+        if let XmlToken::Start {
+            local_name: "Relationship",
+            attrs,
+            ..
+        } = tok
+        {
+            let rel_type = get_attr(attrs, "Type").unwrap_or_default().to_ascii_lowercase();
+            let target = get_attr(attrs, "Target").unwrap_or_default();
+            if (rel_type.contains("notesslide") || target.to_ascii_lowercase().contains("notesslide"))
+                && !target.trim().is_empty()
+            {
+                return Some(normalize_pptx_rel_target("ppt/slides", &target));
+            }
+        }
+    }
+    None
+}
+
+fn ordered_pptx_slide_entries(archive: &mut ZipArchive<File>) -> Vec<(usize, String)> {
+    // 1. Prefer authoritative order from ppt/presentation.xml + ppt/_rels/presentation.xml.rels
+    if let (Some(pres_xml), Some(pres_rels)) = (
+        read_zip_utf8_bounded(archive, "ppt/presentation.xml"),
+        read_zip_utf8_bounded(archive, "ppt/_rels/presentation.xml.rels"),
+    ) {
+        let rel_map = parse_rels_targets(&pres_rels);
+        let mut ordered = Vec::new();
+        for tok in tokenize_xml(&pres_xml) {
+            if let XmlToken::Start {
+                local_name: "sldId",
+                attrs,
+                ..
+            } = tok
+                && let Some(rid) = get_attr(attrs, "id")
+                && let Some(target) = rel_map.get(&rid)
+            {
+                let entry_name = normalize_pptx_rel_target("ppt", target);
+                let num = entry_name
+                    .rsplit('/')
+                    .next()
+                    .and_then(|f| f.strip_prefix("slide"))
+                    .and_then(|s| s.strip_suffix(".xml"))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(ordered.len() + 1);
+                ordered.push((num, entry_name));
+            }
+        }
+        if !ordered.is_empty() {
+            return ordered;
+        }
     }
 
+    // 2. Fallback: numeric sort over ppt/slides/slideN.xml
     let mut slide_entries: Vec<(usize, String)> = Vec::new();
     for idx in 0..archive.len() {
         if let Ok(entry) = archive.by_index(idx) {
@@ -763,7 +1049,17 @@ fn extract_pptx_fast(path: &Path) -> Option<Vec<StructuredChunk>> {
         }
     }
     slide_entries.sort_by_key(|(num, _)| *num);
+    slide_entries
+}
 
+fn extract_pptx_fast(path: &Path) -> Option<Vec<StructuredChunk>> {
+    let mut archive = open_zip(path)?;
+    // Validate required presentation root part exists.
+    if archive.by_name("ppt/presentation.xml").is_err() {
+        return None;
+    }
+
+    let slide_entries = ordered_pptx_slide_entries(&mut archive);
     if slide_entries.is_empty() {
         return Some(Vec::new());
     }
@@ -774,7 +1070,14 @@ fn extract_pptx_fast(path: &Path) -> Option<Vec<StructuredChunk>> {
             continue;
         };
         let (title, body_texts, tables) = parse_pptx_slide_xml(&slide_xml);
-        let notes_entry = format!("ppt/notesSlides/notesSlide{slide_num}.xml");
+
+        // Resolve exact linked notes slide via ppt/slides/_rels/<slide>.xml.rels first.
+        let file_part = entry_name.rsplit('/').next().unwrap_or("slide1.xml");
+        let rels_entry = format!("ppt/slides/_rels/{file_part}.rels");
+        let notes_entry = read_zip_utf8_bounded(&mut archive, &rels_entry)
+            .and_then(|rels_xml| find_linked_notes_target(&rels_xml))
+            .unwrap_or_else(|| format!("ppt/notesSlides/notesSlide{slide_num}.xml"));
+
         let notes = read_zip_utf8_bounded(&mut archive, &notes_entry)
             .map(|xml| extract_pptx_notes_text(&xml))
             .unwrap_or_default();
@@ -791,21 +1094,26 @@ fn extract_pptx_fast(path: &Path) -> Option<Vec<StructuredChunk>> {
     Some(chunk_deck_slides(&slides))
 }
 
+struct PptxShapeFrame {
+    is_title: bool,
+    paras: Vec<String>,
+}
+
+struct PptxTableFrame {
+    rows: Vec<Vec<String>>,
+    current_row: Vec<String>,
+    current_cell_paras: Vec<String>,
+}
+
 fn parse_pptx_slide_xml(xml: &str) -> (String, Vec<String>, Vec<Vec<Vec<String>>>) {
     let mut title = String::new();
     let mut body_texts: Vec<String> = Vec::new();
     let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
 
-    let mut in_sp = false;
-    let mut sp_is_title = false;
-    let mut sp_paras: Vec<String> = Vec::new();
+    let mut sp_stack: Vec<PptxShapeFrame> = Vec::new();
+    let mut tbl_stack: Vec<PptxTableFrame> = Vec::new();
 
-    let mut in_tbl = false;
-    let mut current_tbl: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_cell_paras: Vec<String> = Vec::new();
-
-    let mut in_p = false;
+    let mut p_depth: usize = 0;
     let mut p_buf = String::new();
     let mut in_t = false;
 
@@ -817,81 +1125,96 @@ fn parse_pptx_slide_xml(xml: &str) -> (String, Vec<String>, Vec<Vec<Vec<String>>
                 self_closing,
             } => match local_name {
                 "sp" if !self_closing => {
-                    in_sp = true;
-                    sp_is_title = false;
-                    sp_paras.clear();
+                    sp_stack.push(PptxShapeFrame {
+                        is_title: false,
+                        paras: Vec::new(),
+                    });
                 }
-                "ph" if in_sp => {
+                "ph" if !sp_stack.is_empty() => {
                     if let Some(ph_type) = get_attr(attrs, "type")
                         && matches!(
                             ph_type.to_ascii_lowercase().as_str(),
                             "title" | "ctrtitle"
                         )
+                        && let Some(sp) = sp_stack.last_mut()
                     {
-                        sp_is_title = true;
+                        sp.is_title = true;
                     }
                 }
                 "tbl" if !self_closing => {
-                    in_tbl = true;
-                    current_tbl.clear();
+                    tbl_stack.push(PptxTableFrame {
+                        rows: Vec::new(),
+                        current_row: Vec::new(),
+                        current_cell_paras: Vec::new(),
+                    });
                 }
-                "tr" if in_tbl && !self_closing => {
-                    current_row.clear();
+                "tr" if !tbl_stack.is_empty() && !self_closing => {
+                    if let Some(tbl) = tbl_stack.last_mut() {
+                        tbl.current_row.clear();
+                    }
                 }
-                "tc" if in_tbl && !self_closing => {
-                    current_cell_paras.clear();
+                "tc" if !tbl_stack.is_empty() && !self_closing => {
+                    if let Some(tbl) = tbl_stack.last_mut() {
+                        tbl.current_cell_paras.clear();
+                    }
                 }
-                "p" if (in_sp || in_tbl) && !self_closing => {
-                    in_p = true;
+                "p" if (!sp_stack.is_empty() || !tbl_stack.is_empty()) && !self_closing => {
+                    p_depth += 1;
                     p_buf.clear();
                 }
-                "t" if in_p && !self_closing => {
+                "t" if p_depth > 0 && !self_closing => {
                     in_t = true;
                 }
-                "br" if in_p => {
+                "br" if p_depth > 0 => {
                     p_buf.push('\n');
                 }
                 _ => {}
             },
             XmlToken::End { local_name } => match local_name {
                 "t" => in_t = false,
-                "p" if in_p => {
-                    in_p = false;
+                "p" if p_depth > 0 => {
+                    p_depth = p_depth.saturating_sub(1);
                     let trimmed = p_buf.trim();
                     if !trimmed.is_empty() {
-                        if in_tbl {
-                            current_cell_paras.push(trimmed.to_string());
-                        } else if in_sp {
-                            sp_paras.push(trimmed.to_string());
+                        if let Some(tbl) = tbl_stack.last_mut() {
+                            tbl.current_cell_paras.push(trimmed.to_string());
+                        } else if let Some(sp) = sp_stack.last_mut() {
+                            sp.paras.push(trimmed.to_string());
                         }
                     }
                     p_buf.clear();
                 }
-                "sp" if in_sp => {
-                    in_sp = false;
-                    let joined = sp_paras.join("\n");
-                    if !joined.trim().is_empty() {
-                        if sp_is_title && title.is_empty() {
-                            title = joined;
-                        } else {
-                            body_texts.push(joined);
+                "sp" if !sp_stack.is_empty() => {
+                    if let Some(sp) = sp_stack.pop() {
+                        let joined = sp.paras.join("\n");
+                        if !joined.trim().is_empty() {
+                            if sp.is_title && title.is_empty() {
+                                title = joined;
+                            } else {
+                                body_texts.push(joined);
+                            }
                         }
                     }
-                    sp_paras.clear();
                 }
-                "tc" if in_tbl => {
-                    current_row.push(current_cell_paras.join(" "));
-                    current_cell_paras.clear();
-                }
-                "tr" if in_tbl => {
-                    if !current_row.is_empty() {
-                        current_tbl.push(std::mem::take(&mut current_row));
+                "tc" if !tbl_stack.is_empty() => {
+                    if let Some(tbl) = tbl_stack.last_mut() {
+                        tbl.current_row.push(tbl.current_cell_paras.join(" "));
+                        tbl.current_cell_paras.clear();
                     }
                 }
-                "tbl" if in_tbl => {
-                    in_tbl = false;
-                    if !current_tbl.is_empty() {
-                        tables.push(std::mem::take(&mut current_tbl));
+                "tr" if !tbl_stack.is_empty() => {
+                    if let Some(tbl) = tbl_stack.last_mut()
+                        && !tbl.current_row.is_empty()
+                    {
+                        let row = std::mem::take(&mut tbl.current_row);
+                        tbl.rows.push(row);
+                    }
+                }
+                "tbl" if !tbl_stack.is_empty() => {
+                    if let Some(tbl) = tbl_stack.pop()
+                        && !tbl.rows.is_empty()
+                    {
+                        tables.push(tbl.rows);
                     }
                 }
                 _ => {}

@@ -69,8 +69,9 @@ max_read_file_bytes = 33554432
 # - "strict": Legacy strict mode; also requires approval for destructive/print Craft App tools.
 hitl_level = "balanced"
 # Allow agent to read files outside the job workspace (read-only; writes are always sandboxed).
-# Note: Only DeckCraft and FigCraft support repeatable --automation-read-root CLI flags for external dirs;
-# single-root ArtCraft CLIs (WordCraft, PdfCraft, CADCraft) confine reads to workspaces_dir, and GridCraft uses `mcp` without root flags.
+# Note: CADCraft, DeckCraft, and FigCraft support repeatable --automation-read-root CLI flags for external dirs;
+# single-root ArtCraft CLIs (WordCraft, PdfCraft) reject repeated --automation-read-root and confine reads to workspaces_dir,
+# and GridCraft uses `mcp` without root flags.
 allow_external_read = false
 # Optional directory whitelist when allow_external_read is true (empty = any readable path).
 allowed_read_dirs = []

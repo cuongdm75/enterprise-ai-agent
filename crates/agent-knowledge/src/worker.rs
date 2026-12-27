@@ -120,6 +120,73 @@ impl IngestionWorker {
             .await
     }
 
+    /// Forces re-extraction and re-indexing of `file_path` even if its `blake3_hash` is unchanged.
+    pub async fn reindex_file(
+        &self,
+        workspace_id: &str,
+        file_path: &Path,
+        tag: &str,
+    ) -> Result<IngestOutcome> {
+        let _permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| KnowledgeError::CliExecution("ingestion semaphore closed".to_string()))?;
+
+        if let Some(delay) = self.rate_limit_delay
+            && !delay.is_zero()
+        {
+            tokio::time::sleep(delay).await;
+        }
+
+        self.ingestor
+            .ingest_file_with_options(workspace_id, file_path, tag, true)
+            .await
+    }
+
+    /// Retries all documents in `workspace_id` currently marked `index_status = 'failed'`.
+    pub async fn retry_failed_in_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(PathBuf, Result<IngestOutcome>)>> {
+        let failed_docs: Vec<(String, String)> = self.ingestor.store().with_conn(|conn| {
+            use rusqlite::params;
+            let mut stmt = conn.prepare(
+                "SELECT file_path, tag FROM documents WHERE workspace_id = ?1 AND index_status = 'failed' ORDER BY file_path ASC",
+            )?;
+            let rows = stmt.query_map(params![workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+
+        let mut handles = Vec::with_capacity(failed_docs.len());
+        for (fp, tag) in failed_docs {
+            let path = PathBuf::from(&fp);
+            let ws = workspace_id.to_string();
+            let worker = self.clone();
+            let handle = tokio::spawn(async move {
+                worker.reindex_file(&ws, Path::new(&fp), &tag).await
+            });
+            handles.push((path, handle));
+        }
+
+        let mut results = Vec::with_capacity(handles.len());
+        for (path, handle) in handles {
+            let outcome = match handle.await {
+                Ok(res) => res,
+                Err(join_err) => Err(KnowledgeError::CliExecution(format!(
+                    "retry task failed: {join_err}"
+                ))),
+            };
+            results.push((path, outcome));
+        }
+        Ok(results)
+    }
+
     /// Spawns a single [`IngestionJob`] onto the Tokio runtime off the caller's thread.
     pub fn submit_file(&self, job: IngestionJob) -> JoinHandle<Result<IngestOutcome>> {
         let worker = self.clone();
@@ -244,6 +311,9 @@ impl IngestionWorker {
     }
 
     /// Spawns a persistent background worker loop consuming jobs from a bounded `mpsc` channel.
+    ///
+    /// Acquires the semaphore permit **before** spawning each task so in-flight task count is
+    /// strictly bounded to `max_concurrent_jobs` and backpressure propagates to senders.
     pub fn spawn_background_channel(
         &self,
         channel_capacity: usize,
@@ -252,9 +322,22 @@ impl IngestionWorker {
         let worker = self.clone();
         let loop_handle = tokio::spawn(async move {
             while let Some(job) = rx.recv().await {
+                let Ok(permit) = worker.semaphore.clone().acquire_owned().await else {
+                    break;
+                };
                 let w = worker.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = w.run_job(job.clone()).await {
+                    let _permit = permit;
+                    if let Some(delay) = w.rate_limit_delay
+                        && !delay.is_zero()
+                    {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if let Err(err) = w
+                        .ingestor
+                        .ingest_file(&job.workspace_id, &job.file_path, &job.tag)
+                        .await
+                    {
                         tracing::warn!(
                             file = %job.file_path.display(),
                             workspace = %job.workspace_id,

@@ -247,9 +247,13 @@ impl PolicyEngine {
                 | "doc__ooxml_validate"
                 | "doc__ooxml_read_part"
                 | "doc__xlsx_audit"
+                | "doc__dxf_qto"
                 | "doc__pptx_inventory"
                 | "doc__pdf_check_bboxes"
                 | "doc__pdf_extract"
+                | "cad__agent_folders"
+                | "cad__screenshot"
+                | "cad__ui_inspect"
                 | "research__web_search"
                 | "web_search"
                 | "research__web_read_urls"
@@ -3055,6 +3059,8 @@ fn is_key_read_arg(
                 | "deck__insert_picture"
                 | "word__insert_picture"
                 | "fig__place_image"
+                | "doc__dxf_qto"
+                // Legacy mock-only CAD tool names kept for compatibility with existing configs/tests.
                 | "cad__read_drawing"
                 | "cad__check_drawing_standards"
                 | "pdf__render_preview"
@@ -3302,6 +3308,20 @@ mod tests {
             engine.classify_with_args("cad__render", &json!({ "path": "out.png" })),
             PermissionTier::DraftWrite
         );
+        // CADCraft 0.22.1 read-only inspection / GUI observation tools vs interactive click
+        for tool in [
+            "cad__agent_folders",
+            "cad__screenshot",
+            "cad__ui_inspect",
+            "doc__dxf_qto",
+        ] {
+            assert_eq!(
+                engine.classify(tool),
+                PermissionTier::ReadOnly,
+                "`{tool}` must be ReadOnly"
+            );
+        }
+        assert_eq!(engine.classify("cad__ui_click"), PermissionTier::DraftWrite);
 
         // Balanced default: local Craft destructive/print tools stay DraftWrite,
         // while external messaging & business writes stay ExternalSideEffect.
@@ -3755,6 +3775,7 @@ mod tests {
             "doc__ooxml_validate",
             "doc__ooxml_read_part",
             "doc__xlsx_audit",
+            "doc__dxf_qto",
             "doc__pptx_inventory",
             "doc__pdf_check_bboxes",
         ] {

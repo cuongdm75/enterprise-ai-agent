@@ -1,13 +1,18 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use agent_llm::{ChatRequest, LlmProvider};
 use agent_types::Message;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use resvg::tiny_skia::{Color, Pixmap, Transform};
+use resvg::usvg::{self, FontdbResolver, Resolvers, fontdb};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::verifier::{
     MAX_TEXT_VERIFY_BYTES, VerificationIssue, read_bounded_utf8,
@@ -15,6 +20,15 @@ use crate::verifier::{
 };
 
 const MAX_PNG_READ_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SVG_READ_BYTES: u64 = 16 * 1024 * 1024;
+const SVG_MIN_DIM: u32 = 32;
+const SVG_MAX_DIM: u32 = 2400;
+const SVG_DEFAULT_DIM: f32 = 1200.0;
+const CLI_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+const CAD_FONT_FALLBACK: &str = "Arial,Segoe UI,Noto Sans,DejaVu Sans";
+const PDF_RENDER_DPI: u32 = 150;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const CANVAS_W: u32 = 800;
 const CANVAS_H: u32 = 600;
@@ -22,6 +36,8 @@ const MARGIN_X: u32 = 28;
 const HEADER_H: u32 = 44;
 const LINE_HEIGHT: u32 = 14;
 const CHAR_ADVANCE: u32 = 7;
+
+static SVG_FONT_RESOLVER: OnceLock<FontdbResolver> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,13 +56,59 @@ pub struct VisualVerifyOutcome {
     pub issues: Vec<VerificationIssue>,
 }
 
-/// Renders text/markdown/csv artifacts into 800x600 PNG previews inside `<workspace>/.previews/`
-/// and performs deterministic layout checks + optional Vision LLM verification.
+struct VisionJob {
+    raw_path: String,
+    prompt: String,
+    b64_png: String,
+}
+
+#[derive(Clone, Copy)]
+enum CliLookup {
+    Auto,
+    #[cfg(test)]
+    Disabled,
+}
+
+/// Renders text/markdown/csv/office/pdf/cad/svg/png artifacts into PNG previews inside
+/// `<workspace>/.previews/` (or validates `.png` directly) and performs deterministic layout
+/// checks + optional Vision LLM verification.
 pub async fn verify_visual(
     workspace: &Path,
     touched_files: &[String],
     vision_llm: Option<&dyn LlmProvider>,
     vision_model_enabled: bool,
+) -> VisualVerifyOutcome {
+    verify_visual_with_apps_dir(workspace, None, touched_files, vision_llm, vision_model_enabled)
+        .await
+}
+
+/// Same as [`verify_visual`], with an optional explicit `apps_dir` override for locating
+/// `cadcraft-cli` and `pdfcraft-cli`.
+pub async fn verify_visual_with_apps_dir(
+    workspace: &Path,
+    apps_dir: Option<&Path>,
+    touched_files: &[String],
+    vision_llm: Option<&dyn LlmProvider>,
+    vision_model_enabled: bool,
+) -> VisualVerifyOutcome {
+    verify_visual_inner(
+        workspace,
+        apps_dir,
+        touched_files,
+        vision_llm,
+        vision_model_enabled,
+        CliLookup::Auto,
+    )
+    .await
+}
+
+async fn verify_visual_inner(
+    workspace: &Path,
+    apps_dir: Option<&Path>,
+    touched_files: &[String],
+    vision_llm: Option<&dyn LlmProvider>,
+    vision_model_enabled: bool,
+    cli_lookup: CliLookup,
 ) -> VisualVerifyOutcome {
     let previews_dir = workspace.join(".previews");
     let mut unique = Vec::new();
@@ -57,143 +119,424 @@ pub async fn verify_visual(
     }
     let need_vision = vision_model_enabled && vision_llm.is_some();
 
-    // Offload all synchronous filesystem I/O, document validation, PNG rendering, and base64
-    // encoding onto Tokio's blocking pool so async LLM/MCP tasks are never stalled.
-    let (mut outcome, vision_jobs) = match tokio::task::spawn_blocking(move || {
-        let mut outcome = VisualVerifyOutcome::default();
-        let mut vision_jobs: Vec<(String, String, String)> = Vec::new();
+    let mut outcome = VisualVerifyOutcome::default();
+    let mut vision_jobs: Vec<VisionJob> = Vec::new();
 
-        if let Err(e) = fs::create_dir_all(&previews_dir) {
-            tracing::warn!(error = %e, "failed to create .previews dir");
-            return (outcome, vision_jobs);
+    if let Err(e) = tokio::fs::create_dir_all(&previews_dir).await {
+        tracing::warn!(error = %e, "failed to create .previews dir");
+        return outcome;
+    }
+
+    let cad_cli: Option<PathBuf> = match cli_lookup {
+        CliLookup::Auto => {
+            let needs_cad = unique.iter().any(|p| {
+                matches!(
+                    file_ext_lower(Path::new(p)).as_str(),
+                    "dwg" | "dxf" | "svg"
+                )
+            });
+            if needs_cad {
+                find_craft_cli(apps_dir, workspace, "cad", &platform_cli_name("cadcraft-cli"))
+            } else {
+                None
+            }
+        }
+        #[cfg(test)]
+        CliLookup::Disabled => None,
+    };
+
+    let pdf_cli: Option<PathBuf> = match cli_lookup {
+        CliLookup::Auto => {
+            let needs_pdf = unique
+                .iter()
+                .any(|p| file_ext_lower(Path::new(p)) == "pdf");
+            if needs_pdf {
+                find_craft_cli(apps_dir, workspace, "pdf", &platform_cli_name("pdfcraft-cli"))
+            } else {
+                None
+            }
+        }
+        #[cfg(test)]
+        CliLookup::Disabled => None,
+    };
+
+    for raw in unique {
+        let path = Path::new(&raw);
+        if !path.exists() || !path.is_file() {
+            continue;
+        }
+        let ext = file_ext_lower(path);
+        if !matches!(
+            ext.as_str(),
+            "md" | "txt" | "csv" | "docx" | "xlsx" | "pptx" | "pdf" | "dwg" | "dxf" | "svg" | "png"
+        ) {
+            continue;
         }
 
-        for raw in unique {
-            let path = Path::new(&raw);
-            if !path.exists() || !path.is_file() {
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if !matches!(
-                ext.as_str(),
-                "md" | "txt" | "csv" | "docx" | "xlsx" | "pptx" | "pdf"
-            ) {
-                continue;
-            }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preview")
+            .to_string();
+        let png_path = previews_dir.join(format!("{file_name}.png"));
 
-            let mut is_binary_summary = false;
-            let content = if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "pdf") {
-                match validate_binary_office_or_pdf_file(&raw, &ext, path) {
-                    Err(issue) => {
+        match ext.as_str() {
+            "png" => {
+                let p = path.to_path_buf();
+                let raw_clone = raw.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let (w, h) = validate_png_file(&p)?;
+                    let b64 = if need_vision {
+                        read_bounded_png(&p).ok().map(|b| BASE64.encode(&b))
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((w, h, b64))
+                })
+                .await;
+
+                match res {
+                    Ok(Ok((width, height, b64_opt))) => {
+                        outcome.previews.push(RenderedPreview {
+                            source_path: raw.clone(),
+                            png_path: raw.clone(),
+                            width,
+                            height,
+                            overflow_lines: 0,
+                            broken_tables: 0,
+                        });
+                        if let Some(b64_png) = b64_opt {
+                            vision_jobs.push(VisionJob {
+                                raw_path: raw_clone,
+                                prompt: image_vision_prompt(&file_name),
+                                b64_png,
+                            });
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        outcome.issues.push(VerificationIssue {
+                            file_path: raw,
+                            message: format!("PNG image validation failed: {e}"),
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "png validation blocking task failed");
+                    }
+                }
+            }
+            "svg" => {
+                let src_path = path.to_path_buf();
+                let out_png = png_path.clone();
+                let raw_check = raw.clone();
+                let ext_check = ext.clone();
+                let prep = tokio::task::spawn_blocking(move || {
+                    if let Err(issue) =
+                        validate_binary_office_or_pdf_file(&raw_check, &ext_check, &src_path)
+                    {
+                        return Err(Some(issue));
+                    }
+                    let svg_text = match read_bounded_utf8(&src_path, MAX_SVG_READ_BYTES) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => {
+                            return Err(Some(VerificationIssue {
+                                file_path: raw_check,
+                                message: "SVG file exceeds size cap or is not valid UTF-8"
+                                    .to_string(),
+                            }));
+                        }
+                        Err(e) => {
+                            return Err(Some(VerificationIssue {
+                                file_path: raw_check,
+                                message: format!("Failed to read SVG file: {e}"),
+                            }));
+                        }
+                    };
+                    match render_svg_to_png(&svg_text, &src_path, &out_png) {
+                        Ok(_) => Ok(Ok(())),
+                        Err(e) => Ok(Err(e)),
+                    }
+                })
+                .await;
+
+                let resvg_ok = match prep {
+                    Ok(Err(Some(issue))) => {
                         outcome.issues.push(issue);
                         continue;
                     }
-                    Ok(Some(summary)) => {
-                        is_binary_summary = true;
-                        summary
+                    Ok(Err(None)) => continue,
+                    Ok(Ok(Ok(()))) => true,
+                    Ok(Ok(Err(resvg_err))) => {
+                        if let Some(ref cli) = cad_cli {
+                            tracing::debug!(error = %resvg_err, path = %raw, "resvg render failed; falling back to cadcraft-cli convert");
+                            match render_svg_via_cad_cli(cli, path, &png_path).await {
+                                Ok(()) => true,
+                                Err(cli_err) => {
+                                    outcome.issues.push(VerificationIssue {
+                                        file_path: raw,
+                                        message: format!(
+                                            "Visual preview render failed for SVG (resvg: {resvg_err}; cadcraft-cli: {cli_err})"
+                                        ),
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
+                            outcome.issues.push(VerificationIssue {
+                                file_path: raw,
+                                message: format!("Visual preview render failed for SVG: {resvg_err}"),
+                            });
+                            continue;
+                        }
                     }
-                    Ok(None) => match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
-                        Ok(Some(s)) => s,
-                        _ => continue,
-                    },
+                    Err(e) => {
+                        tracing::warn!(error = %e, "svg render blocking task failed");
+                        continue;
+                    }
+                };
+                if !resvg_ok {
+                    continue;
                 }
-            } else {
-                match read_bounded_utf8(path, MAX_TEXT_VERIFY_BYTES) {
-                    Ok(Some(s)) => s,
-                    _ => continue,
+
+                finalize_rendered_preview(
+                    &raw,
+                    &file_name,
+                    &png_path,
+                    need_vision,
+                    svg_vision_prompt(&file_name),
+                    &mut outcome,
+                    &mut vision_jobs,
+                )
+                .await;
+            }
+            "dwg" | "dxf" => {
+                let src_path = path.to_path_buf();
+                let raw_check = raw.clone();
+                let ext_check = ext.clone();
+                let check = tokio::task::spawn_blocking(move || {
+                    validate_binary_office_or_pdf_file(&raw_check, &ext_check, &src_path)
+                })
+                .await;
+                match check {
+                    Ok(Err(issue)) => {
+                        outcome.issues.push(issue);
+                        continue;
+                    }
+                    Ok(Ok(_)) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cad validation blocking task failed");
+                        continue;
+                    }
                 }
-            };
 
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("preview");
-            let png_path = previews_dir.join(format!("{file_name}.png"));
+                let Some(ref cli) = cad_cli else {
+                    tracing::debug!(
+                        path = %raw,
+                        "cadcraft-cli not found; gracefully skipping CAD visual preview"
+                    );
+                    continue;
+                };
 
-            let layout = if is_binary_summary {
-                LayoutAudit {
-                    overflow_lines: 0,
-                    broken_tables: 0,
-                    messages: Vec::new(),
+                if let Err(e) = render_cad_to_png(cli, path, &png_path).await {
+                    outcome.issues.push(VerificationIssue {
+                        file_path: raw,
+                        message: format!("CAD visual preview render failed: {e}"),
+                    });
+                    continue;
                 }
-            } else {
-                inspect_layout(&content, &ext)
-            };
-            if let Err(e) = render_text_to_png(file_name, &content, &png_path) {
-                outcome.issues.push(VerificationIssue {
-                    file_path: raw.clone(),
-                    message: format!("Visual preview render failed: {e}"),
-                });
-                continue;
+
+                finalize_rendered_preview(
+                    &raw,
+                    &file_name,
+                    &png_path,
+                    need_vision,
+                    cad_vision_prompt(&file_name),
+                    &mut outcome,
+                    &mut vision_jobs,
+                )
+                .await;
             }
+            "pdf" => {
+                let src_path = path.to_path_buf();
+                let raw_check = raw.clone();
+                let ext_check = ext.clone();
+                let check = tokio::task::spawn_blocking(move || {
+                    validate_binary_office_or_pdf_file(&raw_check, &ext_check, &src_path)
+                })
+                .await;
+                let summary = match check {
+                    Ok(Err(issue)) => {
+                        outcome.issues.push(issue);
+                        continue;
+                    }
+                    Ok(Ok(Some(s))) => s,
+                    Ok(Ok(None)) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "pdf validation blocking task failed");
+                        continue;
+                    }
+                };
 
-            // Verify the rendered PNG actually decodes cleanly.
-            if let Err(e) = validate_png_file(&png_path) {
-                outcome.issues.push(VerificationIssue {
-                    file_path: raw.clone(),
-                    message: format!("Rendered PNG preview is invalid: {e}"),
-                });
-                continue;
+                if let Some(ref cli) = pdf_cli {
+                    if let Err(e) = render_pdf_page1_to_png(cli, path, &png_path).await {
+                        outcome.issues.push(VerificationIssue {
+                            file_path: raw,
+                            message: format!("PDF page-1 preview render failed: {e}"),
+                        });
+                        continue;
+                    }
+                    finalize_rendered_preview(
+                        &raw,
+                        &file_name,
+                        &png_path,
+                        need_vision,
+                        pdf_vision_prompt(&file_name),
+                        &mut outcome,
+                        &mut vision_jobs,
+                    )
+                    .await;
+                } else {
+                    // Fallback to ASCII glyph_5x7 summary ONLY when pdfcraft-cli is unavailable.
+                    let out_png = png_path.clone();
+                    let name_clone = file_name.clone();
+                    let raw_clone = raw.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        render_text_to_png(&name_clone, &summary, &out_png)?;
+                        validate_png_file(&out_png)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok((width, height))) => {
+                            outcome.previews.push(RenderedPreview {
+                                source_path: raw_clone,
+                                png_path: png_path.to_string_lossy().to_string(),
+                                width,
+                                height,
+                                overflow_lines: 0,
+                                broken_tables: 0,
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            outcome.issues.push(VerificationIssue {
+                                file_path: raw_clone,
+                                message: format!("Visual preview render failed: {e}"),
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "pdf summary render blocking task failed");
+                        }
+                    }
+                }
             }
+            _ => {
+                // md, txt, csv, docx, xlsx, pptx
+                let src_path = path.to_path_buf();
+                let out_png = png_path.clone();
+                let raw_clone = raw.clone();
+                let ext_clone = ext.clone();
+                let name_clone = file_name.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut is_binary_summary = false;
+                    let content = if matches!(ext_clone.as_str(), "docx" | "xlsx" | "pptx") {
+                        match validate_binary_office_or_pdf_file(&raw_clone, &ext_clone, &src_path)
+                        {
+                            Err(issue) => return Err(Some(issue)),
+                            Ok(Some(summary)) => {
+                                is_binary_summary = true;
+                                summary
+                            }
+                            Ok(None) => match read_bounded_utf8(&src_path, MAX_TEXT_VERIFY_BYTES) {
+                                Ok(Some(s)) => s,
+                                _ => return Err(None),
+                            },
+                        }
+                    } else {
+                        match read_bounded_utf8(&src_path, MAX_TEXT_VERIFY_BYTES) {
+                            Ok(Some(s)) => s,
+                            _ => return Err(None),
+                        }
+                    };
 
-            for msg in &layout.messages {
-                outcome.issues.push(VerificationIssue {
-                    file_path: raw.clone(),
-                    message: msg.clone(),
-                });
+                    let layout = if is_binary_summary {
+                        LayoutAudit {
+                            overflow_lines: 0,
+                            broken_tables: 0,
+                            messages: Vec::new(),
+                        }
+                    } else {
+                        inspect_layout(&content, &ext_clone)
+                    };
+                    if let Err(e) = render_text_to_png(&name_clone, &content, &out_png) {
+                        return Err(Some(VerificationIssue {
+                            file_path: raw_clone,
+                            message: format!("Visual preview render failed: {e}"),
+                        }));
+                    }
+
+                    let (width, height) = match validate_png_file(&out_png) {
+                        Ok(dims) => dims,
+                        Err(e) => {
+                            return Err(Some(VerificationIssue {
+                                file_path: raw_clone,
+                                message: format!("Rendered PNG preview is invalid: {e}"),
+                            }));
+                        }
+                    };
+
+                    let b64 = if !is_binary_summary && need_vision {
+                        read_bounded_png(&out_png).ok().map(|b| BASE64.encode(&b))
+                    } else {
+                        None
+                    };
+                    Ok((layout, width, height, b64))
+                })
+                .await;
+
+                match res {
+                    Ok(Err(Some(issue))) => outcome.issues.push(issue),
+                    Ok(Err(None)) => continue,
+                    Ok(Ok((layout, width, height, b64_opt))) => {
+                        for msg in &layout.messages {
+                            outcome.issues.push(VerificationIssue {
+                                file_path: raw.clone(),
+                                message: msg.clone(),
+                            });
+                        }
+                        outcome.previews.push(RenderedPreview {
+                            source_path: raw.clone(),
+                            png_path: png_path.to_string_lossy().to_string(),
+                            width,
+                            height,
+                            overflow_lines: layout.overflow_lines,
+                            broken_tables: layout.broken_tables,
+                        });
+                        if let Some(b64_png) = b64_opt {
+                            vision_jobs.push(VisionJob {
+                                raw_path: raw,
+                                prompt: document_vision_prompt(&file_name),
+                                b64_png,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "visual verifier blocking task failed");
+                    }
+                }
             }
-
-            let preview = RenderedPreview {
-                source_path: raw.clone(),
-                png_path: png_path.to_string_lossy().to_string(),
-                width: CANVAS_W,
-                height: CANVAS_H,
-                overflow_lines: layout.overflow_lines,
-                broken_tables: layout.broken_tables,
-            };
-
-            if !is_binary_summary
-                && need_vision
-                && let Ok(bytes) = read_bounded_png(&png_path)
-            {
-                let b64 = BASE64.encode(&bytes);
-                let file_name_owned = file_name.to_string();
-                vision_jobs.push((raw, file_name_owned, b64));
-            }
-
-            outcome.previews.push(preview);
         }
-
-        (outcome, vision_jobs)
-    })
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            tracing::warn!(error = %err, "visual verifier blocking task failed");
-            return VisualVerifyOutcome::default();
-        }
-    };
+    }
 
     // Run Vision LLM checks concurrently across all rendered previews.
     if !vision_jobs.is_empty()
         && let Some(llm) = vision_llm
     {
-        let futs = vision_jobs.into_iter().map(|(raw, file_name, b64)| async move {
-            let prompt = format!(
-                "Inspect this rendered document preview PNG (`{file_name}`) for severe layout issues such as broken tables, overlapping text, or blank output. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
-            );
+        let futs = vision_jobs.into_iter().map(|job| async move {
             let res = llm
                 .chat(ChatRequest {
-                    messages: vec![Message::user_with_images(prompt, vec![b64])],
+                    messages: vec![Message::user_with_images(job.prompt, vec![job.b64_png])],
                     tools: Vec::new(),
                 })
                 .await;
-            (raw, res)
+            (job.raw_path, res)
         });
         for (raw, res) in futures::future::join_all(futs).await {
             match res {
@@ -215,6 +558,456 @@ pub async fn verify_visual(
     }
 
     outcome
+}
+
+fn file_ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn platform_cli_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
+}
+
+fn document_vision_prompt(file_name: &str) -> String {
+    format!(
+        "Inspect this rendered document preview PNG (`{file_name}`) for severe layout issues such as broken tables, overlapping text, or blank output. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
+    )
+}
+
+fn cad_vision_prompt(file_name: &str) -> String {
+    format!(
+        "Inspect this rendered monochrome CAD drawing preview PNG (`{file_name}`) for defects: text overlap, stray entities, blank canvas, unreadable annotations, missing or disconnected geometry, or clipped content. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
+    )
+}
+
+fn svg_vision_prompt(file_name: &str) -> String {
+    format!(
+        "Inspect this rendered SVG graphic preview PNG (`{file_name}`) for defects: text overlap, clipped labels, stray elements, blank canvas, or unreadable annotations. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
+    )
+}
+
+fn pdf_vision_prompt(file_name: &str) -> String {
+    format!(
+        "Inspect this rendered PDF page-1 preview PNG (`{file_name}`) for drawing or layout defects: overlapping text, clipped margins, blank canvas, broken tables, stray geometry, or unreadable annotations. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
+    )
+}
+
+fn image_vision_prompt(file_name: &str) -> String {
+    format!(
+        "Inspect this PNG image (`{file_name}`) for visual defects: blank canvas, overlapping or cut-off text, corrupted rendering, or unreadable annotations. Reply strictly as JSON: {{\"pass\": true/false, \"issues\": [\"...\"]}}."
+    )
+}
+
+async fn finalize_rendered_preview(
+    raw: &str,
+    _file_name: &str,
+    png_path: &Path,
+    need_vision: bool,
+    prompt: String,
+    outcome: &mut VisualVerifyOutcome,
+    vision_jobs: &mut Vec<VisionJob>,
+) {
+    let p = png_path.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || {
+        let (w, h) = validate_png_file(&p)?;
+        let b64 = if need_vision {
+            read_bounded_png(&p).ok().map(|b| BASE64.encode(&b))
+        } else {
+            None
+        };
+        Ok::<_, String>((w, h, b64))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((width, height, b64_opt))) => {
+            outcome.previews.push(RenderedPreview {
+                source_path: raw.to_string(),
+                png_path: png_path.to_string_lossy().to_string(),
+                width,
+                height,
+                overflow_lines: 0,
+                broken_tables: 0,
+            });
+            if let Some(b64_png) = b64_opt {
+                vision_jobs.push(VisionJob {
+                    raw_path: raw.to_string(),
+                    prompt,
+                    b64_png,
+                });
+            }
+        }
+        Ok(Err(e)) => {
+            outcome.issues.push(VerificationIssue {
+                file_path: raw.to_string(),
+                message: format!("Rendered PNG preview is invalid: {e}"),
+            });
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "rendered preview validation blocking task failed");
+        }
+    }
+}
+
+/// Locates a Craft CLI binary (`<app>/*/<binary_name>`):
+/// - When `apps_dir` is `Some(dir)` (explicitly scoped by caller/test harness), searches ONLY:
+///   1. `dir/<app>/*/<bin>`
+///   2. `<workspace>/../../apps/<app>/*/<bin>`
+///   3. `<workspace>/../apps/<app>/*/<bin>`
+///   without leaking into global `%LOCALAPPDATA%` or `PATH`.
+/// - When `apps_dir` is `None`, additionally falls back to:
+///   4. `%LOCALAPPDATA%/EnterpriseAIAgent/data/apps/<app>/*/<bin>`
+///   5. `PATH`
+///
+/// Hidden/staging directories (names starting with `.`) are skipped, and the highest version
+/// directory wins within each apps root.
+pub fn find_craft_cli(
+    apps_dir: Option<&Path>,
+    workspace: &Path,
+    app: &str,
+    binary_name: &str,
+) -> Option<PathBuf> {
+    let isolated = apps_dir.is_some();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = apps_dir {
+        roots.push(dir.to_path_buf());
+    }
+    roots.push(workspace.join("..").join("..").join("apps"));
+    roots.push(workspace.join("..").join("apps"));
+    if !isolated
+        && let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+    {
+        roots.push(
+            PathBuf::from(local_app_data)
+                .join("EnterpriseAIAgent")
+                .join("data")
+                .join("apps"),
+        );
+    }
+
+    for root in &roots {
+        if let Some(found) = find_highest_version_cli_in_root(root, app, binary_name) {
+            return Some(found);
+        }
+    }
+
+    if !isolated
+        && let Some(path_var) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(found) = find_binary_in_dir(&dir, binary_name) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+fn find_highest_version_cli_in_root(root: &Path, app: &str, binary_name: &str) -> Option<PathBuf> {
+    let app_dir = root.join(app);
+    let entries = fs::read_dir(&app_dir).ok()?;
+    let mut best: Option<(VersionKey, PathBuf)> = None;
+
+    for entry in entries.flatten() {
+        let dir_path = entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(bin_path) = find_binary_in_dir(&dir_path, binary_name) else {
+            continue;
+        };
+        let key = parse_version_key(&name);
+        if best
+            .as_ref()
+            .is_none_or(|(best_key, _)| key > *best_key)
+        {
+            best = Some((key, bin_path));
+        }
+    }
+
+    best.map(|(_, path)| path)
+}
+
+fn find_binary_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> {
+    let exact = dir.join(binary_name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    #[cfg(windows)]
+    {
+        if !binary_name.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = dir.join(format!("{binary_name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionKey {
+    core: Vec<u64>,
+    is_release: bool,
+    raw: String,
+}
+
+fn parse_version_key(name: &str) -> VersionKey {
+    let trimmed = name
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    let (core_str, suffix) = match trimmed.find(['-', '+']) {
+        Some(idx) => (&trimmed[..idx], Some(&trimmed[idx + 1..])),
+        None => (trimmed, None),
+    };
+    let core: Vec<u64> = core_str
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect();
+    VersionKey {
+        core,
+        is_release: suffix.is_none(),
+        raw: name.to_string(),
+    }
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn build_cli_command(cli: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+async fn run_cli_with_timeout(
+    mut cmd: tokio::process::Command,
+    label: &str,
+) -> Result<(), String> {
+    let output = tokio::time::timeout(CLI_RENDER_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("{label} timed out after {}s", CLI_RENDER_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("failed to spawn {label}: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        let snippet: String = detail.chars().take(400).collect();
+        return Err(format!(
+            "{label} exited with status {}{}",
+            output.status,
+            if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(": {snippet}")
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Renders a `.dwg` or `.dxf` drawing to a high-contrast monochrome PNG on a white background
+/// using `cadcraft-cli run` + `pagesetup monochrome.ctb` + `plot "CADCraft PNG"`.
+async fn render_cad_to_png(cli: &Path, input: &Path, out_png: &Path) -> Result<(), String> {
+    let _ = tokio::fs::remove_file(out_png).await;
+    let abs_in = absolutize_path(input);
+    let abs_out = absolutize_path(out_png);
+    let plot_params = json!({
+        "layout": "Model",
+        "device": "CADCraft PNG",
+        "plotArea": "extents",
+        "fit": true,
+        "landscape": true,
+        "path": abs_out.to_string_lossy(),
+    });
+
+    let mut cmd = build_cli_command(cli);
+    cmd.arg("run")
+        .arg(&abs_in)
+        .arg("--fontfallback")
+        .arg(CAD_FONT_FALLBACK)
+        .arg("--cmd")
+        .arg(r#"pagesetup {"layout":"Model","plotStyleTable":"monochrome.ctb"}"#)
+        .arg("--cmd")
+        .arg(format!("plot {plot_params}"));
+
+    run_cli_with_timeout(cmd, "cadcraft-cli").await
+}
+
+/// Fallback SVG->PNG render via `cadcraft-cli convert` when `resvg` cannot render an SVG.
+async fn render_svg_via_cad_cli(cli: &Path, input: &Path, out_png: &Path) -> Result<(), String> {
+    let _ = tokio::fs::remove_file(out_png).await;
+    let abs_in = absolutize_path(input);
+    let abs_out = absolutize_path(out_png);
+
+    let mut cmd = build_cli_command(cli);
+    cmd.arg("convert")
+        .arg(&abs_in)
+        .arg(&abs_out)
+        .arg("--fontfallback")
+        .arg(CAD_FONT_FALLBACK)
+        .arg("--view")
+        .arg("extents");
+
+    run_cli_with_timeout(cmd, "cadcraft-cli convert").await
+}
+
+/// Renders page 1 of a PDF to PNG at 150 DPI using `pdfcraft-cli render`.
+async fn render_pdf_page1_to_png(cli: &Path, input: &Path, out_png: &Path) -> Result<(), String> {
+    let _ = tokio::fs::remove_file(out_png).await;
+    let abs_in = absolutize_path(input);
+    let abs_out = absolutize_path(out_png);
+
+    let mut cmd = build_cli_command(cli);
+    cmd.arg("render")
+        .arg(&abs_in)
+        .arg("--page")
+        .arg("1")
+        .arg("--dpi")
+        .arg(PDF_RENDER_DPI.to_string())
+        .arg("--out")
+        .arg(&abs_out);
+
+    run_cli_with_timeout(cmd, "pdfcraft-cli render").await
+}
+
+fn svg_font_resolver() -> &'static FontdbResolver {
+    SVG_FONT_RESOLVER.get_or_init(|| {
+        FontdbResolver::new(|| {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            for (setter, candidates) in [
+                (
+                    fontdb::Database::set_sans_serif_family as fn(&mut fontdb::Database, String),
+                    &[
+                        "Segoe UI",
+                        "Arial",
+                        "Noto Sans",
+                        "DejaVu Sans",
+                        "Liberation Sans",
+                    ][..],
+                ),
+                (
+                    fontdb::Database::set_serif_family as fn(&mut fontdb::Database, String),
+                    &["Times New Roman", "Georgia", "Noto Serif", "DejaVu Serif"][..],
+                ),
+                (
+                    fontdb::Database::set_monospace_family as fn(&mut fontdb::Database, String),
+                    &["Consolas", "Courier New", "DejaVu Sans Mono"][..],
+                ),
+            ] {
+                if let Some(&family) = candidates.iter().find(|&&name| {
+                    let q = fontdb::Query {
+                        families: &[fontdb::Family::Name(name)],
+                        ..fontdb::Query::default()
+                    };
+                    db.query(&q).is_some()
+                }) {
+                    setter(&mut db, family.to_string());
+                }
+            }
+            db
+        })
+    })
+}
+
+fn render_svg_to_png(svg_text: &str, src_path: &Path, out_path: &Path) -> Result<(u32, u32), String> {
+    let mut opt = usvg::Options {
+        font_family: if cfg!(windows) {
+            "Segoe UI".to_string()
+        } else {
+            "DejaVu Sans".to_string()
+        },
+        ..usvg::Options::default()
+    };
+    if let Some(parent) = src_path.parent() {
+        opt.resources_dir = Some(parent.to_path_buf());
+    }
+    let resolvers = Resolvers {
+        font: svg_font_resolver(),
+        ..Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(svg_text, &opt, &resolvers)
+        .map_err(|e| format!("SVG parse failed: {e}"))?;
+
+    let intrinsic = tree.size();
+    let src_w = if intrinsic.width().is_finite() && intrinsic.width() > 0.0 {
+        intrinsic.width()
+    } else {
+        SVG_DEFAULT_DIM
+    };
+    let src_h = if intrinsic.height().is_finite() && intrinsic.height() > 0.0 {
+        intrinsic.height()
+    } else {
+        SVG_DEFAULT_DIM
+    };
+
+    let max_side = src_w.max(src_h);
+    let scale = if max_side > SVG_MAX_DIM as f32 {
+        SVG_MAX_DIM as f32 / max_side
+    } else if max_side < 400.0 {
+        (800.0 / max_side).min(4.0)
+    } else {
+        1.0
+    };
+    let target_w = ((src_w * scale).round() as u32).clamp(SVG_MIN_DIM, SVG_MAX_DIM);
+    let target_h = ((src_h * scale).round() as u32).clamp(SVG_MIN_DIM, SVG_MAX_DIM);
+
+    let mut pixmap = Pixmap::new(target_w, target_h)
+        .ok_or_else(|| format!("failed to allocate {target_w}x{target_h} canvas for SVG"))?;
+    pixmap.fill(Color::WHITE);
+
+    let sx = target_w as f32 / src_w;
+    let sy = target_h as f32 / src_h;
+    let uniform = sx.min(sy);
+    let tx = (target_w as f32 - src_w * uniform) * 0.5;
+    let ty = (target_h as f32 - src_h * uniform) * 0.5;
+    let transform = Transform::from_row(uniform, 0.0, 0.0, uniform, tx, ty);
+
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let png_bytes = pixmap
+        .encode_png()
+        .map_err(|e| format!("failed to encode SVG preview PNG: {e}"))?;
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(out_path, &png_bytes).map_err(|e| e.to_string())?;
+    Ok((target_w, target_h))
 }
 
 struct LayoutAudit {
@@ -344,8 +1137,11 @@ fn read_bounded_png(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn validate_png_file(path: &Path) -> Result<(), String> {
+fn validate_png_file(path: &Path) -> Result<(u32, u32), String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() == 0 {
+        return Err("PNG file is empty (0 bytes)".to_string());
+    }
     if meta.len() > MAX_PNG_READ_BYTES {
         return Err(format!("PNG exceeds {} bytes cap", MAX_PNG_READ_BYTES));
     }
@@ -353,8 +1149,11 @@ fn validate_png_file(path: &Path) -> Result<(), String> {
     let decoder = png::Decoder::new(std::io::BufReader::new(file.take(MAX_PNG_READ_BYTES)));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
-    reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    Ok(())
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    if info.width == 0 || info.height == 0 {
+        return Err("PNG dimensions are zero".to_string());
+    }
+    Ok((info.width, info.height))
 }
 
 pub fn render_text_to_png(title: &str, content: &str, out_path: &Path) -> Result<(), String> {
@@ -566,6 +1365,50 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_llm::{ChatResponse, TokenUsage};
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct MockVisionLlm {
+        captured_prompts: Arc<Mutex<Vec<(String, usize)>>>,
+        reply: String,
+    }
+
+    #[async_trait]
+    impl LlmProvider for MockVisionLlm {
+        async fn chat(&self, req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+            for msg in &req.messages {
+                self.captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push((msg.content.clone(), msg.images.len()));
+            }
+            Ok(ChatResponse {
+                content: self.reply.clone(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn model_name(&self) -> &str {
+            "mock-vision"
+        }
+    }
+
+    fn write_tiny_png(path: &Path, width: u32, height: u32) {
+        let img = vec![255u8; (width * height * 3) as usize];
+        let file = File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&img).unwrap();
+    }
+
+    fn minimal_valid_pdf() -> Vec<u8> {
+        b"%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Count 1 /Kids [3 0 R] >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\ntrailer<< /Root 1 0 R >>\n%%EOF\n".to_vec()
+    }
 
     #[test]
     fn long_markdown_prose_and_fenced_pipes_do_not_false_positive() {
@@ -579,5 +1422,225 @@ mod tests {
             "unexpected layout issues: {:?}",
             audit.messages
         );
+    }
+
+    #[test]
+    fn find_craft_cli_skips_staging_and_picks_highest_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("apps");
+        let bin_name = platform_cli_name("pdfcraft-cli");
+
+        for ver in ["0.9.0", "0.22.1", "0.23.1-vector.1", ".staging-12345"] {
+            let dir = apps.join("pdf").join(ver);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(&bin_name), b"stub").unwrap();
+        }
+
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let found = find_craft_cli(Some(&apps), &ws, "pdf", &bin_name).unwrap();
+        assert!(
+            found.to_string_lossy().contains("0.23.1-vector.1"),
+            "expected 0.23.1-vector.1, got {}",
+            found.display()
+        );
+    }
+
+    #[test]
+    fn find_craft_cli_isolated_apps_dir_does_not_leak_global() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_apps = tmp.path().join("isolated_apps");
+        fs::create_dir_all(&empty_apps).unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let cad_bin = platform_cli_name("cadcraft-cli");
+        let pdf_bin = platform_cli_name("pdfcraft-cli");
+        assert!(
+            find_craft_cli(Some(&empty_apps), &ws, "cad", &cad_bin).is_none(),
+            "explicit empty apps_dir must not leak into global %LOCALAPPDATA% or PATH for cad"
+        );
+        assert!(
+            find_craft_cli(Some(&empty_apps), &ws, "pdf", &pdf_bin).is_none(),
+            "explicit empty apps_dir must not leak into global %LOCALAPPDATA% or PATH for pdf"
+        );
+    }
+
+    #[tokio::test]
+    async fn png_valid_and_corrupt_verification_and_vision_enqueue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_png = tmp.path().join("diagram.png");
+        write_tiny_png(&valid_png, 37, 23);
+        let corrupt_png = tmp.path().join("broken.png");
+        fs::write(&corrupt_png, b"not a real png").unwrap();
+
+        let mock = MockVisionLlm {
+            captured_prompts: Arc::new(Mutex::new(Vec::new())),
+            reply: r#"{"pass": false, "issues": ["blank canvas"]}"#.to_string(),
+        };
+        let files = vec![
+            valid_png.to_string_lossy().to_string(),
+            corrupt_png.to_string_lossy().to_string(),
+        ];
+        let out = verify_visual_with_apps_dir(tmp.path(), None, &files, Some(&mock), true).await;
+
+        assert_eq!(out.previews.len(), 1);
+        assert_eq!(out.previews[0].width, 37);
+        assert_eq!(out.previews[0].height, 23);
+        assert_eq!(out.previews[0].png_path, valid_png.to_string_lossy());
+        assert!(
+            out.issues
+                .iter()
+                .any(|i| i.file_path.contains("broken.png") && i.message.contains("PNG image validation failed")),
+            "expected corrupt PNG issue, got {:?}",
+            out.issues
+        );
+        assert!(
+            out.issues
+                .iter()
+                .any(|i| i.file_path.contains("diagram.png") && i.message.contains("blank canvas")),
+            "expected vision issue for diagram.png, got {:?}",
+            out.issues
+        );
+        let prompts = mock.captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].1, 1);
+    }
+
+    #[tokio::test]
+    async fn svg_renders_with_resvg_without_cli_and_enqueues_vision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svg_path = tmp.path().join("plan.svg");
+        fs::write(
+            &svg_path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><rect x="10" y="10" width="220" height="100" fill="none" stroke="black" stroke-width="2"/><text x="30" y="65" font-size="18" fill="black">Phòng bơm</text></svg>"#,
+        )
+        .unwrap();
+
+        let mock = MockVisionLlm {
+            captured_prompts: Arc::new(Mutex::new(Vec::new())),
+            reply: r#"{"pass": true, "issues": []}"#.to_string(),
+        };
+        let files = vec![svg_path.to_string_lossy().to_string()];
+        let out =
+            verify_visual_inner(tmp.path(), None, &files, Some(&mock), true, CliLookup::Disabled)
+                .await;
+
+        assert!(out.issues.is_empty(), "unexpected issues: {:?}", out.issues);
+        assert_eq!(out.previews.len(), 1);
+        assert!(out.previews[0].width >= SVG_MIN_DIM && out.previews[0].height >= SVG_MIN_DIM);
+        let (w, h) = validate_png_file(Path::new(&out.previews[0].png_path)).unwrap();
+        assert_eq!((w, h), (out.previews[0].width, out.previews[0].height));
+        assert_eq!(mock.captured_prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dxf_dwg_gracefully_skip_and_pdf_falls_back_when_cli_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dxf = tmp.path().join("floor.dxf");
+        fs::write(&dxf, "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n").unwrap();
+        let dwg = tmp.path().join("floor.dwg");
+        fs::write(&dwg, b"AC1032\x00\x00\x00\x00").unwrap();
+        let pdf = tmp.path().join("sheet.pdf");
+        fs::write(&pdf, minimal_valid_pdf()).unwrap();
+
+        let mock = MockVisionLlm {
+            captured_prompts: Arc::new(Mutex::new(Vec::new())),
+            reply: r#"{"pass": true, "issues": []}"#.to_string(),
+        };
+        let files = vec![
+            dxf.to_string_lossy().to_string(),
+            dwg.to_string_lossy().to_string(),
+            pdf.to_string_lossy().to_string(),
+        ];
+        let out =
+            verify_visual_inner(tmp.path(), None, &files, Some(&mock), true, CliLookup::Disabled)
+                .await;
+
+        assert!(
+            out.issues.is_empty(),
+            "expected graceful skip without issues, got {:?}",
+            out.issues
+        );
+        // Only PDF fallback summary preview should be emitted when CLIs are unavailable.
+        assert_eq!(out.previews.len(), 1);
+        assert!(out.previews[0].source_path.ends_with("sheet.pdf"));
+        assert_eq!(out.previews[0].width, CANVAS_W);
+        assert_eq!(out.previews[0].height, CANVAS_H);
+        // ASCII PDF fallback summary is NOT enqueued to Vision LLM.
+        assert!(mock.captured_prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_mep_floorplan_dxf_and_pdf_render_and_enqueue_vision() {
+        let scratch = Path::new(
+            r"C:\Users\cuong\.gemini\antigravity\brain\ba2ede87-587e-4c90-b209-364a98164b8f\scratch\cad_work",
+        );
+        let dxf = scratch.join("mep_floorplan.dxf");
+        let pdf = scratch.join("mep_floorplan.pdf");
+        if !dxf.is_file() || !pdf.is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let has_cad =
+            find_craft_cli(None, tmp.path(), "cad", &platform_cli_name("cadcraft-cli")).is_some();
+        let has_pdf =
+            find_craft_cli(None, tmp.path(), "pdf", &platform_cli_name("pdfcraft-cli")).is_some();
+        if !has_cad && !has_pdf {
+            return;
+        }
+
+        let mock = MockVisionLlm {
+            captured_prompts: Arc::new(Mutex::new(Vec::new())),
+            reply: r#"{"pass": true, "issues": []}"#.to_string(),
+        };
+        let files = vec![
+            dxf.to_string_lossy().to_string(),
+            pdf.to_string_lossy().to_string(),
+        ];
+        let out = verify_visual_with_apps_dir(tmp.path(), None, &files, Some(&mock), true).await;
+        assert!(out.issues.is_empty(), "live render issues: {:?}", out.issues);
+
+        if has_cad {
+            let dxf_prev = out
+                .previews
+                .iter()
+                .find(|p| p.source_path.ends_with("mep_floorplan.dxf"))
+                .expect("missing DXF preview");
+            assert!(dxf_prev.width > 1000 && dxf_prev.height > 1000);
+            let (w, h) = validate_png_file(Path::new(&dxf_prev.png_path)).unwrap();
+            assert_eq!((w, h), (dxf_prev.width, dxf_prev.height));
+        }
+
+        if has_pdf {
+            let pdf_prev = out
+                .previews
+                .iter()
+                .find(|p| p.source_path.ends_with("mep_floorplan.pdf"))
+                .expect("missing PDF preview");
+            assert_ne!(
+                (pdf_prev.width, pdf_prev.height),
+                (CANVAS_W, CANVAS_H),
+                "expected real PDF page-1 render dims, not ASCII fallback"
+            );
+        }
+
+        let prompts = mock.captured_prompts.lock().unwrap();
+        let expected_jobs = usize::from(has_cad) + usize::from(has_pdf);
+        assert_eq!(prompts.len(), expected_jobs);
+        if has_cad {
+            assert!(
+                prompts
+                    .iter()
+                    .any(|(p, n)| *n == 1 && p.contains("monochrome CAD") && p.contains("stray entities"))
+            );
+        }
+        if has_pdf {
+            assert!(
+                prompts
+                    .iter()
+                    .any(|(p, n)| *n == 1 && p.contains("PDF page-1"))
+            );
+        }
     }
 }

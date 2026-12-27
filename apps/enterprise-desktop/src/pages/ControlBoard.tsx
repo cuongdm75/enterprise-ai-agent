@@ -19,6 +19,7 @@ import {
   openArtifactExternal,
 } from "../utils/artifacts";
 import ArtifactPreviewPanel from "../components/ArtifactPreviewPanel";
+import CitationChips, { hybridHitToCitationChip } from "../components/CitationChips";
 import SwarmTopologyView from "../components/SwarmTopologyView";
 
 export interface ControlBoardProps {
@@ -924,16 +925,24 @@ export default function ControlBoard({
               )}
             </div>
 
-            {detail.citations.length > 0 && (
+            {((detail.citationHits && detail.citationHits.length > 0) ||
+              detail.citations.length > 0) && (
               <div>
                 <div className="section-title">Trích dẫn tri thức doanh nghiệp</div>
-                <div className="card" style={{ padding: 10 }}>
-                  {detail.citations.map((cit, i) => (
-                    <div key={i} style={{ fontSize: 13 }}>
-                      Áp dụng theo: <strong>{cit}</strong>
-                    </div>
-                  ))}
-                </div>
+                {detail.citationHits && detail.citationHits.length > 0 ? (
+                  <CitationChips
+                    citations={detail.citationHits.map(hybridHitToCitationChip)}
+                    compact
+                  />
+                ) : (
+                  <div className="card" style={{ padding: 10 }}>
+                    {detail.citations.map((cit, i) => (
+                      <div key={i} style={{ fontSize: 13 }}>
+                        Áp dụng theo: <strong>{cit}</strong>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

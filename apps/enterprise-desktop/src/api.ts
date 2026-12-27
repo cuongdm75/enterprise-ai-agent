@@ -1261,6 +1261,124 @@ export interface KbIndexingUpdatedEvent {
   reason: string;
 }
 
+export interface KbDocumentDto {
+  id: string;
+  workspaceId: string;
+  filePath: string;
+  relPath: string | null;
+  fileName: string;
+  ext: string;
+  appSource: string;
+  blake3Hash: string;
+  sizeBytes: number;
+  mtimeSecs: number;
+  tag: string;
+  indexStatus: string;
+  requiredApp: string | null;
+  errorMessage: string | null;
+  chunkCount: number;
+  indexedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  sourceType: string;
+  sourceUrl: string | null;
+  domain: string | null;
+}
+
+export interface KbDocumentListPageDto {
+  items: KbDocumentDto[];
+  total: number;
+}
+
+export interface KbChunkDto {
+  id: number;
+  chunkUid: string;
+  docId: string;
+  workspaceId: string;
+  chunkIndex: number;
+  structuralPath: string;
+  heading: string;
+  content: string;
+  tokenEstimate: number;
+  charCount: number;
+  metadataJson: string | null;
+  createdAt: string;
+}
+
+export interface KbHealthDto {
+  totalWorkspaces: number;
+  totalDocuments: number;
+  indexedDocuments: number;
+  failedDocuments: number;
+  pendingCliDocuments: number;
+  totalChunks: number;
+  totalVecRows: number;
+  totalFtsRows: number;
+  orphanVecRows: number;
+  embedderId: string;
+  embedderDim: number;
+  healthy: boolean;
+}
+
+export interface KbRepairDto {
+  orphanVecsRemoved: number;
+  ftsRebuilt: boolean;
+  docCountsReconciled: number;
+}
+
+export interface KbAddFileResultDto {
+  docId: string;
+  status: string;
+  totalChunks: number;
+  embeddedChunks: number;
+  reusedChunks: number;
+  requiredApp: string | null;
+}
+
+export interface KbListDocumentsParams {
+  workspaceId?: string | null;
+  status?: string | null;
+  tag?: string | null;
+  sourceType?: string | null;
+  query?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+export interface KbAddManualNoteInput {
+  workspaceId: string;
+  title: string;
+  content: string;
+  tag?: string | null;
+  sourceKind?: string | null;
+}
+
+export interface KbUpdateDocumentMetadataInput {
+  docId: string;
+  title?: string | null;
+  tag?: string | null;
+  workspaceId?: string | null;
+}
+
+export interface KbUpdateDocumentContentInput {
+  docId: string;
+  content: string;
+  title?: string | null;
+  tag?: string | null;
+}
+
+export interface KbUpdateChunkInput {
+  chunkId: number;
+  heading?: string | null;
+  content: string;
+}
+
+export interface KbRenameWorkspaceInput {
+  workspaceId: string;
+  name: string;
+  description?: string | null;
+}
+
 // ---- Phase 4: Web Research & Deep Research ----
 
 export type ResearchStage =
@@ -1794,12 +1912,84 @@ export const api = {
     query: string,
     workspaceId?: string | null,
     topK?: number | null,
+    tagFilter?: string | null,
+    sourceTypeFilter?: string | null,
   ) =>
     invoke<HybridCitationHit[]>("kb_hybrid_search", {
       query,
       workspaceId: workspaceId ?? null,
       topK: topK ?? null,
+      tagFilter: tagFilter ?? null,
+      sourceTypeFilter: sourceTypeFilter ?? null,
     }),
+  kbListDocuments: (params: KbListDocumentsParams = {}) =>
+    invoke<KbDocumentListPageDto>("kb_list_documents", {
+      workspaceId: params.workspaceId ?? null,
+      status: params.status ?? null,
+      tag: params.tag ?? null,
+      sourceType: params.sourceType ?? null,
+      query: params.query ?? null,
+      limit: params.limit ?? null,
+      offset: params.offset ?? null,
+    }),
+  kbGetDocumentChunks: (docId: string) =>
+    invoke<KbChunkDto[]>("kb_get_document_chunks", { docId }),
+  kbAddFile: (
+    filePath: string,
+    workspaceId?: string | null,
+    tag?: string | null,
+  ) =>
+    invoke<KbAddFileResultDto>("kb_add_file", {
+      filePath,
+      workspaceId: workspaceId ?? null,
+      tag: tag ?? null,
+    }),
+  kbAddManualNote: (input: KbAddManualNoteInput) =>
+    invoke<KbDocumentDto>("kb_add_manual_note", {
+      workspaceId: input.workspaceId,
+      title: input.title,
+      content: input.content,
+      tag: input.tag ?? null,
+      sourceKind: input.sourceKind ?? null,
+    }),
+  kbUpdateDocumentMetadata: (input: KbUpdateDocumentMetadataInput) =>
+    invoke<KbDocumentDto>("kb_update_document_metadata", {
+      docId: input.docId,
+      title: input.title ?? null,
+      tag: input.tag ?? null,
+      workspaceId: input.workspaceId ?? null,
+    }),
+  kbUpdateDocumentContent: (input: KbUpdateDocumentContentInput) =>
+    invoke<KbDocumentDto>("kb_update_document_content", {
+      docId: input.docId,
+      content: input.content,
+      title: input.title ?? null,
+      tag: input.tag ?? null,
+    }),
+  kbUpdateChunk: (input: KbUpdateChunkInput) =>
+    invoke<KbChunkDto>("kb_update_chunk", {
+      chunkId: input.chunkId,
+      heading: input.heading ?? null,
+      content: input.content,
+    }),
+  kbDeleteDocument: (docId: string) =>
+    invoke<boolean>("kb_delete_document", { docId }),
+  kbDeleteChunk: (chunkId: number) =>
+    invoke<boolean>("kb_delete_chunk", { chunkId }),
+  kbReindexDocument: (docId: string) =>
+    invoke<KbAddFileResultDto>("kb_reindex_document", { docId }),
+  kbRetryFailed: (workspaceId?: string | null) =>
+    invoke<number>("kb_retry_failed", {
+      workspaceId: workspaceId ?? null,
+    }),
+  kbRenameWorkspace: (input: KbRenameWorkspaceInput) =>
+    invoke<boolean>("kb_rename_workspace", {
+      workspaceId: input.workspaceId,
+      name: input.name,
+      description: input.description ?? null,
+    }),
+  kbGetHealth: () => invoke<KbHealthDto>("kb_get_health", {}),
+  kbRepairIndex: () => invoke<KbRepairDto>("kb_repair_index", {}),
   kbBackupDb: (destPath?: string | null, compacted?: boolean | null) =>
     invoke<KbBackupResponse>("kb_backup_db", {
       destPath: destPath ?? null,

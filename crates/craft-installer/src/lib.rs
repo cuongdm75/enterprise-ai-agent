@@ -23,6 +23,10 @@ const SIDECAR_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum total uncompressed bytes permitted when extracting a single archive (1 GiB zip-bomb cap).
 pub const MAX_EXTRACTED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default font fallback chain for CADCraft MCP rendering and Vietnamese Unicode text.
+pub const CADCRAFT_DEFAULT_FONT_FALLBACK: &str = "Arial,Segoe UI,Noto Sans,DejaVu Sans";
+/// Default localhost TCP control port used when launching CADCraft GUI for live MCP sync.
+pub const CADCRAFT_DEFAULT_CONTROL_PORT: u16 = 7979;
 const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTRY_LOCK_STALE: Duration = Duration::from_secs(30);
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -877,7 +881,26 @@ pub fn default_artcraft_mcp_args(
                 vec!["mcp".to_string()]
             }
         }
-        "cad" | "deck" => vec![
+        "cad" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--fontfallback".to_string(),
+                    CADCRAFT_DEFAULT_FONT_FALLBACK.to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec![
+                    "mcp".to_string(),
+                    "--fontfallback".to_string(),
+                    CADCRAFT_DEFAULT_FONT_FALLBACK.to_string(),
+                ]
+            }
+        }
+        "deck" => vec![
             "mcp".to_string(),
             "--automation-read-root".to_string(),
             read_str,
@@ -961,6 +984,27 @@ pub fn default_artcraft_mcp_args_with_roots(
         }
     }
     sanitize_artcraft_mcp_args(app_name, &args)
+}
+
+/// MCP launch arguments for attaching `cadcraft-cli mcp` to a live CADCraft GUI window
+/// listening on `127.0.0.1:<control_port>`.
+pub fn cadcraft_live_gui_mcp_args(control_port: u16) -> Vec<String> {
+    vec![
+        "mcp".to_string(),
+        "--connect".to_string(),
+        format!("127.0.0.1:{control_port}"),
+        "--lazy".to_string(),
+        "--fontfallback".to_string(),
+        CADCRAFT_DEFAULT_FONT_FALLBACK.to_string(),
+    ]
+}
+
+/// GUI launch arguments for `cadcraft.exe` (optionally exposing `--control <port>`).
+pub fn cadcraft_gui_launch_args(control_port: Option<u16>) -> Vec<String> {
+    match control_port {
+        Some(port) => vec!["--control".to_string(), port.to_string()],
+        None => Vec::new(),
+    }
 }
 
 pub fn probe_binary_version(binary_path: &Path) -> Option<String> {
@@ -3006,6 +3050,67 @@ mod tests {
         assert_eq!(
             default_artcraft_mcp_args("grid", &tmp.path().join("gridcraft-cli.exe"), &root, &root),
             vec!["mcp".to_string()]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("cad", &tmp.path().join("cadcraft-cli.exe"), &root, &root),
+            vec![
+                "mcp".to_string(),
+                "--fontfallback".to_string(),
+                CADCRAFT_DEFAULT_FONT_FALLBACK.to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args(
+                "cad",
+                &tmp.path().join("cadcraft-cli.exe"),
+                Path::new(""),
+                Path::new("")
+            ),
+            vec![
+                "mcp".to_string(),
+                "--fontfallback".to_string(),
+                CADCRAFT_DEFAULT_FONT_FALLBACK.to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("deck", &tmp.path().join("deckcraft-cli.exe"), &root, &root),
+            vec![
+                "mcp".to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            cadcraft_live_gui_mcp_args(CADCRAFT_DEFAULT_CONTROL_PORT),
+            vec![
+                "mcp".to_string(),
+                "--connect".to_string(),
+                format!("127.0.0.1:{CADCRAFT_DEFAULT_CONTROL_PORT}"),
+                "--lazy".to_string(),
+                "--fontfallback".to_string(),
+                CADCRAFT_DEFAULT_FONT_FALLBACK.to_string(),
+            ]
+        );
+        assert_eq!(
+            cadcraft_gui_launch_args(Some(CADCRAFT_DEFAULT_CONTROL_PORT)),
+            vec!["--control".to_string(), CADCRAFT_DEFAULT_CONTROL_PORT.to_string()]
+        );
+        assert!(cadcraft_gui_launch_args(None).is_empty());
+
+        let cad_gui = tmp.path().join("cadcraft.exe");
+        let cad_cli = tmp.path().join("cadcraft-cli.exe");
+        fs::write(&cad_gui, b"cad-gui").unwrap();
+        fs::write(&cad_cli, b"cad-cli").unwrap();
+        assert_eq!(resolve_gui_sibling(&cad_cli), Some(cad_gui));
+        assert_eq!(
+            find_gui_binary_rel(tmp.path(), "cad", Path::new("cadcraft-cli.exe")),
+            Some(PathBuf::from("cadcraft.exe"))
         );
 
         // Non-`-cli` ArtCraft binaries also receive root confinement args (except grid & mocks).

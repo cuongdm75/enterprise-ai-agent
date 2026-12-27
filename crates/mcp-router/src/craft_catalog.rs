@@ -119,14 +119,14 @@ mod tests {
     #[test]
     fn bundled_catalog_and_overrides_cover_all_ten_craft_apps() {
         let tools = bundled_craft_tools().unwrap();
-        assert_eq!(tools.len(), 188);
+        assert_eq!(tools.len(), 189);
 
         let overrides = bundled_craft_overrides().unwrap();
-        assert_eq!(overrides.len(), 188);
+        assert_eq!(overrides.len(), 192);
 
         let embedder = default_embedder();
         let registry = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
-        assert_eq!(registry.len(), 188);
+        assert_eq!(registry.len(), 189);
         assert_eq!(registry.embedder_dim, 384);
 
         for app in [

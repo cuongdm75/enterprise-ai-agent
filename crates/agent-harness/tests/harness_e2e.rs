@@ -196,7 +196,7 @@ async fn e2e_pdf_grid_word_with_knowledge_citation_and_rollback() {
     let trace_path = paths.traces_dir.join(format!("{}.jsonl", job.id));
     let trace_content = fs::read_to_string(&trace_path).unwrap();
     assert!(
-        trace_content.contains("sop_bao_gia.md > Quy chuan PDF Grid Word"),
+        trace_content.contains("sop_bao_gia.md > Quy trinh Bao gia > Quy chuan PDF Grid Word"),
         "trace should contain knowledge citation; got:\n{trace_content}"
     );
 

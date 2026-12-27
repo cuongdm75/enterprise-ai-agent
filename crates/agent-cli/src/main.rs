@@ -211,13 +211,82 @@ enum LlmCmd {
 
 #[derive(Debug, Subcommand)]
 enum KnowledgeCmd {
-    /// Index .md and .txt documents in a directory
-    Index { dir: PathBuf },
-    /// Search indexed knowledge with citations
+    /// Index supported documents (PDF/Office/MD/TXT/CSV) in a directory
+    Index {
+        dir: PathBuf,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, default_value = "SOP")]
+        tag: String,
+    },
+    /// Ingest a single file into the Knowledge Base
+    AddFile {
+        file: PathBuf,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, default_value = "SOP")]
+        tag: String,
+    },
+    /// Add a manual note, Markdown entry, or Q&A item to the Knowledge Base
+    AddNote {
+        #[arg(long, default_value = "default")]
+        workspace: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        content_file: Option<PathBuf>,
+        #[arg(long, default_value = "NOTE")]
+        tag: String,
+        #[arg(long, default_value = "manual_note")]
+        source_kind: String,
+    },
+    /// List indexed knowledge documents
+    List {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        source_type: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show chunks stored for a document
+    Chunks {
+        doc_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search indexed knowledge with Hybrid RRF (FTS5 + Vector) and citations
     Search {
         query: String,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        source_type: Option<String>,
+        #[arg(long, default_value_t = 5)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a document and its chunks/vectors from the Knowledge Base
+    DeleteDoc { doc_id: String },
+    /// Show Knowledge Base health and consistency diagnostics
+    Health {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -391,8 +460,71 @@ async fn main() -> Result<()> {
             LlmCmd::Routes { json } => cmd_llm_routes(&paths, json),
         },
         Commands::Knowledge { sub } => match sub {
-            KnowledgeCmd::Index { dir } => cmd_kb_index(&paths, &dir),
-            KnowledgeCmd::Search { query, limit } => cmd_kb_search(&paths, &query, limit),
+            KnowledgeCmd::Index {
+                dir,
+                workspace,
+                tag,
+            } => cmd_kb_index(&paths, &dir, workspace.as_deref(), &tag).await,
+            KnowledgeCmd::AddFile {
+                file,
+                workspace,
+                tag,
+            } => cmd_kb_add_file(&paths, &file, workspace.as_deref(), &tag).await,
+            KnowledgeCmd::AddNote {
+                workspace,
+                title,
+                content,
+                content_file,
+                tag,
+                source_kind,
+            } => cmd_kb_add_note(
+                &paths,
+                &workspace,
+                &title,
+                content.as_deref(),
+                content_file.as_deref(),
+                &tag,
+                &source_kind,
+            ),
+            KnowledgeCmd::List {
+                workspace,
+                status,
+                tag,
+                source_type,
+                query,
+                limit,
+                offset,
+                json,
+            } => cmd_kb_list(
+                &paths,
+                workspace,
+                status,
+                tag,
+                source_type,
+                query,
+                limit,
+                offset,
+                json,
+            ),
+            KnowledgeCmd::Chunks { doc_id, json } => cmd_kb_chunks(&paths, &doc_id, json),
+            KnowledgeCmd::Search {
+                query,
+                workspace,
+                tag,
+                source_type,
+                limit,
+                json,
+            } => cmd_kb_search(
+                &paths,
+                &query,
+                workspace.as_deref(),
+                tag.as_deref(),
+                source_type.as_deref(),
+                limit,
+                json,
+            ),
+            KnowledgeCmd::DeleteDoc { doc_id } => cmd_kb_delete_doc(&paths, &doc_id),
+            KnowledgeCmd::Health { json } => cmd_kb_health(&paths, json),
         },
         Commands::Run {
             flow,
@@ -681,26 +813,195 @@ fn cmd_llm_routes(paths: &DataPaths, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_kb_index(paths: &DataPaths, dir: &Path) -> Result<()> {
+fn open_kb_runtime(paths: &DataPaths) -> Result<std::sync::Arc<AgentRuntime>> {
     paths.ensure_dirs()?;
-    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
-    let kb = KnowledgeStore::new(storage)?;
-    let count = kb.index_dir(dir)?;
-    println!("Indexed {count} knowledge sections from {}", dir.display());
+    AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: false,
+            open_knowledge: true,
+        },
+    )
+}
+
+async fn cmd_kb_index(
+    paths: &DataPaths,
+    dir: &Path,
+    workspace: Option<&str>,
+    tag: &str,
+) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let count = rt.knowledge_index_with_worker(dir, workspace, tag).await?;
+    println!("Indexed {count} knowledge chunks from {}", dir.display());
     Ok(())
 }
 
-fn cmd_kb_search(paths: &DataPaths, query: &str, limit: usize) -> Result<()> {
-    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
-    let kb = KnowledgeStore::new(storage)?;
-    let hits = kb.search(query, limit)?;
+async fn cmd_kb_add_file(
+    paths: &DataPaths,
+    file: &Path,
+    workspace: Option<&str>,
+    tag: &str,
+) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let res = rt.kb_add_file(file, workspace, Some(tag)).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+fn cmd_kb_add_note(
+    paths: &DataPaths,
+    workspace: &str,
+    title: &str,
+    content: Option<&str>,
+    content_file: Option<&Path>,
+    tag: &str,
+    source_kind: &str,
+) -> Result<()> {
+    let body = match (content, content_file) {
+        (Some(text), _) => text.to_string(),
+        (None, Some(path)) => fs::read_to_string(path)
+            .with_context(|| format!("failed to read content file {}", path.display()))?,
+        (None, None) => bail!("Provide either --content or --content-file"),
+    };
+    let rt = open_kb_runtime(paths)?;
+    let doc = rt.kb_add_manual_note(agent_knowledge::ManualKnowledgeInput {
+        workspace_id: workspace.to_string(),
+        title: title.to_string(),
+        content: body,
+        tag: tag.to_string(),
+        source_kind: source_kind.to_string(),
+    })?;
+    println!("{}", serde_json::to_string_pretty(&doc)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_kb_list(
+    paths: &DataPaths,
+    workspace: Option<String>,
+    status: Option<String>,
+    tag: Option<String>,
+    source_type: Option<String>,
+    query: Option<String>,
+    limit: usize,
+    offset: usize,
+    json_out: bool,
+) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let page = rt.kb_list_documents(&agent_knowledge::DocumentListFilter {
+        workspace_id: workspace,
+        status,
+        tag,
+        source_type,
+        query,
+        limit,
+        offset,
+    })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&page)?);
+        return Ok(());
+    }
+    if page.items.is_empty() {
+        println!("No matching knowledge documents.");
+        return Ok(());
+    }
+    println!("Documents ({} of {}):", page.items.len(), page.total);
+    for d in &page.items {
+        println!(
+            "  - {} | ws={} | status={} | tag={} | chunks={} | {}",
+            d.id, d.workspace_id, d.index_status, d.tag, d.chunk_count, d.file_name
+        );
+    }
+    Ok(())
+}
+
+fn cmd_kb_chunks(paths: &DataPaths, doc_id: &str, json_out: bool) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let chunks = rt.kb_get_document_chunks(doc_id)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&chunks)?);
+        return Ok(());
+    }
+    if chunks.is_empty() {
+        println!("No chunks found for document `{doc_id}`.");
+        return Ok(());
+    }
+    for c in &chunks {
+        println!(
+            "[#{} id={} tokens={}] {}",
+            c.chunk_index, c.id, c.token_estimate, c.structural_path
+        );
+        println!("    {}", c.content.lines().next().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn cmd_kb_search(
+    paths: &DataPaths,
+    query: &str,
+    workspace: Option<&str>,
+    tag: Option<&str>,
+    source_type: Option<&str>,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let hits = rt.retrieve_rag_citations_filtered(query, workspace, limit, tag, source_type)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&hits)?);
+        return Ok(());
+    }
     if hits.is_empty() {
         println!("No matching knowledge entries.");
         return Ok(());
     }
     for (idx, h) in hits.iter().enumerate() {
-        println!("[{}] {}", idx + 1, h.citation());
+        println!(
+            "[{}] {} (rrf={:.4}, fts={:?}, vec={:?})",
+            idx + 1,
+            h.citation(),
+            h.rrf_score,
+            h.fts_rank,
+            h.vec_rank
+        );
         println!("    {}", h.content.lines().next().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn cmd_kb_delete_doc(paths: &DataPaths, doc_id: &str) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let deleted = rt.kb_delete_document(doc_id)?;
+    if deleted {
+        println!("Deleted document `{doc_id}`.");
+    } else {
+        println!("Document `{doc_id}` not found.");
+    }
+    Ok(())
+}
+
+fn cmd_kb_health(paths: &DataPaths, json_out: bool) -> Result<()> {
+    let rt = open_kb_runtime(paths)?;
+    let health = rt.kb_get_health()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&health)?);
+    } else {
+        println!(
+            "Healthy: {} | Workspaces: {} | Docs: {} (indexed={}, failed={}, pending_cli={}) | Chunks: {} | Vec: {} (orphans={}) | FTS: {} | Embedder: {} ({}d)",
+            health.healthy,
+            health.total_workspaces,
+            health.total_documents,
+            health.indexed_documents,
+            health.failed_documents,
+            health.pending_cli_documents,
+            health.total_chunks,
+            health.total_vec_rows,
+            health.orphan_vec_rows,
+            health.total_fts_rows,
+            health.embedder_id,
+            health.embedder_dim
+        );
     }
     Ok(())
 }

@@ -466,14 +466,14 @@ fn before_vs_after_discovery_payload_and_prompt_context_benchmarks() {
     );
 
     // Full Turn Prompt Context Comparison:
-    // Baseline: 188 unminified Tier-1 tools + compacted Photo list_commands dump
+    // Baseline: 189 unminified Tier-1 tools + compacted Photo list_commands dump
     // After: <= 12 minified Tier-1 tools + <= 6 Tier-2 <relevant_subtools> block
     let all_tier1_specs: Vec<_> = tier1_reg
         .entries
         .iter()
         .filter_map(|e| tier1_reg.to_tool_spec_by_name(&e.full_name).ok())
         .collect();
-    assert_eq!(all_tier1_specs.len(), 188);
+    assert_eq!(all_tier1_specs.len(), 189);
     let (_, photo_raw, _) = build_discovery_payload_for_app(&by_app["photo"], true);
     let photo_base_dump = compact_list_commands_output("photo__command_list", &photo_raw).unwrap();
     let baseline_turn_tokens =

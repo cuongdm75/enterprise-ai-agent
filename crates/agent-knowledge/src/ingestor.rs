@@ -1,8 +1,11 @@
-//! Craft CLI Document Ingestor with `pending_cli` graceful queueing and incremental `blake3` deduplication.
+//! Document Ingestor with pure-Rust fast-path extraction, `pending_cli` graceful queueing,
+//! and incremental `blake3` deduplication.
 //!
-//! Uses ZERO external PDF or Office binary parser crates. All binary formats are extracted
-//! exclusively via installed Craft CLIs (`pdfcraft-cli`, `wordcraft-cli`, `gridcraft-cli`,
-//! `deckcraft-cli`) verified through [`ActiveCliLookup`].
+//! Attempts pure-Rust extraction first for `.pdf` (`pdf_fast` via `pdf_oxide`), `.docx` / `.pptx`
+//! (`ooxml_fast`), and `.xlsx` (`calamine` with XML fallback). Falls back gracefully to installed
+//! Craft CLIs (`pdfcraft-cli`, `wordcraft-cli`, `gridcraft-cli`, `deckcraft-cli`) verified through
+//! [`ActiveCliLookup`] for legacy binary formats (`.doc`, `.rtf`, `.odt`, `.deckcraft`), encrypted
+//! archives, or scanned PDFs requiring OCR.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -207,9 +210,10 @@ pub struct DrainReport {
     pub failed: usize,
 }
 
-/// Document ingestor coordinating Craft CLI extraction, structure-aware chunking,
-/// incremental `blake3` chunk deduplication, batch embedding via [`EmbeddingService`],
-/// and persistence into [`KnowledgeStore`].
+/// Document ingestor coordinating pure-Rust fast-paths (`pdf_fast`, `ooxml_fast`),
+/// Craft CLI extraction fallback, structure-aware chunking, incremental `blake3` chunk
+/// deduplication, batch embedding via [`EmbeddingService`] (or optional `onnx-fastembed`
+/// `MultilingualE5Small`), and persistence into [`KnowledgeStore`].
 #[derive(Clone)]
 pub struct CraftDocumentIngestor {
     store: KnowledgeStore,
@@ -217,6 +221,9 @@ pub struct CraftDocumentIngestor {
     embedder: Arc<EmbeddingService>,
     chunker_config: ChunkerConfig,
     embedding_batch_size: usize,
+    fast_path_enabled: bool,
+    #[cfg(feature = "onnx-fastembed")]
+    onnx_embedder: Option<Arc<std::sync::Mutex<fastembed::TextEmbedding>>>,
 }
 
 impl CraftDocumentIngestor {
@@ -231,6 +238,9 @@ impl CraftDocumentIngestor {
             embedder,
             chunker_config: ChunkerConfig::default(),
             embedding_batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+            fast_path_enabled: true,
+            #[cfg(feature = "onnx-fastembed")]
+            onnx_embedder: None,
         }
     }
 
@@ -241,6 +251,44 @@ impl CraftDocumentIngestor {
         let dim = store.embedder_dim();
         let embedder = Arc::new(EmbeddingService::local_only_with_dim(dim));
         Self::new(store, cli_lookup, embedder)
+    }
+
+    /// Creates an ingestor using `fastembed` (`MultilingualE5Small`, 384d, `"passage: "` prefix)
+    /// when compiled with `--features onnx-fastembed` and ONNX runtime/weights are available,
+    /// falling back gracefully to `LocalFallbackEmbedder` otherwise.
+    pub fn with_default_embedder(
+        store: KnowledgeStore,
+        cli_lookup: Arc<dyn ActiveCliLookup>,
+    ) -> Self {
+        #[cfg(feature = "onnx-fastembed")]
+        let mut ingestor = Self::with_local_embedder(store, cli_lookup);
+        #[cfg(not(feature = "onnx-fastembed"))]
+        let ingestor = Self::with_local_embedder(store, cli_lookup);
+        #[cfg(feature = "onnx-fastembed")]
+        if ingestor.store.embedder_dim() == 384 {
+            let opts = fastembed::InitOptions::new(fastembed::EmbeddingModel::MultilingualE5Small)
+                .with_show_download_progress(false);
+            match fastembed::TextEmbedding::try_new(opts) {
+                Ok(model) => {
+                    tracing::info!("initialized onnx-fastembed MultilingualE5Small (384d)");
+                    ingestor.onnx_embedder = Some(Arc::new(std::sync::Mutex::new(model)));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "onnx-fastembed initialization failed; falling back to LocalFallbackEmbedder"
+                    );
+                }
+            }
+        }
+        ingestor
+    }
+
+    /// Enables or disables pure-Rust fast-path extraction (`ooxml_fast` & `pdf_fast`) prior to
+    /// Craft CLI lookup. Enabled (`true`) by default.
+    pub fn with_fast_path_enabled(mut self, enabled: bool) -> Self {
+        self.fast_path_enabled = enabled;
+        self
     }
 
     pub fn with_chunker_config(mut self, config: ChunkerConfig) -> Self {
@@ -261,18 +309,33 @@ impl CraftDocumentIngestor {
         &self.embedder
     }
 
-    /// Ingests a single file into `workspace_id`.
-    ///
-    /// - If unchanged (`blake3_hash` matches and `index_status == 'indexed'`), skips immediately.
-    /// - If the required Craft CLI is missing/inactive, records `pending_cli` + enqueues in
-    ///   `indexing_queue` (`reason='missing_cli'`, `status='blocked_missing_cli'`) without failing.
-    /// - If modified, reuses cached vectors for unchanged `content_hash` chunks and calls
-    ///   `EmbeddingService::embed_batch` ONLY for new/changed chunks.
+    /// Ingests a single file into `workspace_id` (skipping unchanged `blake3_hash` files).
     pub async fn ingest_file(
         &self,
         workspace_id: &str,
         file_path: &Path,
         tag: &str,
+    ) -> Result<IngestOutcome> {
+        self.ingest_file_with_options(workspace_id, file_path, tag, false)
+            .await
+    }
+
+    /// Ingests a single file into `workspace_id` with optional `force_reindex`.
+    ///
+    /// - If `!force_reindex` and `blake3_hash` matches an already-indexed document, skips
+    ///   extraction & embedding; if `tag` changed, updates `documents.tag`, `updated_at`,
+    ///   and bumps `mutation_epoch`.
+    /// - Attempts pure-Rust fast-paths FIRST for `.docx`/`.xlsx`/`.pptx` (`ooxml_fast`) and
+    ///   `.pdf` (`pdf_fast`) BEFORE calling `cli_lookup.lookup_active_cli(app_name)`.
+    /// - Persists `index_status='indexing'` before extraction starts, and on extraction or
+    ///   embedding failure persists `index_status='failed'` + `error_message` and upserts
+    ///   `indexing_queue` (`status='failed'`, `reason='retry'`, `last_error`).
+    pub async fn ingest_file_with_options(
+        &self,
+        workspace_id: &str,
+        file_path: &Path,
+        tag: &str,
+        force_reindex: bool,
     ) -> Result<IngestOutcome> {
         let Some(source_kind) = DocumentSourceKind::from_path(file_path) else {
             return Ok(IngestOutcome::UnsupportedExtension {
@@ -300,96 +363,221 @@ impl CraftDocumentIngestor {
         // Ensure workspace exists
         self.store.ensure_workspace(workspace_id, workspace_id, None)?;
 
-        // Check existing document row
-        let existing: Option<(String, String, String, i64)> = self.store.with_conn(|conn| {
-            let row = conn
-                .query_row(
-                    r#"
-                    SELECT id, blake3_hash, index_status, chunk_count
-                    FROM documents
-                    WHERE workspace_id = ?1 AND file_path = ?2
-                    "#,
-                    params![workspace_id, &abs_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            Ok(row)
-        })?;
+        // Check existing document row (including `tag` so unchanged-hash tag updates persist)
+        let existing: Option<(String, String, String, i64, String)> =
+            self.store.with_conn(|conn| {
+                let row = conn
+                    .query_row(
+                        r#"
+                        SELECT id, blake3_hash, index_status, chunk_count, tag
+                        FROM documents
+                        WHERE workspace_id = ?1 AND file_path = ?2
+                        "#,
+                        params![workspace_id, &abs_str],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?;
+                Ok(row)
+            })?;
 
-        if let Some((ref doc_id, ref prev_hash, ref status, prev_chunks)) = existing
+        if !force_reindex
+            && let Some((ref doc_id, ref prev_hash, ref status, prev_chunks, ref prev_tag)) =
+                existing
             && status == "indexed"
             && prev_hash == &blake3_hash
             && prev_chunks > 0
         {
+            if prev_tag != &normalized_tag {
+                let now = Utc::now().to_rfc3339();
+                self.store.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE documents SET tag = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![doc_id, &normalized_tag, &now],
+                    )?;
+                    Ok(())
+                })?;
+                self.store.bump_mutation_epoch();
+            }
             return Ok(IngestOutcome::Unchanged {
                 doc_id: doc_id.clone(),
                 chunk_count: prev_chunks as usize,
             });
         }
 
-        // Resolve required Craft CLI if applicable (preserves `pending_cli` deferred queue
-        // when the required Craft app is not yet active in `installed_apps`).
-        let cli_binary = if let Some(app_name) = source_kind.required_craft_app() {
-            match self.cli_lookup.lookup_active_cli(app_name)? {
-                Some(bin) => Some(bin),
-                None => {
-                    let doc_id = self.record_pending_cli(
-                        workspace_id,
-                        &abs,
-                        &abs_str,
-                        &blake3_hash,
-                        size_bytes,
-                        mtime_secs,
-                        &normalized_tag,
-                        app_name,
-                        existing.as_ref().map(|(id, _, _, _)| id.as_str()),
-                    )?;
-                    return Ok(IngestOutcome::QueuedMissingCli {
-                        doc_id,
-                        required_app: app_name.to_string(),
-                    });
+        let doc_id = existing
+            .as_ref()
+            .map(|(id, _, _, _, _)| id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        // 1. P0 Fast-Path FIRST (zero subprocess spawns, before Craft CLI lookup).
+        let mut fast_chunks: Option<Vec<StructuredChunk>> = None;
+        let mut needs_ocr_warning: Option<String> = None;
+        let mut pdf_partial_chunks: Option<Vec<StructuredChunk>> = None;
+
+        if self.fast_path_enabled {
+            if crate::ooxml_fast::is_ooxml_fast_path_eligible(&abs, source_kind) {
+                let abs_fast = abs.clone();
+                let cfg_fast = self.chunker_config.clone();
+                fast_chunks = tokio::task::spawn_blocking(move || {
+                    crate::ooxml_fast::try_extract_ooxml_chunks(&abs_fast, source_kind, &cfg_fast)
+                })
+                .await
+                .ok()
+                .flatten();
+            } else if source_kind == DocumentSourceKind::Pdf
+                && crate::pdf_fast::is_pdf_fast_path_eligible(&abs)
+            {
+                let abs_fast = abs.clone();
+                let cfg_fast = self.chunker_config.clone();
+                let pdf_outcome = tokio::task::spawn_blocking(move || {
+                    crate::pdf_fast::try_extract_pdf_chunks(&abs_fast, &cfg_fast)
+                })
+                .await
+                .ok();
+                match pdf_outcome {
+                    Some(crate::pdf_fast::PdfFastOutcome::Extracted(chunks)) => {
+                        fast_chunks = Some(chunks);
+                    }
+                    Some(crate::pdf_fast::PdfFastOutcome::NeedsOcrFallback {
+                        reason,
+                        partial_chunks,
+                        ..
+                    }) => {
+                        tracing::warn!(file = %abs.display(), %reason, "pdf_fast flagged OCR fallback");
+                        needs_ocr_warning = Some(reason);
+                        if !partial_chunks.is_empty() {
+                            pdf_partial_chunks = Some(partial_chunks);
+                        }
+                    }
+                    Some(crate::pdf_fast::PdfFastOutcome::Unavailable(err)) => {
+                        tracing::debug!(file = %abs.display(), %err, "pdf_fast unavailable; falling back to CLI");
+                    }
+                    None => {}
                 }
+            }
+        }
+
+        // 2. Resolve Craft CLI ONLY when fast-path did not produce chunks and format requires a CLI.
+        let cli_binary = if fast_chunks.is_none() {
+            if let Some(app_name) = source_kind.required_craft_app() {
+                match self.cli_lookup.lookup_active_cli(app_name)? {
+                    Some(bin) => Some(bin),
+                    None => {
+                        if let Some(partial) = pdf_partial_chunks.take() {
+                            // Preserve readable pages from mixed PDF while keeping warning message.
+                            fast_chunks = Some(partial);
+                            None
+                        } else if let Some(ref ocr_reason) = needs_ocr_warning {
+                            self.record_document_failed(
+                                workspace_id,
+                                &doc_id,
+                                &abs,
+                                &abs_str,
+                                source_kind,
+                                &blake3_hash,
+                                size_bytes,
+                                mtime_secs,
+                                &normalized_tag,
+                                ocr_reason,
+                            )?;
+                            return Err(KnowledgeError::CliExecution(ocr_reason.clone()));
+                        } else {
+                            let queued_id = self.record_pending_cli(
+                                workspace_id,
+                                &abs,
+                                &abs_str,
+                                &blake3_hash,
+                                size_bytes,
+                                mtime_secs,
+                                &normalized_tag,
+                                app_name,
+                                existing.as_ref().map(|(id, _, _, _, _)| id.as_str()),
+                            )?;
+                            return Ok(IngestOutcome::QueuedMissingCli {
+                                doc_id: queued_id,
+                                required_app: app_name.to_string(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                None
             }
         } else {
             None
         };
 
-        // Fast-path: Pure-Rust OOXML extraction for `.docx`, `.xlsx`, `.pptx` (0 process spawns).
-        // Falls back to Craft CLIs only for legacy binary formats (`.doc`/`.rtf`/`.odt`), `.pdf`,
-        // encrypted archives, or parse errors.
-        let fast_ooxml_chunks = if crate::ooxml_fast::is_ooxml_fast_path_eligible(&abs, source_kind)
-        {
-            let abs_fast = abs.clone();
-            let cfg_fast = self.chunker_config.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::ooxml_fast::try_extract_ooxml_chunks(&abs_fast, source_kind, &cfg_fast)
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
+        // 3. Persist `index_status='indexing'` before extraction & embedding begin.
+        self.record_document_indexing(
+            workspace_id,
+            &doc_id,
+            &abs,
+            &abs_str,
+            source_kind,
+            &blake3_hash,
+            size_bytes,
+            mtime_secs,
+            &normalized_tag,
+        )?;
 
-        let chunks = if let Some(fast_chunks) = fast_ooxml_chunks {
-            fast_chunks
-        } else {
-            extract_structured_chunks(
+        // 4. Extract structured chunks (fast-path result or CLI/native extraction).
+        let chunks = match fast_chunks {
+            Some(fc) => fc,
+            None => match extract_structured_chunks(
                 &abs,
                 source_kind,
                 cli_binary.as_deref(),
                 &self.chunker_config,
             )
-            .await?
+            .await
+            {
+                Ok(c) => {
+                    if c.is_empty()
+                        && let Some(partial) = pdf_partial_chunks.take()
+                    {
+                        partial
+                    } else if c.is_empty()
+                        && let Some(ref ocr_reason) = needs_ocr_warning
+                    {
+                        let _ = self.record_document_failed(
+                            workspace_id,
+                            &doc_id,
+                            &abs,
+                            &abs_str,
+                            source_kind,
+                            &blake3_hash,
+                            size_bytes,
+                            mtime_secs,
+                            &normalized_tag,
+                            ocr_reason,
+                        );
+                        return Err(KnowledgeError::CliExecution(ocr_reason.clone()));
+                    } else {
+                        c
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = self.record_document_failed(
+                        workspace_id,
+                        &doc_id,
+                        &abs,
+                        &abs_str,
+                        source_kind,
+                        &blake3_hash,
+                        size_bytes,
+                        mtime_secs,
+                        &normalized_tag,
+                        &msg,
+                    );
+                    return Err(err);
+                }
+            },
         };
 
-        let doc_id = existing
-            .as_ref()
-            .map(|(id, _, _, _)| id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        // Commit with incremental content_hash vector reuse
-        let (embedded_chunks, reused_chunks) = self
+        // 5. Commit with incremental content_hash vector reuse (mark failed on embedding error).
+        let warning_opt = needs_ocr_warning.as_deref();
+        let (embedded_chunks, reused_chunks) = match self
             .commit_document_with_incremental_embeddings(
                 workspace_id,
                 &doc_id,
@@ -401,8 +589,28 @@ impl CraftDocumentIngestor {
                 mtime_secs,
                 &normalized_tag,
                 &chunks,
+                warning_opt,
             )
-            .await?;
+            .await
+        {
+            Ok(counts) => counts,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.record_document_failed(
+                    workspace_id,
+                    &doc_id,
+                    &abs,
+                    &abs_str,
+                    source_kind,
+                    &blake3_hash,
+                    size_bytes,
+                    mtime_secs,
+                    &normalized_tag,
+                    &msg,
+                );
+                return Err(err);
+            }
+        };
 
         Ok(IngestOutcome::Indexed {
             doc_id,
@@ -476,6 +684,7 @@ impl CraftDocumentIngestor {
                 mtime_secs,
                 &normalized_tag,
                 chunks,
+                None,
             )
             .await?;
 
@@ -644,6 +853,150 @@ impl CraftDocumentIngestor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn record_document_indexing(
+        &self,
+        workspace_id: &str,
+        doc_id: &str,
+        abs: &Path,
+        abs_str: &str,
+        source_kind: DocumentSourceKind,
+        blake3_hash: &str,
+        size_bytes: i64,
+        mtime_secs: i64,
+        tag: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let file_name = abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(abs_str)
+            .to_string();
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        self.store.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO documents (
+                    id, workspace_id, file_path, rel_path, file_name, ext, app_source,
+                    blake3_hash, size_bytes, mtime_secs, tag, index_status, required_app,
+                    error_message, chunk_count, indexed_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'indexing', NULL, NULL, 0, NULL, ?11, ?11)
+                ON CONFLICT(workspace_id, file_path) DO UPDATE SET
+                    blake3_hash = excluded.blake3_hash,
+                    size_bytes = excluded.size_bytes,
+                    mtime_secs = excluded.mtime_secs,
+                    tag = excluded.tag,
+                    index_status = 'indexing',
+                    error_message = NULL,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    doc_id,
+                    workspace_id,
+                    abs_str,
+                    &file_name,
+                    &ext,
+                    source_kind.app_source(),
+                    blake3_hash,
+                    size_bytes,
+                    mtime_secs,
+                    tag,
+                    &now,
+                ],
+            )?;
+            Ok(())
+        })?;
+        self.store.bump_mutation_epoch();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_document_failed(
+        &self,
+        workspace_id: &str,
+        doc_id: &str,
+        abs: &Path,
+        abs_str: &str,
+        source_kind: DocumentSourceKind,
+        blake3_hash: &str,
+        size_bytes: i64,
+        mtime_secs: i64,
+        tag: &str,
+        error_msg: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let file_name = abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(abs_str)
+            .to_string();
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let req_app = source_kind.required_craft_app().unwrap_or("native");
+
+        let actual_doc_id = self.store.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO documents (
+                    id, workspace_id, file_path, rel_path, file_name, ext, app_source,
+                    blake3_hash, size_bytes, mtime_secs, tag, index_status, required_app,
+                    error_message, chunk_count, indexed_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'failed', ?11, ?12, 0, NULL, ?13, ?13)
+                ON CONFLICT(workspace_id, file_path) DO UPDATE SET
+                    blake3_hash = excluded.blake3_hash,
+                    size_bytes = excluded.size_bytes,
+                    mtime_secs = excluded.mtime_secs,
+                    tag = excluded.tag,
+                    index_status = 'failed',
+                    required_app = excluded.required_app,
+                    error_message = excluded.error_message,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    doc_id,
+                    workspace_id,
+                    abs_str,
+                    &file_name,
+                    &ext,
+                    source_kind.app_source(),
+                    blake3_hash,
+                    size_bytes,
+                    mtime_secs,
+                    tag,
+                    source_kind.required_craft_app(),
+                    error_msg,
+                    &now,
+                ],
+            )?;
+            let id: String = conn.query_row(
+                "SELECT id FROM documents WHERE workspace_id = ?1 AND file_path = ?2",
+                params![workspace_id, abs_str],
+                |r| r.get(0),
+            )?;
+            Ok(id)
+        })?;
+
+        self.store.enqueue_indexing(&NewIndexingQueueItem {
+            doc_id: Some(actual_doc_id),
+            workspace_id: workspace_id.to_string(),
+            file_path: abs_str.to_string(),
+            required_app: req_app.to_string(),
+            reason: "retry".to_string(),
+            status: "failed".to_string(),
+            last_error: Some(error_msg.to_string()),
+        })?;
+        self.store.bump_mutation_epoch();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn commit_document_with_incremental_embeddings(
         &self,
         workspace_id: &str,
@@ -656,8 +1009,14 @@ impl CraftDocumentIngestor {
         mtime_secs: i64,
         tag: &str,
         chunks: &[StructuredChunk],
+        error_warning: Option<&str>,
     ) -> Result<(usize, usize)> {
         let target_dim = self.store.embedder_dim();
+        let file_name_for_ctx = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(abs_str)
+            .to_string();
 
         // 1. Load cached vectors for unchanged chunks of this document (`content_hash -> Vec<u8>`)
         let cached_vectors: HashMap<String, Vec<u8>> = self.store.with_conn(|conn| {
@@ -693,11 +1052,12 @@ impl CraftDocumentIngestor {
                 reused_count += 1;
             } else {
                 to_embed_indices.push(idx);
-                to_embed_texts.push(format!("{}\n{}", chunk.structural_path, chunk.content));
+                to_embed_texts.push(chunk.contextual_text_for_embedding(&file_name_for_ctx));
             }
         }
 
-        // 3. Batch-embed ONLY new or changed chunks via `llm_gateway::EmbeddingService::embed_batch`
+        // 3. Batch-embed ONLY new or changed chunks (ONNX MultilingualE5Small w/ "passage: " prefix
+        //    when enabled, else EmbeddingService / LocalFallbackEmbedder).
         let embedded_count = to_embed_texts.len();
         if !to_embed_texts.is_empty() {
             let batch_size = self.embedding_batch_size.max(1);
@@ -705,25 +1065,73 @@ impl CraftDocumentIngestor {
             while offset < to_embed_texts.len() {
                 let end = (offset + batch_size).min(to_embed_texts.len());
                 let slice = to_embed_texts[offset..end].to_vec();
-                let resp = self
-                    .embedder
-                    .embed_batch(EmbeddingRequest {
-                        model: self.embedder.default_model().to_string(),
-                        inputs: slice,
-                        dimensions: Some(target_dim),
-                    })
-                    .await
-                    .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
 
-                if resp.embeddings.len() != (end - offset) {
+                #[cfg(feature = "onnx-fastembed")]
+                let onnx_res: Option<Vec<Vec<f32>>> = if let Some(ref model_arc) = self.onnx_embedder
+                {
+                    let model_clone = Arc::clone(model_arc);
+                    let e5_inputs: Vec<String> =
+                        slice.iter().map(|t| format!("passage: {t}")).collect();
+                    let join_res = tokio::task::spawn_blocking(move || {
+                        let guard = model_clone
+                            .lock()
+                            .map_err(|_| KnowledgeError::LockPoisoned)?;
+                        guard
+                            .embed(e5_inputs, None)
+                            .map_err(|e| KnowledgeError::Embedding(e.to_string()))
+                    })
+                    .await;
+                    match join_res {
+                        Ok(Ok(vecs)) if vecs.len() == (end - offset) => Some(vecs),
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "onnx-fastembed batch failed; falling back to EmbeddingService");
+                            None
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                #[cfg(feature = "onnx-fastembed")]
+                let batch_vecs = if let Some(vecs) = onnx_res {
+                    vecs
+                } else {
+                    let resp = self
+                        .embedder
+                        .embed_batch(EmbeddingRequest {
+                            model: self.embedder.default_model().to_string(),
+                            inputs: slice,
+                            dimensions: Some(target_dim),
+                        })
+                        .await
+                        .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
+                    resp.embeddings
+                };
+
+                #[cfg(not(feature = "onnx-fastembed"))]
+                let batch_vecs = {
+                    let resp = self
+                        .embedder
+                        .embed_batch(EmbeddingRequest {
+                            model: self.embedder.default_model().to_string(),
+                            inputs: slice,
+                            dimensions: Some(target_dim),
+                        })
+                        .await
+                        .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
+                    resp.embeddings
+                };
+
+                if batch_vecs.len() != (end - offset) {
                     return Err(KnowledgeError::Embedding(format!(
                         "embedding batch count mismatch: expected {}, got {}",
                         end - offset,
-                        resp.embeddings.len()
+                        batch_vecs.len()
                     )));
                 }
 
-                for (rel_i, mut vec) in resp.embeddings.into_iter().enumerate() {
+                for (rel_i, mut vec) in batch_vecs.into_iter().enumerate() {
                     normalize_vec_nonzero(&mut vec, target_dim);
                     let chunk_idx = to_embed_indices[offset + rel_i];
                     resolved_blobs[chunk_idx] = Some(encode_vec_slice(&vec));
@@ -764,7 +1172,7 @@ impl CraftDocumentIngestor {
                     id, workspace_id, file_path, rel_path, file_name, ext, app_source,
                     blake3_hash, size_bytes, mtime_secs, tag, index_status, required_app,
                     error_message, chunk_count, indexed_at, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'indexed', NULL, NULL, ?11, ?12, ?12, ?12)
+                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'indexed', NULL, ?13, ?11, ?12, ?12, ?12)
                 ON CONFLICT(workspace_id, file_path) DO UPDATE SET
                     file_name = excluded.file_name,
                     ext = excluded.ext,
@@ -775,7 +1183,7 @@ impl CraftDocumentIngestor {
                     tag = excluded.tag,
                     index_status = 'indexed',
                     required_app = NULL,
-                    error_message = NULL,
+                    error_message = excluded.error_message,
                     chunk_count = excluded.chunk_count,
                     indexed_at = excluded.indexed_at,
                     updated_at = excluded.updated_at
@@ -793,6 +1201,7 @@ impl CraftDocumentIngestor {
                     tag,
                     chunks.len() as i64,
                     &now,
+                    error_warning,
                 ],
             )?;
 
@@ -808,7 +1217,7 @@ impl CraftDocumentIngestor {
                 let fh = fold_vi_ascii(&chunk.heading);
                 let fc = fold_vi_ascii(&chunk.content);
                 let char_count = chunk.content.chars().count() as i64;
-                let token_estimate = (char_count / 4).max(1);
+                let token_estimate = crate::chunker::estimate_tokens(&chunk.content) as i64;
 
                 tx.execute(
                     r#"

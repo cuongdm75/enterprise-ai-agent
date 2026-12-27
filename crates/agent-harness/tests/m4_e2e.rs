@@ -68,7 +68,7 @@ async fn e2e_cad_qto_standards_quantities_and_rollback() {
     let ws = tmp.path().join("ws_cad");
     fs::create_dir_all(&ws).unwrap();
 
-    let cfg = build_cfg(&["cad", "grid"]);
+    let cfg = build_cfg(&["cad", "pdf", "grid", "word"]);
     let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
     let kb = KnowledgeStore::new(storage.clone()).unwrap();
     let mcp = Arc::new(McpSupervisor::new(

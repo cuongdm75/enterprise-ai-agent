@@ -1,5 +1,6 @@
 pub mod app_guides;
 pub mod builtin;
+mod cad_qto;
 pub mod context;
 pub use context::{
     EARLY_COMPACT_TRIGGER_RATIO_CAP, STATIC_DYNAMIC_BOUNDARY_MARKERS,
@@ -44,7 +45,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use agent_knowledge::KnowledgeStore;
+use agent_knowledge::{
+    EPHEMERAL_RESEARCH_WORKSPACE_ID, HybridSearchEngine, HybridSearchOptions, KnowledgeStore,
+};
 use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider};
 use agent_mcp::{McpCallResult, McpError, McpImageContent, McpSupervisor, McpToolAnnotations};
 use agent_storage::{
@@ -69,7 +72,7 @@ use crate::policy::{
 };
 use crate::trace::append_trace;
 use crate::verifier::verify_files;
-use crate::visual_verifier::verify_visual;
+use crate::visual_verifier::verify_visual_with_apps_dir;
 
 #[derive(Debug, Error)]
 pub enum HarnessError {
@@ -400,7 +403,7 @@ pub type HarnessStreamCallback = Arc<dyn Fn(&str, usize, &str) + Send + Sync>;
 
 pub struct Harness {
     storage: Storage,
-    knowledge: KnowledgeStore,
+    hybrid_search: Arc<HybridSearchEngine>,
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
     vision_llm: Option<Arc<dyn LlmProvider>>,
@@ -447,9 +450,10 @@ impl Harness {
             .iter()
             .map(PathBuf::from)
             .collect();
+        let hybrid_search = Arc::new(knowledge.hybrid_search_engine());
         Self {
             storage,
-            knowledge,
+            hybrid_search,
             mcp,
             llm,
             vision_llm: None,
@@ -553,6 +557,11 @@ impl Harness {
         self
     }
 
+    pub fn with_hybrid_search(mut self, engine: Arc<HybridSearchEngine>) -> Self {
+        self.hybrid_search = engine;
+        self
+    }
+
     pub fn with_embedder(mut self, embedder: Arc<dyn mcp_router::Embedder>) -> Self {
         self.embedder = Some(embedder);
         self
@@ -582,15 +591,15 @@ impl Harness {
                 .unwrap_or(""),
             req.user_prompt
         );
-        let hits = self.knowledge.search(&search_query, 3)?;
+        let search_opts = HybridSearchOptions::new(6)
+            .with_exclude_workspaces(vec![EPHEMERAL_RESEARCH_WORKSPACE_ID.to_string()]);
+        let rag_ctx = self
+            .hybrid_search
+            .search_with_budget(&search_query, &search_opts, 4_500)?;
 
-        let mut citations = Vec::new();
-        let mut kb_block = String::new();
-        for h in &hits {
-            let cit = h.citation();
-            citations.push(cit.clone());
-            kb_block.push_str(&format!("[Citation: {cit}]\n{}\n\n", h.content));
-        }
+        let citations = rag_ctx.citations;
+        let citation_hits = rag_ctx.hits;
+        let kb_block = rag_ctx.formatted_context;
 
         let mut system_prompt = build_artcraft_system_guide_for_servers(
             &ws_str,
@@ -616,7 +625,7 @@ impl Harness {
             }
         }
         if !kb_block.is_empty() {
-            let capped_kb = context::truncate_for_prompt(&kb_block, 6000);
+            let capped_kb = context::truncate_for_prompt(&kb_block, 4_500);
             refresh_knowledge_block(&mut system_prompt, &capped_kb);
         }
 
@@ -659,6 +668,7 @@ impl Harness {
                 "flow_id": job.flow_id,
                 "tainted": job.tainted,
                 "knowledge_citations": citations,
+                "knowledge_citation_hits": citation_hits,
             }),
         )?;
 
@@ -2318,8 +2328,9 @@ impl Harness {
                         let vision_enabled = effective_vision_llm.is_some()
                             || self.config.vision_model.is_some()
                             || effective_supports_vision;
-                        let vis = verify_visual(
+                        let vis = verify_visual_with_apps_dir(
                             Path::new(&job.workspace),
+                            Some(&self.paths.apps_dir),
                             &touched_files,
                             vision_opt,
                             vision_enabled,

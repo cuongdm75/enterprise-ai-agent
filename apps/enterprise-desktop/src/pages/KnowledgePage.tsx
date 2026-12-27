@@ -4,6 +4,8 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   api,
   HybridCitationHit,
+  KbDocumentDto,
+  KbHealthDto,
   KbIndexingProgressDto,
   KbIndexingUpdatedEvent,
   KbWorkspaceProgressDto,
@@ -13,8 +15,16 @@ import CitationChips, {
   formatAppSourceLabel,
   hybridHitToCitationChip,
 } from "../components/CitationChips";
+import KbDocumentDrawer, {
+  formatDocFormatBadge,
+  formatDocStatusBadge,
+} from "../components/KbDocumentDrawer";
+import KbManualNoteModal from "../components/KbManualNoteModal";
 import KbRestoreConfirmModal from "../components/KbRestoreConfirmModal";
 import { confirmAction } from "../utils/dialog";
+
+const DOCS_PAGE_SIZE = 20;
+const MANUAL_SOURCE_TYPES = new Set(["manual_note", "markdown", "qa"]);
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -53,6 +63,7 @@ export default function KnowledgePage() {
   const [workspaces, setWorkspaces] = useState<KbWorkspaceProgressDto[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [progress, setProgress] = useState<KbIndexingProgressDto | null>(null);
+  const [health, setHealth] = useState<KbHealthDto | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Add Watch Folder form
@@ -61,9 +72,32 @@ export default function KnowledgePage() {
   const [addingFolder, setAddingFolder] = useState(false);
   const [removingWsId, setRemovingWsId] = useState<string | null>(null);
 
-  // Lifecycle DB Actions
+  // Workspace inline rename
+  const [renamingWsId, setRenamingWsId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+
+  // Add Knowledge toolbar / modals
+  const [addingFiles, setAddingFiles] = useState(false);
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+
+  // Document Explorer state
+  const [docs, setDocs] = useState<KbDocumentDto[]>([]);
+  const [docsTotal, setDocsTotal] = useState(0);
+  const [docsLoading, setDocsLoading] = useState(false);
+  const [docSearchInput, setDocSearchInput] = useState("");
+  const [docQuery, setDocQuery] = useState("");
+  const [docStatusFilter, setDocStatusFilter] = useState<string>("all");
+  const [docTagFilter, setDocTagFilter] = useState("");
+  const [docSourceTypeFilter, setDocSourceTypeFilter] = useState<string>("all");
+  const [docPage, setDocPage] = useState(0);
+  const [activeDoc, setActiveDoc] = useState<KbDocumentDto | null>(null);
+  const [reindexingDocId, setReindexingDocId] = useState<string | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+
+  // Lifecycle DB & Maintenance Actions
   const [actionBusy, setActionBusy] = useState<
-    "backup" | "export" | "merge" | "restore" | "purge" | null
+    "backup" | "export" | "merge" | "restore" | "purge" | "retry" | "repair" | null
   >(null);
   const [compactedBackup, setCompactedBackup] = useState(false);
 
@@ -75,6 +109,8 @@ export default function KnowledgePage() {
   // Hybrid Search
   const [query, setQuery] = useState("");
   const [searchTopK, setSearchTopK] = useState(8);
+  const [searchTagFilter, setSearchTagFilter] = useState("");
+  const [searchSourceTypeFilter, setSearchSourceTypeFilter] = useState("all");
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<HybridCitationHit[]>([]);
 
@@ -84,14 +120,16 @@ export default function KnowledgePage() {
     text: string;
   } | null>(null);
 
-  const refreshAll = useCallback(async (wsId: string | null) => {
+  const refreshOverview = useCallback(async (wsId: string | null) => {
     try {
-      const [wsList, prog] = await Promise.all([
+      const [wsList, prog, hlth] = await Promise.all([
         api.kbListWorkspaces(),
         api.kbGetIndexingProgress(wsId),
+        api.kbGetHealth().catch(() => null),
       ]);
       setWorkspaces(wsList);
       setProgress(prog);
+      if (hlth) setHealth(hlth);
       if (wsId && !wsList.some((w) => w.id === wsId)) {
         setSelectedWorkspaceId(null);
       }
@@ -102,9 +140,79 @@ export default function KnowledgePage() {
     }
   }, []);
 
+  const refreshDocuments = useCallback(
+    async (opts?: {
+      wsId?: string | null;
+      status?: string;
+      tag?: string;
+      sourceType?: string;
+      q?: string;
+      page?: number;
+    }) => {
+      const wsId = opts?.wsId !== undefined ? opts.wsId : selectedWorkspaceId;
+      const status = opts?.status !== undefined ? opts.status : docStatusFilter;
+      const tag = opts?.tag !== undefined ? opts.tag : docTagFilter;
+      const sourceType =
+        opts?.sourceType !== undefined ? opts.sourceType : docSourceTypeFilter;
+      const q = opts?.q !== undefined ? opts.q : docQuery;
+      const page = opts?.page !== undefined ? opts.page : docPage;
+
+      setDocsLoading(true);
+      try {
+        const res = await api.kbListDocuments({
+          workspaceId: wsId ?? null,
+          status: status && status !== "all" ? status : null,
+          tag: tag.trim() || null,
+          sourceType: sourceType && sourceType !== "all" ? sourceType : null,
+          query: q.trim() || null,
+          limit: DOCS_PAGE_SIZE,
+          offset: Math.max(0, page) * DOCS_PAGE_SIZE,
+        });
+        setDocs(res.items);
+        setDocsTotal(res.total);
+        setActiveDoc((prev) => {
+          if (!prev) return null;
+          const updated = res.items.find((d) => d.id === prev.id);
+          return updated ?? prev;
+        });
+      } catch (e) {
+        setStatusBanner({
+          kind: "error",
+          text: `Không thể tải danh sách tài liệu: ${String(e)}`,
+        });
+      } finally {
+        setDocsLoading(false);
+      }
+    },
+    [
+      selectedWorkspaceId,
+      docStatusFilter,
+      docTagFilter,
+      docSourceTypeFilter,
+      docQuery,
+      docPage,
+    ],
+  );
+
+  const refreshAll = useCallback(
+    async (wsId: string | null) => {
+      await Promise.all([refreshOverview(wsId), refreshDocuments({ wsId })]);
+    },
+    [refreshOverview, refreshDocuments],
+  );
+
   useEffect(() => {
-    void refreshAll(selectedWorkspaceId);
-  }, [refreshAll, selectedWorkspaceId]);
+    void refreshOverview(selectedWorkspaceId);
+  }, [refreshOverview, selectedWorkspaceId]);
+
+  useEffect(() => {
+    void refreshDocuments();
+  }, [refreshDocuments]);
+
+  // Reset pagination when workspace or filter changes
+  useEffect(() => {
+    setDocPage(0);
+  }, [selectedWorkspaceId, docStatusFilter, docTagFilter, docSourceTypeFilter, docQuery]);
 
   // Listen for live backend indexing updates
   useEffect(() => {
@@ -149,6 +257,18 @@ export default function KnowledgePage() {
     [hits],
   );
 
+  const totalPages = Math.max(1, Math.ceil(docsTotal / DOCS_PAGE_SIZE));
+
+  const parityIssue = useMemo(() => {
+    if (!health) return false;
+    return (
+      !health.healthy ||
+      health.orphanVecRows > 0 ||
+      health.totalChunks !== health.totalVecRows ||
+      health.totalChunks !== health.totalFtsRows
+    );
+  }, [health]);
+
   const handleBrowseFolder = async () => {
     const selected = await open({ directory: true, multiple: false });
     if (typeof selected === "string") {
@@ -187,6 +307,114 @@ export default function KnowledgePage() {
     }
   };
 
+  const handleAddFiles = async () => {
+    if (addingFiles) return;
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [
+          {
+            name: "Tài liệu tri thức",
+            extensions: [
+              "pdf",
+              "docx",
+              "doc",
+              "odt",
+              "rtf",
+              "pptx",
+              "xlsx",
+              "csv",
+              "tsv",
+              "md",
+              "markdown",
+              "txt",
+            ],
+          },
+        ],
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      if (paths.length === 0) return;
+
+      const targetWs = selectedWorkspaceId ?? "default";
+      const targetTag = docTagFilter.trim() || null;
+
+      setAddingFiles(true);
+      setStatusBanner(null);
+
+      let indexedCount = 0;
+      let pendingCliCount = 0;
+      let unsupportedCount = 0;
+      let failedCount = 0;
+      const errors: string[] = [];
+
+      for (const filePath of paths) {
+        try {
+          const res = await api.kbAddFile(filePath, targetWs, targetTag);
+          if (res.status === "indexed") indexedCount += 1;
+          else if (res.status === "pending_cli") pendingCliCount += 1;
+          else if (res.status === "unsupported") unsupportedCount += 1;
+          else if (res.status === "failed") failedCount += 1;
+        } catch (err) {
+          failedCount += 1;
+          const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+          errors.push(`${fileName}: ${String(err)}`);
+        }
+      }
+
+      const parts = [`Đã xử lý ${paths.length} tệp vào workspace "${targetWs}"`];
+      parts.push(`indexed: ${indexedCount}`);
+      if (pendingCliCount > 0) parts.push(`pending_cli: ${pendingCliCount}`);
+      if (unsupportedCount > 0) parts.push(`unsupported: ${unsupportedCount}`);
+      if (failedCount > 0) parts.push(`failed: ${failedCount}`);
+
+      setStatusBanner({
+        kind: failedCount > 0 || unsupportedCount > 0 ? "warn" : "ok",
+        text: `${parts.join(" • ")}${errors.length > 0 ? ` (${errors[0]})` : ""}`,
+      });
+      await refreshAll(selectedWorkspaceId);
+    } catch (e) {
+      setStatusBanner({ kind: "error", text: `Không thể thêm tài liệu: ${String(e)}` });
+    } finally {
+      setAddingFiles(false);
+    }
+  };
+
+  const handleStartRenameWs = (ws: KbWorkspaceProgressDto) => {
+    setRenamingWsId(ws.id);
+    setRenameDraft(ws.name);
+  };
+
+  const handleCancelRenameWs = () => {
+    setRenamingWsId(null);
+    setRenameDraft("");
+  };
+
+  const handleConfirmRenameWs = async (ws: KbWorkspaceProgressDto) => {
+    const cleanName = renameDraft.trim();
+    if (!cleanName || savingRename) return;
+    setSavingRename(true);
+    setStatusBanner(null);
+    try {
+      await api.kbRenameWorkspace({
+        workspaceId: ws.id,
+        name: cleanName,
+        description: ws.description || null,
+      });
+      setRenamingWsId(null);
+      setRenameDraft("");
+      setStatusBanner({
+        kind: "ok",
+        text: `Đã đổi tên workspace "${ws.name}" → "${cleanName}".`,
+      });
+      await refreshOverview(selectedWorkspaceId);
+    } catch (e) {
+      setStatusBanner({ kind: "error", text: `Đổi tên workspace thất bại: ${String(e)}` });
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
   const handleRemoveWorkspace = async (ws: KbWorkspaceProgressDto) => {
     if (removingWsId) return;
     const confirmed = await confirmAction(
@@ -209,6 +437,99 @@ export default function KnowledgePage() {
       setStatusBanner({ kind: "error", text: `Không thể xóa workspace: ${String(e)}` });
     } finally {
       setRemovingWsId(null);
+    }
+  };
+
+  const handleReindexDoc = async (doc: KbDocumentDto) => {
+    if (reindexingDocId) return;
+    setReindexingDocId(doc.id);
+    setStatusBanner(null);
+    try {
+      const res = await api.kbReindexDocument(doc.id);
+      setStatusBanner({
+        kind: res.status === "failed" ? "warn" : "ok",
+        text: `Re-index "${doc.fileName}" (${res.status}): ${res.totalChunks} chunks (nhúng mới ${res.embeddedChunks}, tái sử dụng ${res.reusedChunks}).`,
+      });
+      await refreshAll(selectedWorkspaceId);
+    } catch (e) {
+      setStatusBanner({
+        kind: "error",
+        text: `Re-index "${doc.fileName}" thất bại: ${String(e)}`,
+      });
+    } finally {
+      setReindexingDocId(null);
+    }
+  };
+
+  const handleDeleteDoc = async (doc: KbDocumentDto) => {
+    if (deletingDocId) return;
+    const confirmed = await confirmAction(
+      `Xóa tài liệu "${doc.fileName}" (${doc.chunkCount} chunks) khỏi Knowledge Base? (Tệp gốc trên ổ đĩa sẽ không bị xóa.)`,
+    );
+    if (!confirmed) return;
+
+    setDeletingDocId(doc.id);
+    setStatusBanner(null);
+    try {
+      await api.kbDeleteDocument(doc.id);
+      if (activeDoc?.id === doc.id) {
+        setActiveDoc(null);
+      }
+      setStatusBanner({
+        kind: "ok",
+        text: `Đã xóa tài liệu "${doc.fileName}" khỏi Knowledge Base.`,
+      });
+      await refreshAll(selectedWorkspaceId);
+    } catch (e) {
+      setStatusBanner({
+        kind: "error",
+        text: `Xóa tài liệu thất bại: ${String(e)}`,
+      });
+    } finally {
+      setDeletingDocId(null);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    if (actionBusy) return;
+    setActionBusy("retry");
+    setStatusBanner(null);
+    try {
+      const count = await api.kbRetryFailed(selectedWorkspaceId);
+      setStatusBanner({
+        kind: "ok",
+        text:
+          count > 0
+            ? `Đã xếp hàng thử lại ${count} tài liệu lỗi${
+                selectedWorkspace ? ` trong workspace "${selectedWorkspace.name}"` : ""
+              }.`
+            : "Không có tài liệu lỗi nào cần thử lại.",
+      });
+      await refreshAll(selectedWorkspaceId);
+    } catch (e) {
+      setStatusBanner({ kind: "error", text: `Thử lại file lỗi thất bại: ${String(e)}` });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRepairIndex = async () => {
+    if (actionBusy) return;
+    setActionBusy("repair");
+    setStatusBanner(null);
+    try {
+      const res = await api.kbRepairIndex();
+      setStatusBanner({
+        kind: "ok",
+        text: `Sửa chỉ mục hoàn tất: xóa ${res.orphanVecsRemoved} vector mồ côi, FTS5 ${
+          res.ftsRebuilt ? "đã rebuild" : "ổn định"
+        }, đối soát lại ${res.docCountsReconciled} tài liệu.`,
+      });
+      await refreshAll(selectedWorkspaceId);
+    } catch (e) {
+      setStatusBanner({ kind: "error", text: `Sửa chỉ mục thất bại: ${String(e)}` });
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -315,8 +636,9 @@ export default function KnowledgePage() {
         kind: res.embedderMismatchWarning ? "warn" : "ok",
         text: `Đã khôi phục Knowledge DB: ${res.workspacesRestored} workspaces, ${res.docsRestored} tài liệu, ${res.chunksRestored} chunks. Pre-restore snapshot: ${res.preRestoreSnapshotPath}.${warnSuffix}`,
       });
-      await refreshAll(null);
       setSelectedWorkspaceId(null);
+      setActiveDoc(null);
+      await refreshAll(null);
     } catch (e) {
       setRestoreError(String(e));
     } finally {
@@ -351,7 +673,13 @@ export default function KnowledgePage() {
     setSearching(true);
     setStatusBanner(null);
     try {
-      const res = await api.kbHybridSearch(q, selectedWorkspaceId, searchTopK);
+      const res = await api.kbHybridSearch(
+        q,
+        selectedWorkspaceId,
+        searchTopK,
+        searchTagFilter.trim() || null,
+        searchSourceTypeFilter !== "all" ? searchSourceTypeFilter : null,
+      );
       setHits(res);
     } catch (e) {
       setStatusBanner({ kind: "error", text: `Tìm kiếm Hybrid RAG thất bại: ${String(e)}` });
@@ -360,14 +688,19 @@ export default function KnowledgePage() {
     }
   };
 
+  const handleApplyDocSearch = () => {
+    setDocPage(0);
+    setDocQuery(docSearchInput);
+  };
+
   return (
     <div className="kb-page">
       <div className="page-header" style={{ flexWrap: "wrap", gap: 10 }}>
         <div>
           <h1>Knowledge Base (Dual-DB Hybrid RAG)</h1>
           <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-            Quản lý Watch Folders, lập chỉ mục bằng Craft CLI (Zero-dependency), sao lưu/khôi phục{" "}
-            <code>.eaa-kb</code> và kiểm chứng trích dẫn Hybrid FTS5 + sqlite-vec.
+            Quản lý tài liệu, ghi chú thủ công, Watch Folders, sao lưu <code>.eaa-kb</code> và
+            kiểm chứng trích dẫn Hybrid FTS5 + sqlite-vec.
           </div>
         </div>
         <div className="toolbar" style={{ flexWrap: "wrap" }}>
@@ -468,6 +801,55 @@ export default function KnowledgePage() {
           >
             ×
           </button>
+        </div>
+      )}
+
+      {/* KB Health & Maintenance Strip */}
+      {health && (
+        <div className={`kb-health-strip${parityIssue ? " warn" : " ok"}`}>
+          <div className="kb-health-left">
+            <span className={`badge ${parityIssue ? "warn" : "ok"}`}>
+              {parityIssue ? "⚠ Cần kiểm tra chỉ mục" : "✓ Chỉ mục khỏe mạnh"}
+            </span>
+            <div className="kb-health-metrics">
+              <span>
+                chunks: <strong>{health.totalChunks}</strong>
+              </span>
+              <span>
+                vec: <strong>{health.totalVecRows}</strong>
+              </span>
+              <span>
+                fts: <strong>{health.totalFtsRows}</strong>
+              </span>
+              <span className={health.orphanVecRows > 0 ? "kb-health-warn-text" : undefined}>
+                orphan vec: <strong>{health.orphanVecRows}</strong>
+              </span>
+              <span className="kb-health-sep">|</span>
+              <span title="Mô hình embedding đang dùng và số chiều vector">
+                Embedder: <code>{health.embedderId || "unknown"}</code> ({health.embedderDim}d)
+              </span>
+            </div>
+          </div>
+          <div className="kb-health-actions">
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => void handleRetryFailed()}
+              title="Thử lập chỉ mục lại các tệp bị lỗi (failed)"
+            >
+              {actionBusy === "retry"
+                ? "Đang xếp hàng..."
+                : `Thử lại file lỗi${health.failedDocuments > 0 ? ` (${health.failedDocuments})` : ""}`}
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => void handleRepairIndex()}
+              title="Xóa vector mồ côi, rebuild FTS5 và đối soát lại chunk_count"
+            >
+              {actionBusy === "repair" ? "Đang sửa..." : "Sửa chỉ mục"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -607,31 +989,70 @@ export default function KnowledgePage() {
         {workspaces.length === 0 ? (
           <div className="kb-empty-state">
             Chưa có Watch Folder nào. Hãy thêm thư mục tài liệu doanh nghiệp (.docx, .xlsx, .pdf,
-            .pptx, .md) để AI Agent tự động lập chỉ mục và trích dẫn chính xác.
+            .pptx, .md) hoặc bấm <strong>+ Thêm tài liệu</strong> /{" "}
+            <strong>+ Thêm tri thức thủ công</strong> bên dưới.
           </div>
         ) : (
           <div className="kb-workspace-list">
             {workspaces.map((ws) => {
               const isSelected = selectedWorkspaceId === ws.id;
+              const isRenaming = renamingWsId === ws.id;
               return (
                 <div
                   key={ws.id}
                   className={`kb-workspace-card${isSelected ? " active" : ""}`}
-                  onClick={() =>
-                    setSelectedWorkspaceId((prev) => (prev === ws.id ? null : ws.id))
-                  }
+                  onClick={() => {
+                    if (isRenaming) return;
+                    setSelectedWorkspaceId((prev) => (prev === ws.id ? null : ws.id));
+                  }}
                 >
                   <div className="kb-workspace-head">
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <strong style={{ fontSize: 14 }}>{ws.name}</strong>
-                        {ws.id === "ephemeral_research" && (
-                          <span className="badge warn">Web Research tạm thời (TTL)</span>
-                        )}
-                        <span className="badge">
-                          {ws.totalDocs} docs • {ws.totalChunks} chunks
-                        </span>
-                      </div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      {isRenaming ? (
+                        <div
+                          className="kb-ws-rename-row"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="text"
+                            value={renameDraft}
+                            disabled={savingRename}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void handleConfirmRenameWs(ws);
+                              if (e.key === "Escape") handleCancelRenameWs();
+                            }}
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            className="primary"
+                            style={{ padding: "4px 10px", fontSize: 12 }}
+                            disabled={savingRename || !renameDraft.trim()}
+                            onClick={() => void handleConfirmRenameWs(ws)}
+                          >
+                            {savingRename ? "..." : "Lưu"}
+                          </button>
+                          <button
+                            type="button"
+                            style={{ padding: "4px 9px", fontSize: 12 }}
+                            disabled={savingRename}
+                            onClick={handleCancelRenameWs}
+                          >
+                            Hủy
+                          </button>
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 14 }}>{ws.name}</strong>
+                          {ws.id === "ephemeral_research" && (
+                            <span className="badge warn">Web Research tạm thời (TTL)</span>
+                          )}
+                          <span className="badge">
+                            {ws.totalDocs} docs • {ws.totalChunks} chunks
+                          </span>
+                        </div>
+                      )}
                       {ws.rootPath && (
                         <div className="kb-workspace-path" title={ws.rootPath}>
                           <code>{ws.rootPath}</code>
@@ -643,6 +1064,15 @@ export default function KnowledgePage() {
                       style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}
                       onClick={(e) => e.stopPropagation()}
                     >
+                      {!isRenaming && (
+                        <button
+                          type="button"
+                          style={{ padding: "4px 9px", fontSize: 12 }}
+                          onClick={() => handleStartRenameWs(ws)}
+                        >
+                          Đổi tên
+                        </button>
+                      )}
                       <button
                         type="button"
                         style={{ padding: "4px 9px", fontSize: 12 }}
@@ -686,6 +1116,237 @@ export default function KnowledgePage() {
         )}
       </div>
 
+      {/* Document Explorer (Add / View / Edit / Delete / Re-index) */}
+      <div className="card" style={{ marginBottom: 14 }}>
+        <div className="kb-explorer-header">
+          <div>
+            <div className="section-title" style={{ margin: 0 }}>
+              Quản lý Tài liệu &amp; Tri thức ({docsTotal})
+              {selectedWorkspace ? ` — ${selectedWorkspace.name}` : " — Tất cả Workspaces"}
+            </div>
+            <div style={{ fontSize: 12, color: "var(--muted)" }}>
+              Thêm tệp lẻ, tạo ghi chú thủ công, xem/sửa metadata, nội dung và từng chunk.
+            </div>
+          </div>
+          <div className="kb-add-toolbar">
+            <button
+              type="button"
+              className="primary"
+              disabled={addingFiles}
+              onClick={() => void handleAddFiles()}
+            >
+              {addingFiles
+                ? "Đang lập chỉ mục..."
+                : "+ Thêm tài liệu (PDF/DOCX/PPTX/XLSX/MD/TXT)"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setManualModalOpen(true)}
+            >
+              + Thêm tri thức thủ công
+            </button>
+          </div>
+        </div>
+
+        {/* Filters */}
+        <div className="kb-filter-bar">
+          <input
+            type="text"
+            style={{ flex: 2, minWidth: 180 }}
+            placeholder="Tìm theo tên tài liệu, đường dẫn..."
+            value={docSearchInput}
+            onChange={(e) => setDocSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleApplyDocSearch();
+            }}
+          />
+          <select
+            style={{ width: 140 }}
+            value={docStatusFilter}
+            onChange={(e) => setDocStatusFilter(e.target.value)}
+          >
+            <option value="all">Tất cả trạng thái</option>
+            <option value="indexed">indexed</option>
+            <option value="failed">failed</option>
+            <option value="pending_cli">pending_cli</option>
+            <option value="indexing">indexing</option>
+          </select>
+          <input
+            type="text"
+            style={{ width: 130 }}
+            placeholder="Lọc Tag..."
+            value={docTagFilter}
+            onChange={(e) => setDocTagFilter(e.target.value)}
+          />
+          <select
+            style={{ width: 155 }}
+            value={docSourceTypeFilter}
+            onChange={(e) => setDocSourceTypeFilter(e.target.value)}
+          >
+            <option value="all">Tất cả nguồn</option>
+            <option value="local_file">Tệp (local_file)</option>
+            <option value="manual_note">Ghi chú (manual_note)</option>
+            <option value="markdown">Markdown (markdown)</option>
+            <option value="qa">Hỏi &amp; Đáp (qa)</option>
+            <option value="web_research">Web (web_research)</option>
+          </select>
+          <button type="button" onClick={handleApplyDocSearch}>
+            Lọc
+          </button>
+          {(docQuery || docSearchInput || docStatusFilter !== "all" || docTagFilter || docSourceTypeFilter !== "all") && (
+            <button
+              type="button"
+              onClick={() => {
+                setDocSearchInput("");
+                setDocQuery("");
+                setDocStatusFilter("all");
+                setDocTagFilter("");
+                setDocSourceTypeFilter("all");
+                setDocPage(0);
+              }}
+            >
+              Xóa lọc
+            </button>
+          )}
+        </div>
+
+        {/* Document List */}
+        {docsLoading && docs.length === 0 ? (
+          <div className="kb-empty-state">Đang tải danh sách tài liệu...</div>
+        ) : docs.length === 0 ? (
+          <div className="kb-empty-state">
+            Không tìm thấy tài liệu nào phù hợp bộ lọc hiện tại.
+          </div>
+        ) : (
+          <div className="kb-doc-table-wrap">
+            <table className="table kb-doc-table">
+              <thead>
+                <tr>
+                  <th>Tài liệu / Tiêu đề</th>
+                  <th style={{ width: 82 }}>Loại</th>
+                  <th style={{ width: 110 }}>Tag</th>
+                  <th style={{ width: 82, textAlign: "right" }}>Chunks</th>
+                  <th style={{ width: 115 }}>Trạng thái</th>
+                  <th style={{ width: 225, textAlign: "right" }}>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody>
+                {docs.map((doc) => {
+                  const fmt = formatDocFormatBadge(doc);
+                  const st = formatDocStatusBadge(doc.indexStatus);
+                  const isManual = MANUAL_SOURCE_TYPES.has((doc.sourceType || "").toLowerCase());
+                  return (
+                    <tr key={doc.id}>
+                      <td>
+                        <div className="kb-doc-name-cell">
+                          <button
+                            type="button"
+                            className="kb-doc-link"
+                            onClick={() => setActiveDoc(doc)}
+                            title={doc.filePath}
+                          >
+                            {doc.fileName}
+                          </button>
+                          <div className="kb-doc-submeta">
+                            {doc.domain || doc.relPath || doc.filePath}
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`kb-fmt-badge ${fmt.tone}`}>{fmt.label}</span>
+                      </td>
+                      <td>
+                        {doc.tag ? (
+                          <span className="badge primary">#{doc.tag}</span>
+                        ) : (
+                          <span style={{ color: "var(--muted-light)", fontSize: 12 }}>—</span>
+                        )}
+                      </td>
+                      <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                        {doc.chunkCount}
+                      </td>
+                      <td>
+                        <span
+                          className={st.badgeClass}
+                          title={
+                            doc.indexStatus === "failed" && doc.errorMessage
+                              ? doc.errorMessage
+                              : doc.requiredApp
+                                ? `Cần cài: ${formatMissingAppName(doc.requiredApp)}`
+                                : undefined
+                          }
+                        >
+                          {st.label}
+                          {doc.indexStatus === "failed" && doc.errorMessage ? " ⓘ" : ""}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="kb-doc-actions">
+                          <button
+                            type="button"
+                            style={{ padding: "3px 9px", fontSize: 12 }}
+                            onClick={() => setActiveDoc(doc)}
+                          >
+                            Xem &amp; Sửa
+                          </button>
+                          {!isManual && (
+                            <button
+                              type="button"
+                              style={{ padding: "3px 8px", fontSize: 12 }}
+                              disabled={reindexingDocId === doc.id}
+                              onClick={() => void handleReindexDoc(doc)}
+                              title="Đọc lại tệp nguồn và lập chỉ mục lại"
+                            >
+                              {reindexingDocId === doc.id ? "..." : "Re-index"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="danger"
+                            style={{ padding: "3px 8px", fontSize: 12 }}
+                            disabled={deletingDocId === doc.id}
+                            onClick={() => void handleDeleteDoc(doc)}
+                          >
+                            {deletingDocId === doc.id ? "..." : "Xóa"}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Pagination */}
+        {docsTotal > 0 && (
+          <div className="kb-pagination">
+            <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+              Trang <strong>{docPage + 1}</strong> / {totalPages} ({docsTotal} tài liệu)
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={docPage <= 0 || docsLoading}
+                onClick={() => setDocPage((p) => Math.max(0, p - 1))}
+              >
+                ← Trước
+              </button>
+              <button
+                type="button"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={docPage + 1 >= totalPages || docsLoading}
+                onClick={() => setDocPage((p) => p + 1)}
+              >
+                Sau →
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Hybrid Search & Interactive Citation Chips */}
       <div className="card">
         <div className="section-title" style={{ marginTop: 0 }}>
@@ -694,7 +1355,7 @@ export default function KnowledgePage() {
         <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
           <input
             type="text"
-            style={{ flex: 1, minWidth: 220 }}
+            style={{ flex: 2, minWidth: 220 }}
             placeholder="Nhập truy vấn tiếng Việt, mã hợp đồng, điều khoản, số liệu bảng..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -703,7 +1364,7 @@ export default function KnowledgePage() {
             }}
           />
           <select
-            style={{ width: 190 }}
+            style={{ width: 170 }}
             value={selectedWorkspaceId ?? ""}
             onChange={(e) => setSelectedWorkspaceId(e.target.value || null)}
           >
@@ -714,8 +1375,27 @@ export default function KnowledgePage() {
               </option>
             ))}
           </select>
+          <input
+            type="text"
+            style={{ width: 120 }}
+            placeholder="Tag lọc..."
+            value={searchTagFilter}
+            onChange={(e) => setSearchTagFilter(e.target.value)}
+          />
           <select
-            style={{ width: 96 }}
+            style={{ width: 145 }}
+            value={searchSourceTypeFilter}
+            onChange={(e) => setSearchSourceTypeFilter(e.target.value)}
+          >
+            <option value="all">Mọi nguồn</option>
+            <option value="local_file">local_file</option>
+            <option value="manual_note">manual_note</option>
+            <option value="markdown">markdown</option>
+            <option value="qa">qa</option>
+            <option value="web_research">web_research</option>
+          </select>
+          <select
+            style={{ width: 92 }}
             value={searchTopK}
             onChange={(e) => setSearchTopK(Number(e.target.value))}
           >
@@ -765,6 +1445,39 @@ export default function KnowledgePage() {
           </div>
         ))}
       </div>
+
+      <KbManualNoteModal
+        open={manualModalOpen}
+        workspaces={workspaces}
+        defaultWorkspaceId={selectedWorkspaceId}
+        onClose={() => setManualModalOpen(false)}
+        onCreated={async (doc) => {
+          setStatusBanner({
+            kind: "ok",
+            text: `Đã tạo tri thức thủ công "${doc.fileName}" (${doc.chunkCount} chunks).`,
+          });
+          await refreshAll(selectedWorkspaceId);
+        }}
+      />
+
+      <KbDocumentDrawer
+        doc={activeDoc}
+        workspaces={workspaces}
+        onClose={() => setActiveDoc(null)}
+        onDocUpdated={(updated) => {
+          setActiveDoc(updated);
+          setDocs((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+        }}
+        onDocDeleted={async (docId) => {
+          setDocs((prev) => prev.filter((d) => d.id !== docId));
+          setActiveDoc(null);
+          setStatusBanner({ kind: "ok", text: "Đã xóa tài liệu khỏi Knowledge Base." });
+          await refreshAll(selectedWorkspaceId);
+        }}
+        onChanged={async () => {
+          await refreshAll(selectedWorkspaceId);
+        }}
+      />
 
       <KbRestoreConfirmModal
         open={restoreModalOpen}

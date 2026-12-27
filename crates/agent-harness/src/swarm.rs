@@ -4,7 +4,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use agent_knowledge::KnowledgeStore;
+use agent_knowledge::{
+    EPHEMERAL_RESEARCH_WORKSPACE_ID, HybridSearchEngine, HybridSearchOptions, KnowledgeStore,
+};
 use agent_llm::{ChatRequest, ChatResponse, LlmProvider};
 use agent_mcp::McpSupervisor;
 use agent_storage::{NewChatLogEntry, Storage, normalize_absolute_path};
@@ -112,7 +114,7 @@ impl WorkerExecContext {
 
 pub struct SwarmOrchestrator {
     storage: Storage,
-    knowledge: KnowledgeStore,
+    hybrid_search: Arc<HybridSearchEngine>,
     mcp: Arc<McpSupervisor>,
     llm: Arc<dyn LlmProvider>,
     vision_llm: Option<Arc<dyn LlmProvider>>,
@@ -140,9 +142,10 @@ impl SwarmOrchestrator {
         paths: DataPaths,
         app_config: &AppConfig,
     ) -> Self {
+        let hybrid_search = Arc::new(knowledge.hybrid_search_engine());
         Self {
             storage,
-            knowledge,
+            hybrid_search,
             mcp,
             llm,
             vision_llm: None,
@@ -226,6 +229,11 @@ impl SwarmOrchestrator {
         retriever: Arc<RwLock<Option<Arc<mcp_router::HybridRetriever>>>>,
     ) -> Self {
         self.cached_retriever = Some(retriever);
+        self
+    }
+
+    pub fn with_hybrid_search(mut self, engine: Arc<HybridSearchEngine>) -> Self {
+        self.hybrid_search = engine;
         self
     }
 
@@ -648,15 +656,29 @@ impl SwarmOrchestrator {
         }
 
         let candidate_skills = match_skills_for_prompt(&run.user_prompt, &all_skills, &merged_hints, 5);
-        let kb_hits = self.knowledge.search(&run.user_prompt, 3)?;
+        let search_opts = HybridSearchOptions::new(5)
+            .with_exclude_workspaces(vec![EPHEMERAL_RESEARCH_WORKSPACE_ID.to_string()]);
+        let rag_ctx = self
+            .hybrid_search
+            .search_with_budget(&run.user_prompt, &search_opts, 2_500)?;
         let mut kb_block = String::new();
         if let Some(history_ctx) = format_prior_conversation_context(&job, &run.user_prompt) {
             kb_block.push_str(&history_ctx);
             kb_block.push_str("\n\n");
         }
-        for h in &kb_hits {
-            kb_block.push_str(&format!("[Citation: {}]\n{}\n\n", h.citation(), h.content));
+        if !rag_ctx.formatted_context.is_empty() {
+            kb_block.push_str(&rag_ctx.formatted_context);
         }
+        let _ = append_trace(
+            &self.paths.traces_dir,
+            &run.job_id,
+            "knowledge_refreshed",
+            json!({
+                "source": "swarm",
+                "knowledge_citations": rag_ctx.citations,
+                "knowledge_citation_hits": rag_ctx.hits,
+            }),
+        );
 
         let mut enabled_servers: Vec<String> = self
             .app_config

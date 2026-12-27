@@ -1,12 +1,14 @@
 id = "cad-qto"
 name = "Kiểm tra bản vẽ -> Bóc tách khối lượng"
-description = "Kiểm tra tiêu chuẩn bản vẽ CAD, bóc tách khối lượng vật tư sang bảng tính GridCraft có công thức tổng cộng và xuất biên bản review CADCraft đã kiểm chứng trên đĩa."
+description = "Phân loại bản vẽ CAD/PDF (vector hoặc scan), kiểm tra tiêu chuẩn trên CADCraft 0.22.1, bóc tách khối lượng xác định qua `doc__dxf_qto`, lập bảng tính dự toán (.xlsx/.csv) có công thức động và xuất biên bản review (.md/.docx) đã kiểm chứng trên đĩa."
 tainted_input = false
-servers = ["cad", "grid"]
+servers = ["cad", "pdf", "grid", "word"]
 
 [tool_tiers]
+# CADCraft 0.22.1
 "cad__open" = "DraftWrite"
 "cad__new_drawing" = "DraftWrite"
+"cad__agent_folders" = "ReadOnly"
 "cad__inspect_drawing" = "ReadOnly"
 "cad__query_entities" = "ReadOnly"
 "cad__find_text" = "ReadOnly"
@@ -15,6 +17,15 @@ servers = ["cad", "grid"]
 "cad__execute" = "DraftWrite"
 "cad__render" = "DraftWrite"
 "cad__save" = "DraftWrite"
+# PdfCraft 0.23.1-vector.1 (PDF vector/scan triage)
+"pdf__doc_open" = "DraftWrite"
+"pdf__doc_info" = "ReadOnly"
+"pdf__text_extract" = "ReadOnly"
+"pdf__page_render" = "ReadOnly"
+"pdf__tool_search" = "ReadOnly"
+"pdf__tool_call" = "DraftWrite"
+"pdf__doc_close" = "DraftWrite"
+# GridCraft (interactive spreadsheet editing)
 "grid__new_workbook" = "DraftWrite"
 "grid__write_range" = "DraftWrite"
 "grid__set_cell" = "DraftWrite"
@@ -22,7 +33,15 @@ servers = ["cad", "grid"]
 "grid__read_range" = "ReadOnly"
 "grid__evaluate_formula" = "ReadOnly"
 "grid__save_workbook" = "DraftWrite"
-# Native verification & workspace file tools
+# WordCraft (optional interactive report polish)
+"word__new_document" = "DraftWrite"
+"word__open_document" = "DraftWrite"
+"word__batch" = "DraftWrite"
+"word__save_document" = "DraftWrite"
+# Deterministic builders & verification tools
+"doc__dxf_qto" = "ReadOnly"
+"doc__spec_to_xlsx" = "DraftWrite"
+"doc__markdown_to_docx" = "DraftWrite"
 "doc__extract_text" = "ReadOnly"
 "doc__xlsx_audit" = "ReadOnly"
 "doc__ooxml_validate" = "ReadOnly"
@@ -38,22 +57,22 @@ servers = ["cad", "grid"]
 
 [[steps]]
 id = "cad_check"
-description = "Xác định đường dẫn tệp bản vẽ (`.dwg`/`.dxf`) bằng `file__list_dir` / `file__inspect` tối đa 1 lần (KHÔNG lặp `file__inspect` hoặc `cad__open` trên thư mục/tệp thiếu gây kích hoạt LoopDetector). Mở bản vẽ bằng `cad__open {path}` và kiểm tra tiêu chuẩn (khung tên, đơn vị `mm`, tỷ lệ, layer, text) qua `cad__inspect_drawing`, `cad__query_entities`, `cad__find_text` (hoặc `cad__check_drawing_standards` trên mock)."
+description = "Xác định tệp đầu vào (`.dwg`/`.dxf`/`.pdf`) bằng `file__list_dir`/`file__inspect` tối đa 1 lần. Với `.pdf`: mở bằng `pdf__doc_open` -> `pdf__tool_search` + `pdf__tool_call` gọi `doc_extract_vectors {summary_only:true}`; nếu là PDF vector thì xuất `doc_export_dxf {preserve_layers:true, include_text:true}` + hiệu chuẩn tỷ lệ 2 điểm; nếu là PDF scan tiếng Việt (`polylines==0`, `skipped_images>0`) thì dùng `pdf__page_render` + Vision LLM + HITL (KHÔNG dùng `ocrs` EN-only cho BOQ). Mở `.dxf`/`.dwg` bằng `cad__open {path}` (dùng `cad__agent_folders` nếu cần), kiểm tra `getvar INSUNITS` (cảnh báo nếu `0`), rà soát tiêu chuẩn qua `cad__inspect_drawing {entities:false}`, `cad__find_text` (`limit<=50`), và `cad__query_entities` (lọc `layer`/`type`/`limit<=50`)."
 server = "cad"
 
 [[steps]]
 id = "cad_qto"
-description = "Bóc tách số lượng block/thiết bị theo từng layer/tag và tổng chiều dài cấu kiện (ví dụ `A-WALL`/tuyến ống) bằng `cad__query_entities` và `cad__inspect_drawing` (hoặc `cad__extract_quantities` trên mock), đối chiếu chéo với ghi chú văn bản từ `cad__find_text`."
+description = "Bóc tách khối lượng xác định bằng **`doc__dxf_qto`** (`space:\"model\"`) để tính chính xác chiều dài (line/arc/bulge polyline), diện tích chỉ cho polyline đóng (`closed==true`), và thống kê block tách riêng `top_level` vs `nested` (tránh đếm trùng cụm skid). Đối chiếu chéo với `cad__execute {command:\"countlist\", params:{space:\"model\", nested:false}}` và ghi chú văn bản từ `cad__find_text`."
 server = "cad"
 
 [[steps]]
 id = "cad_sheet"
-description = "Lập bảng tính khối lượng & dự toán bằng `grid__new_workbook` -> `grid__write_range` với công thức động `=` cho thành tiền từng hạng mục và dòng `GRAND_TOTAL` (KHÔNG truyền tham số `sheet` vào `grid__write_range`; dùng ký hiệu A1 `'Sheet1'!A1:F20` và mảng 2 chiều nguyên thủy) -> `grid__read_range` kiểm tra số tổng -> `grid__save_workbook` lưu trực tiếp ra `<workspace>/khoi_luong_du_toan.csv` (kèm `.xlsx` kiểm toán qua `doc__xlsx_audit` nếu yêu cầu; hoặc `grid__write_sheet` trên mock). Xác nhận `khoi_luong_du_toan.csv` tồn tại và có dữ liệu thật bằng `file__inspect` + `file__read_chunk`."
+description = "Ưu tiên **`doc__spec_to_xlsx`** để lập sổ cái dự toán 3 sheet (`Input`, `Detail`, `Summary`) có công thức động `=` và dòng `GRAND_TOTAL`, sau đó kiểm toán qua `doc__xlsx_audit` + `doc__ooxml_validate`. Nếu cần chỉnh sửa tương tác bằng GridCraft: `grid__new_workbook` -> `grid__write_range` (KHÔNG truyền `sheet`, dùng ký hiệu A1 `'Sheet1'!A1:F20`) / `grid__set_cell {cell, input}` (KHÔNG dùng `value`) -> `grid__read_range` kiểm tra số tổng -> `grid__save_workbook` ra `<workspace>/khoi_luong_du_toan.csv` (hoặc `.xlsx`). Xác nhận tệp tồn tại và có dữ liệu thật bằng `file__inspect` + `file__read_chunk`."
 server = "grid"
 expected_output = "khoi_luong_du_toan.csv"
 
 [[steps]]
 id = "cad_markup"
-description = "Kết xuất ảnh/bản vẽ kiểm tra qua `cad__render` / `cad__save` (nếu áp dụng) và xuất biên bản rà soát tiêu chuẩn + tổng hợp khối lượng khớp 100% số liệu `khoi_luong_du_toan.csv` ra `<workspace>/ban_ve_review.md` (hoặc `cad__write_markup` trên mock). Kiểm chứng lại `ban_ve_review.md` bằng `file__inspect` và `file__read_chunk` để chắc chắn không còn placeholder rỗng."
+description = "Kết xuất ảnh đối chiếu bằng `cad__render {background:\"white\", plot_style:\"monochrome.ctb\", width:1600}` (và `cad__save` nếu cần). Xuất biên bản rà soát tiêu chuẩn + tổng hợp khối lượng khớp 100% bảng tính ra `<workspace>/ban_ve_review.md` (và thuyết minh `.docx` qua **`doc__markdown_to_docx`** + kiểm chứng `doc__ooxml_validate` khi yêu cầu). Xác nhận `ban_ve_review.md` bằng `file__inspect` và `file__read_chunk`, không còn placeholder rỗng."
 server = "cad"
 expected_output = "ban_ve_review.md"

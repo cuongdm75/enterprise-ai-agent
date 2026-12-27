@@ -38,9 +38,12 @@ use desktop_v2::{
 };
 use hidden_browser::{TauriHiddenBrowserBackend, on_research_browser_snapshot};
 use kb_commands::{
-    kb_add_watch_folder, kb_backup_db, kb_export_workspace, kb_get_indexing_progress,
-    kb_hybrid_search, kb_list_workspaces, kb_merge_bundle, kb_purge_expired_research,
-    kb_remove_watch_folder, kb_restore_db, kb_save_research_source,
+    kb_add_file, kb_add_manual_note, kb_add_watch_folder, kb_backup_db, kb_delete_chunk,
+    kb_delete_document, kb_export_workspace, kb_get_document_chunks, kb_get_health,
+    kb_get_indexing_progress, kb_hybrid_search, kb_list_documents, kb_list_workspaces,
+    kb_merge_bundle, kb_purge_expired_research, kb_reindex_document, kb_remove_watch_folder,
+    kb_rename_workspace, kb_repair_index, kb_restore_db, kb_retry_failed, kb_save_research_source,
+    kb_update_chunk, kb_update_document_content, kb_update_document_metadata,
 };
 use research_commands::{
     research_deep_research, research_list_providers, research_save_provider,
@@ -394,6 +397,20 @@ pub fn run() {
             kb_list_workspaces,
             kb_get_indexing_progress,
             kb_hybrid_search,
+            kb_list_documents,
+            kb_get_document_chunks,
+            kb_add_file,
+            kb_add_manual_note,
+            kb_update_document_metadata,
+            kb_update_document_content,
+            kb_update_chunk,
+            kb_delete_document,
+            kb_delete_chunk,
+            kb_reindex_document,
+            kb_retry_failed,
+            kb_rename_workspace,
+            kb_get_health,
+            kb_repair_index,
             kb_backup_db,
             kb_export_workspace,
             kb_restore_db,

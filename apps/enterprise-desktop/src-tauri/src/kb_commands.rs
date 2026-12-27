@@ -1,7 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent_knowledge::{DEFAULT_WORKSPACE_ID, HybridCitationHit};
+use agent_knowledge::{
+    DEFAULT_WORKSPACE_ID, DocumentListFilter, HybridCitationHit, ManualKnowledgeInput,
+};
+use agent_runtime::knowledge_service::{
+    KbAddFileResultDto, KbChunkDto, KbDocumentDto, KbDocumentListPageDto, KbHealthDto,
+    KbRepairDto,
+};
 use agent_runtime::{
     KB_INDEXING_UPDATED_EVENT, KbAddWatchFolderResponse, KbBackupResponse, KbExportResponse,
     KbIndexingProgressDto, KbIndexingUpdatedEvent, KbMergeResponse, KbRestoreResponse,
@@ -155,15 +161,371 @@ pub async fn kb_hybrid_search(
     query: String,
     workspace_id: Option<String>,
     top_k: Option<usize>,
+    tag_filter: Option<String>,
+    source_type_filter: Option<String>,
 ) -> Result<Vec<HybridCitationHit>, String> {
     let runtime = Arc::clone(rt.inner());
     tokio::task::spawn_blocking(move || {
         runtime
-            .retrieve_rag_citations(&query, workspace_id.as_deref(), top_k.unwrap_or(10))
+            .retrieve_rag_citations_filtered(
+                &query,
+                workspace_id.as_deref(),
+                top_k.unwrap_or(10),
+                tag_filter.as_deref(),
+                source_type_filter.as_deref(),
+            )
             .map_err(err_str)
     })
     .await
     .map_err(|e| format!("hybrid search join error: {e}"))?
+}
+
+/// Lists documents in `eaa_knowledge.db` with optional filters and pagination.
+#[tauri::command]
+pub async fn kb_list_documents(
+    rt: State<'_, AppRuntime>,
+    workspace_id: Option<String>,
+    status: Option<String>,
+    tag: Option<String>,
+    source_type: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<KbDocumentListPageDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    let filter = DocumentListFilter {
+        workspace_id,
+        status,
+        tag,
+        source_type,
+        query,
+        limit: limit.unwrap_or(50),
+        offset: offset.unwrap_or(0),
+    };
+    tokio::task::spawn_blocking(move || runtime.kb_list_documents(&filter).map_err(err_str))
+        .await
+        .map_err(|e| format!("list documents join error: {e}"))?
+}
+
+/// Returns all chunks stored for a document in `eaa_knowledge.db`.
+#[tauri::command]
+pub async fn kb_get_document_chunks(
+    rt: State<'_, AppRuntime>,
+    doc_id: String,
+) -> Result<Vec<KbChunkDto>, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.kb_get_document_chunks(&doc_id).map_err(err_str))
+        .await
+        .map_err(|e| format!("get document chunks join error: {e}"))?
+}
+
+/// Ingests a single local file via `IngestionWorker` and emits `kb-indexing-updated`.
+#[tauri::command]
+pub async fn kb_add_file(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    file_path: String,
+    workspace_id: Option<String>,
+    tag: Option<String>,
+) -> Result<KbAddFileResultDto, String> {
+    let trimmed = file_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("file_path must not be empty".to_string());
+    }
+    let ws_for_event = workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(DEFAULT_WORKSPACE_ID.to_string()));
+    let result = rt
+        .kb_add_file(Path::new(&trimmed), workspace_id.as_deref(), tag.as_deref())
+        .await
+        .map_err(err_str)?;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: ws_for_event,
+            reason: "file_added".to_string(),
+        },
+    );
+    Ok(result)
+}
+
+/// Creates a manual knowledge entry (note, Markdown, or Q&A) and emits `kb-indexing-updated`.
+#[tauri::command]
+pub async fn kb_add_manual_note(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    workspace_id: String,
+    title: String,
+    content: String,
+    tag: Option<String>,
+    source_kind: Option<String>,
+) -> Result<KbDocumentDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    let ws_event = workspace_id.trim().to_string();
+    let input = ManualKnowledgeInput {
+        workspace_id,
+        title,
+        content,
+        tag: tag.unwrap_or_else(|| "NOTE".to_string()),
+        source_kind: source_kind.unwrap_or_else(|| "manual_note".to_string()),
+    };
+    let doc = tokio::task::spawn_blocking(move || {
+        runtime.kb_add_manual_note(input).map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("add manual note join error: {e}"))??;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: Some(ws_event),
+            reason: "manual_note_added".to_string(),
+        },
+    );
+    Ok(doc)
+}
+
+/// Updates document metadata (`title`, `tag`, and/or `workspace_id`) and emits `kb-indexing-updated`.
+#[tauri::command]
+pub async fn kb_update_document_metadata(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    doc_id: String,
+    title: Option<String>,
+    tag: Option<String>,
+    workspace_id: Option<String>,
+) -> Result<KbDocumentDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    let doc = tokio::task::spawn_blocking(move || {
+        runtime
+            .kb_update_document_metadata(
+                &doc_id,
+                title.as_deref(),
+                tag.as_deref(),
+                workspace_id.as_deref(),
+            )
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("update document metadata join error: {e}"))??;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: Some(doc.workspace_id.clone()),
+            reason: "document_metadata_updated".to_string(),
+        },
+    );
+    Ok(doc)
+}
+
+/// Updates document full content (re-chunking and reusing unchanged chunk vectors).
+#[tauri::command]
+pub async fn kb_update_document_content(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    doc_id: String,
+    content: String,
+    title: Option<String>,
+    tag: Option<String>,
+) -> Result<KbDocumentDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    let doc = tokio::task::spawn_blocking(move || {
+        runtime
+            .kb_update_document_content(&doc_id, &content, title.as_deref(), tag.as_deref())
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("update document content join error: {e}"))??;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: Some(doc.workspace_id.clone()),
+            reason: "document_content_updated".to_string(),
+        },
+    );
+    Ok(doc)
+}
+
+/// Updates a single chunk's heading and content and re-indexes its FTS/vector entries.
+#[tauri::command]
+pub async fn kb_update_chunk(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    chunk_id: i64,
+    heading: Option<String>,
+    content: String,
+) -> Result<KbChunkDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    let chunk = tokio::task::spawn_blocking(move || {
+        runtime
+            .kb_update_chunk(chunk_id, heading.as_deref(), &content)
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("update chunk join error: {e}"))??;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: Some(chunk.workspace_id.clone()),
+            reason: "chunk_updated".to_string(),
+        },
+    );
+    Ok(chunk)
+}
+
+/// Deletes a document and atomically cascades chunks, FTS rows, and `chunks_vec` rows.
+#[tauri::command]
+pub async fn kb_delete_document(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    doc_id: String,
+) -> Result<bool, String> {
+    let runtime = Arc::clone(rt.inner());
+    let deleted = tokio::task::spawn_blocking(move || {
+        runtime.kb_delete_document(&doc_id).map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("delete document join error: {e}"))??;
+    if deleted {
+        let _ = app.emit(
+            KB_INDEXING_UPDATED_EVENT,
+            KbIndexingUpdatedEvent {
+                workspace_id: None,
+                reason: "document_deleted".to_string(),
+            },
+        );
+    }
+    Ok(deleted)
+}
+
+/// Deletes a single chunk and atomically removes its FTS and `chunks_vec` rows.
+#[tauri::command]
+pub async fn kb_delete_chunk(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    chunk_id: i64,
+) -> Result<bool, String> {
+    let runtime = Arc::clone(rt.inner());
+    let deleted = tokio::task::spawn_blocking(move || {
+        runtime.kb_delete_chunk(chunk_id).map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("delete chunk join error: {e}"))??;
+    if deleted {
+        let _ = app.emit(
+            KB_INDEXING_UPDATED_EVENT,
+            KbIndexingUpdatedEvent {
+                workspace_id: None,
+                reason: "chunk_deleted".to_string(),
+            },
+        );
+    }
+    Ok(deleted)
+}
+
+/// Forces reindexing of a disk-backed document (rejects `manual://` URIs cleanly).
+#[tauri::command]
+pub async fn kb_reindex_document(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    doc_id: String,
+) -> Result<KbAddFileResultDto, String> {
+    let result = rt.kb_reindex_document(&doc_id).await.map_err(err_str)?;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: None,
+            reason: "document_reindexed".to_string(),
+        },
+    );
+    Ok(result)
+}
+
+/// Retries all failed documents in the specified workspace (or all workspaces if `None`).
+#[tauri::command]
+pub async fn kb_retry_failed(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    workspace_id: Option<String>,
+) -> Result<usize, String> {
+    let ws_event = workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let retried = rt
+        .kb_retry_failed(workspace_id.as_deref())
+        .await
+        .map_err(err_str)?;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: ws_event,
+            reason: "failed_documents_retried".to_string(),
+        },
+    );
+    Ok(retried)
+}
+
+/// Renames a knowledge workspace and optionally updates its description.
+#[tauri::command]
+pub async fn kb_rename_workspace(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    workspace_id: String,
+    name: String,
+    description: Option<String>,
+) -> Result<bool, String> {
+    let runtime = Arc::clone(rt.inner());
+    let ws_event = workspace_id.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        runtime
+            .kb_rename_workspace(&workspace_id, &name, description.as_deref())
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("rename workspace join error: {e}"))??;
+    if updated {
+        let _ = app.emit(
+            KB_INDEXING_UPDATED_EVENT,
+            KbIndexingUpdatedEvent {
+                workspace_id: Some(ws_event),
+                reason: "workspace_renamed".to_string(),
+            },
+        );
+    }
+    Ok(updated)
+}
+
+/// Returns health and inventory diagnostics for `eaa_knowledge.db`.
+#[tauri::command]
+pub async fn kb_get_health(rt: State<'_, AppRuntime>) -> Result<KbHealthDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || runtime.kb_get_health().map_err(err_str))
+        .await
+        .map_err(|e| format!("get kb health join error: {e}"))?
+}
+
+/// Repairs `eaa_knowledge.db` (removes orphan vectors, rebuilds FTS5, reconciles chunk counts).
+#[tauri::command]
+pub async fn kb_repair_index(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+) -> Result<KbRepairDto, String> {
+    let runtime = Arc::clone(rt.inner());
+    let report = tokio::task::spawn_blocking(move || runtime.kb_repair_index().map_err(err_str))
+        .await
+        .map_err(|e| format!("repair kb index join error: {e}"))??;
+    let _ = app.emit(
+        KB_INDEXING_UPDATED_EVENT,
+        KbIndexingUpdatedEvent {
+            workspace_id: None,
+            reason: "index_repaired".to_string(),
+        },
+    );
+    Ok(report)
 }
 
 /// Runs online backup of `eaa_knowledge.db` (defaults to `<kb_backups_dir>/manual_backup_<ts>.db`).
