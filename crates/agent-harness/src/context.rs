@@ -13,7 +13,7 @@ const STALE_EPHEMERAL_KEEP_RECENT: usize = 4;
 const MICRO_COMPACT_KEEP_RECENT: usize = 2;
 
 /// Effective early-compaction trigger ratio cap (68% of window) applied when
-/// `HarnessConfig::compact_trigger_ratio` is at default (`0.72`) or higher, so compaction
+/// `HarnessConfig::compact_trigger_ratio` is at default (`0.68`) or higher, so compaction
 /// triggers inside the 60–70% pre-context-rot band while keeping explicit lower ratios intact.
 pub const EARLY_COMPACT_TRIGGER_RATIO_CAP: f64 = 0.68;
 
@@ -72,7 +72,7 @@ pub fn messages_static_prefix_hash(messages: &[Message]) -> Option<String> {
 
 /// Returns the effective compaction trigger ratio: caps default/higher ratios (`>= 0.70`)
 /// at [`EARLY_COMPACT_TRIGGER_RATIO_CAP`] (`0.68`) to avoid context rot, while preserving
-/// explicit lower ratios intact (and keeping `agent-types` default `0.72` unchanged).
+/// explicit lower ratios intact (matching `agent-types` default `0.68`).
 pub fn effective_compact_trigger_ratio(configured_ratio: f64) -> f64 {
     let clamped = configured_ratio.clamp(0.4, 0.92);
     if clamped >= 0.70 {
@@ -2873,7 +2873,8 @@ mod tests {
 
     #[test]
     fn early_compaction_caps_default_ratio_and_embeds_state_artifact() {
-        assert!((agent_types::HarnessConfig::default().compact_trigger_ratio - 0.72).abs() < 1e-6);
+        assert!((agent_types::HarnessConfig::default().compact_trigger_ratio - 0.68).abs() < 1e-6);
+        assert!((effective_compact_trigger_ratio(0.68) - 0.68).abs() < 1e-6);
         assert!((effective_compact_trigger_ratio(0.72) - 0.68).abs() < 1e-6);
         assert!((effective_compact_trigger_ratio(0.80) - 0.68).abs() < 1e-6);
         assert!((effective_compact_trigger_ratio(0.70) - 0.68).abs() < 1e-6);

@@ -21,6 +21,7 @@ import {
   openArtifactExternal,
 } from "../utils/artifacts";
 import ArtifactPreviewPanel from "./ArtifactPreviewPanel";
+import ChatMarkdown, { stripMarkdown } from "./ChatMarkdown";
 
 export interface SwarmTopologyViewProps {
   initialSwarmId?: string | null;
@@ -847,7 +848,9 @@ export function SwarmTopologyView({
     const sMeta = agentStatusMeta(agent.status);
     const active = isAgentActive(agent.status);
     const isSelected = selectedAgentKey === agent.agentKey;
-    const summaryText = agent.outputSummary || agent.objective || "Đang chờ phân công...";
+    const summaryText = stripMarkdown(
+      agent.outputSummary || agent.objective || "Đang chờ phân công...",
+    );
     const agentTotal = agent.tokenIn + agent.tokenOut;
     const sharePct = taskTotalTokens > 0 ? Math.min(100, (agentTotal / taskTotalTokens) * 100) : 0;
 
@@ -1155,7 +1158,7 @@ export function SwarmTopologyView({
                         overflow: "hidden",
                       }}
                     >
-                      {run.goal || run.userPrompt}
+                      {stripMarkdown(run.goal || run.userPrompt)}
                     </div>
 
                     <div
@@ -1759,8 +1762,8 @@ export function SwarmTopologyView({
                           >
                             KẾT QUẢ CUỐI CÙNG CỦA SWARM
                           </div>
-                          <div style={{ fontSize: 13, whiteSpace: "pre-wrap" }}>
-                            {currentRun.finalOutput}
+                          <div style={{ fontSize: 13 }}>
+                            <ChatMarkdown content={currentRun.finalOutput} />
                           </div>
                         </div>
                       )}
@@ -1971,9 +1974,12 @@ export function SwarmTopologyView({
                             Nhận xét từ Evaluator Subagent (Vòng sửa: {currentRun.reworkRound}/
                             {currentRun.maxReworkRounds})
                           </div>
-                          <div style={{ fontSize: 13, whiteSpace: "pre-wrap" }}>
-                            {currentRun.evaluationSummary ||
-                              "Chưa có báo cáo đánh giá cuối cùng."}
+                          <div style={{ fontSize: 13 }}>
+                            {currentRun.evaluationSummary ? (
+                              <ChatMarkdown content={currentRun.evaluationSummary} />
+                            ) : (
+                              "Chưa có báo cáo đánh giá cuối cùng."
+                            )}
                           </div>
                         </div>
                       </div>

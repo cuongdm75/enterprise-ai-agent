@@ -31,6 +31,8 @@ const KNOWN_APP_TONES = new Set([
   "vector",
   "fig",
   "film",
+  "effect",
+  "craft-anything",
   "skylark",
   "zalo",
 ]);

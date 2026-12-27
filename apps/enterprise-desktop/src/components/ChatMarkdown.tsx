@@ -13,6 +13,76 @@ function isSafeHttpUrl(raw: string): boolean {
   }
 }
 
+function findMatchingCloseParen(text: string, openParenIdx: number): number {
+  let depth = 1;
+  let pos = openParenIdx + 1;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (ch === "\\" && pos + 1 < text.length) {
+      pos += 2;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return pos;
+      }
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+/**
+ * Strip common Markdown syntax for compact plain-text previews (e.g. sidebar snippets).
+ */
+export function stripMarkdown(raw: string): string {
+  if (!raw) return "";
+  let s = raw.replace(/\r\n/g, "\n");
+  // Remove fenced code block markers while keeping code body readable
+  s = s.replace(/```[^\n]*\n?/g, "");
+  // Remove table separator rows
+  s = s.replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/gm, " ");
+  // Convert images ![alt](url) -> alt and links [label](url) -> label (handling balanced parens)
+  let out = "";
+  let idx = 0;
+  while (idx < s.length) {
+    const isImg = s[idx] === "!" && s[idx + 1] === "[";
+    const bracketStart = isImg ? idx + 1 : s[idx] === "[" ? idx : -1;
+    if (bracketStart >= 0) {
+      const closeBracket = s.indexOf("]", bracketStart + 1);
+      if (closeBracket > bracketStart + 1 && s[closeBracket + 1] === "(") {
+        const closeParen = findMatchingCloseParen(s, closeBracket + 1);
+        if (closeParen > closeBracket + 1) {
+          out += s.slice(bracketStart + 1, closeBracket);
+          idx = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    out += s[idx];
+    idx += 1;
+  }
+  s = out;
+  // Inline code
+  s = s.replace(/`([^`]+)`/g, "$1");
+  // Headings, blockquotes, horizontal rules, list markers
+  s = s.replace(/^\s*#{1,6}\s+/gm, "");
+  s = s.replace(/^\s*>\s?/gm, "");
+  s = s.replace(/^\s*(?:---+|\*\*\*+|___+)\s*$/gm, " ");
+  s = s.replace(/^\s*[-*•]\s+/gm, "");
+  // Bold / italic / strikethrough
+  s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
+  s = s.replace(/__([^_]+)__/g, "$1");
+  s = s.replace(/~~([^~]+)~~/g, "$1");
+  s = s.replace(/(^|[\s([{"'—–-])\*([^*\n]+)\*(?=$|[\s.,:;!?)}\]'"—–-])/g, "$1$2");
+  // Table pipes
+  s = s.replace(/\|/g, " ");
+  return s.replace(/\s+/g, " ").trim();
+}
+
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   let i = 0;
@@ -42,11 +112,11 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       }
     }
 
-    // 2. Link: [label](http(s)://...)
+    // 2. Link: [label](http(s)://...) with balanced parentheses support
     if (text[i] === "[") {
       const closeBracket = text.indexOf("]", i + 1);
       if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = findMatchingCloseParen(text, closeBracket + 1);
         if (closeParen > closeBracket + 2) {
           const label = text.slice(i + 1, closeBracket);
           const url = text.slice(closeBracket + 2, closeParen).trim();
@@ -152,6 +222,95 @@ function splitTableRow(line: string): string[] {
   if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
   if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
   return trimmed.split("|").map((cell) => cell.trim());
+}
+
+interface ParsedListLine {
+  indent: number;
+  ordered: boolean;
+  text: string;
+}
+
+interface ListItemNode {
+  text: string;
+  children: ListBlockNode[];
+}
+
+interface ListBlockNode {
+  ordered: boolean;
+  items: ListItemNode[];
+}
+
+function measureIndent(leading: string): number {
+  let cols = 0;
+  for (let idx = 0; idx < leading.length; idx += 1) {
+    cols += leading[idx] === "\t" ? 2 : 1;
+  }
+  return cols;
+}
+
+function parseListLine(line: string): ParsedListLine | null {
+  const ulMatch = /^([ \t]*)[-*•]\s+(.+)$/.exec(line);
+  if (ulMatch) {
+    return {
+      indent: measureIndent(ulMatch[1]),
+      ordered: false,
+      text: ulMatch[2].trim(),
+    };
+  }
+  const olMatch = /^([ \t]*)\d+\.\s+(.+)$/.exec(line);
+  if (olMatch) {
+    return {
+      indent: measureIndent(olMatch[1]),
+      ordered: true,
+      text: olMatch[2].trim(),
+    };
+  }
+  return null;
+}
+
+function parseListBlock(
+  lines: string[],
+  startIdx: number,
+): { block: ListBlockNode; nextIdx: number } {
+  const first = parseListLine(lines[startIdx])!;
+  const baseIndent = first.indent;
+  const ordered = first.ordered;
+  const items: ListItemNode[] = [];
+  let idx = startIdx;
+
+  while (idx < lines.length) {
+    const parsed = parseListLine(lines[idx]);
+    if (!parsed) break;
+    if (parsed.indent < baseIndent) break;
+    if (parsed.indent > baseIndent) {
+      if (items.length === 0) break;
+      const nested = parseListBlock(lines, idx);
+      items[items.length - 1].children.push(nested.block);
+      idx = nested.nextIdx;
+      continue;
+    }
+    if (parsed.ordered !== ordered) break;
+    items.push({ text: parsed.text, children: [] });
+    idx += 1;
+  }
+
+  return { block: { ordered, items }, nextIdx: idx };
+}
+
+function renderListBlock(block: ListBlockNode, keyPrefix: string): ReactNode {
+  const Tag = block.ordered ? "ol" : "ul";
+  return (
+    <Tag key={keyPrefix} className="chat-md-list">
+      {block.items.map((item, ii) => (
+        <li key={`${keyPrefix}-li-${ii}`}>
+          {renderInline(item.text, `${keyPrefix}-li-${ii}`)}
+          {item.children.map((child, ci) =>
+            renderListBlock(child, `${keyPrefix}-li-${ii}-sub-${ci}`),
+          )}
+        </li>
+      ))}
+    </Tag>
+  );
 }
 
 function isBlockStart(line: string, nextLine: string | undefined): boolean {
@@ -291,43 +450,12 @@ function ChatMarkdown({ content }: ChatMarkdownProps) {
       continue;
     }
 
-    // Unordered list
-    if (/^[-*•]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*•]\s+/, ""));
-        i += 1;
-      }
+    // Unordered or ordered list (with nested list support)
+    if (parseListLine(line) !== null) {
+      const { block, nextIdx } = parseListBlock(lines, i);
       const key = `blk-${blockIdx++}`;
-      blocks.push(
-        <ul key={key} className="chat-md-list">
-          {items.map((item, ii) => (
-            <li key={`${key}-li-${ii}`}>
-              {renderInline(item, `${key}-li-${ii}`)}
-            </li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
-        i += 1;
-      }
-      const key = `blk-${blockIdx++}`;
-      blocks.push(
-        <ol key={key} className="chat-md-list">
-          {items.map((item, ii) => (
-            <li key={`${key}-li-${ii}`}>
-              {renderInline(item, `${key}-li-${ii}`)}
-            </li>
-          ))}
-        </ol>,
-      );
+      blocks.push(renderListBlock(block, key));
+      i = nextIdx;
       continue;
     }
 

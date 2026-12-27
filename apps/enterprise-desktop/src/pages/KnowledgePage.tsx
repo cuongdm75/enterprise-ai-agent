@@ -64,6 +64,7 @@ export default function KnowledgePage() {
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [progress, setProgress] = useState<KbIndexingProgressDto | null>(null);
   const [health, setHealth] = useState<KbHealthDto | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Add Watch Folder form
@@ -122,14 +123,19 @@ export default function KnowledgePage() {
 
   const refreshOverview = useCallback(async (wsId: string | null) => {
     try {
+      let nextHealthError: string | null = null;
       const [wsList, prog, hlth] = await Promise.all([
         api.kbListWorkspaces(),
         api.kbGetIndexingProgress(wsId),
-        api.kbGetHealth().catch(() => null),
+        api.kbGetHealth().catch((err) => {
+          nextHealthError = String(err);
+          return null;
+        }),
       ]);
       setWorkspaces(wsList);
       setProgress(prog);
-      if (hlth) setHealth(hlth);
+      setHealth(hlth);
+      setHealthError(nextHealthError);
       if (wsId && !wsList.some((w) => w.id === wsId)) {
         setSelectedWorkspaceId(null);
       }
@@ -805,6 +811,29 @@ export default function KnowledgePage() {
       )}
 
       {/* KB Health & Maintenance Strip */}
+      {healthError && (
+        <div
+          className="warn-box"
+          style={{
+            marginBottom: 14,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+          }}
+        >
+          <span style={{ wordBreak: "break-word" }}>
+            ⚠ Không thể kiểm tra sức khỏe chỉ mục Knowledge Base: {healthError}
+          </span>
+          <button
+            type="button"
+            style={{ padding: "2px 8px", fontSize: 12, flexShrink: 0 }}
+            onClick={() => void refreshOverview(selectedWorkspaceId)}
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
       {health && (
         <div className={`kb-health-strip${parityIssue ? " warn" : " ok"}`}>
           <div className="kb-health-left">

@@ -369,6 +369,22 @@ export function CraftAppIcon({ appId, size = 16, ...rest }: CraftAppIconProps) {
           <path d="M17 16.5h4" />
         </Svg>
       );
+    case "effect":
+      return (
+        <Svg size={size} {...rest}>
+          <path d="M12 3 9.8 8.8 4 11l5.8 2.2L12 19l2.2-5.8L20 11l-5.8-2.2Z" />
+          <path d="M5 3v4" />
+          <path d="M3 5h4" />
+          <path d="M19 17v4" />
+          <path d="M17 19h4" />
+        </Svg>
+      );
+    case "craft-anything":
+      return (
+        <Svg size={size} {...rest}>
+          <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z" />
+        </Svg>
+      );
     case "skylark":
       return (
         <Svg size={size} {...rest}>

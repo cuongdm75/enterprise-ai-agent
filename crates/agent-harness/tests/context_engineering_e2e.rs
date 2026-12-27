@@ -228,8 +228,9 @@ async fn e2e_static_prefix_hash_invariance_across_turns_compaction_and_runtime_i
 
 #[test]
 fn e2e_early_compaction_and_state_artifact_persistence_and_restoration() {
-    // agent-types default remains strictly 0.72.
-    assert!((HarnessConfig::default().compact_trigger_ratio - 0.72).abs() < 1e-6);
+    // agent-types default is synchronized to 0.68 (EARLY_COMPACT_TRIGGER_RATIO_CAP).
+    assert!((HarnessConfig::default().compact_trigger_ratio - 0.68).abs() < 1e-6);
+    assert!((effective_compact_trigger_ratio(0.68) - EARLY_COMPACT_TRIGGER_RATIO_CAP).abs() < 1e-6);
     assert!((effective_compact_trigger_ratio(0.72) - EARLY_COMPACT_TRIGGER_RATIO_CAP).abs() < 1e-6);
     assert!((effective_compact_trigger_ratio(0.60) - 0.60).abs() < 1e-6);
 

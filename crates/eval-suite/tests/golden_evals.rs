@@ -87,53 +87,13 @@ fn setup_golden_fixture(
     }
 }
 
-fn build_synced_mock_catalog_registry() -> mcp_router::ToolRegistry {
-    // Mirror `eaa apps sync`: align the 3 catalog_fixtures entries whose `properties` diverged
-    // from `mock-craft-mcp`'s real `tools/list` schema so `schema_assist::detect_craft_arg_traps`
-    // accepts real mock arguments without weakening `required` validation or unknown-key checks.
-    let mut catalog = build_mock_catalog();
-    for (server, tool) in &mut catalog {
-        let Some(props) = tool
-            .input_schema
-            .get_mut("properties")
-            .and_then(|v| v.as_object_mut())
-        else {
-            continue;
-        };
-        match (server.as_str(), tool.name.as_str()) {
-            ("pdf", "redact_region") => {
-                props.insert("output".to_string(), json!({ "type": "string" }));
-                props.insert("x".to_string(), json!({ "type": "number" }));
-                props.insert("y".to_string(), json!({ "type": "number" }));
-                props.insert("width".to_string(), json!({ "type": "number" }));
-                props.insert("height".to_string(), json!({ "type": "number" }));
-                props.insert(
-                    "reason".to_string(),
-                    json!({ "type": "string", "enum": ["pii", "financial", "confidential", "legal"] }),
-                );
-            }
-            ("word", "insert_table") => {
-                props.insert("output".to_string(), json!({ "type": "string" }));
-                props.insert(
-                    "alignment".to_string(),
-                    json!({ "type": "string", "enum": ["left", "center", "right"] }),
-                );
-            }
-            ("deck", "add_slide") => {
-                props.insert("output".to_string(), json!({ "type": "string" }));
-            }
-            _ => {}
-        }
-    }
-    let embedder = default_embedder();
-    ToolRegistry::build_from_tools(catalog, embedder.as_ref())
-        .expect("synced 136-tool mock catalog registry should build")
-}
-
 fn make_harness(fixture: &GoldenFixture, llm: Arc<ScriptedProvider>) -> Harness {
     let knowledge = KnowledgeStore::new(fixture.storage.clone()).unwrap();
     let embedder = default_embedder();
-    let registry = Arc::new(RwLock::new(build_synced_mock_catalog_registry()));
+    let registry = Arc::new(RwLock::new(
+        ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
+            .expect("136-tool mock catalog registry should build"),
+    ));
     assert_eq!(registry.read().unwrap().len(), 136);
 
     Harness::new(

@@ -2338,12 +2338,12 @@ impl Harness {
                             vision_enabled,
                         )
                         .await;
-                        if !vis.previews.is_empty() {
+                        if !vis.previews.is_empty() || !vis.warnings.is_empty() {
                             append_trace(
                                 &self.paths.traces_dir,
                                 &job.id,
                                 "visual_preview_rendered",
-                                json!({ "previews": vis.previews }),
+                                json!({ "previews": vis.previews, "warnings": vis.warnings }),
                             )?;
                         }
                         issues.extend(vis.issues);

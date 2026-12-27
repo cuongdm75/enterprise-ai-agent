@@ -330,8 +330,13 @@ pub struct KbAddFileResultDto {
 
 type DocExtraCols = (Option<String>, Option<String>, String, String);
 
+/// Maximum number of `id` parameters bound in a single `WHERE id IN (...)` query.
+/// Kept well below SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` (999 / 32766).
+const ENRICH_DOC_BATCH_SIZE: usize = 500;
+
 /// Enriches a list of [`DocumentRecord`]s into [`KbDocumentDto`]s by fetching
-/// `rel_path`, `error_message`, `created_at`, and `updated_at` from `documents`.
+/// `rel_path`, `error_message`, `created_at`, and `updated_at` from `documents`
+/// using batched `WHERE id IN (...)` queries instead of N+1 per-row queries.
 pub fn enrich_document_dtos(
     store: &KnowledgeStore,
     docs: Vec<DocumentRecord>,
@@ -339,21 +344,37 @@ pub fn enrich_document_dtos(
     if docs.is_empty() {
         return Ok(Vec::new());
     }
+
+    let mut unique_ids: Vec<&str> = Vec::with_capacity(docs.len());
+    let mut seen = std::collections::HashSet::with_capacity(docs.len());
+    for doc in &docs {
+        if seen.insert(doc.id.as_str()) {
+            unique_ids.push(doc.id.as_str());
+        }
+    }
+
     let extras_map: HashMap<String, DocExtraCols> = store.with_conn(|conn| {
-        let mut map = HashMap::with_capacity(docs.len());
-        let mut stmt = conn.prepare(
-            "SELECT rel_path, error_message, created_at, updated_at FROM documents WHERE id = ?1",
-        )?;
-        for doc in &docs {
-            if let Ok(cols) = stmt.query_row([doc.id.as_str()], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
+        let mut map = HashMap::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(ENRICH_DOC_BATCH_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, rel_path, error_message, created_at, updated_at \
+                 FROM documents WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for (idx, id) in chunk.iter().enumerate() {
+                stmt.raw_bind_parameter(idx + 1, *id)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let cols: DocExtraCols = (
                     r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                     r.get::<_, String>(3)?,
-                ))
-            }) {
-                map.insert(doc.id.clone(), cols);
+                    r.get::<_, String>(4)?,
+                );
+                map.insert(id, cols);
             }
         }
         Ok(map)
@@ -790,5 +811,204 @@ mod tests {
         let after = rt.fast_tool_resolver().summary().expect("summary after");
         assert_eq!(after.active_apps, before.active_apps + 1);
         assert!(after.generation > before.generation);
+    }
+
+    fn synthetic_doc_record(id: &str, indexed_at: Option<&str>) -> DocumentRecord {
+        DocumentRecord {
+            id: id.to_string(),
+            workspace_id: agent_knowledge::DEFAULT_WORKSPACE_ID.to_string(),
+            file_path: format!("manual://{id}"),
+            file_name: format!("{id}.md"),
+            ext: "md".to_string(),
+            app_source: "manual".to_string(),
+            blake3_hash: "0".repeat(64),
+            size_bytes: 16,
+            mtime_secs: 0,
+            tag: "NOTE".to_string(),
+            index_status: "indexed".to_string(),
+            required_app: None,
+            chunk_count: 1,
+            indexed_at: indexed_at.map(str::to_string),
+            source_type: "manual_note".to_string(),
+            source_url: None,
+            domain: None,
+            fetched_at: None,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn enrich_document_dtos_batch_parity_and_missing_fallback() {
+        let dir = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(dir.path().to_path_buf())).expect("open runtime");
+        let store = rt.knowledge_store();
+
+        // Empty input returns empty Vec without querying.
+        assert!(
+            enrich_document_dtos(&store, Vec::new())
+                .expect("empty enrich")
+                .is_empty()
+        );
+
+        let note_a = rt
+            .kb_add_manual_note(agent_knowledge::ManualKnowledgeInput {
+                workspace_id: agent_knowledge::DEFAULT_WORKSPACE_ID.to_string(),
+                title: "Note A".to_string(),
+                content: "Content A for batch enrichment".to_string(),
+                tag: "SOP".to_string(),
+                source_kind: "manual_note".to_string(),
+            })
+            .expect("add note A");
+        let note_b = rt
+            .kb_add_manual_note(agent_knowledge::ManualKnowledgeInput {
+                workspace_id: agent_knowledge::DEFAULT_WORKSPACE_ID.to_string(),
+                title: "Note B".to_string(),
+                content: "Content B for batch enrichment".to_string(),
+                tag: "POLICY".to_string(),
+                source_kind: "manual_note".to_string(),
+            })
+            .expect("add note B");
+
+        // Set explicit extra columns so parity is verifiable against DB values.
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE documents SET rel_path = ?1, error_message = ?2, created_at = ?3, updated_at = ?4 WHERE id = ?5",
+                    [
+                        "sub/note_a.md",
+                        "warn: partial parse",
+                        "2026-01-01T00:00:00Z",
+                        "2026-01-02T00:00:00Z",
+                        note_a.id.as_str(),
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE documents SET rel_path = ?1, error_message = NULL, created_at = ?2, updated_at = ?3 WHERE id = ?4",
+                    [
+                        "sub/note_b.md",
+                        "2026-02-01T00:00:00Z",
+                        "2026-02-02T00:00:00Z",
+                        note_b.id.as_str(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("update extra cols");
+
+        let doc_a = synthetic_doc_record(&note_a.id, Some("2026-01-01T00:00:00Z"));
+        let doc_b = synthetic_doc_record(&note_b.id, Some("2026-02-01T00:00:00Z"));
+        let doc_missing = synthetic_doc_record("missing-doc-id", Some("2026-03-03T12:00:00Z"));
+
+        // Include a duplicate ID to verify deduplicated IN (...) preserves all output rows & order.
+        let enriched = enrich_document_dtos(
+            &store,
+            vec![doc_a.clone(), doc_missing, doc_b, doc_a],
+        )
+        .expect("batch enrich");
+
+        assert_eq!(enriched.len(), 4);
+
+        assert_eq!(enriched[0].id, note_a.id);
+        assert_eq!(enriched[0].rel_path.as_deref(), Some("sub/note_a.md"));
+        assert_eq!(
+            enriched[0].error_message.as_deref(),
+            Some("warn: partial parse")
+        );
+        assert_eq!(enriched[0].created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(enriched[0].updated_at, "2026-01-02T00:00:00Z");
+
+        assert_eq!(enriched[1].id, "missing-doc-id");
+        assert_eq!(enriched[1].rel_path, None);
+        assert_eq!(enriched[1].error_message, None);
+        assert_eq!(enriched[1].created_at, "2026-03-03T12:00:00Z");
+        assert_eq!(enriched[1].updated_at, "2026-03-03T12:00:00Z");
+
+        assert_eq!(enriched[2].id, note_b.id);
+        assert_eq!(enriched[2].rel_path.as_deref(), Some("sub/note_b.md"));
+        assert_eq!(enriched[2].error_message, None);
+        assert_eq!(enriched[2].created_at, "2026-02-01T00:00:00Z");
+        assert_eq!(enriched[2].updated_at, "2026-02-02T00:00:00Z");
+
+        assert_eq!(enriched[3].id, note_a.id);
+        assert_eq!(enriched[3].rel_path.as_deref(), Some("sub/note_a.md"));
+    }
+
+    #[test]
+    fn enrich_document_dtos_handles_multi_batch_over_limit() {
+        let dir = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(dir.path().to_path_buf())).expect("open runtime");
+        let store = rt.knowledge_store();
+
+        let first = rt
+            .kb_add_manual_note(agent_knowledge::ManualKnowledgeInput {
+                workspace_id: agent_knowledge::DEFAULT_WORKSPACE_ID.to_string(),
+                title: "First".to_string(),
+                content: "First batch doc".to_string(),
+                tag: "NOTE".to_string(),
+                source_kind: "manual_note".to_string(),
+            })
+            .expect("add first");
+        let last = rt
+            .kb_add_manual_note(agent_knowledge::ManualKnowledgeInput {
+                workspace_id: agent_knowledge::DEFAULT_WORKSPACE_ID.to_string(),
+                title: "Last".to_string(),
+                content: "Second batch doc".to_string(),
+                tag: "NOTE".to_string(),
+                source_kind: "manual_note".to_string(),
+            })
+            .expect("add last");
+
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE documents SET rel_path = 'batch1/first.md' WHERE id = ?1",
+                    [first.id.as_str()],
+                )?;
+                conn.execute(
+                    "UPDATE documents SET rel_path = 'batch2/last.md' WHERE id = ?1",
+                    [last.id.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("set rel_path");
+
+        let mut docs = Vec::with_capacity(ENRICH_DOC_BATCH_SIZE + 5);
+        docs.push(synthetic_doc_record(&first.id, None));
+        for i in 0..(ENRICH_DOC_BATCH_SIZE + 3) {
+            docs.push(synthetic_doc_record(&format!("filler-{i}"), None));
+        }
+        docs.push(synthetic_doc_record(&last.id, None));
+
+        let enriched = enrich_document_dtos(&store, docs).expect("multi-batch enrich");
+        assert_eq!(enriched.len(), ENRICH_DOC_BATCH_SIZE + 5);
+        assert_eq!(enriched[0].rel_path.as_deref(), Some("batch1/first.md"));
+        assert_eq!(
+            enriched.last().and_then(|d| d.rel_path.as_deref()),
+            Some("batch2/last.md")
+        );
+    }
+
+    #[test]
+    fn enrich_document_dtos_propagates_db_errors() {
+        let dir = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(dir.path().to_path_buf())).expect("open runtime");
+        let store = rt.knowledge_store();
+
+        store
+            .with_conn(|conn| {
+                conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE documents;")?;
+                Ok(())
+            })
+            .expect("drop documents table");
+
+        let err = enrich_document_dtos(
+            &store,
+            vec![synthetic_doc_record("any-doc", None)],
+        )
+        .expect_err("DB query error must propagate instead of being swallowed");
+        assert!(
+            err.to_string().contains("documents"),
+            "unexpected error: {err}"
+        );
     }
 }

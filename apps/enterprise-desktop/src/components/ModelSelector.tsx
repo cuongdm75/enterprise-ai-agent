@@ -32,7 +32,11 @@ interface RouteOptionItem {
   sublabel: string;
   hasApiKey: boolean;
   isFallback: boolean;
+  circuitOpen: boolean;
 }
+
+const CIRCUIT_OPEN_TOOLTIP =
+  "Circuit breaker đang mở do route gặp lỗi liên tiếp; hệ thống sẽ tạm bỏ qua và thử route dự phòng.";
 
 function isLocalProvider(provider: string, baseUrl: string | null): boolean {
   const p = provider.trim().toLowerCase();
@@ -106,6 +110,7 @@ function ModelSelector({
         sublabel: r.id !== r.provider ? `${r.provider} • ${r.id}` : r.provider,
         hasApiKey: r.hasApiKey,
         isFallback: r.isFallback,
+        circuitOpen: Boolean(r.circuitOpen),
       };
       if (isLocalProvider(r.provider, r.baseUrl)) {
         local.push(item);
@@ -129,6 +134,7 @@ function ModelSelector({
         sublabel: gateway.activeProvider,
         hasApiKey: true,
         isFallback: false,
+        circuitOpen: false,
       };
       if (isLocalProvider(gateway.activeProvider, null)) {
         local.push(fallbackItem);
@@ -163,6 +169,7 @@ function ModelSelector({
         shortLabel: variantDisplay ? `${webMeta.name} • ${variantDisplay}` : webMeta.name,
         isWeb: true,
         webStatus: acc?.status ?? "disconnected",
+        circuitOpen: false,
       };
     }
     const route = gateway?.routes.find(
@@ -176,6 +183,7 @@ function ModelSelector({
         shortLabel: route.model || route.provider,
         isWeb: false,
         webStatus: null,
+        circuitOpen: Boolean(route.circuitOpen),
       };
     }
     if (gateway?.activeModel || gateway?.activeProvider) {
@@ -184,6 +192,7 @@ function ModelSelector({
         shortLabel: gateway.activeModel || gateway.activeProvider,
         isWeb: false,
         webStatus: null,
+        circuitOpen: false,
       };
     }
     return {
@@ -191,6 +200,7 @@ function ModelSelector({
       shortLabel: "Chọn model",
       isWeb: false,
       webStatus: null,
+      circuitOpen: false,
     };
   }, [effectiveActiveId, gateway, normalizedWebAccounts]);
 
@@ -211,7 +221,11 @@ function ModelSelector({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        title={activeSummary.label}
+        title={
+          activeSummary.circuitOpen
+            ? `${activeSummary.label} — Circuit Open (${CIRCUIT_OPEN_TOOLTIP})`
+            : activeSummary.label
+        }
       >
         <span className="model-selector-trigger-main">
           <span
@@ -222,7 +236,9 @@ function ModelSelector({
                   : activeSummary.webStatus === "requires_attention"
                     ? "danger"
                     : "warn"
-                : "primary"
+                : activeSummary.circuitOpen
+                  ? "danger"
+                  : "primary"
             }`}
           />
           <span className="model-selector-trigger-label">
@@ -230,6 +246,11 @@ function ModelSelector({
           </span>
           {activeSummary.isWeb && (
             <span className="web-cost-badge compact">Gói Web • $0</span>
+          )}
+          {!activeSummary.isWeb && activeSummary.circuitOpen && (
+            <span className="badge danger" title={CIRCUIT_OPEN_TOOLTIP}>
+              Circuit Open
+            </span>
           )}
         </span>
         <span className="model-selector-caret">{open ? "▴" : "▾"}</span>
@@ -357,7 +378,12 @@ function ModelSelector({
                     >
                       <div className="model-selector-item-top">
                         <span className="model-selector-item-title">{opt.label}</span>
-                        <div style={{ display: "flex", gap: 4 }}>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          {opt.circuitOpen && (
+                            <span className="badge danger" title={CIRCUIT_OPEN_TOOLTIP}>
+                              Circuit Open
+                            </span>
+                          )}
                           {opt.isFallback && <span className="badge">Fallback</span>}
                           {!opt.hasApiKey && <span className="badge warn">No Key</span>}
                         </div>
@@ -391,7 +417,14 @@ function ModelSelector({
                     >
                       <div className="model-selector-item-top">
                         <span className="model-selector-item-title">{opt.label}</span>
-                        {opt.isFallback && <span className="badge">Fallback</span>}
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          {opt.circuitOpen && (
+                            <span className="badge danger" title={CIRCUIT_OPEN_TOOLTIP}>
+                              Circuit Open
+                            </span>
+                          )}
+                          {opt.isFallback && <span className="badge">Fallback</span>}
+                        </div>
                       </div>
                       <div className="model-selector-item-sub">{opt.sublabel}</div>
                     </button>

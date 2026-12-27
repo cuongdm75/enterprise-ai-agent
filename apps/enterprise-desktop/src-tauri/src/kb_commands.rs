@@ -17,6 +17,35 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::{AppRuntime, err_str};
 
+fn persist_watch_folder_in_config(
+    rt: &agent_runtime::AgentRuntime,
+    persist_dir: &str,
+) -> Result<(), String> {
+    rt.update_config(|cfg| {
+        if !cfg.setup.knowledge_dirs.iter().any(|dir| dir == persist_dir) {
+            cfg.setup.knowledge_dirs.push(persist_dir.to_string());
+        }
+    })
+    .map(|_| ())
+    .map_err(|err| {
+        let msg = err_str(err);
+        tracing::warn!(
+            folder = %persist_dir,
+            error = %msg,
+            "failed to persist watched folder in config.toml"
+        );
+        format!("failed to persist watched folder in config: {msg}")
+    })
+}
+
+fn kb_get_health_inner(rt: &agent_runtime::AgentRuntime) -> Result<KbHealthDto, String> {
+    rt.kb_get_health().map_err(|err| {
+        let msg = err_str(err);
+        tracing::warn!(error = %msg, "kb_get_health failed");
+        format!("failed to load knowledge base health: {msg}")
+    })
+}
+
 /// Registers a watched folder as a workspace in `eaa_knowledge.db` and kicks off
 /// bounded background Craft CLI indexing via `IngestionWorker`.
 #[tauri::command]
@@ -42,11 +71,7 @@ pub async fn kb_add_watch_folder(
             .root_path
             .clone()
             .unwrap_or(trimmed_prep);
-        let _ = runtime_prep.update_config(|cfg| {
-            if !cfg.setup.knowledge_dirs.contains(&persist_dir) {
-                cfg.setup.knowledge_dirs.push(persist_dir.clone());
-            }
-        });
+        persist_watch_folder_in_config(&runtime_prep, &persist_dir)?;
         Ok((workspace, files_discovered))
     })
     .await
@@ -503,7 +528,7 @@ pub async fn kb_rename_workspace(
 #[tauri::command]
 pub async fn kb_get_health(rt: State<'_, AppRuntime>) -> Result<KbHealthDto, String> {
     let runtime = Arc::clone(rt.inner());
-    tokio::task::spawn_blocking(move || runtime.kb_get_health().map_err(err_str))
+    tokio::task::spawn_blocking(move || kb_get_health_inner(&runtime))
         .await
         .map_err(|e| format!("get kb health join error: {e}"))?
 }
@@ -703,6 +728,8 @@ pub async fn kb_purge_expired_research(rt: State<'_, AppRuntime>) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_runtime::AgentRuntime;
+    use tempfile::TempDir;
 
     #[test]
     fn restore_guard_rejects_unconfirmed() {
@@ -710,5 +737,65 @@ mod tests {
         assert!(res.is_err());
         let ok = validate_restore_confirmed(true);
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn persist_watch_folder_in_config_persists_without_duplicates() {
+        let dir = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(dir.path().to_path_buf())).expect("open runtime");
+        let folder = dir.path().join("watch-docs").to_string_lossy().to_string();
+
+        persist_watch_folder_in_config(&rt, &folder).expect("first persist");
+        persist_watch_folder_in_config(&rt, &folder).expect("second persist");
+
+        let cfg = rt.config_snapshot();
+        let count = cfg
+            .setup
+            .knowledge_dirs
+            .iter()
+            .filter(|d| d.as_str() == folder.as_str())
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn persist_watch_folder_in_config_propagates_config_write_error() {
+        let dir = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(dir.path().to_path_buf())).expect("open runtime");
+        let config_path = rt.paths().config_path.clone();
+        if config_path.is_file() {
+            std::fs::remove_file(&config_path).expect("remove config file");
+        }
+        // Replacing config.toml with a directory forces save_config to fail.
+        std::fs::create_dir_all(&config_path).expect("create blocking dir at config_path");
+
+        let err = persist_watch_folder_in_config(&rt, "D:/fake/watch-folder")
+            .expect_err("config persistence error must propagate");
+        assert!(
+            err.contains("failed to persist watched folder in config:"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn kb_get_health_inner_returns_ok_and_propagates_db_errors() {
+        let dir = TempDir::new().expect("tempdir");
+        let rt = AgentRuntime::open(Some(dir.path().to_path_buf())).expect("open runtime");
+
+        let health = kb_get_health_inner(&rt).expect("initial health should succeed");
+        assert!(health.healthy);
+
+        rt.knowledge_store()
+            .with_conn(|conn| {
+                conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE documents;")?;
+                Ok(())
+            })
+            .expect("drop documents table");
+
+        let err = kb_get_health_inner(&rt).expect_err("corrupted schema must return Err");
+        assert!(
+            err.contains("failed to load knowledge base health:"),
+            "unexpected error message: {err}"
+        );
     }
 }

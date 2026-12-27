@@ -54,6 +54,7 @@ pub struct RenderedPreview {
 pub struct VisualVerifyOutcome {
     pub previews: Vec<RenderedPreview>,
     pub issues: Vec<VerificationIssue>,
+    pub warnings: Vec<String>,
 }
 
 struct VisionJob {
@@ -178,7 +179,7 @@ async fn verify_visual_inner(
             .and_then(|n| n.to_str())
             .unwrap_or("preview")
             .to_string();
-        let png_path = previews_dir.join(format!("{file_name}.png"));
+        let png_path = previews_dir.join(preview_png_filename(workspace, path, &file_name));
 
         match ext.as_str() {
             "png" => {
@@ -551,13 +552,28 @@ async fn verify_visual_inner(
                     }
                 }
                 Err(e) => {
-                    tracing::debug!(error = %e, "vision model check skipped/unsupported");
+                    tracing::warn!(
+                        file = %raw,
+                        error = %e,
+                        "vision model check failed (non-fatal warning)"
+                    );
+                    outcome.warnings.push(format!(
+                        "Visual Verifier (Vision) warning for `{raw}`: {e}"
+                    ));
                 }
             }
         }
     }
 
     outcome
+}
+
+fn preview_png_filename(workspace: &Path, path: &Path, file_name: &str) -> String {
+    let rel = path.strip_prefix(workspace).unwrap_or(path);
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    let hash = blake3::hash(normalized.as_bytes()).to_hex();
+    let short_hash = &hash.as_str()[..8];
+    format!("{short_hash}_{file_name}.png")
 }
 
 fn file_ext_lower(path: &Path) -> String {
@@ -657,16 +673,17 @@ async fn finalize_rendered_preview(
 }
 
 /// Locates a Craft CLI binary (`<app>/*/<binary_name>`):
-/// - When `apps_dir` is `Some(dir)` (explicitly scoped by caller/test harness), searches ONLY:
-///   1. `dir/<app>/*/<bin>`
-///   2. `<workspace>/../../apps/<app>/*/<bin>`
-///   3. `<workspace>/../apps/<app>/*/<bin>`
-///   without leaking into global `%LOCALAPPDATA%` or `PATH`.
-/// - When `apps_dir` is `None`, additionally falls back to:
-///   4. `%LOCALAPPDATA%/EnterpriseAIAgent/data/apps/<app>/*/<bin>`
+/// - When `apps_dir` is `Some(dir)` (explicitly scoped by caller/test harness), searches **ONLY**
+///   `dir/<app>/*/<bin>` (strictly isolated — never leaks into `<workspace>/../apps`,
+///   `<workspace>/../../apps`, `%LOCALAPPDATA%`, `ProgramFiles\ArtCraft`, or `PATH`).
+/// - When `apps_dir` is `None`, searches in order:
+///   1. `<workspace>/../../apps/<app>/*/<bin>`
+///   2. `<workspace>/../apps/<app>/*/<bin>`
+///   3. `%LOCALAPPDATA%/EnterpriseAIAgent/data/apps/<app>/*/<bin>`
+///   4. `%ProgramFiles%\ArtCraft\<AppSubdir|app>\[ver\]\<bin>` (and `ProgramFiles(x86)`)
 ///   5. `PATH`
 ///
-/// Hidden/staging directories (names starting with `.`) are skipped, and the highest version
+/// Hidden/staging directories (names starting with `.`) are skipped, and the highest semver
 /// directory wins within each apps root.
 pub fn find_craft_cli(
     apps_dir: Option<&Path>,
@@ -674,16 +691,15 @@ pub fn find_craft_cli(
     app: &str,
     binary_name: &str,
 ) -> Option<PathBuf> {
-    let isolated = apps_dir.is_some();
-    let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(dir) = apps_dir {
-        roots.push(dir.to_path_buf());
+        return find_highest_version_cli_in_root(dir, app, binary_name);
     }
-    roots.push(workspace.join("..").join("..").join("apps"));
-    roots.push(workspace.join("..").join("apps"));
-    if !isolated
-        && let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-    {
+
+    let mut roots: Vec<PathBuf> = vec![
+        workspace.join("..").join("..").join("apps"),
+        workspace.join("..").join("apps"),
+    ];
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         roots.push(
             PathBuf::from(local_app_data)
                 .join("EnterpriseAIAgent")
@@ -698,9 +714,12 @@ pub fn find_craft_cli(
         }
     }
 
-    if !isolated
-        && let Some(path_var) = std::env::var_os("PATH")
-    {
+    let pf_roots = crate::cli_discovery::program_files_roots();
+    if let Some(found) = find_craft_cli_in_program_files_roots(&pf_roots, app, binary_name) {
+        return Some(found);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             if let Some(found) = crate::cli_discovery::find_binary_in_dir(&dir, binary_name) {
                 return Some(found);
@@ -708,6 +727,50 @@ pub fn find_craft_cli(
         }
     }
 
+    None
+}
+
+fn program_files_artcraft_subdir(app: &str) -> Option<&'static str> {
+    match app.to_ascii_lowercase().as_str() {
+        "cad" => Some("CADCraft"),
+        "pdf" => Some("PdfCraft"),
+        "word" => Some("WordCraft"),
+        "grid" => Some("GridCraft"),
+        "deck" => Some("DeckCraft"),
+        "fig" => Some("FigCraft"),
+        "photo" => Some("PhotoCraft"),
+        "vector" => Some("VectorCraft"),
+        "solid" => Some("SolidCraft"),
+        "film" => Some("FilmCraft"),
+        "effect" => Some("EffectCraft"),
+        _ => None,
+    }
+}
+
+fn find_craft_cli_in_program_files_roots(
+    pf_roots: &[PathBuf],
+    app: &str,
+    binary_name: &str,
+) -> Option<PathBuf> {
+    for pf_root in pf_roots {
+        let artcraft = pf_root.join("ArtCraft");
+        if let Some(found) =
+            crate::cli_discovery::discover_highest_semver_cli(&artcraft.join(app), binary_name)
+        {
+            return Some(found);
+        }
+        if let Some(subdir) = program_files_artcraft_subdir(app)
+            && let Some(found) = crate::cli_discovery::discover_highest_semver_cli(
+                &artcraft.join(subdir),
+                binary_name,
+            )
+        {
+            return Some(found);
+        }
+        if let Some(found) = crate::cli_discovery::find_binary_in_dir(&artcraft, binary_name) {
+            return Some(found);
+        }
+    }
     None
 }
 
@@ -1582,5 +1645,146 @@ mod tests {
                     .any(|(p, n)| *n == 1 && p.contains("PDF page-1"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn same_basename_files_in_different_subdirs_produce_distinct_previews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("floor_1");
+        let dir_b = tmp.path().join("floor_2");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let svg_a = dir_a.join("plan.svg");
+        let svg_b = dir_b.join("plan.svg");
+        let body = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80"><rect x="4" y="4" width="112" height="72" fill="white" stroke="black"/></svg>"#;
+        fs::write(&svg_a, body).unwrap();
+        fs::write(&svg_b, body).unwrap();
+
+        let files = vec![
+            svg_a.to_string_lossy().to_string(),
+            svg_b.to_string_lossy().to_string(),
+        ];
+        let out =
+            verify_visual_inner(tmp.path(), None, &files, None, false, CliLookup::Disabled).await;
+
+        assert!(out.issues.is_empty(), "unexpected issues: {:?}", out.issues);
+        assert_eq!(out.previews.len(), 2);
+        assert_ne!(
+            out.previews[0].png_path, out.previews[1].png_path,
+            "same-basename files in different subdirs must not collide in .previews/"
+        );
+        for prev in &out.previews {
+            let p = Path::new(&prev.png_path);
+            assert!(p.is_file(), "expected preview file to exist: {}", p.display());
+            assert!(
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_plan.svg.png") && n.len() > "_plan.svg.png".len()),
+                "expected short hash prefix in preview filename: {}",
+                p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn find_craft_cli_isolated_apps_dir_does_not_leak_parent_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent_apps = tmp.path().join("apps");
+        let cad_bin = platform_cli_name("cadcraft-cli");
+        let parent_cad_dir = parent_apps.join("cad").join("0.22.1");
+        fs::create_dir_all(&parent_cad_dir).unwrap();
+        let parent_cad_path = parent_cad_dir.join(&cad_bin);
+        fs::write(&parent_cad_path, b"stub").unwrap();
+
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let empty_apps = tmp.path().join("isolated_apps");
+        fs::create_dir_all(&empty_apps).unwrap();
+
+        // Isolated Some(empty_apps) must NOT leak into `<workspace>/../apps`.
+        assert!(
+            find_craft_cli(Some(&empty_apps), &ws, "cad", &cad_bin).is_none(),
+            "explicit apps_dir must remain strictly isolated from ../apps"
+        );
+        // Unisolated None still discovers `<workspace>/../apps`.
+        let unisolated = find_craft_cli(None, &ws, "cad", &cad_bin)
+            .expect("unisolated lookup should discover <workspace>/../apps");
+        assert_eq!(
+            fs::canonicalize(&unisolated).unwrap(),
+            fs::canonicalize(&parent_cad_path).unwrap()
+        );
+    }
+
+    #[test]
+    fn find_craft_cli_discovers_binaries_in_program_files_artcraft_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pf = tmp.path().join("ProgramFiles");
+        let cad_bin = platform_cli_name("cadcraft-cli");
+        let pdf_bin = platform_cli_name("pdfcraft-cli");
+
+        let cad_dir = pf.join("ArtCraft").join("CADCraft");
+        fs::create_dir_all(&cad_dir).unwrap();
+        let cad_exe = cad_dir.join(&cad_bin);
+        fs::write(&cad_exe, b"cad").unwrap();
+
+        let pdf_dir = pf.join("ArtCraft").join("pdf").join("0.23.1");
+        fs::create_dir_all(&pdf_dir).unwrap();
+        let pdf_exe = pdf_dir.join(&pdf_bin);
+        fs::write(&pdf_exe, b"pdf").unwrap();
+
+        assert_eq!(
+            find_craft_cli_in_program_files_roots(std::slice::from_ref(&pf), "cad", &cad_bin),
+            Some(cad_exe)
+        );
+        assert_eq!(
+            find_craft_cli_in_program_files_roots(std::slice::from_ref(&pf), "pdf", &pdf_bin),
+            Some(pdf_exe)
+        );
+    }
+
+    #[tokio::test]
+    async fn vision_llm_errors_surface_as_non_fatal_warnings() {
+        struct FailingVisionLlm;
+        #[async_trait]
+        impl LlmProvider for FailingVisionLlm {
+            async fn chat(&self, _req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+                Err(agent_llm::LlmError::Api {
+                    status: 503,
+                    body: "vision endpoint unavailable".to_string(),
+                })
+            }
+            fn model_name(&self) -> &str {
+                "failing-vision"
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let png = tmp.path().join("chart.png");
+        write_tiny_png(&png, 40, 20);
+        let files = vec![png.to_string_lossy().to_string()];
+
+        let out = verify_visual_inner(
+            tmp.path(),
+            None,
+            &files,
+            Some(&FailingVisionLlm),
+            true,
+            CliLookup::Disabled,
+        )
+        .await;
+
+        assert_eq!(out.previews.len(), 1);
+        assert!(
+            out.issues.is_empty(),
+            "vision LLM errors must remain non-fatal (not push into issues): {:?}",
+            out.issues
+        );
+        assert_eq!(out.warnings.len(), 1);
+        assert!(
+            out.warnings[0].contains("vision endpoint unavailable"),
+            "expected warning to include vision error text, got {:?}",
+            out.warnings
+        );
     }
 }

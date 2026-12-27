@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "agent-cli"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-flows",
  "agent-harness",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agent-flows"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-types",
  "chrono",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "agent-harness"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-flows",
  "agent-knowledge",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "agent-knowledge"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-storage",
  "blake3",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "agent-llm"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-types",
  "async-trait",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "agent-mcp"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-types",
  "anyhow",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "agent-runtime"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-flows",
  "agent-harness",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "agent-storage"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-types",
  "blake3",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "agent-types"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "chrono",
  "serde",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "craft-installer"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-types",
  "chrono",
@@ -1874,7 +1874,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enterprise-desktop"
-version = "0.4.0"
+version = "0.4.14"
 dependencies = [
  "agent-flows",
  "agent-harness",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "eval-suite"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-harness",
  "agent-knowledge",
@@ -3771,7 +3771,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "llm-gateway"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-llm",
  "agent-types",
@@ -3876,7 +3876,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-router"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-mcp",
  "agent-storage",
@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "mock-craft-mcp"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "clap",
  "serde",
@@ -5440,7 +5440,7 @@ dependencies = [
 
 [[package]]
 name = "research-agent"
-version = "0.1.0"
+version = "0.4.14"
 dependencies = [
  "agent-knowledge",
  "agent-llm",

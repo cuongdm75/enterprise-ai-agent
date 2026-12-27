@@ -911,54 +911,13 @@ fn adversarial_suite_tasks() -> Vec<BenchmarkTaskSpec> {
     ]
 }
 
-fn build_synced_mock_catalog() -> Vec<(String, agent_mcp::McpToolInfo)> {
-    // Mirror `eaa apps sync`: align the 3 catalog_fixtures entries whose `properties` diverged
-    // from `mock-craft-mcp`'s real `tools/list` schema so `schema_assist::detect_craft_arg_traps`
-    // accepts real mock arguments without weakening `required` validation or unknown-key checks.
-    let mut catalog = build_mock_catalog();
-    for (server, tool) in &mut catalog {
-        let Some(props) = tool
-            .input_schema
-            .get_mut("properties")
-            .and_then(|v| v.as_object_mut())
-        else {
-            continue;
-        };
-        match (server.as_str(), tool.name.as_str()) {
-            ("pdf", "redact_region") => {
-                props.insert("output".to_string(), json!({ "type": "string" }));
-                props.insert("x".to_string(), json!({ "type": "number" }));
-                props.insert("y".to_string(), json!({ "type": "number" }));
-                props.insert("width".to_string(), json!({ "type": "number" }));
-                props.insert("height".to_string(), json!({ "type": "number" }));
-                props.insert(
-                    "reason".to_string(),
-                    json!({ "type": "string", "enum": ["pii", "financial", "confidential", "legal"] }),
-                );
-            }
-            ("word", "insert_table") => {
-                props.insert("output".to_string(), json!({ "type": "string" }));
-                props.insert(
-                    "alignment".to_string(),
-                    json!({ "type": "string", "enum": ["left", "center", "right"] }),
-                );
-            }
-            ("deck", "add_slide") => {
-                props.insert("output".to_string(), json!({ "type": "string" }));
-            }
-            _ => {}
-        }
-    }
-    catalog
-}
-
 async fn run_offline_suite(
     config: &LocalBenchmarkConfig,
     suite_key: &str,
     tasks: Vec<BenchmarkTaskSpec>,
 ) -> Result<LocalBenchmarkReport, String> {
     let embedder = default_embedder();
-    let registry = ToolRegistry::build_from_tools(build_synced_mock_catalog(), embedder.as_ref())
+    let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
         .map_err(|e| format!("failed to build mock catalog registry: {e}"))?;
     let validator = PreflightValidator::new();
     let mock_bin = if config.prefer_mock_mcp_process {
@@ -1043,7 +1002,7 @@ async fn run_gateway_suite(
     };
 
     let embedder = default_embedder();
-    let registry = ToolRegistry::build_from_tools(build_synced_mock_catalog(), embedder.as_ref())
+    let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref())
         .map_err(|e| format!("failed to build mock catalog registry: {e}"))?;
     let validator = PreflightValidator::new();
     let mock_bin = if config.prefer_mock_mcp_process {

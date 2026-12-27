@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { confirmAction } from "../utils/dialog";
 import {
@@ -42,6 +42,17 @@ function formatDateTime(iso: string | null | undefined): string {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+  });
+}
+
+function renderInlineBackticks(text: string): ReactNode {
+  if (!text.includes("`")) return text;
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
   });
 }
 
@@ -481,8 +492,8 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
         <div>
           <h1>Quản lý Claude Skills (SKILL.md)</h1>
           <div style={{ color: "var(--muted)", fontSize: 13, marginTop: 2 }}>
-            Chuẩn Anthropic Claude `.md` + YAML frontmatter — đồng bộ hai chiều giữa Biểu mẫu &amp;
-            Raw Markdown, dùng cho Agent Swarm và Copilot.
+            Chuẩn Anthropic Claude <code>.md</code> + YAML frontmatter — đồng bộ hai chiều giữa Biểu
+            mẫu &amp; Raw Markdown, dùng cho Agent Swarm và Copilot.
           </div>
         </div>
         <div className="toolbar">
@@ -494,7 +505,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
         </div>
       </div>
 
-      {error && <div className="alert-box">{error}</div>}
+      {error && <div className="alert-box">{renderInlineBackticks(error)}</div>}
       {statusMsg && (
         <div
           style={{
@@ -741,7 +752,8 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                 Chọn một Skill bên trái để xem và chỉnh sửa
               </div>
               <div style={{ fontSize: 13 }}>
-                Hoặc tạo mới theo chuẩn Anthropic Claude `SKILL.md` hay import từ tệp `.md`.
+                Hoặc tạo mới theo chuẩn Anthropic Claude <code>SKILL.md</code> hay import từ tệp{" "}
+                <code>.md</code>.
               </div>
               <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
                 <button className="primary" onClick={() => void handleCreateNew()}>
@@ -841,7 +853,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   >
                     <div className="form-field" style={{ marginBottom: 0 }}>
                       <label>
-                        Tên Skill (`name` — kebab-case) *
+                        Tên Skill (<code>name</code> — kebab-case) *
                       </label>
                       <div style={{ display: "flex", gap: 6 }}>
                         <input
@@ -865,13 +877,16 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                       </div>
                       {draftFrontmatter.name && !isValidKebabCase(draftFrontmatter.name) && (
                         <div style={{ fontSize: 11, color: "var(--warn)", marginTop: 3 }}>
-                          Khuyến nghị dùng kebab-case chữ thường không dấu (vd: `audit-hop-dong`).
+                          Khuyến nghị dùng kebab-case chữ thường không dấu (vd:{" "}
+                          <code>audit-hop-dong</code>).
                         </div>
                       )}
                     </div>
 
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>Phiên bản (`version`)</label>
+                      <label>
+                        Phiên bản (<code>version</code>)
+                      </label>
                       <input
                         type="text"
                         value={draftFrontmatter.version}
@@ -882,7 +897,9 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>Model ưu tiên (`model`)</label>
+                    <label>
+                      Model ưu tiên (<code>model</code>)
+                    </label>
                     {(() => {
                       const currentModel = (draftFrontmatter.model ?? "").trim();
                       const roleAliases = ["reasoning", "vision", "fast"];
@@ -1032,7 +1049,9 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>Mô tả kích hoạt (`description`) *</label>
+                    <label>
+                      Mô tả kích hoạt (<code>description</code>) *
+                    </label>
                     <textarea
                       rows={2}
                       value={draftFrontmatter.description}
@@ -1049,7 +1068,9 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                     }}
                   >
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>Thẻ phân loại (`tags`, phân cách bởi dấu phẩy)</label>
+                      <label>
+                        Thẻ phân loại (<code>tags</code>, phân cách bởi dấu phẩy)
+                      </label>
                       <input
                         type="text"
                         value={tagsInput}
@@ -1059,7 +1080,9 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                     </div>
 
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>Gợi ý tham số (`argument-hint`)</label>
+                      <label>
+                        Gợi ý tham số (<code>argument-hint</code>)
+                      </label>
                       <input
                         type="text"
                         value={draftFrontmatter.argumentHint ?? ""}
@@ -1074,7 +1097,9 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>Công cụ được phép (`allowed-tools`, phân cách bởi dấu phẩy)</label>
+                    <label>
+                      Công cụ được phép (<code>allowed-tools</code>, phân cách bởi dấu phẩy)
+                    </label>
                     <input
                       type="text"
                       value={allowedToolsInput}
@@ -1132,7 +1157,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                         checked={draftFrontmatter.enabled}
                         onChange={(e) => updateFrontmatter({ enabled: e.target.checked })}
                       />
-                      Đang bật (`enabled`)
+                      Đang bật (<code>enabled</code>)
                     </label>
                     <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
                       <input
@@ -1140,7 +1165,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                         checked={draftFrontmatter.userInvocable}
                         onChange={(e) => updateFrontmatter({ userInvocable: e.target.checked })}
                       />
-                      Người dùng gọi trực tiếp (`user-invocable`)
+                      Người dùng gọi trực tiếp (<code>user-invocable</code>)
                     </label>
                     <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
                       <input
@@ -1150,12 +1175,14 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                           updateFrontmatter({ disableModelInvocation: e.target.checked })
                         }
                       />
-                      Chặn Model tự gọi (`disable-model-invocation`)
+                      Chặn Model tự gọi (<code>disable-model-invocation</code>)
                     </label>
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>Nội dung hướng dẫn Markdown (`SKILL.md` Body)</label>
+                    <label>
+                      Nội dung hướng dẫn Markdown (<code>SKILL.md</code> Body)
+                    </label>
                     <textarea
                       rows={13}
                       value={draftBody}
@@ -1177,14 +1204,14 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                       <strong>Lỗi YAML Frontmatter:</strong>
                       <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
                         {rawValidation.errors.map((err, idx) => (
-                          <li key={idx}>{err}</li>
+                          <li key={idx}>{renderInlineBackticks(err)}</li>
                         ))}
                       </ul>
                     </div>
                   ) : rawValidation.warnings.length > 0 ? (
                     <div className="warn-box">
                       <strong>Frontmatter hợp lệ (có lưu ý):</strong>{" "}
-                      {rawValidation.warnings.join(" • ")}
+                      {renderInlineBackticks(rawValidation.warnings.join(" • "))}
                     </div>
                   ) : (
                     <div
@@ -1201,7 +1228,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                       }}
                     >
                       <span>
-                        ✓ Frontmatter chuẩn Claude `SKILL.md` hợp lệ (name:{" "}
+                        ✓ Frontmatter chuẩn Claude <code>SKILL.md</code> hợp lệ (name:{" "}
                         <strong>{rawValidation.parsed?.frontmatter.name}</strong>)
                       </span>
                       <span className="badge ok">Ready</span>

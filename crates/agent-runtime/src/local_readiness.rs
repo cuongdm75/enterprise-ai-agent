@@ -636,6 +636,75 @@ pub fn detect_tool_calling_from_ollama_show(
     )
 }
 
+fn normalize_gpu_descriptor(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower
+        .replace("(r)", " ")
+        .replace("(tm)", " ")
+        .replace("(c)", " ");
+    stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn match_gpu_memory_entry<T: Copy>(
+    gpu_name: &str,
+    entries: &[(String, T)],
+    score_of: impl Fn(T) -> u64,
+) -> Option<T> {
+    let norm_gpu = normalize_gpu_descriptor(gpu_name);
+    if norm_gpu.is_empty() {
+        return None;
+    }
+
+    // 1. Exact case-insensitive / trademark-normalized match (prefer largest memory entry).
+    let exact = entries
+        .iter()
+        .filter(|(desc, _)| normalize_gpu_descriptor(desc) == norm_gpu)
+        .max_by_key(|(_, val)| score_of(*val))
+        .map(|(_, val)| *val);
+    if exact.is_some() {
+        return exact;
+    }
+
+    // 2. Trimmed prefix match in either direction (e.g. `Intel Arc 130T` vs `Intel Arc 130T GPU`
+    //    or `Intel Arc 130T Graphics`), preferring the longest shared prefix then largest memory.
+    entries
+        .iter()
+        .filter_map(|(desc, val)| {
+            let norm_desc = normalize_gpu_descriptor(desc);
+            if norm_desc.is_empty() {
+                return None;
+            }
+            let prefix_len = if norm_desc.starts_with(&norm_gpu) {
+                Some(norm_gpu.len())
+            } else if norm_gpu.starts_with(&norm_desc) {
+                Some(norm_desc.len())
+            } else {
+                // Also match when they share a substantial leading token prefix (e.g., "intel arc 130t").
+                let gpu_tokens: Vec<&str> = norm_gpu.split_whitespace().collect();
+                let desc_tokens: Vec<&str> = norm_desc.split_whitespace().collect();
+                let common = gpu_tokens
+                    .iter()
+                    .zip(desc_tokens.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common >= 3
+                    || (common >= 2
+                        && (common == gpu_tokens.len() || common == desc_tokens.len()))
+                {
+                    Some(common * 8)
+                } else {
+                    None
+                }
+            };
+            prefix_len.map(|plen| (plen, score_of(*val), *val))
+        })
+        .max_by_key(|(plen, mem, _)| (*plen, *mem))
+        .map(|(_, _, val)| val)
+}
+
 pub fn parse_windows_hardware_json(raw: &str) -> Option<HardwareProfile> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -664,6 +733,55 @@ pub fn parse_windows_hardware_json(raw: &str) -> Option<HardwareProfile> {
     let free_ram_kb = val.get("freeRamKb").and_then(|v| v.as_u64());
     let available_ram_mb = free_ram_kb.map(|kb| kb / 1024);
 
+    let registry_entries: Vec<(String, u64)> = val
+        .get("registryVramEntries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let desc = item
+                        .get("driverDesc")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let mem = item
+                        .get("qwMemorySize")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&b| b > 0)?;
+                    Some((desc.to_string(), mem))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let dxgi_entries: Vec<(String, (u64, u64))> = val
+        .get("dxgiAdapters")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let desc = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let dedicated = item
+                        .get("dedicatedVideoMemory")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let shared = item
+                        .get("sharedSystemMemory")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if dedicated == 0 && shared == 0 {
+                        return None;
+                    }
+                    Some((desc.to_string(), (dedicated, shared)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut gpus = Vec::new();
     if let Some(arr) = val.get("gpus").and_then(|v| v.as_array()) {
         for item in arr {
@@ -675,18 +793,60 @@ pub fn parse_windows_hardware_json(raw: &str) -> Option<HardwareProfile> {
             else {
                 continue;
             };
-            let vram_bytes = item
+            let direct_qw = item
                 .get("qwMemorySize")
                 .and_then(|v| v.as_u64())
-                .filter(|&b| b > 0)
-                .or_else(|| {
-                    item.get("adapterRam")
-                        .and_then(|v| v.as_u64())
-                        .filter(|&b| b > 0)
-                });
-            let vram_mb = vram_bytes.map(|b| b / (1024 * 1024));
+                .filter(|&b| b > 0);
+            let matched_qw = match_gpu_memory_entry(name, &registry_entries, |b| b);
+            let qw_bytes = match (direct_qw, matched_qw) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+
+            let direct_dxgi_dedicated = item
+                .get("dedicatedVideoMemory")
+                .and_then(|v| v.as_u64())
+                .filter(|&b| b > 0);
+            let direct_dxgi_shared = item
+                .get("sharedSystemMemory")
+                .and_then(|v| v.as_u64())
+                .filter(|&b| b > 0);
+            let matched_dxgi =
+                match_gpu_memory_entry(name, &dxgi_entries, |(ded, sh)| ded.max(sh));
+            let dxgi_dedicated = direct_dxgi_dedicated
+                .or_else(|| matched_dxgi.map(|(d, _)| d).filter(|&b| b > 0));
+            let dxgi_shared =
+                direct_dxgi_shared.or_else(|| matched_dxgi.map(|(_, s)| s).filter(|&b| b > 0));
+
+            let adapter_ram = item
+                .get("adapterRam")
+                .and_then(|v| v.as_u64())
+                .filter(|&b| b > 0);
+
+            let dedicated_or_reg_bytes = dxgi_dedicated.or(qw_bytes).or(adapter_ram);
+            let dedicated_or_reg_mb = dedicated_or_reg_bytes.map(|b| b / (1024 * 1024));
             let vendor = detect_gpu_vendor(name);
-            let is_discrete = infer_gpu_is_discrete(vendor, name, vram_mb);
+            let is_discrete = infer_gpu_is_discrete(vendor, name, dedicated_or_reg_mb);
+
+            // Integrated GPUs (e.g. Intel Arc 130T iGPU) often report a 32-bit capped AdapterRAM
+            // (2047 MB / 2.0 GB) or small dedicated carve-out (128 MB) while actually using
+            // 64-bit DXGI SharedSystemMemory (e.g. 8 GB on 16 GB RAM). Never inflate discrete
+            // GPUs with shared system memory.
+            let vram_bytes = if is_discrete {
+                dxgi_dedicated.or(qw_bytes).or(adapter_ram)
+            } else {
+                let best_reg_or_ded = match (qw_bytes, dxgi_dedicated) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                match (best_reg_or_ded, dxgi_shared) {
+                    (Some(reg), Some(shared)) => Some(reg.max(shared)),
+                    (None, Some(shared)) => Some(shared),
+                    (Some(reg), None) => Some(reg),
+                    (None, None) => adapter_ram,
+                }
+            };
+            let vram_mb = vram_bytes.map(|b| b / (1024 * 1024));
             gpus.push(GpuInfo {
                 name: name.to_string(),
                 vendor,
@@ -752,30 +912,112 @@ fn detect_windows_hardware() -> Option<HardwareProfile> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    // Pure local CIM + registry query (for 64-bit VRAM size beyond AdapterRAM 4GB cap).
+    // Pure local CIM + registry + DXGI query (for 64-bit VRAM & shared iGPU memory beyond AdapterRAM 4GB cap).
     let ps_script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $cs = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1
 $os = Get-CimInstance Win32_OperatingSystem | Select-Object -First 1
-$vramByDesc = @{}
+$regEntries = @()
 $regRoot = 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
 Get-ChildItem $regRoot -ErrorAction SilentlyContinue | ForEach-Object {
   $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
   if ($p -and $p.DriverDesc) {
+    $desc = $p.DriverDesc.ToString().Trim()
     $q = $p.'HardwareInformation.qwMemorySize'
-    if ($q -is [byte[]]) {
+    $val = [uint64]0
+    if ($q -is [byte[]] -and $q.Length -ge 8) {
       $val = [System.BitConverter]::ToUInt64($q, 0)
-      if ($val -gt 0) { $vramByDesc[$p.DriverDesc] = $val }
     } elseif ($q -and ([uint64]$q -gt 0)) {
-      $vramByDesc[$p.DriverDesc] = [uint64]$q
+      $val = [uint64]$q
+    }
+    if ($val -eq 0) {
+      $m = $p.'HardwareInformation.MemorySize'
+      if ($m -is [byte[]] -and $m.Length -ge 4) {
+        $val = [uint64][System.BitConverter]::ToUInt32($m, 0)
+      } elseif ($m -and ([uint64]$m -gt 0)) {
+        $val = [uint64]$m
+      }
+    }
+    if ($val -gt 0) {
+      $regEntries += [pscustomobject]@{ driverDesc = $desc; qwMemorySize = $val }
     }
   }
 }
+$dxgiAdapters = @()
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class EaaDxgiProbe {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DXGI_ADAPTER_DESC1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public long AdapterLuid;
+        public uint Flags;
+    }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int EnumAdapters1Del(IntPtr factory, uint index, out IntPtr adapter);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int GetDesc1Del(IntPtr adapter, out DXGI_ADAPTER_DESC1 desc);
+    [DllImport("dxgi.dll")]
+    static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+    public class AdapterMem {
+        public string description;
+        public ulong dedicatedVideoMemory;
+        public ulong sharedSystemMemory;
+    }
+    public static AdapterMem[] Enumerate() {
+        var list = new List<AdapterMem>();
+        var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        IntPtr factory;
+        if (CreateDXGIFactory1(ref iid, out factory) != 0 || factory == IntPtr.Zero) return list.ToArray();
+        try {
+            IntPtr vtbl = Marshal.ReadIntPtr(factory);
+            var enumFn = Marshal.GetDelegateForFunctionPointer<EnumAdapters1Del>(Marshal.ReadIntPtr(vtbl, 12 * IntPtr.Size));
+            for (uint i = 0; i < 16; i++) {
+                IntPtr adapter;
+                if (enumFn(factory, i, out adapter) != 0 || adapter == IntPtr.Zero) break;
+                try {
+                    IntPtr aVtbl = Marshal.ReadIntPtr(adapter);
+                    var descFn = Marshal.GetDelegateForFunctionPointer<GetDesc1Del>(Marshal.ReadIntPtr(aVtbl, 10 * IntPtr.Size));
+                    DXGI_ADAPTER_DESC1 d;
+                    if (descFn(adapter, out d) == 0 && (d.Flags & 2u) == 0) {
+                        list.Add(new AdapterMem {
+                            description = (d.Description ?? "").Trim(),
+                            dedicatedVideoMemory = d.DedicatedVideoMemory.ToUInt64(),
+                            sharedSystemMemory = d.SharedSystemMemory.ToUInt64()
+                        });
+                    }
+                } finally { Marshal.Release(adapter); }
+            }
+        } finally { Marshal.Release(factory); }
+        return list.ToArray();
+    }
+}
+"@ -ErrorAction SilentlyContinue
+  $dxgiAdapters = @([EaaDxgiProbe]::Enumerate())
+} catch { }
 $gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object {
   $n = if ($_.Name) { $_.Name.ToString().Trim() } else { '' }
   if ($n) {
-    $qw = if ($vramByDesc.ContainsKey($n)) { $vramByDesc[$n] } else { 0 }
+    $nLower = $n.ToLowerInvariant()
+    $qw = [uint64]0
+    foreach ($e in $regEntries) {
+      $dLower = $e.driverDesc.ToLowerInvariant()
+      if ($dLower -eq $nLower -or $dLower.StartsWith($nLower) -or $nLower.StartsWith($dLower)) {
+        if ($e.qwMemorySize -gt $qw) { $qw = $e.qwMemorySize }
+      }
+    }
     [pscustomobject]@{
       name = $n
       adapterRam = if ($_.AdapterRAM) { [uint64]$_.AdapterRAM } else { 0 }
@@ -789,6 +1031,8 @@ $out = [pscustomobject]@{
   totalRamBytes = if ($cs -and $cs.TotalPhysicalMemory) { [uint64]$cs.TotalPhysicalMemory } else { 0 }
   freeRamKb = if ($os -and $os.FreePhysicalMemory) { [uint64]$os.FreePhysicalMemory } else { 0 }
   gpus = $gpus
+  registryVramEntries = $regEntries
+  dxgiAdapters = $dxgiAdapters
 }
 $out | ConvertTo-Json -Depth 4 -Compress
 "#;
@@ -1695,5 +1939,81 @@ mod tests {
         assert_eq!(hw.gpus[0].vendor, GpuVendor::Intel);
         assert_eq!(hw.gpus[0].vram_mb, Some(8_192));
         assert!(!hw.gpus[0].is_discrete);
+    }
+
+    #[test]
+    fn parse_windows_hardware_json_matches_driver_desc_case_insensitively_and_by_prefix() {
+        // Simulates S17-06 where Win32_VideoController.Name (`Intel(R) Arc(TM) 130T GPU`)
+        // differs in casing/suffix from registry DriverDesc (`intel arc 130t graphics`),
+        // causing exact lookup to miss and fall back to 32-bit AdapterRAM (2.0 GB).
+        let json = r#"{
+            "cpuName": "Intel(R) Core(TM) Ultra 5 225H",
+            "logicalCores": 14,
+            "totalRamBytes": 17179869184,
+            "freeRamKb": 8388608,
+            "gpus": [{
+                "name": "Intel(R) Arc(TM) 130T GPU",
+                "adapterRam": 2147483648,
+                "qwMemorySize": 0
+            }],
+            "registryVramEntries": [{
+                "driverDesc": "  intel arc 130t graphics  ",
+                "qwMemorySize": 8589934592
+            }]
+        }"#;
+        let hw = parse_windows_hardware_json(json).expect("parse windows hw");
+        assert_eq!(hw.gpus.len(), 1);
+        assert_eq!(hw.gpus[0].vendor, GpuVendor::Intel);
+        assert_eq!(hw.gpus[0].vram_mb, Some(8_192));
+        assert_eq!(hw.gpus[0].vram_gb, Some(8.0));
+        assert!(!hw.gpus[0].is_discrete);
+    }
+
+    #[test]
+    fn parse_windows_hardware_json_uses_dxgi_shared_memory_for_igpu_without_inflating_discrete() {
+        let json = r#"{
+            "cpuName": "Intel(R) Core(TM) Ultra 5 225H",
+            "logicalCores": 14,
+            "totalRamBytes": 17179869184,
+            "freeRamKb": 8388608,
+            "gpus": [
+                {
+                    "name": "Intel(R) Arc(TM) 130T GPU",
+                    "adapterRam": 2147483648,
+                    "qwMemorySize": 0
+                },
+                {
+                    "name": "NVIDIA GeForce RTX 4070",
+                    "adapterRam": 4293918720,
+                    "qwMemorySize": 0
+                }
+            ],
+            "dxgiAdapters": [
+                {
+                    "description": "Intel(R) Arc(TM) 130T",
+                    "dedicatedVideoMemory": 134217728,
+                    "sharedSystemMemory": 8589934592
+                },
+                {
+                    "description": "nvidia geforce rtx 4070",
+                    "dedicatedVideoMemory": 12884901888,
+                    "sharedSystemMemory": 17179869184
+                }
+            ]
+        }"#;
+        let hw = parse_windows_hardware_json(json).expect("parse windows hw");
+        assert_eq!(hw.gpus.len(), 2);
+
+        // Intel Arc 130T iGPU picks up 8 GB DXGI SharedSystemMemory instead of 2.0 GB AdapterRAM.
+        assert_eq!(hw.gpus[0].vendor, GpuVendor::Intel);
+        assert_eq!(hw.gpus[0].vram_mb, Some(8_192));
+        assert_eq!(hw.gpus[0].vram_gb, Some(8.0));
+        assert!(!hw.gpus[0].is_discrete);
+
+        // Discrete RTX 4070 uses 12 GB DedicatedVideoMemory and is NOT inflated to 16 GB shared.
+        assert_eq!(hw.gpus[1].vendor, GpuVendor::Nvidia);
+        assert_eq!(hw.gpus[1].vram_mb, Some(12_288));
+        assert_eq!(hw.gpus[1].vram_gb, Some(12.0));
+        assert!(hw.gpus[1].is_discrete);
     }
 }

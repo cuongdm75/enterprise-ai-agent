@@ -537,6 +537,18 @@ textarea:focus {
   border-color: #fecdd3;
 }
 
+.app-tone-effect {
+  background: linear-gradient(135deg, #faf5ff 0%, #f3e8ff 100%);
+  color: #7e22ce;
+  border-color: #e9d5ff;
+}
+
+.app-tone-craft-anything {
+  background: linear-gradient(135deg, #f0fdfa 0%, #ccfbf1 100%);
+  color: #0f766e;
+  border-color: #99f6e4;
+}
+
 .app-tone-skylark {
   background: linear-gradient(135deg, #f0f9ff 0%, #bae6fd 100%);
   color: #0284c7;
@@ -6534,6 +6546,11 @@ input[type="checkbox"] {
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.chat-md-list .chat-md-list {
+  margin-top: 3px;
+  margin-bottom: 2px;
 }
 
 .chat-md-code {

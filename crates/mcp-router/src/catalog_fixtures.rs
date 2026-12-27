@@ -90,8 +90,10 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "output": { "type": "string" },
                 "headers": { "type": "array", "items": { "type": "string" } },
-                "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
+                "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                "alignment": { "type": "string", "enum": ["left", "center", "right"] }
             },
             "required": ["path", "headers", "rows"]
         }), write_ann()),
@@ -273,6 +275,7 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "output": { "type": "string" },
                 "title": { "type": "string" },
                 "layout": { "type": "string", "enum": ["title", "title_and_content", "two_column", "blank"] },
                 "bullets": { "type": "array", "items": { "type": "string" } }
@@ -474,9 +477,15 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "output": { "type": "string" },
                 "page": { "type": "integer", "minimum": 1 },
                 "pattern": { "type": "string" },
-                "output_path": { "type": "string" }
+                "output_path": { "type": "string" },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "width": { "type": "number" },
+                "height": { "type": "number" },
+                "reason": { "type": "string", "enum": ["pii", "financial", "confidential", "legal"] }
             },
             "required": ["path", "page", "output_path"]
         }), destructive_ann()),
@@ -1130,5 +1139,44 @@ mod tests {
             .filter(|d| **d != AppDomain::WebResearch)
             .count();
         assert_eq!(domains.len(), craft_domain_count);
+    }
+
+    #[test]
+    fn catalog_fixtures_include_mock_mcp_properties_for_synced_tools() {
+        let catalog = build_mock_catalog();
+        let find_tool = |srv: &str, name: &str| {
+            catalog
+                .iter()
+                .find(|(s, t)| s == srv && t.name == name)
+                .map(|(_, t)| t)
+                .unwrap_or_else(|| panic!("missing fixture tool {srv}__{name}"))
+        };
+
+        let redact = find_tool("pdf", "redact_region");
+        let redact_props = redact.input_schema["properties"].as_object().unwrap();
+        for key in ["path", "output", "page", "pattern", "output_path", "x", "y", "width", "height", "reason"] {
+            assert!(redact_props.contains_key(key), "pdf__redact_region missing property `{key}`");
+        }
+        assert_eq!(
+            redact.input_schema["required"],
+            json!(["path", "page", "output_path"])
+        );
+
+        let table = find_tool("word", "insert_table");
+        let table_props = table.input_schema["properties"].as_object().unwrap();
+        for key in ["path", "output", "headers", "rows", "alignment"] {
+            assert!(table_props.contains_key(key), "word__insert_table missing property `{key}`");
+        }
+        assert_eq!(
+            table.input_schema["required"],
+            json!(["path", "headers", "rows"])
+        );
+
+        let slide = find_tool("deck", "add_slide");
+        let slide_props = slide.input_schema["properties"].as_object().unwrap();
+        for key in ["path", "output", "title", "layout", "bullets"] {
+            assert!(slide_props.contains_key(key), "deck__add_slide missing property `{key}`");
+        }
+        assert_eq!(slide.input_schema["required"], json!(["path", "title"]));
     }
 }

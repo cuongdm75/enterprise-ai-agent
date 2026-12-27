@@ -567,9 +567,18 @@ export default function Settings({
   };
 
   const connectedWebCount = webAccounts.filter((a) => a.status === "connected").length;
-  const hasVisionSlot = models.some(
+  const primarySlot = models[0];
+  const primarySupportsVision = Boolean(
+    primarySlot?.supportsVision || primarySlot?.role === "vision",
+  );
+  const visionSlotIndex = models.findIndex(
     (m) => (m.supportsVision || m.role === "vision") && m.model.trim().length > 0,
   );
+  const hasVisionSlot = visionSlotIndex >= 0;
+  const activeVisionLabel =
+    visionSlotIndex >= 0
+      ? `Slot ${visionSlotIndex + 1} • ${models[visionSlotIndex].model.trim()}`
+      : visionModel.trim() || null;
   const effectiveVisionReady = dirty
     ? hasVisionSlot || Boolean(visionModel.trim())
     : (visionStatus?.effectiveVisionReady ?? (hasVisionSlot || Boolean(visionModel.trim())));
@@ -709,15 +718,12 @@ export default function Settings({
 
         <div className="form-field">
           <label>
-            Model chính (Slot 1){" "}
-            <span
-              className={`badge ${effectiveVisionReady ? "ok" : "warn"}`}
-              style={{ marginLeft: 6 }}
-            >
-              {effectiveVisionReady
-                ? "✅ Sẵn sàng đọc ảnh (Vision)"
-                : "⚠️ Chưa có Vision Model"}
-            </span>
+            Model chính (Slot 1)
+            {primarySupportsVision && (
+              <span className="badge ok" style={{ marginLeft: 6 }}>
+                ✅ Sẵn sàng đọc ảnh (Vision)
+              </span>
+            )}
           </label>
           <input
             type="text"
@@ -938,7 +944,19 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>Vision Model dự phòng / đồng bộ (đọc ảnh, bản vẽ PDF/CAD, Visual Verifier)</label>
+          <label>
+            Vision Model dự phòng / đồng bộ (đọc ảnh, bản vẽ PDF/CAD, Visual Verifier){" "}
+            <span
+              className={`badge ${effectiveVisionReady ? "ok" : "warn"}`}
+              style={{ marginLeft: 6 }}
+            >
+              {effectiveVisionReady
+                ? activeVisionLabel
+                  ? `✅ Sẵn sàng đọc ảnh (Vision: ${activeVisionLabel})`
+                  : "✅ Sẵn sàng đọc ảnh (Vision)"
+                : "⚠️ Chưa có Vision Model"}
+            </span>
+          </label>
           <input
             type="text"
             placeholder="Ví dụ: gemma4:31b (Ollama Cloud) — tự đồng bộ với slot hỗ trợ Vision"

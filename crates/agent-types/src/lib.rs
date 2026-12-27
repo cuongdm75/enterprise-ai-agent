@@ -996,7 +996,7 @@ fn default_context_window_tokens() -> usize {
     32_768
 }
 fn default_compact_trigger_ratio() -> f64 {
-    0.72
+    0.68
 }
 fn default_compact_keep_recent_messages() -> usize {
     8
@@ -1190,7 +1190,7 @@ mod tests {
         assert_eq!(def.max_verify_retries, 2);
         assert_eq!(def.loop_repeat_threshold, 3);
         assert_eq!(def.context_window_tokens, 32_768);
-        assert!((def.compact_trigger_ratio - 0.72).abs() < f64::EPSILON);
+        assert!((def.compact_trigger_ratio - 0.68).abs() < f64::EPSILON);
         assert_eq!(def.compact_keep_recent_messages, 8);
         assert_eq!(def.max_tool_result_bytes, 8_192);
         assert_eq!(def.max_file_chunk_bytes, 16_384);
@@ -1213,7 +1213,7 @@ mod tests {
         assert_eq!(parsed.max_active_tools, 96);
         assert_eq!(parsed.max_worker_tool_turns, 14);
         assert_eq!(parsed.context_window_tokens, 32_768);
-        assert!((parsed.compact_trigger_ratio - 0.72).abs() < f64::EPSILON);
+        assert!((parsed.compact_trigger_ratio - 0.68).abs() < f64::EPSILON);
         assert_eq!(parsed.compact_keep_recent_messages, 8);
         assert_eq!(parsed.max_tool_result_bytes, 8_192);
         assert_eq!(parsed.max_file_chunk_bytes, 16_384);

@@ -31,21 +31,38 @@ const MAX_CACHED_VISION_CAPABILITIES: usize = 128;
 const VISION_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(300);
 
 static GATEWAY_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+static DIRECT_PROVIDER_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 static MODEL_POOL_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-type GatewayCacheMap = HashMap<u64, (u64, Arc<LlmGateway>)>;
-type ModelPoolCacheMap = HashMap<u64, (u64, Vec<ModelPoolEntry>, ModelFactory)>;
+struct LruEntry<V> {
+    last_used: AtomicU64,
+    value: V,
+}
+
+type GatewayCacheMap = HashMap<u64, LruEntry<Arc<LlmGateway>>>;
+type DirectProviderCacheMap = HashMap<u64, LruEntry<Arc<dyn LlmProvider>>>;
+type ModelPoolCacheMap = HashMap<u64, LruEntry<(Vec<ModelPoolEntry>, ModelFactory)>>;
 
 static GATEWAY_CACHE: OnceLock<RwLock<GatewayCacheMap>> = OnceLock::new();
-static DIRECT_PROVIDER_CACHE: OnceLock<RwLock<HashMap<u64, Arc<dyn LlmProvider>>>> =
-    OnceLock::new();
+static DIRECT_PROVIDER_CACHE: OnceLock<RwLock<DirectProviderCacheMap>> = OnceLock::new();
 static MODEL_POOL_CACHE: OnceLock<RwLock<ModelPoolCacheMap>> = OnceLock::new();
 static VISION_CAPABILITY_CACHE: OnceLock<
     RwLock<HashMap<(String, String), (Instant, ModelCapabilities)>>,
 > = OnceLock::new();
 
-fn insert_bounded_cache<V>(
-    map: &mut HashMap<u64, (u64, V)>,
+fn get_lru_cache<'a, V>(
+    map: &'a HashMap<u64, LruEntry<V>>,
+    seq_counter: &AtomicU64,
+    key: &u64,
+) -> Option<&'a V> {
+    let entry = map.get(key)?;
+    let tick = seq_counter.fetch_add(1, Ordering::Relaxed);
+    entry.last_used.store(tick, Ordering::Relaxed);
+    Some(&entry.value)
+}
+
+fn insert_lru_cache<V>(
+    map: &mut HashMap<u64, LruEntry<V>>,
     seq_counter: &AtomicU64,
     max_len: usize,
     key: u64,
@@ -53,22 +70,28 @@ fn insert_bounded_cache<V>(
 ) {
     if map.len() >= max_len
         && !map.contains_key(&key)
-        && let Some(oldest_key) = map
+        && let Some(lru_key) = map
             .iter()
-            .min_by_key(|(_, (seq, _))| *seq)
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
             .map(|(k, _)| *k)
     {
-        map.remove(&oldest_key);
+        map.remove(&lru_key);
     }
-    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
-    map.insert(key, (seq, value));
+    let tick = seq_counter.fetch_add(1, Ordering::Relaxed);
+    map.insert(
+        key,
+        LruEntry {
+            last_used: AtomicU64::new(tick),
+            value,
+        },
+    );
 }
 
 fn gateway_cache() -> &'static RwLock<GatewayCacheMap> {
     GATEWAY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn direct_provider_cache() -> &'static RwLock<HashMap<u64, Arc<dyn LlmProvider>>> {
+fn direct_provider_cache() -> &'static RwLock<DirectProviderCacheMap> {
     DIRECT_PROVIDER_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -87,7 +110,7 @@ fn cached_direct_provider(
     let key = hasher.finish();
 
     if let Ok(guard) = direct_provider_cache().read()
-        && let Some(cached) = guard.get(&key)
+        && let Some(cached) = get_lru_cache(&guard, &DIRECT_PROVIDER_CACHE_SEQ, &key)
     {
         return Ok(Arc::clone(cached));
     }
@@ -99,13 +122,13 @@ fn cached_direct_provider(
     };
 
     if let Ok(mut guard) = direct_provider_cache().write() {
-        if guard.len() >= MAX_CACHED_DIRECT_PROVIDERS
-            && !guard.contains_key(&key)
-            && let Some(&victim) = guard.keys().next()
-        {
-            guard.remove(&victim);
-        }
-        guard.insert(key, Arc::clone(&built));
+        insert_lru_cache(
+            &mut guard,
+            &DIRECT_PROVIDER_CACHE_SEQ,
+            MAX_CACHED_DIRECT_PROVIDERS,
+            key,
+            Arc::clone(&built),
+        );
     }
     Ok(built)
 }
@@ -523,14 +546,14 @@ pub fn build_gateway_with_options(
         on_fallback.as_ref(),
     );
     if let Ok(guard) = gateway_cache().read()
-        && let Some((_, cached)) = guard.get(&key)
+        && let Some(cached) = get_lru_cache(&guard, &GATEWAY_CACHE_SEQ, &key)
     {
         return Ok(Arc::clone(cached));
     }
 
     let built = build_gateway_uncached(cfg, provider_override, web_transport, on_fallback)?;
     if let Ok(mut guard) = gateway_cache().write() {
-        insert_bounded_cache(
+        insert_lru_cache(
             &mut guard,
             &GATEWAY_CACHE_SEQ,
             MAX_CACHED_GATEWAYS,
@@ -546,8 +569,8 @@ pub fn build_gateway_with_options(
 pub fn reset_gateway_route_circuit(route_id_or_alias: &str) -> usize {
     let mut reset_count = 0usize;
     if let Ok(guard) = gateway_cache().read() {
-        for (_, gw) in guard.values() {
-            if gw.reset_route_circuit(route_id_or_alias) {
+        for entry in guard.values() {
+            if entry.value.reset_route_circuit(route_id_or_alias) {
                 reset_count += 1;
             }
         }
@@ -560,8 +583,8 @@ pub fn reset_gateway_route_circuit(route_id_or_alias: &str) -> usize {
 pub fn allow_gateway_route_half_open_probe(route_id_or_alias: &str) -> usize {
     let mut allowed_count = 0usize;
     if let Ok(guard) = gateway_cache().read() {
-        for (_, gw) in guard.values() {
-            if gw.allow_route_half_open_probe(route_id_or_alias) {
+        for entry in guard.values() {
+            if entry.value.allow_route_half_open_probe(route_id_or_alias) {
                 allowed_count += 1;
             }
         }
@@ -591,16 +614,16 @@ pub fn latest_served_route_for_job(
     };
     let key = config_fingerprint(cfg, effective_override, web_transport, on_fallback);
     if let Ok(guard) = gateway_cache().read()
-        && let Some((_, gw)) = guard.get(&key)
-        && let Some(info) = gw.last_served_route_for_job(job_id)
+        && let Some(entry) = guard.get(&key)
+        && let Some(info) = entry.value.last_served_route_for_job(job_id)
     {
         return Some(info);
     }
     let key_plain = config_fingerprint(cfg, provider_override, web_transport, on_fallback);
     if key_plain != key
         && let Ok(guard) = gateway_cache().read()
-        && let Some((_, gw)) = guard.get(&key_plain)
-        && let Some(info) = gw.last_served_route_for_job(job_id)
+        && let Some(entry) = guard.get(&key_plain)
+        && let Some(info) = entry.value.last_served_route_for_job(job_id)
     {
         return Some(info);
     }
@@ -608,8 +631,8 @@ pub fn latest_served_route_for_job(
     // search cached gateways strictly by `job_id` (no cross-job contamination).
     if let Ok(guard) = gateway_cache().read() {
         let mut best: Option<ServedRouteInfo> = None;
-        for (_, gw) in guard.values() {
-            if let Some(info) = gw.last_served_route_for_job(job_id) {
+        for entry in guard.values() {
+            if let Some(info) = entry.value.last_served_route_for_job(job_id) {
                 let replace = best
                     .as_ref()
                     .is_none_or(|cur| info.timestamp >= cur.timestamp);
@@ -644,8 +667,8 @@ pub fn latest_served_route_for(
     };
     let key = config_fingerprint(cfg, effective_override, web_transport, on_fallback);
     if let Ok(guard) = gateway_cache().read()
-        && let Some((_, gw)) = guard.get(&key)
-        && let Some(info) = gw.last_served_route()
+        && let Some(entry) = guard.get(&key)
+        && let Some(info) = entry.value.last_served_route()
     {
         return Some(info);
     }
@@ -653,9 +676,9 @@ pub fn latest_served_route_for(
     let key_plain = config_fingerprint(cfg, provider_override, web_transport, on_fallback);
     if key_plain != key
         && let Ok(guard) = gateway_cache().read()
-        && let Some((_, gw)) = guard.get(&key_plain)
+        && let Some(entry) = guard.get(&key_plain)
     {
-        return gw.last_served_route();
+        return entry.value.last_served_route();
     }
     None
 }
@@ -1336,7 +1359,8 @@ pub fn build_model_pool_with_options(
     let key = key_hasher.finish();
 
     if let Ok(guard) = model_pool_cache().read()
-        && let Some((_, cached_entries, cached_factory)) = guard.get(&key)
+        && let Some((cached_entries, cached_factory)) =
+            get_lru_cache(&guard, &MODEL_POOL_CACHE_SEQ, &key)
     {
         return Arc::new(ModelPool::new(
             default_provider,
@@ -1430,17 +1454,13 @@ pub fn build_model_pool_with_options(
     });
 
     if let Ok(mut guard) = model_pool_cache().write() {
-        if guard.len() >= MAX_CACHED_MODEL_POOLS
-            && !guard.contains_key(&key)
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, (seq, _, _))| *seq)
-                .map(|(k, _)| *k)
-        {
-            guard.remove(&oldest_key);
-        }
-        let seq = MODEL_POOL_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
-        guard.insert(key, (seq, entries.clone(), Arc::clone(&factory)));
+        insert_lru_cache(
+            &mut guard,
+            &MODEL_POOL_CACHE_SEQ,
+            MAX_CACHED_MODEL_POOLS,
+            key,
+            (entries.clone(), Arc::clone(&factory)),
+        );
     }
 
     Arc::new(ModelPool::new(default_provider, entries, Some(factory)))
@@ -2082,29 +2102,59 @@ mod tests {
 
     #[test]
     fn gateway_cache_evicts_oldest_entry_instead_of_clearing_all() {
-        let mut map: HashMap<u64, (u64, &'static str)> = HashMap::new();
+        let mut map: HashMap<u64, LruEntry<&'static str>> = HashMap::new();
         let seq = AtomicU64::new(0);
         let cap = 4;
 
-        insert_bounded_cache(&mut map, &seq, cap, 10, "oldest");
-        insert_bounded_cache(&mut map, &seq, cap, 20, "second");
-        insert_bounded_cache(&mut map, &seq, cap, 30, "third");
-        insert_bounded_cache(&mut map, &seq, cap, 40, "fourth");
+        insert_lru_cache(&mut map, &seq, cap, 10, "oldest");
+        insert_lru_cache(&mut map, &seq, cap, 20, "second");
+        insert_lru_cache(&mut map, &seq, cap, 30, "third");
+        insert_lru_cache(&mut map, &seq, cap, 40, "fourth");
         assert_eq!(map.len(), 4);
 
-        // Updating an existing key refreshes its sequence without evicting any entry.
-        insert_bounded_cache(&mut map, &seq, cap, 10, "oldest-refreshed");
+        // Updating an existing key refreshes its access tick without evicting any entry.
+        insert_lru_cache(&mut map, &seq, cap, 10, "oldest-refreshed");
         assert_eq!(map.len(), 4);
-        assert_eq!(map.get(&10).map(|(_, v)| *v), Some("oldest-refreshed"));
+        assert_eq!(map.get(&10).map(|e| e.value), Some("oldest-refreshed"));
 
-        // Inserting a brand-new key evicts only key 20 (now oldest), keeping all others intact.
-        insert_bounded_cache(&mut map, &seq, cap, 50, "fifth");
+        // Inserting a brand-new key evicts only key 20 (now LRU), keeping all others intact.
+        insert_lru_cache(&mut map, &seq, cap, 50, "fifth");
         assert_eq!(map.len(), 4);
         assert!(!map.contains_key(&20));
         assert!(map.contains_key(&10));
         assert!(map.contains_key(&30));
         assert!(map.contains_key(&40));
         assert!(map.contains_key(&50));
+    }
+
+    #[test]
+    fn lru_cache_read_hit_protects_entry_from_eviction() {
+        let mut map: HashMap<u64, LruEntry<&'static str>> = HashMap::new();
+        let seq = AtomicU64::new(0);
+        let cap = 3;
+
+        insert_lru_cache(&mut map, &seq, cap, 1, "first");
+        insert_lru_cache(&mut map, &seq, cap, 2, "second");
+        insert_lru_cache(&mut map, &seq, cap, 3, "third");
+
+        // Read hit on key 1 bumps its AtomicU64 tick, making key 2 the least recently used.
+        assert_eq!(get_lru_cache(&map, &seq, &1), Some(&"first"));
+
+        // Inserting key 4 must evict key 2 (unread), NOT key 1 (recently read).
+        insert_lru_cache(&mut map, &seq, cap, 4, "fourth");
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key(&1));
+        assert!(!map.contains_key(&2));
+        assert!(map.contains_key(&3));
+        assert!(map.contains_key(&4));
+
+        // Read hit on key 3 then insert key 5 must evict key 1 (older than 3 and 4).
+        assert_eq!(get_lru_cache(&map, &seq, &3), Some(&"third"));
+        insert_lru_cache(&mut map, &seq, cap, 5, "fifth");
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&3));
+        assert!(map.contains_key(&4));
+        assert!(map.contains_key(&5));
     }
 
     #[tokio::test]

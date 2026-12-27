@@ -34,7 +34,7 @@ import {
   WebProviderAttentionEvent,
   WebProviderId,
 } from "../api";
-import ChatMarkdown from "../components/ChatMarkdown";
+import ChatMarkdown, { stripMarkdown } from "../components/ChatMarkdown";
 import ModelSelector from "../components/ModelSelector";
 import {
   DEFAULT_WEB_ACCOUNTS,
@@ -2358,7 +2358,9 @@ export default function CopilotChat({
                               <span title="chat_logs count">{count} logs</span>
                             </div>
                             {c.lastMessage && (
-                              <div className="chat-conv-preview">{c.lastMessage}</div>
+                              <div className="chat-conv-preview">
+                                {stripMarkdown(c.lastMessage)}
+                              </div>
                             )}
                             <div className="chat-conv-actions">
                               <button onClick={(e) => handleStartRename(c, e)}>Đổi tên</button>

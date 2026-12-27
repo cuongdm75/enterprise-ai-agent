@@ -1906,7 +1906,7 @@ async fn probe_local_readiness_impl_returns_clean_web_llm_fallback_without_local
     assert_eq!(dto.effective_model, "web/gemini-default");
     assert_eq!(dto.fallback_chain, vec!["web/chatgpt-default"]);
     assert!(dto.prefix_cache_stable);
-    assert!((dto.compact_trigger_ratio - 0.72).abs() < 1e-6);
+    assert!((dto.compact_trigger_ratio - 0.68).abs() < 1e-6);
     assert!((dto.effective_compact_trigger_ratio - 0.68).abs() < 1e-6);
     assert!(dto.web_llm_ready_note.contains("Web LLM ($0)"));
     assert!(dto.hardware.logical_cores >= 1);

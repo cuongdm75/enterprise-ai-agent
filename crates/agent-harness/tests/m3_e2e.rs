@@ -306,11 +306,23 @@ async fn visual_verifier_renders_png_catches_broken_table_and_self_heals() {
     let done = harness.run_job(&job.id, None).await.unwrap();
     assert_eq!(done.status, JobStatus::Completed);
 
-    let png_path = ws.join(".previews").join("report.md.png");
+    let previews_dir = ws.join(".previews");
+    let png_path = fs::read_dir(&previews_dir)
+        .expect(".previews dir should exist")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with("_report.md.png")
+                        && n.len() == 8 + "_report.md.png".len()
+                        && n[..8].chars().all(|c| c.is_ascii_hexdigit())
+                })
+        });
     assert!(
-        png_path.exists(),
-        "PNG preview should exist at {}",
-        png_path.display()
+        png_path.is_some(),
+        "hashed PNG preview (<8hex>_report.md.png) should exist in {}",
+        previews_dir.display()
     );
 
     // Direct Visual Verifier check on broken markdown table
