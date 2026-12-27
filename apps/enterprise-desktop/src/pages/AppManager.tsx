@@ -443,7 +443,7 @@ export default function AppManager({
       )}
 
       <div className="card">
-        <table className="table">
+        <table className="table app-manager-table">
           <thead>
             <tr>
               <th>Ứng dụng</th>
@@ -470,7 +470,8 @@ export default function AppManager({
                       </span>
                       <div>
                         <div>
-                          <strong>{a.displayName}</strong> <code>({a.name})</code>
+                          <strong>{a.displayName}</strong>{" "}
+                          <code className="app-manager-slug">({a.name})</code>
                         </div>
                         {meta && (
                           <div style={{ fontSize: 11, color: "var(--muted)" }}>
@@ -525,8 +526,8 @@ export default function AppManager({
                       <span className="badge warn">{a.status}</span>
                     )}
                   </td>
-                  <td>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <td className="app-manager-actions-cell">
+                    <div className="app-manager-actions">
                       {isInstalled && a.updateAvailable ? (
                         <button
                           className="primary"

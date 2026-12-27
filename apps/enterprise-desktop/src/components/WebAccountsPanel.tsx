@@ -396,17 +396,17 @@ export default function WebAccountsPanel({
                   >
                     {meta.shortMark}
                   </span>
-                  <div style={{ minWidth: 0 }}>
-                    <div className="web-account-name">{meta.name}</div>
-                    <div className="web-account-domain">
-                      {meta.domain} • {meta.plansLabel}
-                    </div>
-                  </div>
+                  <div className="web-account-name">{meta.name}</div>
                 </div>
                 <span className={`web-status-badge ${statusUi.className}`}>
                   <span className="web-status-dot" />
                   {statusUi.label}
                 </span>
+              </div>
+
+              <div className="web-account-domain">
+                <span>{meta.domain}</span>
+                <span className="web-account-plans"> • {meta.plansLabel}</span>
               </div>
 
               <div className="web-account-meta">

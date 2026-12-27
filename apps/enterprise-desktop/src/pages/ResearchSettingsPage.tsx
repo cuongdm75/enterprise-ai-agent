@@ -3,6 +3,7 @@ import { api, ResearchProviderDto, SearchResponseDto } from "../api";
 
 interface ProviderMeta {
   title: string;
+  shortName: string;
   description: string;
   needsApiKey: boolean;
   supportsEndpoint: boolean;
@@ -12,6 +13,7 @@ interface ProviderMeta {
 const PROVIDER_META: Record<string, ProviderMeta> = {
   tavily: {
     title: "Tavily Search API",
+    shortName: "Tavily",
     description: "Tối ưu cho AI Research & RAG (trả về snippet + nội dung trích xuất sạch).",
     needsApiKey: true,
     supportsEndpoint: true,
@@ -19,6 +21,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   },
   exa: {
     title: "Exa Neural Search",
+    shortName: "Exa",
     description: "Tìm kiếm ngữ nghĩa chất lượng cao cho tài liệu kỹ thuật và báo cáo thị trường.",
     needsApiKey: true,
     supportsEndpoint: true,
@@ -26,6 +29,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   },
   brave: {
     title: "Brave Search API",
+    shortName: "Brave",
     description: "Chỉ mục web độc lập, tốc độ nhanh và ổn định cho tin tức/thị trường.",
     needsApiKey: true,
     supportsEndpoint: true,
@@ -33,6 +37,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   },
   searxng: {
     title: "SearXNG (Self-Hosted)",
+    shortName: "SearXNG",
     description: "Meta-search tự vận hành nội bộ không cần API key thương mại (JSON API).",
     needsApiKey: false,
     supportsEndpoint: true,
@@ -40,17 +45,25 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   },
   browser: {
     title: "Hidden Browser Search (Mặc định không cần API Key)",
+    shortName: "Browser Search",
     description: "Tự động tìm kiếm qua trình duyệt ẩn tích hợp (DuckDuckGo / Bing / Google) không cần API key.",
     needsApiKey: false,
     supportsEndpoint: false,
   },
   duckduckgo: {
     title: "DuckDuckGo Lite (Mặc định miễn phí)",
+    shortName: "DuckDuckGo",
     description: "Tìm kiếm không cần API key; có thể bị rate-limit nếu gửi nhiều truy vấn liên tiếp.",
     needsApiKey: false,
     supportsEndpoint: false,
   },
 };
+
+function formatProviderShortName(providerId: string): string {
+  const known = PROVIDER_META[providerId]?.shortName;
+  if (known) return known;
+  return providerId ? providerId.charAt(0).toUpperCase() + providerId.slice(1) : providerId;
+}
 
 interface ProviderDraft {
   enabled: boolean;
@@ -154,12 +167,15 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
       });
       setBanner({
         kind: "ok",
-        text: `Đã lưu cấu hình Search Provider "${providerId}" (ưu tiên #${updated.priority}${
+        text: `Đã lưu cấu hình Search Provider "${formatProviderShortName(providerId)}" (ưu tiên #${updated.priority}${
           updated.enabled ? ", đang bật" : ", đang tắt"
         }).`,
       });
     } catch (e) {
-      setBanner({ kind: "error", text: `Lưu provider "${providerId}" thất bại: ${String(e)}` });
+      setBanner({
+        kind: "error",
+        text: `Lưu provider "${formatProviderShortName(providerId)}" thất bại: ${String(e)}`,
+      });
     } finally {
       setSavingId(null);
     }
@@ -222,8 +238,10 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
 
       <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 820 }}>
         {providers.map((p) => {
+          const shortName = formatProviderShortName(p.providerId);
           const meta = PROVIDER_META[p.providerId] ?? {
-            title: p.providerId,
+            title: shortName,
+            shortName,
             description: "Web search provider",
             needsApiKey: true,
             supportsEndpoint: true,
@@ -233,44 +251,40 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
           const isSaving = savingId === p.providerId;
 
           return (
-            <div key={p.providerId} className="card" style={{ padding: 14 }}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  marginBottom: 8,
-                }}
-              >
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 14.5 }}>{meta.title}</strong>
-                    <span className={`badge ${draft.enabled ? "ok" : ""}`}>
-                      {draft.enabled ? "Đang bật" : "Đang tắt"}
+            <form
+              key={p.providerId}
+              className="card"
+              style={{ padding: 14 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveProvider(p.providerId);
+              }}
+            >
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: 14.5 }}>{meta.title}</strong>
+                  <span className={`badge ${draft.enabled ? "ok" : ""}`}>
+                    {draft.enabled ? "Đang bật" : "Đang tắt"}
+                  </span>
+                  <span className="badge primary">Priority #{draft.priority}</span>
+                  {meta.needsApiKey && (
+                    <span className={`badge ${p.hasApiKey ? "ok" : "warn"}`}>
+                      {p.hasApiKey ? "API Key đã lưu" : "Chưa có API Key"}
                     </span>
-                    <span className="badge primary">Priority #{draft.priority}</span>
-                    {meta.needsApiKey && (
-                      <span className={`badge ${p.hasApiKey ? "ok" : "warn"}`}>
-                        {p.hasApiKey ? "API Key đã lưu" : "Chưa có API Key"}
-                      </span>
-                    )}
-                    {draft.dirty && <span className="badge warn">Chưa lưu</span>}
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
-                    {meta.description}
-                  </div>
+                  )}
+                  {draft.dirty && <span className="badge warn">Chưa lưu</span>}
+                  <label className="research-enable-toggle">
+                    <input
+                      type="checkbox"
+                      checked={draft.enabled}
+                      onChange={(e) => updateDraft(p.providerId, { enabled: e.target.checked })}
+                    />
+                    <span>Kích hoạt</span>
+                  </label>
                 </div>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.enabled}
-                    onChange={(e) => updateDraft(p.providerId, { enabled: e.target.checked })}
-                  />
-                  Kích hoạt
-                </label>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                  {meta.description}
+                </div>
               </div>
 
               <div
@@ -324,6 +338,7 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
                     <label style={{ fontSize: 12 }}>API Key (lưu vào OS Keychain)</label>
                     <input
                       type="password"
+                      autoComplete="off"
                       placeholder={
                         p.hasApiKey
                           ? "Đã lưu key trong Keychain (để trống nếu giữ nguyên)"
@@ -338,15 +353,14 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
 
               <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
                 <button
-                  type="button"
+                  type="submit"
                   className="primary"
                   disabled={isSaving}
-                  onClick={() => void handleSaveProvider(p.providerId)}
                 >
-                  {isSaving ? "Đang lưu..." : `Lưu ${p.providerId}`}
+                  {isSaving ? "Đang lưu..." : `Lưu ${meta.shortName}`}
                 </button>
               </div>
-            </div>
+            </form>
           );
         })}
 

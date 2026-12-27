@@ -105,7 +105,7 @@ export default function SettingsHub({
                 onClick={() => void handleSelectTab(key)}
               >
                 <span className="settings-tab-icon">
-                  <Icon size={15} />
+                  <Icon size={14} />
                 </span>
                 <span>{label}</span>
               </button>

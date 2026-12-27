@@ -51,6 +51,39 @@ const KNOWN_SETTINGS_PROVIDERS = new Set([
   "gemini_web",
 ]);
 
+function isLocalProviderMode(mode: ProviderMode): boolean {
+  return mode === "ollama_local" || mode === "local_bridge";
+}
+
+function getProviderDisplayName(mode: ProviderMode): string {
+  switch (mode) {
+    case "ollama_cloud":
+      return "Ollama Cloud";
+    case "ollama_local":
+      return "Local Ollama";
+    case "openai":
+      return "OpenAI / Compatible";
+    case "anthropic":
+      return "Anthropic (Claude)";
+    case "gemini":
+      return "Google Gemini";
+    case "local_bridge":
+      return "Local Bridge";
+    case "gateway":
+      return "LLM Gateway";
+    case "scripted":
+      return "Scripted (Offline Test)";
+    case "chatgpt_web":
+      return "ChatGPT Web";
+    case "claude_web":
+      return "Claude Web";
+    case "gemini_web":
+      return "Gemini Web";
+    default:
+      return mode;
+  }
+}
+
 const MAX_LLM_MODELS = 3;
 
 const MODEL_PRESET_CHIPS = [
@@ -623,12 +656,7 @@ export default function Settings({
             role="tab"
             aria-selected={providerSubTab === "api"}
             className={`provider-subtab${providerSubTab === "api" ? " active" : ""}`}
-            onClick={() => {
-              setProviderSubTab("api");
-              if (provider === "ollama_local" || provider === "local_bridge") {
-                handleProviderChange("ollama_cloud");
-              }
-            }}
+            onClick={() => setProviderSubTab("api")}
           >
             <span>API Keys</span>
             {hasApiKey && <span className="badge ok">Đã cấu hình</span>}
@@ -638,12 +666,7 @@ export default function Settings({
             role="tab"
             aria-selected={providerSubTab === "local"}
             className={`provider-subtab${providerSubTab === "local" ? " active" : ""}`}
-            onClick={() => {
-              setProviderSubTab("local");
-              if (provider !== "ollama_local" && provider !== "local_bridge") {
-                handleProviderChange("ollama_local");
-              }
-            }}
+            onClick={() => setProviderSubTab("local")}
           >
             <span>Local (Ollama)</span>
           </button>
@@ -669,6 +692,36 @@ export default function Settings({
 
         {providerSubTab !== "web_accounts" && (
           <>
+        {providerSubTab === "local" && !isLocalProviderMode(provider) && (
+          <div className="provider-subtab-hint">
+            <span>
+              Đang cấu hình <strong>{getProviderDisplayName(provider)}</strong> (
+              <code>{baseUrl}</code>). Chọn nhà cung cấp bên dưới hoặc bấm để chuyển sang chạy
+              cục bộ.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleProviderChange("ollama_local")}
+            >
+              Chuyển sang Local Ollama
+            </button>
+          </div>
+        )}
+        {providerSubTab === "api" && isLocalProviderMode(provider) && (
+          <div className="provider-subtab-hint">
+            <span>
+              Đang cấu hình <strong>{getProviderDisplayName(provider)}</strong> (
+              <code>{baseUrl}</code>). Chọn nhà cung cấp bên dưới hoặc bấm để chuyển sang API
+              Cloud.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleProviderChange("ollama_cloud")}
+            >
+              Chuyển sang Ollama Cloud
+            </button>
+          </div>
+        )}
         <div className="form-field">
           <label>Nhà cung cấp LLM</label>
           <select
@@ -683,7 +736,9 @@ export default function Settings({
                 {provider !== "ollama_local" &&
                   provider !== "local_bridge" &&
                   provider !== "scripted" && (
-                    <option value={provider}>{provider}</option>
+                    <option value={provider}>
+                      Đang dùng: {getProviderDisplayName(provider)}
+                    </option>
                   )}
               </>
             ) : (
@@ -1004,7 +1059,7 @@ export default function Settings({
           )}
         </div>
 
-        <div className="form-field">
+        <form className="form-field" onSubmit={(e) => e.preventDefault()}>
           <label>
             API Key (OS Keychain){" "}
             {hasApiKey ? (
@@ -1015,6 +1070,7 @@ export default function Settings({
           </label>
           <input
             type="password"
+            autoComplete="off"
             placeholder="Nhập key mới để cập nhật vào OS Keychain (để trống nếu giữ nguyên)"
             value={apiKey}
             onChange={(e) => {
@@ -1022,7 +1078,7 @@ export default function Settings({
               setDirty(true);
             }}
           />
-        </div>
+        </form>
           </>
         )}
 

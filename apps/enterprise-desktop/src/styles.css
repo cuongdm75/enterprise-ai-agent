@@ -792,8 +792,8 @@ textarea:focus {
 .settings-tabs {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 5px;
-  padding: 5px;
+  gap: 3px;
+  padding: 4px;
   background: #edf1f7;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -804,15 +804,16 @@ textarea:focus {
 .settings-tab {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 13px;
+  gap: 5px;
+  padding: 6px 9px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   box-shadow: none;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -4841,6 +4842,76 @@ input[type="checkbox"] {
   box-shadow: var(--shadow-xs);
 }
 
+.provider-subtab-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.provider-subtab-hint button {
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.research-enable-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.research-enable-toggle input[type="checkbox"] {
+  margin: 0;
+}
+
+.app-manager-table td {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  vertical-align: middle;
+}
+
+.app-manager-slug {
+  white-space: nowrap;
+}
+
+.app-manager-actions-cell {
+  width: 220px;
+  min-width: 196px;
+}
+
+.app-manager-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.app-manager-actions button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
 .web-accounts-panel {
   display: flex;
   flex-direction: column;
@@ -4862,6 +4933,7 @@ input[type="checkbox"] {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 12px;
+  align-items: start;
 }
 
 .web-account-card {
@@ -4929,9 +5001,9 @@ input[type="checkbox"] {
 .web-account-domain {
   font-size: 11.5px;
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .web-account-meta {
@@ -5039,7 +5111,6 @@ input[type="checkbox"] {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
-  margin-top: auto;
   padding-top: 4px;
 }
 

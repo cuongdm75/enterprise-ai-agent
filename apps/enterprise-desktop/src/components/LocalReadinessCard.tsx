@@ -27,7 +27,8 @@ function formatGpuSummary(report: LocalReadinessReportDto): string {
   }
   return report.hardware.gpus
     .map((g) => {
-      const mem = g.vramGb !== null ? ` • ${g.vramGb.toFixed(1)} GB` : "";
+      const nameHasMemory = /\b\d+(?:\.\d+)?\s*(?:gb|gib|mb|mib)\b/i.test(g.name);
+      const mem = g.vramGb !== null && !nameHasMemory ? ` • ${g.vramGb.toFixed(1)} GB` : "";
       const kind = g.isUnifiedMemory
         ? " (Unified)"
         : g.isDiscrete
