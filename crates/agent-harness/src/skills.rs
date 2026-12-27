@@ -2298,35 +2298,49 @@ version: 1.0.0
             "cad-quantity-takeoff",
             r#"---
 name: cad-quantity-takeoff
-description: Đọc bản vẽ kỹ thuật CAD/3D, bóc tách khối lượng vật tư (BOQ/QTO) và xuất bảng tổng hợp sang GridCraft/WordCraft.
+description: Đọc bản vẽ kỹ thuật CAD/DWG/DXF/PDF/3D, kiểm tra tiêu chuẩn, bóc tách khối lượng vật tư (BOQ/QTO) xác định bằng `doc__dxf_qto` và xuất bảng tổng hợp sang GridCraft/WordCraft.
 allowed-tools:
   - cad__*
+  - pdf__*
   - solid__*
   - grid__*
   - word__*
-argument-hint: "<đường dẫn bản vẽ CAD/STEP hoặc yêu cầu bóc tách>"
+  - doc__dxf_qto
+  - doc__spec_to_xlsx
+  - doc__markdown_to_docx
+  - doc__xlsx_audit
+  - doc__ooxml_validate
+argument-hint: "<đường dẫn bản vẽ CAD/DWG/DXF/PDF/STEP hoặc yêu cầu bóc tách>"
 tags:
   - cad
+  - cadcraft
+  - dwg
+  - dxf
   - qto
   - boq
+  - dxf_qto
   - boc tach
   - ban ve
+  - kiem tra ban ve
   - khoi luong
   - vat tu
+  - du toan
+  - pdfcraft
   - solid
-version: 1.0.0
+version: 1.2.0
 ---
 
-# Quy trình Bóc tách Khối lượng Kỹ thuật (CAD / QTO)
+# Quy trình Bóc tách Khối lượng Kỹ thuật (CAD / DWG / DXF / PDF / QTO)
 
-1. **Kiểm tra bản vẽ & mô hình (`cad__*`, `solid__*`)**:
-   - Liệt kê các layer, block, kích thước, vật liệu và danh mục cấu kiện (BOM/entities) từ bản vẽ đầu vào.
-   - Kiểm tra đơn vị đo của bản vẽ (`mm`, `m`, `inch`) trước khi quy đổi diện tích/thể tích.
-2. **Tổng hợp bảng khối lượng (`grid__*`)**:
-   - Lập bảng bóc tách chi tiết theo từng hạng mục/layer: `Mã hiệu | Tên cấu kiện | Layer/Vật liệu | Kích thước | Số lượng | Đơn vị | Khối lượng tổng | Ghi chú`.
-   - Tách riêng phần hao hụt dự phòng (nếu áp dụng) bằng cột hoặc công thức rõ ràng.
-3. **Đối soát & báo cáo**:
-   - Đánh dấu mọi cấu kiện thiếu thuộc tính hoặc bản vẽ chưa rõ tỷ lệ để kỹ sư kiểm tra lại trước khi phát hành.
+1. **Phân loại & kiểm tra bản vẽ (`cad__*`, `pdf__*`, `solid__*`)**:
+   - Với **PDF**: chạy `pdf__tool_call {name: "doc_extract_vectors", arguments: {summary_only: true}}` trước; nếu là PDF vector thì xuất DXF giữ layer (`doc_export_dxf`) và **hiệu chuẩn tỷ lệ 2 điểm**; nếu là PDF scan tiếng Việt thì render PNG + Vision LLM + HITL (không dùng OCR `ocrs` EN-only cho số liệu BOQ).
+   - Với **DWG/DXF**: kiểm tra đơn vị (`INSUNITS` `mm`/`m`/`inch`), layer, block, text và lưu ý `space: "model"`.
+2. **Bóc tách xác định ngoài LLM (`doc__dxf_qto`)**:
+   - Gọi **`doc__dxf_qto`** để tính chính xác tổng chiều dài (line/arc/bulge), diện tích polygon **đóng** (loại polyline hở), và đếm block theo attribute (`top_level` tách riêng `nested` chống tính trùng cụm máy).
+   - Chỉ gọi `cad__render {background: "white", plot_style: "monochrome.ctb", width: 1600}` để kiểm chứng trực quan.
+3. **Tổng hợp bảng khối lượng (`doc__spec_to_xlsx` / `grid__*`) & thuyết minh (`doc__markdown_to_docx`)**:
+   - Lập bảng bóc tách có công thức động (`=ROUND(...)`, `=SUM(...)`), kiểm toán bằng `doc__xlsx_audit`.
+   - Đánh dấu mọi cấu kiện thiếu thuộc tính hoặc bản vẽ `INSUNITS=0` để kỹ sư xác nhận trước khi phát hành.
 "#,
         ),
         (
