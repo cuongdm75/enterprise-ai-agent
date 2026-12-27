@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use agent_runtime::{
 use agent_storage::{ChatLogEntry, ExecutionPlan, normalize_absolute_path, secrets};
 use agent_types::{
     AppConfig, Approval, ApprovalKind, GatewayRouteConfig, HitlLevel, Job, JobStatus,
-    McpTransportKind, Message, MessageRole, PermissionTier, SnapshotRecord,
+    McpServerConfig, McpTransportKind, Message, MessageRole, PermissionTier, SnapshotRecord,
 };
 use chrono::{DateTime, Utc};
 use llm_gateway::{CallRecord, ProviderKind, UsageLedger, WebProviderKind, WebProviderStatus};
@@ -2133,6 +2133,63 @@ fn query_processes_memory_kb(pids: &[u32]) -> HashMap<u32, u64> {
     }
 }
 
+fn resolve_mcp_process_display_name(
+    server_id: &str,
+    configured_display_name: Option<&str>,
+) -> String {
+    if let Some(name) = configured_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    let known = app_display_name(server_id);
+    if known != "Craft App" {
+        known.to_string()
+    } else {
+        server_id.to_string()
+    }
+}
+
+fn should_include_mcp_process(
+    srv: &McpServerConfig,
+    alive: bool,
+    tools_cached: usize,
+    synced_tool_count: usize,
+) -> bool {
+    match srv.transport {
+        McpTransportKind::Stdio => {
+            let cmd = srv.command.trim();
+            if cmd.is_empty() {
+                return false;
+            }
+            let path = Path::new(cmd);
+            let is_mock = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("mock-craft-mcp"));
+            if is_mock {
+                return false;
+            }
+            // Drop GUI-only or stale/uninstalled non-business entries that have no MCP tools.
+            if !srv.is_business && !alive && tools_cached == 0 && synced_tool_count == 0 {
+                if srv.args.is_empty() {
+                    return false;
+                }
+                if path.is_absolute() && !path.exists() {
+                    return false;
+                }
+            }
+            true
+        }
+        McpTransportKind::StreamableHttp | McpTransportKind::Sse => srv
+            .url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty()),
+    }
+}
+
 pub async fn inspect_mcp_processes_impl(state: &AppState) -> Result<Vec<McpProcessStatusDto>, String> {
     let rt = &state.runtime;
     let cfg = rt.config_snapshot();
@@ -2164,14 +2221,16 @@ pub async fn inspect_mcp_processes_impl(state: &AppState) -> Result<Vec<McpProce
 
     let mut out = Vec::with_capacity(cfg.mcp.servers.len());
     for (server_id, srv) in &cfg.mcp.servers {
-        let display_name = srv
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| app_display_name(server_id).to_string());
         let health = health_map.get(server_id);
+        let alive = health.is_some_and(|h| h.alive);
+        let tools_cached = health.map_or(0, |h| h.tools_cached);
+        let synced_tool_count = synced_counts.get(server_id).copied().unwrap_or(0);
+        if !should_include_mcp_process(srv, alive, tools_cached, synced_tool_count) {
+            continue;
+        }
+
+        let display_name =
+            resolve_mcp_process_display_name(server_id, srv.display_name.as_deref());
         let pid = pids.get(server_id).copied();
         let memory_kb = pid.and_then(|p| memory_by_pid.get(&p).copied());
 
@@ -2180,11 +2239,11 @@ pub async fn inspect_mcp_processes_impl(state: &AppState) -> Result<Vec<McpProce
             display_name,
             transport: transport_label(srv.transport).to_string(),
             enabled: srv.enabled,
-            alive: health.is_some_and(|h| h.alive),
+            alive,
             idle_secs: health.map_or(0, |h| h.idle_secs),
             restart_count: health.map_or(0, |h| h.restart_count),
-            tools_cached: health.map_or(0, |h| h.tools_cached),
-            synced_tool_count: synced_counts.get(server_id).copied().unwrap_or(0),
+            tools_cached,
+            synced_tool_count,
             ping_ok: health.and_then(|h| h.ping_ok),
             pid,
             memory_kb,
@@ -3862,5 +3921,98 @@ mod tests {
         assert_eq!(parsed.get(&2002), Some(&12_288));
         assert_eq!(parsed.get(&3003), None);
         assert_eq!(parsed.get(&9999), None);
+    }
+
+    #[test]
+    fn mcp_process_display_name_maps_all_craft_apps_and_never_falls_back_to_generic_label() {
+        let expected = [
+            ("ani", "AniCraft"),
+            ("cad", "CADCraft"),
+            ("craft-anything", "Craft Anything"),
+            ("deck", "DeckCraft"),
+            ("design", "DesignCraft"),
+            ("effect", "EffectCraft"),
+            ("fig", "FigCraft"),
+            ("film", "FilmCraft"),
+            ("grid", "GridCraft"),
+            ("light", "LightCraft"),
+            ("loop", "LoopCraft"),
+            ("mail", "MailCraft"),
+            ("material", "MaterialCraft"),
+            ("note", "NoteCraft"),
+            ("pdf", "PdfCraft"),
+            ("photo", "PhotoCraft"),
+            ("skylark", "Skylark"),
+            ("solid", "SolidCraft"),
+            ("sound", "SoundCraft"),
+            ("stencil", "StencilCraft"),
+            ("texture", "TextureCraft"),
+            ("vector", "VectorCraft"),
+            ("word", "WordCraft"),
+            ("zalo", "Zalo Lite"),
+        ];
+        for (id, label) in expected {
+            assert_eq!(resolve_mcp_process_display_name(id, None), label);
+        }
+        // Unknown server IDs must use their own ID instead of generic "Craft App".
+        assert_eq!(
+            resolve_mcp_process_display_name("jira-cloud", None),
+            "jira-cloud"
+        );
+        // Explicit configured display_name always takes precedence.
+        assert_eq!(
+            resolve_mcp_process_display_name("ani", Some("  Custom Ani  ")),
+            "Custom Ani"
+        );
+    }
+
+    #[test]
+    fn mcp_process_filter_drops_non_mcp_and_stale_zero_tool_entries() {
+        let empty_stdio = McpServerConfig::default();
+        assert!(!should_include_mcp_process(&empty_stdio, false, 0, 0));
+
+        let mock_stdio = McpServerConfig {
+            command: "C:\\Program Files\\EAA\\mock-craft-mcp.exe".to_string(),
+            args: vec!["mcp".to_string()],
+            ..Default::default()
+        };
+        assert!(!should_include_mcp_process(&mock_stdio, false, 0, 5));
+
+        let gui_only = McpServerConfig {
+            command: "Skylark.exe".to_string(),
+            args: vec![],
+            ..Default::default()
+        };
+        assert!(!should_include_mcp_process(&gui_only, false, 0, 0));
+
+        let missing_binary = McpServerConfig {
+            command: "C:\\nonexistent\\path\\anicraft-cli.exe".to_string(),
+            args: vec!["mcp".to_string()],
+            ..Default::default()
+        };
+        assert!(!should_include_mcp_process(&missing_binary, false, 0, 0));
+
+        let valid_craft = McpServerConfig {
+            command: "anicraft-cli.exe".to_string(),
+            args: vec!["mcp".to_string()],
+            ..Default::default()
+        };
+        assert!(should_include_mcp_process(&valid_craft, false, 0, 0));
+
+        let empty_http = McpServerConfig {
+            transport: McpTransportKind::StreamableHttp,
+            url: Some("   ".to_string()),
+            is_business: true,
+            ..Default::default()
+        };
+        assert!(!should_include_mcp_process(&empty_http, false, 0, 0));
+
+        let valid_http = McpServerConfig {
+            transport: McpTransportKind::StreamableHttp,
+            url: Some("https://mcp.example.com/sse".to_string()),
+            is_business: true,
+            ..Default::default()
+        };
+        assert!(should_include_mcp_process(&valid_http, false, 0, 0));
     }
 }

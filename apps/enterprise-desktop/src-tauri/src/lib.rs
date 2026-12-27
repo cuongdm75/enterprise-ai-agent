@@ -68,6 +68,93 @@ use web_transport::{
 /// Default window label created from `tauri.conf.json`.
 pub const MAIN_WINDOW_LABEL: &str = "main";
 
+/// Minimum logical inner dimensions enforced for the main desktop window.
+/// Kept aligned with `tauri.conf.json` `minWidth`/`minHeight`.
+pub const MAIN_WINDOW_MIN_WIDTH: f64 = 1024.0;
+pub const MAIN_WINDOW_MIN_HEIGHT: f64 = 680.0;
+
+/// Returns `Some((target_w, target_h))` in logical pixels when the window's
+/// physical inner size falls below the enforced minimum (for example, via
+/// Win32 `MoveWindow`/`SetWindowPos` calls that bypass `WM_GETMINMAXINFO`),
+/// or `None` when the window is minimized (`0×0`) or already meets the minimum.
+///
+/// If `monitor_logical` is provided, the effective minimum is capped to the
+/// monitor's logical dimensions so the window is never forced larger than the
+/// current screen.
+pub fn clamped_min_inner_size(
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f64,
+    min_logical: (f64, f64),
+    monitor_logical: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    if physical_width == 0 || physical_height == 0 {
+        return None;
+    }
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let (eff_min_w, eff_min_h) = match monitor_logical {
+        Some((mw, mh)) if mw.is_finite() && mh.is_finite() && mw > 0.0 && mh > 0.0 => {
+            (min_logical.0.min(mw), min_logical.1.min(mh))
+        }
+        _ => min_logical,
+    };
+    let logical_w = physical_width as f64 / sf;
+    let logical_h = physical_height as f64 / sf;
+    // 1 logical px tolerance avoids resize oscillation under fractional DPI scaling.
+    const TOLERANCE: f64 = 1.0;
+    if logical_w + TOLERANCE < eff_min_w || logical_h + TOLERANCE < eff_min_h {
+        Some((
+            logical_w.max(eff_min_w).ceil(),
+            logical_h.max(eff_min_h).ceil(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn clamp_main_window_if_below_min(
+    win: &tauri::WebviewWindow,
+    physical_width: u32,
+    physical_height: u32,
+) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let sf = win.scale_factor().unwrap_or(1.0);
+    let monitor_logical = win.current_monitor().ok().flatten().map(|m| {
+        let msf = m.scale_factor();
+        let ms = m.size().to_logical::<f64>(msf);
+        (ms.width, ms.height)
+    });
+    if let Some((target_w, target_h)) = clamped_min_inner_size(
+        physical_width,
+        physical_height,
+        sf,
+        (MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT),
+        monitor_logical,
+    ) && let Err(err) = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        target_w, target_h,
+    ))) {
+        tracing::debug!(error = %err, target_w, target_h, "failed to clamp main window to min size");
+    }
+}
+
+fn enforce_main_window_min_size(win: &tauri::WebviewWindow) {
+    if let Err(err) = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+        MAIN_WINDOW_MIN_WIDTH,
+        MAIN_WINDOW_MIN_HEIGHT,
+    )))) {
+        tracing::warn!(error = %err, "failed to set main window minimum size at runtime");
+    }
+    if let Ok(size) = win.inner_size() {
+        clamp_main_window_if_below_min(win, size.width, size.height);
+    }
+}
+
 /// Tracks whether the application has begun shutting down so secondary hidden WebView
 /// windows (e.g. `web-gemini`) stop preventing close and background pre-warm tasks exit early.
 #[derive(Debug, Default)]
@@ -177,6 +264,10 @@ pub fn run() {
         .manage(Arc::clone(&self_updater))
         .manage(Arc::clone(&shutdown_state))
         .setup(move |app| {
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                enforce_main_window_min_size(&main_win);
+            }
+
             let web_transport = Arc::new(TauriWebSessionTransport::new(
                 app.handle().clone(),
                 Arc::clone(&runtime),
@@ -531,6 +622,19 @@ pub fn run() {
             app.run(move |app_handle, event| match event {
                 tauri::RunEvent::WindowEvent {
                     ref label,
+                    event: tauri::WindowEvent::Resized(physical_size),
+                    ..
+                } if label == MAIN_WINDOW_LABEL => {
+                    if let Some(win) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                        clamp_main_window_if_below_min(
+                            &win,
+                            physical_size.width,
+                            physical_size.height,
+                        );
+                    }
+                }
+                tauri::RunEvent::WindowEvent {
+                    ref label,
                     event: tauri::WindowEvent::CloseRequested { .. },
                     ..
                 } if label == MAIN_WINDOW_LABEL => {
@@ -553,7 +657,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_desktop_data_dir;
+    use super::{
+        MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH, clamped_min_inner_size,
+        resolve_desktop_data_dir,
+    };
     use std::path::PathBuf;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -597,6 +704,52 @@ mod tests {
         assert_eq!(
             resolve_desktop_data_dir(&args(&["--data-dir", "   "]), Some("C:\\tmp\\eaa-env")),
             Some(PathBuf::from("C:\\tmp\\eaa-env"))
+        );
+    }
+
+    #[test]
+    fn clamped_min_inner_size_enforces_minimum_and_avoids_loops() {
+        let min = (MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT);
+
+        // Minimized window (0x0 on Windows) must never be forced open.
+        assert_eq!(clamped_min_inner_size(0, 0, 2.0, min, None), None);
+
+        // 800x600 outer (~787x565 logical inner) at DPR=1 and DPR=2 clamps to 1024x680.
+        assert_eq!(
+            clamped_min_inner_size(787, 565, 1.0, min, Some((1440.0, 900.0))),
+            Some((1024.0, 680.0))
+        );
+        assert_eq!(
+            clamped_min_inner_size(1574, 1130, 2.0, min, Some((1440.0, 900.0))),
+            Some((1024.0, 680.0))
+        );
+
+        // Already at or above minimum -> None (no resize loop).
+        assert_eq!(
+            clamped_min_inner_size(2048, 1360, 2.0, min, Some((1440.0, 900.0))),
+            None
+        );
+
+        // Fractional DPI 1px rounding (e.g. 1535x1019 @ 1.5 -> 1023.33x679.33) -> None.
+        assert_eq!(
+            clamped_min_inner_size(1535, 1019, 1.5, min, Some((1920.0, 1080.0))),
+            None
+        );
+
+        // Single-axis violation preserves the valid axis.
+        assert_eq!(
+            clamped_min_inner_size(1280, 600, 1.0, min, Some((1920.0, 1080.0))),
+            Some((1280.0, 680.0))
+        );
+        assert_eq!(
+            clamped_min_inner_size(900, 800, 1.0, min, Some((1920.0, 1080.0))),
+            Some((1024.0, 800.0))
+        );
+
+        // Monitor smaller than min caps the target to the monitor's logical bounds.
+        assert_eq!(
+            clamped_min_inner_size(640, 480, 1.0, min, Some((800.0, 600.0))),
+            Some((800.0, 600.0))
         );
     }
 }
