@@ -702,7 +702,7 @@ pub fn find_craft_cli(
         && let Some(path_var) = std::env::var_os("PATH")
     {
         for dir in std::env::split_paths(&path_var) {
-            if let Some(found) = find_binary_in_dir(&dir, binary_name) {
+            if let Some(found) = crate::cli_discovery::find_binary_in_dir(&dir, binary_name) {
                 return Some(found);
             }
         }
@@ -712,78 +712,7 @@ pub fn find_craft_cli(
 }
 
 fn find_highest_version_cli_in_root(root: &Path, app: &str, binary_name: &str) -> Option<PathBuf> {
-    let app_dir = root.join(app);
-    let entries = fs::read_dir(&app_dir).ok()?;
-    let mut best: Option<(VersionKey, PathBuf)> = None;
-
-    for entry in entries.flatten() {
-        let dir_path = entry.path();
-        if !dir_path.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let Some(bin_path) = find_binary_in_dir(&dir_path, binary_name) else {
-            continue;
-        };
-        let key = parse_version_key(&name);
-        if best
-            .as_ref()
-            .is_none_or(|(best_key, _)| key > *best_key)
-        {
-            best = Some((key, bin_path));
-        }
-    }
-
-    best.map(|(_, path)| path)
-}
-
-fn find_binary_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    let exact = dir.join(binary_name);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    #[cfg(windows)]
-    {
-        if !binary_name.to_ascii_lowercase().ends_with(".exe") {
-            let with_exe = dir.join(format!("{binary_name}.exe"));
-            if with_exe.is_file() {
-                return Some(with_exe);
-            }
-        }
-    }
-    None
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct VersionKey {
-    core: Vec<u64>,
-    is_release: bool,
-    raw: String,
-}
-
-fn parse_version_key(name: &str) -> VersionKey {
-    let trimmed = name
-        .trim()
-        .trim_start_matches('v')
-        .trim_start_matches('V');
-    let (core_str, suffix) = match trimmed.find(['-', '+']) {
-        Some(idx) => (&trimmed[..idx], Some(&trimmed[idx + 1..])),
-        None => (trimmed, None),
-    };
-    let core: Vec<u64> = core_str
-        .split('.')
-        .filter_map(|part| part.parse::<u64>().ok())
-        .collect();
-    VersionKey {
-        core,
-        is_release: suffix.is_none(),
-        raw: name.to_string(),
-    }
+    crate::cli_discovery::discover_highest_semver_cli(&root.join(app), binary_name)
 }
 
 fn absolutize_path(path: &Path) -> PathBuf {
@@ -1444,6 +1373,17 @@ mod tests {
             "expected 0.23.1-vector.1, got {}",
             found.display()
         );
+
+        // Verify 0.10.0 beats 0.9.0 and newer-mtime .staging-99.0.0
+        let cad_bin = platform_cli_name("cadcraft-cli");
+        for ver in ["0.10.0", "0.9.0", ".staging-99.0.0"] {
+            let dir = apps.join("cad").join(ver);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(&cad_bin), format!("stub-{ver}")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let found_cad = find_craft_cli(Some(&apps), &ws, "cad", &cad_bin).unwrap();
+        assert_eq!(found_cad, apps.join("cad").join("0.10.0").join(&cad_bin));
     }
 
     #[test]

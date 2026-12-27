@@ -6,8 +6,11 @@
 //! `document_chunks`, `chunks_fts`, and `chunks_vec` atomically synchronized.
 
 use std::collections::HashMap;
+#[cfg(feature = "onnx-fastembed")]
+use std::sync::{Mutex, OnceLock};
 
 use chrono::Utc;
+use llm_gateway::{EmbeddingRequest, EmbeddingService, LocalFallbackEmbedder};
 use rusqlite::{OptionalExtension, TransactionBehavior, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,8 +19,8 @@ use crate::chunker::{
     ChunkerConfig, StructuredChunk, chunk_markdown, compute_chunk_content_hash,
 };
 use crate::{
-    DEFAULT_WORKSPACE_ID, DocumentRecord, KnowledgeError, KnowledgeStore, Result, embed_text_dim,
-    encode_vec_slice, fold_vi_ascii, map_doc_row, read_kb_meta,
+    DEFAULT_WORKSPACE_ID, DocumentRecord, KnowledgeError, KnowledgeStore, Result,
+    encode_vec_slice, fold_vi_ascii, map_doc_row, normalize_vec_nonzero, read_kb_meta,
 };
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -91,8 +94,131 @@ pub struct KbHealthReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KbRepairReport {
     pub orphan_vecs_removed: usize,
+    #[serde(default)]
+    pub missing_vecs_rebuilt: usize,
     pub fts_rebuilt: bool,
     pub doc_counts_reconciled: usize,
+}
+
+#[cfg(feature = "onnx-fastembed")]
+fn try_embed_onnx_sync(texts: &[String], dim: usize) -> Option<Vec<Vec<f32>>> {
+    if dim != 384 || texts.is_empty() {
+        return None;
+    }
+    static ONNX_MODEL: OnceLock<Option<Mutex<fastembed::TextEmbedding>>> = OnceLock::new();
+    let model_opt = ONNX_MODEL.get_or_init(|| {
+        let opts = fastembed::InitOptions::new(fastembed::EmbeddingModel::MultilingualE5Small)
+            .with_show_download_progress(false);
+        match fastembed::TextEmbedding::try_new(opts) {
+            Ok(model) => {
+                tracing::info!("initialized shared onnx-fastembed MultilingualE5Small (384d)");
+                Some(Mutex::new(model))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "onnx-fastembed initialization failed in CRUD embedder; falling back to local embedder"
+                );
+                None
+            }
+        }
+    });
+    let model_mutex = model_opt.as_ref()?;
+    let guard = model_mutex.lock().ok()?;
+    let e5_inputs: Vec<String> = texts.iter().map(|t| format!("passage: {t}")).collect();
+    match guard.embed(e5_inputs, None) {
+        Ok(vecs) if vecs.len() == texts.len() => Some(vecs),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "onnx-fastembed CRUD embed failed; falling back to local embedder");
+            None
+        }
+    }
+}
+
+/// Embeds `texts` using the active embedder configured in `kb_meta` (`embedder_id`, `dim`).
+///
+/// - When `embedder_id` targets `onnx-fastembed*`, routes through `fastembed::TextEmbedding`
+///   (`MultilingualE5Small`, `"passage: "` prefix) if compiled with `--features onnx-fastembed`
+///   and weights are available; otherwise applies the `"passage: "` E5 prefix via
+///   [`LocalFallbackEmbedder`] so its vector space remains distinct from `local-hash-*`.
+/// - Otherwise uses [`LocalFallbackEmbedder`] matching `dim`.
+pub(crate) fn embed_texts_for_kb_meta(
+    embedder_id: &str,
+    dim: usize,
+    texts: &[String],
+) -> Result<Vec<Vec<u8>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_dim = dim.max(1);
+    let is_onnx = embedder_id
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("onnx-fastembed");
+
+    #[cfg(feature = "onnx-fastembed")]
+    if is_onnx && let Some(vecs) = try_embed_onnx_sync(texts, target_dim) {
+        return Ok(vecs
+            .into_iter()
+            .map(|mut v| {
+                normalize_vec_nonzero(&mut v, target_dim);
+                encode_vec_slice(&v)
+            })
+            .collect());
+    }
+
+    let local = LocalFallbackEmbedder::with_dim(target_dim);
+    let blobs = texts
+        .iter()
+        .map(|text| {
+            let mut vec = if is_onnx {
+                local.embed_one(&format!("passage: {text}"))
+            } else {
+                local.embed_one(text)
+            };
+            normalize_vec_nonzero(&mut vec, target_dim);
+            encode_vec_slice(&vec)
+        })
+        .collect();
+    Ok(blobs)
+}
+
+/// Embeds `texts` asynchronously via an active [`EmbeddingService`] and returns L2-normalized
+/// little-endian `f32` vector blobs matching `dim`.
+pub(crate) async fn embed_texts_with_service(
+    embedder: &EmbeddingService,
+    dim: usize,
+    texts: &[String],
+) -> Result<Vec<Vec<u8>>> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_dim = dim.max(1);
+    let resp = embedder
+        .embed_batch(EmbeddingRequest {
+            model: embedder.default_model().to_string(),
+            inputs: texts.to_vec(),
+            dimensions: Some(target_dim),
+        })
+        .await
+        .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
+    if resp.embeddings.len() != texts.len() {
+        return Err(KnowledgeError::Embedding(format!(
+            "embedding batch count mismatch: expected {}, got {}",
+            texts.len(),
+            resp.embeddings.len()
+        )));
+    }
+    let blobs = resp
+        .embeddings
+        .into_iter()
+        .map(|mut vec| {
+            normalize_vec_nonzero(&mut vec, target_dim);
+            encode_vec_slice(&vec)
+        })
+        .collect();
+    Ok(blobs)
 }
 
 fn normalize_filter_opt(raw: Option<&str>, ignore_all: bool) -> Option<String> {
@@ -357,10 +483,40 @@ impl KnowledgeStore {
         }
     }
 
-    /// Adds a manual knowledge entry (note, Markdown, or atomic Q&A), chunking, embedding,
-    /// and inserting into `documents`, `document_chunks` (`chunks_fts` via triggers), and
-    /// `chunks_vec` atomically.
+    /// Reads `(embedder_id, embedder_dim)` from `kb_meta`.
+    pub fn embedder_meta(&self) -> Result<(String, usize)> {
+        let conn = self.lock_conn()?;
+        read_kb_meta(&conn)
+    }
+
+    /// Adds a manual knowledge entry (note, Markdown, or atomic Q&A), chunking, embedding with
+    /// the active embedder configured in `kb_meta`, and inserting into `documents`,
+    /// `document_chunks` (`chunks_fts` via triggers), and `chunks_vec` atomically.
     pub fn add_manual_knowledge(&self, input: &ManualKnowledgeInput) -> Result<DocumentRecord> {
+        let prepared = self.prepare_manual_knowledge(input)?;
+        let (embedder_id, _) = self.embedder_meta()?;
+        let encoded_blobs =
+            embed_texts_for_kb_meta(&embedder_id, self.embedder_dim, &prepared.embed_texts)?;
+        self.commit_manual_knowledge(prepared, encoded_blobs)
+    }
+
+    /// Async variant of [`KnowledgeStore::add_manual_knowledge`] routing chunk embeddings through
+    /// an active [`EmbeddingService`].
+    pub async fn add_manual_knowledge_with_embedder(
+        &self,
+        input: &ManualKnowledgeInput,
+        embedder: &EmbeddingService,
+    ) -> Result<DocumentRecord> {
+        let prepared = self.prepare_manual_knowledge(input)?;
+        let encoded_blobs =
+            embed_texts_with_service(embedder, self.embedder_dim, &prepared.embed_texts).await?;
+        self.commit_manual_knowledge(prepared, encoded_blobs)
+    }
+
+    pub(crate) fn prepare_manual_knowledge(
+        &self,
+        input: &ManualKnowledgeInput,
+    ) -> Result<PreparedManualKnowledge> {
         let title = input.title.trim();
         let content = input.content.trim();
         if title.is_empty() {
@@ -377,32 +533,59 @@ impl KnowledgeStore {
         let workspace_id = {
             let ws = input.workspace_id.trim();
             if ws.is_empty() {
-                DEFAULT_WORKSPACE_ID
+                DEFAULT_WORKSPACE_ID.to_string()
             } else {
-                ws
+                ws.to_string()
             }
         };
         let tag = {
             let t = input.tag.trim();
-            if t.is_empty() { "SOP" } else { t }
+            if t.is_empty() {
+                "SOP".to_string()
+            } else {
+                t.to_string()
+            }
         };
         let (source_type, ext, app_source) = normalize_manual_source_kind(&input.source_kind);
 
-        // Chunk and embed outside the SQLite write lock.
         let chunks = chunk_manual_text(title, content, source_type);
-        let dim = self.embedder_dim;
-        let encoded_blobs: Vec<Vec<u8>> = chunks
+        let embed_texts: Vec<String> = chunks
             .iter()
-            .map(|c| {
-                let emb = embed_text_dim(&format!("{}\n{}", c.structural_path, c.content), dim);
-                encode_vec_slice(&emb)
-            })
+            .map(|c| format!("{}\n{}", c.structural_path, c.content))
             .collect();
+
+        Ok(PreparedManualKnowledge {
+            workspace_id,
+            title: title.to_string(),
+            content: content.to_string(),
+            tag,
+            source_type,
+            ext,
+            app_source,
+            chunks,
+            embed_texts,
+        })
+    }
+
+    pub(crate) fn commit_manual_knowledge(
+        &self,
+        prepared: PreparedManualKnowledge,
+        encoded_blobs: Vec<Vec<u8>>,
+    ) -> Result<DocumentRecord> {
+        if encoded_blobs.len() != prepared.chunks.len() {
+            return Err(KnowledgeError::Embedding(format!(
+                "manual knowledge embedding count mismatch: expected {}, got {}",
+                prepared.chunks.len(),
+                encoded_blobs.len()
+            )));
+        }
 
         let doc_id = Uuid::new_v4().to_string();
         let file_path = format!("manual://{doc_id}");
-        let blake3_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-        let size_bytes = i64::try_from(content.len()).unwrap_or(i64::MAX);
+        let blake3_hash = blake3::hash(prepared.content.as_bytes())
+            .to_hex()
+            .to_string();
+        let size_bytes = i64::try_from(prepared.content.len()).unwrap_or(i64::MAX);
         let now = Utc::now().to_rfc3339();
         let mtime_secs = Utc::now().timestamp();
 
@@ -414,7 +597,7 @@ impl KnowledgeStore {
                 INSERT OR IGNORE INTO workspaces (id, name, root_path, description, tags_json, created_at, updated_at)
                 VALUES (?1, ?2, NULL, '', '[]', ?3, ?3)
                 "#,
-                params![workspace_id, workspace_id, &now],
+                params![&prepared.workspace_id, &prepared.workspace_id, &now],
             )?;
 
             tx.execute(
@@ -428,22 +611,22 @@ impl KnowledgeStore {
                 "#,
                 params![
                     &doc_id,
-                    workspace_id,
+                    &prepared.workspace_id,
                     &file_path,
-                    title,
-                    ext,
-                    app_source,
+                    &prepared.title,
+                    prepared.ext,
+                    prepared.app_source,
                     &blake3_hash,
                     size_bytes,
                     mtime_secs,
-                    tag,
-                    chunks.len() as i64,
+                    &prepared.tag,
+                    prepared.chunks.len() as i64,
                     &now,
-                    source_type,
+                    prepared.source_type,
                 ],
             )?;
 
-            for (idx, chunk) in chunks.iter().enumerate() {
+            for (idx, chunk) in prepared.chunks.iter().enumerate() {
                 let chunk_uid = Uuid::new_v4().to_string();
                 let fh = fold_vi_ascii(&chunk.heading);
                 let fc = fold_vi_ascii(&chunk.content);
@@ -460,7 +643,7 @@ impl KnowledgeStore {
                     params![
                         &chunk_uid,
                         &doc_id,
-                        workspace_id,
+                        &prepared.workspace_id,
                         idx as i64,
                         &chunk.structural_path,
                         &chunk.heading,
@@ -477,7 +660,7 @@ impl KnowledgeStore {
                 let chunk_rowid = tx.last_insert_rowid();
                 tx.execute(
                     "INSERT INTO chunks_vec (chunk_id, workspace_id, embedding) VALUES (?1, ?2, ?3)",
-                    params![chunk_rowid, workspace_id, &encoded_blobs[idx]],
+                    params![chunk_rowid, &prepared.workspace_id, &encoded_blobs[idx]],
                 )?;
             }
 
@@ -612,8 +795,9 @@ impl KnowledgeStore {
     }
 
     /// Replaces a document's full text content, re-chunking and reusing existing embeddings for
-    /// unchanged chunks (matched by `content_hash`). Atomically removes old `chunks_vec` rows
-    /// before replacing `document_chunks` and inserting new vectors.
+    /// unchanged chunks (matched by `content_hash`). Changed chunks are embedded using the active
+    /// embedder configured in `kb_meta`. Atomically removes old `chunks_vec` rows before replacing
+    /// `document_chunks` and inserting new vectors.
     pub fn update_document_content(
         &self,
         doc_id: &str,
@@ -621,6 +805,42 @@ impl KnowledgeStore {
         title: Option<&str>,
         tag: Option<&str>,
     ) -> Result<Option<DocumentRecord>> {
+        let Some(prepared) = self.prepare_update_document_content(doc_id, content, title, tag)?
+        else {
+            return Ok(None);
+        };
+        let (embedder_id, _) = self.embedder_meta()?;
+        let new_blobs =
+            embed_texts_for_kb_meta(&embedder_id, self.embedder_dim, &prepared.to_embed_texts)?;
+        self.commit_update_document_content(prepared, new_blobs)
+    }
+
+    /// Async variant of [`KnowledgeStore::update_document_content`] routing embeddings for changed
+    /// chunks through an active [`EmbeddingService`].
+    pub async fn update_document_content_with_embedder(
+        &self,
+        doc_id: &str,
+        content: &str,
+        title: Option<&str>,
+        tag: Option<&str>,
+        embedder: &EmbeddingService,
+    ) -> Result<Option<DocumentRecord>> {
+        let Some(prepared) = self.prepare_update_document_content(doc_id, content, title, tag)?
+        else {
+            return Ok(None);
+        };
+        let new_blobs =
+            embed_texts_with_service(embedder, self.embedder_dim, &prepared.to_embed_texts).await?;
+        self.commit_update_document_content(prepared, new_blobs)
+    }
+
+    pub(crate) fn prepare_update_document_content(
+        &self,
+        doc_id: &str,
+        content: &str,
+        title: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Option<PreparedDocumentUpdate>> {
         let trimmed_id = doc_id.trim();
         if trimmed_id.is_empty() {
             return Ok(None);
@@ -679,22 +899,65 @@ impl KnowledgeStore {
             .unwrap_or(&old_tag)
             .to_string();
 
-        // Re-chunk and embed only changed chunks outside the DB lock.
+        // Re-chunk and partition into cached vs chunks requiring fresh embedding outside DB lock.
         let chunks = chunk_manual_text(&new_title, trimmed_content, &source_type);
-        let blobs: Vec<Vec<u8>> = chunks
-            .iter()
-            .map(|c| {
-                if let Some(reused) = cached_vecs.get(&c.content_hash) {
-                    reused.clone()
-                } else {
-                    let emb = embed_text_dim(&format!("{}\n{}", c.structural_path, c.content), dim);
-                    encode_vec_slice(&emb)
-                }
-            })
-            .collect();
+        let mut resolved_blobs: Vec<Option<Vec<u8>>> = vec![None; chunks.len()];
+        let mut to_embed_indices: Vec<usize> = Vec::new();
+        let mut to_embed_texts: Vec<String> = Vec::new();
+        for (idx, c) in chunks.iter().enumerate() {
+            if let Some(reused) = cached_vecs.get(&c.content_hash) {
+                resolved_blobs[idx] = Some(reused.clone());
+            } else {
+                to_embed_indices.push(idx);
+                to_embed_texts.push(format!("{}\n{}", c.structural_path, c.content));
+            }
+        }
 
-        let blake3_hash = blake3::hash(trimmed_content.as_bytes()).to_hex().to_string();
-        let size_bytes = i64::try_from(trimmed_content.len()).unwrap_or(i64::MAX);
+        Ok(Some(PreparedDocumentUpdate {
+            doc_id: trimmed_id.to_string(),
+            workspace_id,
+            new_title,
+            new_tag,
+            trimmed_content: trimmed_content.to_string(),
+            chunks,
+            resolved_blobs,
+            to_embed_indices,
+            to_embed_texts,
+        }))
+    }
+
+    pub(crate) fn commit_update_document_content(
+        &self,
+        mut prepared: PreparedDocumentUpdate,
+        new_blobs: Vec<Vec<u8>>,
+    ) -> Result<Option<DocumentRecord>> {
+        if new_blobs.len() != prepared.to_embed_indices.len() {
+            return Err(KnowledgeError::Embedding(format!(
+                "document update embedding count mismatch: expected {}, got {}",
+                prepared.to_embed_indices.len(),
+                new_blobs.len()
+            )));
+        }
+        for (slot_idx, blob) in prepared.to_embed_indices.iter().zip(new_blobs) {
+            prepared.resolved_blobs[*slot_idx] = Some(blob);
+        }
+        let blobs: Vec<Vec<u8>> = prepared
+            .resolved_blobs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                opt.ok_or_else(|| {
+                    KnowledgeError::Embedding(format!(
+                        "missing resolved embedding blob for chunk index {idx}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let blake3_hash = blake3::hash(prepared.trimmed_content.as_bytes())
+            .to_hex()
+            .to_string();
+        let size_bytes = i64::try_from(prepared.trimmed_content.len()).unwrap_or(i64::MAX);
         let mtime_secs = Utc::now().timestamp();
         let now = Utc::now().to_rfc3339();
 
@@ -704,7 +967,7 @@ impl KnowledgeStore {
             let still_exists: Option<String> = tx
                 .query_row(
                     "SELECT workspace_id FROM documents WHERE id = ?1",
-                    params![trimmed_id],
+                    params![&prepared.doc_id],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -712,7 +975,7 @@ impl KnowledgeStore {
                 return Ok(None);
             };
             let ws_to_use = if active_ws.is_empty() {
-                workspace_id
+                prepared.workspace_id
             } else {
                 active_ws
             };
@@ -720,14 +983,14 @@ impl KnowledgeStore {
             // Critical: delete from chunks_vec BEFORE deleting document_chunks.
             tx.execute(
                 "DELETE FROM chunks_vec WHERE chunk_id IN (SELECT id FROM document_chunks WHERE doc_id = ?1)",
-                params![trimmed_id],
+                params![&prepared.doc_id],
             )?;
             tx.execute(
                 "DELETE FROM document_chunks WHERE doc_id = ?1",
-                params![trimmed_id],
+                params![&prepared.doc_id],
             )?;
 
-            for (idx, chunk) in chunks.iter().enumerate() {
+            for (idx, chunk) in prepared.chunks.iter().enumerate() {
                 let chunk_uid = Uuid::new_v4().to_string();
                 let fh = fold_vi_ascii(&chunk.heading);
                 let fc = fold_vi_ascii(&chunk.content);
@@ -743,7 +1006,7 @@ impl KnowledgeStore {
                     "#,
                     params![
                         &chunk_uid,
-                        trimmed_id,
+                        &prepared.doc_id,
                         &ws_to_use,
                         idx as i64,
                         &chunk.structural_path,
@@ -781,18 +1044,18 @@ impl KnowledgeStore {
                 WHERE id = ?1
                 "#,
                 params![
-                    trimmed_id,
-                    &new_title,
-                    &new_tag,
+                    &prepared.doc_id,
+                    &prepared.new_title,
+                    &prepared.new_tag,
                     &blake3_hash,
                     size_bytes,
                     mtime_secs,
-                    chunks.len() as i64,
+                    prepared.chunks.len() as i64,
                     &now,
                 ],
             )?;
 
-            let rec = read_document_by_id(&tx, trimmed_id)?;
+            let rec = read_document_by_id(&tx, &prepared.doc_id)?;
             tx.commit()?;
             rec
         };
@@ -804,13 +1067,61 @@ impl KnowledgeStore {
     }
 
     /// Updates a single chunk's heading and content, recomputing folded FTS fields, content hash,
-    /// and vector embedding atomically (triggers keep `chunks_fts` in sync).
+    /// and vector embedding (via the active embedder configured in `kb_meta`) atomically
+    /// (triggers keep `chunks_fts` in sync).
     pub fn update_chunk_content(
         &self,
         chunk_id: i64,
         heading: Option<&str>,
         content: &str,
     ) -> Result<Option<ChunkRecord>> {
+        let Some(prepared) = self.prepare_update_chunk_content(chunk_id, heading, content)? else {
+            return Ok(None);
+        };
+        let (embedder_id, _) = self.embedder_meta()?;
+        let blobs = embed_texts_for_kb_meta(
+            &embedder_id,
+            self.embedder_dim,
+            std::slice::from_ref(&prepared.embed_text),
+        )?;
+        let blob = blobs
+            .into_iter()
+            .next()
+            .ok_or_else(|| KnowledgeError::Embedding("empty chunk embedding result".to_string()))?;
+        self.commit_update_chunk_content(prepared, blob)
+    }
+
+    /// Async variant of [`KnowledgeStore::update_chunk_content`] routing the updated chunk's
+    /// embedding through an active [`EmbeddingService`].
+    pub async fn update_chunk_content_with_embedder(
+        &self,
+        chunk_id: i64,
+        heading: Option<&str>,
+        content: &str,
+        embedder: &EmbeddingService,
+    ) -> Result<Option<ChunkRecord>> {
+        let Some(prepared) = self.prepare_update_chunk_content(chunk_id, heading, content)? else {
+            return Ok(None);
+        };
+        let blobs = embed_texts_with_service(
+            embedder,
+            self.embedder_dim,
+            std::slice::from_ref(&prepared.embed_text),
+        )
+        .await?;
+        let blob = blobs
+            .into_iter()
+            .next()
+            .ok_or_else(|| KnowledgeError::Embedding("empty chunk embedding result".to_string()))?;
+        self.commit_update_chunk_content(prepared, blob)
+    }
+
+    pub(crate) fn prepare_update_chunk_content(
+        &self,
+        chunk_id: i64,
+        heading: Option<&str>,
+        content: &str,
+    ) -> Result<Option<PreparedChunkUpdate>> {
         let trimmed_content = content.trim();
         if trimmed_content.is_empty() {
             return Err(KnowledgeError::InvalidBundle(
@@ -851,13 +1162,32 @@ impl KnowledgeStore {
             old_path
         };
 
-        let fh = fold_vi_ascii(&new_heading);
-        let fc = fold_vi_ascii(trimmed_content);
-        let content_hash = compute_chunk_content_hash(&new_path, &new_heading, trimmed_content);
-        let char_count = trimmed_content.chars().count() as i64;
-        let token_estimate = crate::chunker::estimate_tokens(trimmed_content) as i64;
-        let emb = embed_text_dim(&format!("{new_path}\n{trimmed_content}"), self.embedder_dim);
-        let blob = encode_vec_slice(&emb);
+        let embed_text = format!("{new_path}\n{trimmed_content}");
+        Ok(Some(PreparedChunkUpdate {
+            chunk_id,
+            doc_id,
+            workspace_id,
+            new_path,
+            new_heading,
+            trimmed_content: trimmed_content.to_string(),
+            embed_text,
+        }))
+    }
+
+    pub(crate) fn commit_update_chunk_content(
+        &self,
+        prepared: PreparedChunkUpdate,
+        blob: Vec<u8>,
+    ) -> Result<Option<ChunkRecord>> {
+        let fh = fold_vi_ascii(&prepared.new_heading);
+        let fc = fold_vi_ascii(&prepared.trimmed_content);
+        let content_hash = compute_chunk_content_hash(
+            &prepared.new_path,
+            &prepared.new_heading,
+            &prepared.trimmed_content,
+        );
+        let char_count = prepared.trimmed_content.chars().count() as i64;
+        let token_estimate = crate::chunker::estimate_tokens(&prepared.trimmed_content) as i64;
         let now = Utc::now().to_rfc3339();
 
         let updated = {
@@ -877,10 +1207,10 @@ impl KnowledgeStore {
                 WHERE id = ?1
                 "#,
                 params![
-                    chunk_id,
-                    &new_path,
-                    &new_heading,
-                    trimmed_content,
+                    prepared.chunk_id,
+                    &prepared.new_path,
+                    &prepared.new_heading,
+                    &prepared.trimmed_content,
                     &content_hash,
                     &fh,
                     &fc,
@@ -894,18 +1224,18 @@ impl KnowledgeStore {
 
             tx.execute(
                 "DELETE FROM chunks_vec WHERE chunk_id = ?1",
-                params![chunk_id],
+                params![prepared.chunk_id],
             )?;
             tx.execute(
                 "INSERT INTO chunks_vec (chunk_id, workspace_id, embedding) VALUES (?1, ?2, ?3)",
-                params![chunk_id, &workspace_id, &blob],
+                params![prepared.chunk_id, &prepared.workspace_id, &blob],
             )?;
             tx.execute(
                 "UPDATE documents SET updated_at = ?2 WHERE id = ?1",
-                params![&doc_id, &now],
+                params![&prepared.doc_id, &now],
             )?;
 
-            let rec = read_chunk_by_id(&tx, chunk_id)?;
+            let rec = read_chunk_by_id(&tx, prepared.chunk_id)?;
             tx.commit()?;
             rec
         };
@@ -1064,8 +1394,81 @@ impl KnowledgeStore {
         })
     }
 
-    /// Removes orphan `chunks_vec` rows, rebuilds `chunks_fts`, and reconciles `documents.chunk_count`.
+    /// Removes orphan `chunks_vec` rows, rebuilds missing `chunks_vec` rows by re-embedding with
+    /// the active embedder configured in `kb_meta`, rebuilds `chunks_fts`, and reconciles
+    /// `documents.chunk_count`.
     pub fn repair_kb_index(&self) -> Result<KbRepairReport> {
+        let missing = self.load_missing_vec_chunks()?;
+        let rebuilt_blobs = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let (embedder_id, _) = self.embedder_meta()?;
+            let texts: Vec<String> = missing
+                .iter()
+                .map(|m| format!("{}\n{}", m.structural_path, m.content))
+                .collect();
+            embed_texts_for_kb_meta(&embedder_id, self.embedder_dim, &texts)?
+        };
+        self.commit_repair_kb_index(&missing, &rebuilt_blobs)
+    }
+
+    /// Async variant of [`KnowledgeStore::repair_kb_index`] that re-embeds missing `chunks_vec`
+    /// rows through an active [`EmbeddingService`].
+    pub async fn repair_kb_index_with_embedder(
+        &self,
+        embedder: &EmbeddingService,
+    ) -> Result<KbRepairReport> {
+        let missing = self.load_missing_vec_chunks()?;
+        let rebuilt_blobs = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let texts: Vec<String> = missing
+                .iter()
+                .map(|m| format!("{}\n{}", m.structural_path, m.content))
+                .collect();
+            embed_texts_with_service(embedder, self.embedder_dim, &texts).await?
+        };
+        self.commit_repair_kb_index(&missing, &rebuilt_blobs)
+    }
+
+    pub(crate) fn load_missing_vec_chunks(&self) -> Result<Vec<MissingVecChunk>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, workspace_id, structural_path, content
+            FROM document_chunks
+            WHERE id NOT IN (SELECT chunk_id FROM chunks_vec)
+            ORDER BY id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MissingVecChunk {
+                chunk_id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                structural_path: r.get(2)?,
+                content: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn commit_repair_kb_index(
+        &self,
+        missing: &[MissingVecChunk],
+        rebuilt_blobs: &[Vec<u8>],
+    ) -> Result<KbRepairReport> {
+        if missing.len() != rebuilt_blobs.len() {
+            return Err(KnowledgeError::Embedding(format!(
+                "repair embedding count mismatch: expected {}, got {}",
+                missing.len(),
+                rebuilt_blobs.len()
+            )));
+        }
+
         let now = Utc::now().to_rfc3339();
         let report = {
             let mut conn = self.lock_conn()?;
@@ -1074,6 +1477,31 @@ impl KnowledgeStore {
                 "DELETE FROM chunks_vec WHERE chunk_id NOT IN (SELECT id FROM document_chunks)",
                 [],
             )?;
+
+            let mut missing_vecs_rebuilt = 0usize;
+            if !missing.is_empty() {
+                let mut check_stmt = tx.prepare(
+                    r#"
+                    SELECT 1
+                    FROM document_chunks c
+                    WHERE c.id = ?1
+                      AND NOT EXISTS (SELECT 1 FROM chunks_vec v WHERE v.chunk_id = c.id)
+                    "#,
+                )?;
+                let mut ins_stmt = tx.prepare(
+                    "INSERT INTO chunks_vec (chunk_id, workspace_id, embedding) VALUES (?1, ?2, ?3)",
+                )?;
+                for (item, blob) in missing.iter().zip(rebuilt_blobs.iter()) {
+                    let still_missing: Option<i64> = check_stmt
+                        .query_row(params![item.chunk_id], |r| r.get(0))
+                        .optional()?;
+                    if still_missing.is_some() {
+                        ins_stmt.execute(params![item.chunk_id, &item.workspace_id, blob])?;
+                        missing_vecs_rebuilt += 1;
+                    }
+                }
+            }
+
             tx.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')", [])?;
             let doc_counts_reconciled = tx.execute(
                 r#"
@@ -1087,6 +1515,7 @@ impl KnowledgeStore {
             tx.commit()?;
             KbRepairReport {
                 orphan_vecs_removed,
+                missing_vecs_rebuilt,
                 fts_rebuilt: true,
                 doc_counts_reconciled,
             }
@@ -1094,4 +1523,45 @@ impl KnowledgeStore {
         self.bump_mutation_epoch();
         Ok(report)
     }
+}
+
+pub(crate) struct PreparedManualKnowledge {
+    pub workspace_id: String,
+    pub title: String,
+    pub content: String,
+    pub tag: String,
+    pub source_type: &'static str,
+    pub ext: &'static str,
+    pub app_source: &'static str,
+    pub chunks: Vec<StructuredChunk>,
+    pub embed_texts: Vec<String>,
+}
+
+pub(crate) struct PreparedDocumentUpdate {
+    pub doc_id: String,
+    pub workspace_id: String,
+    pub new_title: String,
+    pub new_tag: String,
+    pub trimmed_content: String,
+    pub chunks: Vec<StructuredChunk>,
+    pub resolved_blobs: Vec<Option<Vec<u8>>>,
+    pub to_embed_indices: Vec<usize>,
+    pub to_embed_texts: Vec<String>,
+}
+
+pub(crate) struct PreparedChunkUpdate {
+    pub chunk_id: i64,
+    pub doc_id: String,
+    pub workspace_id: String,
+    pub new_path: String,
+    pub new_heading: String,
+    pub trimmed_content: String,
+    pub embed_text: String,
+}
+
+pub(crate) struct MissingVecChunk {
+    pub chunk_id: i64,
+    pub workspace_id: String,
+    pub structural_path: String,
+    pub content: String,
 }

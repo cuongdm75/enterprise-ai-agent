@@ -103,6 +103,10 @@ pub struct SandboxConfig {
     pub env_allowlist: Vec<String>,
     #[serde(default = "default_true")]
     pub enable_windows_job_object: bool,
+    /// When `true`, failure to attach an OS-level process sandbox (such as a Windows
+    /// Job Object) returns an error instead of continuing unsandboxed.
+    #[serde(default)]
+    pub strict_sandbox: bool,
     #[serde(default)]
     pub max_memory_bytes: Option<u64>,
     #[serde(default)]
@@ -123,10 +127,44 @@ impl Default for SandboxConfig {
             scrub_env: true,
             env_allowlist: default_env_allowlist(),
             enable_windows_job_object: true,
+            strict_sandbox: false,
             max_memory_bytes: None,
             max_active_processes: None,
         }
     }
+}
+
+/// Validates and normalizes a host path for Docker `--mount type=bind,source=...,target=/workspace`.
+///
+/// Strips Windows verbatim prefixes (`\\?\`) and rejects empty paths, NUL bytes, newlines,
+/// and commas (which would inject extra CSV options into Docker `--mount`).
+pub fn validate_docker_mount_path(ws: &std::path::Path) -> std::result::Result<String, String> {
+    if ws.as_os_str().is_empty() {
+        return Err("Docker workspace mount path is empty".to_string());
+    }
+    if ws.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("Docker workspace mount path contains NUL byte".to_string());
+    }
+    let cleaned = crate::path_jail::strip_windows_verbatim_prefix(ws);
+    if crate::path_jail::is_windows_drive_relative_path(&cleaned) {
+        return Err(format!(
+            "Docker workspace mount path cannot be Windows drive-relative: {}",
+            ws.display()
+        ));
+    }
+    let text = cleaned.to_string_lossy().into_owned();
+    if text.trim().is_empty() {
+        return Err("Docker workspace mount path is blank".to_string());
+    }
+    if text.contains('\n') || text.contains('\r') {
+        return Err("Docker workspace mount path contains newline control characters".to_string());
+    }
+    if text.contains(',') {
+        return Err(format!(
+            "Docker workspace mount path contains comma `,` which is unsafe for `--mount` CSV syntax: {text}"
+        ));
+    }
+    Ok(text)
 }
 
 /// Returns `true` if `key` matches a secret/credential environment variable pattern.
@@ -240,15 +278,21 @@ mod win_job {
         raw_process_handle: *mut c_void,
         max_memory_bytes: Option<u64>,
         max_active_processes: Option<u32>,
-    ) -> Option<WindowsJobGuard> {
+    ) -> std::io::Result<WindowsJobGuard> {
         if raw_process_handle.is_null() {
-            return None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "child process handle is null",
+            ));
         }
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
-                tracing::warn!("CreateJobObjectW returned null; continuing without Windows Job Object");
-                return None;
+                let err = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("CreateJobObjectW returned null: {err}"),
+                ));
             }
 
             let mut info = JobObjectExtendedLimitInformation::default();
@@ -275,19 +319,25 @@ mod win_job {
                 std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
             );
             if ok_set == 0 {
-                tracing::warn!("SetInformationJobObject failed; continuing without Windows Job Object");
+                let err = std::io::Error::last_os_error();
                 let _ = CloseHandle(job);
-                return None;
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("SetInformationJobObject failed: {err}"),
+                ));
             }
 
             let ok_assign = AssignProcessToJobObject(job, raw_process_handle);
             if ok_assign == 0 {
-                tracing::warn!("AssignProcessToJobObject failed; continuing without Windows Job Object");
+                let err = std::io::Error::last_os_error();
                 let _ = CloseHandle(job);
-                return None;
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!("AssignProcessToJobObject failed: {err}"),
+                ));
             }
 
-            Some(WindowsJobGuard { handle: job })
+            Ok(WindowsJobGuard { handle: job })
         }
     }
 }
@@ -420,10 +470,21 @@ impl SandboxRunner {
                     args.push(format!("{c}"));
                 }
                 if let Some(ws) = workspace_mount {
-                    args.push("-v".to_string());
-                    args.push(format!("{}:/workspace:rw", ws.display()));
-                    args.push("-w".to_string());
-                    args.push("/workspace".to_string());
+                    match validate_docker_mount_path(ws) {
+                        Ok(clean_ws) => {
+                            args.push("--mount".to_string());
+                            args.push(format!("type=bind,source={clean_ws},target=/workspace"));
+                            args.push("-w".to_string());
+                            args.push("/workspace".to_string());
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                path = %ws.display(),
+                                reason = %reason,
+                                "skipping invalid Docker workspace mount path"
+                            );
+                        }
+                    }
                 }
                 // Forward only explicit cfg.env entries into the container so host OS vars don't break Linux images.
                 for (k, v) in &cfg.env {
@@ -463,27 +524,74 @@ impl SandboxRunner {
         cmd
     }
 
-    pub fn attach_child_process(&self, child: &Child) -> Option<ProcessSandboxGuard> {
+    #[cfg(any(windows, test))]
+    fn handle_attach_result(
+        &self,
+        res: std::io::Result<ProcessSandboxGuard>,
+    ) -> std::io::Result<Option<ProcessSandboxGuard>> {
+        match res {
+            Ok(guard) => Ok(Some(guard)),
+            Err(err) if self.config.strict_sandbox => {
+                tracing::error!(
+                    error = %err,
+                    "strict_sandbox is enabled and OS process sandbox attachment failed"
+                );
+                Err(err)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "OS process sandbox attachment failed; continuing without Job Object (strict_sandbox=false)"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Attaches OS-level process sandboxing (Windows Job Object) to `child`.
+    ///
+    /// When `SandboxConfig::strict_sandbox` is `true`, failures return `Err` so the caller
+    /// can terminate the child process instead of running unsandboxed.
+    pub fn try_attach_child_process(
+        &self,
+        child: &Child,
+    ) -> std::io::Result<Option<ProcessSandboxGuard>> {
         #[cfg(windows)]
         {
             if !self.config.enable_windows_job_object {
-                return None;
+                if self.config.strict_sandbox {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "strict_sandbox requires enable_windows_job_object=true on Windows",
+                    ));
+                }
+                return Ok(None);
             }
-            let raw = child.raw_handle()?;
-            let job = win_job::attach_job_object(
-                raw,
-                self.config.max_memory_bytes,
-                self.config.max_active_processes,
-            )?;
-            Some(ProcessSandboxGuard {
-                _windows_job: Some(job),
-            })
+            let res = match child.raw_handle() {
+                Some(raw) => win_job::attach_job_object(
+                    raw,
+                    self.config.max_memory_bytes,
+                    self.config.max_active_processes,
+                )
+                .map(|job| ProcessSandboxGuard {
+                    _windows_job: Some(job),
+                }),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "child process has no raw Windows handle",
+                )),
+            };
+            self.handle_attach_result(res)
         }
         #[cfg(not(windows))]
         {
             let _ = child;
-            None
+            Ok(None)
         }
+    }
+
+    pub fn attach_child_process(&self, child: &Child) -> Option<ProcessSandboxGuard> {
+        self.try_attach_child_process(child).ok().flatten()
     }
 }
 
@@ -654,11 +762,95 @@ mod tests {
         assert!(docker.args.contains(&"--read-only".to_string()));
         assert!(docker.args.windows(2).any(|w| w == ["--memory", "512m"]));
         assert!(docker.args.windows(2).any(|w| w == ["--cpus", "1.5"]));
+        assert!(docker.args.windows(2).any(|w| {
+            w == ["--mount", "type=bind,source=/host/ws,target=/workspace"]
+        }));
         assert!(docker.args.windows(2).any(|w| w == ["-e", "MOCK_APP=word"]));
         assert!(docker.args.ends_with(&[
             "ghcr.io/example/mcp:latest".to_string(),
             "srv".to_string(),
             "--stdio".to_string()
         ]));
+    }
+
+    #[test]
+    fn docker_mount_validation_uses_mount_syntax_and_rejects_unsafe_paths() {
+        // Windows drive path with colon and verbatim prefix are normalized cleanly for `--mount`.
+        assert_eq!(
+            validate_docker_mount_path(std::path::Path::new(r"\\?\C:\Users\demo\ws")).unwrap(),
+            r"C:\Users\demo\ws"
+        );
+        // Unix path containing a colon works safely with `--mount` (would break `-v`).
+        assert_eq!(
+            validate_docker_mount_path(std::path::Path::new("/tmp/proj:v1/ws")).unwrap(),
+            "/tmp/proj:v1/ws"
+        );
+
+        // Reject empty, NUL, newline, comma (CSV option injection), and drive-relative paths.
+        for bad in [
+            "",
+            "   ",
+            "/tmp/ws,readonly=false",
+            "/tmp/ws\n--privileged",
+            "/tmp/bad\0ws",
+            "C:relative_ws",
+        ] {
+            assert!(
+                validate_docker_mount_path(std::path::Path::new(bad)).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // Malformed mount path is omitted rather than injected into Docker CLI args.
+        let cfg = McpServerConfig::stdio("srv", vec![]);
+        let runner = SandboxRunner::new(SandboxConfig {
+            mode: SandboxMode::Docker {
+                image: "alpine:3".to_string(),
+                workspace_mount: Some(PathBuf::from("/tmp/evil,readonly=false")),
+                network_none: true,
+                read_only_rootfs: true,
+                memory_mb: None,
+                cpus: None,
+            },
+            ..Default::default()
+        });
+        let prepared = runner.prepare_command_with_env(&cfg, &BTreeMap::new());
+        assert!(!prepared.args.contains(&"--mount".to_string()));
+        assert!(!prepared.args.contains(&"-v".to_string()));
+    }
+
+    #[test]
+    fn strict_sandbox_flag_defaults_false_and_enforces_attach_errors() {
+        let default_cfg = SandboxConfig::default();
+        assert!(!default_cfg.strict_sandbox);
+        assert!(default_cfg.enable_windows_job_object);
+
+        let permissive = SandboxRunner::new(default_cfg);
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "job attach failed");
+        let permissive_res = permissive
+            .handle_attach_result(Err(err))
+            .expect("permissive mode must not error");
+        assert!(permissive_res.is_none());
+
+        let strict = SandboxRunner::new(SandboxConfig {
+            strict_sandbox: true,
+            ..Default::default()
+        });
+        let strict_err = strict
+            .handle_attach_result(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "job attach failed",
+            )))
+            .err()
+            .expect("strict_sandbox must propagate attach error");
+        assert_eq!(strict_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        #[cfg(windows)]
+        {
+            let null_err = win_job::attach_job_object(std::ptr::null_mut(), None, None)
+                .err()
+                .expect("null handle must fail");
+            assert_eq!(null_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 }

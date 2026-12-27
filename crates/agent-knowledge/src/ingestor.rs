@@ -32,9 +32,9 @@ use crate::chunker::{
     parse_pdf_formfeed_text, parse_pdf_script_report,
 };
 use crate::{
-    KnowledgeError, KnowledgeStore, NewIndexingQueueItem, Result, blake3_file_hex,
-    encode_vec_slice, file_stamp, fold_vi_ascii, normalize_vec_nonzero,
-    read_knowledge_file_bounded,
+    ChunkRecord, DocumentRecord, KbRepairReport, KnowledgeError, KnowledgeStore,
+    ManualKnowledgeInput, NewIndexingQueueItem, Result, blake3_file_hex, encode_vec_slice,
+    file_stamp, fold_vi_ascii, normalize_vec_nonzero, read_knowledge_file_bounded,
 };
 
 /// Resolves active Craft CLI binaries (e.g. `"pdf"`, `"word"`, `"grid"`, `"deck"`).
@@ -307,6 +307,163 @@ impl CraftDocumentIngestor {
 
     pub fn embedder(&self) -> &Arc<EmbeddingService> {
         &self.embedder
+    }
+
+    /// Embeds `texts` using this ingestor's active embedder (`onnx-fastembed` `MultilingualE5Small`
+    /// with `"passage: "` prefix when compiled & initialized, otherwise [`EmbeddingService`]),
+    /// returning L2-normalized little-endian `f32` blobs matching `self.store.embedder_dim()`.
+    pub async fn embed_texts(&self, texts: &[String]) -> Result<Vec<Vec<u8>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_dim = self.store.embedder_dim();
+        let batch_size = self.embedding_batch_size.max(1);
+        let mut blobs = Vec::with_capacity(texts.len());
+        let mut offset = 0usize;
+        while offset < texts.len() {
+            let end = (offset + batch_size).min(texts.len());
+            let slice = texts[offset..end].to_vec();
+
+            #[cfg(feature = "onnx-fastembed")]
+            let onnx_res: Option<Vec<Vec<f32>>> = if let Some(ref model_arc) = self.onnx_embedder {
+                let model_clone = Arc::clone(model_arc);
+                let e5_inputs: Vec<String> =
+                    slice.iter().map(|t| format!("passage: {t}")).collect();
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let guard = model_clone
+                        .lock()
+                        .map_err(|_| KnowledgeError::LockPoisoned)?;
+                    guard
+                        .embed(e5_inputs, None)
+                        .map_err(|e| KnowledgeError::Embedding(e.to_string()))
+                })
+                .await;
+                match join_res {
+                    Ok(Ok(vecs)) if vecs.len() == (end - offset) => Some(vecs),
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "onnx-fastembed batch failed; falling back to EmbeddingService");
+                        None
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            #[cfg(feature = "onnx-fastembed")]
+            let batch_vecs = if let Some(vecs) = onnx_res {
+                vecs
+            } else {
+                let resp = self
+                    .embedder
+                    .embed_batch(EmbeddingRequest {
+                        model: self.embedder.default_model().to_string(),
+                        inputs: slice,
+                        dimensions: Some(target_dim),
+                    })
+                    .await
+                    .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
+                resp.embeddings
+            };
+
+            #[cfg(not(feature = "onnx-fastembed"))]
+            let batch_vecs = {
+                let resp = self
+                    .embedder
+                    .embed_batch(EmbeddingRequest {
+                        model: self.embedder.default_model().to_string(),
+                        inputs: slice,
+                        dimensions: Some(target_dim),
+                    })
+                    .await
+                    .map_err(|e| KnowledgeError::Embedding(e.to_string()))?;
+                resp.embeddings
+            };
+
+            if batch_vecs.len() != (end - offset) {
+                return Err(KnowledgeError::Embedding(format!(
+                    "embedding batch count mismatch: expected {}, got {}",
+                    end - offset,
+                    batch_vecs.len()
+                )));
+            }
+
+            for mut vec in batch_vecs {
+                normalize_vec_nonzero(&mut vec, target_dim);
+                blobs.push(encode_vec_slice(&vec));
+            }
+            offset = end;
+        }
+        Ok(blobs)
+    }
+
+    /// Adds a manual knowledge entry using this ingestor's active embedder
+    /// (`onnx-fastembed` or [`EmbeddingService`]).
+    pub async fn add_manual_knowledge(
+        &self,
+        input: &ManualKnowledgeInput,
+    ) -> Result<DocumentRecord> {
+        let prepared = self.store.prepare_manual_knowledge(input)?;
+        let blobs = self.embed_texts(&prepared.embed_texts).await?;
+        self.store.commit_manual_knowledge(prepared, blobs)
+    }
+
+    /// Updates a document's content using this ingestor's active embedder for changed chunks.
+    pub async fn update_document_content(
+        &self,
+        doc_id: &str,
+        content: &str,
+        title: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Option<DocumentRecord>> {
+        let Some(prepared) = self
+            .store
+            .prepare_update_document_content(doc_id, content, title, tag)?
+        else {
+            return Ok(None);
+        };
+        let new_blobs = self.embed_texts(&prepared.to_embed_texts).await?;
+        self.store
+            .commit_update_document_content(prepared, new_blobs)
+    }
+
+    /// Updates a single chunk's heading and content using this ingestor's active embedder.
+    pub async fn update_chunk_content(
+        &self,
+        chunk_id: i64,
+        heading: Option<&str>,
+        content: &str,
+    ) -> Result<Option<ChunkRecord>> {
+        let Some(prepared) = self
+            .store
+            .prepare_update_chunk_content(chunk_id, heading, content)?
+        else {
+            return Ok(None);
+        };
+        let blobs = self
+            .embed_texts(std::slice::from_ref(&prepared.embed_text))
+            .await?;
+        let blob = blobs
+            .into_iter()
+            .next()
+            .ok_or_else(|| KnowledgeError::Embedding("empty chunk embedding result".to_string()))?;
+        self.store.commit_update_chunk_content(prepared, blob)
+    }
+
+    /// Repairs the KB index, rebuilding any missing `chunks_vec` rows using this ingestor's
+    /// active embedder (`onnx-fastembed` or [`EmbeddingService`]).
+    pub async fn repair_kb_index(&self) -> Result<KbRepairReport> {
+        let missing = self.store.load_missing_vec_chunks()?;
+        let rebuilt_blobs = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let texts: Vec<String> = missing
+                .iter()
+                .map(|m| format!("{}\n{}", m.structural_path, m.content))
+                .collect();
+            self.embed_texts(&texts).await?
+        };
+        self.store.commit_repair_kb_index(&missing, &rebuilt_blobs)
     }
 
     /// Ingests a single file into `workspace_id` (skipping unchanged `blake3_hash` files).

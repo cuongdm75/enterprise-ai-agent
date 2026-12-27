@@ -15,11 +15,12 @@ pub use file_handoff::{
     canonicalize_handoff_path,
 };
 pub use path_jail::{
-    PathJail, PathJailError, canonicalize_safe, strip_windows_verbatim_prefix,
+    PathJail, PathJailError, canonicalize_safe, is_windows_drive_relative_path,
+    strip_windows_verbatim_prefix,
 };
 pub use sandbox::{
     PreparedCommand, ProcessSandboxGuard, SandboxConfig, SandboxMode, SandboxRunner,
-    default_env_allowlist, is_sensitive_env_key,
+    default_env_allowlist, is_sensitive_env_key, validate_docker_mount_path,
 };
 pub use schema_pinning::{
     McpSchemaPinStore, PinCheckReport, PinEnforcementMode, SCHEMA_PINS_SIDECAR_FILENAME,
@@ -48,8 +49,79 @@ pub const DEFAULT_MAX_ACTIVE_TOOLS: usize = 128;
 pub const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum MCP initialization timeout for servers with slow cold start (e.g. EffectCraft).
+pub const EFFECT_MIN_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CRASH_RESTARTS: usize = 2;
 const MCP_CONCURRENT_PROBES: usize = 6;
+
+/// Returns `true` when `server_name` / `cfg` is known to drop lock/scratch files in its
+/// working directory (e.g. `zalo`/`ctdozlite` -> `ctdozlite.lock`, `mail` -> `.lock`)
+/// and therefore must be spawned with an isolated scratch `current_dir`.
+pub fn requires_isolated_cwd(server_name: &str, cfg: &McpServerConfig) -> bool {
+    let name_lower = server_name.trim().to_ascii_lowercase();
+    if matches!(name_lower.as_str(), "zalo" | "mail") {
+        return true;
+    }
+    let cmd_stem = std::path::Path::new(&cfg.command)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    cmd_stem.contains("ctdozlite")
+        || cmd_stem == "zalo"
+        || cmd_stem == "zalo-cli"
+        || cmd_stem == "mailcraft"
+        || cmd_stem.starts_with("mailcraft-")
+}
+
+/// Returns an isolated per-server scratch working directory under `std::env::temp_dir()`.
+pub fn isolated_server_cwd(server_name: &str) -> std::path::PathBuf {
+    let sanitized: String = server_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir_name = if sanitized.is_empty() {
+        "server".to_string()
+    } else {
+        sanitized
+    };
+    std::env::temp_dir()
+        .join("enterprise-ai-agent-mcp-cwd")
+        .join(dir_name)
+}
+
+/// Resolves the isolated `current_dir` to assign before spawning `server_name`, if required.
+pub fn resolve_spawn_cwd(server_name: &str, cfg: &McpServerConfig) -> Option<std::path::PathBuf> {
+    if requires_isolated_cwd(server_name, cfg) {
+        Some(isolated_server_cwd(server_name))
+    } else {
+        None
+    }
+}
+
+/// Returns the effective MCP initialization timeout for `server_name`.
+/// Raises the timeout floor to at least [`EFFECT_MIN_INIT_TIMEOUT`] (15s) for `effect`.
+pub fn effective_init_timeout(server_name: &str, requested: Duration) -> Duration {
+    let lower = server_name.trim().to_ascii_lowercase();
+    if lower == "effect" || lower.starts_with("effectcraft") {
+        requested.max(EFFECT_MIN_INIT_TIMEOUT)
+    } else {
+        requested
+    }
+}
+
+/// Returns `false` for servers whose binaries hang or exit non-zero on `--help` probing
+/// (`note`, `zalo`), so callers must never probe them with `--help`.
+pub fn allows_help_probe(server_name: &str) -> bool {
+    let lower = server_name.trim().to_ascii_lowercase();
+    !matches!(lower.as_str(), "note" | "zalo")
+}
 
 fn is_non_transient_spawn_error(err: &McpError) -> bool {
     match err {
@@ -443,13 +515,37 @@ impl StdioMcpClient {
         init_timeout: Duration,
         sandbox: &SandboxRunner,
     ) -> Result<Self> {
+        let effective_timeout = effective_init_timeout(server_name, init_timeout);
         let mut cmd = sandbox.to_tokio_command(cfg);
+        if let Some(cwd) = resolve_spawn_cwd(server_name, cfg) {
+            if let Err(err) = std::fs::create_dir_all(&cwd) {
+                tracing::warn!(
+                    server = %server_name,
+                    cwd = %cwd.display(),
+                    error = %err,
+                    "failed creating isolated MCP working directory; falling back to temp_dir"
+                );
+                cmd.current_dir(std::env::temp_dir());
+            } else {
+                cmd.current_dir(&cwd);
+            }
+        }
 
         let mut child = cmd.spawn().map_err(|source| McpError::Spawn {
             server: server_name.to_string(),
             source,
         })?;
-        let sandbox_guard = sandbox.attach_child_process(&child);
+        let sandbox_guard = match sandbox.try_attach_child_process(&child) {
+            Ok(guard) => guard,
+            Err(source) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(McpError::Spawn {
+                    server: server_name.to_string(),
+                    source,
+                });
+            }
+        };
 
         let stdin = child
             .stdin
@@ -566,7 +662,7 @@ impl StdioMcpClient {
             _sandbox_guard: sandbox_guard,
         };
 
-        match tokio::time::timeout(init_timeout, client.initialize()).await {
+        match tokio::time::timeout(effective_timeout, client.initialize()).await {
             Ok(Ok(instr)) => {
                 client.instructions = instr;
                 Ok(client)
@@ -577,7 +673,7 @@ impl StdioMcpClient {
             }
             Err(_) => {
                 let _ = client.shutdown().await;
-                Err(McpError::Timeout(init_timeout))
+                Err(McpError::Timeout(effective_timeout))
             }
         }
     }
@@ -1312,10 +1408,12 @@ impl McpSupervisor {
 
         match cfg.transport {
             McpTransportKind::Stdio => {
-                let timeout = cfg
-                    .call_timeout_secs
-                    .map(Duration::from_secs)
-                    .unwrap_or(self.call_timeout);
+                let timeout = effective_init_timeout(
+                    server,
+                    cfg.call_timeout_secs
+                        .map(Duration::from_secs)
+                        .unwrap_or(self.call_timeout),
+                );
                 Ok(Arc::new(
                     StdioMcpClient::spawn_with_sandbox(
                         server,
@@ -1451,6 +1549,7 @@ impl McpSupervisor {
             }
         };
 
+        let timeout = effective_init_timeout(server, timeout);
         let deadline = Instant::now() + timeout;
         let res = async {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1522,6 +1621,7 @@ impl McpSupervisor {
             }
         };
 
+        let timeout = effective_init_timeout(server, timeout);
         let deadline = Instant::now() + timeout;
         let warm_res = async {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3876,5 +3976,67 @@ mod tests {
             events.lock().await.as_slice(),
             &["mcp_enter", "mcp_exit", "cli_enter", "cli_exit"]
         );
+    }
+
+    #[test]
+    fn bfu23_isolated_cwd_enforced_for_zalo_and_mail_only() {
+        let zalo_cfg = McpServerConfig::stdio("zalo-cli.exe", vec!["mcp".to_string()]);
+        let ctdoz_cfg = McpServerConfig::stdio(
+            r"C:\Apps\zalo\ctdozlite-0.2.0-portable-windows-x86_64.exe",
+            vec!["mcp".to_string()],
+        );
+        let mail_cfg = McpServerConfig::stdio("mailcraft.exe", vec!["mcp".to_string()]);
+        let word_cfg = McpServerConfig::stdio("wordcraft.exe", vec!["mcp".to_string()]);
+
+        assert!(requires_isolated_cwd("zalo", &word_cfg));
+        assert!(requires_isolated_cwd("Zalo", &zalo_cfg));
+        assert!(requires_isolated_cwd("mail", &word_cfg));
+        assert!(requires_isolated_cwd("custom", &ctdoz_cfg));
+        assert!(requires_isolated_cwd("custom", &mail_cfg));
+        assert!(!requires_isolated_cwd("word", &word_cfg));
+
+        let zalo_cwd = resolve_spawn_cwd("zalo", &zalo_cfg).expect("zalo must get isolated cwd");
+        assert!(zalo_cwd.starts_with(std::env::temp_dir()));
+        assert!(zalo_cwd.ends_with("zalo"));
+
+        let mail_cwd = resolve_spawn_cwd("mail", &mail_cfg).expect("mail must get isolated cwd");
+        assert!(mail_cwd.starts_with(std::env::temp_dir()));
+        assert!(mail_cwd.ends_with("mail"));
+        assert_ne!(zalo_cwd, mail_cwd);
+
+        assert!(resolve_spawn_cwd("word", &word_cfg).is_none());
+    }
+
+    #[test]
+    fn bfu23_effect_init_timeout_floor_and_help_probe_policy() {
+        assert_eq!(
+            effective_init_timeout("effect", Duration::from_secs(5)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            effective_init_timeout("Effect", Duration::from_secs(10)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            effective_init_timeout("effectcraft", Duration::from_secs(2)),
+            Duration::from_secs(15)
+        );
+        // Requests above the 15s floor are preserved.
+        assert_eq!(
+            effective_init_timeout("effect", Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+        // Other servers keep their requested timeout unchanged.
+        assert_eq!(
+            effective_init_timeout("word", Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+
+        assert!(!allows_help_probe("note"));
+        assert!(!allows_help_probe("Note"));
+        assert!(!allows_help_probe("zalo"));
+        assert!(!allows_help_probe("ZALO"));
+        assert!(allows_help_probe("word"));
+        assert!(allows_help_probe("effect"));
     }
 }

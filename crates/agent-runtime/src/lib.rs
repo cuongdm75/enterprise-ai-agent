@@ -104,12 +104,13 @@ pub use app_discovery::{
     APP_INDEX_EVENT_CHANNEL_CAPACITY, AppDiscoveryConfig, AppDiscoveryWatcher,
     AppDiscoveryWatcherHandle, AppIndexUpdatedEvent, CraftAppDescriptor, DiscoveryScanReport,
     KNOWN_CRAFT_CLI_APPS, app_descriptor_from_binary_path, compute_binary_version_hash,
-    craft_app_descriptor, invalidate_routing_cache_for_apps,
+    craft_app_descriptor, discover_highest_semver_cli, invalidate_routing_cache_for_apps,
 };
 pub use cli_executor::{
     ActionableCliError, CliExecutionRequest, CliExecutionResult, CliExecutor, CliPayloadStrategy,
     CliPoolKind, DEFAULT_CLI_EXEC_TIMEOUT, DEFAULT_CPU_POOL_PERMITS, DEFAULT_IO_POOL_PERMITS,
     FileDeltaEntry, PostExecDiffSummary, default_pool_for_app, parse_actionable_stderr,
+    requires_isolated_cwd, resolve_spawn_working_dir,
 };
 pub use hierarchical_router::{
     HierarchicalRouter, RoutingDecision, RoutingTier, TaskComplexity, estimated_cli_tokens_saved,

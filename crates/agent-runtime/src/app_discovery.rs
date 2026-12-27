@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
+
+pub use agent_harness::cli_discovery::{discover_highest_semver_cli, program_files_roots};
 
 use agent_storage::{InstalledApp, InstalledAppStatus, Storage};
 use agent_types::DataPaths;
@@ -593,9 +595,11 @@ pub fn default_system_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(windows)]
     {
-        dirs.push(PathBuf::from(r"C:\Program Files\ArtCraft"));
-        dirs.push(PathBuf::from(r"C:\Program Files\MailCraft"));
-        dirs.push(PathBuf::from(r"C:\Program Files\Craft Anything"));
+        for pf in program_files_roots() {
+            dirs.push(pf.join("ArtCraft"));
+            dirs.push(pf.join("MailCraft"));
+            dirs.push(pf.join("Craft Anything"));
+        }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(
                 PathBuf::from(local_app_data)
@@ -686,27 +690,7 @@ fn scan_apps_dir(
 }
 
 fn find_best_binary_in_app_dir(app_root: &Path, binary_stem: &str) -> Option<PathBuf> {
-    if let Some(direct) = matching_binary_in_dir(app_root, binary_stem) {
-        return Some(direct);
-    }
-    let entries = fs::read_dir(app_root).ok()?;
-    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if let Some(bin) = matching_binary_in_dir(&path, binary_stem) {
-            let mtime = fs::metadata(&bin)
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            let dir_name = entry.file_name().to_string_lossy().to_string();
-            candidates.push((mtime, dir_name, bin));
-        }
-    }
-    // Prefer newest mtime, breaking ties by version directory name descending.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    candidates.into_iter().next().map(|(_, _, p)| p)
+    discover_highest_semver_cli(app_root, binary_stem)
 }
 
 fn scan_dir_shallow(
@@ -731,6 +715,13 @@ fn scan_dir_shallow(
                     .or_insert((desc, path));
             }
         } else if max_depth > 0 && path.is_dir() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
             scan_dir_shallow(&path, max_depth - 1, found);
         }
     }
@@ -1006,5 +997,53 @@ mod tests {
             storage.get_installed_app("zalo").unwrap().unwrap().status,
             InstalledAppStatus::Active
         );
+    }
+
+    #[test]
+    fn discover_binaries_selects_highest_semver_and_skips_staging_dirs() {
+        let (_dir, paths, storage) = test_paths_and_storage();
+        let word_root = paths.apps_dir.join("word");
+        let v0_10 = word_root.join("0.10.0");
+        let v0_9 = word_root.join("0.9.0");
+        let staging = word_root.join(".staging-99.0.0");
+        fs::create_dir_all(&v0_10).expect("mkdir 0.10.0");
+        fs::create_dir_all(&v0_9).expect("mkdir 0.9.0");
+        fs::create_dir_all(&staging).expect("mkdir .staging-99.0.0");
+
+        let bin_0_10 = v0_10.join("wordcraft-cli.exe");
+        let bin_0_9 = v0_9.join("wordcraft-cli.exe");
+        let bin_staging = staging.join("wordcraft-cli.exe");
+
+        // Write 0.10.0 first, then 0.9.0, then .staging-99.0.0 so both 0.9.0 and .staging
+        // have equal-or-newer mtimes than 0.10.0.
+        fs::write(&bin_0_10, b"v0.10.0").expect("write 0.10.0");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&bin_0_9, b"v0.9.0").expect("write 0.9.0");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&bin_staging, b"staging-99").expect("write staging");
+
+        let watcher = AppDiscoveryWatcher::with_config(
+            paths.clone(),
+            storage,
+            isolated_config(),
+        );
+        let discovered = watcher.discover_binaries();
+        let (_, chosen) = discovered.get("word").expect("word discovered");
+        assert_eq!(chosen, &bin_0_10);
+    }
+
+    #[test]
+    fn scan_dir_shallow_skips_dot_prefixed_staging_dirs() {
+        let (_dir, paths, storage) = test_paths_and_storage();
+        let extra = paths.apps_dir.parent().unwrap().join("extra_bins");
+        let staging = extra.join(".staging-cad");
+        fs::create_dir_all(&staging).expect("mkdir staging");
+        fs::write(staging.join("cadcraft-cli.exe"), b"staging-cad").expect("write");
+
+        let mut cfg = isolated_config();
+        cfg.extra_search_dirs.push(extra);
+        let watcher = AppDiscoveryWatcher::with_config(paths, storage, cfg);
+        let discovered = watcher.discover_binaries();
+        assert!(!discovered.contains_key("cad"));
     }
 }

@@ -21,9 +21,9 @@ pub use crud::{
 };
 pub use hybrid_search::{
     BudgetedHybridContext, DEFAULT_CANDIDATE_MULTIPLIER, DEFAULT_MIN_RRF_SCORE,
-    DEFAULT_MIN_VEC_SIM_FALLBACK, DEFAULT_MIN_VEC_SIM_SEMANTIC, DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K,
-    HybridCitationHit, HybridSearchEngine, HybridSearchOptions, MAX_CACHED_WORKSPACES,
-    build_hybrid_fts_query,
+    DEFAULT_MIN_VEC_SIM_FALLBACK, DEFAULT_MIN_VEC_SIM_FALLBACK_NO_FTS,
+    DEFAULT_MIN_VEC_SIM_SEMANTIC, DEFAULT_MMR_LAMBDA, DEFAULT_RRF_K, HybridCitationHit,
+    HybridSearchEngine, HybridSearchOptions, MAX_CACHED_WORKSPACES, build_hybrid_fts_query,
 };
 pub use ingestor::{
     ActiveCliLookup, CraftDocumentIngestor, DocumentSourceKind, DrainReport, IngestOutcome,

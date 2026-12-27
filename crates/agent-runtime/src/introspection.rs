@@ -380,6 +380,12 @@ impl IntrospectionEngine {
     }
 }
 
+/// Returns `true` for apps whose CLI `--help` probe must be skipped (`note` exits 1,
+/// `zalo` hangs and drops `ctdozlite.lock` in cwd).
+pub(crate) fn should_skip_help_probe(app_name: &str) -> bool {
+    matches!(app_name.trim().to_ascii_lowercase().as_str(), "note" | "zalo")
+}
+
 /// Probes a Craft CLI binary according to the 11-app audit rules.
 async fn probe_cli_catalog(
     app_name: &str,
@@ -388,47 +394,51 @@ async fn probe_cli_catalog(
 ) -> Vec<IntrospectedCliCommand> {
     let mut commands = Vec::new();
     match app_name {
+        "zalo" => {
+            // Zalo Lite is MCP-only; CLI probes hang or drop `ctdozlite.lock` in cwd.
+            return commands;
+        }
         "pdf" => {
-            if let Some(out) = run_cli_probe(binary_path, &["tools"], false).await {
+            if let Some(out) = run_cli_probe(app_name, binary_path, &["tools"], false).await {
                 commands = parse_pdf_tools_json(app_name, &out, transport);
             }
         }
         "word" | "grid" | "fig" | "mail" | "photo" | "film" | "effect" | "craft-anything" => {
-            if let Some(out) = run_cli_probe(binary_path, &["commands", "--json"], false).await {
+            if let Some(out) =
+                run_cli_probe(app_name, binary_path, &["commands", "--json"], false).await
+            {
                 commands = parse_commands_json(app_name, &out, transport);
             }
         }
         "cad" => {
-            if let Some(out) = run_cli_probe(binary_path, &["commands"], false).await {
+            if let Some(out) = run_cli_probe(app_name, binary_path, &["commands"], false).await {
                 commands = parse_commands_json(app_name, &out, transport);
             }
         }
         "deck" => {
-            if let Some(out) = run_cli_probe(binary_path, &["commands"], false).await {
+            if let Some(out) = run_cli_probe(app_name, binary_path, &["commands"], false).await {
                 commands = parse_plain_text_commands(app_name, &out, transport);
             }
         }
         "note" => {
-            if let Some(out) = run_cli_probe(binary_path, &["commands"], true).await {
+            // NoteCraft `commands` is tolerated at exit 1; never probe `--help` (exits 1).
+            if let Some(out) = run_cli_probe(app_name, binary_path, &["commands"], true).await {
                 commands = parse_plain_text_commands(app_name, &out, transport);
-            }
-            if commands.is_empty()
-                && let Some(out) = run_cli_probe(binary_path, &["--help"], true).await
-            {
-                commands = parse_help_subcommands(app_name, &out, transport);
             }
         }
         _ => {
-            if let Some(out) = run_cli_probe(binary_path, &["commands", "--json"], false).await {
+            if let Some(out) =
+                run_cli_probe(app_name, binary_path, &["commands", "--json"], false).await
+            {
                 commands = parse_commands_json(app_name, &out, transport);
             }
         }
     }
 
-    // Fallback to `--help` subcommand extraction if primary catalog probe returned empty.
-    if commands.is_empty() {
-        let accept_exit_one = app_name == "note";
-        if let Some(help_out) = run_cli_probe(binary_path, &["--help"], accept_exit_one).await {
+    // Fallback to `--help` subcommand extraction if primary catalog probe returned empty,
+    // except for `note` and `zalo` which must never be probed with `--help`.
+    if commands.is_empty() && !should_skip_help_probe(app_name) {
+        if let Some(help_out) = run_cli_probe(app_name, binary_path, &["--help"], false).await {
             commands = parse_help_subcommands(app_name, &help_out, transport);
         }
     }
@@ -437,6 +447,7 @@ async fn probe_cli_catalog(
 }
 
 async fn run_cli_probe(
+    app_name: &str,
     binary_path: &Path,
     args: &[&str],
     accept_exit_one: bool,
@@ -447,6 +458,13 @@ async fn run_cli_probe(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if crate::cli_executor::requires_isolated_cwd(app_name) {
+        let isolated = std::env::temp_dir()
+            .join("eaa-cli-probe")
+            .join(app_name.trim().to_ascii_lowercase());
+        let _ = std::fs::create_dir_all(&isolated);
+        cmd.current_dir(&isolated);
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -859,5 +877,18 @@ mod tests {
         let reloaded =
             SemanticRoutingCache::load_bincode(&paths.routing_cache_path()).expect("reload cache");
         assert_eq!(reloaded.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn skips_help_probe_for_note_and_zalo() {
+        assert!(should_skip_help_probe("note"));
+        assert!(should_skip_help_probe("ZALO"));
+        assert!(!should_skip_help_probe("word"));
+        assert!(!should_skip_help_probe("deck"));
+
+        // Probing `zalo` must return empty immediately without spawning any binary.
+        let nonexistent = Path::new("nonexistent-zalo-binary");
+        let cmds = probe_cli_catalog("zalo", nonexistent, BatchTransport::None).await;
+        assert!(cmds.is_empty());
     }
 }

@@ -3503,6 +3503,11 @@ pub(crate) fn validate_craft_cli_binary(
     Ok(())
 }
 
+fn resolve_craft_cli_in_app_root(app_root: &Path, exe_stem: &str) -> Option<PathBuf> {
+    crate::cli_discovery::discover_highest_semver_cli(app_root, exe_stem)
+        .filter(|p| validate_craft_cli_binary(p, exe_stem).is_ok())
+}
+
 pub(crate) fn resolve_craft_cli_binary(
     env_var: &str,
     app_dir_name: &str,
@@ -3537,16 +3542,8 @@ pub(crate) fn resolve_craft_cli_binary(
             .join("data")
             .join("apps")
             .join(app_dir_name);
-        if let Ok(entries) = std::fs::read_dir(&app_root) {
-            let mut candidates: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join(&exe_name))
-                .filter(|p| p.is_file() && validate_craft_cli_binary(p, exe_stem).is_ok())
-                .collect();
-            candidates.sort();
-            if let Some(latest) = candidates.pop() {
-                return Ok(latest);
-            }
+        if let Some(latest) = resolve_craft_cli_in_app_root(&app_root, exe_stem) {
+            return Ok(latest);
         }
         let tools_fallback = PathBuf::from(&local_app)
             .join("EnterpriseAIAgent")
@@ -3559,14 +3556,17 @@ pub(crate) fn resolve_craft_cli_binary(
         }
     }
 
-    // 2. Check standard Windows Program Files ArtCraft install
+    // 2. Check standard Windows Program Files ArtCraft install (env-driven ProgramFiles / ProgramFiles(x86))
     #[cfg(windows)]
     {
-        let pf = PathBuf::from(r"C:\Program Files\ArtCraft")
-            .join(program_files_subdir)
-            .join(&exe_name);
-        if pf.is_file() && validate_craft_cli_binary(&pf, exe_stem).is_ok() {
-            return Ok(pf);
+        for pf_root in crate::cli_discovery::program_files_roots() {
+            let pf = pf_root
+                .join("ArtCraft")
+                .join(program_files_subdir)
+                .join(&exe_name);
+            if pf.is_file() && validate_craft_cli_binary(&pf, exe_stem).is_ok() {
+                return Ok(pf);
+            }
         }
     }
 
@@ -5324,5 +5324,26 @@ mod tests {
                 "expected drive-relative rejection, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn doc_tools_cli_discovery_selects_highest_semver_and_skips_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("pdf");
+        let exe_name = if cfg!(windows) {
+            "pdfcraft-cli.exe"
+        } else {
+            "pdfcraft-cli"
+        };
+
+        for ver in ["0.10.0", "0.9.0", ".staging-99.0.0"] {
+            let dir = app_root.join(ver);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(exe_name), format!("stub-{ver}")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let found = resolve_craft_cli_in_app_root(&app_root, "pdfcraft-cli").unwrap();
+        assert_eq!(found, app_root.join("0.10.0").join(exe_name));
     }
 }

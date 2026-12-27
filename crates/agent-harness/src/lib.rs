@@ -1,6 +1,8 @@
 pub mod app_guides;
 pub mod builtin;
 mod cad_qto;
+pub mod cli_discovery;
+pub use cli_discovery::discover_highest_semver_cli;
 pub mod context;
 pub use context::{
     EARLY_COMPACT_TRIGGER_RATIO_CAP, STATIC_DYNAMIC_BOUNDARY_MARKERS,

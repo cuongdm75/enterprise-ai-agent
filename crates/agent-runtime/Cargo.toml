@@ -19,6 +19,7 @@ blake3.workspace = true
 chrono.workspace = true
 craft-installer.workspace = true
 directories.workspace = true
+dunce.workspace = true
 flate2.workspace = true
 futures.workspace = true
 llm-gateway.workspace = true

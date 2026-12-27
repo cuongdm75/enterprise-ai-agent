@@ -383,8 +383,24 @@ impl CliExecutor {
         } else {
             cmd.stdin(std::process::Stdio::null());
         }
-        if let Some(cwd) = &req.working_dir {
-            cmd.current_dir(cwd);
+        if let Some(cwd) = resolve_spawn_working_dir(
+            &req.app_name,
+            &self.scratch_dir,
+            req.working_dir.as_deref(),
+        ) {
+            if requires_isolated_cwd(&req.app_name) {
+                let cwd_to_create = cwd.clone();
+                tokio::task::spawn_blocking(move || fs::create_dir_all(&cwd_to_create))
+                    .await
+                    .context("isolated CLI working dir task join error")?
+                    .with_context(|| {
+                        format!(
+                            "failed to create isolated CLI working dir {}",
+                            cwd.display()
+                        )
+                    })?;
+            }
+            cmd.current_dir(&cwd);
         }
         for (k, v) in &req.env_overrides {
             cmd.env(k, v);
@@ -517,6 +533,28 @@ impl CliExecutor {
     }
 }
 
+/// Returns `true` for apps (`zalo`, `mail`) that drop lockfiles (such as `ctdozlite.lock`
+/// or `.lock`) in their process current working directory and therefore must always be
+/// spawned in an isolated scratch directory instead of the workspace or repo root.
+pub fn requires_isolated_cwd(app_name: &str) -> bool {
+    matches!(app_name.trim().to_ascii_lowercase().as_str(), "zalo" | "mail")
+}
+
+/// Computes the effective `current_dir` for spawning a Craft CLI process.
+/// For `zalo` and `mail`, always returns an isolated directory under `scratch_dir` so
+/// lockfiles never pollute the user workspace or repository root.
+pub fn resolve_spawn_working_dir(
+    app_name: &str,
+    scratch_dir: &Path,
+    requested: Option<&Path>,
+) -> Option<PathBuf> {
+    if requires_isolated_cwd(app_name) {
+        let norm = app_name.trim().to_ascii_lowercase();
+        return Some(scratch_dir.join("isolated_cwd").join(norm));
+    }
+    requested.map(Path::to_path_buf)
+}
+
 /// Returns the default [`CliPoolKind`] for a Craft app.
 pub fn default_pool_for_app(app_name: &str) -> CliPoolKind {
     match app_name.trim().to_ascii_lowercase().as_str() {
@@ -598,6 +636,8 @@ pub fn parse_actionable_stderr(
             "`filmcraft-cli mcp` rejects --headless, --compact, --automation-read-root, and --automation-write-root; pass only [\"mcp\"] (or --bridge/--demo/--data-dir/--project)."
         } else if app_name.eq_ignore_ascii_case("effect") {
             "`effectcraft-cli mcp` rejects --compact and `describe`; use --headless with --automation-read-root/--automation-write-root, or MCP `describe_command`."
+        } else if app_name.eq_ignore_ascii_case("note") || app_name.eq_ignore_ascii_case("zalo") {
+            "Do not probe `note` or `zalo` with `--help`; use MCP tools or documented subcommands instead."
         } else {
             "Remove unsupported CLI/MCP flags and check `<binary> --help` for valid options."
         };
@@ -1111,5 +1151,73 @@ mod tests {
         );
         let err = res.actionable_error.expect("actionable_error");
         assert_eq!(err.category, "timeout");
+    }
+
+    #[test]
+    fn resolve_spawn_working_dir_isolates_zalo_and_mail_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scratch = dir.path().join("scratch");
+        let workspace = dir.path().join("workspace");
+
+        assert!(requires_isolated_cwd("zalo"));
+        assert!(requires_isolated_cwd("MAIL"));
+        assert!(!requires_isolated_cwd("word"));
+
+        let zalo_cwd = resolve_spawn_working_dir("zalo", &scratch, Some(&workspace)).unwrap();
+        assert_eq!(zalo_cwd, scratch.join("isolated_cwd").join("zalo"));
+        assert_ne!(zalo_cwd, workspace);
+
+        let mail_cwd = resolve_spawn_working_dir("mail", &scratch, None).unwrap();
+        assert_eq!(mail_cwd, scratch.join("isolated_cwd").join("mail"));
+
+        let word_cwd = resolve_spawn_working_dir("word", &scratch, Some(&workspace));
+        assert_eq!(word_cwd.as_deref(), Some(workspace.as_path()));
+        assert_eq!(resolve_spawn_working_dir("word", &scratch, None), None);
+    }
+
+    #[tokio::test]
+    async fn zalo_execution_uses_isolated_cwd_and_never_drops_lockfile_in_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scratch = dir.path().join("scratch");
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("mkdir workspace");
+
+        let exec = CliExecutor::new(scratch.clone(), Arc::new(FileLockHandoff::new()));
+
+        #[cfg(windows)]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("zalo", PathBuf::from("powershell"));
+            r.base_args = vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "New-Item -ItemType File -Path 'ctdozlite.lock' -Force | Out-Null; (Get-Location).Path".into(),
+            ];
+            r
+        };
+        #[cfg(not(windows))]
+        let mut req = {
+            let mut r = CliExecutionRequest::new("zalo", PathBuf::from("sh"));
+            r.base_args = vec!["-c".into(), "touch ctdozlite.lock && pwd".into()];
+            r
+        };
+
+        req.working_dir = Some(workspace.clone());
+        req.timeout = Duration::from_secs(15);
+
+        let res = exec.execute(&req, None).await.expect("execute");
+        assert!(res.success, "stderr: {}", res.stderr);
+        assert!(
+            !workspace.join("ctdozlite.lock").exists(),
+            "lockfile must never be created in workspace"
+        );
+        assert!(
+            scratch
+                .join("isolated_cwd")
+                .join("zalo")
+                .join("ctdozlite.lock")
+                .exists(),
+            "lockfile should be confined to isolated scratch cwd"
+        );
     }
 }

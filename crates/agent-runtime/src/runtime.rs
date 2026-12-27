@@ -9602,21 +9602,22 @@ tags = ["runtime-photo-tag"]
 
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
-        let solid_bin = dir.path().join(if cfg!(windows) {
-            "solid-mock.exe"
+        let research_bin = dir.path().join(if cfg!(windows) {
+            "research-mock.exe"
         } else {
-            "solid-mock"
+            "research-mock"
         });
-        fs::copy(&bin, &solid_bin).unwrap();
+        fs::copy(&bin, &research_bin).unwrap();
 
         let rt = AgentRuntime::open(Some(data_dir)).unwrap();
-        let solid_cfg = McpServerConfig::stdio(
-            solid_bin.to_string_lossy().to_string(),
+        let research_cfg = McpServerConfig::stdio(
+            research_bin.to_string_lossy().to_string(),
             vec!["--app".to_string(), "solid".to_string()],
         );
-        let solid_fp = agent_mcp::server_fingerprint(&solid_cfg);
+        let research_fp = agent_mcp::server_fingerprint(&research_cfg);
 
-        // Configure `solid` (Craft AppDomain lacking bundled subtools) with cached commands,
+        // Configure `research` (AppDomain::WebResearch, which has no bundled Craft subtools
+        // since `solid` gained 1,211 bundled subtools in BFU-11) with cached commands,
         // plus a custom non-Craft stdio MCP server exposing `list_commands` for live probing.
         let (custom_cmd, custom_args): (String, Vec<String>) = if cfg!(windows) {
             let script_path = dir.path().join("custom_erp_mcp.ps1");
@@ -9690,7 +9691,7 @@ done
 
         rt.update_config(|cfg| {
             cfg.mcp.servers.clear();
-            cfg.mcp.servers.insert("solid".to_string(), solid_cfg.clone());
+            cfg.mcp.servers.insert("research".to_string(), research_cfg.clone());
             cfg.mcp.servers.insert(
                 "custom_erp".to_string(),
                 McpServerConfig::stdio(custom_cmd.clone(), custom_args.clone()),
@@ -9698,11 +9699,11 @@ done
         })
         .unwrap();
 
-        let mut cached_solid_cmds = BTreeMap::new();
-        cached_solid_cmds.insert("solid.extrude".to_string(), "{depth:number}".to_string());
-        cached_solid_cmds.insert("solid.revolve".to_string(), "{angle:number}".to_string());
+        let mut cached_research_cmds = BTreeMap::new();
+        cached_research_cmds.insert("research.search".to_string(), "{query:string}".to_string());
+        cached_research_cmds.insert("research.read_url".to_string(), "{url:string}".to_string());
         rt.capability_cache()
-            .merge_commands("solid", solid_fp, cached_solid_cmds);
+            .merge_commands("research", research_fp, cached_research_cmds);
 
         // 1. Custom --output writes both <custom_dir>/subtools_index.bin and sibling <custom_dir>/subtools/
         let custom_out = dir.path().join("custom_out").join("tools_index.bin");
@@ -9714,37 +9715,37 @@ done
         let custom_subtools_dir = custom_out.with_file_name("subtools");
         assert!(custom_out.with_file_name("subtools_index.bin").is_file());
         assert!(custom_subtools_dir.join("manifest.bin").is_file());
-        assert!(custom_subtools_dir.join("solid.bin").is_file());
+        assert!(custom_subtools_dir.join("research.bin").is_file());
         assert!(custom_subtools_dir.join("custom_custom_erp.bin").is_file());
 
         let loaded_custom = mcp_router::SubtoolIndex::load_sharded(&custom_subtools_dir).unwrap();
         assert_eq!(loaded_custom.len(), 4);
-        assert!(loaded_custom.shards().contains_key(&AppDomain::Solid));
+        assert!(loaded_custom.shards().contains_key(&AppDomain::WebResearch));
         assert!(loaded_custom.custom_shards().contains_key("custom_erp"));
         assert!(rt.mcp_arc().running_servers().await.is_empty());
 
         // 2. Default sync updates runtime subtool_index + <root>/subtools/ shards
         let default_report = rt.sync_tools(None).await.unwrap();
         assert_eq!(default_report.subtool_count, 4);
-        assert!(rt.paths().subtools_dir().join("solid.bin").is_file());
+        assert!(rt.paths().subtools_dir().join("research.bin").is_file());
         assert!(
             rt.paths()
                 .subtools_dir()
                 .join("custom_custom_erp.bin")
                 .is_file()
         );
-        let solid_hits = rt.subtool_index().read().unwrap().search(
-            "extrude",
+        let research_hits = rt.subtool_index().read().unwrap().search(
+            "search",
             &mcp_router::SubtoolSearchOptions {
                 top_k: 4,
-                domain: Some(AppDomain::Solid),
+                domain: Some(AppDomain::WebResearch),
                 strict_domain_filter: true,
                 ..Default::default()
             },
         );
-        assert_eq!(solid_hits.len(), 1);
-        assert_eq!(solid_hits[0].subtool_id, "solid.extrude");
-        assert_eq!(solid_hits[0].parent_tool, "solid__execute");
+        assert_eq!(research_hits.len(), 1);
+        assert_eq!(research_hits[0].subtool_id, "research.search");
+        assert_eq!(research_hits[0].parent_tool, "research__execute");
         assert!(rt.mcp_arc().running_servers().await.is_empty());
     }
 

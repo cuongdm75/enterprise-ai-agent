@@ -56,8 +56,58 @@ pub fn save_config(paths: &DataPaths, cfg: &AppConfig) -> Result<()> {
 pub(crate) fn supports_multi_read_roots(app: &str) -> bool {
     // Note: pdfcraft-cli 0.23.1-vector.1 rejects repeated --automation-read-root (exits 1),
     // and filmcraft-cli 0.21.1 mcp rejects --headless/--compact/--automation-*-root (exits 2).
-    // effectcraft-cli 0.27.0 mcp accepts --headless and repeatable --automation-read-root (rejects --compact).
-    matches!(app, "cad" | "deck" | "fig" | "effect")
+    // effectcraft-cli 0.27.0, photocraft-cli 0.24.6, and vectorcraft-cli 0.27.0 accept
+    // repeatable --automation-read-root. solidcraft-cli 0.74.0 uses repeatable --allow-path.
+    matches!(app, "cad" | "deck" | "fig" | "effect" | "photo" | "vector")
+}
+
+fn canonicalize_clean(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_extra_read_dirs(workspaces_dir: &Path, allowed_read_dirs: &[String]) -> Vec<String> {
+    let ws_canon = canonicalize_clean(workspaces_dir);
+    let ws_key = ws_canon.to_string_lossy().to_string();
+    #[cfg(not(windows))]
+    let mut seen = {
+        let mut s = HashSet::new();
+        s.insert(ws_key);
+        s
+    };
+    #[cfg(windows)]
+    let mut seen_lower = {
+        let mut s = HashSet::new();
+        s.insert(ws_key.to_ascii_lowercase());
+        s
+    };
+
+    let mut dirs = Vec::new();
+    for raw_dir in allowed_read_dirs {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if !p.is_dir() {
+            continue;
+        }
+        let canon = canonicalize_clean(p);
+        let dir_str = canon.to_string_lossy().to_string();
+        #[cfg(windows)]
+        {
+            if !seen_lower.insert(dir_str.to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if !seen.insert(dir_str.clone()) {
+                continue;
+            }
+        }
+        dirs.push(dir_str);
+    }
+    dirs
 }
 
 fn expected_args_for_app(
@@ -66,51 +116,39 @@ fn expected_args_for_app(
     workspaces_dir: &Path,
     allowed_read_dirs: &[String],
 ) -> Vec<String> {
-    let mut args =
-        default_artcraft_mcp_args(app, binary_path, workspaces_dir, workspaces_dir);
-    if supports_multi_read_roots(app) && is_artcraft_app_binary(app, binary_path) {
-        let ws_key = fs::canonicalize(workspaces_dir)
-            .unwrap_or_else(|_| workspaces_dir.to_path_buf())
-            .to_string_lossy()
-            .to_string();
-        let mut seen = HashSet::new();
-        seen.insert(ws_key);
-        #[cfg(windows)]
-        let mut seen_lower = {
-            let mut s = HashSet::new();
-            s.insert(
-                fs::canonicalize(workspaces_dir)
-                    .unwrap_or_else(|_| workspaces_dir.to_path_buf())
-                    .to_string_lossy()
-                    .to_ascii_lowercase(),
-            );
-            s
-        };
+    let canon_ws = canonicalize_clean(workspaces_dir);
+    let mut args = default_artcraft_mcp_args(app, binary_path, &canon_ws, &canon_ws);
+    if !is_artcraft_app_binary(app, binary_path) {
+        return args;
+    }
 
+    if app == "solid" {
+        let ws_str = canon_ws.to_string_lossy().to_string();
+        if !ws_str.trim().is_empty() {
+            if !args.iter().any(|a| a == "--allow-path") {
+                args = vec!["mcp".to_string(), "--allow-path".to_string(), ws_str];
+            }
+            for dir_str in collect_extra_read_dirs(&canon_ws, allowed_read_dirs) {
+                args.push("--allow-path".to_string());
+                args.push(dir_str);
+            }
+        }
+        return args;
+    }
+
+    if app == "vector"
+        && args.first().map(String::as_str) == Some("mcp")
+        && args
+            .iter()
+            .any(|a| a == "--automation-read-root" || a == "--automation-write-root")
+        && !args.iter().any(|a| a == "--headless")
+    {
+        args.insert(1, "--headless".to_string());
+    }
+
+    if supports_multi_read_roots(app) {
         let mut extra_read_args = Vec::new();
-        for raw_dir in allowed_read_dirs {
-            let trimmed = raw_dir.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let p = Path::new(trimmed);
-            if !p.is_dir() {
-                continue;
-            }
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            let dir_str = canon.to_string_lossy().to_string();
-            #[cfg(windows)]
-            {
-                if !seen_lower.insert(dir_str.to_ascii_lowercase()) {
-                    continue;
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                if !seen.insert(dir_str.clone()) {
-                    continue;
-                }
-            }
+        for dir_str in collect_extra_read_dirs(&canon_ws, allowed_read_dirs) {
             extra_read_args.push("--automation-read-root".to_string());
             extra_read_args.push(dir_str);
         }
@@ -140,6 +178,17 @@ fn should_upgrade_artcraft_args(app: &str, args: &[String], expected_args: &[Str
     if args == ["mcp".to_string()] && expected_args.len() > 1 {
         return true;
     }
+    if app == "solid"
+        && args.first().map(String::as_str) == Some("mcp")
+        && args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--allow-path" | "--automation-read-root" | "--automation-write-root"
+            )
+        })
+    {
+        return true;
+    }
     if app == "cad"
         && args.first().map(String::as_str) == Some("mcp")
         && !args
@@ -161,8 +210,11 @@ fn should_upgrade_artcraft_args(app: &str, args: &[String], expected_args: &[Str
     {
         return true;
     }
-    if matches!(app, "word" | "cad" | "deck" | "pdf" | "fig" | "effect") {
-        // Also upgrade when user changed workspaces_dir or allowed_read_dirs.
+    if matches!(
+        app,
+        "word" | "cad" | "deck" | "pdf" | "fig" | "effect" | "photo" | "vector"
+    ) {
+        // Also upgrade when user changed workspaces_dir, allowed_read_dirs, or missing --headless on vector.
         return args.first().map(String::as_str) == Some("mcp")
             && args
                 .iter()
@@ -388,7 +440,7 @@ mod tests {
             repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
         assert!(changed);
 
-        let canon_extra = fs::canonicalize(&extra_read)
+        let canon_extra = dunce::canonicalize(&extra_read)
             .unwrap()
             .to_string_lossy()
             .to_string();
@@ -482,7 +534,7 @@ mod tests {
             repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
         assert!(changed);
 
-        let canon_extra = fs::canonicalize(&extra_read)
+        let canon_extra = dunce::canonicalize(&extra_read)
             .unwrap()
             .to_string_lossy()
             .to_string();
@@ -568,7 +620,7 @@ mod tests {
         assert_eq!(servers["film"].args, vec!["mcp".to_string()]);
         assert_eq!(servers["film"].call_timeout_secs, Some(120));
 
-        let canon_extra = fs::canonicalize(&extra_read)
+        let canon_extra = dunce::canonicalize(&extra_read)
             .unwrap()
             .to_string_lossy()
             .to_string();
@@ -636,5 +688,140 @@ mod tests {
         assert!(kept.contains_key("cad"));
         assert!(kept.contains_key("jira"));
         assert_eq!(kept["cad"].args, vec!["--app".to_string(), "cad".to_string()]);
+    }
+
+    #[test]
+    fn repair_configures_solid_allow_path_vector_headless_photo_multi_roots_without_verbatim_prefix()
+    {
+        assert!(supports_multi_read_roots("photo"));
+        assert!(supports_multi_read_roots("vector"));
+        assert!(!supports_multi_read_roots("pdf"));
+        assert!(!supports_multi_read_roots("solid"));
+
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let ws_dir = tmp.path().join("workspaces");
+        let extra_read = tmp.path().join("shared_assets");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&extra_read).unwrap();
+
+        let solid_cli = tmp.path().join("solidcraft-cli.exe");
+        let vector_cli = tmp.path().join("vectorcraft-cli.exe");
+        let photo_cli = tmp.path().join("photocraft-cli.exe");
+        fs::write(&solid_cli, b"solid-cli").unwrap();
+        fs::write(&vector_cli, b"vector-cli").unwrap();
+        fs::write(&photo_cli, b"photo-cli").unwrap();
+
+        let mut servers = BTreeMap::new();
+        // Legacy solid with bare ["mcp"] (blocks workspace .sc access).
+        servers.insert(
+            "solid".to_string(),
+            McpServerConfig::stdio(
+                solid_cli.to_string_lossy().to_string(),
+                vec!["mcp".to_string()],
+            ),
+        );
+        // Legacy vector with roots but missing explicit --headless.
+        servers.insert(
+            "vector".to_string(),
+            McpServerConfig::stdio(
+                vector_cli.to_string_lossy().to_string(),
+                vec![
+                    "mcp".to_string(),
+                    "--automation-read-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                    "--automation-write-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                ],
+            ),
+        );
+        // Legacy photo with bare ["mcp"].
+        servers.insert(
+            "photo".to_string(),
+            McpServerConfig::stdio(
+                photo_cli.to_string_lossy().to_string(),
+                vec!["mcp".to_string()],
+            ),
+        );
+
+        let allowed = vec![
+            extra_read.to_string_lossy().to_string(),
+            ws_dir.to_string_lossy().to_string(), // duplicate of ws_dir must be deduplicated
+        ];
+        let changed =
+            repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
+        assert!(changed);
+
+        let canon_ws = dunce::canonicalize(&ws_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let canon_extra = dunce::canonicalize(&extra_read)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        // Solid: repeatable --allow-path for ws_dir + extra_read, never --automation-*-root.
+        let solid_args = &servers["solid"].args;
+        assert_eq!(
+            solid_args,
+            &vec![
+                "mcp".to_string(),
+                "--allow-path".to_string(),
+                canon_ws.clone(),
+                "--allow-path".to_string(),
+                canon_extra.clone(),
+            ]
+        );
+        assert!(!solid_args.iter().any(|a| a.starts_with(r"\\?\")));
+
+        // Solid also upgrades from invalid legacy --automation-read-root.
+        let mut solid_legacy = BTreeMap::new();
+        solid_legacy.insert(
+            "solid".to_string(),
+            McpServerConfig::stdio(
+                solid_cli.to_string_lossy().to_string(),
+                vec![
+                    "mcp".to_string(),
+                    "--automation-read-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                ],
+            ),
+        );
+        assert!(repair_mcp_servers_with_policy(
+            &apps_dir,
+            &ws_dir,
+            &allowed,
+            &mut solid_legacy
+        ));
+        assert_eq!(&solid_legacy["solid"].args, solid_args);
+
+        // Vector: explicit --headless + repeatable --automation-read-root + --automation-write-root.
+        let vector_args = &servers["vector"].args;
+        assert!(vector_args.contains(&"--headless".to_string()));
+        assert_eq!(
+            vector_args
+                .iter()
+                .filter(|a| a.as_str() == "--automation-read-root")
+                .count(),
+            2
+        );
+        assert!(vector_args.contains(&canon_extra));
+        assert!(vector_args.contains(&"--automation-write-root".to_string()));
+        assert!(!vector_args.iter().any(|a| a.starts_with(r"\\?\")));
+
+        // Photo: repeatable --automation-read-root + --automation-write-root, zero \\?\ prefix.
+        let photo_args = &servers["photo"].args;
+        assert_eq!(
+            photo_args
+                .iter()
+                .filter(|a| a.as_str() == "--automation-read-root")
+                .count(),
+            2
+        );
+        assert!(photo_args.contains(&canon_extra));
+        assert!(photo_args.contains(&"--automation-write-root".to_string()));
+        assert!(!photo_args.iter().any(|a| a.starts_with(r"\\?\")));
     }
 }

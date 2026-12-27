@@ -5,7 +5,7 @@ use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_types::McpServerConfig;
@@ -28,9 +28,7 @@ pub const CADCRAFT_DEFAULT_FONT_FALLBACK: &str = "Arial,Segoe UI,Noto Sans,DejaV
 /// Default localhost TCP control port used when launching CADCraft GUI for live MCP sync.
 pub const CADCRAFT_DEFAULT_CONTROL_PORT: u16 = 7979;
 const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-const REGISTRY_LOCK_STALE: Duration = Duration::from_secs(30);
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
-static REGISTRY_MUTEX: Mutex<()> = Mutex::new(());
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn shared_http_client() -> Result<&'static reqwest::Client> {
@@ -142,28 +140,44 @@ impl AppManifest {
     }
 
     pub fn parse_str(raw: &str) -> Result<Self> {
-        if let Ok(m) = toml::from_str::<Self>(raw) {
-            return Ok(m);
-        }
-        if let Ok(m) = serde_json::from_str::<Self>(raw) {
-            return Ok(m);
-        }
+        let toml_err = match toml::from_str::<Self>(raw) {
+            Ok(m) => return Ok(m),
+            Err(e) => e,
+        };
+        let json_err = match serde_json::from_str::<Self>(raw) {
+            Ok(m) => return Ok(m),
+            Err(e) => e,
+        };
         // Also support single AppManifestEntry
-        if let Ok(entry) = toml::from_str::<AppManifestEntry>(raw) {
-            return Ok(Self {
-                apps: vec![entry],
-                extra_apps: Vec::new(),
-            });
-        }
-        if let Ok(entry) = serde_json::from_str::<AppManifestEntry>(raw) {
-            return Ok(Self {
-                apps: vec![entry],
-                extra_apps: Vec::new(),
-            });
-        }
-        Err(InstallerError::ManifestParse(
-            "expected TOML or JSON manifest".to_string(),
-        ))
+        let toml_entry_err = match toml::from_str::<AppManifestEntry>(raw) {
+            Ok(entry) => {
+                return Ok(Self {
+                    apps: vec![entry],
+                    extra_apps: Vec::new(),
+                });
+            }
+            Err(e) => e,
+        };
+        let json_entry_err = match serde_json::from_str::<AppManifestEntry>(raw) {
+            Ok(entry) => {
+                return Ok(Self {
+                    apps: vec![entry],
+                    extra_apps: Vec::new(),
+                });
+            }
+            Err(e) => e,
+        };
+        let trimmed = raw.trim_start();
+        let detail = if trimmed.starts_with('{') {
+            format!(
+                "invalid JSON manifest ({json_err}; single-entry: {json_entry_err}); TOML fallback failed ({toml_err})"
+            )
+        } else {
+            format!(
+                "invalid TOML manifest ({toml_err}; single-entry: {toml_entry_err}); JSON fallback failed ({json_err})"
+            )
+        };
+        Err(InstallerError::ManifestParse(detail))
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -261,7 +275,7 @@ impl CraftInstaller {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp_path, self.registry_path()) {
+        if let Err(err) = rename_with_retry(&tmp_path, &self.registry_path()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
         }
@@ -510,7 +524,12 @@ impl CraftInstaller {
             if name == keep_version || name.starts_with('.') {
                 continue;
             }
-            let _ = fs::remove_dir_all(&path);
+            if let Err(err) = fs::remove_dir_all(&path) {
+                tracing::warn!(
+                    "failed to remove old version directory {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -629,8 +648,7 @@ impl CraftInstaller {
                 resolved_path.display().to_string(),
             ));
         }
-        let bytes = fs::read(&resolved_path)?;
-        let sha256 = sha256_hex(&bytes);
+        let sha256 = sha256_file(&resolved_path)?;
         let should_probe_version = !mcp_args.is_empty() && app_name != "skylark";
         let resolved_version = version
             .filter(|v| !v.trim().is_empty())
@@ -650,9 +668,9 @@ impl CraftInstaller {
             companion_repo: None,
             companion_version: None,
         };
-        let mut reg = self.load_registry()?;
-        reg.apps.insert(app_name.to_string(), installed.clone());
-        self.save_registry(&reg)?;
+        self.update_registry(|reg| {
+            reg.apps.insert(app_name.to_string(), installed.clone());
+        })?;
         Ok(installed)
     }
 
@@ -680,8 +698,13 @@ impl CraftInstaller {
             reg.apps.remove(app_name);
         })?;
         let app_dir = self.apps_dir.join(app_name);
-        if app_dir.exists() {
-            let _ = fs::remove_dir_all(&app_dir);
+        if app_dir.exists()
+            && let Err(err) = fs::remove_dir_all(&app_dir)
+        {
+            tracing::warn!(
+                "failed to remove uninstalled app directory {}: {err}",
+                app_dir.display()
+            );
         }
         Ok(())
     }
@@ -838,6 +861,24 @@ pub fn sanitize_artcraft_mcp_args(app_name: &str, args: &[String]) -> Vec<String
     args.to_vec()
 }
 
+fn format_mcp_root_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let normalized = dunce::canonicalize(path)
+        .unwrap_or_else(|_| dunce::simplified(path).to_path_buf());
+    normalized.to_string_lossy().to_string()
+}
+
+fn paths_equal_platform(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 pub fn default_artcraft_mcp_args(
     app_name: &str,
     binary_path: &Path,
@@ -861,8 +902,8 @@ pub fn default_artcraft_mcp_args(
     if !is_artcraft_app_binary(app_name, binary_path) {
         return vec!["mcp".to_string()];
     }
-    let read_str = read_root.to_string_lossy().to_string();
-    let write_str = write_root.to_string_lossy().to_string();
+    let read_str = format_mcp_root_arg(read_root);
+    let write_str = format_mcp_root_arg(write_root);
     let has_roots = !read_str.trim().is_empty() && !write_str.trim().is_empty();
     match app_name {
         "word" => {
@@ -898,13 +939,19 @@ pub fn default_artcraft_mcp_args(
                 ]
             }
         }
-        "deck" => vec![
-            "mcp".to_string(),
-            "--automation-read-root".to_string(),
-            read_str,
-            "--automation-write-root".to_string(),
-            write_str,
-        ],
+        "deck" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string()]
+            }
+        }
         "pdf" => {
             if has_roots {
                 vec![
@@ -934,6 +981,49 @@ pub fn default_artcraft_mcp_args(
                 vec!["mcp".to_string()]
             }
         }
+        // photocraft-cli supports repeatable --automation-read-root and single --automation-write-root.
+        "photo" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string()]
+            }
+        }
+        // vectorcraft-cli 0.27.0+ accepts explicit --headless alongside automation roots.
+        "vector" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string(), "--headless".to_string()]
+            }
+        }
+        // solidcraft-cli 0.74.0+ rejects --automation-read-root / --automation-write-root (rc=1)
+        // and uses repeatable --allow-path <dir> for workspace & read-dir confinement.
+        "solid" => {
+            let mut args = vec!["mcp".to_string()];
+            if !read_str.trim().is_empty() {
+                args.push("--allow-path".to_string());
+                args.push(read_str.clone());
+            }
+            if !write_str.trim().is_empty() && !paths_equal_platform(&read_str, &write_str) {
+                args.push("--allow-path".to_string());
+                args.push(write_str);
+            }
+            args
+        }
         // gridcraft-cli rejects --automation-read-root / --automation-write-root (exits 1).
         "grid" => vec!["mcp".to_string()],
         // filmcraft-cli mcp runs headless by default and rejects --headless, --compact,
@@ -956,7 +1046,7 @@ pub fn default_artcraft_mcp_args(
             }
         }
         _ => {
-            if probe_mcp_supports_automation_roots(binary_path) {
+            if has_roots && probe_mcp_supports_automation_roots(binary_path) {
                 vec![
                     "mcp".to_string(),
                     "--automation-read-root".to_string(),
@@ -972,7 +1062,7 @@ pub fn default_artcraft_mcp_args(
 }
 
 /// Variant of `default_artcraft_mcp_args` that also forwards additional `read_roots`
-/// for apps supporting `--automation-read-root`.
+/// for apps supporting repeatable `--automation-read-root` or `--allow-path`.
 pub fn default_artcraft_mcp_args_with_roots(
     app_name: &str,
     binary_path: &Path,
@@ -988,16 +1078,45 @@ pub fn default_artcraft_mcp_args_with_roots(
         .map(|p| p.as_path())
         .unwrap_or(write_root);
     let mut args = default_artcraft_mcp_args(app_name, binary_path, primary_read, write_root);
-    if args.iter().any(|a| a == "--automation-read-root") && valid_reads.len() > 1 {
+    if args.iter().any(|a| a == "--allow-path") && valid_reads.len() > 1 {
+        let mut existing: Vec<String> = args
+            .windows(2)
+            .filter_map(|w| (w[0] == "--allow-path").then(|| w[1].clone()))
+            .collect();
+        for dir in &valid_reads[1..] {
+            let dir_str = format_mcp_root_arg(dir);
+            if dir_str.trim().is_empty()
+                || existing.iter().any(|e| paths_equal_platform(e, &dir_str))
+            {
+                continue;
+            }
+            existing.push(dir_str.clone());
+            args.push("--allow-path".to_string());
+            args.push(dir_str);
+        }
+    } else if args.iter().any(|a| a == "--automation-read-root") && valid_reads.len() > 1 {
+        let mut existing: Vec<String> = args
+            .windows(2)
+            .filter_map(|w| (w[0] == "--automation-read-root").then(|| w[1].clone()))
+            .collect();
         let mut extra = Vec::new();
         for dir in &valid_reads[1..] {
+            let dir_str = format_mcp_root_arg(dir);
+            if dir_str.trim().is_empty()
+                || existing.iter().any(|e| paths_equal_platform(e, &dir_str))
+            {
+                continue;
+            }
+            existing.push(dir_str.clone());
             extra.push("--automation-read-root".to_string());
-            extra.push(dir.to_string_lossy().to_string());
+            extra.push(dir_str);
         }
-        if let Some(pos) = args.iter().position(|a| a == "--automation-write-root") {
-            args.splice(pos..pos, extra);
-        } else {
-            args.extend(extra);
+        if !extra.is_empty() {
+            if let Some(pos) = args.iter().position(|a| a == "--automation-write-root") {
+                args.splice(pos..pos, extra);
+            } else {
+                args.extend(extra);
+            }
         }
     }
     sanitize_artcraft_mcp_args(app_name, &args)
@@ -1083,6 +1202,25 @@ struct ProbeOutput {
     combined_output: String,
 }
 
+fn drain_pipe_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 fn run_probe_command(binary_path: &Path, args: &[&str], timeout: Duration) -> Option<ProbeOutput> {
     if !binary_path.is_file() {
         return None;
@@ -1099,20 +1237,34 @@ fn run_probe_command(binary_path: &Path, args: &[&str], timeout: Duration) -> Op
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().ok()?;
+    const MAX_PROBE_PIPE_BYTES: usize = 2 * 1024 * 1024;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| std::thread::spawn(move || drain_pipe_capped(out, MAX_PROBE_PIPE_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| std::thread::spawn(move || drain_pipe_capped(err, MAX_PROBE_PIPE_BYTES)));
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait_with_output().ok()?;
-                let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
-                if !output.stderr.is_empty() {
+            Ok(Some(status)) => {
+                let stdout_bytes = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr_bytes = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
+                if !stderr_bytes.is_empty() {
                     if !combined.is_empty() {
                         combined.push('\n');
                     }
-                    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                    combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
                 }
                 return Some(ProbeOutput {
-                    success: output.status.success(),
+                    success: status.success(),
                     combined_output: combined,
                 });
             }
@@ -1148,15 +1300,47 @@ fn extract_version_token(raw: &str) -> Option<String> {
 
 fn parse_semver_tuple(name: &str) -> Option<(u64, u64, u64, String)> {
     let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
-    let (core, pre) = match trimmed.split_once('-') {
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre) = match without_build.split_once('-') {
         Some((c, p)) => (c, p.to_string()),
-        None => (trimmed, String::new()),
+        None => (without_build, String::new()),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     Some((major, minor, patch, pre))
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        // Stable release (empty prerelease) beats any prerelease
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    // SemVer 2.0.0 §11.4.3: numeric identifiers have lower precedence than non-numeric
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 fn compare_version_dirs_desc(a: &Path, b: &Path) -> Ordering {
@@ -1166,12 +1350,7 @@ fn compare_version_dirs_desc(a: &Path, b: &Path) -> Ordering {
         (Some((amaj, amin, apatch, apre)), Some((bmaj, bmin, bpatch, bpre))) => {
             (bmaj, bmin, bpatch)
                 .cmp(&(amaj, amin, apatch))
-                .then_with(|| match (apre.is_empty(), bpre.is_empty()) {
-                    // Stable release (empty prerelease) beats prerelease
-                    (true, false) => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    _ => bpre.cmp(&apre),
-                })
+                .then_with(|| compare_prerelease(&bpre, &apre))
         }
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
@@ -1319,12 +1498,7 @@ pub fn is_newer_version(installed: &str, latest: &str) -> bool {
     match (lmaj, lmin, lpatch).cmp(&(imaj, imin, ipatch)) {
         Ordering::Greater => true,
         Ordering::Less => false,
-        Ordering::Equal => match (ipre.is_empty(), lpre.is_empty()) {
-            (false, true) => true,
-            (true, false) => false,
-            (true, true) => false,
-            (false, false) => lpre > ipre,
-        },
+        Ordering::Equal => compare_prerelease(&lpre, &ipre) == Ordering::Greater,
     }
 }
 
@@ -1676,6 +1850,47 @@ pub async fn resolve_latest_release(entry: &AppManifestEntry) -> Result<Resolved
     })
 }
 
+async fn fetch_sha256sums_candidates(
+    client: &reqwest::Client,
+    base_url: &str,
+    timeout: Duration,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let base = base_url.trim_end_matches('/');
+    let mut last_err = String::new();
+    for candidate in ["SHA256SUMS.txt", "SHA256SUMS", "sha256sums.txt"] {
+        let sums_url = format!("{base}/{candidate}");
+        match client
+            .get(&sums_url)
+            .timeout(timeout)
+            .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.text().await {
+                    Ok(txt) => {
+                        let pairs = parse_sha256sums_pairs(&txt);
+                        if !pairs.is_empty() {
+                            return Ok(pairs);
+                        }
+                        last_err = format!("{candidate} contained no valid entries");
+                    }
+                    Err(e) => {
+                        last_err = format!("read {candidate} failed: {e}");
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_err = format!("{candidate} HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("GET {candidate} failed: {e}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_repo_quota_free(
     client: &reqwest::Client,
@@ -1714,25 +1929,8 @@ async fn resolve_repo_quota_free(
         }
     };
 
-    let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt");
-    let sums_resp = client
-        .get(&sums_url)
-        .timeout(RESOLVE_TIMEOUT)
-        .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
-        .send()
-        .await
-        .map_err(|e| format!("GET SHA256SUMS.txt failed: {e}"))?;
-    if !sums_resp.status().is_success() {
-        return Err(format!("SHA256SUMS.txt HTTP {}", sums_resp.status()));
-    }
-    let sums_text = sums_resp
-        .text()
-        .await
-        .map_err(|e| format!("read SHA256SUMS.txt failed: {e}"))?;
-    let pairs = parse_sha256sums_pairs(&sums_text);
-    if pairs.is_empty() {
-        return Err("SHA256SUMS.txt contained no valid entries".to_string());
-    }
+    let download_base = format!("https://github.com/{repo}/releases/download/{tag}");
+    let pairs = fetch_sha256sums_candidates(client, &download_base, RESOLVE_TIMEOUT).await?;
     let filenames: Vec<String> = pairs.iter().map(|(_, f)| f.clone()).collect();
     let Some(asset_name) =
         select_best_asset_inner(stem, &filenames, os_key, arch_key, allow_cli_only)
@@ -1788,7 +1986,7 @@ async fn resolve_repo_github_api(
     binary_name: &str,
     allow_cli_only: bool,
 ) -> std::result::Result<Option<ResolvedRelease>, String> {
-    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
     let mut req = client
         .get(&api_url)
         .timeout(RESOLVE_TIMEOUT)
@@ -1803,6 +2001,9 @@ async fn resolve_repo_github_api(
         .send()
         .await
         .map_err(|e| format!("GitHub API request failed: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !resp.status().is_success() {
         return Err(format!("GitHub API HTTP {}", resp.status()));
     }
@@ -1832,12 +2033,13 @@ async fn resolve_repo_github_api(
             .filter(|h| is_sha256_hex(h));
 
         if sha256.is_none()
-            && let Some(sums_asset) = rel
-                .assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") || a.name == "SHA256SUMS")
+            && let Some(sums_asset) = rel.assets.iter().find(|a| {
+                a.name.eq_ignore_ascii_case("SHA256SUMS.txt")
+                    || a.name.eq_ignore_ascii_case("SHA256SUMS")
+            })
             && let Ok(r) = client
                 .get(&sums_asset.browser_download_url)
+                .timeout(RESOLVE_TIMEOUT)
                 .header(reqwest::header::USER_AGENT, "Enterprise-AI-Agent")
                 .send()
                 .await
@@ -1863,44 +2065,33 @@ async fn resolve_repo_github_api(
 }
 
 struct RegistryLockGuard {
-    _process_guard: std::sync::MutexGuard<'static, ()>,
-    lock_path: PathBuf,
+    lock_file: fs::File,
 }
 
 impl Drop for RegistryLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        if let Err(err) = self.lock_file.unlock() {
+            tracing::warn!("failed to unlock registry lock file: {err}");
+        }
     }
 }
 
 fn acquire_registry_lock(apps_dir: &Path) -> Result<RegistryLockGuard> {
     fs::create_dir_all(apps_dir)?;
-    let process_guard = REGISTRY_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let lock_path = apps_dir.join("installed.json.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
     let deadline = Instant::now() + REGISTRY_LOCK_TIMEOUT;
     loop {
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                return Ok(RegistryLockGuard {
-                    _process_guard: process_guard,
-                    lock_path,
-                });
+        match lock_file.try_lock() {
+            Ok(()) => {
+                return Ok(RegistryLockGuard { lock_file });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(&lock_path)
-                    && let Ok(modified) = meta.modified()
-                    && modified.elapsed().unwrap_or_default() > REGISTRY_LOCK_STALE
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
-                }
+            Err(std::fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return Err(InstallerError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -1909,7 +2100,7 @@ fn acquire_registry_lock(apps_dir: &Path) -> Result<RegistryLockGuard> {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(err) => return Err(err.into()),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
         }
     }
 }
@@ -1937,8 +2128,13 @@ impl TempDownloadGuard {
 
 impl Drop for TempDownloadGuard {
     fn drop(&mut self) {
-        if self.path.exists() {
-            let _ = fs::remove_file(&self.path);
+        if self.path.exists()
+            && let Err(err) = fs::remove_file(&self.path)
+        {
+            tracing::warn!(
+                "failed to clean up temp download {}: {err}",
+                self.path.display()
+            );
         }
     }
 }
@@ -2079,7 +2275,14 @@ fn extract_release_file_to_staging(
                 fs::create_dir_all(parent)?;
             }
             drop(file);
-            fs::copy(archive_path, &raw_bin)?;
+            if let Err(rename_err) = fs::rename(archive_path, &raw_bin) {
+                tracing::debug!(
+                    "raw binary rename {} -> {} failed ({rename_err}); falling back to copy",
+                    archive_path.display(),
+                    raw_bin.display()
+                );
+                fs::copy(archive_path, &raw_bin)?;
+            }
         }
     }
     flatten_single_top_dir(staging_dir)?;
@@ -2316,10 +2519,46 @@ impl StagingDirGuard {
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
+        if self.armed
+            && self.path.exists()
+            && let Err(err) = fs::remove_dir_all(&self.path)
+        {
+            tracing::warn!(
+                "failed to clean up staging directory {}: {err}",
+                self.path.display()
+            );
         }
     }
+}
+
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn sanitize_archive_rel_path(raw: &str) -> Result<Option<PathBuf>> {
@@ -2335,7 +2574,9 @@ fn sanitize_archive_rel_path(raw: &str) -> Result<Option<PathBuf>> {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." || (rel.as_os_str().is_empty() && seg.contains(':')) {
+        // Reject parent traversal, colons on ANY segment (drive letters + NTFS ADS),
+        // and Windows reserved device names (CON, NUL, COM1..9, LPT1..9).
+        if seg == ".." || seg.contains(':') || is_windows_reserved_name(seg) {
             return Err(InstallerError::PathTraversal(raw.to_string()));
         }
         rel.push(seg);
@@ -2372,11 +2613,11 @@ fn validate_link_target(entry_rel: &Path, target_raw: &str, from_archive_root: b
             .map(|p| p.components().filter(|c| matches!(c, Component::Normal(_))).count())
             .unwrap_or(0)
     };
-    for (idx, seg) in normalized.split('/').enumerate() {
+    for seg in normalized.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if idx == 0 && seg.contains(':') {
+        if seg.contains(':') || is_windows_reserved_name(seg) {
             return Err(InstallerError::PathTraversal(target_raw.to_string()));
         }
         if seg == ".." {
@@ -2471,7 +2712,7 @@ fn extract_zip_reader_to_dir<R: Read + Seek>(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 fn extract_tar_gz_to_dir(bytes: &[u8], dest: &Path) -> Result<()> {
     extract_tar_gz_reader_to_dir(Cursor::new(bytes), dest, MAX_EXTRACTED_ARCHIVE_BYTES)
 }
@@ -2710,12 +2951,64 @@ fn ensure_unix_executables(staging_dir: &Path, cli_rel: &Path, app_name: &str) -
     Ok(())
 }
 
+fn is_windows_sharing_or_access_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5) | Some(32))
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn format_rename_error(src: &Path, dst: &Path, err: std::io::Error) -> std::io::Error {
+    if is_windows_sharing_or_access_error(&err) {
+        let code_note = match err.raw_os_error() {
+            Some(32) => "sharing violation (os error 32)",
+            Some(5) => "access denied (os error 5)",
+            _ => "file in use or access denied",
+        };
+        std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to replace `{}` from `{}` due to {code_note}; close any running instances of the app and retry ({err})",
+                dst.display(),
+                src.display()
+            ),
+        )
+    } else {
+        err
+    }
+}
+
+fn rename_with_retry_config(
+    src: &Path,
+    dst: &Path,
+    max_attempts: u32,
+    base_delay: Duration,
+) -> std::io::Result<()> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt + 1 < attempts && is_windows_sharing_or_access_error(&err) {
+                    let delay = base_delay.saturating_mul(1u32 << attempt.min(4));
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return Err(format_rename_error(src, dst, err));
+            }
+        }
+    }
+    unreachable!("attempts >= 1")
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    rename_with_retry_config(src, dst, 5, Duration::from_millis(50))
+}
+
 fn atomic_replace_dir(staging_dir: &Path, install_dir: &Path) -> Result<()> {
     if !install_dir.exists() {
         if let Some(parent) = install_dir.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(staging_dir, install_dir)?;
+        rename_with_retry(staging_dir, install_dir)?;
         return Ok(());
     }
 
@@ -2725,12 +3018,23 @@ fn atomic_replace_dir(staging_dir: &Path, install_dir: &Path) -> Result<()> {
         std::process::id(),
         STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
     ));
-    fs::rename(install_dir, &backup)?;
-    if let Err(err) = fs::rename(staging_dir, install_dir) {
-        let _ = fs::rename(&backup, install_dir);
+    rename_with_retry(install_dir, &backup)?;
+    if let Err(err) = rename_with_retry(staging_dir, install_dir) {
+        if let Err(restore_err) = rename_with_retry(&backup, install_dir) {
+            tracing::warn!(
+                "failed to restore backup {} -> {}: {restore_err}",
+                backup.display(),
+                install_dir.display()
+            );
+        }
         return Err(err.into());
     }
-    let _ = fs::remove_dir_all(&backup);
+    if let Err(err) = fs::remove_dir_all(&backup) {
+        tracing::warn!(
+            "failed to remove install backup directory {}: {err}",
+            backup.display()
+        );
+    }
     Ok(())
 }
 
@@ -2739,6 +3043,21 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hasher.update(bytes);
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
@@ -4149,5 +4468,441 @@ mod tests {
                 entry.app
             );
         }
+    }
+
+    #[test]
+    fn bfu19_bfu21_solid_vector_photo_args_and_strip_verbatim_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let extra = tmp.path().join("extra");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+
+        // std::fs::canonicalize emits `\\?\` on Windows; format_mcp_root_arg must strip it via dunce.
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+        let canon_extra = fs::canonicalize(&extra).unwrap();
+        let expected_ws = dunce::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let expected_extra = dunce::canonicalize(&extra)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(!expected_ws.starts_with(r"\\?\"));
+        assert!(!expected_extra.starts_with(r"\\?\"));
+
+        // BFU-19: solid uses repeatable --allow-path (no --automation-*-root)
+        let solid_bin = tmp.path().join("solidcraft-cli.exe");
+        let solid_single = default_artcraft_mcp_args("solid", &solid_bin, &canon_ws, &canon_ws);
+        assert_eq!(
+            solid_single,
+            vec![
+                "mcp".to_string(),
+                "--allow-path".to_string(),
+                expected_ws.clone(),
+            ]
+        );
+        let solid_multi = default_artcraft_mcp_args_with_roots(
+            "solid",
+            &solid_bin,
+            &[canon_ws.clone(), canon_extra.clone()],
+            &canon_ws,
+        );
+        assert_eq!(
+            solid_multi,
+            vec![
+                "mcp".to_string(),
+                "--allow-path".to_string(),
+                expected_ws.clone(),
+                "--allow-path".to_string(),
+                expected_extra.clone(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("solid", &solid_bin, Path::new(""), Path::new("")),
+            vec!["mcp".to_string()]
+        );
+
+        // BFU-19: vector passes explicit --headless along with roots
+        let vector_bin = tmp.path().join("vectorcraft-cli.exe");
+        let vector_args = default_artcraft_mcp_args_with_roots(
+            "vector",
+            &vector_bin,
+            &[canon_ws.clone(), canon_extra.clone()],
+            &canon_ws,
+        );
+        assert_eq!(
+            vector_args,
+            vec![
+                "mcp".to_string(),
+                "--headless".to_string(),
+                "--automation-read-root".to_string(),
+                expected_ws.clone(),
+                "--automation-read-root".to_string(),
+                expected_extra.clone(),
+                "--automation-write-root".to_string(),
+                expected_ws.clone(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("vector", &vector_bin, Path::new(""), Path::new("")),
+            vec!["mcp".to_string(), "--headless".to_string()]
+        );
+
+        // BFU-21: photo supports repeatable --automation-read-root and single --automation-write-root
+        let photo_bin = tmp.path().join("photocraft-cli.exe");
+        let photo_args = default_artcraft_mcp_args_with_roots(
+            "photo",
+            &photo_bin,
+            &[canon_ws.clone(), canon_extra.clone()],
+            &canon_ws,
+        );
+        assert_eq!(
+            photo_args,
+            vec![
+                "mcp".to_string(),
+                "--automation-read-root".to_string(),
+                expected_ws.clone(),
+                "--automation-read-root".to_string(),
+                expected_extra.clone(),
+                "--automation-write-root".to_string(),
+                expected_ws.clone(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("photo", &photo_bin, Path::new(""), Path::new("")),
+            vec!["mcp".to_string()]
+        );
+
+        // Verify zero `\\?\` prefixes across all multi-root apps
+        for (app, bin_name) in [
+            ("cad", "cadcraft-cli.exe"),
+            ("deck", "deckcraft-cli.exe"),
+            ("fig", "figcraft-cli.exe"),
+            ("effect", "effectcraft-cli.exe"),
+            ("photo", "photocraft-cli.exe"),
+            ("vector", "vectorcraft-cli.exe"),
+            ("solid", "solidcraft-cli.exe"),
+        ] {
+            let args = default_artcraft_mcp_args_with_roots(
+                app,
+                &tmp.path().join(bin_name),
+                &[canon_ws.clone(), canon_extra.clone()],
+                &canon_ws,
+            );
+            for arg in &args {
+                assert!(
+                    !arg.starts_with(r"\\?\"),
+                    "verbatim prefix leaked for {app}: {arg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bfu20_deck_and_fallback_empty_root_return_bare_mcp() {
+        let tmp = TempDir::new().unwrap();
+        let deck_bin = tmp.path().join("deckcraft-cli.exe");
+        let root = tmp.path().join("ws");
+        let empty = Path::new("");
+
+        assert_eq!(
+            default_artcraft_mcp_args("deck", &deck_bin, empty, empty),
+            vec!["mcp".to_string()]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("deck", &deck_bin, empty, &root),
+            vec!["mcp".to_string()]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args("deck", &deck_bin, &root, empty),
+            vec!["mcp".to_string()]
+        );
+    }
+
+    #[test]
+    fn bfu20_probe_command_handles_verbose_output_without_pipe_deadlock() {
+        #[cfg(windows)]
+        let (bin, args): (PathBuf, Vec<&str>) = {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let ps = PathBuf::from(sys_root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            (
+                ps,
+                vec![
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::Write('A' * 131072); [Console]::WriteLine('--automation-read-root')",
+                ],
+            )
+        };
+        #[cfg(not(windows))]
+        let (bin, args): (PathBuf, Vec<&str>) = (
+            PathBuf::from("/bin/sh"),
+            vec![
+                "-c",
+                "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'; echo --automation-read-root",
+            ],
+        );
+
+        let out = run_probe_command(&bin, &args, Duration::from_secs(10))
+            .expect("verbose probe should complete without pipe deadlock");
+        assert!(out.success);
+        assert!(out.combined_output.len() >= 131_072);
+        assert!(out.combined_output.contains("--automation-read-root"));
+    }
+
+    #[test]
+    fn bfu20_concurrent_register_local_binary_preserves_all_entries() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let count = 8usize;
+        let mut bins = Vec::new();
+        let mut expected_shas = Vec::new();
+        for i in 0..count {
+            let bin_path = tmp.path().join(format!("app{i}craft-cli.exe"));
+            let payload = format!("binary-payload-for-app-{i}-{}", "x".repeat(4096));
+            fs::write(&bin_path, payload.as_bytes()).unwrap();
+            expected_shas.push(sha256_hex(payload.as_bytes()));
+            bins.push((format!("app{i}"), bin_path));
+        }
+
+        let mut handles = Vec::new();
+        for (app_name, bin_path) in bins {
+            let dir = apps_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let installer = CraftInstaller::new(dir);
+                installer
+                    .register_local_binary(
+                        &app_name,
+                        &bin_path,
+                        vec!["mcp".to_string()],
+                        Some("1.0.0".to_string()),
+                    )
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let installer = CraftInstaller::new(apps_dir);
+        let reg = installer.load_registry().unwrap();
+        assert_eq!(reg.apps.len(), count);
+        for (i, expected_sha) in expected_shas.iter().enumerate() {
+            let entry = reg.apps.get(&format!("app{i}")).unwrap();
+            assert_eq!(&entry.sha256, expected_sha);
+        }
+    }
+
+    #[tokio::test]
+    async fn bfu20_sha256sums_fallback_and_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let good_hash = "a".repeat(64);
+        let body = format!("{good_hash}  wordcraft-0.22.0-windows-x64-portable.zip\n");
+
+        // 1. Server returns 404 for SHA256SUMS.txt and 200 for SHA256SUMS
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_clone = body.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /SHA256SUMS.txt ") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = shared_http_client().unwrap();
+        let pairs = fetch_sha256sums_candidates(
+            client,
+            &format!("http://{addr}"),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("should fall back from 404 SHA256SUMS.txt to SHA256SUMS");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, good_hash);
+        assert_eq!(pairs[0].1, "wordcraft-0.22.0-windows-x64-portable.zip");
+        let _ = server.await;
+
+        // 2. Stalling server triggers timeout cleanly
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                if let Ok((sock, _)) = stall_listener.accept().await {
+                    held.push(sock);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(held);
+        });
+        let started = Instant::now();
+        let err = fetch_sha256sums_candidates(
+            client,
+            &format!("http://{stall_addr}"),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        stall_server.abort();
+    }
+
+    #[test]
+    fn bfu20_rejects_ntfs_ads_reserved_names_and_formats_sharing_violation() {
+        // NTFS Alternate Data Streams on nested segments must be rejected
+        assert!(matches!(
+            sanitize_archive_rel_path("dir/a.exe:ads"),
+            Err(InstallerError::PathTraversal(_))
+        ));
+        assert!(matches!(
+            sanitize_archive_rel_path("sub/file.txt:Zone.Identifier"),
+            Err(InstallerError::PathTraversal(_))
+        ));
+        assert!(matches!(
+            validate_link_target(Path::new("sub/link"), "target/file:ads", false),
+            Err(InstallerError::PathTraversal(_))
+        ));
+
+        // Windows reserved device names must be rejected
+        for bad in ["CON", "NUL.txt", "dir/aux.json", "sub/COM1.exe", "LPT9"] {
+            assert!(
+                matches!(
+                    sanitize_archive_rel_path(bad),
+                    Err(InstallerError::PathTraversal(_))
+                ),
+                "expected PathTraversal for reserved name `{bad}`"
+            );
+        }
+
+        // Zip extraction rejects ADS entry
+        let tmp = TempDir::new().unwrap();
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("dir/a.exe:ads", opts).unwrap();
+            zw.write_all(b"evil-ads").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = extract_zip_to_dir(&buf.into_inner(), tmp.path()).unwrap_err();
+        assert!(matches!(err, InstallerError::PathTraversal(_)));
+
+        // Actionable error text on Windows sharing violation (os error 32) and access denied (5)
+        let err32 = format_rename_error(
+            Path::new("staging"),
+            Path::new("install"),
+            std::io::Error::from_raw_os_error(32),
+        );
+        let msg32 = err32.to_string();
+        assert!(msg32.contains("sharing violation") || msg32.contains("os error 32"));
+        assert!(msg32.contains("close any running instances"));
+
+        let err5 = format_rename_error(
+            Path::new("staging"),
+            Path::new("install"),
+            std::io::Error::from_raw_os_error(5),
+        );
+        let msg5 = err5.to_string();
+        assert!(msg5.contains("access denied") || msg5.contains("os error 5"));
+        assert!(msg5.contains("close any running instances"));
+    }
+
+    #[test]
+    fn bfu24_manifest_parse_errors_prerelease_numeric_lock_and_raw_rename() {
+        // 1. Preserve TOML & JSON parse error details
+        let toml_err = AppManifest::parse_str("[[apps]\nbroken = [").unwrap_err();
+        let toml_msg = toml_err.to_string();
+        assert!(
+            toml_msg.contains("invalid TOML manifest") && !toml_msg.ends_with("expected TOML or JSON manifest"),
+            "unexpected TOML error: {toml_msg}"
+        );
+        let json_err = AppManifest::parse_str("{\"apps\": [}").unwrap_err();
+        let json_msg = json_err.to_string();
+        assert!(
+            json_msg.contains("invalid JSON manifest") && !json_msg.ends_with("expected TOML or JSON manifest"),
+            "unexpected JSON error: {json_msg}"
+        );
+
+        // 2. Numeric prerelease comparison: alpha.10 > alpha.2
+        assert!(is_newer_version("1.0.0-alpha.2", "1.0.0-alpha.10"));
+        assert!(!is_newer_version("1.0.0-alpha.10", "1.0.0-alpha.2"));
+        assert!(is_newer_version("0.23.1-vector.2", "0.23.1-vector.10"));
+        assert!(!is_newer_version("0.23.1-vector.10", "0.23.1-vector.2"));
+        assert_eq!(
+            compare_version_dirs_desc(Path::new("1.0.0-alpha.10"), Path::new("1.0.0-alpha.2")),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_version_dirs_desc(Path::new("1.0.0"), Path::new("1.0.0-alpha.10")),
+            Ordering::Less
+        );
+
+        // 3. OS file lock mutual exclusion
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let guard = acquire_registry_lock(&apps_dir).unwrap();
+        let probe_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(apps_dir.join("installed.json.lock"))
+            .unwrap();
+        assert!(matches!(
+            probe_file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        probe_file.try_lock().expect("lock should be released after guard drops");
+        probe_file.unlock().unwrap();
+
+        // 4. Raw binary extraction renames archive_path into staging_dir (zero-copy move)
+        let dl_path = tmp.path().join(".download-raw.tmp");
+        let staging_dir = tmp.path().join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(&dl_path, b"raw-binary-bytes").unwrap();
+        let resolved = ResolvedRelease {
+            app: "custom".to_string(),
+            version: "1.0.0".to_string(),
+            tag: "v1.0.0".to_string(),
+            repo: String::new(),
+            source_kind: "manifest".to_string(),
+            asset_name: "custom-cli.exe".to_string(),
+            download_url: make_file_url(&dl_path),
+            sha256: None,
+            binary_name: "custom-cli.exe".to_string(),
+        };
+        extract_release_file_to_staging(&resolved, &dl_path, &staging_dir).unwrap();
+        assert!(!dl_path.exists(), "raw binary should be moved via rename");
+        assert_eq!(
+            fs::read(staging_dir.join("custom-cli.exe")).unwrap(),
+            b"raw-binary-bytes"
+        );
     }
 }

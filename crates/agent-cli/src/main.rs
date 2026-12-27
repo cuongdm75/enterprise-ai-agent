@@ -288,6 +288,11 @@ enum KnowledgeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Repair Knowledge Base index (remove orphan vectors, rebuild missing vectors & FTS5, reconcile chunk counts)
+    Repair {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -527,6 +532,7 @@ async fn main() -> Result<()> {
             ),
             KnowledgeCmd::DeleteDoc { doc_id } => cmd_kb_delete_doc(&paths, &doc_id),
             KnowledgeCmd::Health { json } => cmd_kb_health(&paths, json),
+            KnowledgeCmd::Repair { json } => cmd_kb_repair(&paths, json),
         },
         Commands::Run {
             flow,
@@ -1014,6 +1020,25 @@ fn cmd_kb_health(paths: &DataPaths, json_out: bool) -> Result<()> {
             health.total_fts_rows,
             health.embedder_id,
             health.embedder_dim
+        );
+    }
+    Ok(())
+}
+
+fn cmd_kb_repair(paths: &DataPaths, json_out: bool) -> Result<()> {
+    paths.ensure_dirs()?;
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir)?;
+    let kb = KnowledgeStore::new(storage)?;
+    let report = kb.repair_kb_index()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Repaired KB index | orphan_vecs_removed={} | missing_vecs_rebuilt={} | fts_rebuilt={} | doc_counts_reconciled={}",
+            report.orphan_vecs_removed,
+            report.missing_vecs_rebuilt,
+            report.fts_rebuilt,
+            report.doc_counts_reconciled
         );
     }
     Ok(())
@@ -3191,5 +3216,66 @@ server = "word"
         )
         .unwrap();
         assert!(validate_flow_file(&store, &dup_toml).is_err());
+    }
+
+    #[test]
+    fn cli_parses_and_runs_knowledge_repair() {
+        let default_cmd = Cli::try_parse_from(["eaa", "knowledge", "repair"]).unwrap();
+        match default_cmd.command {
+            Commands::Knowledge {
+                sub: KnowledgeCmd::Repair { json },
+            } => assert!(!json),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let json_cmd = Cli::try_parse_from(["eaa", "knowledge", "repair", "--json"]).unwrap();
+        match json_cmd.command {
+            Commands::Knowledge {
+                sub: KnowledgeCmd::Repair { json },
+            } => assert!(json),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // End-to-end: delete a chunks_vec row, verify unhealthy, run cmd_kb_repair, verify healthy
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage).unwrap();
+        let doc = kb
+            .add_manual_knowledge(&agent_knowledge::ManualKnowledgeInput {
+                workspace_id: "default".to_string(),
+                title: "Repair Smoke Note".to_string(),
+                content: "Quy trình kiểm tra dữ liệu bảng đơn giá vật liệu xây dựng.".to_string(),
+                tag: "SOP".to_string(),
+                source_kind: "manual_note".to_string(),
+            })
+            .unwrap();
+        let chunks = kb.list_document_chunks(&doc.id).unwrap();
+        assert_eq!(chunks.len(), 1);
+        let chunk_id = chunks[0].id;
+        kb.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM chunks_vec WHERE chunk_id = ?1",
+                [chunk_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let before = kb.get_kb_health().unwrap();
+        assert!(!before.healthy);
+        assert_eq!(before.total_vec_rows, 0);
+        assert_eq!(before.total_chunks, 1);
+
+        drop(kb);
+        cmd_kb_repair(&paths, true).unwrap();
+
+        let storage2 = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb2 = KnowledgeStore::new(storage2).unwrap();
+        let after = kb2.get_kb_health().unwrap();
+        assert!(after.healthy, "expected healthy KB after CLI repair: {after:?}");
+        assert_eq!(after.total_vec_rows, after.total_chunks);
+        assert_eq!(after.total_vec_rows, 1);
     }
 }

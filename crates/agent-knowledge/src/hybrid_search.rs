@@ -24,7 +24,11 @@ pub const DEFAULT_CANDIDATE_MULTIPLIER: usize = 4;
 /// Default minimum cosine similarity threshold for semantic (API/neural) embedders.
 pub const DEFAULT_MIN_VEC_SIM_SEMANTIC: f32 = 0.25;
 /// Default minimum cosine similarity threshold for local hash-n-gram fallback embedders.
-pub const DEFAULT_MIN_VEC_SIM_FALLBACK: f32 = 0.02;
+pub const DEFAULT_MIN_VEC_SIM_FALLBACK: f32 = 0.16;
+/// Stricter minimum cosine similarity threshold when FTS5 returns zero lexical hits
+/// for a non-empty lexical query, preventing local hash-n-gram noise from returning
+/// unrelated filler documents for deleted/absent markers.
+pub const DEFAULT_MIN_VEC_SIM_FALLBACK_NO_FTS: f32 = 0.24;
 /// Default minimum RRF score cutoff (scales safely when `min_rrf_score` is `None`).
 pub const DEFAULT_MIN_RRF_SCORE: f64 = 0.008;
 /// Default MMR trade-off parameter balancing relevance vs diversity.
@@ -95,7 +99,8 @@ pub struct HybridSearchOptions {
     pub candidate_multiplier: usize,
     /// Optional minimum cosine similarity cutoff for vector KNN candidates.
     /// When `None`, defaults to `DEFAULT_MIN_VEC_SIM_SEMANTIC` (0.25) for semantic embedders
-    /// and `DEFAULT_MIN_VEC_SIM_FALLBACK` (0.02) for local hash fallback embedders.
+    /// and `DEFAULT_MIN_VEC_SIM_FALLBACK` (0.16, raised to `DEFAULT_MIN_VEC_SIM_FALLBACK_NO_FTS`
+    /// 0.24 when FTS5 returns zero hits) for local hash fallback embedders.
     #[serde(default)]
     pub min_vec_sim: Option<f32>,
     /// Optional minimum RRF score cutoff. When `None`, uses a small adaptive cutoff based on `rrf_k`.
@@ -516,6 +521,18 @@ impl HybridSearchEngine {
         })?;
 
         // Phase 2 (DB lock released): brute-force cosine top-K scan + RRF fusion + relevance cutoffs.
+        // When FTS5 returns zero lexical hits for a non-empty lexical query (e.g., querying a
+        // deleted unique marker), enforce a stricter vector similarity floor unless the caller
+        // explicitly provided `options.min_vec_sim`.
+        let effective_min_vec_sim = if options.min_vec_sim.is_none()
+            && fts_ranks.is_empty()
+            && !fts_query.is_empty()
+        {
+            min_vec_sim.max(DEFAULT_MIN_VEC_SIM_FALLBACK_NO_FTS)
+        } else {
+            min_vec_sim
+        };
+
         let mut all_scored: Vec<(i64, f32)> =
             Vec::with_capacity(candidate_k * snapshots.len().max(1));
         for (_, snapshot) in &snapshots {
@@ -527,7 +544,7 @@ impl HybridSearchEngine {
                 doc_id_opt,
                 &now,
                 candidate_k,
-                min_vec_sim,
+                effective_min_vec_sim,
                 &mut all_scored,
             );
         }

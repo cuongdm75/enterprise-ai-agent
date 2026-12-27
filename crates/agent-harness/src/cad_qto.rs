@@ -1742,40 +1742,8 @@ impl Drop for TempDirCleanupGuard {
     }
 }
 
-fn version_dir_sort_key(dir_name: &str) -> (Vec<u64>, String) {
-    let nums: Vec<u64> = dir_name
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<u64>().ok())
-        .collect();
-    (nums, dir_name.to_string())
-}
-
 fn find_cadcraft_in_apps_dir(apps_cad_dir: &Path, exe_name: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(apps_cad_dir).ok()?;
-    let mut candidates: Vec<((Vec<u64>, String), PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path().join(exe_name);
-            if p.is_file() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                Some((version_dir_sort_key(&name), p))
-            } else {
-                None
-            }
-        })
-        .collect();
-    // Also check binary directly inside apps/cad/
-    let direct = apps_cad_dir.join(exe_name);
-    if direct.is_file() {
-        return candidates
-            .into_iter()
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, p)| p)
-            .or(Some(direct));
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    candidates.pop().map(|(_, p)| p)
+    crate::cli_discovery::discover_highest_semver_cli(apps_cad_dir, exe_name)
 }
 
 fn locate_cadcraft_cli(workspace: Option<&Path>) -> std::result::Result<PathBuf, String> {
@@ -2293,5 +2261,26 @@ mod tests {
         assert_eq!(nested[0]["attribute_signature"], "SIZE=DN100;SPEC=PN16");
         assert_eq!(nested[0]["count"], 2);
         assert_eq!(nested[0]["double_count_warning"], true);
+    }
+
+    #[test]
+    fn cad_qto_cli_discovery_selects_highest_semver_and_skips_staging() {
+        let tmp = TempDir::new().unwrap();
+        let apps_cad = tmp.path().join("cad");
+        let exe_name = if cfg!(windows) {
+            "cadcraft-cli.exe"
+        } else {
+            "cadcraft-cli"
+        };
+
+        for ver in ["0.10.0", "0.9.0", ".staging-99.0.0"] {
+            let dir = apps_cad.join(ver);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(exe_name), format!("stub-{ver}")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let found = find_cadcraft_in_apps_dir(&apps_cad, exe_name).unwrap();
+        assert_eq!(found, apps_cad.join("0.10.0").join(exe_name));
     }
 }

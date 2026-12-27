@@ -56,6 +56,26 @@ fn contains_nul_byte(path: &Path) -> bool {
     path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
+/// Returns `true` if `path` is a Windows drive-relative path such as `C:foo`, `C:..\bar`, or `C:`
+/// (a drive letter followed by `:` NOT immediately followed by `\` or `/`).
+pub fn is_windows_drive_relative_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return !matches!(bytes.get(2), Some(b'\\') | Some(b'/'));
+    }
+    #[cfg(windows)]
+    {
+        let mut comps = path.components();
+        if matches!(comps.next(), Some(Component::Prefix(_)))
+            && !matches!(comps.next(), Some(Component::RootDir))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -90,6 +110,15 @@ fn canonicalize_safe_inner(path: &Path, depth: usize) -> io::Result<(PathBuf, bo
     }
 
     let cleaned = strip_windows_verbatim_prefix(path);
+    if is_windows_drive_relative_path(&cleaned) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "Windows drive-relative path is not allowed: {}",
+                path.display()
+            ),
+        ));
+    }
 
     // Fast path for existing non-symlink targets.
     if let Ok(meta) = fs::symlink_metadata(&cleaned) {
@@ -234,6 +263,13 @@ impl PathJail {
             if root.as_os_str().is_empty() {
                 return Err(PathJailError::InvalidPath("allowed root is empty".to_string()));
             }
+            let cleaned_root = strip_windows_verbatim_prefix(&root);
+            if is_windows_drive_relative_path(&cleaned_root) {
+                return Err(PathJailError::InvalidPath(format!(
+                    "Windows drive-relative root path is not allowed: {}",
+                    root.display()
+                )));
+            }
             let canon = canonicalize_safe(&root)?;
             allowed_roots.push(canon);
         }
@@ -269,6 +305,12 @@ impl PathJail {
         }
 
         let cleaned = strip_windows_verbatim_prefix(path);
+        if is_windows_drive_relative_path(&cleaned) {
+            return Err(PathJailError::InvalidPath(format!(
+                "Windows drive-relative path is not allowed: {}",
+                path.display()
+            )));
+        }
         let has_parent_dir = cleaned
             .components()
             .any(|c| matches!(c, Component::ParentDir));
@@ -393,5 +435,61 @@ mod tests {
             .resolve_and_check(&ws2.join("evil.docx"))
             .expect_err("must reject sibling prefix");
         assert!(matches!(err5, PathJailError::OutsideJail { .. }));
+    }
+
+    #[test]
+    fn path_jail_and_canonicalize_reject_windows_drive_relative_paths() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).expect("ws");
+        let jail = PathJail::new([ws]).expect("jail");
+
+        for bad in [
+            "C:foo",
+            "c:sub/report.docx",
+            r"D:..\secret.txt",
+            "C:",
+            r"\\?\C:foo",
+            "//?/C:bar/baz.txt",
+        ] {
+            let p = Path::new(bad);
+            let cleaned = strip_windows_verbatim_prefix(p);
+            assert!(
+                is_windows_drive_relative_path(&cleaned),
+                "expected `{bad}` to be detected as drive-relative"
+            );
+
+            let jail_err = jail
+                .resolve_and_check(p)
+                .expect_err("PathJail must reject drive-relative path");
+            assert!(
+                matches!(jail_err, PathJailError::InvalidPath(_)),
+                "expected InvalidPath for `{bad}`, got {jail_err:?}"
+            );
+
+            let canon_err =
+                canonicalize_safe(p).expect_err("canonicalize_safe must reject drive-relative");
+            assert_eq!(canon_err.kind(), ErrorKind::InvalidInput);
+        }
+
+        // Drive-relative root is also rejected at PathJail construction time.
+        let root_err = PathJail::new([PathBuf::from("C:workspace")])
+            .expect_err("drive-relative root must be rejected");
+        assert!(matches!(root_err, PathJailError::InvalidPath(_)));
+
+        // Normal absolute Windows paths and normal relative paths are NOT flagged as drive-relative.
+        for ok in [
+            r"C:\Users\demo\doc.docx",
+            "C:/Users/demo/doc.docx",
+            r"C:\",
+            "sub/report.docx",
+            "report.docx",
+            "/usr/local/file.txt",
+        ] {
+            assert!(
+                !is_windows_drive_relative_path(Path::new(ok)),
+                "expected `{ok}` NOT to be flagged as drive-relative"
+            );
+        }
     }
 }
