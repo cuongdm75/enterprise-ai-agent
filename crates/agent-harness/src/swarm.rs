@@ -1765,7 +1765,7 @@ impl SwarmOrchestrator {
         let catalog = format_skills_catalog(catalog_skills);
         let candidate_names: Vec<String> = candidate_skills.iter().map(|s| s.id.clone()).collect();
         let servers_list = if !has_explicit_mcp_server_list(enabled_servers) {
-            "pdf, grid, word, mail, cad, vector, photo, film, deck, board".to_string()
+            "pdf, grid, word, mail, cad, vector, photo, film, effect, deck, board".to_string()
         } else {
             enabled_servers.join(", ")
         };
@@ -4800,7 +4800,8 @@ fn infer_server_from_path(path: &str) -> Option<String> {
         "step" | "stp" | "stl" | "iges" | "igs" => "solid",
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" => "photo",
         "svg" => "vector",
-        "mp4" | "mov" | "srt" | "vtt" => "film",
+        "mp4" | "mov" | "mkv" | "webm" | "m4v" | "fcproj" | "fcgt" | "srt" | "vtt" => "film",
+        "ecproj" | "ecprojx" | "ectemplate" | "aep" | "aepx" => "effect",
         "eml" | "msg" => "mail",
         _ => return None,
     };
@@ -5009,6 +5010,10 @@ fn extract_servers_from_text(text: &str, enabled_servers: &[String]) -> Vec<Stri
                 "clip",
                 "mp4",
                 "mov",
+                "mkv",
+                "webm",
+                "fcproj",
+                "fcgt",
                 "srt",
                 "vtt",
                 "phu de",
@@ -5018,6 +5023,43 @@ fn extract_servers_from_text(text: &str, enabled_servers: &[String]) -> Vec<Stri
                 "phan canh",
                 "teaser",
                 "trailer",
+                "ghep video",
+                "noi video",
+                "cat video",
+                "cat ghep",
+                "dung phim",
+                "chuyen canh",
+                "chinh mau",
+                "lumetri",
+                "timeline",
+                "xuat mp4",
+            ],
+        ),
+        (
+            "effect",
+            &[
+                "effectcraft",
+                "vfx",
+                "aftereffects",
+                "after effects",
+                "motion graphics",
+                "do hoa chuyen dong",
+                "ky xao",
+                "xoa phong",
+                "tach nen",
+                "chroma key",
+                "green screen",
+                "compositing",
+                "track matte",
+                "roto",
+                "precomp",
+                "keyframe",
+                "ecproj",
+                "ecprojx",
+                "ectemplate",
+                "aep",
+                "aepx",
+                "lottie",
             ],
         ),
         (
@@ -5590,6 +5632,7 @@ fn role_label_for_servers(servers: &[String], stage_idx: usize) -> (&'static str
         Some("vector") => ("vector-designer", "Vector Designer"),
         Some("fig") => ("fig-designer", "UI/UX Designer"),
         Some("film") => ("film-producer", "Video & Subtitle Producer"),
+        Some("effect") => ("effect-artist", "VFX & Motion Graphics Artist"),
         Some("mail") => ("mail-coordinator", "Email Coordinator"),
         Some("note") => ("note-taker", "Note Taker"),
         Some("research") => ("research-analyst", "Web Research Analyst"),

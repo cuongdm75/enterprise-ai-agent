@@ -3,10 +3,10 @@ use serde::{Deserialize, Serialize};
 
 pub const CRAFT_APPS: &[&str] = &[
     "pdf", "grid", "word", "mail", "deck", "note", "cad", "solid", "photo", "vector", "fig",
-    "film", "skylark", "zalo",
+    "film", "effect", "skylark", "zalo",
 ];
 
-pub const HEAVY_APPS: &[&str] = &["cad", "solid", "photo", "vector", "fig", "film"];
+pub const HEAVY_APPS: &[&str] = &["cad", "solid", "photo", "vector", "fig", "film", "effect"];
 
 pub fn is_heavy_app(app: &str) -> bool {
     HEAVY_APPS.contains(&app)
@@ -85,6 +85,7 @@ pub fn role_packs() -> Vec<RolePack> {
                 "vector".to_string(),
                 "fig".to_string(),
                 "film".to_string(),
+                "effect".to_string(),
                 "deck".to_string(),
                 "mail".to_string(),
             ],
@@ -135,6 +136,7 @@ pub fn app_display_name(app: &str) -> &'static str {
         "vector" => "VectorCraft",
         "fig" => "FigCraft",
         "film" => "FilmCraft",
+        "effect" => "EffectCraft",
         "skylark" => "Skylark",
         "zalo" => "Zalo Lite",
         _ => "Craft App",

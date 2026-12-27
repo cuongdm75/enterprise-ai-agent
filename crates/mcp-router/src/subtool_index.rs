@@ -2334,6 +2334,7 @@ const DIACRITIC_VI_PHRASES: &[(&str, &[&str])] = &[
     ("dòng thời gian", &["sequence", "timeline", "track"]),
     ("sơ đồ", &["smartart", "diagram", "chart"]),
     ("mẫu", &["template", "templates", "preset"]),
+    ("thuyết trình", &["presentation", "slide", "deck"]),
 ];
 
 fn expand_single_token_synonyms(token: &str) -> &'static [&'static str] {
@@ -2372,6 +2373,8 @@ fn expand_single_token_synonyms(token: &str) -> &'static [&'static str] {
         "sequence" | "timeline" => &["sequence", "timeline", "track", "clip"],
         "smartart" => &["smartart", "diagram", "chart", "hierarchy"],
         "template" | "templates" => &["template", "templates", "preset", "theme"],
+        "powerpoint" => &["presentation", "slide", "deck"],
+        "slide" | "slides" => &["slide", "slides", "presentation", "deck"],
         "dxf" | "vector" => &["dxf", "vector", "vectors", "svg", "cad", "path", "extract"],
         _ => &[],
     }
@@ -2401,6 +2404,7 @@ fn expand_bigram_synonyms(a: &str, b: &str) -> &'static [&'static str] {
         ("duong", "thang") => &["line", "polyline", "draw"],
         ("hinh", "tron") => &["circle", "ellipse", "draw"],
         ("khung", "hinh") => &["frame", "frames", "artboard"],
+        ("thuyet", "trinh") => &["presentation", "slide", "deck"],
         _ => &[],
     }
 }
@@ -2605,8 +2609,11 @@ mod tests {
     #[test]
     fn inferred_domain_affinity_prevents_cross_app_subtool_crosstalk() {
         let index = bundled_craft_subtools().unwrap();
-        assert_eq!(index.len(), 5802);
+        assert_eq!(index.len(), 6572);
         assert!(index.iter().all(|e| e.domain.is_some() && !e.subdomain.is_empty()));
+        assert_eq!(encode_opt_domain(Some(AppDomain::WebResearch)), 13);
+        assert_eq!(encode_opt_domain(Some(AppDomain::Effect)), 14);
+        assert_eq!(decode_opt_domain(14).unwrap(), Some(AppDomain::Effect));
 
         let cases = [
             ("Create a CAD drawing and export to DXF", "cad"),

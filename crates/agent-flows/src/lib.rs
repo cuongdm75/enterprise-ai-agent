@@ -9,7 +9,8 @@ pub use store::{FlowFormat, FlowStore};
 pub use templates::{
     builtin_flow_graphs, default_business_jira_triage_graph, default_cad_qto_graph,
     default_doc_to_deck_graph, default_mail_triage_graph, default_media_brief_graph,
-    default_meeting_notes_actions_graph, default_pdf_grid_word_graph, flow_graph_from_job,
+    default_meeting_notes_actions_graph, default_pdf_grid_word_graph,
+    default_video_vfx_pipeline_graph, flow_graph_from_job,
 };
 
 #[cfg(test)]
@@ -178,6 +179,12 @@ mod tests {
         assert_eq!(d.id, "doc-to-deck");
         assert!(d.servers.contains(&"pdf".to_string()));
         assert!(d.servers.contains(&"deck".to_string()));
+
+        let v = compile_graph(&default_video_vfx_pipeline_graph()).unwrap();
+        assert_eq!(v.id, "video-vfx-pipeline");
+        assert!(v.servers.contains(&"effect".to_string()));
+        assert!(v.servers.contains(&"film".to_string()));
+        assert_eq!(v.steps.len(), 3);
 
         let g = FlowGraph {
             id: "biz-ro".into(),

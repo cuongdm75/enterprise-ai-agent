@@ -804,6 +804,27 @@ pub fn extended_tools_for_app(app: AppKind) -> Option<Value> {
                 }
             }
         ]),
+        AppKind::Effect => json!([
+            schema_tool_ann("doc_inspect", "Inspect the project overview and active composition (null when no composition is active).", json!({}), &[], true, false),
+            schema_tool_ann("get_project", "Project overview: file path, dirty flag, bit depth, items, active comp id, current time (s), selected layers and undo stack.", json!({}), &[], true, false),
+            schema_tool_ann("get_comp", "A composition: id, name, size, frame rate, duration, work area, background and its layers.", json!({ "comp": { "type": ["integer", "string"] } }), &[], true, false),
+            schema_tool_ann("get_layer", "A layer's property tree (transform, masks, effects, text, shape contents).", json!({ "comp": { "type": ["integer", "string"] }, "depth": { "type": "integer" }, "flat": { "type": "boolean" }, "layer": { "type": ["integer", "string"] }, "time": { "type": "number" } }), &["layer"], true, false),
+            schema_tool_ann("get_property", "Read one property value, keyframes and expression.", json!({ "comp": { "type": ["integer", "string"] }, "layer": { "type": ["integer", "string"] }, "path": { "type": "string" }, "time": { "type": "number" } }), &["layer", "path"], true, false),
+            schema_tool_ann("set_property", "Set a property value, keyframe at time, or expression.", json!({ "comp": { "type": ["integer", "string"] }, "expression": { "type": "string" }, "layer": { "type": ["integer", "string"] }, "path": { "type": "string" }, "time": { "type": "number" }, "timeBase": { "type": "string", "enum": ["layer", "comp"] }, "value": {} }), &["layer", "path"], false, true),
+            schema_tool_ann("add_keyframe", "Add keyframes to a property with optional interpolation.", json!({ "comp": { "type": ["integer", "string"] }, "interpolation": { "type": "string", "enum": ["linear", "bezier", "hold", "easyEase", "easyEaseIn", "easyEaseOut"] }, "keys": { "type": "array", "items": { "type": "object", "properties": { "time": { "type": "number" }, "value": {} }, "required": ["time"] } }, "layer": { "type": ["integer", "string"] }, "path": { "type": "string" }, "time": { "type": "number" }, "timeBase": { "type": "string", "enum": ["layer", "comp"] }, "value": {} }), &["layer", "path"], false, true),
+            schema_tool_ann("add_effect", "Apply an effect to a layer and optionally set its parameters.", json!({ "comp": { "type": ["integer", "string"] }, "effect": { "type": "string" }, "layer": { "type": ["integer", "string"] }, "values": { "type": "object", "additionalProperties": true } }), &["layer", "effect"], false, true),
+            schema_tool_ann("list_effects", "List registered effects with id, name, category, GPU and 32-bpc support.", json!({ "compact": { "type": "boolean" }, "filter": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("list_fonts", "List available font families for text layers.", json!({ "query": { "type": "string" }, "rescan": { "type": "boolean" }, "variable": { "type": "boolean" } }), &[], true, false),
+            schema_tool_ann("get_state", "Current editor state plus engine capabilities summary.", json!({}), &[], true, false),
+            schema_tool_ann("command_list", "List engine commands: id, label, menu path, shortcut, params doc and enabled status.", json!({ "compact": { "type": "boolean" }, "enabled_only": { "type": "boolean" }, "filter": { "type": "string" }, "schemas": { "type": "boolean" } }), &[], true, false),
+            schema_tool_ann("command_run", "Run any engine command by id with JSON params.", json!({ "id": { "type": "string" }, "params": { "type": "object", "additionalProperties": true } }), &["id"], false, true),
+            schema_tool_ann("command_batch", "Run commands in order, returning each result or error.", json!({ "steps": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "params": { "type": "object" } }, "required": ["id"] } }, "stop_on_error": { "type": "boolean" } }), &["steps"], false, true),
+            schema_tool_ann("render_frame", "Render a composition frame (or contact sheet for `times`) as PNG.", json!({ "columns": { "type": "integer", "minimum": 1 }, "comp": { "type": ["integer", "string"] }, "inline": { "type": "boolean" }, "labels": { "type": "boolean" }, "max_side": { "type": "integer" }, "path": { "type": "string" }, "time": { "type": "number" }, "times": { "type": "array", "items": { "type": "number" } }, "transparent": { "type": "boolean" } }), &[], true, false),
+            schema_tool_ann("render_preview", "Render a composition frame preview (or contact sheet for `times`) as PNG.", json!({ "columns": { "type": "integer", "minimum": 1 }, "comp": { "type": ["integer", "string"] }, "labels": { "type": "boolean" }, "max_side": { "type": "integer" }, "time": { "type": "number" }, "times": { "type": "array", "items": { "type": "number" } }, "transparent": { "type": "boolean" } }), &[], true, false),
+            schema_tool_ann("open_project", "Open a project (.ecproj path, demo: true, or new: true).", json!({ "demo": { "type": "boolean" }, "new": { "type": "boolean" }, "path": { "type": "string" } }), &[], false, true),
+            schema_tool_ann("save_project", "Save the project to its current file or to `path` (.ecproj).", json!({ "path": { "type": "string" } }), &[], false, false),
+            schema_tool_ann("agent_folders", "Return read_folder and write_folder configured for agent file access.", json!({}), &[], true, false),
+        ]),
         _ => return None,
     };
     Some(list)
@@ -1842,6 +1863,17 @@ pub fn real_artcraft_schema_tools(app: AppKind) -> Option<Vec<Value>> {
             schema_tool_ann("batch", "Run atomic FigCraft batch commands.", json!({ "commands": { "type": "array" } }), &["commands"], false, false),
             schema_tool_ann("save_file", "Save FigCraft file.", json!({ "path": { "type": "string" } }), &["path"], false, false),
         ],
+        AppKind::Effect => vec![
+            schema_tool_ann("list_commands", "List engine commands: id, label, menu path, shortcut, params doc and enabled status.", json!({ "compact": { "type": "boolean" }, "enabled_only": { "type": "boolean" }, "filter": { "type": "string" }, "schemas": { "type": "boolean" } }), &[], true, false),
+            schema_tool_ann("describe_command", "Describe one engine command in full including JSON Schema.", json!({ "command": { "type": "string" }, "id": { "type": "string" } }), &[], true, false),
+            schema_tool_ann("execute_command", "Run any engine command by id with JSON params.", json!({ "command": { "type": "string" }, "id": { "type": "string" }, "params": { "type": "object", "additionalProperties": true } }), &[], false, true),
+            schema_tool_ann("batch", "Run several engine commands in one call as ONE undo step.", json!({ "atomic": { "type": "boolean" }, "label": { "type": "string" }, "steps": { "type": "array", "items": { "type": "object", "properties": { "command": { "type": "string" }, "params": { "type": "object", "additionalProperties": true } }, "required": ["command"] } } }), &["steps"], false, true),
+            schema_tool_ann("run_script", "Run JavaScript with an After Effects-style scripting object model.", json!({ "code": { "type": "string" }, "name": { "type": "string" } }), &["code"], false, true),
+            schema_tool_ann("undo", "Undo the last `steps` edits (default 1).", json!({ "expect": { "type": "string" }, "steps": { "type": "integer", "minimum": 1 } }), &[], false, true),
+            schema_tool_ann("redo", "Redo `steps` undone edits (default 1).", json!({ "expect": { "type": "string" }, "steps": { "type": "integer", "minimum": 1 } }), &[], false, true),
+            schema_tool_ann("history", "List or jump in the branching undo history.", json!({ "expect": { "type": "string" }, "goto": { "type": ["integer", "string"] } }), &[], false, true),
+            schema_tool_ann("script_ui", "Drive ScriptUI windows opened by scripts.", json!({ "action": { "type": "string", "enum": ["list", "get", "click", "set", "close"] }, "result": { "type": "integer" }, "value": {}, "widget": { "type": ["integer", "string"] }, "window": { "type": ["integer", "string"] } }), &[], false, true),
+        ],
         _ => return None,
     };
     Some(tools)
@@ -2022,6 +2054,140 @@ pub fn handle_real_artcraft_tool_call(
         (AppKind::Fig, "run_command") => require_str(args, "command").map(|c| json!({ "executed": c, "ok": true })),
         (AppKind::Fig, "batch") => Ok(json!({ "ok": true })),
         (AppKind::Fig, "save_file") => require_str(args, "path").and_then(|out| write_simple_file(out, "{\"type\":\"figcraft\",\"nodes\":[]}\n")),
+
+        (AppKind::Effect, "doc_inspect") | (AppKind::Effect, "get_project") => Ok(json!({
+            "path": docs.get("effect-1").and_then(|d| d.get("path")).cloned().unwrap_or(Value::Null),
+            "dirty": false,
+            "bitDepth": 8,
+            "activeComp": 1,
+            "items": [{ "id": 1, "name": "Main", "type": "Composition", "width": 1920, "height": 1080, "duration": 5.0, "layerCount": 0 }],
+            "time": 0.0,
+            "selectedLayers": [],
+            "undoStack": []
+        })),
+        (AppKind::Effect, "get_comp") => Ok(json!({
+            "id": 1,
+            "name": args.get("comp").cloned().unwrap_or_else(|| json!("Main")),
+            "width": 1920,
+            "height": 1080,
+            "frameRate": 30.0,
+            "duration": 5.0,
+            "workArea": [0.0, 5.0],
+            "background": [0.0, 0.0, 0.0],
+            "layers": []
+        })),
+        (AppKind::Effect, "get_layer") => (|| {
+            let layer = args.get("layer").ok_or_else(|| "missing `layer` argument".to_string())?;
+            Ok(json!({ "layer": layer, "properties": [] }))
+        })(),
+        (AppKind::Effect, "get_property") => (|| {
+            let layer = args.get("layer").ok_or_else(|| "missing `layer` argument".to_string())?;
+            let path = require_str(args, "path")?;
+            Ok(json!({ "layer": layer, "path": path, "type": "number", "value": 100.0, "animated": false, "keyframes": [], "expression": "" }))
+        })(),
+        (AppKind::Effect, "set_property") => (|| {
+            let layer = args.get("layer").ok_or_else(|| "missing `layer` argument".to_string())?;
+            let path = require_str(args, "path")?;
+            Ok(json!({
+                "layer": layer,
+                "path": path,
+                "value": args.get("value").cloned().unwrap_or(Value::Null),
+                "time": args.get("time").cloned().unwrap_or(Value::Null),
+                "timeBase": args.get("timeBase").cloned().unwrap_or_else(|| json!("layer")),
+                "expression": args.get("expression").cloned().unwrap_or_else(|| json!(""))
+            }))
+        })(),
+        (AppKind::Effect, "add_keyframe") => (|| {
+            let layer = args.get("layer").ok_or_else(|| "missing `layer` argument".to_string())?;
+            let path = require_str(args, "path")?;
+            let count = args.get("keys").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(1);
+            Ok(json!({ "layer": layer, "path": path, "added": count, "ok": true }))
+        })(),
+        (AppKind::Effect, "add_effect") => (|| {
+            let layer = args.get("layer").ok_or_else(|| "missing `layer` argument".to_string())?;
+            let effect = require_str(args, "effect")?;
+            Ok(json!({ "layer": layer, "effect": effect, "path": "effects/#1", "params": [] }))
+        })(),
+        (AppKind::Effect, "list_effects") => Ok(json!({
+            "effects": [
+                { "id": "ec.stylize.glow", "name": "Glow", "category": "Stylize", "gpu": true, "bpc32": true },
+                { "id": "ec.blur.gaussian", "name": "Gaussian Blur", "category": "Blur & Sharpen", "gpu": true, "bpc32": true }
+            ]
+        })),
+        (AppKind::Effect, "list_fonts") => Ok(json!({
+            "fonts": [{ "family": "Inter", "styles": ["Regular", "Bold"], "origin": "bundled", "variable": false }]
+        })),
+        (AppKind::Effect, "get_state") => Ok(json!({
+            "activeComp": 1,
+            "time": 0.0,
+            "selectedLayers": [],
+            "app": { "version": "0.27.0", "commands": 770, "effects": 308, "gpu": false }
+        })),
+        (AppKind::Effect, "list_commands") | (AppKind::Effect, "command_list") => Ok(json!({
+            "commands": [
+                { "id": "comp.new", "label": "New Composition", "enabled": true },
+                { "id": "layer.newText", "label": "New Text Layer", "enabled": true },
+                { "id": "effect.apply", "label": "Apply Effect", "enabled": true },
+                { "id": "renderQueue.render", "label": "Render Queue", "enabled": true }
+            ]
+        })),
+        (AppKind::Effect, "describe_command") => {
+            let cmd = args.get("command").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+            if cmd.is_empty() {
+                Err("missing `command` or `id` argument".to_string())
+            } else {
+                Ok(json!({ "id": cmd, "label": cmd, "enabled": true, "schema": { "type": "object", "properties": {} } }))
+            }
+        }
+        (AppKind::Effect, "command_run") => require_str(args, "id").map(|id| json!({ "id": id, "executed": id, "ok": true })),
+        (AppKind::Effect, "execute_command") => {
+            let cmd = args.get("command").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+            if cmd.is_empty() {
+                Err("missing `command` or `id` argument".to_string())
+            } else {
+                Ok(json!({ "id": cmd, "executed": cmd, "ok": true }))
+            }
+        }
+        (AppKind::Effect, "command_batch") | (AppKind::Effect, "batch") => (|| {
+            let steps = args.get("steps").and_then(|v| v.as_array()).ok_or_else(|| "missing `steps` array".to_string())?;
+            let results: Vec<Value> = steps.iter().map(|s| {
+                let id = s.get("id").or_else(|| s.get("command")).and_then(|v| v.as_str()).unwrap_or("");
+                json!({ "id": id, "ok": true })
+            }).collect();
+            Ok(json!({ "steps": steps.len(), "results": results }))
+        })(),
+        (AppKind::Effect, "run_script") => require_str(args, "code").map(|_| json!({ "ok": true, "result": Value::Null, "output": "", "error": Value::Null })),
+        (AppKind::Effect, "render_frame") | (AppKind::Effect, "render_preview") => {
+            if let Some(out) = args.get("path").and_then(|v| v.as_str()) {
+                let _ = write_simple_file(out, "mock-png");
+            }
+            Ok(json!({
+                "comp": args.get("comp").cloned().unwrap_or_else(|| json!("Main")),
+                "time": args.get("time").cloned().unwrap_or_else(|| json!(0.0)),
+                "width": 960,
+                "height": 540,
+                "ok": true
+            }))
+        }
+        (AppKind::Effect, "open_project") => {
+            let path = args.get("path").and_then(|v| v.as_str());
+            let id = alloc_doc(docs, next_doc_num, "effect", path);
+            Ok(json!({ "doc": id, "path": path, "ok": true }))
+        }
+        (AppKind::Effect, "save_project") => {
+            if let Some(out) = args.get("path").and_then(|v| v.as_str()) {
+                write_simple_file(out, "{\"format\":\"effectcraft.project\",\"comps\":[]}\n")
+            } else {
+                Ok(json!({ "saved": true, "ok": true }))
+            }
+        }
+        (AppKind::Effect, "undo") | (AppKind::Effect, "redo") => {
+            let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(1);
+            Ok(json!({ "steps": steps, "undoStack": [] }))
+        }
+        (AppKind::Effect, "history") => Ok(json!({ "states": [{ "index": 0, "id": "s0", "label": "Initial", "depth": 0, "current": true, "future": false }] })),
+        (AppKind::Effect, "script_ui") => Ok(json!({ "windows": [], "ok": true })),
+        (AppKind::Effect, "agent_folders") => Ok(json!({ "read_folder": Value::Null, "write_folder": Value::Null })),
 
         _ => return None,
     };

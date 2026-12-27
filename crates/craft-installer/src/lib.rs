@@ -938,6 +938,25 @@ pub fn default_artcraft_mcp_args(
         }
         // gridcraft-cli rejects --automation-read-root / --automation-write-root (exits 1).
         "grid" => vec!["mcp".to_string()],
+        // filmcraft-cli mcp runs headless by default and rejects --headless, --compact,
+        // --automation-read-root, and --automation-write-root with exit code 2.
+        "film" => vec!["mcp".to_string()],
+        // effectcraft-cli mcp supports --headless and repeatable --automation-read-root /
+        // --automation-write-root, but rejects --compact with exit code 2.
+        "effect" => {
+            if has_roots {
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--automation-read-root".to_string(),
+                    read_str,
+                    "--automation-write-root".to_string(),
+                    write_str,
+                ]
+            } else {
+                vec!["mcp".to_string(), "--headless".to_string()]
+            }
+        }
         _ => {
             if probe_mcp_supports_automation_roots(binary_path) {
                 vec![
@@ -3052,6 +3071,35 @@ mod tests {
             vec!["mcp".to_string()]
         );
         assert_eq!(
+            default_artcraft_mcp_args("film", &tmp.path().join("filmcraft-cli.exe"), &root, &root),
+            vec!["mcp".to_string()]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args(
+                "effect",
+                &tmp.path().join("effectcraft-cli.exe"),
+                &root,
+                &root
+            ),
+            vec![
+                "mcp".to_string(),
+                "--headless".to_string(),
+                "--automation-read-root".to_string(),
+                root.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                root.to_string_lossy().to_string(),
+            ]
+        );
+        assert_eq!(
+            default_artcraft_mcp_args(
+                "effect",
+                &tmp.path().join("effectcraft-cli.exe"),
+                Path::new(""),
+                Path::new("")
+            ),
+            vec!["mcp".to_string(), "--headless".to_string()]
+        );
+        assert_eq!(
             default_artcraft_mcp_args("cad", &tmp.path().join("cadcraft-cli.exe"), &root, &root),
             vec![
                 "mcp".to_string(),
@@ -3282,6 +3330,36 @@ mod tests {
             2
         );
         assert!(args.contains(&r2.to_string_lossy().to_string()));
+
+        let film_bin = tmp.path().join("filmcraft-cli.exe");
+        fs::write(&film_bin, b"film").unwrap();
+        assert_eq!(
+            default_artcraft_mcp_args_with_roots("film", &film_bin, &[r1.clone(), r2.clone()], &r1),
+            vec!["mcp".to_string()]
+        );
+
+        let effect_bin = tmp.path().join("effectcraft-cli.exe");
+        fs::write(&effect_bin, b"effect").unwrap();
+        let effect_args = default_artcraft_mcp_args_with_roots(
+            "effect",
+            &effect_bin,
+            &[r1.clone(), r2.clone()],
+            &r1,
+        );
+        assert_eq!(
+            effect_args,
+            vec![
+                "mcp".to_string(),
+                "--headless".to_string(),
+                "--automation-read-root".to_string(),
+                r1.to_string_lossy().to_string(),
+                "--automation-read-root".to_string(),
+                r2.to_string_lossy().to_string(),
+                "--automation-write-root".to_string(),
+                r1.to_string_lossy().to_string(),
+            ]
+        );
+        assert!(!effect_args.iter().any(|a| a == "--compact"));
     }
 
     #[tokio::test]

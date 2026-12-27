@@ -350,25 +350,25 @@ binary_name = "lightcraft-cli"
 [[extra_apps]]
 app = "effect"
 display_name = "EffectCraft"
-version = "0.26.0"
+version = "0.27.0"
 repo = "cuongdm75/effectcraft"
 upstream_repo = "storytold/effectcraft"
 asset_stem = "effectcraft"
 mcp_args = ["mcp"]
 
 [extra_apps.targets.windows]
-url = "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-0.26.0-windows-x64-portable.zip"
-sha256 = "f644a1b66f91051e338f01370fb05932f6115dbfefb197f82d8fa6afa5bea20d"
+url = "https://github.com/storytold/effectcraft/releases/download/v0.27.0/effectcraft-0.27.0-windows-x64-portable.zip"
+sha256 = "304bb6a717a4776baaa6aebe8356d669fae64ba3e029f831bec70584c08bcb23"
 binary_name = "effectcraft-cli.exe"
 
 [extra_apps.targets.macos]
-url = "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-cli-0.26.0-macos-universal.zip"
-sha256 = "07bab56824ada3801cefee396beb901b275196fcbe9da80dc967744dc1703a90"
+url = "https://github.com/storytold/effectcraft/releases/download/v0.27.0/effectcraft-cli-0.27.0-macos-universal.zip"
+sha256 = "b09123f6c7e2e2a1fcc43ce07b43ea93b2a79948e531b61f0f531d587a1c49d6"
 binary_name = "effectcraft-cli"
 
 [extra_apps.targets.linux]
-url = "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-0.26.0-linux-x86_64.tar.gz"
-sha256 = "d176035efd5abb0a8b55e387504aa9cf71d00b4fbd562d20f68fadf6fec73757"
+url = "https://github.com/storytold/effectcraft/releases/download/v0.27.0/effectcraft-0.27.0-linux-x86_64.tar.gz"
+sha256 = "dc9374a70cc151a4a00ceea2dbfa0e90181c6fa89d74d111890794a62c0cb285"
 binary_name = "effectcraft-cli"
 
 [[extra_apps]]

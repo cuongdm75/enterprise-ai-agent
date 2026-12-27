@@ -1322,10 +1322,10 @@ tags = ["command_list"]
 
 [tools."film__command_run"]
 domain = "film"
-append_description = "Chạy lệnh dựng phim FilmCraft theo id và params (`id`, `params`, ví dụ `file.newProject`, `file.newSequence`, `timeline.place`, `timeline.razor`)."
+append_description = "Chạy lệnh dựng phim FilmCraft theo id và params (`id`, `params`, ví dụ `file.newProject`, `file.newSequence`, `timeline.place`, `timeline.razor`, `captions.import`, `captions.export`, `file.exportMedia`). Lưu ý: chỉnh màu dùng `lumetri` (không phải `color_grading`), template chỉ hỗ trợ `.fcgt` (không hỗ trợ `.mogrt`), `effects.setInterpolation`/`effects.deleteKeyframe` dùng `mediaTime` theo ticks (254016000000 ticks/giây)."
 is_core = true
 is_destructive = false
-tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "chạy lệnh video", "chay lenh video", "cắt ghép video", "cat ghep video", "command run", "thêm phụ đề", "them phu de"]
+tags = ["film", "filmcraft", "video", "mp4", "mkv", "webm", "fcproj", "dựng phim", "dung phim", "dựng video", "dung video", "chỉnh sửa video", "chinh sua video", "ghép video", "ghep video", "nối video", "noi video", "cắt ghép video", "cat ghep video", "phụ đề", "phu de", "srt", "vtt", "chuyển cảnh", "chuyen canh", "chỉnh màu video", "lumetri", "timeline", "render video", "xuất mp4", "xuat mp4", "command run", "thêm phụ đề", "them phu de"]
 
 [tools."film__doc_inspect"]
 domain = "film"
@@ -1336,10 +1336,10 @@ tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng
 
 [tools."film__media_import"]
 domain = "film"
-append_description = "Nhập file video, âm thanh hoặc chuỗi ảnh vào dự án FilmCraft (`paths`, `bin`, `image_sequence`)."
+append_description = "Nhập file video, âm thanh hoặc chuỗi ảnh (MP4/MOV/MKV/PNG/ProRes 4444 alpha từ EffectCraft) vào dự án FilmCraft (`paths`, `bin`, `image_sequence`)."
 is_core = true
 is_destructive = false
-tags = ["film", "filmcraft", "video", "mp4", "dựng phim", "dung phim", "dựng video", "dung video", "phụ đề", "phu de", "timeline", "nhập media", "nhap media", "nhập video", "nhap video", "media import"]
+tags = ["film", "filmcraft", "video", "mp4", "mkv", "mov", "prores", "dựng phim", "dung phim", "dựng video", "dung video", "ghép video", "ghep video", "phụ đề", "phu de", "timeline", "nhập media", "nhap media", "nhập video", "nhap video", "media import"]
 
 [tools."film__project_inspect"]
 domain = "film"
@@ -1432,3 +1432,215 @@ is_core = false
 is_destructive = true
 replace_tags = true
 tags = ["ui_automation"]
+
+# ==================== EFFECT ====================
+
+[tools."effect__add_effect"]
+domain = "effect"
+append_description = "Áp hiệu ứng VFX lên layer và đặt tham số trong một bước undo (`layer`, `effect`, `values`, `comp`; ví dụ `Gaussian Blur`, `Glow`, `ec.color.levels`)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "motion graphics", "compositing", "after effects", "kỹ xảo", "ky xao", "hiệu ứng vfx", "hieu ung vfx", "đồ họa chuyển động", "do hoa chuyen dong", "glow", "blur", "chroma key", "add effect"]
+
+[tools."effect__add_keyframe"]
+domain = "effect"
+append_description = "Thêm keyframe và easing (`linear`/`bezier`/`hold`/`easyEase`) cho thuộc tính layer (`layer`, `path`, `time` hoặc `keys`, `timeBase`: mặc định `layer`, nên truyền `\"comp\"` khi layer bị lệch/trim)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "motion graphics", "keyframe", "animation", "easing", "chuyển động", "chuyen dong", "kỹ xảo", "ky xao", "add keyframe"]
+
+[tools."effect__agent_folders"]
+domain = "effect"
+append_description = "Report allowed automation read/write sandbox folders for EffectCraft."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["effectcraft", "sandbox", "folders"]
+
+[tools."effect__batch"]
+domain = "effect"
+append_description = "Chạy hàng loạt lệnh EffectCraft thành MỘT bước undo nguyên tử (`steps`: `[{command, params?}]`, `atomic`, `label`). Hỗ trợ tham chiếu ngược `$1.layer`."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "motion graphics", "compositing", "batch", "atomic", "chạy hàng loạt", "chay hang loat", "kỹ xảo", "ky xao"]
+
+[tools."effect__command_batch"]
+domain = "effect"
+append_description = "Alias of `effect__batch`: run commands sequentially (`steps`: `[{id, params?}]`, `stop_on_error`). Prefer `effect__batch` for atomic undo."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["alias", "effectcraft", "command_batch"]
+
+[tools."effect__command_list"]
+domain = "effect"
+append_description = "Alias of `effect__list_commands`: discover EffectCraft command IDs (`filter`, `enabled_only`, `compact`, `schemas`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["alias", "effectcraft", "command_list"]
+
+[tools."effect__command_run"]
+domain = "effect"
+append_description = "Alias of `effect__execute_command`: run one EffectCraft command by `id` (`id`, `params`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["alias", "effectcraft", "command_run"]
+
+[tools."effect__describe_command"]
+domain = "effect"
+append_description = "Inspect full parameter schema and enabled state of one EffectCraft command (`command` or `id`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["effectcraft", "describe_command", "schema"]
+
+[tools."effect__doc_inspect"]
+domain = "effect"
+append_description = "Kiểm tra tổng quan dự án EffectCraft (`.ecproj`) và composition đang hoạt động dạng JSON."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "ecproj", "project", "comp", "kiểm tra dự án vfx", "kiem tra du an vfx", "doc inspect"]
+
+[tools."effect__execute_command"]
+domain = "effect"
+append_description = "Chạy lệnh engine EffectCraft theo `command` (hoặc `id`) và `params` (ví dụ `comp.new`, `layer.newText`, `layer.newSolid`, `layer.newShape`, `layer.setTrackMatte`, `layer.precompose`, `renderQueue.add`, `renderQueue.render`). Thời gian tính bằng giây; `prop.set`/`prop.addKey` mặc định `timeBase: \"layer\"`."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "motion graphics", "compositing", "after effects", "kỹ xảo", "ky xao", "đồ họa chuyển động", "do hoa chuyen dong", "xóa phông", "xoa phong", "tách nền", "tach nen", "track matte", "precomp", "execute command"]
+
+[tools."effect__get_comp"]
+domain = "effect"
+append_description = "Đọc thông tin composition (kích thước, fps, duration, danh sách layer trên xuống dưới, blend mode, parent, track matte)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "comp", "composition", "layers", "get comp"]
+
+[tools."effect__get_layer"]
+domain = "effect"
+append_description = "Đọc cây thuộc tính của layer (transform, masks, effects, text, shapes) để lấy `path` chính xác (`layer`, `comp`, `flat`, `depth`, `time`)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "layer", "properties", "transform", "get layer"]
+
+[tools."effect__get_project"]
+domain = "effect"
+append_description = "Đọc tổng quan dự án EffectCraft (đường dẫn `.ecproj`, bit depth, items, active comp, thời gian hiện tại, undo stack)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "ecproj", "project", "get project"]
+
+[tools."effect__get_property"]
+domain = "effect"
+append_description = "Đọc giá trị, keyframes và expression của một thuộc tính layer theo thời gian composition (`layer`, `path`, `time`, `comp`)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "property", "keyframe", "expression", "get property"]
+
+[tools."effect__get_state"]
+domain = "effect"
+append_description = "Xem trạng thái editor hiện hành và năng lực build EffectCraft (active comp, selection, codecs, GPU/effect counts)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "state", "capabilities", "get state"]
+
+[tools."effect__history"]
+domain = "effect"
+append_description = "List branching undo history or jump to a state (`goto`, `expect`). Jumping mutates current state."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["effectcraft", "history", "undo"]
+
+[tools."effect__list_commands"]
+domain = "effect"
+append_description = "Discover EffectCraft engine command IDs (`filter`, `enabled_only`, `compact`, `schemas`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["effectcraft", "list_commands"]
+
+[tools."effect__list_effects"]
+domain = "effect"
+append_description = "Discover the 308 registered VFX effects, categories, GPU and 32-bpc support (`filter`, `compact`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["effectcraft", "list_effects", "vfx"]
+
+[tools."effect__list_fonts"]
+domain = "effect"
+append_description = "List bundled and installed font families usable in EffectCraft text layers (`query`, `variable`, `rescan`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["effectcraft", "list_fonts", "typography"]
+
+[tools."effect__open_project"]
+domain = "effect"
+append_description = "Mở dự án EffectCraft (`.ecproj`), tạo mới (`new: true`) hoặc mở demo (`demo: true`)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "ecproj", "open project", "new project", "mở dự án", "mo du an"]
+
+[tools."effect__redo"]
+domain = "effect"
+append_description = "Redo undone EffectCraft edits (`steps`, `expect`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["effectcraft", "redo", "history"]
+
+[tools."effect__render_frame"]
+domain = "effect"
+append_description = "Kết xuất khung hình composition tại `time` hoặc contact sheet nhiều thời điểm (`times`) ra PNG; hỗ trợ `transparent: true` để xuất RGBA kiểm tra alpha overlay."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "render", "preview", "alpha", "rgba", "contact sheet", "xuất khung hình", "xuat khung hinh", "xem trước vfx", "xem truoc vfx"]
+
+[tools."effect__render_preview"]
+domain = "effect"
+append_description = "Alias of `effect__render_frame`: render composition preview frame or contact sheet as PNG (`time`, `times`, `transparent`, `max_side`)."
+is_core = false
+is_destructive = false
+replace_tags = true
+tags = ["alias", "effectcraft", "render_preview"]
+
+[tools."effect__run_script"]
+domain = "effect"
+append_description = "Execute After Effects-style ExtendScript JavaScript (`code`, `name`). Disabled when MCP sandbox roots are active."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["effectcraft", "script", "extendscript", "javascript"]
+
+[tools."effect__save_project"]
+domain = "effect"
+append_description = "Lưu dự án EffectCraft ra file `.ecproj` hiện tại hoặc đường dẫn mới (`path`)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "ecproj", "save project", "lưu dự án", "luu du an"]
+
+[tools."effect__script_ui"]
+domain = "effect"
+append_description = "Drive ScriptUI dialogs/palettes opened by scripts (`action`, `window`, `widget`, `value`, `result`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["effectcraft", "ui_automation", "scriptui"]
+
+[tools."effect__set_property"]
+domain = "effect"
+append_description = "Đặt giá trị tĩnh, keyframe hoặc biểu thức JS cho thuộc tính layer (`layer`, `path`, `value`, `time`, `timeBase`: mặc định `layer` / nên truyền `\"comp\"`, `expression`)."
+is_core = true
+is_destructive = false
+tags = ["effect", "effectcraft", "vfx", "motion graphics", "property", "expression", "keyframe", "chuyển động", "chuyen dong", "set property"]
+
+[tools."effect__undo"]
+domain = "effect"
+append_description = "Undo EffectCraft edits (`steps`, `expect`)."
+is_core = false
+is_destructive = true
+replace_tags = true
+tags = ["effectcraft", "undo", "history"]

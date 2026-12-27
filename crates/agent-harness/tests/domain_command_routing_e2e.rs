@@ -59,26 +59,26 @@ fn resolve_mock_craft_bin() -> PathBuf {
 }
 
 #[test]
-fn bundled_189_tools_and_5802_subtools_100pct_domain_and_subdomain_coverage() {
+fn bundled_217_tools_and_6572_subtools_100pct_domain_and_subdomain_coverage() {
     let tier1 = bundled_craft_tools().expect("bundled_craft_tools");
-    assert_eq!(tier1.len(), 189);
+    assert_eq!(tier1.len(), 217);
     let mut tier1_servers = HashSet::new();
     for (server_id, _info) in &tier1 {
         let dom = AppDomain::from_server_id(server_id);
         assert!(dom.is_some(), "Tier-1 server `{server_id}` missing AppDomain mapping");
         tier1_servers.insert(server_id.clone());
     }
-    assert_eq!(tier1_servers.len(), 10);
+    assert_eq!(tier1_servers.len(), 11);
 
     let subtools = bundled_craft_subtools().expect("bundled_craft_subtools");
-    assert_eq!(subtools.len(), 5802);
+    assert_eq!(subtools.len(), 6572);
 
     let tmp = TempDir::new().unwrap();
     let shards_dir = tmp.path().join("subtools");
     subtools.save_sharded(&shards_dir).unwrap();
 
     let mut total_from_single_shards = 0usize;
-    for srv in ["word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film"] {
+    for srv in ["word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film", "effect"] {
         let dom = AppDomain::from_server_id(srv).unwrap();
         let single = SubtoolIndex::load_sharded_for_domains(&shards_dir, &[dom]).unwrap();
         assert!(!single.is_empty(), "empty shard for {srv}");
@@ -97,7 +97,7 @@ fn bundled_189_tools_and_5802_subtools_100pct_domain_and_subdomain_coverage() {
             assert!(!entry.subdomain.is_empty() && entry.subdomain != "general");
         }
     }
-    assert_eq!(total_from_single_shards, 5802, "per-domain shards must sum to 100% of 5,802 subtools");
+    assert_eq!(total_from_single_shards, 6572, "per-domain shards must sum to 100% of 6,572 subtools");
 }
 
 #[test]

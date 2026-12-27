@@ -47,7 +47,10 @@ function kindMeta(kind: string): { icon: string; badgeClass: string } {
     case "image":
     case "design":
       return { icon: "🎨", badgeClass };
+    case "vfx":
+      return { icon: "✨", badgeClass };
     case "subtitle":
+    case "video":
       return { icon: "🎬", badgeClass };
     default:
       return { icon: "📁", badgeClass };

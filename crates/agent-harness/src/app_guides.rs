@@ -49,7 +49,7 @@ pub fn build_app_playbooks_with_unlocked(
     let mut sections = Vec::new();
     let ordered = [
         "word", "grid", "deck", "pdf", "cad", "fig", "craft", "mail", "zalo", "note", "solid",
-        "photo", "vector", "film", "research", "board", "scratch",
+        "photo", "vector", "film", "effect", "research", "board", "scratch",
     ];
     for srv in ordered {
         if servers.contains(srv) {
@@ -105,7 +105,8 @@ pub fn build_ecosystem_overview(configured_servers: &[String]) -> String {
         ("solid", "SolidCraft (`solid__*`)", "3D CAD assembly inspection, interference check, BOM/section export (`solid__export_bom`, `solid__section_view`)."),
         ("photo", "PhotoCraft (`photo__*`)", "Raster/layer image editing & export (`photo__doc_new`/`photo__doc_open`, `photo__command_run`/`photo__command_batch`, `photo__doc_save`/`photo__doc_export`)."),
         ("vector", "VectorCraft (`vector__*`)", "Inspect/generate/recolor SVG banners & icons (`vector__create_banner`, `vector__create_icon_set`)."),
-        ("film", "FilmCraft (`film__*`)", "Video timeline, captions & export (`film__media_import`, `film__command_run`/`film__command_batch`, `film__render_preview`)."),
+        ("film", "FilmCraft (`film__*`)", "Video NLE timeline, merging/cutting, transitions, Lumetri color, audio ducking, captions/SRT & export (`film__media_import`, `film__command_run`/`film__command_batch`, `film__render_frame`/`film__render_preview`)."),
+        ("effect", "EffectCraft (`effect__*`)", "VFX, motion graphics, keyframes, masks/track mattes, 308 float effects & alpha-overlay compositing (`effect__get_comp`, `effect__add_effect`, `effect__execute_command`/`effect__batch`, `effect__render_frame`)."),
         ("research", "Web Research (`research__*`)", "Live web search, URL reading & deep grounded research (`research__web_search`, `research__web_read_urls`, `research__deep_research`)."),
         ("board", "Control Board (`board__create_task`)", "Create proposed task cards on the Control Board."),
     ];
@@ -292,9 +293,24 @@ fn playbook_for_server(server: &str, compact_pdf: bool, raw_mcp_unlocked: bool) 
             "- **Workflow**: `vector__read_svg` / `vector__list_artboards` / `vector__check_brand_palette` -> `vector__create_banner {output, width, height, background, accent, headline, subline}` / `vector__create_icon_set {output}` / `vector__recolor` / `vector__outline_text` / `vector__export_png_spec` (keep `<text>` inside `viewBox` width)."
         ),
         "film" => concat!(
-            "### FilmCraft (`film__*`)\n",
-            "- **Lifecycle**: `film__project_inspect` / `film__sequence_inspect` / `film__doc_inspect` -> `film__media_import {paths, bin?, image_sequence?}` -> `film__render_frame {seconds?, max_side?}` / `film__render_preview {seconds?, max_side?}`.\n",
-            "- **Commands (`film__command_list {filter?}` at most once -> `film__command_run {id, params?}` / `film__command_batch {steps, stop_on_error?}`)**: `file.newProject {name}`, `file.newSequence {name, width?, height?, fps?}`, `timeline.place {item|items, track?, time|seconds?}`, `timeline.delete {clips?, ripple?}`, `graphics.newText {text, position?, box?}`, `captions.newTrack {format:\"Subtitle\", name?, language?}`, `captions.add {track?, text, seconds, durationSeconds?}`, `captions.import {path}`, `captions.export {path:\"<workspace>/out.srt\", format:\"srt\"}` (`.srt` lines <= 42 chars, non-overlapping timecodes), `file.exportMedia {path:\"<workspace>/out.mp4\", preset?, format?}`, `export.quick {preset?, path}`."
+            "### FilmCraft (`film__*` — NLE Editing, Audio, Captions & Export)\n",
+            "- **Lifecycle**: `film__project_inspect` / `film__sequence_inspect` / `film__doc_inspect` -> `film__media_import {paths, bin?, image_sequence?}` -> edits -> `film__render_frame {seconds?, max_side?}` / `film__render_preview` -> `file.saveAs` / `file.exportMedia`.\n",
+            "- **Units & Coords**: **`254016000000` ticks/sec** (most cmds accept `seconds`/`frame`/`timecode`, but `effects.setInterpolation`/`effects.deleteKeyframe` require `mediaTime` ticks). Pixel coords top-left `(0,0)`, center `(w/2,h/2)`. `.fcproj` JSON (`file.saveAs` resets `project.name` to file stem).\n",
+            "- **Commands (`film__command_list {filter?}` <=1 -> `film__command_run {id, params?}` / `film__command_batch {steps, stop_on_error?}`)**:\n",
+            "  - *Assemble/Merge/Cut*: `file.newProject`, `file.newSequence {name, width?, height?, fps?}`, `timeline.place {items:[id1,id2,...], track, seconds?}`, `clip.automateToSequence`, `clip.mergeClips`, `clip.nest`, `timeline.razor`, `timeline.trim`, `timeline.delete {ripple?}`, `sequence.addEdit`, `sequence.closeGap`.\n",
+            "  - *Transitions/FX/Color*: `sequence.applyVideoTransition` (default `cross_dissolve`), `sequence.applyAudioTransition` (`constant_power`), `effects.apply` before `effects.setParam` (only `motion`/`opacity`/`time_remap` intrinsic; color grading ID is **`lumetri`**, NOT `color_grading`!; matte `track_matte`; meter `loudness_radar`), `lumetri.applyPreset`, `clip.speedDuration`.\n",
+            "  - *Audio/Titles/Captions/Markers*: `clip.audioGain`, `essentialSound.setType`, `essentialSound.generateDucking`, `graphics.newText`, `graphics.newShape`, `graphics.template.install` (`.fcgt` ONLY — `.mogrt` refused), `captions.newTrack {format:\"Subtitle\"}`, `captions.add`, `captions.import`, `captions.export {format:\"srt\"}` (<=42 chars/line, non-overlapping), `markers.add`.\n",
+            "  - *Export & CLI*: `file.exportMedia {path, preset?, format?}`, `export.quick` (`hevc`/`av1` unavailable; use `h264`/`prores`/`png`). CLI batch: `filmcraft-cli --project P run - --save` (pass `--allow-offline` if offline media; **NEVER** pass `--headless`/`--compact`/root flags to `filmcraft-cli mcp` — exit 2!).\n",
+            "- **Handoff w/ EffectCraft**: Import EffectCraft alpha overlays (ProRes 4444 MOV, PNG Sequence RGBA, WebM VP9 RGBA) onto V2+; timeline XML interchange via `file.exportFcp7Xml`/`file.exportFcpxml`/`file.exportOtio`."
+        ),
+        "effect" => concat!(
+            "### EffectCraft (`effect__*` — VFX, Motion Graphics & Alpha Compositing)\n",
+            "- **When to use**: VFX, kinetic titles, keyframes/easing, masks/track mattes, chroma key, glow/particles/distortion, 3D cameras/lights, and transparent overlays. Use FilmCraft for NLE timeline cutting, audio mixing, captions/SRT, and final MP4 delivery.\n",
+            "- **Lifecycle**: `effect__get_project` / `effect__get_comp` / `effect__get_layer` / `effect__doc_inspect` -> `effect__list_commands` / `effect__command_list` / `effect__describe_command` -> `effect__execute_command` / `effect__batch` (atomic undo + `\"$1.key\"` refs) -> `effect__render_frame` (`times:[...]` contact sheet, `transparent:true` for alpha) -> `effect__save_project` (`.ecproj`).\n",
+            "- **Coords, Units & TimeBase Pitfall**: Top-left `(0,0)`, `+Y` down, `vec3` center `[w/2,h/2,0]`, scale `%`, opacity `0-100`, colors float `0..1` or `#hex`. Time in **seconds**: `prop.set` / `prop.addKey` default to **`timeBase: \"layer\"`** while `prop.get` / `render_frame` use **comp seconds** — pass `\"timeBase\": \"comp\"` on offset/trimmed layers!\n",
+            "- **Core Workflows**: `comp.new`, `layer.addItem`, `layer.newSolid`, `layer.newText`, `layer.newShape`, `layer.newAdjustment`, `layer.newNull`, `layer.newCamera`, `layer.newLight`, `layer.new3dPrimitive`, `effect__set_property`, `effect__add_keyframe` (`keys.easyEase`), `prop.setExpression`, `effect__list_effects` / `effect__add_effect` (308 float/32-bpc effects), `layer.addMask`, `mask.new`, `layer.setMask`, `layer.setTrackMatte`, `layer.setBlendMode`, `layer.precompose`, `layer.setParent`.\n",
+            "- **Render, CLI & Sandbox Quirks**: CLI batch: `effectcraft-cli run --commands -` (stdin JSON/JSONL). MCP uses `--headless` + repeatable automation roots (**NO `--compact`** — exit 2; sandbox disables `run_script`/`script.run`). On Windows, `render` emits a non-fatal `.effectcraft-cleanup-*` warning/dir — filter sequences by `*.png`.\n",
+            "- **FilmCraft ↔ EffectCraft Handoff**: Omit opaque background solids and render alpha overlays via `ProRes` 4444 MOV (`--channels rgba`), `PNG` Sequence (`rgba`), or `WebM` VP9 (`rgba`), then import onto FilmCraft V2+; multi-shot round-trips via `file.importTimeline` / `file.exportTimeline` (`.xml`/`.fcpxml`/`.otio`/`.edl`/`.aaf`/`.omf`)."
         ),
         "board" => concat!(
             "### Control Board (`board__*`)\n",
@@ -331,7 +347,7 @@ mod tests {
     fn playbooks_cover_all_12_craft_apps_plus_bridge_and_board() {
         let all_servers: Vec<String> = [
             "word", "grid", "deck", "pdf", "cad", "fig", "craft", "mail", "zalo", "note", "solid",
-            "photo", "vector", "film", "board",
+            "photo", "vector", "film", "effect", "board",
         ]
         .into_iter()
         .map(str::to_string)
@@ -411,6 +427,15 @@ mod tests {
             "film__media_import",
             "file.exportMedia",
             "captions.export",
+            "254016000000",
+            "lumetri",
+            "effect__get_comp",
+            "effect__add_effect",
+            "effect__execute_command",
+            "effect__batch",
+            "effect__render_frame",
+            "timeBase",
+            "ProRes",
             "board__create_task",
             "doc__ooxml_validate",
             "doc__ooxml_read_part",
@@ -463,6 +488,8 @@ mod tests {
         assert!(ov.contains("PdfCraft (`pdf__*`)** [configured]"));
         assert!(ov.contains("ArtCraft Launcher Bridge (`craft__*`)** [configured]"));
         assert!(ov.contains("FilmCraft (`film__*`)** [not configured]"));
+        assert!(ov.contains("EffectCraft (`effect__*`)** [not configured]"));
+        assert!(ov.contains("effect__execute_command"));
         assert!(ov.contains("MailCraft (`mail__*`)** [not configured]"));
         assert!(ov.contains("Zalo Lite (`zalo__*`)** [not configured]"));
         assert!(ov.contains("photo__command_run"));
@@ -599,5 +626,49 @@ mod tests {
             !deck_pb.contains("keepGoing?"),
             "deck__batch signature must not advertise unsupported `keepGoing?` CLI flag"
         );
+    }
+
+    #[test]
+    fn film_and_effect_playbooks_document_verified_handoff_and_active_filter_isolates() {
+        let film_pb = build_app_playbooks(&["film".into()], &[], false);
+        for needle in [
+            "254016000000",
+            "mediaTime",
+            "lumetri",
+            "color_grading",
+            ".fcgt",
+            ".mogrt",
+            "loudness_radar",
+            "sequence.applyVideoTransition",
+            "filmcraft-cli --project P run - --save",
+            "hevc",
+        ] {
+            assert!(film_pb.contains(needle), "missing `{needle}` in film playbook");
+        }
+
+        let effect_pb = build_app_playbooks(&["effect".into()], &[], false);
+        for needle in [
+            "effect__get_comp",
+            "effect__describe_command",
+            "effect__execute_command",
+            "effect__batch",
+            "effect__render_frame",
+            "timeBase",
+            "effectcraft-cli run --commands -",
+            "--compact",
+            "script.run",
+            ".effectcraft-cleanup-*",
+            "file.exportTimeline",
+        ] {
+            assert!(effect_pb.contains(needle), "missing `{needle}` in effect playbook");
+        }
+
+        // Strict prompt isolation: word-only / empty active overview never leaks FilmCraft or EffectCraft
+        let word_ov = build_active_ecosystem_overview(&["word".into()]);
+        assert!(!word_ov.contains("FilmCraft"));
+        assert!(!word_ov.contains("EffectCraft"));
+        let empty_ov = build_active_ecosystem_overview(&[]);
+        assert!(!empty_ov.contains("FilmCraft"));
+        assert!(!empty_ov.contains("EffectCraft"));
     }
 }

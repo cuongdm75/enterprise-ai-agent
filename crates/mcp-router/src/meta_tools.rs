@@ -85,7 +85,7 @@ where
     let raw = String::deserialize(deserializer)?;
     AppDomain::parse_alias(&raw).ok_or_else(|| {
         serde::de::Error::custom(format!(
-            "unknown application domain `{raw}` (expected one of: word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note)"
+            "unknown application domain `{raw}` (expected one of: word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, effect, solid, mail, note, research)"
         ))
     })
 }
@@ -106,7 +106,7 @@ where
             }
             AppDomain::parse_alias(trimmed).map(Some).ok_or_else(|| {
                 serde::de::Error::custom(format!(
-                    "unknown application domain `{raw}` (expected one of: word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note)"
+                    "unknown application domain `{raw}` (expected one of: word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, effect, solid, mail, note, research)"
                 ))
             })
         }
@@ -277,7 +277,7 @@ pub fn meta_tool_specs() -> Vec<ToolSpec> {
                 },
                 ToolSpec {
                     name: META_TOOL_ACTIVATE.to_string(),
-                    description: "Activate and unlock core tools for a specific application domain or server ID (word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note) into your active toolset for upcoming turns.".to_string(),
+                    description: "Activate and unlock core tools for a specific application domain or server ID (word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, effect, solid, mail, note, research) into your active toolset for upcoming turns.".to_string(),
                     input_schema: activate_schema,
                 },
                 ToolSpec {

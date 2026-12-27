@@ -12,6 +12,7 @@ pub fn builtin_flow_graphs() -> Vec<FlowGraph> {
         default_business_jira_triage_graph(),
         default_cad_qto_graph(),
         default_media_brief_graph(),
+        default_video_vfx_pipeline_graph(),
         default_meeting_notes_actions_graph(),
         default_doc_to_deck_graph(),
     ]
@@ -555,11 +556,19 @@ pub fn default_media_brief_graph() -> FlowGraph {
     tool_tiers.insert("photo__get_image_info".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("photo__check_brand_colors".into(), PermissionTier::ReadOnly);
     tool_tiers.insert("photo__resize_image".into(), PermissionTier::DraftWrite);
-    tool_tiers.insert("film__add_subtitles".into(), PermissionTier::DraftWrite);
-    tool_tiers.insert(
-        "film__generate_storyboard".into(),
-        PermissionTier::DraftWrite,
-    );
+    // Real FilmCraft MCP tools (v0.21.1 verified)
+    tool_tiers.insert("film__project_inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__sequence_inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__doc_inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__render_frame".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__render_preview".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__command_list".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__media_import".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("film__command_run".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("film__command_batch".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("file__inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("file__read_chunk".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("file__write_text".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("deck__new_presentation".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("deck__add_slide".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("deck__add_text_box".into(), PermissionTier::DraftWrite);
@@ -571,6 +580,11 @@ pub fn default_media_brief_graph() -> FlowGraph {
     tool_tiers.insert("mail__save_draft".into(), PermissionTier::DraftWrite);
     tool_tiers.insert("mail__send".into(), PermissionTier::ExternalSideEffect);
     // Mock-craft-mcp compatibility
+    tool_tiers.insert("film__add_subtitles".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert(
+        "film__generate_storyboard".into(),
+        PermissionTier::DraftWrite,
+    );
     tool_tiers.insert("deck__create_deck".into(), PermissionTier::DraftWrite);
 
     FlowGraph {
@@ -634,8 +648,8 @@ pub fn default_media_brief_graph() -> FlowGraph {
                 y: 60.0,
                 config: json!({
                     "server": "film",
-                    "tool": "film__add_subtitles",
-                    "description": "Tạo file phụ đề video teaser 15s chuẩn <= 42 ký tự/dòng.",
+                    "tool": "film__command_run",
+                    "description": "Tạo file phụ đề video teaser 15s chuẩn <= 42 ký tự/dòng qua `film__command_run` (`captions.newTrack` / `captions.add` / `captions.export`) hoặc `file__write_text` (legacy mock: `film__add_subtitles`).",
                     "expected_output": "teaser_15s.srt"
                 }),
             },
@@ -647,8 +661,8 @@ pub fn default_media_brief_graph() -> FlowGraph {
                 y: 200.0,
                 config: json!({
                     "server": "film",
-                    "tool": "film__generate_storyboard",
-                    "description": "Lập bảng phân cảnh storyboard chi tiết.",
+                    "tool": "film__project_inspect",
+                    "description": "Lập bảng phân cảnh storyboard chi tiết khớp `teaser_15s.srt` qua `film__project_inspect` / `film__command_run` / `file__write_text` (legacy mock: `film__generate_storyboard`).",
                     "expected_output": "storyboard.md"
                 }),
             },
@@ -688,6 +702,101 @@ pub fn default_media_brief_graph() -> FlowGraph {
             FlowEdge { id: "d6".into(), source: "film_srt".into(), target: "deck_review".into(), condition: None },
             FlowEdge { id: "d7".into(), source: "film_story".into(), target: "deck_review".into(), condition: None },
             FlowEdge { id: "d8".into(), source: "deck_review".into(), target: "gate_media".into(), condition: None },
+        ],
+        tool_tiers,
+        updated_at: None,
+    }
+}
+
+pub fn default_video_vfx_pipeline_graph() -> FlowGraph {
+    let mut tool_tiers = BTreeMap::new();
+    // EffectCraft (v0.27.0 verified)
+    tool_tiers.insert("effect__doc_inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("effect__get_comp".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("effect__describe_command".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("effect__list_effects".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("effect__render_frame".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("effect__render_preview".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("effect__open_project".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("effect__save_project".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("effect__execute_command".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("effect__command_run".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("effect__batch".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("effect__add_keyframe".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("effect__add_effect".into(), PermissionTier::DraftWrite);
+    // FilmCraft (v0.21.1 verified)
+    tool_tiers.insert("film__project_inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__sequence_inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__command_list".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__render_frame".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__render_preview".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("film__media_import".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("film__command_run".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("film__command_batch".into(), PermissionTier::DraftWrite);
+    // Local file verification
+    tool_tiers.insert("file__inspect".into(), PermissionTier::ReadOnly);
+
+    FlowGraph {
+        id: "video-vfx-pipeline".to_string(),
+        name: "Video VFX Pipeline: EffectCraft -> FilmCraft".to_string(),
+        description: "Tạo overlay chuyển động/VFX trong suốt bằng EffectCraft (ProRes 4444 RGBA hoặc PNG Sequence RGBA), ghép lên track V2+ trong FilmCraft cùng footage gốc, chỉnh màu Lumetri/âm thanh/phụ đề SRT và xuất MP4 H.264.".to_string(),
+        tainted_input: false,
+        nodes: vec![
+            FlowNode {
+                id: "trig_vfx".into(),
+                kind: FlowNodeKind::Trigger,
+                label: "Nhận footage & brief VFX".into(),
+                x: 40.0,
+                y: 120.0,
+                config: json!({
+                    "trigger_type": "manual",
+                    "extensions": ["mp4", "mov", "fcproj", "ecproj", "md"]
+                }),
+            },
+            FlowNode {
+                id: "effect_overlay".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "EffectCraft: Dựng VFX/Title RGBA".into(),
+                x: 280.0,
+                y: 120.0,
+                config: json!({
+                    "server": "effect",
+                    "tool": "effect__batch",
+                    "description": "Tạo comp không nền solid (`comp.new` -> `layer.newText` / `layer.newShape` -> `effect__add_keyframe` với `timeBase: \"comp\"` -> `effect__add_effect` vd `ec.stylize.glow`), kiểm tra bằng `effect__render_frame {transparent:true}` và lưu `.ecproj` (hoặc CLI `effectcraft-cli render --format prores --prores 4444 --channels rgba --out overlay.mov`; nếu xuất PNG sequence phải lọc `*.png` để né `.effectcraft-cleanup-*`).",
+                    "expected_output": "overlay.mov"
+                }),
+            },
+            FlowNode {
+                id: "film_assemble".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "FilmCraft: Ghép timeline & hậu kỳ".into(),
+                x: 540.0,
+                y: 120.0,
+                config: json!({
+                    "server": "film",
+                    "tool": "film__command_batch",
+                    "description": "Import footage + `overlay.mov` qua `film__media_import`, dựng timeline (`timeline.place`, `timeline.razor`, `sequence.applyVideoTransition`), chỉnh màu `lumetri`, ducking `essentialSound.generateDucking`, tạo phụ đề `captions.newTrack` / `captions.add` / `captions.export` (ticks = `254016000000`/s).",
+                    "expected_output": "project.fcproj"
+                }),
+            },
+            FlowNode {
+                id: "film_export".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "FilmCraft: Kiểm chứng & xuất MP4".into(),
+                x: 800.0,
+                y: 120.0,
+                config: json!({
+                    "server": "film",
+                    "tool": "film__command_run",
+                    "description": "Kiểm tra frame bằng `film__render_frame`, sau đó xuất H.264 MP4 qua `film__command_run` (`file.exportMedia`) hoặc CLI `filmcraft-cli export final.mp4 --format h264` (trên Windows hiện `hevc`/`av1` unavailable). Xác nhận file đích bằng `file__inspect`.",
+                    "expected_output": "final.mp4"
+                }),
+            },
+        ],
+        edges: vec![
+            FlowEdge { id: "v1".into(), source: "trig_vfx".into(), target: "effect_overlay".into(), condition: None },
+            FlowEdge { id: "v2".into(), source: "effect_overlay".into(), target: "film_assemble".into(), condition: None },
+            FlowEdge { id: "v3".into(), source: "film_assemble".into(), target: "film_export".into(), condition: None },
         ],
         tool_tiers,
         updated_at: None,
@@ -904,6 +1013,7 @@ pub fn flow_graph_from_job(job: &Job, steps: &[Step], name: Option<&str>) -> Flo
                     | "vector"
                     | "fig"
                     | "film"
+                    | "effect"
                     | "board"
             );
             let node_id = format!("step_{}", idx + 1);

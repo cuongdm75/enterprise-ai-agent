@@ -117,6 +117,8 @@ export interface ArtifactDto {
     | "cad"
     | "vector"
     | "image"
+    | "video"
+    | "vfx"
     | "subtitle"
     | "design"
     | "markdown"

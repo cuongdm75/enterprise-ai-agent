@@ -54,8 +54,8 @@ impl SkillProposalGuard {
     pub fn default_known_server_prefixes() -> BTreeSet<String> {
         [
             "file", "doc", "scratch", "board", "research", "image", "word", "grid", "deck", "pdf",
-            "cad", "photo", "film", "mail", "note", "vector", "fig", "solid", "mock", "zalo",
-            "craft",
+            "cad", "photo", "film", "effect", "mail", "note", "vector", "fig", "solid", "mock",
+            "zalo", "craft",
         ]
         .into_iter()
         .map(String::from)
@@ -1843,8 +1843,43 @@ fn expand_bilingual_artcraft_tokens(folded_prompt: &str, tokens: &mut BTreeSet<S
             &["coauthoring", "proposal", "spec", "documentation"],
         ),
         (
-            &["anh dong", "hoat hinh", "filmcraft"],
-            &["gif", "animated"],
+            &[
+                "anh dong",
+                "hoat hinh",
+                "filmcraft",
+                "chinh sua video",
+                "dung phim",
+                "ghep video",
+                "noi video",
+                "cat video",
+                "cat ghep",
+                "phu de",
+                "srt",
+                "chuyen canh",
+                "chinh mau",
+                "lumetri",
+                "timeline",
+                "render video",
+                "xuat mp4",
+            ],
+            &["gif", "animated", "video", "srt", "media"],
+        ),
+        (
+            &[
+                "effectcraft",
+                "vfx",
+                "motion graphics",
+                "ky xao",
+                "xoa phong",
+                "tach nen",
+                "chroma key",
+                "compositing",
+                "do hoa chuyen dong",
+                "keyframe",
+                "track matte",
+                "green screen",
+            ],
+            &["vfx", "motion", "compositing", "keyframe", "video"],
         ),
     ];
 
@@ -2139,7 +2174,7 @@ pub fn format_active_skills_prompt(skills: &[SkillDocument]) -> String {
     }
 }
 
-fn default_enterprise_skills() -> [(&'static str, &'static str); 10] {
+fn default_enterprise_skills() -> [(&'static str, &'static str); 11] {
     [
         ("docx", include_str!("../../../skills/document-skills/docx/SKILL.md")),
         ("pdf", include_str!("../../../skills/document-skills/pdf/SKILL.md")),
@@ -2347,13 +2382,14 @@ version: 1.2.0
             "media-campaign-production",
             r#"---
 name: media-campaign-production
-description: "Lên kế hoạch sản xuất truyền thông đa kênh: slide thuyết trình, thiết kế vector/ảnh, kịch bản video & phụ đề SRT."
+description: "Lên kế hoạch sản xuất truyền thông đa kênh: slide thuyết trình, thiết kế vector/ảnh, dựng video FilmCraft, kỹ xảo EffectCraft & phụ đề SRT."
 allowed-tools:
   - deck__*
   - photo__*
   - vector__*
   - fig__*
   - film__*
+  - effect__*
   - word__*
 argument-hint: "<brief chiến dịch hoặc sản phẩm truyền thông>"
 tags:
@@ -2365,8 +2401,9 @@ tags:
   - poster
   - vector
   - srt
+  - vfx
   - truyen thong
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Quy trình Sản xuất Chiến dịch Truyền thông Đa kênh
@@ -2376,9 +2413,48 @@ version: 1.0.0
 2. **Sản xuất tài sản nội dung theo công cụ phù hợp**:
    - **Slide thuyết trình (`deck__*`)**: cấu trúc 1 ý chính/slide, tiêu đề ngắn gọn, phân bổ dữ liệu trực quan.
    - **Đồ họa & hình ảnh (`vector__*`, `photo__*`, `fig__*`)**: giữ nhất quán bảng màu, tỷ lệ khung hình và vùng an toàn văn bản.
-   - **Video & Phụ đề (`film__*`)**: xuất kịch bản phân cảnh + tệp phụ đề `.srt` chuẩn timing, không chồng lấn timecode.
+   - **Dựng video & Phụ đề (`film__*`)**: dùng `film__media_import`, sau đó `film__command_run` (`file.newProject`, `file.newSequence`, `timeline.place`, `sequence.applyVideoTransition`, `effects.apply` với `lumetri`, `captions.newTrack` / `captions.add` / `captions.export`, `file.exportMedia`). `.srt` <= 42 ký tự/dòng, không chồng lấn timecode.
+   - **Kỹ xảo & Motion Graphics (`effect__*`)**: nếu cần title động/overlay có alpha, tạo bằng `effect__execute_command` / `effect__batch` và kiểm chứng qua `effect__render_frame` trước khi ghép vào V2+ trên FilmCraft.
 3. **Bàn giao đồng bộ**:
-   - Lưu toàn bộ tài sản vào workspace với tên tệp rõ ràng và liệt kê danh sách tệp kèm hướng dẫn sử dụng.
+   - Kiểm tra preview bằng `film__render_frame` / `effect__render_frame`, lưu toàn bộ tài sản vào workspace với tên tệp rõ ràng và liệt kê danh sách tệp kèm hướng dẫn sử dụng.
+"#,
+        ),
+        (
+            "vfx-motion-compositing",
+            r#"---
+name: vfx-motion-compositing
+description: "Tạo kỹ xảo VFX, motion graphics, tiêu đề động, mask/track matte bằng EffectCraft và ghép overlay alpha vào timeline FilmCraft."
+allowed-tools:
+  - effect__*
+  - film__*
+argument-hint: "<mô tả hiệu ứng VFX, title động hoặc video cần ghép>"
+tags:
+  - vfx
+  - motion
+  - compositing
+  - keyframe
+  - video
+  - effectcraft
+  - filmcraft
+  - ky xao
+  - xoa phong
+version: 1.0.0
+---
+
+# Quy trình VFX, Motion Graphics & Ghép Alpha (EffectCraft ↔ FilmCraft)
+
+1. **Phân vai rõ ràng**:
+   - **EffectCraft (`effect__*`)**: VFX, motion graphics, keyframe/easing, mask, track matte, chroma key, glow/blur/distortion, camera/light 3D, title động có kênh alpha.
+   - **FilmCraft (`film__*`)**: ghép nối timeline nhiều clip, cắt/trim/ripple, transition, trộn âm thanh, chỉnh màu `lumetri`, phụ đề `.srt`, xuất `.mp4` cuối.
+2. **Thiết lập & dựng composition trong EffectCraft (`effect__*`)**:
+   - Kiểm tra trạng thái bằng `effect__get_project` / `effect__get_comp` / `effect__get_layer`.
+   - Gom thao tác tạo comp & layer trong `effect__batch` (atomic undo + tham chiếu `"$1.key"`): `comp.new`, `layer.newSolid`, `layer.newText`, `layer.newShape`, `layer.addMask`, `layer.setTrackMatte`, `layer.setBlendMode`, `layer.precompose`.
+   - Hoạt hóa thuộc tính bằng `effect__set_property` / `effect__add_keyframe` (hoặc `prop.set` / `prop.addKey`, **lưu ý luôn truyền `timeBase: "comp"`** cho layer bị dịch/cắt; dùng `keys.easyEase`, `prop.setExpression`, `effect__add_effect` / `effect.apply`).
+   - Kiểm chứng **bắt buộc** bằng `effect__render_frame` (`transparent: true` cho overlay alpha, `times: [...]` để soi chuyển động dạng contact sheet) và `effect__save_project`.
+3. **Bàn giao overlay alpha sang FilmCraft (`film__*`)**:
+   - Bỏ solid nền đục khi cần trong suốt; xuất bằng ProRes 4444 MOV (`--channels rgba`), PNG Sequence (`rgba`, lọc `*.png` để tránh thư mục `.effectcraft-cleanup-*` trên Windows), hoặc WebM VP9 (`rgba`).
+   - Trong FilmCraft: `film__media_import` -> `film__command_run` (`timeline.place` lên track V2+, `file.exportMedia`), dùng `film__render_frame` để QA khung hình ghép cuối cùng.
+   - Round-trip timeline nhiều shot qua `file.importTimeline` / `file.exportTimeline`.
 "#,
         ),
     ]
@@ -2441,7 +2517,7 @@ mod tests {
         let store = SkillStore::new(dir.path().to_path_buf());
 
         let defaults = store.list_skills().unwrap();
-        assert_eq!(defaults.len(), 10);
+        assert_eq!(defaults.len(), 11);
         let ids: Vec<&str> = defaults.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -2454,6 +2530,7 @@ mod tests {
                 "pdf",
                 "pptx",
                 "quote-budget-report",
+                "vfx-motion-compositing",
                 "visual-card-and-chart",
                 "xlsx",
             ]
@@ -2469,7 +2546,7 @@ mod tests {
         .unwrap();
 
         let all = store.list_skills().unwrap();
-        assert_eq!(all.len(), 11);
+        assert_eq!(all.len(), 12);
         let flat = all.iter().find(|s| s.id == "custom-flat-note").unwrap();
         assert_eq!(flat.source, "flat");
         assert_eq!(flat.frontmatter.allowed_tools, vec!["note__*"]);
@@ -2511,9 +2588,9 @@ mod tests {
         store.delete_skill("bao-cao-tuan").unwrap();
         assert!(store.get_skill("bao-cao-tuan").is_err());
 
-        // Reset defaults restores all 10 defaults
+        // Reset defaults restores all 11 defaults
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 10);
+        assert_eq!(reset.len(), 11);
 
         // Import from path (directory SKILL.md without explicit name uses parent dir slug)
         let import_src_dir = dir.path().join("_import_tmp").join("custom-imported-flow");
@@ -2897,10 +2974,10 @@ mod tests {
         let listed_ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(listed_ids, vec!["docx", "my-custom", "pdf", "pptx", "xlsx"]);
 
-        // Manifest written with all 10 built-in slugs
+        // Manifest written with all 11 built-in slugs
         let manifest_raw = fs::read_to_string(root.join(".seeded_versions.json")).unwrap();
         let manifest: BTreeMap<String, String> = serde_json::from_str(&manifest_raw).unwrap();
-        assert_eq!(manifest.len(), 10);
+        assert_eq!(manifest.len(), 11);
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
         assert_eq!(manifest.get("pdf").map(String::as_str), Some("2.2.0"));
         assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.3.0"));
@@ -3023,16 +3100,16 @@ mod tests {
         // No backups should have been created since nothing was overwritten
         assert!(!root.join(".backups").exists());
 
-        // reset_defaults() restores all 10 built-in skills and refreshes .seeded_versions.json
+        // reset_defaults() restores all 11 built-in skills and refreshes .seeded_versions.json
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 10);
+        assert_eq!(reset.len(), 11);
         assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.3.0");
         assert_eq!(store.get_skill("pdf").unwrap().frontmatter.version, "2.2.0");
         assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.3.0");
         let manifest: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(root.join(".seeded_versions.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest.len(), 10);
+        assert_eq!(manifest.len(), 11);
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
     }
 }

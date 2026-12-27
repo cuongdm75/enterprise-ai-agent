@@ -419,7 +419,7 @@ impl PolicyEngine {
                 }
                 worst
             }
-            "photo__command_run" | "film__command_run" => {
+            "photo__command_run" | "film__command_run" | "effect__execute_command" | "effect__command_run" => {
                 let server = tool_name.split_once("__").map(|(s, _)| s).unwrap_or("");
                 let id = args
                     .get("id")
@@ -428,7 +428,7 @@ impl PolicyEngine {
                     .unwrap_or("");
                 classify_internal_command(server, id, self.hitl_level)
             }
-            "photo__command_batch" | "film__command_batch" => {
+            "photo__command_batch" | "film__command_batch" | "effect__batch" | "effect__command_batch" => {
                 let server = tool_name.split_once("__").map(|(s, _)| s).unwrap_or("");
                 let Some(arr) = args.get("steps").and_then(|v| v.as_array()) else {
                     return PermissionTier::DraftWrite;
@@ -589,14 +589,14 @@ impl PolicyEngine {
                         })
                 });
             }
-            "photo__command_run" | "film__command_run" => {
+            "photo__command_run" | "film__command_run" | "effect__execute_command" | "effect__command_run" => {
                 let cmd = args
                     .and_then(|a| a.get("id").or_else(|| a.get("command")))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 return is_external_internal_command(cmd);
             }
-            "photo__command_batch" | "film__command_batch" => {
+            "photo__command_batch" | "film__command_batch" | "effect__batch" | "effect__command_batch" => {
                 let Some(arr) = args.and_then(|a| a.get("steps")).and_then(|v| v.as_array()) else {
                     return false;
                 };
@@ -706,7 +706,11 @@ impl PolicyEngine {
                     return self.is_tainted_destructive_tool(&inner, inner_args, depth + 1);
                 }
             }
-            "pdf__command_batch" | "photo__command_batch" | "film__command_batch" => {
+            "pdf__command_batch"
+        | "photo__command_batch"
+        | "film__command_batch"
+        | "effect__batch"
+        | "effect__command_batch" => {
                 let server = tool_name.split_once("__").map(|(s, _)| s).unwrap_or("");
                 if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
                     return arr.iter().any(|item| {
@@ -727,7 +731,7 @@ impl PolicyEngine {
                     });
                 }
             }
-            "photo__command_run" | "film__command_run" => {
+            "photo__command_run" | "film__command_run" | "effect__execute_command" | "effect__command_run" => {
                 let id = args
                     .get("id")
                     .or_else(|| args.get("command"))
@@ -1797,6 +1801,9 @@ fn is_system_impact_internal_command(cmd: &str) -> bool {
     let lower = cmd.trim().to_ascii_lowercase();
     lower == "appload"
         || lower == "-appload"
+        || lower == "script.run"
+        || lower == "script.runtasks"
+        || lower.starts_with("scriptui.")
         || lower.starts_with("plugin.install")
         || lower.starts_with("plugin.publish")
 }
@@ -1980,7 +1987,7 @@ pub fn is_system_impact_tool(tool_name: &str, args: Option<&Value>) -> bool {
                     .is_some_and(is_system_impact_internal_command)
             });
         }
-        "photo__command_run" | "film__command_run" => {
+        "photo__command_run" | "film__command_run" | "effect__execute_command" | "effect__command_run" => {
             let Some(cmd) = args
                 .and_then(|a| a.get("id").or_else(|| a.get("command")))
                 .and_then(|v| v.as_str())
@@ -1989,7 +1996,7 @@ pub fn is_system_impact_tool(tool_name: &str, args: Option<&Value>) -> bool {
             };
             return is_system_impact_internal_command(cmd);
         }
-        "photo__command_batch" | "film__command_batch" => {
+        "photo__command_batch" | "film__command_batch" | "effect__batch" | "effect__command_batch" => {
             let Some(arr) = args.and_then(|a| a.get("steps")).and_then(|v| v.as_array()) else {
                 return false;
             };
@@ -2017,7 +2024,11 @@ pub fn is_system_impact_tool(tool_name: &str, args: Option<&Value>) -> bool {
     // (b) Arbitrary code/plugin execution inside Craft apps
     if matches!(
         tool_name,
-        "pdf__js_run" | "pdf__js_event" | "pdf__link_run_javascript"
+        "pdf__js_run"
+            | "pdf__js_event"
+            | "pdf__link_run_javascript"
+            | "effect__run_script"
+            | "effect__script_ui"
     ) {
         return true;
     }
@@ -2171,7 +2182,7 @@ pub fn classify_approval_kind(tool_name: &str, args: &Value, summary: &str) -> A
             }
             return ApprovalKind::DestructiveTool;
         }
-        "photo__command_run" | "film__command_run" => {
+        "photo__command_run" | "film__command_run" | "effect__execute_command" | "effect__command_run" => {
             let cmd = args
                 .get("id")
                 .or_else(|| args.get("command"))
@@ -2182,7 +2193,7 @@ pub fn classify_approval_kind(tool_name: &str, args: &Value, summary: &str) -> A
             }
             return ApprovalKind::DestructiveTool;
         }
-        "photo__command_batch" | "film__command_batch" => {
+        "photo__command_batch" | "film__command_batch" | "effect__batch" | "effect__command_batch" => {
             if let Some(arr) = args.get("steps").and_then(|v| v.as_array())
                 && arr.iter().any(|item| {
                     item.get("id")
@@ -2236,6 +2247,10 @@ fn is_meta_executor(tool_name: &str) -> bool {
             | "photo__command_batch"
             | "film__command_run"
             | "film__command_batch"
+            | "effect__execute_command"
+            | "effect__command_run"
+            | "effect__batch"
+            | "effect__command_batch"
             | "mail__execute"
             | "mail__batch"
             | "note__execute"
@@ -2591,7 +2606,11 @@ fn validate_value_for_tool(
             }
             return Ok(());
         }
-        "pdf__command_run" | "photo__command_run" | "film__command_run" => {
+        "pdf__command_run"
+        | "photo__command_run"
+        | "film__command_run"
+        | "effect__execute_command"
+        | "effect__command_run" => {
             let server = tool_name.split_once("__").map(|(s, _)| s).unwrap_or("");
             let cmd = obj
                 .get("id")
@@ -2607,7 +2626,11 @@ fn validate_value_for_tool(
             }
             return Ok(());
         }
-        "pdf__command_batch" | "photo__command_batch" | "film__command_batch" => {
+        "pdf__command_batch"
+        | "photo__command_batch"
+        | "film__command_batch"
+        | "effect__batch"
+        | "effect__command_batch" => {
             let server = tool_name.split_once("__").map(|(s, _)| s).unwrap_or("");
             if let Some(Value::Array(steps)) = obj.get_mut("steps") {
                 for step in steps {
@@ -4642,5 +4665,23 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(dec, PolicyDecision::RequireApproval { .. }));
+
+        // EffectCraft script execution must never auto-allow
+        assert!(is_system_impact_tool("effect__run_script", None));
+        assert!(is_system_impact_tool("effect__script_ui", None));
+        assert!(is_system_impact_tool(
+            "effect__execute_command",
+            Some(&json!({"command": "script.run", "params": {"code": "alert(1)"}}))
+        ));
+        let (dec_ec, _) = engine
+            .evaluate(
+                "effect__run_script",
+                &json!({"code": "app.project"}),
+                &ws,
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(dec_ec, PolicyDecision::RequireApproval { .. }));
     }
 }

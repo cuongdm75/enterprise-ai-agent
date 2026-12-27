@@ -1956,7 +1956,7 @@ fn format_diagnose_routing_output(
         Some(raw) => {
             let parsed = mcp_router::AppDomain::parse_alias(raw).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "unknown app domain `{raw}` (expected e.g. word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, solid, mail, note)"
+                    "unknown app domain `{raw}` (expected e.g. word, excel/grid, powerpoint/deck, autocad/cad, pdf, fig, photo, vector, film, effect, solid, mail, note)"
                 )
             })?;
             Some(parsed)

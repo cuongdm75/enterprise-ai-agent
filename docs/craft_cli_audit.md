@@ -1,6 +1,6 @@
 # Báo Cáo Kiểm Toán Môi Trường Craft / ArtCraft CLI & MCP
 
-**Ngày kiểm toán**: 2026-12-15  
+**Ngày kiểm toán**: 2026-12-15 *(cập nhật FilmCraft 0.21.1 & bổ sung EffectCraft 0.27.0 ngày 2026-12-27)*  
 **Máy mục tiêu**: Windows x64 (`d:\enterprise-ai-agent`)  
 **Phạm vi**: Khám phá toàn bộ binary `*-cli.exe` và MCP server thuộc hệ sinh thái Craft / ArtCraft trên máy (ưu tiên bộ công cụ Office: Word/DOCX, Excel/XLSX, PowerPoint/PPTX, PDF), kiểm chứng thực nghiệm `--version`, `--help`, `<subcommand> --help`, khả năng batch/stdin/JSON/schema, đối chiếu `tools/list` qua MCP stdio thực tế, và phân loại năng lực thực thi (`CLI-direct`, `CLI-batch`, `MCP-stateful`, `Hybrid`) phục vụ nâng cấp kiến trúc **Adaptive Hybrid MCP + Direct CLI**.
 
@@ -8,19 +8,19 @@
 
 ## 1. Tóm Tắt Điều Hành (Executive Summary)
 
-1. **Tổng số ứng dụng Craft có `*-cli.exe` đã cài đặt trên máy**: **11 ứng dụng** (đủ **4/4 ứng dụng Office trọng tâm**: `word`, `grid`, `deck`, `pdf`, cộng thêm `cad`, `fig`, `mail`, `note`, `photo`, `film`, và `craft-anything`), cùng **1 MCP aggregator** (`craft-ai-mcp.exe`) và **1 test mock server** (`mock-craft-mcp.exe`).
+1. **Tổng số ứng dụng Craft có `*-cli.exe` đã kiểm chứng**: **11 ứng dụng đã cài đặt trên máy** (đủ **4/4 ứng dụng Office trọng tâm**: `word`, `grid`, `deck`, `pdf`, cộng thêm `cad`, `fig`, `mail`, `note`, `photo`, `film`, và `craft-anything`), cùng **1 ứng dụng VFX mới kiểm chứng live từ bản portable** (**EffectCraft `0.27.0`**, chưa cài vào `installed.json`), **1 MCP aggregator** (`craft-ai-mcp.exe`) và **1 test mock server** (`mock-craft-mcp.exe`).
 2. **Không có binary Craft nào nằm trong `PATH` hệ thống**: Toàn bộ binary phân tán ở **2 nguồn chính**:
    - **EAA-managed runtime** (`%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\<app>\<version>\*-cli.exe`): Chứa **10 ứng dụng** đã cấu hình sẵn trong `%LOCALAPPDATA%\EnterpriseAIAgent\data\config.toml` và `data\apps\installed.json`. **Lưu ý quan trọng**: nhiều bản ở đây **mới hơn** hoặc là **bản fork chuyên biệt** so với `C:\Program Files\ArtCraft\` (`word 0.21.0` vs `0.20.2`, `mail 0.18.0` vs `0.16.0`, `pdf 0.23.1-vector.1` fork có `vectors`/`export-dxf` vs `0.23.2` upstream).
    - **ArtCraft Launcher / System install** (`C:\Program Files\ArtCraft\`, `C:\Program Files\MailCraft\`, `C:\Program Files\Craft Anything\`, `%LOCALAPPDATA%\Programs\ArtCraft\Launcher\`): Chứa 8 bộ cài desktop + CLI và `craft-ai-mcp.exe`.
 3. **Phát hiện thực nghiệm cốt lõi về Stdin / Batch (tránh lỗi thiết kế cho `CliExecutor`)**:
-   - Trong 4 ứng dụng Office, **CHỈ `wordcraft-cli` hỗ trợ pipe trực tiếp qua stdin (`run --script -`)** (đã kiểm chứng `exit 0`).
+   - Trong 4 ứng dụng Office, **CHỈ `wordcraft-cli` hỗ trợ pipe trực tiếp qua stdin (`run --script -`)** (đã kiểm chứng `exit 0`). Với media/VFX, cả **`filmcraft-cli` (`run -`)** lẫn **`effectcraft-cli` (`run --commands -`)** đều hỗ trợ stdin trực tiếp (đã kiểm chứng `exit 0`).
    - **`gridcraft-cli` (`run --script -`)**, **`deckcraft-cli` (`run --cmd-file -`)**, **`pdfcraft-cli` (`run --script -`)**, và **`figcraft-cli` (`run -`)** đều **KHÔNG hỗ trợ `-` làm stdin** — trả về `exit 1` với `os error 2: The system cannot find the file specified`. Do đó `CliExecutor` bắt buộc phải hỗ trợ chiến lược **Temp-File Batch** (ghi script tạm `.jsonl` / `.txt` / `.json` vào workspace scratch, truyền path, rồi dọn dẹp) bên cạnh stdin pipe cho `wordcraft-cli` và `filmcraft-cli`.
    - **`photocraft-cli`** cung cấp thêm chế độ **`serve`** (JSON-lines stateful daemon trên stdio hoặc `127.0.0.1:<PORT>`), hoạt động như một giao thức batch/RPC nhẹ thay thế MCP.
 4. **Tính đồng nhất của Catalog & Schema**:
    - `pdfcraft-cli tools` xuất đầy đủ **224** JSON Schema (`input_schema`, `read_only`, `command`) — lý tưởng cho kiểm tra `jsonschema` trước khi chạy.
    - `word`, `grid`, `cad`, `fig`, `mail`, `photo`, `film`, `craft-anything` đều hỗ trợ `commands --json` (hoặc `commands` xuất JSON mặc định ở `cad`).
    - **Ngoại lệ cần lưu ý**: `deckcraft-cli commands` và `notecraft-cli commands` chỉ xuất **plain text** (bỏ qua `--json`), và `notecraft-cli --help` trả về **`exit 1`** (parser thủ công, chỉ in usage khi không truyền tham số).
-5. **Ứng dụng chưa cài đặt (Missing vs Manifest)**: Trong `crates/craft-installer/craft-manifest.toml`, còn **4 app lõi** (`solid`, `vector`, `skylark`, `zalo`) và **9/10 `extra_apps`** (`light`, `effect`, `ani`, `design`, `sound`, `texture`, `material`, `stencil`, `loop`) chưa cài binary trên máy (mặc dù `LightCraft` và `EffectCraft` có thư mục cấu hình/dữ liệu tồn dư).
+5. **Ứng dụng chưa cài đặt (Missing vs Manifest)**: Trong `crates/craft-installer/craft-manifest.toml`, còn **4 app lõi** (`solid`, `vector`, `skylark`, `zalo`) và **9/10 `extra_apps`** (`light`, `effect`, `ani`, `design`, `sound`, `texture`, `material`, `stencil`, `loop`) chưa cài binary vào `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\` (mặc dù `LightCraft` và `EffectCraft` có thư mục cấu hình/dữ liệu tồn dư; riêng **EffectCraft `0.27.0`** đã tải và kiểm chứng live độc lập tại scratch, và manifest đã đồng bộ lên `0.27.0`).
 
 ---
 
@@ -73,7 +73,8 @@
 | Nhóm manifest | App (`binary_name`) | Trạng thái trên máy | Dấu vết cấu hình / thư mục tìm thấy |
 |---|---|---|---|
 | `[[apps]]` (Core) | `solid` (`solidcraft-cli.exe`), `vector` (`vectorcraft-cli.exe`), `skylark` (`Skylark.exe`), `zalo` (`ctdozlite.exe`) | **Chưa cài** | Chỉ khai báo trong `crates/craft-installer/craft-manifest.toml` |
-| `[[extra_apps]]` | `light` (`lightcraft-cli.exe`), `effect` (`effectcraft-cli.exe`) | **Chưa cài binary** | Có dữ liệu tồn dư `%APPDATA%\LightCraft\ui.json`, `%LOCALAPPDATA%\EffectCraft\`, `%USERPROFILE%\Pictures\LightCraft Library` |
+| `[[extra_apps]]` | `effect` (`effectcraft-cli.exe`) | **Chưa cài vào `installed.json`** *(đã khảo sát live bản portable `v0.27.0`)* | Manifest đã đồng bộ lên **`v0.27.0`** (upstream `storytold/effectcraft`). Có dữ liệu tồn dư `%LOCALAPPDATA%\EffectCraft\`. |
+| `[[extra_apps]]` | `light` (`lightcraft-cli.exe`) | **Chưa cài binary** | Có dữ liệu tồn dư `%APPDATA%\LightCraft\ui.json`, `%USERPROFILE%\Pictures\LightCraft Library` |
 | `[[extra_apps]]` | `ani`, `design`, `sound`, `texture`, `material`, `stencil`, `loop` | **Chưa cài** | Chỉ khai báo trong `crates/craft-installer/craft-manifest.toml` |
 | Khác (ngoài manifest) | `DriveCraft` (`%LOCALAPPDATA%\Programs\DriveCraft\drivecraft.exe`) | Đã cài GUI + `rclone.exe` | Không có `drivecraft-cli.exe` hay MCP server |
 
@@ -284,21 +285,30 @@
 ### 4.10. FilmCraft — `filmcraft-cli.exe` (`0.21.1`)
 
 - **Domain đề xuất**: `media.video`
-- **Parser**: Custom parser. Exit codes: `0` success, `1` command failed hoặc offline media khi không có `--allow-offline`, `2` usage error.
+- **Nguồn & Trạng thái release**: `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\film\0.21.1\filmcraft-cli.exe` (`103,257,456` B; kèm GUI `filmcraft.exe`, `143,834,992` B, portable install). Upstream `storytold/filmcraft` stable mới nhất: **`v0.21.1`** (`cuongdm75/filmcraft` trả 404; có nightly mới hơn).
+- **Parser**: Custom parser (`<subcommand> --help` in cùng usage gốc, exit `0`). Exit codes: `0` success, `1` command failed hoặc export/render gặp offline media khi không có `--allow-offline`, `2` usage error.
 - **Tùy chọn global**: `--project <p.fcproj>`, `--demo`, `--save` (có cơ chế **file-lock tuần tự** khi nhiều run cùng ghi 1 project), `--save-as <p.fcproj>`, `--bridge <127.0.0.1:PORT>`, `--data-dir <dir>`, `--keep-going`, `--compact`.
-- **Subcommands & Tham số**:
+- **Hệ tọa độ, Thời gian & Project format**:
+  - **Timebase**: **`254016000000` ticks/giây** (khớp Adobe Premiere Pro; chia chẵn cho 24/25/30/48/50/60/23.976/29.97/59.94 fps và 44.1/48/96 kHz). Một số lệnh (vd `effects.setInterpolation`, `effects.deleteKeyframe`) yêu cầu `mediaTime` theo ticks.
+  - **Tọa độ**: Gốc `(0, 0)` ở góc trên-trái, `+X` sang phải, `+Y` xuống dưới (sequence 1280×720 có tâm mặc định `[640.0, 360.0]`).
+  - **Định dạng `.fcproj`**: UTF-8 JSON (`schema_version: 19`). Lưu ý: `file.saveAs` ghi đè `project.name` theo filename stem.
+- **Catalog đã kiểm chứng**:
+  - **748 lệnh / 44 namespaces** (`graphics`: 83, `timeline`: 58, `clip`: 57, `file`: 57, `sequence`: 51, `project`: 40, `edit`: 39, `multicam`: 35, `markers`: 33, `script`: 29, `trim`: 24, `captions`: 23, `mixer`: 20, `export`: 19, `media`: 17, `effects`: 16, ...).
+  - **304 effects/transitions**: 131 video effects, 58 audio effects, 112 video transitions, 3 audio transitions. Intrinsic clip effects cố định: `motion` (index 0), `opacity` (index 1), `time_remap` (index 2); hiệu ứng thêm bắt đầu từ index `3`. **Lưu ý ID**: Color Grading là **`lumetri`** (không phải `color_grading`), Track Matte Key là **`track_matte`**, Loudness Meter là **`loudness_radar`**.
+  - **45 export presets / 19 formats**: có `h264`, `prores` (đến `4444xq` hỗ trợ alpha), `dnxhr`, `apv`, `mjpeg`, `mxf-op1a`, `mxf-opatom`, `png`, `tiff`, `bmp`, `jpg`, `tga`, `dpx`, `exr`, `gif`, `wav`, `aiff`, `aac`, `mp3`, `flac`. Trên host hiện tại **`hevc` và `av1` báo `available: false`**.
+  - **Hạn chế quan trọng**: từ chối `.mogrt` (chỉ nhận 8 template `.fcgt` built-in); TTS mặc định chỉ `en-US` robotic (`basic-female`/`basic-male`); `render`/`export` in thống kê thời gian ra `stderr` kể cả khi exit `0` (cẩn thận khi dùng `2>&1` trong PowerShell); thiếu tham số ở một số lệnh (vd `file.newBin`) tự tạo giá trị mặc định thay vì báo lỗi.
 
 | Subcommand | Tham số bắt buộc | Tham số tùy chọn & Kiểu | Output / Ghi chú |
 |---|---|---|---|
 | `exec` | `<id>` | `[key=value ...]` hoặc `'<json params>'` | Chạy 1 lệnh engine, in JSON (hỗ trợ `seconds=`, `frame=`, `timecode=`, ticks = `254016000000`/s) |
-| `run` | `<script.jsonl \| ->` | *(global `--project`, `--save`, `--keep-going`, `--compact`)* | **Hỗ trợ stdin `-` trực tiếp** (**đã test `rc=0`**), JSONL `{"id","params"}`/dòng (`#` comment ok). Tự chờ `file.exportMedia` hoàn tất trước bước tiếp theo. |
-| `commands` / `describe` | — / `<id>` | `[filter]`, `[--json]` | **748** lệnh JSON (`205,780` B) + `describe <id>` chi tiết |
+| `run` | `<script.jsonl \| ->` | *(global `--project`, `--save`, `--save-as`, `--keep-going`, `--compact`)* | **Hỗ trợ stdin `-` trực tiếp** (**đã test `rc=0`**), JSONL `{"id","params"}`/dòng (`#` comment ok). Tự chờ `file.exportMedia` hoàn tất trước bước tiếp theo trừ `"wait": false`. |
+| `commands` / `describe` | — / `<id>` | `[filter]`, `[--json]` | **748** lệnh JSON / **44** namespaces (`214,503` B raw) + `describe <id>` chi tiết |
 | `inspect` | — | `[project\|sequence]` | JSON cây project / sequence đang mở |
 | `import` | `<file>...` | — | Import media vào project |
-| `export` | `<out>` (hoặc `--list-presets [query]`) | `[--preset name]`, `[--format h264\|hevc\|prores\|dnxhr\|apv\|mjpeg\|mxf-op1a\|png\|wav\|aac\|mp3...]`, `[--range]`, `[--start s --end s]`, `[--settings json]`, `[--gpu-rendering auto\|off]`, `[--scale f]`, `[--quality 0-100]`, `[--no-audio]`, `[--queue]`, `[--allow-offline]` | Export video/audio headless và chờ hoàn tất |
-| `render` | `--seconds S`, `--out f.png` | `[--scale 0.5]`, `[--allow-offline]` | Render 1 frame PNG kiểm chứng trực quan |
-| `probe` / `bench-decode` | `<media>` | `[--image-sequence]` / `[--frames N]` | JSON metadata media (MXF/Ogg/BWF) |
-| `mcp` | — | `[--bridge]` | MCP stdio (**17** tools, `10,954` B schema / ~`2,738` tok) |
+| `export` | `<out>` (hoặc `--list-presets [query]`) | `[--preset name]`, `[--format f]`, `[--range r]`, `[--start s --end s]`, `[--settings json]`, `[--gpu-rendering auto\|off]`, `[--scale f]`, `[--quality 0-100]`, `[--no-audio]`, `[--queue]`, `[--allow-offline]` | Export video/audio headless (45 preset; `hevc`/`av1` `available: false` trên host) |
+| `render` | `--seconds S`, `--out f.png` | `[--scale 0.5]`, `[--allow-offline]` | Render 1 frame PNG kiểm chứng trực quan (~53–67 ms @ scale 0.5) |
+| `probe` / `bench-decode` | `<media>` | `[--image-sequence]` / `[--frames N]` | JSON metadata media (MXF/Ogg/BWF/image sequence) |
+| `mcp` | — | **Chỉ hỗ trợ**: `--bridge <127.0.0.1:PORT>`, `--demo`, `--data-dir <dir>`, `--project <p.fcproj>` | MCP stdio (**17** tools: 9 headless + 8 live-GUI `ui_*`; `10,391` B compressed schema / ~`2,598` tok; 2 resources `filmcraft://document`, `filmcraft://commands`, 0 prompts). **KHÔNG chấp nhận** `--headless`, `--compact`, `--automation-read-root`, `--automation-write-root`, `--save`, `--save-as`, `--keep-going` (**exit 2 ngay lập tức!**). |
 
 ---
 
@@ -308,6 +318,50 @@
 - **Parser**: `clap` chuẩn. Global options: `--format json|jsonl|md|text|csv|tsv` (hoặc `--output-format`), `--json`, `--project <*.cany>` (lưu bền vững evidence ledger, memory, journal), `--allow-run`, `--deep`, `--clean-room`.
 - **Đặc điểm nổi bật**: **Toàn bộ 323 tool** thuộc **17 toolsets** (`core`: 37, `native`: 55, `formats`: 36, `projects`: 29, `adb`: 24, `browser`: 22, `setup`: 20, `application`: 17, `runtime`: 14, `apple`: 14, `android`: 14, `javascript`: 11, `frida`: 9, `managed`: 8, `build`: 6, `java`: 6, `database`: 1) đều là **subcommand trực tiếp** trên CLI (`craft-anything-cli <tool> --help`).
 - **Subcommands chính**: `triage <PATH>`, `report [PATH] [--html] [--out FILE] [--no-evidence]`, `commands [--json]` (**323** tools, `131,166` B), `capabilities`, `chat`, `rebuild`, `setup`, `doctor`, `uninstall`, `ai`, `mcp` (**39** tools mặc định, **`42,574` B schema / ~`10,643` tok** — nặng thứ 2 toàn bộ suite; dùng `list_toolsets`/`enable_toolset` để mở thêm toolset động).
+
+---
+
+### 4.12. EffectCraft — `effectcraft-cli.exe` (`0.27.0` live survey & manifest)
+
+- **Domain đề xuất**: `media.effect` *(VFX, motion graphics, compositing, keyframe/easing, animated titles/overlays)*
+- **Trạng thái cài đặt & manifest**:
+  - **Chưa cài** vào `%LOCALAPPDATA%\EnterpriseAIAgent\data\apps\installed.json`.
+  - `crates/craft-installer/craft-manifest.toml` khai báo `effect` trong **`[[extra_apps]]`** ở **`v0.27.0`** (đồng bộ với upstream `storytold/effectcraft` `v0.27.0`).
+  - Upstream **`storytold/effectcraft` mới nhất là `v0.27.0`** (phát hành `2026-12-20`, asset `effectcraft-0.27.0-windows-x64-portable.zip`, SHA-256 `304bb6a717a4776baaa6aebe8356d669fae64ba3e029f831bec70584c08bcb23`, đã kiểm chứng live; binary `effectcraft-cli.exe` `154,856,824` B).
+- **Parser**: Custom parser (`<subcommand> --help` in cùng usage gốc, exit `0`). Target addressing: `<comp>` (id/name/`-`), `<layer>` (id/`#n`/name).
+- **Global flags**: `--project F.ecproj | --demo | --empty`, `--save | --save-as F`, `--bridge PORT`, `--json`, `--gpu` (mặc định CPU software compositor nếu không truyền `--gpu`).
+- **Catalog & Parity đã kiểm chứng**:
+  - Engine tự báo cáo (`app.capabilities`): ~91% feature breadth / ~45% ready for real work so với After Effects 2026 26.5 (stage alpha).
+  - **13 CLI subcommands** (`info`, `commands`, `exec`, `run`, `props`, `get`, `set`, `render-frame`, `render`, `bench`, `script`, `replay`, `mcp`). **Lưu ý**: `describe` và `serve` bị từ chối với **exit `2`** (dùng MCP `describe_command` hoặc `exec command.describe`).
+  - **770 commands / 58 namespaces** (top: `layer`: 126, `view`: 79, `file`: 66, `keys`: 37, `comp`: 33, `edit`: 27, `effect`: 25, `track`: 22, `essential`: 22, `renderQueue`: 21, `camera`: 20, `prop`: 18, `mask`: 18, `time`: 17, `roto`: 14, `text`: 14, ...).
+  - **308 effects đã đăng ký** (100% hỗ trợ 32-bpc float, 280 GPU-accelerated; 21 nhóm như Color Correction 40, Distort 39, Generate 26, Stylize 25, Simulation 18, Blur & Sharpen 16, Keying 12, ...).
+  - **Pure Rust (Zero FFmpeg)**: hỗ trợ H.264, ProRes, HEVC, VP9, AV1, AAC, Opus.
+- **Định dạng file, Hệ tọa độ & Alpha Interop**:
+  - Project/templates: `.ecproj` (JSON đọc được), `.ecprojx`, `.ectemplate` (Essential Graphics), `.aep`/`.aepx`, `.json`/`.lottie`.
+  - Timeline interchange: `.xml`, `.fcpxml`, `.otio`, `.edl`, `.aaf`, `.omf` (`file.importTimeline` / `file.exportTimeline`).
+  - Tọa độ 2D/3D: gốc `(0, 0)` trên-trái, `+X` phải, `+Y` xuống (`640×360` có tâm `[320.0, 180.0, 0.0]`); Scale theo `%`, Opacity `0.0–100.0`, màu `#hex` hoặc `[r,g,b,a]` `0.0–1.0`.
+  - **Thời gian (PITFALL quan trọng)**: đơn vị float giây; **`prop.set` và `prop.addKey` mặc định `timeBase: "layer"`**, trong khi `prop.get` và `render-frame` dùng **comp seconds** — luôn truyền `"timeBase": "comp"` cho layer bị trim/offset!
+  - **Alpha interop sang FilmCraft**: `ProRes` (`--prores 4444` hoặc `4444xq` + `--channels rgba`, `.mov`), `WebM` (`--webm-codec vp9 --channels rgba`), `PngSequence` / `TiffSequence` / `ExrSequence` / `TargaSequence` (`--channels rgba`), `Uncompressed` `.mov`, `Gif`.
+- **Quirk & Pitfall thực nghiệm trên Windows**:
+  - **Không truyền `--compact` vào `mcp`** → **exit `2`** (`unknown option '--compact'`).
+  - `--headless` không được kết hợp với `--when-closed` hoặc `--bridge` (exit `2`).
+  - Khi bật `--automation-read-root` / `--automation-write-root`, tool `run_script` (`script.run`) bị vô hiệu hóa (`isError: true`); dùng các tool có cấu trúc (`execute_command`, `batch`, `set_property`, `add_keyframe`, `add_effect`).
+  - **Windows cleanup warning quirk**: mọi lệnh `render` in cảnh báo không fatal `WARN [render-queue] effectcraft_export::out::storage: Could not retire ...\.effectcraft-cleanup-XXXXXX: Access is denied. (os error 5)` và để lại thư mục rỗng `.effectcraft-cleanup-*` (consumer đọc image sequence phải lọc `*.png`, không đếm mù entry trong thư mục).
+  - `allowMissing` mặc định `false` trên CLI/MCP (fail-closed exit `1` nếu thiếu footage/effect).
+
+| Subcommand | Tham số bắt buộc | Tham số tùy chọn & Kiểu | Output / Ghi chú |
+|---|---|---|---|
+| `info` | — | *(global `--project/--demo/--empty/--json`)* | Tóm tắt project + engine |
+| `commands` | — | `[--filter TEXT]`, `[--enabled]` | **770** lệnh / **58** namespaces |
+| `exec` | `<command-id>` | `[--params JSON]` (`exec --list`) | Chạy 1 lệnh; unknown command → exit `1` |
+| `run` | `<id> <json>...` \| `--args-file F` \| `--commands FILE\|-` | *(global `--project/--save/--save-as`)* | **Hỗ trợ stdin `--commands -`** (JSON array hoặc JSONL, tối đa 64 MiB / 100,000 bước, đã test `rc=0`) |
+| `props` / `get` / `set` | `<comp> <layer> [<path> [<value>]]` | `[--flat]`, `[--time S]`, `[--expression E]` | Đọc/ghi thuộc tính & expression |
+| `render-frame` | — | `[--comp C]`, `[--time S \| --frame N]`, `[--max-side PX \| --scale K]`, `[--out F.png]`, `[--transparent]` | Render PNG preview (opaque ~92 ms, overlay trong suốt ~20 ms) |
+| `render` | `--out FILE` (hoặc `--queue`) | `[--comp C]`, `[--format F]`, `[--start S]`, `[--end S]`, `[--work-area]`, `[--fps N]`, `[--resolution ...]`, `[--quality best\|draft]`, `[--channels rgb\|rgba]`, `[--prores PROFILE]`, `[--webm-codec vp9\|av1]`, `[--exr-compression C]`, `[--exr-depth half\|float]`, `[--template T.ectemplate --values V.json]`, `[--allow-missing]`, `[--allow-missing-effects]` | Export H.264/HEVC/AV1/ProRes 4444 RGBA/WebM VP9 RGBA/PNG-TIFF-EXR-TGA sequence/GIF/WAV |
+| `bench` | — | `[--comp C]`, `[--time S]`, `[--scale K]`, `[--n N]`, `[--play N]`, `[--gpu [--adv3d]]` \| `--ops` \| `--roto` | Benchmark render / ops / roto |
+| `script` | `FILE.jsx [F.ecproj]` \| `--eval CODE` | — | ExtendScript-style JS (chỉ CLI / MCP không sandbox) |
+| `replay` | `SCRIPT.jsonl` | `[--keep-going]` | Replay kịch bản headless |
+| `mcp` | — | **`--headless`**, `--when-closed launch\|headless\|error` *(không kèm `--headless`)*, `--autosave`, `--automation-read-root DIR` *(lặp được)*, `--automation-write-root DIR` *(lặp được khi `--headless`)*, `--bridge PORT` *(deprecated)* | MCP stdio (**28** tools; `30,416` B catalog schema / ~`7,500` tok; `43,993` B raw pretty JSON-RPC). **KHÔNG chấp nhận `--compact` (exit `2`)**. |
 
 ---
 
@@ -324,16 +378,17 @@
 | **MailCraft** | **Không** | Không | **Có** (`--cmd 'id={json}'`) | `info`, `folders`, `list`, `show`, `import-pst`, `commands --json` | `commands --json` (436, có `mutates`, `agent`) | MCP: `--files DIR`, `--allow CLASS,...` |
 | **NoteCraft** | **Không** | Không | Không | Không có `--json` | `commands` (73, plain text) | `--notebooks FOLDER` |
 | **PhotoCraft** | **Có** qua `serve` (JSON-lines stdio) — *verified `rc=0`* | **Có** (`batch --actions FILE`) | **Có** (`--cmd` + `--params`) | `info`, `run`, `commands --json`, `serve` (JSONL) | `commands --json` (1,040) | MCP: Repeatable `--automation-read-root`, đơn `--automation-write-root`, `--headless` |
-| **FilmCraft** | **Có** (`run -`) — *verified `rc=0`* | **Có** (`run script.jsonl`) | Không (`exec` đơn) | `exec`, `describe`, `inspect`, `probe`, `commands --json`, `--compact` | `commands --json` (748) + `describe` | Không có root flags; có file-lock khi `--save` |
+| **FilmCraft** | **Có** (`run -`) — *verified `rc=0`* | **Có** (`run script.jsonl`) | Không (`exec` đơn) | `exec`, `describe`, `inspect`, `probe`, `commands --json`, `--compact` | `commands --json` (748) + `describe` | MCP: chỉ `--bridge`, `--demo`, `--data-dir`, `--project` (**KHÔNG** nhận `--headless`/`--compact`/root flags — exit `2`); CLI có file-lock khi `--save` |
+| **EffectCraft** *(0.27.0 portable)* | **Có** (`run --commands -`) — *verified `rc=0`* | **Có** (`run --commands FILE`, `replay SCRIPT.jsonl`, `run --args-file`) | **Có** (`run <id> <json>...`) | `info`, `props`/`get`, `commands`, `exec` (JSON) | `commands` (770) + MCP `describe_command` *(CLI `describe` exit `2`)* | MCP: `--headless`, repeatable `--automation-read-root` & `--automation-write-root` (vô hiệu hóa `script.run`), `--autosave`; **KHÔNG** nhận `--compact` (exit `2`) |
 | **Craft Anything** | **Không** | Qua `--project *.cany` | 1 tool/lệnh | Global `--format json\|jsonl` | `commands --json` (323) + `<tool> --help` | `--clean-room`, `--deep`, `--allow-run` |
 
 ---
 
-## 6. Kiểm Toán MCP Server, Chi Phí Schema & Quy Tắc Điều Phối Toàn Bộ 11 Ứng Dụng
+## 6. Kiểm Toán MCP Server, Chi Phí Schema & Quy Tắc Điều Phối Toàn Bộ 12 Ứng Dụng
 
-Toàn bộ **13 MCP server** (10 app trong `config.toml` + `pdf` full mode + `craft-anything` + `craft-ai-mcp`) đã được kiểm chứng trực tiếp bằng JSON-RPC `initialize` → `notifications/initialized` → `tools/list` qua stdio.
+Toàn bộ **14 MCP server** (10 app trong `config.toml` + `pdf` full mode + `effect` v0.27.0 portable + `craft-anything` + `craft-ai-mcp`) đã được kiểm chứng trực tiếp bằng JSON-RPC `initialize` → `notifications/initialized` → `tools/list` qua stdio.
 
-### 6.1. Bảng Đối Chiếu MCP `tools/list` vs CLI Command Parity (Cả 11 App)
+### 6.1. Bảng Đối Chiếu MCP `tools/list` vs CLI Command Parity (Cả 12 App)
 
 | App (`server_id`) | Domain Scope | MCP Tools (`tools/list`) | Raw MCP Schema (Bytes / Est. Tokens) | CLI Catalog (Commands / Functions / Tools) | Danh sách MCP Tools cốt lõi |
 |---|---|---:|---:|---:|---|
@@ -346,11 +401,12 @@ Toàn bộ **13 MCP server** (10 app trong `config.toml` + `pdf` full mode + `cr
 | **`mail`** | `comm.mail` | 21 | `11,461` B (~`2,865` tok) | **436** commands | `list_commands`, `execute`, `batch`, `open/save/inspect_mailbox`, `import_file`, `list_folders/messages/events/contacts/tasks`, `read_message`, `save_attachment`, `send_message`, `ui_inspect` |
 | **`note`** | `knowledge.note` | 10 | `4,400` B (~`1,100` tok) | **73** commands | `list_commands`, `execute`, `tree`, `search`, `read_page`, `write_page`, `new_notebook`, `new_node`, `check`, `open` |
 | **`photo`** | `media.photo` | 20 | **`26,519` B (~`6,630` tok)** | **1,040** commands | `command_batch/list/run`, `doc_new/open/save/close/inspect/place/select`, `doc_export`, `doc_export_layers/data_sets`, `doc_import_data_sets`, `doc_replace_smart_object`, `jobs_list/cancel`, `render_preview`, `session_list` |
-| **`film`** | `media.video` | 17 | `10,954` B (~`2,738` tok) | **748** commands | `command_batch/list/run`, `doc_inspect`, `project_inspect`, `sequence_inspect`, `media_import`, `render_frame/preview`, `ui_click/control/drag/elements/inspect/key/screenshot/type` |
+| **`film`** | `media.video` | 17 | `10,391` B *(compact)* / `10,954` B (~`2,738` tok) | **748** commands (44 ns) | `command_batch/list/run`, `doc_inspect`, `project_inspect`, `sequence_inspect`, `media_import`, `render_frame/preview`, `ui_click/control/drag/elements/inspect/key/screenshot/type` |
+| **`effect`** *(v0.27.0 portable)* | `media.effect` | 28 | **`30,416` B** *(catalog)* / `43,993` B raw (~`7,500` tok) | **770** commands (58 ns) + 308 effects | `list_commands/command_list`, `describe_command`, `execute_command/command_run`, `batch/command_batch`, `run_script`, `get_project/doc_inspect`, `get_comp/layer/property`, `set_property`, `add_keyframe`, `add_effect`, `list_effects/fonts`, `get_state`, `render_frame/preview`, `open/save_project`, `undo/redo/history`, `script_ui`, `agent_folders` |
 | **`craft-anything`** | `re.craft_anything` | 39 *(default)* | **`42,574` B (~`10,643` tok)** | **323** tools (17 toolsets) | `core_target_open/close/triage`, `core_evidence_*`, `core_hypothesis_*`, `core_finding_*`, `core_report_write/save`, `native_function_study`, `rebuild_check`, `list_toolsets`, `enable_toolset` |
-| **TỔNG (11 App)** | — | **227** *(compact)* / **434** *(full)* | **`218,185` B (~`54,545` tok)** *(compact)* | **5,966** entries | — |
+| **TỔNG (12 App)** | — | **255** *(compact)* / **462** *(full)* | **`248,601` B** *(~`62,149` tok)* *(compact)* | **6,736** entries | — |
 
-### 6.2. Anti-Pattern MCP Đa Lượt Tốn Token & Quy Tắc Rút Gọn Về 1-Shot CLI (Toàn Bộ 11 App)
+### 6.2. Anti-Pattern MCP Đa Lượt Tốn Token & Quy Tắc Rút Gọn Về 1-Shot CLI (Toàn Bộ 12 App)
 
 Bảng dưới đây chỉ rõ các mẫu gọi MCP lặp lại gây lãng phí lớn nhất (do mỗi lượt đều trả thêm schema + lịch sử hội thoại + round-trip JSON-RPC) và quy tắc điều phối tối ưu tương ứng cho từng ứng dụng:
 
@@ -366,12 +422,13 @@ Bảng dưới đây chỉ rõ các mẫu gọi MCP lặp lại gây lãng phí 
 | **`note`** | `open` → `tree` → `search` → `check` → `new_notebook` | **`CLI-direct`**: `tree`, `search`, `check`, `import onenote\|joplin`, `run ID key=value` | **Ưu tiên MCP** cho đọc/ghi nội dung trang (`read_page`, `write_page`) và tạo cấu trúc lồng nhau nhiều bước vì CLI không có `--json` hay `--script`. |
 | **`photo`** | Nạp **26.5 KB (~6.6k tok)** MCP schema để gọi `doc_open` → 10–20× `command_run` (layer/filter/resize) → `doc_export` → `doc_close` | **`CLI-direct` / Multi-`--cmd`**: `photocraft-cli convert`, `info --compact`, `run <F> --cmd ... --params ... --out <OUT>`, `batch --actions tmp.json --in DIR --out DIR`<br>**`CLI-batch (stdio daemon)`**: `photocraft-cli serve` (JSONL stateful không tốn MCP schema!) | Điều khiển cửa sổ PhotoCraft đang mở, quản lý `jobs_list`/`jobs_cancel` hoặc `render_preview` tương tác nhiều lượt. |
 | **`film`** | `project_inspect` → `media_import` → 15–30× `command_run` (razor/trim/caption/audio/effect) → `render_frame` → `export` | **`CLI-batch (stdin)`**: `filmcraft-cli --project P run - --save` (pipe JSONL trực tiếp + file-lock an toàn) + **`CLI-direct`**: `probe`, `inspect`, `import`, `render`, `export` | Tương tác timeline trực tiếp trên GUI qua `--bridge` (`ui_click`, `ui_drag`, `ui_inspect`, `render_preview`). |
+| **`effect`** | Nạp ~30 KB schema MCP để gọi `open_project` → 15–30× `execute_command`/`set_property`/`add_keyframe` → `save_project` | **`CLI-batch (stdin)`**: `effectcraft-cli --project P.ecproj run --commands - --save-as P.ecproj` (JSON array/JSONL tới 64 MiB) + **`CLI-direct`**: `props`, `get`, `set`, `render-frame`, `render` (`--format prores --prores 4444 --channels rgba`) | Chỉnh sửa motion/keyframe đa bước cần `undo`/`redo`/`history`, `describe_command`, hoặc giữ state comp lớn qua `render_preview` (`--headless` + root flags). |
 | **`craft-anything`** | Nạp **42.6 KB (~10.6k tok)** MCP schema chỉ để triage file và xuất báo cáo | **`CLI-direct` + Project State (`*.cany`)**: `craft-anything-cli --project P.cany --json triage <PATH>`, `craft-anything-cli --project P.cany --json <tool_name> ...`, `report --html --out report.html` | Phiên điều tra tương tác sâu cần giữ session/target mở lâu (`core_person_ask`, `core_action_approve`, bật động `enable_toolset` cho `frida`/`adb`/`browser`). |
 
 ### 6.3. Tổng Hợp Phân Loại Năng Lực Thực Thi (`ExecutionMode`)
 
 - **`CLI-direct`** (ưu tiên cao nhất — 0 RAM thường trực, 0 schema MCP): Mọi thao tác `info`, `inspect`, `text`, `cat`, `eval`, `convert`, `render`, `validate`, `check`, `diff`, `audit`, `vectors`, `export-dxf`, `edit`/`combine`/`extract`/`split`, `probe`, `folders`/`list`/`show`/`import-pst`, `triage`/`report`.
-- **`CLI-batch (stdin)`**: `wordcraft-cli run --script -`, `filmcraft-cli run -`, và `photocraft-cli serve` (JSON-lines stdio daemon).
+- **`CLI-batch (stdin)`**: `wordcraft-cli run --script -`, `filmcraft-cli run -`, `effectcraft-cli run --commands -`, và `photocraft-cli serve` (JSON-lines stdio daemon).
 - **`CLI-batch (temp-file)`**: `gridcraft-cli run --script tmp.jsonl`, `deckcraft-cli run --cmd-file tmp.txt`, `pdfcraft-cli run --script tmp.json --report` (và `batch`), `figcraft-cli run tmp.jsonl` (atomic undo), `cadcraft-cli run --script-file tmp.scr`, `photocraft-cli batch --actions tmp.json`.
 - **`MCP-stateful`**: Thao tác cần giữ trạng thái RAM/selection/caret/undo stack nhiều lượt, tác vụ có side-effect cần HITL (`mail__send_message`), đọc/ghi trang `note` (`read_page`/`write_page`), hoặc bridge tương tác cửa sổ GUI (`ui_*`, `pointer`, `click`, `key`, `wait_for_changes`). Quản lý bởi `DynamicMcpManager` với `idle_ttl` (mặc định `300s`) và `FileLockHandoff`.
 - **`Hybrid`**: Quy trình phức hợp dựng khung/chuyển đổi/kiểm chứng bằng `CLI-batch` + `CLI-direct` và chỉ bật `MCP-stateful` khi cần tinh chỉnh cục bộ hoặc tương tác đa lượt.
@@ -388,7 +445,9 @@ Bảng dưới đây chỉ rõ các mẫu gọi MCP lặp lại gây lãng phí 
    - Với `word`, `grid`, `cad`, `fig`, `mail`, `photo`, `film`, `craft-anything`: dùng `commands --json` (riêng `cad` dùng `commands`, `grid` thêm `functions --json`).
    - Với `deckcraft-cli` và `notecraft-cli`: cần parser text riêng cho `commands` (hoặc lấy schema từ MCP `tools/list`), và **không gọi `notecraft-cli --help`** (trả `exit 1`; gọi không tham số hoặc `notecraft-cli --version`).
 3. **Thiết kế `CliExecutor` an toàn trên Windows**:
-   - Áp dụng ma trận batch ở Mục 5: chỉ pipe stdin cho `word` (`run --script -`) và `film` (`run -`); tự động tạo temp-file trong workspace `.scratch/` cho `grid`, `deck`, `pdf`, `fig`, `cad`.
+   - Áp dụng ma trận batch ở Mục 5: chỉ pipe stdin cho `word` (`run --script -`), `film` (`run -`), và `effect` (`run --commands -`); tự động tạo temp-file trong workspace `.scratch/` cho `grid`, `deck`, `pdf`, `fig`, `cad`.
+   - **Cờ MCP riêng biệt cho FilmCraft / EffectCraft**: KHÔNG truyền `--headless`, `--compact`, `--automation-read-root`, hoặc `--automation-write-root` cho `filmcraft-cli mcp` (exit `2`); KHÔNG truyền `--compact` cho `effectcraft-cli mcp` (exit `2`), nhưng nên dùng `--headless` + `--automation-read-root`/`--automation-write-root` cho `effect`.
+   - **Sequence reader & manifest**: `effect` trong `craft-manifest.toml` đã đồng bộ lên `0.27.0` (`storytold/effectcraft`); lọc `*.png` khi đọc image sequence từ EffectCraft để né thư mục rỗng `.effectcraft-cleanup-*` trên Windows.
    - Áp dụng **file-lock handoff**: trước khi chạy `CliExecutor` ghi vào `<target_file>`, nếu `DynamicMcpManager` đang giữ server mở file đó (đặc biệt `word`, `grid`, `deck`, `pdf`, `mail` với `mailbox.mailcraft.lock`), phải gọi `save`/`close` hoặc shutdown server idle trước khi CLI ghi đè.
    - Chú ý `gridcraft-cli mcp` chưa hỗ trợ `--automation-read-root` / `--automation-write-root` — tầng Policy/Preflight của EAA cần tự kiểm soát đường dẫn file cho `grid` (cũng như khi chạy `CliExecutor` cho mọi app ngoại trừ `figcraft-cli` và `pdfcraft-cli --root`).
 4. **Cân nhắc cập nhật `photo` trong bundled subtool index**:

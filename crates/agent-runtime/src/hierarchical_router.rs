@@ -212,6 +212,7 @@ pub fn estimated_cli_tokens_saved(app_name: &str) -> i64 {
     match app_name.trim().to_ascii_lowercase().as_str() {
         "fig" => 12_100,           // 48.5 KB raw MCP schema
         "craft-anything" => 10_650, // 42.6 KB raw MCP schema
+        "effect" => 7_500,         // 30.4 KB compact MCP schema (28 tools)
         "photo" => 6_625,          // 26.5 KB raw MCP schema
         "grid" => 5_550,           // 22.2 KB raw MCP schema
         "deck" => 4_250,           // 17.0 KB raw MCP schema
@@ -288,7 +289,7 @@ fn try_tier1_deterministic(
     } else if contains_any(lower, &["render", "kết xuất ảnh", "preview png", "render --all"])
         && matches!(
             app_name,
-            "word" | "deck" | "pdf" | "fig" | "film" | "photo"
+            "word" | "deck" | "pdf" | "fig" | "film" | "effect" | "photo"
         )
     {
         (
@@ -422,7 +423,7 @@ fn score_tier2_intent_complexity(
                 format!("Read-only inspection -> stateless CLI direct on `{app_str}`."),
             ),
             TaskComplexity::MicroEdit => {
-                if matches!(app_str, "fig" | "photo" | "craft-anything") {
+                if matches!(app_str, "fig" | "photo" | "effect" | "craft-anything") {
                     (
                         ExecutionMode::Hybrid,
                         format!(
@@ -624,8 +625,11 @@ fn infer_domain_and_app(lower: &str, input_paths: &[&Path]) -> (String, Option<S
                 "psd" | "png" | "jpg" | "jpeg" | "webp" | "tiff" => {
                     return ("media.photo".to_string(), Some("photo".to_string()));
                 }
-                "mp4" | "mov" | "mkv" | "webm" => {
+                "mp4" | "mov" | "mkv" | "webm" | "fcproj" | "fcgt" => {
                     return ("media.video".to_string(), Some("film".to_string()));
+                }
+                "ecproj" | "ecprojx" | "ectemplate" | "aep" | "aepx" | "lottie" => {
+                    return ("media.effect".to_string(), Some("effect".to_string()));
                 }
                 "cany" => {
                     return (
@@ -734,7 +738,42 @@ fn infer_domain_and_app(lower: &str, input_paths: &[&Path]) -> (String, Option<S
     if contains_any(lower, &["photocraft", "photo", "ảnh", "image edit"]) {
         return ("media.photo".to_string(), Some("photo".to_string()));
     }
-    if contains_any(lower, &["filmcraft", "video", "timeline", "mp4"]) {
+    if contains_any(
+        lower,
+        &[
+            "effectcraft",
+            "vfx",
+            "motion graphics",
+            "keyframe",
+            "compositing",
+            "kỹ xảo",
+            "ky xao",
+            "xóa phông",
+            "xoa phong",
+            "tách nền video",
+            "tach nen video",
+            "đồ họa chuyển động",
+            "do hoa chuyen dong",
+            "ecproj",
+            "aep",
+            "lottie",
+        ],
+    ) {
+        return ("media.effect".to_string(), Some("effect".to_string()));
+    }
+    if contains_any(
+        lower,
+        &[
+            "filmcraft",
+            "video",
+            "timeline",
+            "mp4",
+            "fcproj",
+            "lumetri",
+            "ghép video",
+            "chỉnh sửa film",
+        ],
+    ) {
         return ("media.video".to_string(), Some("film".to_string()));
     }
 
@@ -914,5 +953,38 @@ mod tests {
         assert_eq!(word_conv.tier, RoutingTier::Tier1Deterministic);
         assert_eq!(word_conv.domain_scope, "office.document");
         assert_eq!(word_conv.suggested_command.as_deref(), Some("convert"));
+    }
+
+    #[tokio::test]
+    async fn effectcraft_routes_to_media_effect_and_heavy_schema_micro_edit_is_hybrid() {
+        let (_dir, storage, router) = setup_router();
+        let mut eff = InstalledApp::new("effect", "media.effect", "v0.27.0");
+        eff.cli_path = Some("C:\\apps\\effectcraft-cli.exe".to_string());
+        eff.batch_transport = "stdin".to_string();
+        eff.status = InstalledAppStatus::Active;
+        storage.upsert_installed_app(&eff).expect("upsert effect");
+
+        let vfx = router
+            .route("Tạo đồ họa chuyển động VFX keyframe trên comp.ecproj", &[Path::new("comp.ecproj")])
+            .await
+            .expect("route effect");
+        assert_eq!(vfx.domain_scope, "media.effect");
+        assert_eq!(vfx.app_name.as_deref(), Some("effect"));
+        assert_eq!(vfx.batch_transport, BatchTransport::Stdin);
+        assert_eq!(vfx.est_tokens_saved, 7_500);
+
+        let micro = router
+            .route("rename layer in effectcraft", &[])
+            .await
+            .expect("route effect micro-edit");
+        assert_eq!(micro.domain_scope, "media.effect");
+        assert_eq!(micro.execution_mode, ExecutionMode::Hybrid);
+
+        let render = router
+            .route("render preview png for effectcraft comp", &[])
+            .await
+            .expect("route effect render");
+        assert_eq!(render.tier, RoutingTier::Tier1Deterministic);
+        assert_eq!(render.suggested_command.as_deref(), Some("render"));
     }
 }

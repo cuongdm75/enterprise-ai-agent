@@ -119,7 +119,15 @@ pub fn default_agent_rules() -> Vec<AgentRule> {
             name: "Quy chuẩn Video, Storyboard & Phụ đề (FilmCraft)".to_string(),
             scope: "film".to_string(),
             enabled: true,
-            content: "- Phụ đề `.srt` tối đa 42 ký tự/dòng, không chồng chéo timecode, ngắt câu tự nhiên; luôn xuất media mới vào workspace."
+            content: "- Phụ đề `.srt` ≤42 ký tự/dòng, không chồng timecode. Dùng effect ID `lumetri` (không `color_grading`), chú ý ticks (`254016000000`/s) vs giây; gọi `render_frame` kiểm tra trước khi xuất vào workspace."
+                .to_string(),
+        },
+        AgentRule {
+            id: "effect-standard".to_string(),
+            name: "Quy chuẩn VFX & Đồ họa chuyển động (EffectCraft)".to_string(),
+            scope: "effect".to_string(),
+            enabled: true,
+            content: "- Truyền `timeBase: \"comp\"` khi set keyframe/property trên layer lệch giờ; xuất overlay nền trong suốt qua ProRes 4444 RGBA hoặc PNG sequence (lọc `*.png`), kiểm tra bằng `render_frame`."
                 .to_string(),
         },
         AgentRule {
@@ -293,11 +301,11 @@ mod tests {
         let scopes: HashSet<&str> = rules.iter().map(|r| r.scope.as_str()).collect();
         for expected in [
             "general", "word", "grid", "deck", "pdf", "mail", "note", "cad", "solid", "photo",
-            "vector", "fig", "film", "board",
+            "vector", "fig", "film", "effect", "board",
         ] {
             assert!(scopes.contains(expected), "missing rule scope `{expected}`");
         }
-        assert_eq!(rules.len(), 14);
+        assert_eq!(rules.len(), 15);
     }
 
     #[test]
@@ -354,7 +362,7 @@ mod tests {
         assert!(formatted.contains("scope: board"));
         assert!(!formatted.contains("scope: cad"));
 
-        // Ensure default rules stay concise (< 3,500 chars across all 14 rules combined)
+        // Ensure default rules stay concise (< 3,500 chars across all 15 rules combined)
         let total_chars: usize = rules.iter().map(|r| r.content.chars().count()).sum();
         assert!(
             total_chars < 3_500,

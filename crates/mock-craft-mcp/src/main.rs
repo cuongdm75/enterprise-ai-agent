@@ -27,6 +27,7 @@ enum AppKind {
     Vector,
     Fig,
     Film,
+    Effect,
     Jira,
     Erp,
 }
@@ -46,6 +47,7 @@ impl AppKind {
             Self::Vector => "vector",
             Self::Fig => "fig",
             Self::Film => "film",
+            Self::Effect => "effect",
             Self::Jira => "jira",
             Self::Erp => "erp",
         }
@@ -1562,5 +1564,130 @@ mod tests {
             &["check_drawing_standards", "draw_polyline", "delete_layer"],
         );
         check(AppKind::Pdf, &["extract_tables", "redact_region"]);
+        check(
+            AppKind::Effect,
+            &[
+                "list_commands",
+                "describe_command",
+                "execute_command",
+                "command_list",
+                "command_run",
+                "command_batch",
+                "batch",
+                "run_script",
+                "get_project",
+                "doc_inspect",
+                "get_comp",
+                "get_layer",
+                "get_property",
+                "set_property",
+                "add_keyframe",
+                "add_effect",
+                "list_effects",
+                "list_fonts",
+                "get_state",
+                "render_frame",
+                "render_preview",
+                "open_project",
+                "save_project",
+                "undo",
+                "redo",
+                "history",
+                "script_ui",
+                "agent_folders",
+            ],
+        );
+        assert_eq!(tools_for_app(AppKind::Effect, true).as_array().unwrap().len(), 28);
+    }
+
+    #[test]
+    fn effect_and_film_mock_tools_execute_cleanly() {
+        let mut state = MockState::default();
+
+        // Film mock remains intact
+        let film_probe = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(1)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "probe_media",
+                "arguments": { "path": "demo.mp4" }
+            }),
+        };
+        let film_resp =
+            dispatch_rpc_with_guard(AppKind::Film, film_probe, false, false, false, &mut state)
+                .unwrap();
+        assert_eq!(film_resp["result"]["isError"], json!(false));
+
+        // Effect dry-run schema validation
+        let eff_dry_bad = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "command_run",
+                "arguments": {}
+            }),
+        };
+        let bad_resp =
+            dispatch_rpc_with_guard(AppKind::Effect, eff_dry_bad, false, true, false, &mut state)
+                .unwrap();
+        assert_eq!(bad_resp["result"]["isError"], json!(true));
+        assert!(
+            bad_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing required parameter `id`")
+        );
+
+        // Effect stateful lifecycle & core calls
+        let eff_open = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(3)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "open_project",
+                "arguments": { "new": true }
+            }),
+        };
+        let open_resp =
+            dispatch_rpc_with_guard(AppKind::Effect, eff_open, false, false, false, &mut state)
+                .unwrap();
+        assert_eq!(open_resp["result"]["isError"], json!(false));
+
+        let eff_cmd = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(4)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "command_run",
+                "arguments": {
+                    "id": "comp.new",
+                    "params": { "name": "Main", "width": 1920, "height": 1080 }
+                }
+            }),
+        };
+        let cmd_resp =
+            dispatch_rpc_with_guard(AppKind::Effect, eff_cmd, false, false, false, &mut state)
+                .unwrap();
+        assert_eq!(cmd_resp["result"]["isError"], json!(false));
+        assert_eq!(cmd_resp["result"]["structuredContent"]["id"], json!("comp.new"));
+
+        let eff_batch = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(json!(5)),
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "command_batch",
+                "arguments": {
+                    "steps": [{ "id": "layer.newText", "params": { "text": "Hi" } }]
+                }
+            }),
+        };
+        let batch_resp =
+            dispatch_rpc_with_guard(AppKind::Effect, eff_batch, false, false, false, &mut state)
+                .unwrap();
+        assert_eq!(batch_resp["result"]["isError"], json!(false));
+        assert_eq!(batch_resp["result"]["structuredContent"]["steps"], json!(1));
     }
 }

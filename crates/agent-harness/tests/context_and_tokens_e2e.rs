@@ -1813,6 +1813,7 @@ fn concise_wordcraft_guide_and_system_prompt_size_e2e() {
     assert!(!sys.contains("### file (`file__*`)"));
     assert!(!sys.contains("### doc (`doc__*`)"));
     assert!(!sys.contains("FilmCraft (`film__*`)"));
+    assert!(!sys.contains("EffectCraft (`effect__*`)"));
     assert!(!sys.contains("CADCraft (`cad__*`)"));
 }
 

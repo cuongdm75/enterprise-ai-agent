@@ -5554,7 +5554,7 @@ impl AgentRuntime {
             let ws_dir = self.effective_workspaces_dir();
             let _ = fs::create_dir_all(&ws_dir);
             let mut read_roots = vec![ws_dir.clone()];
-            if matches!(app, "deck" | "fig") {
+            if crate::config::supports_multi_read_roots(app) {
                 for raw_dir in &cfg_snapshot.policy.allowed_read_dirs {
                     let trimmed = raw_dir.trim();
                     if trimmed.is_empty() {
@@ -8787,6 +8787,10 @@ mod tests {
             "word-focused follow-up turn must drop unrelated FilmCraft from ecosystem overview"
         );
         assert!(
+            !sys2.contains("EffectCraft (`effect__*`)"),
+            "word-focused follow-up turn must drop unrelated EffectCraft from ecosystem overview"
+        );
+        assert!(
             !sys2.contains("CADCraft (`cad__*`)"),
             "word-focused follow-up turn must drop unrelated CADCraft from ecosystem overview"
         );
@@ -9483,6 +9487,7 @@ tags = ["runtime-photo-tag"]
         let pure_msgs: Vec<Message> = serde_json::from_str(&pure_job.messages_json).unwrap();
         let pure_sys = &pure_msgs[0].content;
         assert!(!pure_sys.contains("FilmCraft (`film__*`)"));
+        assert!(!pure_sys.contains("EffectCraft (`effect__*`)"));
         assert!(!pure_sys.contains("PdfCraft (`pdf__*`)"));
 
         // 4. Knowledge relevance floor rejects invoice citation that merely shares "chúc mừng năm mới".

@@ -23,7 +23,8 @@ export const ARTCRAFT_APPS: ArtCraftAppInfo[] = [
   { id: "photo", displayName: "PhotoCraft", cliBinary: "photocraft-cli", category: "creative", extensions: ["png", "jpg", "jpeg", "webp", "gif"] },
   { id: "vector", displayName: "VectorCraft", cliBinary: "vectorcraft-cli", category: "creative", extensions: ["svg", "ai", "eps"] },
   { id: "fig", displayName: "FigCraft", cliBinary: "figcraft-cli", category: "creative", extensions: ["fig", "figcraft"] },
-  { id: "film", displayName: "FilmCraft", cliBinary: "filmcraft-cli", category: "creative", extensions: ["srt", "vtt", "mp4", "mov"] },
+  { id: "film", displayName: "FilmCraft", cliBinary: "filmcraft-cli", category: "creative", extensions: ["fcproj", "srt", "vtt", "mp4", "mov", "mkv", "webm", "avi", "m4v"] },
+  { id: "effect", displayName: "EffectCraft", cliBinary: "effectcraft-cli", category: "creative", extensions: ["ecproj", "ecprojx", "ectemplate", "aep", "aepx", "lottie"] },
   { id: "skylark", displayName: "Skylark", cliBinary: "Skylark.exe", category: "utility", extensions: [], subtitle: "GPUI File Explorer & Multi-Cloud Sync (Arke + DriveCraft)", mcpCapable: false },
   { id: "zalo", displayName: "Zalo Lite", cliBinary: "ctdozlite", category: "communication", extensions: [], subtitle: "Zalo PC Native Client • MCP (--mcp)", mcpCapable: true },
 ];
@@ -79,9 +80,22 @@ export function classifyArtifactPath(filePath: string): {
       return { extension: ext, kind: "image", appLabel: "PhotoCraft" };
     case "srt":
     case "vtt":
+      return { extension: ext, kind: "subtitle", appLabel: "FilmCraft" };
     case "mp4":
     case "mov":
-      return { extension: ext, kind: "subtitle", appLabel: "FilmCraft" };
+    case "mkv":
+    case "webm":
+    case "avi":
+    case "m4v":
+    case "fcproj":
+      return { extension: ext, kind: "video", appLabel: "FilmCraft" };
+    case "ecproj":
+    case "ecprojx":
+    case "ectemplate":
+    case "aep":
+    case "aepx":
+    case "lottie":
+      return { extension: ext, kind: "vfx", appLabel: "EffectCraft" };
     case "fig":
     case "figcraft":
       return { extension: ext, kind: "design", appLabel: "FigCraft" };
@@ -126,8 +140,10 @@ export function badgeClassForKind(kind: string): string {
     case "vector":
     case "image":
     case "design":
+    case "vfx":
       return "kind-art";
     case "subtitle":
+    case "video":
       return "kind-film";
     default:
       return "kind-file";

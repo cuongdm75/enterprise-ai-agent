@@ -101,10 +101,10 @@ pub struct IntrospectionSyncReport {
     pub total_invalidated_cache_entries: usize,
 }
 
-/// Classifies the canonical [`BatchTransport`] for a Craft app based on the 11-app audit.
+/// Classifies the canonical [`BatchTransport`] for a Craft app based on the live CLI audits.
 pub fn classify_batch_transport(app_name: &str) -> BatchTransport {
     match app_name.trim().to_ascii_lowercase().as_str() {
-        "word" | "film" => BatchTransport::Stdin,
+        "word" | "film" | "effect" => BatchTransport::Stdin,
         "grid" | "deck" | "pdf" | "cad" | "fig" => BatchTransport::TempFile,
         "photo" => BatchTransport::Serve,
         "mail" => BatchTransport::MultiCmd,
@@ -393,7 +393,7 @@ async fn probe_cli_catalog(
                 commands = parse_pdf_tools_json(app_name, &out, transport);
             }
         }
-        "word" | "grid" | "fig" | "mail" | "photo" | "film" | "craft-anything" => {
+        "word" | "grid" | "fig" | "mail" | "photo" | "film" | "effect" | "craft-anything" => {
             if let Some(out) = run_cli_probe(binary_path, &["commands", "--json"], false).await {
                 commands = parse_commands_json(app_name, &out, transport);
             }
@@ -752,6 +752,8 @@ mod tests {
         assert_eq!(classify_batch_transport("photo"), BatchTransport::Serve);
         assert_eq!(classify_batch_transport("mail"), BatchTransport::MultiCmd);
         assert_eq!(classify_batch_transport("note"), BatchTransport::None);
+        assert_eq!(classify_batch_transport("film"), BatchTransport::Stdin);
+        assert_eq!(classify_batch_transport("effect"), BatchTransport::Stdin);
         assert_eq!(
             classify_batch_transport("craft-anything"),
             BatchTransport::None

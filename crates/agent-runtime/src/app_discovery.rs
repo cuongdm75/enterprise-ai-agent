@@ -111,6 +111,12 @@ pub const KNOWN_CRAFT_CLI_APPS: &[CraftAppDescriptor] = &[
         default_batch_transport: "stdin",
     },
     CraftAppDescriptor {
+        app_name: "effect",
+        binary_stem: "effectcraft-cli",
+        domain_scope: "media.effect",
+        default_batch_transport: "stdin",
+    },
+    CraftAppDescriptor {
         app_name: "craft-anything",
         binary_stem: "craft-anything-cli",
         domain_scope: "re.craft_anything",

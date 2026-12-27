@@ -2453,7 +2453,8 @@ impl Harness {
                 )> = None;
                 for tc in &tool_calls_to_run {
                     let guard_blocked =
-                        mcp_router::PreMcpCommandGuard::check(&tc.name, &tc.arguments).is_blocked();
+                        check_command_guard_with_live_tools(&tc.name, &tc.arguments, &tools)
+                            .is_blocked();
                     let cand_schema = resolve_tool_schema(
                         &tc.name,
                         dynamic_router.as_ref().map(|(r, _, _)| r.as_ref()),
@@ -2594,8 +2595,12 @@ impl Harness {
                     let mut batch: Vec<(usize, String, Value)> = Vec::new();
                     for (j, cand) in tool_calls_to_run.iter().enumerate().skip(tc_idx) {
                         if mcp_router::is_meta_tool(&cand.name)
-                            || mcp_router::PreMcpCommandGuard::check(&cand.name, &cand.arguments)
-                                .is_blocked()
+                            || check_command_guard_with_live_tools(
+                                &cand.name,
+                                &cand.arguments,
+                                &tools,
+                            )
+                            .is_blocked()
                             || cand.name.starts_with("board__")
                             || cand.name.starts_with("checkpoint__")
                         {
@@ -2857,7 +2862,7 @@ impl Harness {
                 // (e.g. `photo__list_commands`, `photo__execute`) and known bad args/commands
                 // are rejected immediately with structured self-correction feedback.
                 if let mcp_router::CommandGuardOutcome::Blocked(violation) =
-                    mcp_router::PreMcpCommandGuard::check(&tc.name, &tc.arguments)
+                    check_command_guard_with_live_tools(&tc.name, &tc.arguments, &tools)
                 {
                     let latency = started.elapsed().as_millis() as i64;
                     let err_msg = violation.to_error_message();
@@ -5328,6 +5333,21 @@ pub(crate) struct ProcessedToolResult {
     pub tainted: bool,
 }
 
+fn check_command_guard_with_live_tools(
+    tool_name: &str,
+    args: &Value,
+    live_tools: &[ToolSpec],
+) -> mcp_router::CommandGuardOutcome {
+    let outcome = mcp_router::PreMcpCommandGuard::check(tool_name, args);
+    if let mcp_router::CommandGuardOutcome::Blocked(ref v) = outcome
+        && v.rule_id.ends_with(".nonexistent_tool")
+        && live_tools.iter().any(|t| t.name == tool_name)
+    {
+        return mcp_router::CommandGuardOutcome::Allowed;
+    }
+    outcome
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_tool_call(
     storage: &Storage,
@@ -5511,9 +5531,16 @@ pub(crate) async fn dispatch_tool_call(
             },
         })
     } else {
-        if let mcp_router::CommandGuardOutcome::Blocked(violation) =
-            mcp_router::PreMcpCommandGuard::check(tool_name, normalized_args)
+        let mut guard_outcome = mcp_router::PreMcpCommandGuard::check(tool_name, normalized_args);
+        if let mcp_router::CommandGuardOutcome::Blocked(ref violation) = guard_outcome
+            && violation.rule_id.ends_with(".nonexistent_tool")
+            && let Some((srv, _)) = tool_name.split_once("__")
+            && let Ok(live) = mcp.list_all_tools(&[srv.to_string()]).await
+            && live.iter().any(|t| t.name == tool_name)
         {
+            guard_outcome = mcp_router::CommandGuardOutcome::Allowed;
+        }
+        if let mcp_router::CommandGuardOutcome::Blocked(violation) = guard_outcome {
             return Ok(McpCallResult {
                 text: violation.to_error_message(),
                 structured: None,

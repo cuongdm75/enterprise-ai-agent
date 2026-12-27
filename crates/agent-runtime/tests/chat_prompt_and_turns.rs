@@ -140,6 +140,7 @@ async fn chat_send_poem_to_docx_keeps_system_prompt_compact_and_caps_output_toke
     );
     assert!(sys_t2.contains("doc__ooxml_validate"));
     assert!(!sys_t2.contains("FilmCraft (`film__*`)"));
+    assert!(!sys_t2.contains("EffectCraft (`effect__*`)"));
     assert!(!sys_t2.contains("CADCraft (`cad__*`)"));
     assert!(!sys_t2.contains("### file (`file__*`)"));
     assert!(!sys_t2.contains("### doc (`doc__*`)"));

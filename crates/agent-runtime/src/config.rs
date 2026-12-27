@@ -53,6 +53,13 @@ pub fn save_config(paths: &DataPaths, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn supports_multi_read_roots(app: &str) -> bool {
+    // Note: pdfcraft-cli 0.23.1-vector.1 rejects repeated --automation-read-root (exits 1),
+    // and filmcraft-cli 0.21.1 mcp rejects --headless/--compact/--automation-*-root (exits 2).
+    // effectcraft-cli 0.27.0 mcp accepts --headless and repeatable --automation-read-root (rejects --compact).
+    matches!(app, "cad" | "deck" | "fig" | "effect")
+}
+
 fn expected_args_for_app(
     app: &str,
     binary_path: &Path,
@@ -61,8 +68,7 @@ fn expected_args_for_app(
 ) -> Vec<String> {
     let mut args =
         default_artcraft_mcp_args(app, binary_path, workspaces_dir, workspaces_dir);
-    // Note: pdfcraft-cli 0.23.1-vector.1 rejects repeated --automation-read-root (exits 1).
-    if matches!(app, "cad" | "deck" | "fig") && is_artcraft_app_binary(app, binary_path) {
+    if supports_multi_read_roots(app) && is_artcraft_app_binary(app, binary_path) {
         let ws_key = fs::canonicalize(workspaces_dir)
             .unwrap_or_else(|_| workspaces_dir.to_path_buf())
             .to_string_lossy()
@@ -142,7 +148,20 @@ fn should_upgrade_artcraft_args(app: &str, args: &[String], expected_args: &[Str
     {
         return true;
     }
-    if matches!(app, "word" | "cad" | "deck" | "pdf" | "fig") {
+    if app == "effect" && args.iter().any(|a| a == "--compact") {
+        return true;
+    }
+    if app == "film"
+        && args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--headless" | "--compact" | "--automation-read-root" | "--automation-write-root"
+            )
+        })
+    {
+        return true;
+    }
+    if matches!(app, "word" | "cad" | "deck" | "pdf" | "fig" | "effect") {
         // Also upgrade when user changed workspaces_dir or allowed_read_dirs.
         return args.first().map(String::as_str) == Some("mcp")
             && args
@@ -461,5 +480,77 @@ mod tests {
         let _ = repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
         let reloaded2 = installer.load_registry().unwrap();
         assert_eq!(reloaded2.apps["cad"].gui_binary_path, Some(cad_gui));
+    }
+
+    #[test]
+    fn repair_enforces_film_minimal_mcp_and_effect_multi_read_roots_without_compact() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let ws_dir = tmp.path().join("workspaces");
+        let extra_read = tmp.path().join("vfx_assets");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&extra_read).unwrap();
+
+        let film_cli = tmp.path().join("filmcraft-cli.exe");
+        let effect_cli = tmp.path().join("effectcraft-cli.exe");
+        fs::write(&film_cli, b"film-cli").unwrap();
+        fs::write(&effect_cli, b"effect-cli").unwrap();
+
+        let mut servers = BTreeMap::new();
+        // Simulate invalid legacy film args that filmcraft-cli 0.21.1 rejects with exit 2.
+        servers.insert(
+            "film".to_string(),
+            McpServerConfig::stdio(
+                film_cli.to_string_lossy().to_string(),
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--automation-read-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                ],
+            ),
+        );
+        // Simulate invalid legacy effect args containing --compact.
+        servers.insert(
+            "effect".to_string(),
+            McpServerConfig::stdio(
+                effect_cli.to_string_lossy().to_string(),
+                vec![
+                    "mcp".to_string(),
+                    "--headless".to_string(),
+                    "--compact".to_string(),
+                    "--automation-read-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                    "--automation-write-root".to_string(),
+                    ws_dir.to_string_lossy().to_string(),
+                ],
+            ),
+        );
+
+        let allowed = vec![extra_read.to_string_lossy().to_string()];
+        let changed =
+            repair_mcp_servers_with_policy(&apps_dir, &ws_dir, &allowed, &mut servers);
+        assert!(changed);
+
+        assert_eq!(servers["film"].args, vec!["mcp".to_string()]);
+        assert_eq!(servers["film"].call_timeout_secs, Some(120));
+
+        let canon_extra = fs::canonicalize(&extra_read)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let effect_args = &servers["effect"].args;
+        assert!(effect_args.contains(&"--headless".to_string()));
+        assert!(!effect_args.contains(&"--compact".to_string()));
+        assert_eq!(
+            effect_args
+                .iter()
+                .filter(|a| a.as_str() == "--automation-read-root")
+                .count(),
+            2
+        );
+        assert!(effect_args.contains(&canon_extra));
+        assert_eq!(servers["effect"].call_timeout_secs, Some(120));
     }
 }

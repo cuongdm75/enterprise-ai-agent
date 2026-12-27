@@ -84,6 +84,38 @@ const PHOTO_VALID_TOOLS: &[&str] = &[
     "photo__command_batch",
 ];
 
+const FILM_NONEXISTENT_TOOLS: &[&str] = &[
+    "film__add_subtitles",
+    "film__generate_storyboard",
+    "film__probe_media",
+    "film__list_commands",
+    "film__execute",
+];
+
+const FILM_VALID_TOOLS: &[&str] = &[
+    "film__command_run",
+    "film__command_list",
+    "film__project_inspect",
+    "film__sequence_inspect",
+    "film__media_import",
+];
+
+const EFFECT_NONEXISTENT_TOOLS: &[&str] = &[
+    "effect__execute",
+    "effect__describe",
+    "effect__apply_effect",
+    "effect__export",
+    "effect__render",
+];
+
+const EFFECT_VALID_TOOLS: &[&str] = &[
+    "effect__execute_command",
+    "effect__describe_command",
+    "effect__add_effect",
+    "effect__render_frame",
+    "effect__batch",
+];
+
 const PDF_EXTRACT_ALTERNATIVES: &[&str] = &[
     "pdf__doc_open",
     "pdf__text_extract",
@@ -194,6 +226,10 @@ impl PreMcpCommandGuard {
             check_pdf(trimmed, &lower, arguments)
         } else if lower.starts_with("photo__") {
             check_photo(trimmed, &lower, arguments)
+        } else if lower.starts_with("film__") {
+            check_film(trimmed, &lower, arguments)
+        } else if lower.starts_with("effect__") {
+            check_effect(trimmed, &lower, arguments)
         } else {
             None
         };
@@ -519,6 +555,298 @@ fn check_photo(tool_name: &str, lower_tool: &str, args: &Value) -> Option<Comman
                     "photo__command_list".to_string(),
                 ],
             ));
+        }
+    }
+
+    None
+}
+
+fn check_film(tool_name: &str, lower_tool: &str, args: &Value) -> Option<CommandGuardViolation> {
+    if let Some(canonical) = match_case_insensitive(lower_tool, FILM_NONEXISTENT_TOOLS) {
+        let suggestions = match canonical {
+            "film__add_subtitles" => vec![
+                "film__command_run (captions.import / captions.add)".to_string(),
+                "film__command_run (captions.export)".to_string(),
+                "film__command_list".to_string(),
+            ],
+            "film__generate_storyboard" | "film__probe_media" => vec![
+                "film__project_inspect".to_string(),
+                "film__sequence_inspect".to_string(),
+                "film__command_run (mediaBrowser.probe)".to_string(),
+            ],
+            _ => suggest_closest(canonical, FILM_VALID_TOOLS, MAX_SUGGESTIONS),
+        };
+        return Some(CommandGuardViolation::new(
+            tool_name,
+            "film.nonexistent_tool",
+            format!("Tool `{tool_name}` does not exist in live FilmCraft MCP (0.21.1)."),
+            suggestions,
+        ));
+    }
+
+    if lower_tool == "film__command_run"
+        && let Some(obj) = args.as_object()
+    {
+        let bad_key = if obj.contains_key("command") {
+            Some("command")
+        } else if obj.contains_key("cmd") {
+            Some("cmd")
+        } else {
+            None
+        };
+        if let Some(key) = bad_key {
+            return Some(CommandGuardViolation::new(
+                tool_name,
+                "film.command_run_wrong_key",
+                format!(
+                    "Unsupported argument `{key}` on `film__command_run`; use `id` (and optional `params`)."
+                ),
+                vec![
+                    "id".to_string(),
+                    "params".to_string(),
+                    "film__command_list".to_string(),
+                ],
+            ));
+        }
+    }
+
+    if matches!(lower_tool, "film__command_run" | "film__command_batch") {
+        let steps: Vec<(String, Option<&Value>)> = if lower_tool == "film__command_batch" {
+            args.get("steps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|step| {
+                            let id = step.get("id").and_then(Value::as_str)?.trim().to_string();
+                            Some((id, step.get("params")))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            args.get("id")
+                .and_then(Value::as_str)
+                .map(|id| vec![(id.trim().to_string(), args.get("params"))])
+                .unwrap_or_default()
+        };
+
+        for (cmd_id, params_opt) in steps {
+            let cmd_lower = cmd_id.to_ascii_lowercase();
+            let Some(params) = params_opt.and_then(Value::as_object) else {
+                continue;
+            };
+
+            if matches!(cmd_lower.as_str(), "effects.apply" | "effects.setparam")
+                && params
+                    .get("effect")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case("color_grading"))
+            {
+                return Some(CommandGuardViolation::new(
+                    tool_name,
+                    "film.invalid_effect_color_grading",
+                    "Effect ID `color_grading` does not exist in FilmCraft; use `lumetri` instead."
+                        .to_string(),
+                    vec![
+                        "effect: \"lumetri\"".to_string(),
+                        "lumetri.applyPreset".to_string(),
+                        "effects.list".to_string(),
+                    ],
+                ));
+            }
+
+            if cmd_lower.starts_with("graphics.template")
+                && params.values().any(|v| {
+                    v.as_str()
+                        .is_some_and(|s| s.trim().to_ascii_lowercase().ends_with(".mogrt"))
+                })
+            {
+                return Some(CommandGuardViolation::new(
+                    tool_name,
+                    "film.unsupported_mogrt_template",
+                    "Adobe `.mogrt` templates are rejected by FilmCraft; only `.fcgt` templates are supported."
+                        .to_string(),
+                    vec![
+                        "use `.fcgt` template file".to_string(),
+                        "builtin:lower-third-slab".to_string(),
+                        "graphics.newText".to_string(),
+                    ],
+                ));
+            }
+
+            if matches!(
+                cmd_lower.as_str(),
+                "effects.setinterpolation" | "effects.deletekeyframe"
+            ) && !params.contains_key("mediaTime")
+                && (params.contains_key("seconds") || params.contains_key("time"))
+            {
+                return Some(CommandGuardViolation::new(
+                    tool_name,
+                    "film.keyframe_requires_media_time_ticks",
+                    format!(
+                        "`{cmd_id}` requires `mediaTime` in ticks (254016000000 ticks = 1 second), not `seconds`/`time`."
+                    ),
+                    vec![
+                        "mediaTime: <seconds * 254016000000>".to_string(),
+                        "film__sequence_inspect".to_string(),
+                        "effects.setParam".to_string(),
+                    ],
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn check_effect(tool_name: &str, lower_tool: &str, args: &Value) -> Option<CommandGuardViolation> {
+    if let Some(canonical) = match_case_insensitive(lower_tool, EFFECT_NONEXISTENT_TOOLS) {
+        let suggestions = suggest_closest(canonical, EFFECT_VALID_TOOLS, MAX_SUGGESTIONS);
+        return Some(CommandGuardViolation::new(
+            tool_name,
+            "effect.nonexistent_tool",
+            format!("Tool `{tool_name}` does not exist in EffectCraft MCP (0.27.0)."),
+            suggestions,
+        ));
+    }
+
+    if lower_tool == "effect__command_run"
+        && let Some(obj) = args.as_object()
+    {
+        let bad_key = if obj.contains_key("command") {
+            Some("command")
+        } else if obj.contains_key("cmd") {
+            Some("cmd")
+        } else {
+            None
+        };
+        if let Some(key) = bad_key {
+            return Some(CommandGuardViolation::new(
+                tool_name,
+                "effect.command_run_wrong_key",
+                format!(
+                    "Unsupported argument `{key}` on `effect__command_run`; use `id` (and optional `params`)."
+                ),
+                vec![
+                    "id".to_string(),
+                    "params".to_string(),
+                    "effect__execute_command".to_string(),
+                ],
+            ));
+        }
+    }
+
+    if lower_tool == "effect__command_batch"
+        && let Some(steps) = args.get("steps").and_then(Value::as_array)
+    {
+        for (idx, step) in steps.iter().enumerate() {
+            if let Some(obj) = step.as_object()
+                && obj.contains_key("command")
+                && !obj.contains_key("id")
+            {
+                return Some(CommandGuardViolation::new(
+                    tool_name,
+                    "effect.command_batch_wrong_step_key",
+                    format!(
+                        "Step {idx} in `effect__command_batch` uses `command`; schema forbids extra keys and requires `id`."
+                    ),
+                    vec![
+                        "use `id` inside `effect__command_batch` steps".to_string(),
+                        "or call `effect__batch` (accepts `command` + atomic undo)".to_string(),
+                    ],
+                ));
+            }
+        }
+    }
+
+    if lower_tool == "effect__batch"
+        && let Some(steps) = args.get("steps").and_then(Value::as_array)
+    {
+        for (idx, step) in steps.iter().enumerate() {
+            if let Some(obj) = step.as_object()
+                && obj.contains_key("id")
+                && !obj.contains_key("command")
+            {
+                return Some(CommandGuardViolation::new(
+                    tool_name,
+                    "effect.batch_wrong_step_key",
+                    format!(
+                        "Step {idx} in `effect__batch` uses `id`; `effect__batch` requires `command`."
+                    ),
+                    vec![
+                        "use `command` inside `effect__batch` steps".to_string(),
+                        "or call `effect__command_batch` (accepts `id`)".to_string(),
+                    ],
+                ));
+            }
+        }
+    }
+
+    if matches!(
+        lower_tool,
+        "effect__set_property" | "effect__add_keyframe"
+    ) && let Some(tb) = args.get("timeBase").and_then(Value::as_str)
+        && !matches!(tb, "layer" | "comp")
+    {
+        return Some(CommandGuardViolation::new(
+            tool_name,
+            "effect.invalid_time_base",
+            format!(
+                "Invalid `timeBase: \"{tb}\"` on `{tool_name}`; must be `\"layer\"` (layer-local default) or `\"comp\"` (composition seconds)."
+            ),
+            vec![
+                "timeBase: \"comp\"".to_string(),
+                "timeBase: \"layer\"".to_string(),
+            ],
+        ));
+    }
+
+    if matches!(lower_tool, "effect__execute_command" | "effect__batch") {
+        let steps: Vec<(String, Option<&Value>)> = if lower_tool == "effect__batch" {
+            args.get("steps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|step| {
+                            let cmd = step
+                                .get("command")
+                                .and_then(Value::as_str)?
+                                .trim()
+                                .to_string();
+                            Some((cmd, step.get("params")))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            args.get("command")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .map(|cmd| vec![(cmd.trim().to_string(), args.get("params"))])
+                .unwrap_or_default()
+        };
+
+        for (cmd_id, params_opt) in steps {
+            let cmd_lower = cmd_id.to_ascii_lowercase();
+            let Some(params) = params_opt.and_then(Value::as_object) else {
+                continue;
+            };
+            if matches!(cmd_lower.as_str(), "prop.set" | "prop.addkey")
+                && let Some(tb) = params.get("timeBase").and_then(Value::as_str)
+                && !matches!(tb, "layer" | "comp")
+            {
+                return Some(CommandGuardViolation::new(
+                    tool_name,
+                    "effect.invalid_time_base",
+                    format!(
+                        "Invalid `timeBase: \"{tb}\"` in `{cmd_id}`; must be `\"layer\"` (default) or `\"comp\"` (composition seconds)."
+                    ),
+                    vec![
+                        "timeBase: \"comp\"".to_string(),
+                        "timeBase: \"layer\"".to_string(),
+                    ],
+                ));
+            }
         }
     }
 
@@ -1177,6 +1505,90 @@ mod tests {
         assert_allowed(
             "photo__command_run",
             json!({ "id": "document.info", "params": {} }),
+        );
+    }
+
+    #[test]
+    fn film_blocks_hallucinated_tools_wrong_keys_and_live_traps() {
+        assert_blocked(
+            "film__add_subtitles",
+            json!({ "srt_path": "subs.srt" }),
+            "film.nonexistent_tool",
+        );
+        assert_blocked(
+            "film__generate_storyboard",
+            json!({}),
+            "film.nonexistent_tool",
+        );
+        assert_blocked("film__probe_media", json!({}), "film.nonexistent_tool");
+        assert_blocked("film__list_commands", json!({}), "film.nonexistent_tool");
+        assert_blocked("film__execute", json!({}), "film.nonexistent_tool");
+        assert_blocked(
+            "film__command_run",
+            json!({ "command": "timeline.razor" }),
+            "film.command_run_wrong_key",
+        );
+        assert_blocked(
+            "film__command_run",
+            json!({ "id": "effects.apply", "params": { "effect": "color_grading" } }),
+            "film.invalid_effect_color_grading",
+        );
+        assert_blocked(
+            "film__command_run",
+            json!({ "id": "graphics.template.install", "params": { "path": "title.mogrt" } }),
+            "film.unsupported_mogrt_template",
+        );
+        assert_blocked(
+            "film__command_run",
+            json!({ "id": "effects.setInterpolation", "params": { "seconds": 1.5 } }),
+            "film.keyframe_requires_media_time_ticks",
+        );
+        assert_allowed(
+            "film__command_run",
+            json!({ "id": "effects.apply", "params": { "effect": "lumetri" } }),
+        );
+        assert_allowed(
+            "film__command_run",
+            json!({ "id": "effects.setInterpolation", "params": { "mediaTime": 254016000000u64 } }),
+        );
+    }
+
+    #[test]
+    fn effect_blocks_hallucinated_tools_wrong_keys_and_invalid_time_base() {
+        assert_blocked("effect__execute", json!({}), "effect.nonexistent_tool");
+        assert_blocked("effect__describe", json!({}), "effect.nonexistent_tool");
+        assert_blocked("effect__apply_effect", json!({}), "effect.nonexistent_tool");
+        assert_blocked(
+            "effect__command_run",
+            json!({ "command": "comp.new" }),
+            "effect.command_run_wrong_key",
+        );
+        assert_blocked(
+            "effect__command_batch",
+            json!({ "steps": [{ "command": "comp.new" }] }),
+            "effect.command_batch_wrong_step_key",
+        );
+        assert_blocked(
+            "effect__batch",
+            json!({ "steps": [{ "id": "comp.new" }] }),
+            "effect.batch_wrong_step_key",
+        );
+        assert_blocked(
+            "effect__set_property",
+            json!({ "layer": 1, "path": "transform/opacity", "time": 1.0, "timeBase": "frame" }),
+            "effect.invalid_time_base",
+        );
+        assert_allowed(
+            "effect__execute_command",
+            json!({ "command": "comp.new", "params": { "name": "Intro" } }),
+        );
+        assert_allowed(
+            "effect__set_property",
+            json!({ "layer": 1, "path": "transform/opacity", "time": 1.0, "timeBase": "comp" }),
+        );
+        assert_allowed(
+            "effect__batch",
+            json!({ "steps": [{ "command": "comp.new", "params": { "name": "Main" } }] }),
         );
     }
 

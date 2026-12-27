@@ -140,6 +140,11 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "clip",
             "mp4",
             "mov",
+            "mkv",
+            "webm",
+            "fcproj",
+            "fcgt",
+            "lumetri",
             "srt",
             "vtt",
             "phụ đề",
@@ -153,11 +158,65 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "kich ban video",
             "cắt video",
             "cat video",
+            "cắt ghép",
+            "cat ghep",
+            "ghép video",
+            "ghep video",
+            "ghép các video",
+            "ghep cac video",
+            "nối video",
+            "noi video",
             "dựng video",
             "dung video",
+            "chỉnh sửa film",
+            "chinh sua film",
+            "chỉnh sửa video",
+            "chinh sua video",
+            "thêm chuyển cảnh",
+            "them chuyen canh",
+            "chỉnh màu video",
+            "chinh mau video",
+            "xuất mp4",
+            "xuat mp4",
             "timeline video",
             "teaser",
             "trailer",
+        ],
+    ),
+    (
+        "effect",
+        &[
+            "effectcraft",
+            "vfx",
+            "motion graphics",
+            "keyframe",
+            "compositing",
+            "chroma key",
+            "green screen",
+            "xóa phông",
+            "xoa phong",
+            "tách nền video",
+            "tach nen video",
+            "kỹ xảo",
+            "ky xao",
+            "đồ họa chuyển động",
+            "do hoa chuyen dong",
+            "intro chuyển động",
+            "intro chuyen dong",
+            "glow",
+            "particle",
+            "track matte",
+            "mask",
+            "roto",
+            "precomp",
+            "ecproj",
+            "aep",
+            "lottie",
+            "after effects",
+            "aftereffects",
+            "ổn định khung hình",
+            "on dinh khung hinh",
+            "stabilize",
         ],
     ),
     (
@@ -972,8 +1031,19 @@ const FILE_OUTPUT_INTENT_KEYWORDS: &[&str] = &[
     "filmcraft",
     "mp4",
     "mov",
+    "mkv",
+    "webm",
+    "fcproj",
+    "fcgt",
     "srt",
     "vtt",
+    "effectcraft",
+    "ecproj",
+    "ecprojx",
+    "ectemplate",
+    "aep",
+    "aepx",
+    "lottie",
     "mailcraft",
     "notecraft",
     "txt",
@@ -1269,7 +1339,17 @@ fn has_explicit_non_word_file_target(lower: &str, folded: &str) -> bool {
         "film",
         "filmcraft",
         "mp4",
+        "mov",
+        "mkv",
+        "webm",
+        "fcproj",
         "srt",
+        "vtt",
+        "effectcraft",
+        "vfx",
+        "ecproj",
+        "aep",
+        "lottie",
         "vector",
         "vectorcraft",
         "solid",
@@ -1304,8 +1384,6 @@ fn clause_matches_server(lower: &str, server: &str) -> bool {
                 "luu anh",
                 "file anh",
                 "tep anh",
-                "tach nen",
-                "chinh mau",
                 "dong dau anh",
                 "cau doi",
                 "thiep",
@@ -1326,7 +1404,14 @@ fn clause_matches_server(lower: &str, server: &str) -> bool {
                 "watermark",
                 "remove background",
             ];
+            let is_video_context = ["video", "film", "clip", "mp4", "mov", "vfx", "green screen", "chroma key"]
+                .iter()
+                .any(|kw| contains_keyword(&folded, kw));
+            let photo_color_or_bg = !is_video_context
+                && (contains_keyword(&folded, "tach nen")
+                    || contains_keyword(&folded, "chinh mau"));
             contains_keyword(lower, "ảnh")
+                || photo_color_or_bg
                 || PHOTO_STRONG
                     .iter()
                     .any(|kw| contains_keyword(&folded, kw))
@@ -1434,6 +1519,11 @@ fn clause_matches_server(lower: &str, server: &str) -> bool {
                 "video",
                 "mp4",
                 "mov",
+                "mkv",
+                "webm",
+                "fcproj",
+                "fcgt",
+                "lumetri",
                 "srt",
                 "vtt",
                 "phu de",
@@ -1443,12 +1533,57 @@ fn clause_matches_server(lower: &str, server: &str) -> bool {
                 "phan canh",
                 "kich ban video",
                 "cat video",
+                "cat ghep",
+                "ghep video",
+                "ghep cac video",
+                "noi video",
                 "dung video",
+                "chinh sua film",
+                "chinh sua video",
+                "them chuyen canh",
+                "chinh mau video",
+                "them phu de",
+                "xuat mp4",
                 "timeline video",
                 "teaser",
                 "trailer",
             ];
             FILM_STRONG.iter().any(|kw| contains_keyword(&folded, kw))
+        }
+        "effect" => {
+            // Deliberately avoid bare "effect" / "hieu ung" so DeckCraft slides & PhotoCraft filters
+            // never falsely activate EffectCraft.
+            const EFFECT_STRONG: &[&str] = &[
+                "effectcraft",
+                "vfx",
+                "motion graphics",
+                "keyframe",
+                "compositing",
+                "chroma key",
+                "green screen",
+                "xoa phong",
+                "tach nen video",
+                "ky xao",
+                "do hoa chuyen dong",
+                "intro chuyen dong",
+                "glow",
+                "particle",
+                "track matte",
+                "mask",
+                "roto",
+                "precomp",
+                "ecproj",
+                "ecprojx",
+                "ectemplate",
+                "aep",
+                "aepx",
+                "lottie",
+                "after effects",
+                "aftereffects",
+                "on dinh khung hinh",
+                "stabilize",
+            ];
+            EFFECT_STRONG.iter().any(|kw| contains_keyword(&folded, kw))
         }
         _ => {
             if let Some((_, keywords)) = KEYWORD_RULES.iter().find(|(srv, _)| *srv == server) {
@@ -2450,5 +2585,81 @@ mod tests {
             &empty,
         );
         assert!(!local_search.required_servers.contains(&"research".to_string()));
+    }
+
+    #[test]
+    fn film_and_effect_routing_single_dual_and_slide_photo_negatives() {
+        let mut all = BTreeMap::new();
+        for s in ["word", "grid", "deck", "pdf", "cad", "photo", "vector", "fig", "film", "effect"] {
+            all.insert(s.to_string(), McpServerConfig::stdio(s, vec![]));
+        }
+
+        // Single-app FilmCraft requests
+        for prompt in [
+            "chỉnh sửa film và xuất mp4",
+            "ghép các video intro và thêm chuyển cảnh",
+            "chỉnh màu video bằng lumetri và thêm phụ đề srt",
+        ] {
+            let p = decompose_user_request(prompt, None, &all);
+            assert!(
+                p.required_servers.contains(&"film".to_string()),
+                "expected `film` for `{prompt}`, got {:?}",
+                p.required_servers
+            );
+            assert!(
+                !p.required_servers.contains(&"effect".to_string()),
+                "did not expect `effect` for film-only `{prompt}`, got {:?}",
+                p.required_servers
+            );
+        }
+
+        // Single-app EffectCraft requests
+        for prompt in [
+            "Add glow and particle VFX compositing in comp.ecproj",
+            "Tạo đồ họa chuyển động intro chuyển động với keyframe và track matte",
+            "Xóa phông green screen và ổn định khung hình",
+        ] {
+            let p = decompose_user_request(prompt, None, &all);
+            assert!(
+                p.required_servers.contains(&"effect".to_string()),
+                "expected `effect` for `{prompt}`, got {:?}",
+                p.required_servers
+            );
+        }
+
+        // Dual-app combined FilmCraft + EffectCraft request
+        let combined = decompose_user_request(
+            "chỉnh sửa film, thêm hiệu ứng VFX, bổ sung chi tiết, ghép các video",
+            None,
+            &all,
+        );
+        assert!(
+            combined.required_servers.contains(&"film".to_string())
+                && combined.required_servers.contains(&"effect".to_string()),
+            "expected BOTH `film` and `effect`, got {:?}",
+            combined.required_servers
+        );
+
+        // Video chroma key should route to `effect` (not stolen by `photo`)
+        let bg_video = decompose_user_request("tách nền video xanh lá", None, &all);
+        assert!(bg_video.required_servers.contains(&"effect".to_string()));
+        assert!(!bg_video.required_servers.contains(&"photo".to_string()));
+
+        // Negative: bare Vietnamese "hiệu ứng" on slide / photo must NOT activate `effect`
+        let slide_fx = decompose_user_request("Tạo slide thuyết trình có hiệu ứng slide mượt mà", None, &all);
+        assert!(slide_fx.required_servers.contains(&"deck".to_string()));
+        assert!(
+            !slide_fx.required_servers.contains(&"effect".to_string()),
+            "slide effect must NOT activate EffectCraft: {:?}",
+            slide_fx.required_servers
+        );
+
+        let photo_fx = decompose_user_request("Chỉnh ảnh png thêm hiệu ứng làm mờ nhẹ", None, &all);
+        assert!(photo_fx.required_servers.contains(&"photo".to_string()));
+        assert!(
+            !photo_fx.required_servers.contains(&"effect".to_string()),
+            "photo effect must NOT activate EffectCraft: {:?}",
+            photo_fx.required_servers
+        );
     }
 }

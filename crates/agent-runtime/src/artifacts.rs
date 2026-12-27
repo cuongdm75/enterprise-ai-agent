@@ -85,7 +85,13 @@ pub fn classify_artifact(path: &Path) -> (String, &'static str, &'static str, Op
         "step" | "stp" | "stl" => (ext, "cad", "SolidCraft", Some("solid")),
         "svg" => (ext, "vector", "VectorCraft", Some("vector")),
         "png" | "jpg" | "jpeg" | "webp" | "gif" => (ext, "image", "PhotoCraft", Some("photo")),
-        "srt" | "vtt" | "mp4" | "mov" => (ext, "subtitle", "FilmCraft", Some("film")),
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "fcproj" | "fcgt" => {
+            (ext, "video", "FilmCraft", Some("film"))
+        }
+        "srt" | "vtt" => (ext, "subtitle", "FilmCraft", Some("film")),
+        "ecproj" | "ecprojx" | "ectemplate" | "aep" | "aepx" | "lottie" => {
+            (ext, "vfx", "EffectCraft", Some("effect"))
+        }
         "fig" | "figcraft" => (ext, "design", "FigCraft", Some("fig")),
         "md" | "markdown" => (ext, "markdown", "WordCraft", Some("word")),
         "txt" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "js" | "ts"
@@ -1702,6 +1708,46 @@ mod tests {
                 text.contains(needle),
                 "exported docx preview missing `{needle}`:\n{text}"
             );
+        }
+    }
+
+    #[test]
+    fn classify_artifact_splits_video_subtitle_and_vfx() {
+        for vid in [
+            "intro.mp4",
+            "overlay.mov",
+            "cut.mkv",
+            "clip.webm",
+            "raw.avi",
+            "mobile.m4v",
+            "edit.fcproj",
+            "lower_third.fcgt",
+        ] {
+            let (_, kind, label, srv) = classify_artifact(Path::new(vid));
+            assert_eq!(kind, "video", "{vid} should classify as video");
+            assert_eq!(label, "FilmCraft");
+            assert_eq!(srv, Some("film"));
+        }
+
+        for sub in ["captions.srt", "captions.vtt"] {
+            let (_, kind, label, srv) = classify_artifact(Path::new(sub));
+            assert_eq!(kind, "subtitle", "{sub} should classify as subtitle");
+            assert_eq!(label, "FilmCraft");
+            assert_eq!(srv, Some("film"));
+        }
+
+        for vfx in [
+            "comp.ecproj",
+            "bundle.ecprojx",
+            "title.ectemplate",
+            "legacy.aep",
+            "legacy.aepx",
+            "anim.lottie",
+        ] {
+            let (_, kind, label, srv) = classify_artifact(Path::new(vfx));
+            assert_eq!(kind, "vfx", "{vfx} should classify as vfx");
+            assert_eq!(label, "EffectCraft");
+            assert_eq!(srv, Some("effect"));
         }
     }
 }

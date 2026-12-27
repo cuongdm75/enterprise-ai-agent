@@ -40,6 +40,12 @@ pub enum AppDomain {
     /// Web search, SSRF-safe URL reading, and deep research synthesis (`research`).
     #[serde(rename = "research")]
     WebResearch,
+    /// Motion graphics, VFX compositing, keyframes, and alpha overlays (`.ecproj`, `.aep`).
+    ///
+    /// **MUST remain at the end of `AppDomain` and `AppDomain::all()`** so existing
+    /// `subtool_index.rs` binary shard wire codes (`1..=13`) remain backwards-compatible
+    /// and `Effect` encodes as `14`.
+    Effect,
 }
 
 impl AppDomain {
@@ -59,6 +65,7 @@ impl AppDomain {
             Self::Mail,
             Self::Note,
             Self::WebResearch,
+            Self::Effect,
         ]
     }
 
@@ -79,6 +86,7 @@ impl AppDomain {
             Self::Vector => "design.vector",
             Self::Photo => "media.photo",
             Self::Film => "media.video",
+            Self::Effect => "media.effect",
             Self::Mail => "comm.mail",
             Self::Note => "knowledge.note",
             Self::WebResearch => "research.web",
@@ -91,7 +99,7 @@ impl AppDomain {
             Self::Word | Self::Excel | Self::PowerPoint | Self::Pdf => "office",
             Self::AutoCad | Self::Solid => "cad",
             Self::Fig | Self::Vector => "design",
-            Self::Photo | Self::Film => "media",
+            Self::Photo | Self::Film | Self::Effect => "media",
             Self::Mail => "comm",
             Self::Note => "knowledge",
             Self::WebResearch => "research",
@@ -113,6 +121,7 @@ impl AppDomain {
             "design.vector" | "design.svg" => Some(Self::Vector),
             "media.photo" | "media.image" => Some(Self::Photo),
             "media.video" | "media.film" => Some(Self::Film),
+            "media.effect" | "media.vfx" | "media.motion" => Some(Self::Effect),
             "comm.mail" | "comm.email" => Some(Self::Mail),
             "knowledge.note" | "knowledge.notes" => Some(Self::Note),
             "research.web" | "research" => Some(Self::WebResearch),
@@ -136,6 +145,7 @@ impl AppDomain {
             Self::Mail => "mail",
             Self::Note => "note",
             Self::WebResearch => "research",
+            Self::Effect => "effect",
         }
     }
 
@@ -155,6 +165,7 @@ impl AppDomain {
             Self::Mail => "mail",
             Self::Note => "note",
             Self::WebResearch => "research",
+            Self::Effect => "effect",
         }
     }
 
@@ -272,6 +283,16 @@ impl AppDomain {
                 "research-web",
                 "web-research",
                 "deep-research",
+            ],
+            Self::Effect => &[
+                "effect",
+                "effectcraft",
+                "aftereffects",
+                "after-effects",
+                "vfx",
+                "compositing",
+                "motion-graphics",
+                "craft-effect",
             ],
         }
     }
@@ -451,16 +472,35 @@ impl AppDomain {
             ],
             Self::Film => &[
                 "film",
+                "filmcraft",
                 "video",
                 "timeline",
                 "clip",
                 "trim",
                 "audio",
                 "subtitle",
+                "subtitles",
+                "caption",
+                "captions",
+                "srt",
+                "vtt",
                 "transition",
+                "lumetri",
                 "render",
+                "render video",
                 "dung phim",
+                "chinh sua film",
+                "chinh sua video",
+                "ghep video",
+                "noi video",
+                "cat ghep",
                 "cat ghep video",
+                "phu de",
+                "chuyen canh",
+                "chinh mau",
+                "chinh mau video",
+                "xuat mp4",
+                "xuat video",
             ],
             Self::Solid => &[
                 "solid",
@@ -532,6 +572,46 @@ impl AppDomain {
                 "latest news",
                 "current price",
             ],
+            Self::Effect => &[
+                "effectcraft",
+                "after effects",
+                "aftereffects",
+                "vfx",
+                "motion graphics",
+                "motion graphic",
+                "keyframe",
+                "keyframes",
+                "compositing",
+                "composite",
+                "chroma key",
+                "green screen",
+                "glow",
+                "particle",
+                "particles",
+                "track matte",
+                "precomp",
+                "precompose",
+                "rotoscope",
+                "roto",
+                "roto brush",
+                "stabilize",
+                "warp stabilizer",
+                "motion track",
+                "expression",
+                "expressions",
+                "lottie",
+                "ecproj",
+                "aep",
+                "ky xao",
+                "do hoa chuyen dong",
+                "xoa phong",
+                "tach nen",
+                "chuyen dong",
+                "hieu ung vfx",
+                "intro chuyen dong",
+                "chinh sua vfx",
+                "effect mcp",
+            ],
         }
     }
 
@@ -600,7 +680,12 @@ impl AppDomain {
                 Some(Self::Photo)
             }
             "svg" | "ai" | "eps" => Some(Self::Vector),
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => Some(Self::Film),
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "fcproj" | "fcgt" => {
+                Some(Self::Film)
+            }
+            "ecproj" | "ecprojx" | "ectemplate" | "aep" | "aepx" | "lottie" => {
+                Some(Self::Effect)
+            }
             "step" | "stp" | "iges" | "igs" | "stl" | "obj" | "sldprt" | "sldasm" => {
                 Some(Self::Solid)
             }
@@ -632,9 +717,12 @@ impl AppDomain {
         for &domain in Self::all() {
             let mut matched = false;
             for &alias in domain.server_aliases() {
-                // Avoid matching Vietnamese "đọc" (folded to "doc") as Word's "doc" alias.
+                // Avoid matching Vietnamese "đọc" (folded to "doc") as Word's "doc" alias,
+                // and avoid bare "effect" colliding with DeckCraft/PhotoCraft/CSS prompts.
                 let matched_alias = if alias == "doc" {
                     contains_phrase(&raw_lower, alias)
+                } else if alias == "effect" {
+                    false
                 } else {
                     contains_phrase(&lower, alias)
                 };
@@ -1345,6 +1433,70 @@ mod tests {
         assert_eq!(
             AppDomain::infer_from_query("Hãy nghiên cứu sâu xu hướng AI agent 2026"),
             vec![AppDomain::WebResearch]
+        );
+    }
+
+    #[test]
+    fn effect_domain_appended_at_end_and_disambiguated() {
+        // Wire-code backwards compatibility: Effect must stay at the END (index 13, code 14).
+        assert_eq!(AppDomain::all().last(), Some(&AppDomain::Effect));
+        assert_eq!(AppDomain::all().len(), 14);
+        assert_eq!(AppDomain::Effect.domain_scope(), "media.effect");
+        assert_eq!(AppDomain::Effect.domain_category(), "media");
+        assert_eq!(AppDomain::Effect.canonical_name(), "effect");
+        assert_eq!(AppDomain::Effect.canonical_server_id(), "effect");
+        assert_eq!(AppDomain::from_server_id("effect"), Some(AppDomain::Effect));
+        assert_eq!(
+            AppDomain::from_server_id("effectcraft"),
+            Some(AppDomain::Effect)
+        );
+        assert_eq!(
+            AppDomain::from_domain_scope("media.vfx"),
+            Some(AppDomain::Effect)
+        );
+        assert_eq!(
+            AppDomain::from_domain_scope("media.motion"),
+            Some(AppDomain::Effect)
+        );
+        assert_eq!(
+            AppDomain::from_extension("intro.ecproj"),
+            Some(AppDomain::Effect)
+        );
+        assert_eq!(
+            AppDomain::from_extension("comp.aep"),
+            Some(AppDomain::Effect)
+        );
+        assert_eq!(
+            AppDomain::from_extension("anim.lottie"),
+            Some(AppDomain::Effect)
+        );
+        assert_eq!(AppDomain::from_extension("data.json"), None);
+        assert_eq!(
+            AppDomain::from_extension("edit.fcproj"),
+            Some(AppDomain::Film)
+        );
+        assert_eq!(
+            AppDomain::from_extension("lower_third.fcgt"),
+            Some(AppDomain::Film)
+        );
+
+        // Bare "effect" / "hiệu ứng" must NOT hijack PhotoCraft / DeckCraft prompts.
+        assert_eq!(
+            AppDomain::infer_from_query("Add a drop shadow effect in PhotoCraft"),
+            vec![AppDomain::Photo]
+        );
+        assert_eq!(
+            AppDomain::infer_from_query("Thêm hiệu ứng cho slide PowerPoint"),
+            vec![AppDomain::PowerPoint]
+        );
+        // Specific VFX / motion graphics prompts route to Effect.
+        assert_eq!(
+            AppDomain::infer_from_query("Tạo intro chuyển động VFX và xóa phông trong EffectCraft"),
+            vec![AppDomain::Effect]
+        );
+        assert_eq!(
+            AppDomain::infer_from_query("Chỉnh sửa video, ghép video và thêm phụ đề srt"),
+            vec![AppDomain::Film]
         );
     }
 }

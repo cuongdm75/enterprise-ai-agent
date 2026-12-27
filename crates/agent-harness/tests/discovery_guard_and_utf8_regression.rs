@@ -312,7 +312,7 @@ fn discovery_loop_guard_blocks_whitespace_and_case_variation_bypasses() {
 
 #[tokio::test]
 async fn multi_domain_subtool_isolation_and_swarm_empty_registry_fallback() {
-    // 1. Multi-domain SubtoolSearchOptions isolation across full 5,802-entry bundled index
+    // 1. Multi-domain SubtoolSearchOptions isolation across full 6,572-entry bundled index
     let subtools = bundled_craft_subtools().unwrap();
     let hits = subtools.search(
         "gaussian blur redact frame table VLOOKUP",

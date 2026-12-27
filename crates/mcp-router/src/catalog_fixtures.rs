@@ -951,7 +951,7 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
         }), destructive_ann()),
     ]);
 
-    // 12. Note (11 tools) -> Total = 11+12+10+12+10+10+10+10+10+10+10+11 = 126 tools!
+    // 12. Note (11 tools) -> 126 tools so far.
     out.extend([
         tool("note", "list_notes", "List Markdown notes and tags in the workspace notebook.", json!({
             "type": "object",
@@ -1014,6 +1014,93 @@ pub fn build_mock_catalog() -> Vec<(String, McpToolInfo)> {
             "required": ["path", "output_path"]
         }), write_ann()),
         tool("note", "delete_note", "Delete a Markdown note file from the notebook.", path_schema(".md"), destructive_ann()),
+    ]);
+
+    // 13. Effect / VFX & Motion Graphics (10 tools) -> Total = 136 tools!
+    out.extend([
+        tool("effect", "inspect_project", "Inspect compositions, footage items, and active comp in an .ecproj project.", path_schema(".ecproj"), ro_ann()),
+        tool("effect", "create_comp", "Create a new composition with width, height, frame rate, and duration.", json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 },
+                "frame_rate": { "type": "number" },
+                "duration_secs": { "type": "number" }
+            },
+            "required": ["name", "width", "height", "duration_secs"]
+        }), write_ann()),
+        tool("effect", "add_text_layer", "Add an animated text layer to a composition.", json!({
+            "type": "object",
+            "properties": {
+                "comp": { "type": "string" },
+                "text": { "type": "string" },
+                "size": { "type": "number" }
+            },
+            "required": ["comp", "text"]
+        }), write_ann()),
+        tool("effect", "add_keyframe", "Add position, scale, rotation, or opacity keyframes with easing.", json!({
+            "type": "object",
+            "properties": {
+                "layer": { "type": "string" },
+                "path": { "type": "string" },
+                "time": { "type": "number" },
+                "time_base": { "type": "string", "enum": ["layer", "comp"] }
+            },
+            "required": ["layer", "path", "time"]
+        }), write_ann()),
+        tool("effect", "apply_vfx", "Apply a VFX filter such as glow, Gaussian blur, or chroma key to a layer.", json!({
+            "type": "object",
+            "properties": {
+                "layer": { "type": "string" },
+                "effect": { "type": "string" }
+            },
+            "required": ["layer", "effect"]
+        }), write_ann()),
+        tool("effect", "set_track_matte", "Assign an alpha or luma track matte layer for compositing.", json!({
+            "type": "object",
+            "properties": {
+                "layer": { "type": "string" },
+                "matte_layer": { "type": "string" },
+                "kind": { "type": "string", "enum": ["alpha", "alphaInverted", "luma", "lumaInverted"] }
+            },
+            "required": ["layer", "matte_layer"]
+        }), write_ann()),
+        tool("effect", "precompose_layers", "Precompose selected layers into a nested composition.", json!({
+            "type": "object",
+            "properties": {
+                "layers": { "type": "array", "items": { "type": "string" } },
+                "name": { "type": "string" }
+            },
+            "required": ["layers", "name"]
+        }), write_ann()),
+        tool("effect", "render_frame", "Render a single composition frame (optionally RGBA transparent) to PNG.", json!({
+            "type": "object",
+            "properties": {
+                "comp": { "type": "string" },
+                "time": { "type": "number" },
+                "transparent": { "type": "boolean" },
+                "output_path": { "type": "string" }
+            },
+            "required": ["comp", "time", "output_path"]
+        }), ro_ann()),
+        tool("effect", "export_alpha_overlay", "Export a composition with alpha channel as ProRes 4444 MOV, WebM VP9, or PNG sequence.", json!({
+            "type": "object",
+            "properties": {
+                "comp": { "type": "string" },
+                "format": { "type": "string", "enum": ["prores", "webm", "png_sequence"] },
+                "output_path": { "type": "string" }
+            },
+            "required": ["comp", "format", "output_path"]
+        }), write_ann()),
+        tool("effect", "delete_layer", "Remove a layer permanently from an EffectCraft composition.", json!({
+            "type": "object",
+            "properties": {
+                "comp": { "type": "string" },
+                "layer": { "type": "string" }
+            },
+            "required": ["comp", "layer"]
+        }), destructive_ann()),
     ]);
 
     out

@@ -371,6 +371,54 @@ const FILM_SUBDOMAINS: &[SubtoolSubdomain] = &[
     },
 ];
 
+const EFFECT_SUBDOMAINS: &[SubtoolSubdomain] = &[
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Effect),
+        id: "comp_layers_3d",
+        label: "Compositions, Layers, Text, Shapes, Cameras & Lights",
+        keywords: &[
+            "comp", "composition", "layer", "text", "shape", "path", "camera", "light", "3d",
+            "solid", "null", "precomp", "blend", "parent",
+        ],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Effect),
+        id: "effects_masks_roto",
+        label: "Visual Effects, Masks, Roto, Paint, Tracking & Puppet",
+        keywords: &[
+            "effect", "glow", "blur", "mask", "matte", "roto", "paint", "track", "warp", "puppet",
+            "face", "liquify", "material", "keying", "ky xao",
+        ],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Effect),
+        id: "animation_keyframes",
+        label: "Keyframes, Properties, Expressions, Time & Playback",
+        keywords: &[
+            "keyframe", "keys", "prop", "property", "anim", "expression", "time", "playback",
+            "motion", "marker", "chuyen dong",
+        ],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Effect),
+        id: "file_render_io",
+        label: "File I/O, Render Queue, Footage, Templates & Essential Graphics",
+        keywords: &[
+            "file", "import", "export", "render", "renderqueue", "footage", "project", "template",
+            "essential", "library", "lottie", "aep", "ecproj", "prores", "alpha",
+        ],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Effect),
+        id: "view_app_edit",
+        label: "Edit, View, Window, Scripts, Shortcuts & Preferences",
+        keywords: &[
+            "edit", "view", "window", "help", "app", "prefs", "shortcut", "script", "scriptui",
+            "history", "engine",
+        ],
+    },
+];
+
 const MAIL_SUBDOMAINS: &[SubtoolSubdomain] = &[
     SubtoolSubdomain {
         domain: Some(AppDomain::Mail),
@@ -511,6 +559,7 @@ pub fn subdomains_for_domain(domain: AppDomain) -> &'static [SubtoolSubdomain] {
         AppDomain::Fig => FIG_SUBDOMAINS,
         AppDomain::Photo => PHOTO_SUBDOMAINS,
         AppDomain::Film => FILM_SUBDOMAINS,
+        AppDomain::Effect => EFFECT_SUBDOMAINS,
         AppDomain::Mail => MAIL_SUBDOMAINS,
         AppDomain::Note => NOTE_SUBDOMAINS,
         AppDomain::Solid => SOLID_SUBDOMAINS,
@@ -575,7 +624,7 @@ pub fn normalize_subdomain_filter(domain: Option<AppDomain>, raw: &str) -> Optio
 /// Deterministically classifies a Tier-2 subtool `(domain, server_id, subtool_id, category, kind)`
 /// into a canonical functional sub-domain identifier.
 ///
-/// Covers 100% of all 5,802 bundled Craft subtools across all 10 bundled Craft apps as well as
+/// Covers 100% of all 6,572 bundled Craft subtools across all 11 bundled Craft apps as well as
 /// `solid` and `vector`, falling back to [`GENERAL_SUBDOMAIN`] (`"general"`) only for
 /// unknown/custom external servers.
 pub fn classify_subdomain(
@@ -603,6 +652,7 @@ pub fn classify_subdomain(
         AppDomain::Fig => classify_fig(sid, &cat),
         AppDomain::Photo => classify_photo(sid, &cat),
         AppDomain::Film => classify_film(sid, &cat),
+        AppDomain::Effect => classify_effect(sid, &cat),
         AppDomain::Mail => classify_mail(sid, &cat),
         AppDomain::Note => classify_note(sid, &cat),
         AppDomain::Solid => classify_solid(sid, &cat),
@@ -1646,6 +1696,107 @@ fn classify_film(sid: &str, cat: &str) -> &'static str {
     "timeline_clips"
 }
 
+fn classify_effect(sid: &str, cat: &str) -> &'static str {
+    if starts_with_any(
+        sid,
+        &[
+            "effect.",
+            "effects.",
+            "mask.",
+            "roto.",
+            "objectmatte.",
+            "paint.",
+            "liquify.",
+            "contentfill.",
+            "scopes.",
+            "material.",
+            "warp.",
+            "puppet.",
+            "face.",
+            "track.",
+        ],
+    ) || contains_any(
+        cat,
+        &["effect", "mask", "layer style", "roto", "paint", "track", "matte"],
+    ) {
+        return "effects_masks_roto";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "keys.",
+            "prop.",
+            "anim.",
+            "expr.",
+            "time.",
+            "playback.",
+            "motion.",
+            "markers.",
+            "timeline.",
+        ],
+    ) || contains_any(cat, &["animation", "keyframe", "expression", "time"])
+    {
+        return "animation_keyframes";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "file.",
+            "renderqueue.",
+            "render.",
+            "footage.",
+            "project.",
+            "mediabrowser.",
+            "templates.",
+            "essential.",
+            "library.",
+            "item.",
+            "jobs.",
+            "storage.",
+            "cache.",
+        ],
+    ) || contains_any(
+        cat,
+        &[
+            "file",
+            "import",
+            "export",
+            "render",
+            "footage",
+            "template",
+            "essential",
+        ],
+    ) {
+        return "file_render_io";
+    }
+    if starts_with_any(
+        sid,
+        &[
+            "view.",
+            "window.",
+            "help.",
+            "app.",
+            "prefs.",
+            "shortcuts.",
+            "script.",
+            "scriptui.",
+            "learn.",
+            "command.",
+            "engine.",
+            "editor.",
+            "journal.",
+            "paths.",
+            "edit.",
+        ],
+    ) || contains_any(
+        cat,
+        &["view", "window", "help", "preference", "shortcut", "script"],
+    ) {
+        return "view_app_edit";
+    }
+    "comp_layers_3d"
+}
+
 fn classify_mail(sid: &str, cat: &str) -> &'static str {
     if contains_any(
         cat,
@@ -1823,7 +1974,7 @@ mod tests {
     #[test]
     fn classify_subdomain_covers_100_percent_of_bundled_subtools_with_balanced_buckets() {
         let seeds = bundled_craft_seeds().unwrap();
-        assert_eq!(seeds.len(), 5802);
+        assert_eq!(seeds.len(), 6572);
 
         let mut per_app_counts: BTreeMap<String, HashMap<&'static str, usize>> = BTreeMap::new();
         for seed in &seeds {
@@ -1857,7 +2008,7 @@ mod tests {
                 .or_insert(0) += 1;
         }
 
-        assert_eq!(per_app_counts.len(), 10);
+        assert_eq!(per_app_counts.len(), 11);
         for (app, buckets) in &per_app_counts {
             assert!(
                 buckets.len() >= 4,

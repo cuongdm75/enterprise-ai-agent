@@ -751,7 +751,7 @@ pub fn plan_turn_routing(
         } else {
             let is_heavy_schema = matches!(
                 app_name.as_deref(),
-                Some("fig" | "photo" | "craft-anything" | "grid" | "pdf" | "deck" | "word")
+                Some("fig" | "photo" | "effect" | "craft-anything" | "grid" | "pdf" | "deck" | "word")
             );
             if is_heavy_schema {
                 let saved = estimated_cli_tokens_saved(app_name.as_deref().unwrap_or(""));
@@ -1272,7 +1272,7 @@ fn build_cli_dispatch_plan_from_entry(
         "tier2_intent_complexity"
     };
 
-    let is_cpu_heavy = matches!(app_name, "cad" | "film" | "photo" | "pdf")
+    let is_cpu_heavy = matches!(app_name, "cad" | "film" | "effect" | "photo" | "pdf")
         || matches!(action_name, "render" | "convert" | "export");
 
     Some(CliDispatchPlan {
@@ -1367,6 +1367,9 @@ fn build_cli_invocation(
                 if app.app_name.eq_ignore_ascii_case("word") {
                     cli_args.push("--script".to_string());
                     cli_args.push("-".to_string());
+                } else if app.app_name.eq_ignore_ascii_case("effect") {
+                    cli_args.push("--commands".to_string());
+                    cli_args.push("-".to_string());
                 } else {
                     cli_args.push("-".to_string());
                 }
@@ -1379,6 +1382,8 @@ fn build_cli_invocation(
                     "pdf" => ("json".to_string(), Some("--script".to_string())),
                     "cad" => ("scr".to_string(), Some("--script-file".to_string())),
                     "fig" => ("jsonl".to_string(), None),
+                    "film" => ("jsonl".to_string(), None),
+                    "effect" => ("json".to_string(), Some("--commands".to_string())),
                     _ => ("json".to_string(), Some("--script".to_string())),
                 };
                 return Some((
@@ -1578,6 +1583,7 @@ pub fn estimated_cli_tokens_saved(app_name: &str) -> i64 {
     match app_name.trim().to_ascii_lowercase().as_str() {
         "fig" => 12_100,
         "craft-anything" | "craft_anything" => 10_600,
+        "effect" => 7_500,
         "photo" => 6_600,
         "grid" => 5_500,
         "deck" => 4_250,
@@ -1915,5 +1921,30 @@ mod tests {
         );
         assert!(!plan.cli_preferred);
         assert_eq!(plan.execution_mode, ExecutionMode::McpStateful);
+    }
+
+    #[test]
+    fn effect_and_film_stdin_batch_invocations_match_verified_cli_flags() {
+        let mut effect = InstalledApp::new("effect", "media.effect", "0.27.0");
+        effect.batch_transport = "stdin".to_string();
+        let (ec_args, ec_stdin, ec_tmp, ec_mode) =
+            build_cli_invocation(&effect, "run", &json!({ "commands": [{"command":"comp.new","params":{}}] }))
+                .expect("effect batch");
+        assert_eq!(ec_args, vec!["run", "--commands", "-"]);
+        assert!(ec_stdin.is_some());
+        assert!(ec_tmp.is_none());
+        assert_eq!(ec_mode, ExecutionMode::CliBatch);
+        assert_eq!(estimated_cli_tokens_saved("effect"), 7_500);
+
+        let mut film = InstalledApp::new("film", "media.video", "0.21.1");
+        film.batch_transport = "stdin".to_string();
+        let (fc_args, fc_stdin, fc_tmp, fc_mode) =
+            build_cli_invocation(&film, "run", &json!({ "commands": "{\"id\":\"file.newProject\"}" }))
+                .expect("film batch");
+        assert_eq!(fc_args, vec!["run", "-"]);
+        assert!(fc_stdin.is_some());
+        assert!(fc_tmp.is_none());
+        assert_eq!(fc_mode, ExecutionMode::CliBatch);
+        assert_eq!(estimated_cli_tokens_saved("film"), 2_750);
     }
 }

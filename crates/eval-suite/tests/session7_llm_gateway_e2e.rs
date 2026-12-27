@@ -266,10 +266,10 @@ async fn session7_gateway_anthropic_fallback_to_openai_with_harness_and_router_e
         64,
     ));
 
-    // Preserve LocalHashEmbedder + 126-tool ToolRegistry defaults.
+    // Preserve LocalHashEmbedder + 136-tool ToolRegistry defaults.
     let embedder = default_embedder();
     let registry = Arc::new(RwLock::new(build_default_catalog_registry()));
-    assert_eq!(registry.read().unwrap().len(), 126);
+    assert_eq!(registry.read().unwrap().len(), 136);
 
     let harness = Harness::new(
         storage.clone(),

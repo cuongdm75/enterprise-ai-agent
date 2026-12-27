@@ -6,7 +6,10 @@ EAA chạy hoàn toàn trong **user-space** (không yêu cầu quyền Administr
 
 Bạn có thể kết nối linh hoạt giữa **Tài khoản Web ($0 phí API)** (ChatGPT, Claude, Gemini qua WebView cô lập), **API Key đám mây** (Ollama Cloud, OpenAI, Anthropic, Google Gemini) và **Mô hình Cục bộ** (Ollama Local / Local Bridge) thông qua **LLM Gateway** có retry, fallback chain và circuit breaker.
 
-> 📘 **Tài liệu hướng dẫn chi tiết từng bước:** Xem thêm [`docs/USER_GUIDE_VI.md`](docs/USER_GUIDE_VI.md) để tra cứu toàn diện mọi màn hình, tùy chọn cấu hình và kịch bản nâng cao.
+> 📘 **Tài liệu hướng dẫn chi tiết:**
+> - Hướng dẫn sử dụng đầy đủ: [`docs/USER_GUIDE_VI.md`](docs/USER_GUIDE_VI.md)
+> - Hướng dẫn kỹ thuật **FilmCraft & EffectCraft** (alpha-overlay interop, batch CLI, MCP tools): [`docs/filmcraft_effectcraft_guide.md`](docs/filmcraft_effectcraft_guide.md)
+> - Báo cáo kiểm toán toàn diện CLI & MCP: [`docs/craft_cli_audit.md`](docs/craft_cli_audit.md)
 
 ---
 
@@ -104,12 +107,12 @@ Vào **Cài đặt → Chung & LLM**, bạn có 3 cách kết nối AI:
   - Nguồn web trả về dưới dạng **`ResearchSourceCards`** — bạn có thể lưu thẳng vào Knowledge Base vĩnh viễn.
 - **Nạp tri thức nội bộ (`Source of Knowledge`):**
   - Vào **Cài đặt → Source of Knowledge** → bấm **+ Thêm Watch Folder** để lập chỉ mục `.md`, `.txt`, `.csv`, `.tsv` (native) và `.pdf`, `.docx`/`.doc`/`.odt`/`.rtf`, `.xlsx`, `.pptx` (trích xuất qua Craft CLI).
-  - Hỗ trợ **Backup DB**, **Export / Merge / Restore `.eaa-kb`** (luôn tự tạo pre-restore snapshot trước khi ghi đè) và **Dọn nguồn web hết hạn**.
+  - Hỗ trợ **fast-ingestion CRUD** (thêm/xem/sửa/xóa mục tri thức nhanh), **Backup DB**, **Export / Merge / Restore `.eaa-kb`** (luôn tự tạo pre-restore snapshot trước khi ghi đè) và **Dọn nguồn web hết hạn**.
 - **Thiết kế & Chạy Visual Flow (`Flow Designer`):**
-  - Vào **Cài đặt → Flow Designer**, chọn một trong **7 flow mẫu** (`pdf-grid-word`, `mail-triage`, `business-jira-triage`, `cad-qto`, `media-brief-review`, `meeting-notes-actions`, `doc-to-deck`) hoặc tạo flow mới, kéo-thả 6 nhóm node và bấm **Chạy Flow**.
+  - Vào **Cài đặt → Flow Designer**, chọn một trong **8 flow mẫu** (`pdf-grid-word`, `mail-triage`, `business-jira-triage`, `cad-qto`, `media-brief-review`, `video-vfx-pipeline`, `meeting-notes-actions`, `doc-to-deck`) hoặc tạo flow mới, kéo-thả 6 nhóm node và bấm **Chạy Flow**.
 - **Quản lý Kỹ năng, Quy tắc & Business MCPs:**
-  - **Kỹ năng (`SKILL.md`):** Tạo mới, Import hoặc sửa trực tiếp Markdown/YAML frontmatter; hỗ trợ trường `model:` để ghi đè model ưu tiên cho từng kỹ năng.
-  - **Quy tắc Agent:** Đặt quy chuẩn bắt buộc chung (`general`) hoặc riêng từng Craft App (`word`, `grid`, `deck`, `pdf`, `mail`, `note`, `cad`, `solid`, `photo`, `vector`, `fig`, `film`, `zalo`).
+  - **Kỹ năng (`SKILL.md`):** **11 kỹ năng tích hợp** (7 workflow gồm cả `vfx-motion-compositing`, `media-campaign-production`, `cad-quantity-takeoff` + 4 định dạng `docx`/`xlsx`/`pptx`/`pdf`). Tạo mới, Import hoặc sửa trực tiếp Markdown/YAML frontmatter; hỗ trợ trường `model:` để ghi đè model ưu tiên cho từng kỹ năng.
+  - **Quy tắc Agent:** **15 quy tắc mặc định** — quy chuẩn bắt buộc chung (`general`), `board`, hoặc riêng từng Craft App (`word`, `grid`, `deck`, `pdf`, `mail`, `note`, `cad`, `solid`, `photo`, `vector`, `fig`, `film`, `effect`).
   - **Business MCPs:** Kết nối Jira, ERP, CRM qua `Streamable HTTP`, `SSE` hoặc `stdio` (hỗ trợ `Bearer`, `API Key`, `OAuth 2.0 PKCE` lưu OS Keychain), gạt quyền từng tool (`ReadOnly` / `Duyệt Tier 3` / `Tắt`).
 - **Tối ưu Routing tự học (`.eaa-opt`):**
   - Mở **`RightInspectorPane`** để **Sync Tools**, chạy **Diagnose Routing**, duyệt đề xuất tự tối ưu (**Approve** / **Undo Last Optimization**) hoặc **Export / Import Pack `.eaa-opt`** chia sẻ giữa các máy.
@@ -152,11 +155,11 @@ EAA sử dụng kiến trúc **Dual-DB** tách biệt hoàn toàn dữ liệu v�
 | `crates/agent-llm` | Trait `LlmProvider`, `OllamaProvider` (Ollama Cloud mặc định `gpt-oss:120b` / dự phòng `deepseek-v4.1-flash`, Ollama Local, Vision `images`), `OpenAiCompatibleProvider` (tái sử dụng connection pool) và `ScriptedProvider`. |
 | `crates/llm-gateway` | Gateway định tuyến LLM đa nhà cung cấp (`openai`, `anthropic`, `gemini`, `ollama`, `openai_compatible`, `web_account`), retry, fallback routes, circuit breaker, prompt caching, zero-clone single-route dispatch, typed Anthropic SSE & zero-Vec SSE/NDJSON streaming, O(N) `StreamXmlToolParser`, `spawn_blocking` local embedding và theo dõi chi phí/token. |
 | `crates/agent-mcp` | `McpTransport` (`StdioMcpClient`, `HttpMcpClient` dùng chung pool HTTP/SSE hỗ trợ Streamable HTTP, SSE, Bearer/API Key, OAuth 2.0 PKCE), `McpCapabilityCache` (gom lưu warmup, kiểm tra retry lazy) và `McpSupervisor` (lazy spawn, timeout theo server, auto-restart, idle shutdown). |
-| `crates/mcp-router` | Bộ định tuyến & tối ưu danh mục MCP tools (`fast_resolver`, `subtool_index`, `sticky`, `retriever`, `optimization_pack` `.eaa-opt`, `diagnostics`) kèm cache `meta_tools`/`ToolRegistry` specs. |
+| `crates/mcp-router` | Bộ định tuyến & tối ưu danh mục MCP tools (**217** bundled Tier-1 tools / 11 apps, **220** overrides song ngữ, **6,572** Tier-2 subtools; `fast_resolver`, `subtool_index`, `command_guard`, `sticky`, `retriever`, `optimization_pack` `.eaa-opt`, `diagnostics`) kèm cache `meta_tools`/`ToolRegistry` specs. |
 | `crates/research-agent` | Research Agent zero-config (Tavily, Exa, Brave, SearXNG, DuckDuckGo Lite & hidden-browser search backend, trích xuất nguồn & đọc URL). |
 | `crates/agent-storage` | Lưu trữ SQLite WAL `eaa_system.db` (`jobs`, `job_steps`, `approvals`, `snapshots`, `tasks`, `mail_seen`, `swarms`, `chat_sessions`, `chat_logs`, `checkpoints`, `web_provider_accounts`, `research_providers`, `routing_proposals`, telemetry) dùng `prepare_cached` & index cho các truy vấn nóng, `SnapshotStore` (**BLAKE3 + zstd**), và OS Keychain (`keyring`). |
 | `crates/agent-knowledge` | Dual-DB Hybrid RAG riêng trong `eaa_knowledge.db`: **SQLite FTS5 BM25 + vector embedding 384 chiều (`sqlite-vec`)** trộn qua RRF, truy vấn `spawn_blocking`, cache O(1) theo `(mutation_epoch, data_version)`, Watch Folders, Craft CLI extraction và gói `.eaa-kb`. |
-| `crates/agent-flows` | Trình biên dịch DAG (`validate_graph` kiểm tra chu trình bằng Kahn topological sort, `compile_graph`, `extract_triggers`), `FlowStore` (Export/Import JSON & YAML) và 7 flow mẫu tích hợp. |
+| `crates/agent-flows` | Trình biên dịch DAG (`validate_graph` kiểm tra chu trình bằng Kahn topological sort, `compile_graph`, `extract_triggers`), `FlowStore` (Export/Import JSON & YAML) và **8 flow mẫu tích hợp** (gồm `video-vfx-pipeline`). |
 | `crates/agent-harness` | Vòng chạy bền bỉ `Harness::run_job`, `PolicyEngine` (`hitl_level`), `LoopDetector`, `ContextManager` (auto-compaction, chunking & ước lượng token JSON zero-alloc), `StructuralVerifier`, `VisualVerifier`, `DomainVerifier`, `Prompt Injection Guard`, `Swarm` orchestrator, trace JSONL, `spawn_blocking` cho fs/CPU/BLAKE3/render PNG và thực thi song song tool đọc & Vision LLM (`join_all`). |
 | `crates/craft-installer` | Phân giải bản phát hành không chạm GitHub API rate limit (`resolve_latest_release`), kiểm chứng SHA-256, giải nén an toàn trong user-space và dọn dẹp phiên bản cũ. |
 | `crates/agent-runtime` | Tầng dịch vụ dùng chung giữa CLI và Desktop App (`AgentRuntime`, Role Packs, Knowledge Templates, Intent Router, MailCraft polling, Rules/Skills/Flows/Swarm/Craft Apps). |
@@ -209,30 +212,30 @@ Trong `config.toml` mục `[craft]`, `auto_update_on_startup` mặc định là 
 | **PhotoCraft** | `photo` | Chỉnh sửa ảnh, xử lý media & kiểm tra bảng màu | `0.24.6` | [`cuongdm75/photocraft`](https://github.com/cuongdm75/photocraft) | [`storytold/photocraft`](https://github.com/storytold/photocraft) |
 | **VectorCraft** | `vector` | Thiết kế đồ họa vector & xuất/kiểm chứng `.svg` | `0.26.0` | [`cuongdm75/vectorcraft`](https://github.com/cuongdm75/vectorcraft) | [`storytold/vectorcraft`](https://github.com/storytold/vectorcraft) |
 | **FigCraft** | `fig` | Thiết kế giao diện UI/UX, wireframe & prototype | `0.21.0` | [`cuongdm75/figcraft`](https://github.com/cuongdm75/figcraft) | [`storytold/figcraft`](https://github.com/storytold/figcraft) |
-| **FilmCraft** | `film` | Biên tập video, xử lý media & phụ đề `.srt` | `0.21.1` | [`cuongdm75/filmcraft`](https://github.com/cuongdm75/filmcraft) | [`storytold/filmcraft`](https://github.com/storytold/filmcraft) |
+| **FilmCraft** | `film` | Biên tập video NLE (cắt/ghép/nối video, transitions, màu `lumetri`, âm thanh/ducking, phụ đề `.srt`, xuất H.264/ProRes, liên thông alpha với EffectCraft) | `0.21.1` | [`cuongdm75/filmcraft`](https://github.com/cuongdm75/filmcraft) | [`storytold/filmcraft`](https://github.com/storytold/filmcraft) |
 | **Skylark** | `skylark` | Tiện ích GUI đi kèm *(không có MCP)* | `0.0.1` | [`cuongdm75/Skylark`](https://github.com/cuongdm75/Skylark) | — |
 | **Zalo Lite** | `zalo` | Nhắn tin / tích hợp Zalo (MCP `--mcp`) | `0.1.8` | [`cuongdm75/ctdozlite`](https://github.com/cuongdm75/ctdozlite) | [`ctdoteam1110/ctdozlite`](https://github.com/ctdoteam1110/ctdozlite) |
 
 > **Phân bổ theo Role Packs (`crates/agent-runtime/src/roles.rs`):**
 > - **Văn phòng / Hành chính / Tài chính (`office`):** `word`, `grid`, `deck`, `pdf`, `mail`, `note`
-> - **Kỹ sư thiết kế (`engineer`):** `cad`, `solid`, `pdf`, `grid`, `mail` *(các app nặng có timeout mặc định `120s`)*
-> - **Designer / Media / Marketing (`designer`):** `photo`, `vector`, `fig`, `film`, `deck`, `mail`
+> - **Kỹ sư thiết kế (`engineer`):** `cad`, `solid`, `pdf`, `grid`, `word`, `mail` *(các app nặng có timeout mặc định `120s`)*
+> - **Designer / Media / Marketing (`designer`):** `photo`, `vector`, `fig`, `film`, `effect`, `deck`, `mail`
 > - **Quản lý / Điều phối (`manager`):** `mail`, `word`, `grid`, `pdf`
 
 ### 4.2. 10 Ứng dụng ArtCraft Suite mở rộng (`[[extra_apps]]`)
 
-| Tên App | Mã App | Phiên bản Manifest | Repo Fork (`cuongdm75/*`) | Repo Upstream |
-|---|---|---|---|---|
-| **LightCraft** | `light` | `0.23.0` | [`cuongdm75/lightcraft`](https://github.com/cuongdm75/lightcraft) | [`storytold/lightcraft`](https://github.com/storytold/lightcraft) |
-| **EffectCraft** | `effect` | `0.26.0` | [`cuongdm75/effectcraft`](https://github.com/cuongdm75/effectcraft) | [`storytold/effectcraft`](https://github.com/storytold/effectcraft) |
-| **AniCraft** | `ani` | `0.3.0` | [`cuongdm75/anicraft`](https://github.com/cuongdm75/anicraft) | [`storytold/anicraft`](https://github.com/storytold/anicraft) |
-| **DesignCraft** | `design` | `0.22.0` | [`cuongdm75/designcraft`](https://github.com/cuongdm75/designcraft) | [`storytold/designcraft`](https://github.com/storytold/designcraft) |
-| **SoundCraft** | `sound` | `0.21.0` | [`cuongdm75/soundcraft`](https://github.com/cuongdm75/soundcraft) | [`storytold/soundcraft`](https://github.com/storytold/soundcraft) |
-| **TextureCraft** | `texture` | `0.7.3` | [`cuongdm75/texturecraft`](https://github.com/cuongdm75/texturecraft) | [`storytold/texturecraft`](https://github.com/storytold/texturecraft) |
-| **MaterialCraft** | `material` | `0.5.0` | [`cuongdm75/materialcraft`](https://github.com/cuongdm75/materialcraft) | [`storytold/materialcraft`](https://github.com/storytold/materialcraft) |
-| **Craft Anything** | `craft-anything` | `0.7.0` | [`cuongdm75/craft-anything`](https://github.com/cuongdm75/craft-anything) | [`storytold/craft-anything`](https://github.com/storytold/craft-anything) |
-| **StencilCraft** | `stencil` | `0.1.0-nightly.*` | [`cuongdm75/stencilcraft`](https://github.com/cuongdm75/stencilcraft) | [`storytold/stencilcraft`](https://github.com/storytold/stencilcraft) |
-| **LoopCraft** | `loop` | `0.1.1-nightly.*` | [`cuongdm75/loopcraft`](https://github.com/cuongdm75/loopcraft) | [`storytold/loopcraft`](https://github.com/storytold/loopcraft) |
+| Tên App | Mã App | Vai trò / Ghi chú | Phiên bản Manifest | Repo Fork (`cuongdm75/*`) | Repo Upstream |
+|---|---|---|---|---|---|
+| **LightCraft** | `light` | Chỉnh sáng & hậu kỳ ảnh RAW | `0.23.0` | [`cuongdm75/lightcraft`](https://github.com/cuongdm75/lightcraft) | [`storytold/lightcraft`](https://github.com/storytold/lightcraft) |
+| **EffectCraft** | `effect` | VFX, motion graphics, keyframes, masks, **308 effects 32-bpc**, liên thông alpha-overlay với FilmCraft | `0.27.0` | [`cuongdm75/effectcraft`](https://github.com/cuongdm75/effectcraft) | [`storytold/effectcraft`](https://github.com/storytold/effectcraft) |
+| **AniCraft** | `ani` | Hoạt hình 2D | `0.3.0` | [`cuongdm75/anicraft`](https://github.com/cuongdm75/anicraft) | [`storytold/anicraft`](https://github.com/storytold/anicraft) |
+| **DesignCraft** | `design` | Dàn trang / xuất bản thiết kế | `0.22.0` | [`cuongdm75/designcraft`](https://github.com/cuongdm75/designcraft) | [`storytold/designcraft`](https://github.com/storytold/designcraft) |
+| **SoundCraft** | `sound` | Biên tập & xử lý âm thanh | `0.21.0` | [`cuongdm75/soundcraft`](https://github.com/cuongdm75/soundcraft) | [`storytold/soundcraft`](https://github.com/storytold/soundcraft) |
+| **TextureCraft** | `texture` | Tạo & chỉnh sửa texture 3D | `0.7.3` | [`cuongdm75/texturecraft`](https://github.com/cuongdm75/texturecraft) | [`storytold/texturecraft`](https://github.com/storytold/texturecraft) |
+| **MaterialCraft** | `material` | Tạo & quản lý vật liệu PBR | `0.5.0` | [`cuongdm75/materialcraft`](https://github.com/cuongdm75/materialcraft) | [`storytold/materialcraft`](https://github.com/storytold/materialcraft) |
+| **Craft Anything** | `craft-anything` | Điều tra & reverse engineering phần mềm | `0.7.0` | [`cuongdm75/craft-anything`](https://github.com/cuongdm75/craft-anything) | [`storytold/craft-anything`](https://github.com/storytold/craft-anything) |
+| **StencilCraft** | `stencil` | Thiết kế mẫu stencil / in cắt | `0.1.0-nightly.*` | [`cuongdm75/stencilcraft`](https://github.com/cuongdm75/stencilcraft) | [`storytold/stencilcraft`](https://github.com/storytold/stencilcraft) |
+| **LoopCraft** | `loop` | Tạo vòng lặp âm thanh / media | `0.1.1-nightly.*` | [`cuongdm75/loopcraft`](https://github.com/cuongdm75/loopcraft) | [`storytold/loopcraft`](https://github.com/storytold/loopcraft) |
 
 ---
 
@@ -242,14 +245,15 @@ Trong `config.toml` mục `[craft]`, `auto_update_on_startup` mặc định là 
 2. **Đa Model LLM (tối đa 3 slot) & ghi đè `model:` trong `SKILL.md`:** Kết hợp `reasoning`, `vision` và `fast`; giá trị `model:` trong `SKILL.md` ưu tiên ghi đè model mặc định khi kỹ năng được kích hoạt.
 3. **Multi-Agent Swarm inline & Skill-Improver chạy nền:** Phân rã và điều phối nhiều agent song song (`Orchestrator → Worker Waves → Evaluator → Skill-Improver`), hiển thị kết quả inline trong Copilot Chat kèm action card duyệt cải tiến kỹ năng và sơ đồ topology trên Control Board.
 4. **Zero-Config Research Agent:** Tìm kiếm web đa nhà cung cấp (Tavily, Exa, Brave, SearXNG, DuckDuckGo Lite + hidden-browser search backend), hiển thị `ResearchSourceCards` và hỗ trợ lưu vào Knowledge Base.
-5. **Visual Flow Designer (DAG):** Kéo-thả 6 nhóm node, kiểm tra chu trình bằng Kahn topological sort, trigger `Manual` / `File Watcher` / `Mail` / `Cron`, Export/Import JSON & YAML, và **7 flow mẫu tích hợp**.
-6. **Dual-DB Hybrid RAG (`eaa_knowledge.db`):** SQLite FTS5 BM25 + vector embedding 384 chiều (`sqlite-vec`) qua RRF, Watch Folders hỗ trợ trích xuất qua Craft CLI, sao lưu/xuất/gộp/khôi phục gói `.eaa-kb`.
-7. **Dynamic MCP Tool Routing & Self-Tuning (`.eaa-opt`):** Chỉ mục `bincode` zero-SQLite (`tools_index.bin`, `routing_cache.bin`), công cụ `Diagnose Routing`, đề xuất tự tối ưu 1 chạm (`Undo Last Optimization`) và chia sẻ gói `.eaa-opt`.
-8. **Claude-compatible Skills & Agent Rules:** Chuẩn `SKILL.md` (YAML frontmatter), tự chuẩn hóa dấu tiếng Việt (`fold_vietnamese_ascii`) và quy tắc theo phạm vi `general` hoặc từng Craft App.
+5. **Visual Flow Designer (DAG):** Kéo-thả 6 nhóm node, kiểm tra chu trình bằng Kahn topological sort, trigger `Manual` / `File Watcher` / `Mail` / `Cron`, Export/Import JSON & YAML, và **8 flow mẫu tích hợp** (gồm `video-vfx-pipeline`).
+6. **Dual-DB Hybrid RAG (`eaa_knowledge.db`):** SQLite FTS5 BM25 + vector embedding 384 chiều (`sqlite-vec`) qua RRF, fast-ingestion CRUD, Watch Folders hỗ trợ trích xuất qua Craft CLI, sao lưu/xuất/gộp/khôi phục gói `.eaa-kb`.
+7. **Dynamic MCP Tool Routing & Self-Tuning (`.eaa-opt`):** Danh mục bundled **217 Tier-1 tools / 11 apps**, **220 overrides song ngữ**, **6,572 Tier-2 subtools**, chỉ mục `bincode` zero-SQLite (`tools_index.bin`, `routing_cache.bin`), công cụ `Diagnose Routing`, đề xuất tự tối ưu 1 chạm (`Undo Last Optimization`) và chia sẻ gói `.eaa-opt`.
+8. **Claude-compatible Skills & Agent Rules:** **11 kỹ năng tích hợp** chuẩn `SKILL.md` (YAML frontmatter, gồm `vfx-motion-compositing`), tự chuẩn hóa dấu tiếng Việt (`fold_vietnamese_ascii`) và **15 quy tắc mặc định** theo phạm vi `general`, `board`, hoặc từng Craft App (gồm `film` & `effect`).
 9. **External Business MCPs:** Kết nối Stdio / Streamable HTTP / SSE với Bearer, API Key và OAuth 2.0 PKCE (lưu OS Keychain), gạt quyền từng tool.
-10. **Visual & Domain Verifiers:** `StructuralVerifier` (`.docx`/`.xlsx`/`.pptx`/`.pdf`), `VisualVerifier` (render PNG + Vision LLM), `DomainVerifier` 0-token (`.svg`, `.srt`, `.csv` dự toán/BOM).
-11. **An toàn & Khôi phục:** 3 cấp `hitl_level` (`system_only`, `balanced`, `strict`), Pre-Execution Snapshot (**BLAKE3 + zstd**), Rollback 1 chạm, Checkpoint Resume và **Prompt Injection Guard**.
-12. **Hiệu năng & Độ mượt End-to-End (API & Web LLM + Craft MCP):** Tối ưu xuyên suốt từ backend tới UI — zero-clone dispatch, typed Anthropic SSE & zero-Vec streaming ở `llm-gateway`; streaming ~60fps qua `web_bridge.js`, bỏ chọn model lặp & `std::sync::Mutex` ở `web_transport.rs`; cache schema/spec `meta_tools`/`ToolRegistry`, lazy `tool_is_safe_to_retry`, gom lưu warmup và HTTP/SSE pool ở Craft MCP/Router; SQLite WAL `prepare_cached` kèm index & cache RAG O(1); `spawn_blocking` cho fs/CPU/BLAKE3/render PNG và `join_all` song song trong Harness; cùng `CopilotChat` memoized, gom `ThoughtDelta` IPC và throttle `SwarmTopologyView` trên Desktop UI.
+10. **Visual, CAD QTO & Domain Verifiers:** Bóc tách khối lượng CAD xác định (`doc__dxf_qto`), `StructuralVerifier` (`.docx`/`.xlsx`/`.pptx`/`.pdf`), `VisualVerifier` (CAD/PDF render PNG + Vision LLM), `DomainVerifier` 0-token (`.svg`, `.srt`, `.csv` dự toán/BOM).
+11. **Tích hợp sâu FilmCraft & EffectCraft:** Phân định rõ NLE timeline (**FilmCraft `0.21.1`**) vs VFX/motion graphics (**EffectCraft `0.27.0`**), hỗ trợ batch stdin (`run - --save` / `run --commands -`), guard chặn cờ MCP sai/tool giả, và liên thông alpha-overlay (ProRes 4444 MOV / PNG Sequence RGBA / WebM VP9 RGBA). Xem [`docs/filmcraft_effectcraft_guide.md`](docs/filmcraft_effectcraft_guide.md).
+12. **An toàn & Khôi phục:** 3 cấp `hitl_level` (`system_only`, `balanced`, `strict`), Pre-Execution Snapshot (**BLAKE3 + zstd**), Rollback 1 chạm, Checkpoint Resume và **Prompt Injection Guard**.
+13. **Hiệu năng & Độ mượt End-to-End (API & Web LLM + Craft MCP):** Tối ưu xuyên suốt từ backend tới UI — zero-clone dispatch, typed Anthropic SSE & zero-Vec streaming ở `llm-gateway`; streaming ~60fps qua `web_bridge.js`, bỏ chọn model lặp & `std::sync::Mutex` ở `web_transport.rs`; cache schema/spec `meta_tools`/`ToolRegistry`, lazy `tool_is_safe_to_retry`, gom lưu warmup và HTTP/SSE pool ở Craft MCP/Router; SQLite WAL `prepare_cached` kèm index & cache RAG O(1); `spawn_blocking` cho fs/CPU/BLAKE3/render PNG và `join_all` song song trong Harness; cùng `CopilotChat` memoized, gom `ThoughtDelta` IPC và throttle `SwarmTopologyView` trên Desktop UI.
 
 ---
 

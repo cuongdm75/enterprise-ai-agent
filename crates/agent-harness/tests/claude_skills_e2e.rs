@@ -56,8 +56,8 @@ fn import_all_official_anthropic_skills_roundtrip() {
     assert_eq!(imported_ids.len(), 10);
 
     let all = store.list_skills().unwrap();
-    // 10 default EAA skills (4 overlapping slugs docx/xlsx/pptx/pdf overwritten by import) + 6 unique Claude skills = 16
-    assert_eq!(all.len(), 16);
+    // 11 default EAA skills (4 overlapping slugs docx/xlsx/pptx/pdf overwritten by import) + 6 unique Claude skills = 17
+    assert_eq!(all.len(), 17);
 
     for slug in CLAUDE_SKILL_SLUGS {
         let doc = store.get_skill(slug).unwrap();

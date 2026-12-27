@@ -279,6 +279,14 @@ pub fn classify_preflight_call(
     let known_in_active = active_tools.iter().any(|t| t.name == tool_name);
     let known_in_registry = registry.is_some_and(|r| r.index_of(tool_name).is_some());
     if !is_builtin && !is_meta && !known_in_active && !known_in_registry {
+        if let Some((canonical, hint)) = canonical_remap_for_hallucinated_tool(tool_name) {
+            return ToolCallVerdict::RetryRewind {
+                kind: WrongToolKind::UnknownToolOrServer,
+                reason: format!("Tool `{tool_name}` does not exist. {hint}"),
+                suggested_tools: vec![canonical.to_string()],
+                pin_unminified: vec![canonical.to_string()],
+            };
+        }
         let server = tool_name
             .split_once("__")
             .map(|(s, _)| s)
@@ -437,11 +445,18 @@ pub fn classify_post_call_result(
             } else if lower.contains("no open workbook") {
                 suggested.push("grid__open_workbook".to_string());
             }
-            return ToolCallVerdict::ContinueWithHint {
-                kind: WrongToolKind::RuntimeToolOrParamError,
-                hint: format!(
+            let extra_hint = craft_runtime_recovery_hint(tool_name, &lower);
+            let hint = match extra_hint {
+                Some(extra) => format!(
+                    "Tool `{tool_name}` failed with a tool/parameter/handle error. {extra}"
+                ),
+                None => format!(
                     "Tool `{tool_name}` failed with a tool/parameter/handle error; adjust tool or arguments based on the schema hint before continuing."
                 ),
+            };
+            return ToolCallVerdict::ContinueWithHint {
+                kind: WrongToolKind::RuntimeToolOrParamError,
+                hint,
                 suggested_tools: suggested,
             };
         }
@@ -622,6 +637,77 @@ pub fn build_retry_nudge(
     }
     out.push_str("\nRe-emit a corrected tool call (or respond directly if no tool is needed) without repeating the invalid call.\n</tool_correction_retry>");
     out
+}
+
+fn canonical_remap_for_hallucinated_tool(tool_name: &str) -> Option<(&'static str, &'static str)> {
+    match tool_name {
+        "film__list_commands" => Some((
+            "film__command_list",
+            "Use `film__command_list` to inspect FilmCraft commands.",
+        )),
+        "film__execute" => Some((
+            "film__command_run",
+            "Use `film__command_run {\"id\": \"<command.id>\", \"params\": {...}}` to run FilmCraft commands.",
+        )),
+        "film__add_subtitles" => Some((
+            "film__command_run",
+            "Use `film__command_run` with `captions.newTrack`, `captions.add`, or `captions.import` / `captions.export` (`.srt`).",
+        )),
+        "film__generate_storyboard" => Some((
+            "film__project_inspect",
+            "Use `film__project_inspect` / `film__sequence_inspect` to inspect the project (or write storyboard text via `file__write_text`).",
+        )),
+        "film__probe_media" => Some((
+            "film__project_inspect",
+            "Use `film__project_inspect` (or `film__media_import` + `film__command_run` `file.mediaPropertiesFile`) instead of `film__probe_media`.",
+        )),
+        "effect__execute" => Some((
+            "effect__execute_command",
+            "Use `effect__execute_command {\"command\": \"<id>\", \"params\": {...}}` (or `effect__batch` for atomic multi-step undo).",
+        )),
+        "effect__describe" => Some((
+            "effect__describe_command",
+            "Use `effect__describe_command {\"command\": \"<id>\"}` to inspect an EffectCraft command schema.",
+        )),
+        "effect__apply_effect" => Some((
+            "effect__add_effect",
+            "Use `effect__add_effect {\"layer\": ..., \"effect\": ..., \"values\": {...}}`.",
+        )),
+        "effect__export" | "effect__render" => Some((
+            "effect__execute_command",
+            "Use `effect__execute_command` with `renderQueue.add` / `renderQueue.setOutputModule` / `renderQueue.render` (or `effect__render_frame` for a PNG preview).",
+        )),
+        _ => None,
+    }
+}
+
+fn craft_runtime_recovery_hint(tool_name: &str, lower_err: &str) -> Option<&'static str> {
+    if tool_name.starts_with("film__") {
+        if lower_err.contains("color_grading") {
+            return Some("Color grading effect id is `lumetri` (NOT `color_grading`). Apply it with `effects.apply` before `effects.setParam`.");
+        }
+        if lower_err.contains("mogrt") {
+            return Some("Adobe `.mogrt` files are refused; `graphics.template.install` accepts `.fcgt` templates only.");
+        }
+        if lower_err.contains("offline") {
+            return Some("Pass `--allow-offline` when running `filmcraft-cli export`/`render` with offline media.");
+        }
+        if lower_err.contains("mediatime") || lower_err.contains("media time") {
+            return Some("`effects.setInterpolation` and `effects.deleteKeyframe` require `mediaTime` in ticks (`254016000000` ticks/sec).");
+        }
+    }
+    if tool_name.starts_with("effect__") {
+        if lower_err.contains("--compact") {
+            return Some("`effectcraft-cli mcp` does not support `--compact` (exit 2). Remove `--compact` from `mcp_args`.");
+        }
+        if lower_err.contains("script.run") && lower_err.contains("confined") {
+            return Some("`script.run` is disabled while automation roots are set. Use structured tools (`effect__execute_command`, `effect__batch`, `effect__set_property`, `effect__add_keyframe`, `effect__add_effect`).");
+        }
+        if lower_err.contains("timebase") {
+            return Some("`prop.set` and `prop.addKey` default to `timeBase: \"layer\"` while `prop.get` and `render_frame` use comp seconds — pass `\"timeBase\": \"comp\"`.");
+        }
+    }
+    None
 }
 
 fn infer_toplevel_from_fake_subcommand(server: &str, cmd: &str) -> Option<&'static str> {
@@ -843,5 +929,71 @@ mod tests {
         assert!(nudge.starts_with("<tool_correction_retry kind=\"tier3_hidden_redirect\""));
         assert!(nudge.contains("Recommended tool(s): doc__markdown_to_docx"));
         assert!(nudge.ends_with("</tool_correction_retry>"));
+    }
+
+    #[test]
+    fn preflight_remaps_hallucinated_film_and_effect_tools_and_post_call_hints() {
+        let preflight = PreflightValidator::new();
+        for (fake, expected) in [
+            ("film__list_commands", "film__command_list"),
+            ("film__execute", "film__command_run"),
+            ("film__add_subtitles", "film__command_run"),
+            ("film__generate_storyboard", "film__project_inspect"),
+            ("film__probe_media", "film__project_inspect"),
+            ("effect__execute", "effect__execute_command"),
+            ("effect__describe", "effect__describe_command"),
+            ("effect__apply_effect", "effect__add_effect"),
+            ("effect__export", "effect__execute_command"),
+            ("effect__render", "effect__execute_command"),
+        ] {
+            let srv = fake.split_once("__").unwrap().0;
+            let verdict = classify_preflight_call(
+                fake,
+                &json!({}),
+                &[],
+                &[srv.to_string()],
+                false,
+                None,
+                &preflight,
+                None,
+                None,
+                None,
+            );
+            match verdict {
+                ToolCallVerdict::RetryRewind {
+                    kind,
+                    suggested_tools,
+                    ..
+                } => {
+                    assert_eq!(kind, WrongToolKind::UnknownToolOrServer, "for {fake}");
+                    assert_eq!(suggested_tools, vec![expected.to_string()], "for {fake}");
+                }
+                other => panic!("expected RetryRewind for {fake}, got {other:?}"),
+            }
+        }
+
+        let v_lumetri = classify_post_call_result(
+            "film__command_run",
+            &json!({"id": "effects.apply", "params": {"effect": "color_grading"}}),
+            "unknown command or effect: color_grading",
+            true,
+        );
+        match v_lumetri {
+            ToolCallVerdict::ContinueWithHint { hint, .. } => assert!(hint.contains("lumetri")),
+            other => panic!("expected lumetri hint, got {other:?}"),
+        }
+
+        let v_sandbox = classify_post_call_result(
+            "effect__run_script",
+            &json!({"code": "1+1"}),
+            "invalid parameters: `script.run` is not available while file access is confined",
+            true,
+        );
+        match v_sandbox {
+            ToolCallVerdict::ContinueWithHint { hint, .. } => {
+                assert!(hint.contains("effect__execute_command"))
+            }
+            other => panic!("expected sandbox hint, got {other:?}"),
+        }
     }
 }

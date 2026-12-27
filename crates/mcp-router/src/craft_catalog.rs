@@ -1,8 +1,8 @@
 //! Bundled Craft MCP tool catalog and bilingual metadata overrides.
 //!
-//! Embeds the live-verified 10-app Craft tool catalog (`craft_tools_catalog.json`)
+//! Embeds the live-verified 11-app Craft tool catalog (`craft_tools_catalog.json`)
 //! and bilingual Vietnamese + English overrides (`craft_tool_overrides.toml`) via
-//! `include_str!` so `ToolRegistry` can be seeded offline without spawning all 10
+//! `include_str!` so `ToolRegistry` can be seeded offline without spawning all 11
 //! binaries first and `sync_tools` always benefits from curated base overrides.
 
 use std::collections::HashSet;
@@ -75,7 +75,7 @@ pub fn bundled_craft_overrides() -> Result<ToolOverrides> {
 }
 
 impl ToolRegistry {
-    /// Builds a [`ToolRegistry`] pre-seeded with all 10 bundled Craft apps and
+    /// Builds a [`ToolRegistry`] pre-seeded with all 11 bundled Craft apps and
     /// bundled bilingual [`ToolOverrides`].
     pub fn bundled_craft_registry(embedder: &dyn Embedder) -> Result<Self> {
         let tools = bundled_craft_tools()?;
@@ -117,20 +117,20 @@ mod tests {
     use crate::overrides::ToolOverride;
 
     #[test]
-    fn bundled_catalog_and_overrides_cover_all_ten_craft_apps() {
+    fn bundled_catalog_and_overrides_cover_all_eleven_craft_apps() {
         let tools = bundled_craft_tools().unwrap();
-        assert_eq!(tools.len(), 189);
+        assert_eq!(tools.len(), 217);
 
         let overrides = bundled_craft_overrides().unwrap();
-        assert_eq!(overrides.len(), 192);
+        assert_eq!(overrides.len(), 220);
 
         let embedder = default_embedder();
         let registry = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
-        assert_eq!(registry.len(), 189);
+        assert_eq!(registry.len(), 217);
         assert_eq!(registry.embedder_dim, 384);
 
         for app in [
-            "word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film",
+            "word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film", "effect",
         ] {
             let count = registry.entries.iter().filter(|e| e.server_id == app).count();
             assert!(count > 0, "expected bundled tools for app `{app}`");
@@ -153,6 +153,21 @@ mod tests {
         assert!(!registry.get_entry("deck__pointer").unwrap().is_core);
         assert!(!registry.get_entry("film__ui_click").unwrap().is_core);
         assert!(!registry.get_entry("mail__parity").unwrap().is_core);
+
+        assert!(registry.get_entry("effect__execute_command").unwrap().is_core);
+        assert!(registry.get_entry("effect__add_effect").unwrap().is_core);
+        assert!(registry.get_entry("effect__add_keyframe").unwrap().is_core);
+        assert!(registry.get_entry("effect__render_frame").unwrap().is_core);
+        assert!(!registry.get_entry("effect__list_commands").unwrap().is_core);
+        assert!(!registry.get_entry("effect__command_run").unwrap().is_core);
+        assert!(!registry.get_entry("effect__command_batch").unwrap().is_core);
+        assert!(!registry.get_entry("effect__render_preview").unwrap().is_core);
+        assert!(registry.get_entry("effect__run_script").unwrap().is_destructive);
+        assert!(registry.get_entry("effect__script_ui").unwrap().is_destructive);
+        assert_eq!(
+            registry.get_entry("effect__doc_inspect").unwrap().domain,
+            Some(AppDomain::Effect)
+        );
 
         assert!(registry.get_entry("mail__send_message").unwrap().is_destructive);
         assert_eq!(

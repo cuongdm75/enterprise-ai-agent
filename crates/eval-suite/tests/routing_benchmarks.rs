@@ -339,9 +339,9 @@ fn benchmark_cases() -> Vec<BenchmarkCase> {
 }
 
 #[test]
-fn registry_126_tools_bincode_roundtrip_creates_zero_sqlite_files() {
+fn registry_136_tools_bincode_roundtrip_creates_zero_sqlite_files() {
     let catalog = build_mock_catalog();
-    assert_eq!(catalog.len(), 126, "expected exactly 126 mock tools");
+    assert_eq!(catalog.len(), 136, "expected exactly 136 mock tools");
 
     let mut per_server: BTreeMap<String, usize> = BTreeMap::new();
     let mut domains = HashSet::new();
@@ -351,10 +351,10 @@ fn registry_126_tools_bincode_roundtrip_creates_zero_sqlite_files() {
             domains.insert(d);
         }
     }
-    assert_eq!(domains.len(), 12, "expected all 12 AppDomain variants");
+    assert_eq!(domains.len(), 13, "expected all 13 AppDomain variants");
     for expected_server in [
-        "word", "grid", "deck", "cad", "pdf", "fig", "photo", "vector", "film", "solid", "mail",
-        "note",
+        "word", "grid", "deck", "cad", "pdf", "fig", "photo", "vector", "film", "effect", "solid",
+        "mail", "note",
     ] {
         assert!(
             per_server.get(expected_server).copied().unwrap_or(0) >= 10,
@@ -367,7 +367,7 @@ fn registry_126_tools_bincode_roundtrip_creates_zero_sqlite_files() {
 
     let embedder = default_embedder();
     let registry = ToolRegistry::build_from_tools(catalog, embedder.as_ref()).unwrap();
-    assert_eq!(registry.len(), 126);
+    assert_eq!(registry.len(), 136);
     registry.save_bincode(&index_path).unwrap();
 
     // Assert binary header and zero SQLite/.db files anywhere under TempDir.
@@ -390,7 +390,7 @@ fn registry_126_tools_bincode_roundtrip_creates_zero_sqlite_files() {
 
     // Round-trip reload and verify hot/cold schema materialization.
     let loaded = ToolRegistry::load_bincode(&index_path).unwrap();
-    assert_eq!(loaded.len(), 126);
+    assert_eq!(loaded.len(), 136);
     assert_eq!(loaded.embedder_id, registry.embedder_id);
     assert_eq!(loaded.embedder_dim, 384);
 
@@ -496,25 +496,25 @@ fn hybrid_routing_benchmark_60_vn_en_queries_recall_at_8_and_sub_2ms_latency() {
 }
 
 #[test]
-fn load_bincode_126_tools_under_5ms_after_warmup() {
+fn load_bincode_136_tools_under_5ms_after_warmup() {
     let tmp = TempDir::new().unwrap();
     let index_path = tmp.path().join("tools_index.bin");
 
     let embedder = default_embedder();
     let registry = ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref()).unwrap();
-    assert_eq!(registry.len(), 126);
+    assert_eq!(registry.len(), 136);
     registry.save_bincode(&index_path).unwrap();
 
     // Warm up OS file cache & allocator once before timing.
     let warmup = ToolRegistry::load_bincode(&index_path).unwrap();
-    assert_eq!(warmup.len(), 126);
+    assert_eq!(warmup.len(), 136);
 
     let mut total_ns = 0u128;
     for _ in 0..5 {
         let start = Instant::now();
         let loaded = ToolRegistry::load_bincode(&index_path).unwrap();
         total_ns += start.elapsed().as_nanos();
-        assert_eq!(loaded.len(), 126);
+        assert_eq!(loaded.len(), 136);
     }
 
     let avg_ms = (total_ns as f64) / 5.0 / 1_000_000.0;
@@ -728,10 +728,10 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
     let tier1_path = tmp.path().join("tools_index.bin");
     let tier2_path = tmp.path().join("subtools_index.bin");
 
-    // 1. Build & save Tier-1 (189 bundled Craft tools) and Tier-2 (5800+ Craft subtools).
+    // 1. Build & save Tier-1 (217 bundled Craft tools) and Tier-2 (6500+ Craft subtools).
     let embedder = default_embedder();
     let tier1 = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
-    assert_eq!(tier1.len(), 189);
+    assert_eq!(tier1.len(), 217);
     tier1.save_bincode(&tier1_path).unwrap();
 
     let tier2 = bundled_craft_subtools().unwrap();
@@ -760,7 +760,7 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
         let s1 = Instant::now();
         let loaded1 = ToolRegistry::load_bincode(&tier1_path).unwrap();
         t1_load_ns += s1.elapsed().as_nanos();
-        assert_eq!(loaded1.len(), 189);
+        assert_eq!(loaded1.len(), 217);
 
         let s2 = Instant::now();
         let loaded2 = SubtoolIndex::load_bincode(&tier2_path).unwrap();

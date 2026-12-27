@@ -88,7 +88,7 @@ fn make_harness(fixture: &GoldenFixture, llm: Arc<ScriptedProvider>) -> Harness 
     let knowledge = KnowledgeStore::new(fixture.storage.clone()).unwrap();
     let embedder = default_embedder();
     let registry = Arc::new(RwLock::new(build_default_catalog_registry()));
-    assert_eq!(registry.read().unwrap().len(), 126);
+    assert_eq!(registry.read().unwrap().len(), 136);
 
     Harness::new(
         fixture.storage.clone(),

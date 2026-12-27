@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { api, AppStatusDto, CompleteSetupInput, RoleId, RolePack } from "../api";
 import LocalReadinessCard from "../components/LocalReadinessCard";
 
-const HEAVY_APPS = new Set(["cad", "solid", "photo", "vector", "fig", "film"]);
+const HEAVY_APPS = new Set(["cad", "solid", "photo", "vector", "fig", "film", "effect"]);
 const APP_LABELS: Record<string, string> = {
   pdf: "PdfCraft",
   grid: "GridCraft",
@@ -17,6 +17,7 @@ const APP_LABELS: Record<string, string> = {
   vector: "VectorCraft",
   fig: "FigCraft",
   film: "FilmCraft",
+  effect: "EffectCraft",
   skylark: "Skylark",
   zalo: "Zalo Lite",
 };

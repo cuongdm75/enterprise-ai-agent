@@ -21,11 +21,16 @@ servers = ["vector", "photo", "film", "deck", "mail"]
 "film__project_inspect" = "ReadOnly"
 "film__sequence_inspect" = "ReadOnly"
 "film__doc_inspect" = "ReadOnly"
+"film__render_frame" = "ReadOnly"
 "film__render_preview" = "ReadOnly"
 "film__command_list" = "ReadOnly"
 "film__media_import" = "DraftWrite"
 "film__command_run" = "DraftWrite"
 "film__command_batch" = "DraftWrite"
+# Optional EffectCraft alpha-overlay interop (v0.27.0 verified; see docs/filmcraft_effectcraft_guide.md)
+"effect__render_frame" = "ReadOnly"
+"effect__batch" = "DraftWrite"
+"effect__execute_command" = "DraftWrite"
 "deck__new_presentation" = "DraftWrite"
 "deck__add_slide" = "DraftWrite"
 "deck__add_shape" = "DraftWrite"
@@ -75,7 +80,7 @@ server = "photo"
 
 [[steps]]
 id = "film_srt"
-description = "Tạo phụ đề teaser 15 giây chuẩn định dạng SRT (timecode `HH:MM:SS,mmm --> HH:MM:SS,mmm` tuần tự, tối đa `<= 42` ký tự/dòng) lưu vào `<workspace>/teaser_15s.srt` qua `film__command_run` / `film__command_batch` / `file__write_text` (hoặc `film__add_subtitles` trên mock) và đọc kiểm tra lại bằng `file__read_chunk`."
+description = "Tạo phụ đề teaser 15 giây chuẩn định dạng SRT (timecode `HH:MM:SS,mmm --> HH:MM:SS,mmm` tuần tự, tối đa `<= 42` ký tự/dòng) lưu vào `<workspace>/teaser_15s.srt` qua `film__command_run` (`captions.newTrack` / `captions.add` / `captions.export`) / `film__command_batch` / `file__write_text` (ticks = `254016000000`/s; legacy mock: `film__add_subtitles`) và đọc kiểm tra lại bằng `file__read_chunk`. Nếu cần motion title/VFX trong suốt, dựng bằng EffectCraft (`--format prores --prores 4444 --channels rgba`) rồi ghép lên V2+."
 server = "film"
 expected_output = "teaser_15s.srt"
 

@@ -200,6 +200,10 @@ pub fn is_craft_command_runner(tool_name: &str) -> bool {
             | "photo__command_batch"
             | "film__command_run"
             | "film__command_batch"
+            | "effect__execute_command"
+            | "effect__command_run"
+            | "effect__batch"
+            | "effect__command_batch"
             | "pdf__tool_call"
             | "pdf__command_run"
             | "pdf__command_batch"
@@ -316,6 +320,65 @@ pub fn detect_craft_cli_runtime_traps(
             "`pdf__extract_tables` is a mock-only UTF-8 fixture tool and fails on real binary `.pdf` files — use `pdf__doc_open` + `pdf__text_extract {format: \"text\"}` (or `ocr_recognize` for scanned PDFs)."
                 .to_string(),
         );
+    }
+
+    if server == "film" {
+        if lower.contains("unknown mcp option")
+            && (lower.contains("--headless")
+                || lower.contains("--compact")
+                || lower.contains("--automation-read-root")
+                || lower.contains("--automation-write-root"))
+        {
+            fixes.push(
+                "`filmcraft-cli mcp` rejects `--headless`, `--compact`, `--automation-read-root`, and `--automation-write-root` with exit 2. Use only `--bridge`, `--demo`, `--data-dir`, or `--project`."
+                    .to_string(),
+            );
+        }
+        if lower.contains("offline") && lower.contains("allow-offline") {
+            fixes.push(
+                "Pass `--allow-offline` to `filmcraft-cli export`/`render` when offline media is expected on the timeline."
+                    .to_string(),
+            );
+        }
+        if lower.contains("color_grading") {
+            fixes.push(
+                "FilmCraft color grading effect id is `lumetri` (NOT `color_grading`). Apply `lumetri` via `effects.apply` before calling `effects.setParam`."
+                    .to_string(),
+            );
+        }
+        if lower.contains("mogrt") {
+            fixes.push(
+                "FilmCraft refuses Adobe `.mogrt` files; `graphics.template.install` accepts `.fcgt` templates only."
+                    .to_string(),
+            );
+        }
+        if lower.contains("mediatime") || lower.contains("media time") {
+            fixes.push(
+                "`effects.setInterpolation` and `effects.deleteKeyframe` require `mediaTime` in ticks (`254016000000` ticks = 1 second)."
+                    .to_string(),
+            );
+        }
+    }
+
+    if server == "effect" {
+        if lower.contains("--compact") {
+            fixes.push(
+                "`effectcraft-cli mcp` does NOT support `--compact` (exits 2). Use `[\"mcp\", \"--headless\", \"--automation-read-root\", <dir>, \"--automation-write-root\", <dir>]`."
+                    .to_string(),
+            );
+        }
+        if lower.contains("script.run") && lower.contains("confined") {
+            fixes.push(
+                "`script.run` / `effect__run_script` is disabled when automation roots are enabled. Use structured tools (`effect__execute_command`, `effect__batch`, `effect__set_property`, `effect__add_keyframe`, `effect__add_effect`) instead."
+                    .to_string(),
+            );
+        }
+        if lower.contains("timebase") {
+            fixes.push(
+                "`prop.set` / `prop.addKey` default to `timeBase: \"layer\"` (layer-local seconds) while `prop.get` / `render_frame` use comp seconds — pass `\"timeBase\": \"comp\"` on offset/trimmed layers."
+                    .to_string(),
+            );
+        }
     }
 
     fixes
@@ -616,6 +679,22 @@ pub fn detect_toplevel_tool_in_subcommand(server: &str, cmd: &str) -> Option<Str
         ),
         ("deck", "slide.render") => Some(
             "Use top-level `deck__render_slide` (`{\"presentation\": <id>, \"slide\": <index>, \"path\": \"...\"}`) instead of `slide.render`."
+                .to_string(),
+        ),
+        ("film", "color_grading") => Some(
+            "FilmCraft color grading effect id is `lumetri` (NOT `color_grading`). Call `effects.apply` with `{\"effect\": \"lumetri\"}`."
+                .to_string(),
+        ),
+        ("film", "list_commands") => Some(
+            "Call top-level `film__command_list` instead of `list_commands`."
+                .to_string(),
+        ),
+        ("effect", "describe") => Some(
+            "Call top-level `effect__describe_command` instead of `describe`."
+                .to_string(),
+        ),
+        ("effect", "apply_effect") => Some(
+            "Call top-level `effect__add_effect` (or `effect__execute_command` with `effect.apply`)."
                 .to_string(),
         ),
         _ => None,

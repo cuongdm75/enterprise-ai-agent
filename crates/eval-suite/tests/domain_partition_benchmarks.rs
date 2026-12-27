@@ -294,7 +294,7 @@ fn build_discovery_payload_for_app(seeds: &[&SubtoolSeed], include_non_commands:
 #[test]
 fn sharded_subtool_index_zero_sqlite_and_100pct_coverage() {
     let subtools = bundled_craft_subtools().expect("bundled_craft_subtools should build");
-    assert_eq!(subtools.len(), 5802, "expected exact 5,802 bundled subtools");
+    assert_eq!(subtools.len(), 6572, "expected exact 6,572 bundled subtools");
 
     let tmp = TempDir::new().unwrap();
     let sharded_dir = tmp.path().join("subtools");
@@ -313,7 +313,7 @@ fn sharded_subtool_index_zero_sqlite_and_100pct_coverage() {
 
     // Reload full sharded index and verify 100% coverage & zero collapsed subdomains
     let reloaded = SubtoolIndex::load_sharded(&sharded_dir).unwrap();
-    assert_eq!(reloaded.len(), 5802);
+    assert_eq!(reloaded.len(), 6572);
 
     for i in 0..reloaded.len() {
         let entry = reloaded.get(i).expect("contiguous global shard offset index");
@@ -322,7 +322,9 @@ fn sharded_subtool_index_zero_sqlite_and_100pct_coverage() {
         assert_ne!(entry.subdomain, "general", "bundled craft entry fell back to general: {}:{}", entry.server_id, entry.subtool_id);
     }
 
-    for srv in ["word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film"] {
+    for srv in [
+        "word", "grid", "deck", "mail", "note", "pdf", "cad", "fig", "photo", "film", "effect",
+    ] {
         let dom = AppDomain::from_server_id(srv).unwrap();
         let summaries = reloaded.list_subdomains(Some(dom), &[srv.to_string()]);
         assert!(summaries.len() >= 4, "expected >=4 functional subdomains for {srv}, got {}", summaries.len());
@@ -466,14 +468,14 @@ fn before_vs_after_discovery_payload_and_prompt_context_benchmarks() {
     );
 
     // Full Turn Prompt Context Comparison:
-    // Baseline: 189 unminified Tier-1 tools + compacted Photo list_commands dump
+    // Baseline: 217 unminified Tier-1 tools + compacted Photo list_commands dump
     // After: <= 12 minified Tier-1 tools + <= 6 Tier-2 <relevant_subtools> block
     let all_tier1_specs: Vec<_> = tier1_reg
         .entries
         .iter()
         .filter_map(|e| tier1_reg.to_tool_spec_by_name(&e.full_name).ok())
         .collect();
-    assert_eq!(all_tier1_specs.len(), 189);
+    assert_eq!(all_tier1_specs.len(), 217);
     let (_, photo_raw, _) = build_discovery_payload_for_app(&by_app["photo"], true);
     let photo_base_dump = compact_list_commands_output("photo__command_list", &photo_raw).unwrap();
     let baseline_turn_tokens =
@@ -549,7 +551,7 @@ fn sharded_load_and_partitioned_search_latency_and_36plus_query_accuracy() {
         let t0 = Instant::now();
         let m = SubtoolIndex::load_bincode(&mono_path).unwrap();
         mono_ns += t0.elapsed().as_nanos();
-        assert_eq!(m.len(), 5802);
+        assert_eq!(m.len(), 6572);
 
         let t1 = Instant::now();
         let s = SubtoolIndex::load_sharded_for_domains(&sharded_dir, &[AppDomain::Photo]).unwrap();
@@ -562,7 +564,7 @@ fn sharded_load_and_partitioned_search_latency_and_36plus_query_accuracy() {
     let mono_bytes = fs::metadata(&mono_path).unwrap().len();
 
     println!(
-        "\n=== BENCHMARK METRIC 3: INDEX SIZE & LOAD LATENCY ===\nMonolithic subtools_index.bin: {} bytes, load_avg = {:.3} ms (5802 entries)\nSharded photo.bin:             {} bytes, load_avg = {:.3} ms (961 entries, {:.1}% smaller)",
+        "\n=== BENCHMARK METRIC 3: INDEX SIZE & LOAD LATENCY ===\nMonolithic subtools_index.bin: {} bytes, load_avg = {:.3} ms (6572 entries)\nSharded photo.bin:             {} bytes, load_avg = {:.3} ms (961 entries, {:.1}% smaller)",
         mono_bytes,
         mono_load_ms,
         photo_shard_bytes,

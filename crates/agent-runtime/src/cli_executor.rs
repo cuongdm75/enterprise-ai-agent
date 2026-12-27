@@ -479,7 +479,7 @@ impl CliExecutor {
 /// Returns the default [`CliPoolKind`] for a Craft app.
 pub fn default_pool_for_app(app_name: &str) -> CliPoolKind {
     match app_name.trim().to_ascii_lowercase().as_str() {
-        "cad" | "solid" | "photo" | "vector" | "fig" | "film" => CliPoolKind::Cpu,
+        "cad" | "solid" | "photo" | "vector" | "fig" | "film" | "effect" => CliPoolKind::Cpu,
         _ => CliPoolKind::Io,
     }
 }
@@ -543,6 +543,78 @@ pub fn parse_actionable_stderr(
             category: "file_lock_or_permission".to_string(),
             summary: truncate_str(trimmed, 300),
             retry_hint: "Close or drain any MCP server / GUI holding the target file lock before retrying.".to_string(),
+            strict_report: None,
+        };
+    }
+
+    // FilmCraft / EffectCraft unknown CLI or MCP option (exit 2).
+    if exit_code == Some(2)
+        && (lower.contains("unknown mcp option")
+            || lower.contains("unknown option")
+            || lower.contains("unknown subcommand"))
+    {
+        let hint = if app_name.eq_ignore_ascii_case("film") {
+            "`filmcraft-cli mcp` rejects --headless, --compact, --automation-read-root, and --automation-write-root; pass only [\"mcp\"] (or --bridge/--demo/--data-dir/--project)."
+        } else if app_name.eq_ignore_ascii_case("effect") {
+            "`effectcraft-cli mcp` rejects --compact and `describe`; use --headless with --automation-read-root/--automation-write-root, or MCP `describe_command`."
+        } else {
+            "Remove unsupported CLI/MCP flags and check `<binary> --help` for valid options."
+        };
+        return ActionableCliError {
+            exit_code,
+            category: "unsupported_cli_flag".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: hint.to_string(),
+            strict_report: None,
+        };
+    }
+
+    // FilmCraft / EffectCraft offline media or missing footage/effects (exit 1).
+    if (lower.contains("offline") && lower.contains("media"))
+        || lower.contains("--allow-offline")
+        || lower.contains("missing footage")
+        || lower.contains("missing effect")
+        || lower.contains("--allow-missing")
+    {
+        return ActionableCliError {
+            exit_code,
+            category: "offline_or_missing_media".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: if app_name.eq_ignore_ascii_case("film") {
+                "Relink offline media (`media.relink` / `media.autoRelink`) or pass `--allow-offline` to render/export with offline placeholders."
+            } else {
+                "Relink missing footage/effects or pass `--allow-missing` / `--allow-missing-effects` explicitly."
+            }
+            .to_string(),
+            strict_report: None,
+        };
+    }
+
+    // EffectCraft `script.run` disabled when confined by automation roots.
+    if lower.contains("script.run")
+        && lower.contains("not available")
+        && lower.contains("confined")
+    {
+        return ActionableCliError {
+            exit_code,
+            category: "sandbox_script_disabled".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: "`script.run` is disabled under `--automation-read-root`/`--automation-write-root`; use structured commands (`execute_command`, `batch`, `set_property`, `add_keyframe`, `add_effect`).".to_string(),
+            strict_report: None,
+        };
+    }
+
+    // Windows EffectCraft non-fatal cleanup directory warning during render.
+    if lower.contains(".effectcraft-cleanup-")
+        || (app_name.eq_ignore_ascii_case("effect")
+            && lower.contains("could not retire")
+            && lower.contains("access is denied"))
+    {
+        return ActionableCliError {
+            exit_code,
+            category: "non_fatal_cleanup_warning".to_string(),
+            summary: truncate_str(trimmed, 300),
+            retry_hint: "Windows `.effectcraft-cleanup-*` retire warning is non-fatal; check the rendered output files directly and filter image sequences by extension (e.g. `*.png`).".to_string(),
             strict_report: None,
         };
     }
@@ -715,6 +787,49 @@ mod tests {
             false,
         );
         assert_eq!(missing.category, "file_not_found");
+
+        let film_flag = parse_actionable_stderr(
+            "film",
+            Some(2),
+            "filmcraft-cli: unknown mcp option '--headless'",
+            false,
+        );
+        assert_eq!(film_flag.category, "unsupported_cli_flag");
+        assert!(film_flag.retry_hint.contains("--headless"));
+
+        let effect_compact = parse_actionable_stderr(
+            "effect",
+            Some(2),
+            "effectcraft-cli: unknown option '--compact'",
+            false,
+        );
+        assert_eq!(effect_compact.category, "unsupported_cli_flag");
+        assert!(effect_compact.retry_hint.contains("--compact"));
+
+        let offline = parse_actionable_stderr(
+            "film",
+            Some(1),
+            "export failed: offline media detected (use --allow-offline)",
+            false,
+        );
+        assert_eq!(offline.category, "offline_or_missing_media");
+
+        let sandbox_script = parse_actionable_stderr(
+            "effect",
+            Some(1),
+            "`script.run` is not available while file access is confined (--automation-read-root/--automation-write-root)",
+            false,
+        );
+        assert_eq!(sandbox_script.category, "sandbox_script_disabled");
+
+        let cleanup_warn = parse_actionable_stderr(
+            "effect",
+            Some(0),
+            "WARN [render-queue] effectcraft_export::out::storage: Could not retire out\\.effectcraft-cleanup-123456: Access is denied. (os error 5)",
+            false,
+        );
+        assert_eq!(cleanup_warn.category, "non_fatal_cleanup_warning");
+        assert_eq!(default_pool_for_app("effect"), CliPoolKind::Cpu);
     }
 
     #[tokio::test]

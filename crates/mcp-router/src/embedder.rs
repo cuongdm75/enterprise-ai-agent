@@ -220,7 +220,20 @@ fn expand_token_synonyms(token: &str) -> &'static [&'static str] {
         "fig" | "figma" => &["fig", "figma", "frame", "component", "ui"],
         "photo" | "photoshop" | "psd" | "anh" => &["photo", "image", "raster", "crop", "filter"],
         "vector" | "svg" => &["vector", "svg", "path", "stroke"],
-        "film" | "video" | "mp4" => &["film", "video", "timeline", "clip", "render"],
+        "film" | "filmcraft" | "video" | "mp4" | "mkv" | "webm" | "fcproj" | "srt" | "vtt"
+        | "subtitle" | "subtitles" | "caption" | "captions" | "lumetri" => {
+            &["film", "video", "timeline", "clip", "subtitle", "render"]
+        }
+        "effect" | "effectcraft" | "aftereffects" | "vfx" | "compositing" | "keyframe"
+        | "keyframes" | "precomp" | "precompose" | "rotoscope" | "roto" | "lottie"
+        | "ecproj" | "aep" => &[
+            "effect",
+            "effectcraft",
+            "vfx",
+            "compositing",
+            "keyframe",
+            "motion",
+        ],
         "solid" | "solidworks" | "step" | "stl" | "3d" => &["solid", "3d", "extrude", "assembly"],
         "mail" | "email" | "thu" => &["mail", "email", "inbox", "send", "reply"],
         "note" | "markdown" | "md" => &["note", "markdown", "memo", "checklist"],
@@ -249,6 +262,21 @@ fn expand_bigram_synonyms(a: &str, b: &str) -> &'static [&'static str] {
         ("trich", "xuat") => &["extract", "tables", "text"],
         ("gui", "mail") | ("hop", "thu") => &["mail", "email", "send", "inbox"],
         ("ghi", "chu") => &["note", "markdown", "memo"],
+        ("phu", "de") => &["film", "video", "subtitle", "caption", "srt"],
+        ("dung", "phim") | ("ghep", "video") | ("noi", "video") | ("cat", "ghep") => {
+            &["film", "video", "timeline", "clip", "trim"]
+        }
+        ("chuyen", "canh") => &["film", "video", "transition"],
+        ("chinh", "mau") => &["film", "lumetri", "color"],
+        ("ky", "xao") | ("xoa", "phong") | ("tach", "nen") => {
+            &["effect", "effectcraft", "vfx", "compositing"]
+        }
+        ("chuyen", "dong") | ("motion", "graphics") => {
+            &["effect", "effectcraft", "motion", "keyframe"]
+        }
+        ("chroma", "key") | ("green", "screen") | ("track", "matte") => {
+            &["effect", "effectcraft", "vfx", "compositing"]
+        }
         _ => &[],
     }
 }
