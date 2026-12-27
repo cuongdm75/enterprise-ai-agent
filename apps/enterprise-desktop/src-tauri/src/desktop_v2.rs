@@ -2164,10 +2164,12 @@ fn should_include_mcp_process(
                 return false;
             }
             let path = Path::new(cmd);
-            let is_mock = path
+            let basename = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+            let stem = Path::new(basename)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("mock-craft-mcp"));
+                .unwrap_or(basename);
+            let is_mock = stem.eq_ignore_ascii_case("mock-craft-mcp");
             if is_mock {
                 return false;
             }
@@ -2176,7 +2178,11 @@ fn should_include_mcp_process(
                 if srv.args.is_empty() {
                     return false;
                 }
-                if path.is_absolute() && !path.exists() {
+                let looks_like_windows_abs = cmd.len() >= 3
+                    && cmd.as_bytes()[0].is_ascii_alphabetic()
+                    && cmd.as_bytes()[1] == b':'
+                    && matches!(cmd.as_bytes()[2], b'\\' | b'/');
+                if (path.is_absolute() || looks_like_windows_abs) && !path.exists() {
                     return false;
                 }
             }
