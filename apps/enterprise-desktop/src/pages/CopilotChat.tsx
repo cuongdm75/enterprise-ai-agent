@@ -106,6 +106,11 @@ function formatConfidencePercent(confidence: number): string {
 }
 
 const CHAT_LEFT_COLLAPSED_STORAGE_KEY = "eaa_chat_left_collapsed_v1";
+const COMPACT_INSPECTOR_MEDIA_QUERY = "(max-width: 1180px)";
+
+function formatDisplayTitle(raw: string): string {
+  return raw.replace(/`+/g, "").replace(/\s+/g, " ").trim();
+}
 
 const RUNNING_STATUSES = new Set(["queued", "planning", "executing", "verifying"]);
 
@@ -406,7 +411,12 @@ export default function CopilotChat({
       return true;
     }
   });
-  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia(COMPACT_INSPECTOR_MEDIA_QUERY).matches : false,
+  );
+  const [rightCollapsed, setRightCollapsed] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia(COMPACT_INSPECTOR_MEDIA_QUERY).matches : false,
+  );
   const [composerExpanded, setComposerExpanded] = useState(false);
 
   const [settings, setSettings] = useState<SetupStateDto | null>(null);
@@ -553,6 +563,31 @@ export default function CopilotChat({
   }, [leftCollapsed]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia(COMPACT_INSPECTOR_MEDIA_QUERY);
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsCompactViewport(e.matches);
+      if (e.matches) {
+        setRightCollapsed(true);
+      }
+    };
+    setIsCompactViewport(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isCompactViewport || rightCollapsed) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setRightCollapsed(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isCompactViewport, rightCollapsed]);
+
+  useEffect(() => {
     const el = composerTextareaRef.current;
     if (!el) return;
     if (composerExpanded) {
@@ -560,7 +595,7 @@ export default function CopilotChat({
       return;
     }
     el.style.height = "auto";
-    const nextHeight = Math.min(Math.max(el.scrollHeight, 44), 180);
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 32), 160);
     el.style.height = `${nextHeight}px`;
   }, [input, composerExpanded]);
 
@@ -2347,7 +2382,9 @@ export default function CopilotChat({
                           </div>
                         ) : (
                           <>
-                            <div className="chat-conv-title">{c.title}</div>
+                            <div className="chat-conv-title" title={formatDisplayTitle(c.title)}>
+                              {formatDisplayTitle(c.title)}
+                            </div>
                             <div className="chat-conv-meta">
                               {(c.source === "swarm" || c.swarmId) && (
                                 <span className="badge swarm" title="Phiên Multi-Agent Swarm">
@@ -2392,9 +2429,18 @@ export default function CopilotChat({
                       <code style={{ fontSize: 11 }}>{cp.taskId.slice(0, 8)}</code>
                       <span className="badge">{cp.jobStatus || cp.status}</span>
                     </div>
-                    <div className="checkpoint-card-title">
-                      {cp.plan?.task_summary || cp.taskTitle || `Checkpoint #${cp.id} (Step ${cp.stepIndex})`}
-                    </div>
+                    {(() => {
+                      const cpTitle = formatDisplayTitle(
+                        cp.plan?.task_summary ||
+                          cp.taskTitle ||
+                          `Checkpoint #${cp.id} (Step ${cp.stepIndex})`,
+                      );
+                      return (
+                        <div className="checkpoint-card-title" title={cpTitle}>
+                          {cpTitle}
+                        </div>
+                      );
+                    })()}
                     <div className="checkpoint-card-meta">
                       <span>Step {cp.stepIndex}</span>
                       <span>• {cp.activeSessionTools.length} tools</span>
@@ -2408,19 +2454,17 @@ export default function CopilotChat({
                       >
                         Mở
                       </button>
-                      <button
-                        type="button"
-                        className="primary"
-                        style={{ padding: "3px 10px", fontSize: 11 }}
-                        disabled={!cp.resumable || resumingCheckpointId === cp.taskId}
-                        onClick={() => void handleResumeCheckpoint(cp.taskId)}
-                      >
-                        {resumingCheckpointId === cp.taskId
-                          ? "Resuming…"
-                          : cp.resumable
-                            ? "Resume"
-                            : cp.jobStatus}
-                      </button>
+                      {(cp.resumable || resumingCheckpointId === cp.taskId) && (
+                        <button
+                          type="button"
+                          className="primary"
+                          style={{ padding: "3px 10px", fontSize: 11 }}
+                          disabled={!cp.resumable || resumingCheckpointId === cp.taskId}
+                          onClick={() => void handleResumeCheckpoint(cp.taskId)}
+                        >
+                          {resumingCheckpointId === cp.taskId ? "Resuming…" : "Resume"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))
@@ -2432,7 +2476,7 @@ export default function CopilotChat({
 
       {/* Center Pane: Execution Timeline, Plan Tracker, HITL, Composer */}
       <section className="chat-main">
-        <div className="page-header" style={{ marginBottom: 4, flexShrink: 0 }}>
+        <div className="page-header chat-page-header" style={{ marginBottom: 4, flexShrink: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 180px", minWidth: 0 }}>
             {leftCollapsed && (
               <button
@@ -2444,12 +2488,15 @@ export default function CopilotChat({
                 ›
               </button>
             )}
-            <h1 style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {detail ? detail.job.title : "Copilot Chat — Hội thoại mới"}
+            <h1
+              style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              title={detail ? formatDisplayTitle(detail.job.title) : "Copilot Chat — Hội thoại mới"}
+            >
+              {detail ? formatDisplayTitle(detail.job.title) : "Copilot Chat — Hội thoại mới"}
             </h1>
           </div>
 
-          <div className="toolbar">
+          <div className="toolbar chat-header-toolbar">
             {detail && (
               <>
                 <span className={`badge ${isWaitingApproval ? "warn" : "primary"}`}>
@@ -3039,7 +3086,7 @@ export default function CopilotChat({
           <textarea
             ref={composerTextareaRef}
             className="chat-composer-textarea"
-            rows={composerExpanded ? 8 : 2}
+            rows={composerExpanded ? 8 : 1}
             disabled={!swarmMode && isWaitingApproval}
             placeholder={
               !swarmMode && isWaitingApproval
@@ -3089,7 +3136,9 @@ export default function CopilotChat({
                   checked={swarmMode}
                   onChange={(e) => setSwarmMode(e.target.checked)}
                 />
-                <span>Chế độ Swarm (Đa Agent)</span>
+                <span>
+                  Swarm<span className="swarm-label-extra"> (Đa Agent)</span>
+                </span>
               </label>
               <span className="chat-composer-hint">
                 Enter gửi • Shift+Enter xuống dòng
@@ -3138,6 +3187,13 @@ export default function CopilotChat({
       </section>
 
       {/* Right Pane: MCP Apps & Tool Index + LLM Gateway & Telemetry */}
+      {!rightCollapsed && isCompactViewport && (
+        <div
+          className="chat-inspector-drawer-backdrop"
+          onClick={() => setRightCollapsed(true)}
+          aria-hidden="true"
+        />
+      )}
       {!rightCollapsed && (
         <RightInspectorPane
           syncVersion={toolsSyncVersion}
@@ -3148,6 +3204,8 @@ export default function CopilotChat({
           sessionCostUsd={detailCostUsd}
           lastTokenEvent={lastTokenEvent}
           webAccounts={webAccounts}
+          isDrawer={isCompactViewport}
+          onCloseDrawer={() => setRightCollapsed(true)}
           onRequestWebLogin={handleRequestWebLoginProp}
           onOpenWebAccountsSettings={onOpenWebAccountsSettings}
           onGatewayChanged={handleInspectorGatewayChanged}

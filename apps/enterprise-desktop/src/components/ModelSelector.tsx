@@ -61,9 +61,20 @@ function ModelSelector({
 }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const menu = menuRef.current;
+      if (!menu) return;
+      const activeEl = menu.querySelector(
+        ".model-selector-variant-pill.primary, .model-selector-item.selected",
+      );
+      if (activeEl instanceof HTMLElement) {
+        activeEl.scrollIntoView({ block: "nearest" });
+      }
+    });
     const onPointerDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -75,6 +86,7 @@ function ModelSelector({
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     return () => {
+      window.cancelAnimationFrame(rafId);
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
@@ -257,7 +269,7 @@ function ModelSelector({
       </button>
 
       {open && (
-        <div className="model-selector-menu" role="listbox">
+        <div ref={menuRef} className="model-selector-menu" role="listbox">
           {/* Group 1: Tài khoản Web */}
           <div className="model-selector-group">
             <div className="model-selector-group-title">Tài khoản Web</div>

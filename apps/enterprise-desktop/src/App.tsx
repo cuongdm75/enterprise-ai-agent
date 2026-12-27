@@ -671,8 +671,21 @@ export default function App() {
       {paletteOpen && (
         <div className="palette-backdrop" onClick={() => !paletteBusy && setPaletteOpen(false)}>
           <div className="palette-box" onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontWeight: 700, marginBottom: 8 }}>
-              Command Palette (Ctrl+K / Ctrl+Space)
+            <div className="palette-header">
+              <div className="palette-title">
+                <span>Command Palette</span>
+                <kbd className="palette-kbd">Ctrl+K</kbd>
+              </div>
+              <button
+                type="button"
+                className="palette-close-btn"
+                disabled={paletteBusy}
+                onClick={() => setPaletteOpen(false)}
+                aria-label="Đóng Command Palette"
+                title="Đóng (Esc)"
+              >
+                ×
+              </button>
             </div>
             {paletteError && (
               <div className="alert-box" style={{ marginBottom: 8, fontSize: 12 }}>
@@ -698,6 +711,14 @@ export default function App() {
               >
                 {paletteBusy ? "Đang gửi..." : "Chạy"}
               </button>
+            </div>
+            <div className="palette-footer">
+              <span>
+                <kbd className="palette-kbd">Enter</kbd> để chạy
+              </span>
+              <span>
+                <kbd className="palette-kbd">Esc</kbd> để đóng
+              </span>
             </div>
           </div>
         </div>

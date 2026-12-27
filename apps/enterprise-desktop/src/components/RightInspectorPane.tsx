@@ -54,8 +54,14 @@ interface Props {
   onToolsSynced?: (report: SyncToolsReport) => void;
   onOptimizationsChanged?: (message: string) => void;
   webAccounts?: WebAccountInfo[];
+  isDrawer?: boolean;
+  onCloseDrawer?: () => void;
   onRequestWebLogin?: (provider: WebProviderId) => void;
   onOpenWebAccountsSettings?: () => void;
+}
+
+function stripBackticks(raw: string): string {
+  return raw.replace(/`+/g, "");
 }
 
 function formatConfidencePercent(confidence: number): string {
@@ -126,6 +132,8 @@ function RightInspectorPane({
   onToolsSynced,
   onOptimizationsChanged,
   webAccounts: propWebAccounts,
+  isDrawer = false,
+  onCloseDrawer,
   onRequestWebLogin,
   onOpenWebAccountsSettings,
 }: Props) {
@@ -644,7 +652,21 @@ function RightInspectorPane({
   const displayedCost = Math.max(gateway?.totalCostUsd ?? 0, sessionCostUsd);
 
   return (
-    <aside className="right-inspector-pane">
+    <aside className={`right-inspector-pane${isDrawer ? " is-drawer" : ""}`}>
+      {isDrawer && onCloseDrawer && (
+        <div className="inspector-drawer-bar">
+          <span className="inspector-card-title">Inspector</span>
+          <button
+            type="button"
+            className="inspector-mini-btn inspector-icon-btn"
+            onClick={onCloseDrawer}
+            title="Đóng Inspector (Esc)"
+            aria-label="Đóng Inspector"
+          >
+            ×
+          </button>
+        </div>
+      )}
       {error && (
         <div className="alert-box" style={{ fontSize: 12, padding: "8px 10px" }}>
           {error}
@@ -660,10 +682,10 @@ function RightInspectorPane({
               Binary bincode discovery &amp; live process pool
             </div>
           </div>
-          <div style={{ display: "flex", gap: 4 }}>
+          <div className="inspector-card-actions">
             <button
               type="button"
-              className="inspector-mini-btn"
+              className="inspector-mini-btn inspector-icon-btn"
               disabled={loading}
               onClick={() => void refreshAll()}
               title="Làm mới trạng thái MCP & Tool Index"
@@ -822,7 +844,7 @@ function RightInspectorPane({
                       {tool.isCore && <span className="badge ok">core</span>}
                       {tool.isDestructive && <span className="badge danger">destructive</span>}
                     </div>
-                    <div className="inspector-tool-desc">{tool.description}</div>
+                    <div className="inspector-tool-desc">{stripBackticks(tool.description)}</div>
                   </div>
                 ))}
                 {(inventory?.tools.length ?? 0) === 0 && (
@@ -947,7 +969,7 @@ function RightInspectorPane({
             <div className="inspector-card-title">LLM Gateway &amp; Telemetry</div>
             <div className="inspector-card-sub">
               {gateway
-                ? `${gateway.gatewayEnabled ? "Gateway Enabled" : "Direct Provider"} • ${gateway.ledgerCalls} calls`
+                ? `${gateway.gatewayEnabled ? "Gateway Enabled" : "Direct Provider"} • ${gateway.ledgerCalls} calls (phiên này)`
                 : "Đang tải trạng thái gateway..."}
             </div>
           </div>
@@ -1083,6 +1105,9 @@ function RightInspectorPane({
           )}
         </div>
 
+        <div className="inspector-subhead-label" style={{ marginBottom: -4 }}>
+          Thống kê tích lũy (tất cả phiên)
+        </div>
         <div className="inspector-telemetry-grid">
           <div className="inspector-telemetry-cell">
             <span className="inspector-tel-label">Input</span>
@@ -1156,7 +1181,7 @@ function RightInspectorPane({
                 <span className="inspector-debug-title">Local / Hybrid Debug</span>
                 <button
                   type="button"
-                  className="inspector-mini-btn"
+                  className="inspector-mini-btn inspector-icon-btn"
                   disabled={probingReadiness}
                   title="Kiểm tra lại trạng thái Local / Hybrid"
                   onClick={() => void refreshReadiness()}
@@ -1235,10 +1260,10 @@ function RightInspectorPane({
                 : "Đang tải đề xuất tự tối ưu..."}
             </div>
           </div>
-          <div style={{ display: "flex", gap: 4 }}>
+          <div className="inspector-card-actions">
             <button
               type="button"
-              className="inspector-mini-btn"
+              className="inspector-mini-btn inspector-icon-btn"
               disabled={optLoading}
               onClick={() => void refreshOptimizations()}
               title="Làm mới danh sách đề xuất tối ưu"
