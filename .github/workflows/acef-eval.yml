@@ -1,0 +1,169 @@
+name: ACEF v2.0 Agent Capability Eval
+
+# Standalone, zero-coupling capability evaluation gate powered by cuongdm75/acef-eval.
+# - Secretless on pull_request so community fork PRs run safely with zero API keys.
+# - Automatically switches from Smoke Mode -> Strict Merge Gate as soon as `eval-runs/`
+#   is populated (and compares regressions when `eval-baselines/main.json` exists).
+# - Also supports manual dispatch with an optional tier filter.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "ACEF task tier (all, offline-smoke, regression, capability, security, swarm, i18n-vi, crash-recovery)"
+        required: false
+        default: "all"
+      strict_gate_on_smoke:
+        description: "Fail run even in smoke mode (false keeps pre-Phase-2 PRs green)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: acef-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  acef-eval-gate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout EAA repository
+        uses: actions/checkout@v4
+
+      - name: Checkout standalone acef-eval
+        uses: actions/checkout@v4
+        with:
+          repository: cuongdm75/acef-eval
+          ref: main
+          path: .acef-eval
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts for standalone acef-eval
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .acef-eval
+
+      - name: Build standalone acef-eval
+        working-directory: .acef-eval
+        run: cargo build --release --locked || cargo build --release
+
+      - name: Verify ACEF rubric & 40-task suite SHA-256 integrity
+        working-directory: .acef-eval
+        run: |
+          ./target/release/acef-eval checksums --verify --base-dir . --manifest integrity/checksums.sha256
+          ./target/release/acef-eval validate \
+            --rubric rubrics/rubric_v2.toml \
+            --spec suites/public_tasks_v2.json
+
+      - name: Run ACEF capability evaluation & publish summary
+        id: acef
+        working-directory: .acef-eval
+        shell: bash
+        env:
+          TIER: ${{ github.event.inputs.tier || 'all' }}
+          STRICT_SMOKE: ${{ github.event.inputs.strict_gate_on_smoke || 'false' }}
+        run: |
+          mkdir -p reports
+          BIN="./target/release/acef-eval"
+          EXTRA_ARGS=()
+          MODE="smoke"
+
+          REAL_RUNS=$(find ../eval-runs -maxdepth 3 -type f \( -name '*.json' -o -name '*.jsonl' \) 2>/dev/null | head -n 1 || true)
+          if [[ -n "$REAL_RUNS" ]]; then
+            MODE="gate"
+            INPUT_PATH="../eval-runs"
+            EXTRA_ARGS+=(
+              --max-critical-fails 0
+              --min-pillar-score P1=70
+              --min-pillar-score P2=75
+              --min-pillar-score P3=70
+            )
+            if [[ -d "../eval-artifacts" ]]; then
+              EXTRA_ARGS+=(--artifacts-dir "../eval-artifacts")
+            fi
+            if [[ -f "../eval-baselines/main.json" ]]; then
+              EXTRA_ARGS+=(
+                --baseline "../eval-baselines/main.json"
+                --fail-on-regression
+                --noise-margin 3.0
+                --max-token-increase-pct 30
+              )
+            fi
+          else
+            INPUT_PATH="samples/synthetic_runs.json"
+            if [[ "$STRICT_SMOKE" == "true" ]]; then
+              EXTRA_ARGS+=(--max-critical-fails 0)
+            fi
+          fi
+
+          echo "ACEF mode: $MODE | input: $INPUT_PATH | tier: $TIER"
+          set +e
+          "$BIN" score \
+            --input "$INPUT_PATH" \
+            --spec suites/public_tasks_v2.json \
+            --rubric rubrics/rubric_v2.toml \
+            --tier "$TIER" \
+            --verify-checksums integrity/checksums.sha256 \
+            --base-dir . \
+            --strict \
+            "${EXTRA_ARGS[@]}" \
+            --format pr-comment \
+            --output reports/pr_comment.md
+          GATE_EC=$?
+          set -e
+
+          # Emit JSON, JUnit XML, and SARIF 2.1.0 artifacts (non-gating export)
+          "$BIN" score \
+            --input "$INPUT_PATH" \
+            --spec suites/public_tasks_v2.json \
+            --rubric rubrics/rubric_v2.toml \
+            --tier "$TIER" \
+            --strict \
+            --format json \
+            --output reports/report.json || true
+          "$BIN" score \
+            --input "$INPUT_PATH" \
+            --spec suites/public_tasks_v2.json \
+            --rubric rubrics/rubric_v2.toml \
+            --tier "$TIER" \
+            --strict \
+            --format junit \
+            --output reports/junit.xml || true
+          "$BIN" score \
+            --input "$INPUT_PATH" \
+            --spec suites/public_tasks_v2.json \
+            --rubric rubrics/rubric_v2.toml \
+            --tier "$TIER" \
+            --strict \
+            --format sarif \
+            --output reports/results.sarif || true
+
+          if [[ "$MODE" == "smoke" ]]; then
+            {
+              echo "> **Mode:** Smoke dry-run on \`cuongdm75/acef-eval\` synthetic fixtures (no real runs found in \`eval-runs/\` yet). Drop Phase-2 JSON/JSONL runs into \`eval-runs/\` to automatically activate strict PR gating."
+              echo ""
+              cat reports/pr_comment.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat reports/pr_comment.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit "$GATE_EC"
+
+      - name: Upload ACEF evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acef-eval-report-${{ github.run_id }}
+          path: .acef-eval/reports/
+          if-no-files-found: warn

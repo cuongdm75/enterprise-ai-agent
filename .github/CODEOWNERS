@@ -1,0 +1,6 @@
+# Protect CI/CD evaluation gates and regression suites from accidental weakening by community PRs.
+/.github/ @cuongdm75
+/evals/ @cuongdm75
+/eval-runs/ @cuongdm75
+/eval-baselines/ @cuongdm75
+/crates/eval-suite/ @cuongdm75
