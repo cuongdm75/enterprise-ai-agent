@@ -74,6 +74,17 @@ const PALETTE: {
 const NODE_W = 196;
 const NODE_H = 74;
 
+const BUILTIN_FLOW_IDS = new Set([
+  "pdf-grid-word",
+  "mail-triage",
+  "business-jira-triage",
+  "cad-qto",
+  "media-brief-review",
+  "video-vfx-pipeline",
+  "meeting-notes-actions",
+  "doc-to-deck",
+]);
+
 function nodeColor(kind: FlowNodeKind): string {
   return PALETTE.find((p) => p.kind === kind)?.color ?? "#475569";
 }
@@ -99,6 +110,13 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
   const [ioModal, setIoModal] = useState<{ mode: "export" | "import"; text: string } | null>(
     null,
   );
+  const [zoom, setZoom] = useState<number>(1);
+  const zoomRef = useRef<number>(1);
+  const lastFittedFlowKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
 
   const dragRef = useRef<{
     nodeId: string;
@@ -177,8 +195,36 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
     void loadAll(initialFlowId);
   }, [initialFlowId, loadAll]);
 
+  const fitCanvasToNodes = useCallback((graph: FlowGraph | null) => {
+    const el = canvasRef.current;
+    if (!el || !graph || graph.nodes.length === 0) {
+      setZoom(1);
+      return;
+    }
+    const maxX = Math.max(...graph.nodes.map((n) => n.x + NODE_W)) + 36;
+    const maxY = Math.max(...graph.nodes.map((n) => n.y + NODE_H)) + 36;
+    const availW = Math.max(240, el.clientWidth - 16);
+    const availH = Math.max(200, el.clientHeight - 16);
+    const scaleX = availW / maxX;
+    const scaleY = availH / maxY;
+    const nextZoom = Math.max(0.55, Math.min(1, Math.floor(Math.min(scaleX, scaleY) * 100) / 100));
+    setZoom(nextZoom);
+    el.scrollTo({ left: 0, top: 0 });
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    if (lastFittedFlowKeyRef.current === active.id) return;
+    lastFittedFlowKeyRef.current = active.id;
+    const raf = requestAnimationFrame(() => {
+      fitCanvasToNodes(active);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [active, fitCanvasToNodes]);
+
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
+      const z = zoomRef.current || 1;
       const cd = connectDragRef.current;
       if (cd && canvasRef.current) {
         const dist = Math.hypot(e.clientX - cd.startClientX, e.clientY - cd.startClientY);
@@ -186,8 +232,8 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
           cd.moved = true;
         }
         const rect = canvasRef.current.getBoundingClientRect();
-        const x2 = e.clientX - rect.left + canvasRef.current.scrollLeft;
-        const y2 = e.clientY - rect.top + canvasRef.current.scrollTop;
+        const x2 = (e.clientX - rect.left + canvasRef.current.scrollLeft) / z;
+        const y2 = (e.clientY - rect.top + canvasRef.current.scrollTop) / z;
         setConnectDrag({
           sourceId: cd.sourceId,
           x1: cd.x1,
@@ -200,8 +246,8 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
 
       const d = dragRef.current;
       if (!d) return;
-      const dx = e.clientX - d.startX;
-      const dy = e.clientY - d.startY;
+      const dx = (e.clientX - d.startX) / z;
+      const dy = (e.clientY - d.startY) / z;
       setDirty(true);
       setActive((prev) => {
         if (!prev) return prev;
@@ -322,13 +368,14 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
     const kind = e.dataTransfer.getData("application/x-flow-node-kind") as FlowNodeKind;
     if (!kind || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
+    const z = zoomRef.current || 1;
     const x = Math.max(
       12,
-      Math.round(e.clientX - rect.left + canvasRef.current.scrollLeft - NODE_W / 2),
+      Math.round((e.clientX - rect.left + canvasRef.current.scrollLeft) / z - NODE_W / 2),
     );
     const y = Math.max(
       12,
-      Math.round(e.clientY - rect.top + canvasRef.current.scrollTop - NODE_H / 2),
+      Math.round((e.clientY - rect.top + canvasRef.current.scrollTop) / z - NODE_H / 2),
     );
     addNode(kind, x, y);
   };
@@ -396,6 +443,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
       edges: [],
       tool_tiers: {},
     };
+    lastFittedFlowKeyRef.current = null;
     setActive(blank);
     setSelectedNodeId("start_1");
     setSelectedEdgeId(null);
@@ -404,13 +452,21 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
     setStatusMsg("Đã tạo bản nháp luồng mới — hãy thêm node và bấm Lưu.");
   };
 
+  const isBuiltinFlow = Boolean(active && BUILTIN_FLOW_IDS.has(active.id));
+
   const handleResetOrDelete = async () => {
     if (!active) return;
     setError(null);
+    const wasBuiltin = BUILTIN_FLOW_IDS.has(active.id);
     try {
       await api.deleteFlow(active.id);
-      setStatusMsg("Đã xóa/khôi phục mặc định luồng.");
-      await loadAll(null);
+      lastFittedFlowKeyRef.current = null;
+      setStatusMsg(
+        wasBuiltin
+          ? "Đã khôi phục luồng về cấu hình mặc định."
+          : "Đã xóa flow tùy chỉnh.",
+      );
+      await loadAll(wasBuiltin ? active.id : null);
     } catch (e) {
       setError(String(e));
     }
@@ -563,11 +619,13 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
         <h1>Visual Flow Designer (Kéo-thả DAG)</h1>
         <div className="toolbar">
           <select
-            style={{ width: 250 }}
+            className="flow-select"
+            title={active ? `${active.name} (${active.id})` : ""}
             value={active?.id ?? ""}
             onChange={(e) => {
               const found = flows.find((f) => f.id === e.target.value);
               if (found) {
+                lastFittedFlowKeyRef.current = null;
                 setActive(structuredClone(found));
                 setSelectedNodeId(null);
                 setSelectedEdgeId(null);
@@ -577,7 +635,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
           >
             {flows.map((f) => (
               <option key={f.id} value={f.id}>
-                {f.name} ({f.id})
+                {f.name}
               </option>
             ))}
           </select>
@@ -589,8 +647,16 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
           <button onClick={() => handleExport("json")}>Export JSON</button>
           <button onClick={() => handleExport("yaml")}>Export YAML</button>
           <button onClick={() => setIoModal({ mode: "import", text: "" })}>Import</button>
-          <button className="warn" onClick={handleResetOrDelete}>
-            Khôi phục / Xóa
+          <button
+            className={isBuiltinFlow ? "warn" : "danger"}
+            title={
+              isBuiltinFlow
+                ? "Khôi phục luồng mẫu về cấu hình mặc định ban đầu"
+                : "Xóa vĩnh viễn luồng tùy chỉnh này"
+            }
+            onClick={handleResetOrDelete}
+          >
+            {isBuiltinFlow ? "Khôi phục mặc định" : "Xóa flow"}
           </button>
         </div>
       </div>
@@ -623,7 +689,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
               <div style={{ fontSize: 11, color: "var(--muted)" }}>{item.defaultLabel}</div>
             </div>
           ))}
-          <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 10 }}>
+          <div className="flow-palette-hint">
             <strong>Nối dây:</strong> Kéo từ chấm phải (●) của node nguồn sang node đích, hoặc bấm
             chấm phải (●) rồi bấm vào cổng vào (○) / node đích.
           </div>
@@ -636,18 +702,63 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
         </div>
 
         {/* Center Interactive DAG Canvas */}
-        <div
-          ref={canvasRef}
-          className="flow-canvas"
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={handleCanvasDrop}
-          onClick={() => {
-            setSelectedNodeId(null);
-            setSelectedEdgeId(null);
-            setConnectFromId(null);
-          }}
-        >
-          <svg className="flow-edges-svg" width={svgWidth} height={svgHeight}>
+        <div className="flow-canvas-wrap">
+          <div
+            className="flow-canvas-zoom-bar"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              title="Thu nhỏ"
+              onClick={() => setZoom((z) => Math.max(0.45, Math.round((z - 0.1) * 100) / 100))}
+            >
+              −
+            </button>
+            <span className="flow-zoom-label">{Math.round(zoom * 100)}%</span>
+            <button
+              type="button"
+              title="Phóng to"
+              onClick={() => setZoom((z) => Math.min(1.5, Math.round((z + 0.1) * 100) / 100))}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              title="Tự căn vừa toàn bộ sơ đồ"
+              onClick={() => fitCanvasToNodes(active)}
+            >
+              Vừa khung
+            </button>
+          </div>
+          <div
+            ref={canvasRef}
+            className="flow-canvas"
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={handleCanvasDrop}
+            onClick={() => {
+              setSelectedNodeId(null);
+              setSelectedEdgeId(null);
+              setConnectFromId(null);
+            }}
+          >
+            <div
+              className="flow-canvas-stage"
+              style={{
+                width: Math.ceil(svgWidth * zoom),
+                height: Math.ceil(svgHeight * zoom),
+              }}
+            >
+              <div
+                className="flow-canvas-content"
+                style={{
+                  width: svgWidth,
+                  height: svgHeight,
+                  transform: `scale(${zoom})`,
+                  transformOrigin: "0 0",
+                }}
+              >
+                <svg className="flow-edges-svg" width={svgWidth} height={svgHeight}>
             <defs>
               <marker
                 id="flow-arrow"
@@ -771,6 +882,9 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
               </div>
             );
           })}
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Right Property Inspector */}
@@ -789,7 +903,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
               <div className="form-field">
                 <label>Mô tả / Lệnh cho AI</label>
                 <textarea
-                  rows={3}
+                  rows={4}
                   value={String(selectedNode.config.description ?? "")}
                   onChange={(e) => updateNodeConfig("description", e.target.value)}
                 />
@@ -1014,7 +1128,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
               <div className="form-field">
                 <label>Mô tả</label>
                 <textarea
-                  rows={3}
+                  rows={5}
                   value={active.description}
                   onChange={(e) => setActive({ ...active, description: e.target.value })}
                 />

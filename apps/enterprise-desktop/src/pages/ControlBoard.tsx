@@ -66,6 +66,10 @@ function classifyCard(card: JobCardDto): ColumnKey {
   return "done";
 }
 
+function formatJobTitle(raw: string): string {
+  return raw.replace(/`+/g, "").replace(/\s+/g, " ").trim();
+}
+
 function statusLabel(st: string): string {
   switch (st) {
     case "queued":
@@ -557,7 +561,8 @@ export default function ControlBoard({
               Chạy Media Brief
             </button>
             <select
-              style={{ width: 210 }}
+              className="kanban-flow-select"
+              title={flows.find((f) => f.id === selectedFlowId)?.name ?? ""}
               value={selectedFlowId}
               onChange={(e) => setSelectedFlowId(e.target.value)}
             >
@@ -672,13 +677,16 @@ export default function ControlBoard({
                     const cardTotalTokens =
                       c.totalTokens ?? c.job.token_in + c.job.token_out;
                     const cardAgents = c.agentTokens ?? [];
+                    const cleanTitle = formatJobTitle(c.job.title);
                     return (
                       <div
                         key={c.job.id}
                         className="job-card"
                         onClick={() => setSelectedId(c.job.id)}
                       >
-                        <div className="job-card-title">{c.job.title}</div>
+                        <div className="job-card-title" title={cleanTitle}>
+                          {cleanTitle}
+                        </div>
                         <div className="job-card-meta">
                           {c.job.source === "swarm" ? (
                             <span className="badge swarm">Swarm</span>
@@ -705,8 +713,10 @@ export default function ControlBoard({
                                 className="job-card-agent-badge"
                                 title={`${ag.name || ag.agentKey} (${ag.role}): ${ag.totalTokens.toLocaleString()} tokens (in: ${ag.tokenIn.toLocaleString()} / out: ${ag.tokenOut.toLocaleString()})`}
                               >
-                                <span>{ag.name || ag.agentKey}:</span>
-                                <strong>{formatTokens(ag.totalTokens)}</strong>
+                                <span className="job-card-agent-name">{ag.name || ag.agentKey}</span>
+                                <strong className="job-card-agent-val">
+                                  {formatTokens(ag.totalTokens)}
+                                </strong>
                               </span>
                             ))}
                           </div>
@@ -759,7 +769,7 @@ export default function ControlBoard({
           <div className="drawer" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
               <div>
-                <h2 style={{ margin: "0 0 4px" }}>{detail.job.title}</h2>
+                <h2 style={{ margin: "0 0 4px" }}>{formatJobTitle(detail.job.title)}</h2>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <span className="badge primary">{statusLabel(detail.job.status)}</span>
                   {detail.job.source === "swarm" ? (

@@ -1270,7 +1270,7 @@ export function SwarmTopologyView({
           ) : (
             <>
               {/* 3. TOP PHASE STEPPER & SUMMARY BAR */}
-              <div className="card" style={{ padding: "10px 14px" }}>
+              <div className="card" style={{ padding: "8px 12px" }}>
                 <div
                   style={{
                     display: "flex",
@@ -1278,7 +1278,7 @@ export function SwarmTopologyView({
                     alignItems: "center",
                     gap: 10,
                     flexWrap: "wrap",
-                    marginBottom: 10,
+                    marginBottom: 8,
                   }}
                 >
                   <div style={{ minWidth: 200, flex: 1 }}>

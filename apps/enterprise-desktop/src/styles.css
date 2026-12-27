@@ -855,8 +855,8 @@ textarea:focus {
 }
 
 .embedded-page .flow-workspace {
-  height: calc(100vh - 280px);
-  min-height: 380px;
+  height: calc(100vh - 265px);
+  min-height: 430px;
 }
 
 @keyframes eaaSpin {
@@ -1046,11 +1046,23 @@ textarea:focus {
   box-shadow: 0 4px 12px rgba(37, 99, 235, 0.1);
 }
 
+.kanban-flow-select {
+  min-width: 250px;
+  max-width: 310px;
+  width: auto;
+}
+
 .job-card-title {
   font-weight: 600;
   margin-bottom: 6px;
-  word-break: break-word;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: break-word;
+  line-height: 1.38;
 }
 
 .job-card-meta {
@@ -1641,12 +1653,18 @@ textarea:focus {
 }
 
 /* Flow Designer (M3) */
+.flow-select {
+  min-width: 255px;
+  max-width: 320px;
+  width: auto;
+}
+
 .flow-workspace {
   display: grid;
-  grid-template-columns: minmax(180px, 224px) minmax(300px, 1fr) minmax(220px, 274px);
+  grid-template-columns: minmax(175px, 206px) minmax(300px, 1fr) minmax(215px, 256px);
   gap: 12px;
   height: calc(100vh - 135px);
-  min-height: 400px;
+  min-height: 430px;
   min-width: 0;
 }
 
@@ -1655,12 +1673,32 @@ textarea:focus {
   overflow-y: auto;
 }
 
+.flow-palette {
+  padding: 12px 12px 14px;
+}
+
+.flow-palette .section-title {
+  margin-bottom: 8px;
+}
+
+.flow-palette-hint {
+  font-size: 11px;
+  line-height: 1.38;
+  color: var(--muted);
+  margin-top: 8px;
+}
+
+.flow-inspector textarea {
+  line-height: 1.45;
+  resize: vertical;
+}
+
 .palette-item {
   background: var(--surface-alt);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
-  margin-bottom: 8px;
+  padding: 6px 9px;
+  margin-bottom: 6px;
   cursor: grab;
   user-select: none;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -1671,8 +1709,17 @@ textarea:focus {
   box-shadow: var(--shadow-xs);
 }
 
+.flow-canvas-wrap {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .flow-canvas {
   position: relative;
+  flex: 1 1 auto;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1680,6 +1727,46 @@ textarea:focus {
   background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
   background-size: 20px 20px;
   box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+
+.flow-canvas-stage {
+  position: relative;
+}
+
+.flow-canvas-content {
+  position: relative;
+}
+
+.flow-canvas-zoom-bar {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-xs);
+  backdrop-filter: blur(4px);
+}
+
+.flow-canvas-zoom-bar button {
+  padding: 2px 7px;
+  font-size: 11px;
+  min-height: 22px;
+  border-radius: 999px;
+}
+
+.flow-zoom-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  min-width: 34px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .flow-edges-svg {
@@ -1961,8 +2048,8 @@ input[type="checkbox"] {
   display: grid;
   grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
   gap: 14px;
-  height: calc(100vh - 120px);
-  min-height: 420px;
+  min-height: calc(100vh - 110px);
+  align-items: start;
   min-width: 0;
 }
 
@@ -1972,6 +2059,9 @@ input[type="checkbox"] {
   gap: 10px;
   overflow: hidden;
   padding: 12px;
+  max-height: calc(100vh - 110px);
+  position: sticky;
+  top: 0;
 }
 
 .swarm-run-list {
@@ -2013,8 +2103,9 @@ input[type="checkbox"] {
 
 .swarm-canvas {
   position: relative;
-  flex: 1 1 auto;
-  min-height: 300px;
+  flex: 1 1 420px;
+  min-height: 420px;
+  max-height: 620px;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -2026,10 +2117,10 @@ input[type="checkbox"] {
 .swarm-canvas-inner {
   position: relative;
   min-width: 780px;
-  padding: 24px 28px 28px;
+  padding: 16px 24px 20px;
   display: grid;
   grid-template-columns: minmax(500px, 1fr) 256px;
-  gap: 36px;
+  gap: 32px;
   align-items: start;
 }
 
@@ -2044,7 +2135,7 @@ input[type="checkbox"] {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 42px;
+  gap: 26px;
   position: relative;
   z-index: 2;
 }
@@ -2054,7 +2145,7 @@ input[type="checkbox"] {
   flex-direction: column;
   align-items: center;
   gap: 14px;
-  padding-top: 96px;
+  padding-top: 64px;
   position: relative;
   z-index: 2;
 }
@@ -2098,9 +2189,9 @@ input[type="checkbox"] {
 }
 
 .swarm-inspector {
-  flex: 0 0 270px;
-  min-height: 230px;
-  max-height: 330px;
+  flex: 0 0 260px;
+  min-height: 220px;
+  max-height: 340px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2642,16 +2733,26 @@ input[type="checkbox"] {
 .job-card-agent-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   font-size: 10px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 2px 6px;
   border-radius: 6px;
   background: var(--surface-alt);
   color: var(--text-secondary);
   border: 1px solid var(--border);
   font-variant-numeric: tabular-nums;
   max-width: 100%;
+}
+
+.job-card-agent-name {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.job-card-agent-val {
+  flex-shrink: 0;
+  color: var(--text);
 }
 
 .token-telemetry-card {
