@@ -736,12 +736,19 @@ pub async fn execute_research_tool(
 /// LLMs (e.g., `[https://example.com](https://example.com)`, `[Label](https://...)`,
 /// `<https://...>`, `` `https://...` ``, trailing commas/periods/unmatched `)`).
 pub fn unwrap_url_input(raw: &str) -> String {
+    unwrap_url_input_depth(raw, 0)
+}
+
+fn unwrap_url_input_depth(raw: &str, depth: u8) -> String {
+    if depth >= 8 {
+        return raw.trim().to_string();
+    }
     let mut s = raw.trim().to_string();
     if s.is_empty() {
         return s;
     }
 
-    for _ in 0..5 {
+    for _ in 0..8 {
         let prev = s.clone();
         s = s.trim().to_string();
 
@@ -768,8 +775,8 @@ pub fn unwrap_url_input(raw: &str) -> String {
                 continue;
             }
         }
-        // Markdown link: `[label](https://example.com/path_(1) "title")`
-        if let Some(target) = extract_markdown_link_target(&s) {
+        // Markdown link: `[label](https://example.com/path_(1) "title")` (including nested links)
+        if let Some(target) = extract_markdown_link_target(&s, depth + 1) {
             s = target;
             continue;
         }
@@ -791,21 +798,9 @@ pub fn unwrap_url_input(raw: &str) -> String {
         }
 
         // Trim trailing prose punctuation & unmatched closing delimiters.
-        while let Some(last) = s.chars().last() {
-            let trim_char = match last {
-                '.' | ',' | ';' | ':' | '!' | '?' => true,
-                ')' => paren_balance(&s) < 0,
-                ']' => bracket_balance(&s) < 0,
-                '}' => brace_balance(&s) < 0,
-                '>' => angle_balance(&s) < 0,
-                '`' | '"' | '\'' => s.chars().filter(|&c| c == last).count() % 2 == 1,
-                _ => false,
-            };
-            if trim_char {
-                s.pop();
-            } else {
-                break;
-            }
+        let trimmed = trim_trailing_unmatched_delimiters(&s);
+        if trimmed.len() != s.len() {
+            s = trimmed.to_string();
         }
 
         if s == prev {
@@ -1249,6 +1244,30 @@ fn angle_balance(s: &str) -> isize {
     balance_delta(s, '<', '>')
 }
 
+/// Trims trailing prose punctuation and unmatched closing delimiters (`)`, `]`,
+/// `}`, `>`, `` ` ``, `"`, `'`). Shared by `unwrap_url_input_depth` and
+/// `policy::collect_wrapped_ssrf_candidates` to preserve fail-closed parity.
+pub(crate) fn trim_trailing_unmatched_delimiters(s: &str) -> &str {
+    let mut trimmed = s;
+    while let Some(last) = trimmed.chars().last() {
+        let trim_char = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '…' => true,
+            ')' => paren_balance(trimmed) < 0,
+            ']' => bracket_balance(trimmed) < 0,
+            '}' => brace_balance(trimmed) < 0,
+            '>' => angle_balance(trimmed) < 0,
+            '`' | '"' | '\'' => trimmed.chars().filter(|&c| c == last).count() % 2 == 1,
+            _ => false,
+        };
+        if trim_char {
+            trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
 fn parens_balanced(s: &str) -> bool {
     let mut depth = 0isize;
     for ch in s.chars() {
@@ -1264,43 +1283,99 @@ fn parens_balanced(s: &str) -> bool {
     depth == 0
 }
 
-fn extract_markdown_link_target(s: &str) -> Option<String> {
+/// Splits a Markdown link `[label](target)` with balanced nested brackets/parens
+/// and optional trailing prose punctuation, returning `(label, raw_target_inner)`.
+pub(crate) fn extract_markdown_link_parts(s: &str) -> Option<(&str, &str)> {
     if !s.starts_with('[') {
         return None;
     }
-    let sep = s.find("](")?;
-    let rest = &s[sep + 2..];
-    // Walk `rest` tracking balanced parentheses to find the matching `)`.
-    let mut depth = 1usize;
-    let mut close_idx = None;
-    for (idx, ch) in rest.char_indices() {
+    let mut bracket_depth = 0usize;
+    let mut close_bracket = None;
+    for (idx, ch) in s.char_indices() {
         match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close_idx = Some(idx);
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    close_bracket = Some(idx);
                     break;
                 }
             }
             _ => {}
         }
     }
-    let close_idx = close_idx?;
-    // Ensure nothing unexpected trails after the closing `)` besides punctuation.
-    let trailing = rest[close_idx + 1..].trim();
+    let close_bracket = close_bracket?;
+    let after_bracket = &s[close_bracket + 1..];
+    if !after_bracket.starts_with('(') {
+        return None;
+    }
+    let label = &s[1..close_bracket];
+    let rest = &after_bracket[1..];
+    // Walk `rest` tracking balanced parentheses to find the matching `)`.
+    let mut paren_depth = 1usize;
+    let mut close_paren = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    close_paren = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
+    // Ensure nothing unexpected trails after the closing `)` besides prose punctuation.
+    let trailing = rest[close_paren + 1..].trim();
     if !trailing
         .chars()
-        .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+        .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…'))
     {
         return None;
     }
-    let inner = rest[..close_idx].trim();
-    // Strip optional Markdown link title: `https://example.com "Title"`.
-    let target = inner.split_whitespace().next()?;
-    let target = target.trim_matches(|c| matches!(c, '<' | '>'));
-    if looks_like_http_url(target) {
-        Some(target.to_string())
+    Some((label, rest[..close_paren].trim()))
+}
+
+/// Strips a trailing quoted Markdown link title (e.g., ` "Title"` or ` 'Title'`)
+/// at bracket/paren/angle depth 0, while keeping unquoted extra tokens intact so
+/// SSRF validation fails closed on injected URLs.
+pub(crate) fn strip_markdown_link_title(inner: &str) -> &str {
+    let trimmed = inner.trim();
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut angle_depth = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            c if c.is_whitespace() && bracket_depth == 0 && paren_depth == 0 && angle_depth == 0 => {
+                let tail = trimmed[idx..].trim();
+                if (tail.starts_with('"') && tail.ends_with('"') && tail.len() >= 2)
+                    || (tail.starts_with('\'') && tail.ends_with('\'') && tail.len() >= 2)
+                {
+                    return trimmed[..idx].trim();
+                }
+                return trimmed;
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+fn extract_markdown_link_target(s: &str, depth: u8) -> Option<String> {
+    let (_label, inner) = extract_markdown_link_parts(s)?;
+    let candidate = strip_markdown_link_title(inner);
+    let target = unwrap_url_input_depth(candidate, depth);
+    if looks_like_http_url(&target) {
+        Some(target)
     } else {
         None
     }

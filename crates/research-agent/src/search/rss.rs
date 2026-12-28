@@ -165,7 +165,10 @@ impl SearchProvider for RssSearchProvider {
         });
         let outcomes = join_all(futures).await;
 
-        let mut combined = Vec::new();
+        let mut gnews_direct = Vec::new();
+        let mut bing_news_direct = Vec::new();
+        let mut bing_web_direct = Vec::new();
+        let mut opaque_redirects = Vec::new();
         let mut errors = Vec::new();
         let mut any_ok = false;
 
@@ -173,7 +176,17 @@ impl SearchProvider for RssSearchProvider {
             match result {
                 Ok(items) => {
                     any_ok = true;
-                    combined.extend(items);
+                    for item in items {
+                        if is_opaque_redirect_url(&item.canonical_url) {
+                            opaque_redirects.push(item);
+                        } else {
+                            match feed_name {
+                                "bing_news_rss" => bing_news_direct.push(item),
+                                "bing_web_rss" => bing_web_direct.push(item),
+                                _ => gnews_direct.push(item),
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     let msg = format!("{feed_name}: {err}");
@@ -182,6 +195,13 @@ impl SearchProvider for RssSearchProvider {
                 }
             }
         }
+
+        // Prioritize direct readable article URLs via round-robin interleaving across
+        // Bing News RSS, Bing Web RSS, and any direct Google News items before falling
+        // back to opaque Google News redirect tokens (`news.google.com/rss/articles/...`).
+        let mut combined =
+            interleave_feed_buckets(vec![gnews_direct, bing_news_direct, bing_web_direct]);
+        combined.extend(opaque_redirects);
 
         if combined.is_empty() {
             if !any_ok || !errors.is_empty() {
@@ -198,6 +218,38 @@ impl SearchProvider for RssSearchProvider {
         filtered.truncate(max_results);
         Ok(filtered)
     }
+}
+
+/// Returns `true` when `raw_url` is an opaque redirect wrapper such as a Google News RSS
+/// article token (`https://news.google.com/rss/articles/CBMi...`) rather than a direct
+/// readable publisher URL.
+pub(crate) fn is_opaque_redirect_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    (host == "news.google.com" || host.ends_with(".news.google.com"))
+        && (path.starts_with("/rss/articles/") || path.starts_with("/articles/"))
+}
+
+fn interleave_feed_buckets(buckets: Vec<Vec<SearchResultItem>>) -> Vec<SearchResultItem> {
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut iters: Vec<_> = buckets.into_iter().map(Vec::into_iter).collect();
+    let mut out = Vec::with_capacity(total);
+    loop {
+        let mut pushed = false;
+        for iter in &mut iters {
+            if let Some(item) = iter.next() {
+                out.push(item);
+                pushed = true;
+            }
+        }
+        if !pushed {
+            break;
+        }
+    }
+    out
 }
 
 fn encode_query(raw: &str) -> String {
@@ -231,13 +283,18 @@ pub fn parse_rss_or_atom_feed(xml: &str, max_items: usize) -> Vec<SearchResultIt
             .or_else(|| extract_first_tag_text(block, "dc:date"))
             .map(|s| decode_xml_entities(s.trim()));
 
+        let item_score = if is_opaque_redirect_url(&link) {
+            Some(0.45)
+        } else {
+            Some(0.65)
+        };
         if let Some(item) = build_search_item(
             link,
             title,
             snippet,
             None,
             published_at,
-            Some(0.65),
+            item_score,
             SearchProviderKind::RssSearch,
         ) {
             items.push(item);
@@ -270,13 +327,18 @@ pub fn parse_rss_or_atom_feed(xml: &str, max_items: usize) -> Vec<SearchResultIt
             .or_else(|| extract_first_tag_text(block, "updated"))
             .map(|s| decode_xml_entities(s.trim()));
 
+        let item_score = if is_opaque_redirect_url(&link) {
+            Some(0.45)
+        } else {
+            Some(0.65)
+        };
         if let Some(item) = build_search_item(
             link,
             title,
             snippet,
             None,
             published_at,
-            Some(0.65),
+            item_score,
             SearchProviderKind::RssSearch,
         ) {
             items.push(item);
@@ -624,5 +686,64 @@ mod tests {
         assert_eq!(items[0].snippet, "Cap nhat moi nhat.");
         assert_eq!(items[1].domain, "cafef.vn");
         assert!(items.iter().all(|i| i.provider == SearchProviderKind::RssSearch));
+    }
+
+    #[tokio::test]
+    async fn rss_interleaves_direct_bing_urls_ahead_of_google_news_opaque_redirects() {
+        let gnews_base = spawn_mock_server(|_req| {
+            let mut items = String::new();
+            for i in 0..8 {
+                items.push_str(&format!(
+                    "<item><title>GNews Opaque {i}</title><link>https://news.google.com/rss/articles/CBMiOpaqueToken{i}</link><description>Headline only {i}</description></item>"
+                ));
+            }
+            let xml = format!("<rss version=\"2.0\"><channel>{items}</channel></rss>");
+            (200, "application/xml; charset=utf-8", xml)
+        })
+        .await;
+
+        let bing_web_base = spawn_mock_server(|_req| {
+            let xml = r#"<rss version="2.0"><channel>
+                <item><title>Bing Web 0</title><link>https://reuters.com/markets/a</link><description>Direct web 0</description></item>
+                <item><title>Bing Web 1</title><link>https://bloomberg.com/news/b</link><description>Direct web 1</description></item>
+                <item><title>Bing Web 2</title><link>https://ft.com/content/c</link><description>Direct web 2</description></item>
+            </channel></rss>"#;
+            (200, "text/xml; charset=utf-8", xml.to_string())
+        })
+        .await;
+
+        let bing_news_base = spawn_mock_server(|_req| {
+            let xml = r#"<rss version="2.0"><channel>
+                <item><title>Bing News 0</title><link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fe.vnexpress.net%2Fnews-0.html</link><description>Direct news 0</description></item>
+                <item><title>Bing News 1</title><link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fnews.laodong.vn%2Fnews-1.ldo</link><description>Direct news 1</description></item>
+                <item><title>Bing News 2</title><link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2Fcafef.vn%2Fnews-2.chn</link><description>Direct news 2</description></item>
+            </channel></rss>"#;
+            (200, "text/xml; charset=utf-8", xml.to_string())
+        })
+        .await;
+
+        let provider = RssSearchProvider::default_fallback()
+            .expect("rss")
+            .with_feed_bases(gnews_base, bing_web_base, bing_news_base);
+
+        let items = provider
+            .search(&SearchQuery::new("gold market update").with_max_results(8))
+            .await
+            .expect("rss search");
+
+        assert_eq!(items.len(), 8);
+        // First 6 must be interleaved direct Bing News + Bing Web URLs.
+        assert_eq!(items[0].domain, "e.vnexpress.net");
+        assert_eq!(items[1].domain, "reuters.com");
+        assert_eq!(items[2].domain, "news.laodong.vn");
+        assert_eq!(items[3].domain, "bloomberg.com");
+        assert_eq!(items[4].domain, "cafef.vn");
+        assert_eq!(items[5].domain, "ft.com");
+        assert!(items[..6].iter().all(|i| !is_opaque_redirect_url(&i.canonical_url)));
+        assert!(items[..6].iter().all(|i| i.score == Some(0.65)));
+
+        // Remaining 2 slots may be filled by opaque Google News redirect URLs at lower score.
+        assert!(items[6..].iter().all(|i| is_opaque_redirect_url(&i.canonical_url)));
+        assert!(items[6..].iter().all(|i| i.score == Some(0.45)));
     }
 }

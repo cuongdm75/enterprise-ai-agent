@@ -467,31 +467,81 @@ impl SafeWebFetcher {
     ) -> Option<ExtractedDocument> {
         let api_key = self.effective_ollama_api_key()?;
         let endpoint = self.ollama_fetch_endpoint.as_str();
-        let req_timeout = Duration::from_secs(self.policy.timeout_secs.max(10));
+        let req_timeout = Duration::from_secs(self.policy.timeout_secs.max(20));
 
         let payload = serde_json::json!({
             "url": validated_url.as_str(),
         });
 
-        let response = tokio::time::timeout(
+        let started = std::time::Instant::now();
+        let first_attempt = tokio::time::timeout(
             req_timeout,
             self.api_client
                 .post(endpoint)
-                .bearer_auth(api_key)
+                .timeout(req_timeout)
+                .bearer_auth(&api_key)
                 .json(&payload)
                 .send(),
         )
-        .await
-        .ok()?
-        .map_err(|err| {
-            warn!(
-                error = %format_reqwest_error(endpoint, &err),
-                url = %validated_url,
-                "ollama_web_fetch fallback transport error"
-            );
-            err
-        })
-        .ok()?;
+        .await;
+
+        let response = match first_attempt {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err))
+                if (err.is_timeout()
+                    && started.elapsed() < req_timeout.saturating_sub(Duration::from_secs(1)))
+                    || crate::http::is_transient_connect_timeout_or_reset(&err) =>
+            {
+                warn!(
+                    error = %format_reqwest_error(endpoint, &err),
+                    url = %validated_url,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "ollama_web_fetch transient connect/timeout error; retrying once via IPv4"
+                );
+                let v4_opts = HttpClientOptions::for_api(req_timeout.as_secs())
+                    .with_connect_timeout(Duration::from_secs(8))
+                    .with_user_agent(effective_user_agent(&self.policy.user_agent))
+                    .with_proxy_url(self.proxy_url.clone())
+                    .with_force_ipv4(true);
+                let v4_client = crate::http::build_pooled_client(&v4_opts).ok()?;
+                tokio::time::timeout(
+                    req_timeout,
+                    v4_client
+                        .post(endpoint)
+                        .timeout(req_timeout)
+                        .bearer_auth(&api_key)
+                        .json(&payload)
+                        .send(),
+                )
+                .await
+                .ok()?
+                .map_err(|retry_err| {
+                    warn!(
+                        error = %format_reqwest_error(endpoint, &retry_err),
+                        url = %validated_url,
+                        "ollama_web_fetch IPv4 fallback transport error"
+                    );
+                    retry_err
+                })
+                .ok()?
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    error = %format_reqwest_error(endpoint, &err),
+                    url = %validated_url,
+                    "ollama_web_fetch fallback transport error"
+                );
+                return None;
+            }
+            Err(_) => {
+                warn!(
+                    url = %validated_url,
+                    timeout_secs = req_timeout.as_secs(),
+                    "ollama_web_fetch fallback timed out"
+                );
+                return None;
+            }
+        };
 
         let status = response.status();
         if !status.is_success() {

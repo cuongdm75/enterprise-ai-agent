@@ -1200,12 +1200,192 @@ fn check_external_path_warning(key: &str, raw_p: &str, ws_canon: &Path, out: &mu
     }
 }
 
-/// Validates a URL against SSRF rules using only `std::net` (zero extra deps).
+/// Validates a URL (including Markdown/angle/quote/backtick-wrapped URLs produced by LLMs)
+/// against SSRF rules using only `std::net` (zero extra deps).
+///
+/// Fail-closed: if the input wraps a Markdown link `[label](target)` (including nested links),
+/// every URL-like label, target, and title token is validated so an attacker cannot hide a
+/// private/loopback/disallowed URL inside a benign wrapper.
 ///
 /// Rejects non-`http`/`https` schemes, loopback, RFC1918 private networks, link-local and cloud
 /// metadata endpoints, CGNAT, IPv6 ULA/link-local, IPv4-mapped/compatible IPv6 wrappers, and
 /// integer/hex/octal obfuscated IPv4 literals.
 pub fn check_ssrf_url(raw_url: &str) -> std::result::Result<(), String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty URL is not allowed".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("URL contains invalid control chars: `{trimmed}`"));
+    }
+
+    let mut extracted = Vec::new();
+    collect_wrapped_ssrf_candidates(trimmed, &mut extracted, 0)?;
+    for candidate in &extracted {
+        check_ssrf_url_plain(candidate)?;
+    }
+
+    let unwrapped = crate::research_tools::unwrap_url_input(trimmed);
+    check_ssrf_url_plain(&unwrapped)
+}
+
+fn looks_like_any_url_token(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("//")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("file:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("gopher:")
+        || lower.starts_with("dict:")
+        || lower.starts_with("ldap:")
+        || lower.starts_with("ldaps:")
+        || lower.starts_with("jar:")
+        || lower.starts_with("view-source:")
+}
+
+fn trim_token_wrappers(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '"' | '\'' | '<' | '>' | '[' | ']' | '(' | ')' | ',' | ';' | '.' | '!' | '?' | '…'
+        )
+    })
+}
+
+fn scan_embedded_url_tokens(text: &str, out: &mut Vec<String>) {
+    for raw_tok in text.split_whitespace() {
+        let cleaned = trim_token_wrappers(raw_tok);
+        if !cleaned.is_empty() && looks_like_any_url_token(cleaned) {
+            out.push(cleaned.to_string());
+        }
+    }
+}
+
+fn collect_wrapped_ssrf_candidates(
+    raw: &str,
+    out: &mut Vec<String>,
+    depth: u8,
+) -> std::result::Result<(), String> {
+    if depth >= 8 {
+        return Err(format!(
+            "URL nesting depth limit exceeded while inspecting `{raw}`"
+        ));
+    }
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return Ok(());
+    }
+
+    // Mirror `research_tools::unwrap_url_input_depth` so wrapper peeling and
+    // unmatched trailing delimiter trimming stay in lockstep (fail-closed parity).
+    for _ in 0..8 {
+        let prev = s;
+        s = s.trim();
+
+        // Peel matching outer Markdown emphasis, quotes, or backticks.
+        if s.len() > 4 && s.starts_with("**") && s.ends_with("**") {
+            s = s[2..s.len() - 2].trim();
+            continue;
+        }
+        for delim in ['`', '"', '\''] {
+            if s.len() >= 2 && s.starts_with(delim) && s.ends_with(delim) {
+                s = s[1..s.len() - 1].trim();
+                break;
+            }
+        }
+        if s != prev {
+            continue;
+        }
+
+        // Angle-bracket autolink: `<https://example.com>`
+        if s.starts_with('<') && s.ends_with('>') && s.len() > 2 {
+            let inner = s[1..s.len() - 1].trim();
+            if looks_like_any_url_token(inner) || inner.starts_with('[') {
+                return collect_wrapped_ssrf_candidates(inner, out, depth + 1);
+            }
+        }
+
+        // Markdown link: `[label](target)` (including nested links).
+        // Validate BOTH label and target (and any URL-like tokens in the title slot).
+        if let Some((label, target_inner)) = crate::research_tools::extract_markdown_link_parts(s) {
+            let label_trimmed = label.trim();
+            if !label_trimmed.is_empty() {
+                if label_trimmed.starts_with('[')
+                    || label_trimmed.starts_with('<')
+                    || label_trimmed.starts_with('`')
+                    || label_trimmed.starts_with('"')
+                    || label_trimmed.starts_with('\'')
+                    || label_trimmed.starts_with("**")
+                {
+                    let before = out.len();
+                    collect_wrapped_ssrf_candidates(label_trimmed, out, depth + 1)?;
+                    if out.len() == before {
+                        scan_embedded_url_tokens(label_trimmed, out);
+                    }
+                } else if looks_like_any_url_token(label_trimmed) {
+                    out.push(label_trimmed.to_string());
+                } else {
+                    scan_embedded_url_tokens(label_trimmed, out);
+                }
+            }
+
+            let target_trimmed = target_inner.trim();
+            let primary_target = crate::research_tools::strip_markdown_link_title(target_trimmed);
+            if primary_target.len() < target_trimmed.len() {
+                let tail = target_trimmed[primary_target.len()..].trim();
+                scan_embedded_url_tokens(tail, out);
+            }
+            if primary_target.is_empty() {
+                return Err(format!("Markdown link has empty target: `{raw}`"));
+            }
+            if primary_target.starts_with('[')
+                || primary_target.starts_with('<')
+                || primary_target.starts_with('`')
+                || primary_target.starts_with('"')
+                || primary_target.starts_with('\'')
+                || primary_target.starts_with("**")
+            {
+                let before = out.len();
+                collect_wrapped_ssrf_candidates(primary_target, out, depth + 1)?;
+                if out.len() == before {
+                    out.push(primary_target.to_string());
+                }
+            } else {
+                out.push(primary_target.to_string());
+            }
+            return Ok(());
+        }
+
+        // Bare bracketed or parenthesized URL inside a wrapper (`depth > 0`).
+        if depth > 0
+            && ((s.starts_with('[') && s.ends_with(']'))
+                || (s.starts_with('(') && s.ends_with(')')))
+            && s.len() > 2
+        {
+            let inner = s[1..s.len() - 1].trim();
+            if looks_like_any_url_token(inner) || inner.starts_with('[') {
+                return collect_wrapped_ssrf_candidates(inner, out, depth + 1);
+            }
+        }
+
+        // Trim trailing prose punctuation & unmatched closing delimiters, then retry.
+        s = crate::research_tools::trim_trailing_unmatched_delimiters(s);
+        if s == prev {
+            break;
+        }
+    }
+
+    if depth > 0 && looks_like_any_url_token(s) {
+        out.push(s.to_string());
+    }
+
+    Ok(())
+}
+
+fn check_ssrf_url_plain(raw_url: &str) -> std::result::Result<(), String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err("empty URL is not allowed".to_string());
@@ -4683,5 +4863,125 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(dec_ec, PolicyDecision::RequireApproval { .. }));
+    }
+
+    #[test]
+    fn ssrf_guard_unwraps_markdown_urls_and_stays_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let engine = PolicyEngine::new(BTreeMap::new(), BTreeMap::new());
+
+        // Safe Markdown / angle / quote / backtick / emphasis / recursive nested links pass
+        let allowed_urls = [
+            "https://example.com",
+            "[https://example.com](https://example.com)",
+            "[Example Article](https://example.com/news \"Title\").",
+            "<https://example.com/feed.xml>,",
+            "`https://example.com/a`).",
+            "\"[https://example.com](https://example.com)\"",
+            "**[https://example.com](https://example.com)**",
+            "`[https://example.com](https://example.com)`",
+            "[[https://example.com](https://example.com)](https://example.com)",
+            "[[https://example.com](https://example.com)]([https://example.com](https://example.com))",
+            "[https://news.google.com/rss/articles/CBMi7g](https://news.google.com/rss/articles/CBMi7g)...",
+            "[https://news.google.com/rss/articles/CBMi7g](https://news.google.com/rss/articles/CBMi7g)…",
+            "[https://en.wikipedia.org/wiki/Rust_(programming_language)](https://en.wikipedia.org/wiki/Rust_(programming_language))",
+            "[https://example.com](<https://example.com/path>)",
+        ];
+        for url in allowed_urls {
+            assert!(
+                check_ssrf_url(url).is_ok(),
+                "expected SSRF guard to allow safe wrapped URL `{url}`, got: {:?}",
+                check_ssrf_url(url)
+            );
+        }
+
+        // Tainted PolicyEngine evaluate() allows Markdown-wrapped safe URLs for research__web_read_urls
+        let (dec, _) = engine
+            .evaluate(
+                "research__web_read_urls",
+                &json!({
+                    "urls": [
+                        "[https://example.com](https://example.com)",
+                        "[[https://news.google.com/rss/articles/CBMi7g](https://news.google.com/rss/articles/CBMi7g)](https://news.google.com/rss/articles/CBMi7g)..."
+                    ]
+                }),
+                &ws,
+                None,
+                true,
+            )
+            .expect("tainted research__web_read_urls with safe markdown URLs should pass SSRF guard");
+        assert!(matches!(dec, PolicyDecision::Allow));
+
+        // Fail-closed: label/target mismatches, non-http schemes, nested private IPs, title injection, trailing junk
+        let blocked_urls = [
+            "[https://example.com](http://127.0.0.1)",
+            "[http://127.0.0.1](https://example.com)",
+            "[https://example.com](file:///etc/passwd)",
+            "[file:///etc/passwd](https://example.com)",
+            "[https://example.com](javascript:alert(1))",
+            "[javascript:alert(1)](https://example.com)",
+            "[https://example.com](//127.0.0.1/admin)",
+            "[//127.0.0.1/admin](https://example.com)",
+            "[https://example.com](https://example.com \"http://127.0.0.1\")",
+            "[https://example.com](https://example.com http://127.0.0.1)",
+            "[Read http://169.254.169.254/latest/meta-data](https://example.com)",
+            "[[https://example.com](http://127.0.0.1)](https://example.com)",
+            "[[http://127.0.0.1](https://example.com)](https://example.com)",
+            "[[https://example.com](https://example.com)]([https://example.com](http://127.0.0.1))",
+            "[https://example.com](<http://169.254.169.254/latest/meta-data>)",
+            "[https://example.com](https://example.com@127.0.0.1)",
+            "[https://example.com](https://example.com) [http://127.0.0.1](http://127.0.0.1)",
+            "[https://example.com](https://example.com)/evil",
+            "https://example.com/foo bar",
+            "[https://example.com](https://example.com",
+            // Unmatched trailing delimiters must not bypass label/title SSRF checks
+            "[http://127.0.0.1](https://example.com))",
+            "[file:///etc/passwd](https://example.com)]",
+            "[https://example.com](https://example.com \"http://127.0.0.1\"))",
+            "[http://127.0.0.1](https://example.com)>",
+            "[http://127.0.0.1](https://example.com)\"",
+            "[http://127.0.0.1](https://example.com)`",
+            "[http://127.0.0.1](https://example.com)}",
+            "[https://example.com](https://example.com \"http://127.0.0.1\")\"",
+            "`[http://127.0.0.1](https://example.com)`)",
+            "\"[http://127.0.0.1](https://example.com)\"])",
+            "[[http://127.0.0.1](https://example.com))](https://example.com)",
+        ];
+        for url in blocked_urls {
+            assert!(
+                check_ssrf_url(url).is_err(),
+                "expected SSRF guard to BLOCK `{url}`"
+            );
+        }
+
+        // Tainted PolicyEngine evaluate() still blocks hidden loopback/file scheme in Markdown links
+        for bad in [
+            "[https://example.com](http://127.0.0.1)",
+            "[http://127.0.0.1](https://example.com)",
+            "[https://example.com](file:///etc/passwd)",
+        ] {
+            let err = engine
+                .evaluate(
+                    "research__web_read_urls",
+                    &json!({ "urls": [bad] }),
+                    &ws,
+                    None,
+                    true,
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("SSRF guard blocked"),
+                "expected SSRF block error for `{bad}`, got: {err}"
+            );
+        }
+
+        // Deeply nested recursion hits depth limit and fails closed
+        let mut deeply_nested = "https://example.com".to_string();
+        for _ in 0..10 {
+            deeply_nested = format!("[{deeply_nested}]({deeply_nested})");
+        }
+        assert!(check_ssrf_url(&deeply_nested).is_err());
     }
 }

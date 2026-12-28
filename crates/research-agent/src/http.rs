@@ -70,7 +70,7 @@ impl HttpClientOptions {
         let timeout = Duration::from_secs(timeout_secs.max(1));
         Self {
             timeout,
-            connect_timeout: timeout.min(Duration::from_secs(10)),
+            connect_timeout: timeout.min(Duration::from_secs(8)),
             include_html_accept: false,
             ..Self::default()
         }
@@ -112,6 +112,11 @@ impl HttpClientOptions {
     pub fn with_redirects(mut self, follow: bool, max_redirects: usize) -> Self {
         self.follow_redirects = follow;
         self.max_redirects = max_redirects;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout.max(Duration::from_secs(1));
         self
     }
 
@@ -166,6 +171,9 @@ pub fn build_client_builder(opts: &HttpClientOptions) -> Result<reqwest::ClientB
         .pool_idle_timeout(opts.pool_idle_timeout)
         .pool_max_idle_per_host(opts.pool_max_idle_per_host)
         .tcp_keepalive(opts.tcp_keepalive)
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_while_idle(true)
         .redirect(redirect_policy)
         .user_agent(ua)
         .default_headers(headers)
@@ -241,6 +249,21 @@ pub fn is_connect_or_reset_error(err: &reqwest::Error) -> bool {
         || lower.contains("handshake")
         || lower.contains("os error 10054")
         || lower.contains("os error 10053")
+}
+
+/// Returns `true` when `err` is a transient connect, reset, or connect-timeout error
+/// where retrying once over an IPv4-only client may succeed.
+pub fn is_transient_connect_timeout_or_reset(err: &reqwest::Error) -> bool {
+    if is_connect_or_reset_error(err) {
+        return true;
+    }
+    if err.is_timeout() {
+        let lower = format_error_chain(err).to_ascii_lowercase();
+        return lower.contains("connect")
+            || lower.contains("dns")
+            || lower.contains("handshake");
+    }
+    false
 }
 
 /// Returns `true` if standard proxy environment variables (`HTTPS_PROXY`, `HTTP_PROXY`,
@@ -563,5 +586,20 @@ mod tests {
 
         let sorted = sort_addrs_ipv4_first(vec![v6_a, v4_a, v6_b, v4_b]);
         assert_eq!(sorted, vec![v4_a, v4_b, v6_a, v6_b]);
+    }
+
+    #[test]
+    fn api_options_cap_connect_timeout_at_8s_and_allow_override() {
+        let api = HttpClientOptions::for_api(20);
+        assert_eq!(api.timeout, Duration::from_secs(20));
+        assert_eq!(api.connect_timeout, Duration::from_secs(8));
+        assert!(!api.force_ipv4);
+
+        let v4 = HttpClientOptions::for_api(25)
+            .with_connect_timeout(Duration::from_secs(6))
+            .with_force_ipv4(true);
+        assert_eq!(v4.timeout, Duration::from_secs(25));
+        assert_eq!(v4.connect_timeout, Duration::from_secs(6));
+        assert!(v4.force_ipv4);
     }
 }

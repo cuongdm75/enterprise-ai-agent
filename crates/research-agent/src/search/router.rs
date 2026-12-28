@@ -21,6 +21,7 @@ use crate::url_utils::{
 };
 
 const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(90);
+const CONSECUTIVE_TIMEOUT_TRIP_THRESHOLD: u32 = 2;
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_CACHE_CAPACITY: usize = 128;
 const RRF_K: f64 = 60.0;
@@ -248,7 +249,7 @@ impl SearchRouterBuilder {
         Ok(SearchRouter {
             routes,
             semaphores,
-            cooldowns: Mutex::new(HashMap::new()),
+            breaker_states: Mutex::new(HashMap::new()),
             circuit_breaker_cooldown: self.circuit_breaker_cooldown,
             cache: Mutex::new(QueryCache::new(self.cache_ttl, self.cache_capacity)),
             domain_filter: self.domain_filter,
@@ -281,6 +282,12 @@ fn should_trip_circuit_breaker(err: &ResearchError) -> bool {
             | ResearchErrorCategory::Challenge
             | ResearchErrorCategory::Tls
     )
+}
+
+#[derive(Default)]
+struct ProviderBreakerState {
+    cooldown_until: Option<Instant>,
+    consecutive_timeouts: u32,
 }
 
 #[derive(Clone)]
@@ -372,7 +379,7 @@ fn cache_key_for_query(query: &SearchQuery) -> String {
 pub struct SearchRouter {
     routes: Vec<Arc<dyn SearchProvider>>,
     semaphores: HashMap<String, Arc<Semaphore>>,
-    cooldowns: Mutex<HashMap<String, Instant>>,
+    breaker_states: Mutex<HashMap<String, ProviderBreakerState>>,
     circuit_breaker_cooldown: Duration,
     cache: Mutex<QueryCache>,
     domain_filter: DomainFilter,
@@ -394,16 +401,19 @@ impl SearchRouter {
 
     /// Returns `true` if `provider_id` is currently inside its circuit-breaker cooldown window.
     pub fn is_provider_cooling_down(&self, provider_id: &str) -> bool {
-        let Ok(mut guard) = self.cooldowns.lock() else {
+        let Ok(mut guard) = self.breaker_states.lock() else {
             return false;
         };
-        let Some(&until) = guard.get(provider_id) else {
+        let Some(state) = guard.get_mut(provider_id) else {
+            return false;
+        };
+        let Some(until) = state.cooldown_until else {
             return false;
         };
         if Instant::now() < until {
             true
         } else {
-            guard.remove(provider_id);
+            state.cooldown_until = None;
             false
         }
     }
@@ -412,16 +422,35 @@ impl SearchRouter {
         if self.circuit_breaker_cooldown.is_zero() {
             return;
         }
-        if let Ok(mut guard) = self.cooldowns.lock() {
-            guard.insert(
-                provider_id.to_string(),
-                Instant::now() + self.circuit_breaker_cooldown,
-            );
+        if let Ok(mut guard) = self.breaker_states.lock() {
+            let state = guard.entry(provider_id.to_string()).or_default();
+            state.cooldown_until = Some(Instant::now() + self.circuit_breaker_cooldown);
+            state.consecutive_timeouts = 0;
+        }
+    }
+
+    fn record_failure(&self, provider_id: &str, err: &ResearchError) {
+        if self.circuit_breaker_cooldown.is_zero() {
+            return;
+        }
+        if should_trip_circuit_breaker(err) {
+            self.trip_cooldown(provider_id);
+            return;
+        }
+        if err.category() == ResearchErrorCategory::Timeout {
+            if let Ok(mut guard) = self.breaker_states.lock() {
+                let state = guard.entry(provider_id.to_string()).or_default();
+                state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
+                if state.consecutive_timeouts >= CONSECUTIVE_TIMEOUT_TRIP_THRESHOLD {
+                    state.cooldown_until = Some(Instant::now() + self.circuit_breaker_cooldown);
+                    state.consecutive_timeouts = 0;
+                }
+            }
         }
     }
 
     fn clear_cooldown(&self, provider_id: &str) {
-        if let Ok(mut guard) = self.cooldowns.lock() {
+        if let Ok(mut guard) = self.breaker_states.lock() {
             guard.remove(provider_id);
         }
     }
@@ -582,6 +611,21 @@ impl SearchRouter {
                 None => None,
             };
 
+            // Re-check circuit breaker after acquiring the semaphore permit so queued
+            // queries fail fast instead of stalling in timeout waves.
+            if self.is_provider_cooling_down(pid) {
+                drop(permit);
+                let msg = format!(
+                    "provider '{}' ({}) skipped (circuit breaker cooldown)",
+                    pid,
+                    provider.kind()
+                );
+                debug!("{msg}");
+                warnings.push(msg.clone());
+                errors.push(msg);
+                continue;
+            }
+
             let result = provider.search(query).await;
             drop(permit);
 
@@ -611,9 +655,7 @@ impl SearchRouter {
                     };
                 }
                 Err(err) => {
-                    if should_trip_circuit_breaker(&err) {
-                        self.trip_cooldown(pid);
-                    }
+                    self.record_failure(pid, &err);
                     let msg = format!(
                         "provider '{}' ({}) failed: {}",
                         pid,
@@ -1491,5 +1533,125 @@ mod tests {
             .build()
             .expect("build opt-in fallbacks");
         assert_eq!(router.route_order(), vec!["rss-search", "wikipedia"]);
+    }
+
+    #[tokio::test]
+    async fn router_consecutive_timeouts_trip_breaker_and_fast_skip_queued_queries() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let p_calls = Arc::clone(&primary_calls);
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let f_calls = Arc::clone(&fallback_calls);
+
+        struct TimeoutProvider {
+            id: &'static str,
+            kind: SearchProviderKind,
+            calls: Arc<AtomicUsize>,
+            delay: Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl SearchProvider for TimeoutProvider {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn kind(&self) -> SearchProviderKind {
+                self.kind
+            }
+            async fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchResultItem>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                Err(ResearchError::Timeout {
+                    url: "https://ollama.com/api/web_search".to_string(),
+                })
+            }
+        }
+
+        struct HealthyFallback {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SearchProvider for HealthyFallback {
+            fn id(&self) -> &str {
+                "fallback-rss"
+            }
+            fn kind(&self) -> SearchProviderKind {
+                SearchProviderKind::RssSearch
+            }
+            async fn search(&self, query: &SearchQuery) -> Result<Vec<SearchResultItem>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SearchResultItem {
+                    url: format!("https://example.org/{}", query.query.replace(' ', "-")),
+                    canonical_url: format!("https://example.org/{}", query.query.replace(' ', "-")),
+                    title: format!("Fallback {}", query.query),
+                    snippet: "Healthy fallback result.".to_string(),
+                    content: None,
+                    domain: "example.org".to_string(),
+                    published_at: None,
+                    score: Some(0.8),
+                    provider: SearchProviderKind::RssSearch,
+                }])
+            }
+        }
+
+        let router = SearchRouter::builder()
+            .add_backend(Arc::new(TimeoutProvider {
+                id: "primary-ollama",
+                kind: SearchProviderKind::OllamaWebSearch,
+                calls: p_calls,
+                delay: Duration::from_millis(80),
+            }))
+            .add_backend(Arc::new(HealthyFallback { calls: f_calls }))
+            .with_circuit_breaker_cooldown(Duration::from_secs(60))
+            .with_cache_ttl(Duration::ZERO)
+            .build()
+            .expect("router");
+
+        // Single query timeout should NOT trip cooldown yet (threshold = 2).
+        let r1 = router
+            .search_single(&SearchQuery::new("q single"))
+            .await
+            .expect("r1");
+        assert!(r1.telemetry.fallback_used);
+        assert!(!router.is_provider_cooling_down("primary-ollama"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+        // Non-timeout failure must NOT reset consecutive_timeouts counter.
+        router.record_failure(
+            "primary-ollama",
+            &ResearchError::ProviderFailed {
+                provider: "primary-ollama".to_string(),
+                message: "HTTP 500: transient error".to_string(),
+            },
+        );
+        assert!(!router.is_provider_cooling_down("primary-ollama"));
+
+        // Fire 8 concurrent queries (concurrency limit = 3). The first in-flight timeout
+        // hits threshold 2 and trips the breaker; queued queries must re-check cooldown
+        // after acquiring a semaphore permit and skip immediately instead of forming waves.
+        let started = Instant::now();
+        let queries: Vec<SearchQuery> = (0..8)
+            .map(|i| SearchQuery::new(format!("q wave {i}")))
+            .collect();
+        let resp = router
+            .search_many(&queries, 8)
+            .await
+            .expect("wave falls back cleanly");
+        let elapsed = started.elapsed();
+
+        assert!(resp.telemetry.fallback_used);
+        assert!(router.is_provider_cooling_down("primary-ollama"));
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 9);
+        // Wave 1 runs at most 3 calls in parallel; queued 5 queries fast-skip!
+        assert!(
+            primary_calls.load(Ordering::SeqCst) <= 4,
+            "expected queued queries to fast-skip after breaker trip, got {} primary calls",
+            primary_calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(220),
+            "expected single wave (~80ms) without staircase, got {elapsed:?}"
+        );
+        assert!(resp.warnings.iter().any(|w| w.contains("cooldown")));
     }
 }

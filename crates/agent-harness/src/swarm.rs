@@ -558,6 +558,11 @@ impl SwarmOrchestrator {
         match run_result {
             Ok(detail) => Ok(detail),
             Err(err) => {
+                if let Ok(run) = self.storage.get_swarm_run(swarm_id)
+                    && is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id)
+                {
+                    return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
+                }
                 let err_msg = crate::format_actionable_error(&err.to_string());
                 if let Ok(mut run) = self.storage.get_swarm_run(swarm_id)
                     && run.status != SwarmStatus::Cancelled
@@ -614,8 +619,8 @@ impl SwarmOrchestrator {
         auto_apply_skill_improvements: bool,
     ) -> Result<SwarmDetailDto> {
         let mut run = self.storage.get_swarm_run(swarm_id)?;
-        if run.status == SwarmStatus::Cancelled {
-            return Ok(self.storage.get_swarm_detail(swarm_id)?);
+        if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
+            return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
         }
         let mut job = self.storage.get_job(&run.job_id)?;
 
@@ -711,16 +716,24 @@ impl SwarmOrchestrator {
         self.event_sink
             .on_update(&run.id, &run.job_id, run.status.as_str());
 
-        let (plan, _plan_in, _plan_out) = self
-            .build_plan(
+        let (plan, _plan_in, _plan_out) = match await_unless_cancelled(
+            &self.storage,
+            swarm_id,
+            &run.job_id,
+            self.build_plan(
                 &run,
                 &job,
                 &all_skills,
                 &candidate_skills,
                 &kb_block,
                 &enabled_servers,
-            )
-            .await?;
+            ),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(()) => return self.finalize_swarm_cancelled(swarm_id, &run.job_id),
+        };
 
         // Resolve selected skills: honor explicit user skill_hints first, then plan + tasks,
         // falling back to candidate_skills if nothing matched.
@@ -920,12 +933,8 @@ impl SwarmOrchestrator {
             .map(|t| (t.agent_key.clone(), t))
             .collect();
 
-        let live_pre = self.storage.get_swarm_run(swarm_id)?;
-        if live_pre.status == SwarmStatus::Cancelled {
-            let remaining_keys: HashSet<String> =
-                workers_initial.iter().map(|w| w.agent_key.clone()).collect();
-            self.mark_remaining_workers_skipped(swarm_id, &remaining_keys)?;
-            return Ok(self.storage.get_swarm_detail(swarm_id)?);
+        if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
+            return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
         }
 
         let dag_pool =
@@ -981,11 +990,7 @@ impl SwarmOrchestrator {
                 let err_slot = Arc::clone(&err_for_dag);
                 let workers_map = Arc::clone(&workers_map_for_dag);
                 async move {
-                    if ctx
-                        .storage
-                        .get_swarm_run(&ctx.swarm_id)
-                        .is_ok_and(|r| r.status == SwarmStatus::Cancelled)
-                    {
+                    if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
                         let _ = cancel_tx.send(true);
                         return Err("Swarm cancelled".to_string());
                     }
@@ -1026,7 +1031,13 @@ impl SwarmOrchestrator {
                     )
                     .await;
                     match res {
-                        Ok(None) => Ok(()),
+                        Ok(None) => {
+                            if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+                                let _ = cancel_tx.send(true);
+                                return Err("Swarm cancelled".to_string());
+                            }
+                            Ok(())
+                        }
                         Ok(Some(provider_err)) => {
                             let _ = cancel_tx.send(true);
                             if let Ok(mut g) = err_slot.lock()
@@ -1039,7 +1050,9 @@ impl SwarmOrchestrator {
                             Err(provider_err)
                         }
                         Err(err) => {
-                            if crate::is_provider_unavailable_error(&err) {
+                            if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id)
+                                || crate::is_provider_unavailable_error(&err)
+                            {
                                 let _ = cancel_tx.send(true);
                             }
                             let msg = err.to_string();
@@ -1085,6 +1098,10 @@ impl SwarmOrchestrator {
             }
         }
 
+        if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
+            return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
+        }
+
         if let Ok(mut g) = first_err_slot.lock()
             && let Some(err) = g.take()
         {
@@ -1096,9 +1113,8 @@ impl SwarmOrchestrator {
         // ---------------------------------------------------------------------
         let mut final_approved;
         loop {
-            let live = self.storage.get_swarm_run(swarm_id)?;
-            if live.status == SwarmStatus::Cancelled {
-                return Ok(self.storage.get_swarm_detail(swarm_id)?);
+            if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
+                return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
             }
 
             // 4a. Orchestrator Review
@@ -1154,16 +1170,24 @@ impl SwarmOrchestrator {
             self.event_sink
                 .on_update(&run.id, &run.job_id, run.status.as_str());
 
-            let (outcome, _eval_in, _eval_out) = self
-                .evaluate_swarm(
+            let (outcome, _eval_in, _eval_out) = match await_unless_cancelled(
+                &self.storage,
+                swarm_id,
+                &run.job_id,
+                self.evaluate_swarm(
                     &run,
                     &job.workspace,
                     job.input_path.as_deref(),
                     &plan,
                     &selected_skill_docs,
                     &workers_now,
-                )
-                .await?;
+                ),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(()) => return self.finalize_swarm_cancelled(swarm_id, &run.job_id),
+            };
 
             self.sync_run_tokens(&mut run)?;
             final_approved = outcome.approved && outcome.status != EvaluationStatus::ParseFailed;
@@ -1248,10 +1272,9 @@ impl SwarmOrchestrator {
                     .collect();
 
                 for wave in rework_waves {
-                    let live = self.storage.get_swarm_run(swarm_id)?;
-                    if live.status == SwarmStatus::Cancelled {
+                    if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
                         self.mark_remaining_workers_skipped(swarm_id, &remaining_rework)?;
-                        return Ok(self.storage.get_swarm_detail(swarm_id)?);
+                        return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
                     }
 
                     let current_agents = self.storage.list_swarm_agents(swarm_id)?;
@@ -1358,6 +1381,19 @@ impl SwarmOrchestrator {
                                 let mut first_err: Option<HarnessError> = None;
                                 let mut outage_reason: Option<String> = None;
                                 for (mut worker, upstream_outputs, feedback) in web_rework_queue {
+                                    if is_swarm_or_job_cancelled(
+                                        &ctx.storage,
+                                        &ctx.swarm_id,
+                                        &ctx.job_id,
+                                    ) {
+                                        worker.status = SwarmAgentStatus::Skipped;
+                                        if worker.error.is_none() {
+                                            worker.error = Some("Cancelled".to_string());
+                                        }
+                                        worker.finished_at = Some(Utc::now());
+                                        let _ = ctx.storage.upsert_swarm_agent(&worker);
+                                        continue;
+                                    }
                                     if let Some(ref reason) = outage_reason {
                                         worker.status = SwarmAgentStatus::Skipped;
                                         worker.error = Some(format!(
@@ -1459,9 +1495,8 @@ impl SwarmOrchestrator {
         // ---------------------------------------------------------------------
         // Step 5: Skill-Improver Agent Generates Proposals
         // ---------------------------------------------------------------------
-        let live = self.storage.get_swarm_run(swarm_id)?;
-        if live.status == SwarmStatus::Cancelled {
-            return Ok(self.storage.get_swarm_detail(swarm_id)?);
+        if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
+            return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
         }
 
         let skip_skill_improver = !auto_apply_skill_improvements
@@ -1493,15 +1528,23 @@ impl SwarmOrchestrator {
                 .on_update(&run.id, &run.job_id, run.status.as_str());
 
             let messages_so_far = self.storage.list_swarm_messages(swarm_id)?;
-            let (proposals, _imp_in, _imp_out) = self
-                .generate_skill_proposals(
+            let (proposals, _imp_in, _imp_out) = match await_unless_cancelled(
+                &self.storage,
+                swarm_id,
+                &run.job_id,
+                self.generate_skill_proposals(
                     &run,
                     &selected_skill_docs,
                     &messages_so_far,
                     auto_apply_skill_improvements,
                     &skill_store,
-                )
-                .await?;
+                ),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(()) => return self.finalize_swarm_cancelled(swarm_id, &run.job_id),
+            };
 
             let summary = if proposals.is_empty() {
                 "Không có đề xuất cải tiến skill mới.".to_string()
@@ -1527,6 +1570,9 @@ impl SwarmOrchestrator {
         // ---------------------------------------------------------------------
         // Step 6: Final Synthesis & Complete
         // ---------------------------------------------------------------------
+        if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
+            return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
+        }
         let final_workers: Vec<SwarmAgentNode> = self
             .storage
             .list_swarm_agents(swarm_id)?
@@ -1682,50 +1728,71 @@ impl SwarmOrchestrator {
         Ok(self.storage.get_swarm_detail(swarm_id)?)
     }
 
-    pub fn cancel_swarm(&self, swarm_id: &str) -> Result<SwarmRun> {
+    fn finalize_swarm_cancelled(&self, swarm_id: &str, job_id: &str) -> Result<SwarmDetailDto> {
         let mut run = self.storage.get_swarm_run(swarm_id)?;
+        let already_cancelled = run.status == SwarmStatus::Cancelled;
         if !matches!(
             run.status,
             SwarmStatus::Completed | SwarmStatus::Failed | SwarmStatus::Cancelled
         ) {
             run.status = SwarmStatus::Cancelled;
             self.storage.update_swarm_run(&run)?;
+        }
 
-            let agents = self.storage.list_swarm_agents(swarm_id)?;
-            for mut agent in agents {
-                if matches!(
-                    agent.status,
-                    SwarmAgentStatus::Queued
-                        | SwarmAgentStatus::Thinking
-                        | SwarmAgentStatus::Running
-                        | SwarmAgentStatus::Reviewing
-                        | SwarmAgentStatus::Reworking
-                ) {
-                    agent.status = SwarmAgentStatus::Skipped;
-                    agent.finished_at = Some(Utc::now());
-                    self.storage.upsert_swarm_agent(&agent)?;
+        let now = Utc::now();
+        let agents = self.storage.list_swarm_agents(swarm_id)?;
+        for mut agent in agents {
+            if matches!(
+                agent.status,
+                SwarmAgentStatus::Queued
+                    | SwarmAgentStatus::Thinking
+                    | SwarmAgentStatus::Running
+                    | SwarmAgentStatus::Reviewing
+                    | SwarmAgentStatus::Reworking
+            ) {
+                agent.status = SwarmAgentStatus::Skipped;
+                if agent.error.is_none() {
+                    agent.error = Some("Cancelled".to_string());
                 }
+                if agent.finished_at.is_none() {
+                    agent.finished_at = Some(now);
+                }
+                self.storage.upsert_swarm_agent(&agent)?;
             }
+        }
 
-            if let Ok(mut job) = self.storage.get_job(&run.job_id)
-                && !matches!(
-                    job.status,
-                    JobStatus::Completed | JobStatus::RolledBack | JobStatus::Cancelled
-                )
-            {
-                job.status = JobStatus::Cancelled;
-                self.storage.update_job(&job)?;
-            }
+        if let Ok(mut job) = self.storage.get_job(job_id)
+            && !matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::RolledBack | JobStatus::Cancelled
+            )
+        {
+            job.status = JobStatus::Cancelled;
+            self.storage.update_job(&job)?;
+        }
 
-            append_trace(
+        if !already_cancelled {
+            let _ = append_trace(
                 &self.paths.traces_dir,
-                &run.job_id,
+                job_id,
                 "swarm_cancelled",
                 json!({ "swarm_id": run.id }),
-            )?;
+            );
+        }
 
-            self.event_sink
-                .on_update(&run.id, &run.job_id, run.status.as_str());
+        self.event_sink
+            .on_update(&run.id, &run.job_id, SwarmStatus::Cancelled.as_str());
+
+        Ok(self.storage.get_swarm_detail(swarm_id)?)
+    }
+
+    pub fn cancel_swarm(&self, swarm_id: &str) -> Result<SwarmRun> {
+        let run = self.storage.get_swarm_run(swarm_id)?;
+        if !matches!(
+            run.status,
+            SwarmStatus::Completed | SwarmStatus::Failed | SwarmStatus::Cancelled
+        ) {
+            let _ = self.finalize_swarm_cancelled(swarm_id, &run.job_id)?;
         }
 
         Ok(self.storage.get_swarm_run(swarm_id)?)
@@ -2586,18 +2653,63 @@ async fn run_worker_task(
 /// Executes a single swarm worker and returns `Ok(Some(err_msg))` if it failed specifically
 /// because the LLM provider/gateway became unavailable (allowing serialized web queues to
 /// fail fast and skip remaining queued workers instead of chaining 90s timeouts).
+const SWARM_CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn is_swarm_or_job_cancelled(storage: &Storage, swarm_id: &str, job_id: &str) -> bool {
+    storage
+        .get_swarm_run(swarm_id)
+        .is_ok_and(|r| r.status == SwarmStatus::Cancelled)
+        || storage
+            .get_job(job_id)
+            .is_ok_and(|j| j.status == JobStatus::Cancelled)
+}
+
+fn swarm_cancelled_error(stage: &str) -> HarnessError {
+    HarnessError::Io(std::io::Error::other(format!(
+        "Swarm cancelled during {stage}"
+    )))
+}
+
+async fn await_unless_cancelled<F, T>(
+    storage: &Storage,
+    swarm_id: &str,
+    job_id: &str,
+    fut: F,
+) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    if is_swarm_or_job_cancelled(storage, swarm_id, job_id) {
+        return Err(());
+    }
+    tokio::pin!(fut);
+    let mut ticker = tokio::time::interval(SWARM_CANCEL_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate tick so `fut` is polled first before re-checking SQLite.
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            res = &mut fut => return Ok(res),
+            _ = ticker.tick() => {
+                if is_swarm_or_job_cancelled(storage, swarm_id, job_id) {
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
 async fn run_worker_task_checked(
     ctx: Arc<WorkerExecContext>,
     mut worker: SwarmAgentNode,
     upstream_outputs: Vec<(String, String, Vec<String>)>,
     rework_feedback: Option<String>,
 ) -> Result<Option<String>> {
-    if ctx
-        .storage
-        .get_swarm_run(&ctx.swarm_id)
-        .is_ok_and(|r| r.status == SwarmStatus::Cancelled)
-    {
+    if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
         worker.status = SwarmAgentStatus::Skipped;
+        if worker.error.is_none() {
+            worker.error = Some("Cancelled".to_string());
+        }
         worker.finished_at = Some(Utc::now());
         ctx.storage.upsert_swarm_agent(&worker)?;
         return Ok(None);
@@ -2653,13 +2765,12 @@ async fn run_worker_task_checked(
     )
     .await;
 
-    if ctx
-        .storage
-        .get_swarm_run(&ctx.swarm_id)
-        .is_ok_and(|r| r.status == SwarmStatus::Cancelled)
-    {
+    if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
         refresh_worker_tokens_from_db(&ctx, &mut worker)?;
         worker.status = SwarmAgentStatus::Skipped;
+        if worker.error.is_none() {
+            worker.error = Some("Cancelled".to_string());
+        }
         worker.finished_at = Some(Utc::now());
         ctx.storage.upsert_swarm_agent(&worker)?;
         return Ok(None);
@@ -3079,6 +3190,7 @@ async fn execute_worker_body(
     let mut deliverable_nudge_sent = false;
     let mut worker_qa_retries: usize = 0;
     let mut save_early_nudge_sent = false;
+    let mut file_write_counts: HashMap<String, usize> = HashMap::new();
     let mut craft_tracker = crate::craft_session::CraftSessionTracker::new();
     let worker_promised_files =
         crate::deliverable_gate::extract_swarm_step_promised_office_deliverables(
@@ -3092,14 +3204,8 @@ async fn execute_worker_body(
         .collect();
 
     for turn in 0..max_turns {
-        if ctx
-            .storage
-            .get_swarm_run(&ctx.swarm_id)
-            .is_ok_and(|r| r.status == SwarmStatus::Cancelled)
-        {
-            return Err(HarnessError::Io(std::io::Error::other(
-                "Swarm cancelled during worker execution",
-            )));
+        if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+            return Err(swarm_cancelled_error("worker turn start"));
         }
 
         if !save_early_nudge_sent
@@ -3274,7 +3380,11 @@ async fn execute_worker_body(
             }
         }
 
-        if craft_tracker.has_dirty_handles() {
+        if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+        return Err(swarm_cancelled_error("before worker finalization"));
+    }
+
+    if craft_tracker.has_dirty_handles() {
             let est_before = context::estimate_messages_tokens(&messages)
                 + context::estimate_tools_tokens(&tools);
             let compact_budget = ((ctx.app_config.harness.context_window_tokens.max(1) as f64)
@@ -3308,22 +3418,35 @@ async fn execute_worker_body(
         const MAX_WORKER_OVERFLOW_RETRIES: u8 = 2;
         let mut overflow_attempt: u8 = 0;
         let (resp, vision_warning, finish_reason) = loop {
-            match crate::chat_with_image_fallback_with_meta(
-                worker_llm.as_ref(),
-                effective_vision_llm.as_deref(),
-                &mut messages,
-                &tools,
-                Path::new(&ctx.workspace),
+            let chat_res = match await_unless_cancelled(
+                &ctx.storage,
+                &ctx.swarm_id,
+                &ctx.job_id,
+                crate::chat_with_image_fallback_with_meta(
+                    worker_llm.as_ref(),
+                    effective_vision_llm.as_deref(),
+                    &mut messages,
+                    &tools,
+                    Path::new(&ctx.workspace),
+                ),
             )
             .await
             {
+                Ok(res) => res,
+                Err(()) => return Err(swarm_cancelled_error("worker LLM call")),
+            };
+            match chat_res {
                 Ok(ok) => break ok,
                 Err(err)
                     if agent_llm::is_context_length_error(&err)
                         && overflow_attempt < MAX_WORKER_OVERFLOW_RETRIES =>
                 {
                     overflow_attempt += 1;
-                    if craft_tracker.has_dirty_handles() {
+                    if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+        return Err(swarm_cancelled_error("before worker finalization"));
+    }
+
+    if craft_tracker.has_dirty_handles() {
                         let flushed = crate::flush_dirty_craft_handles(
                             &mut craft_tracker,
                             &ctx.storage,
@@ -3398,6 +3521,10 @@ async fn execute_worker_body(
         tok_in += d_in;
         tok_out += d_out;
 
+        if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+            return Err(swarm_cancelled_error("after worker LLM call"));
+        }
+
         if resp.tool_calls.is_empty() {
             let thinking_saturated = agent_llm::is_thinking_saturated_with_reason(
                 &resp,
@@ -3427,7 +3554,11 @@ async fn execute_worker_body(
                 resp.tool_calls.clone(),
             ));
 
-            if craft_tracker.has_dirty_handles() {
+            if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+        return Err(swarm_cancelled_error("before worker finalization"));
+    }
+
+    if craft_tracker.has_dirty_handles() {
                 let mut promised_now = worker_promised_files.clone();
                 for claimed in
                     crate::deliverable_gate::extract_claimed_office_filenames(&final_text)
@@ -3636,6 +3767,9 @@ async fn execute_worker_body(
             agent_mcp::Result<agent_mcp::McpCallResult>,
         > = HashMap::new();
         for (call_idx, tc) in resp.tool_calls.iter().enumerate() {
+            if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+                return Err(swarm_cancelled_error("before worker tool call"));
+            }
             // Concurrently execute maximal runs of >=2 consecutive read-only, non-discovery,
             // non-state-mutating tool calls starting at call_idx (preserving causality & order).
             if !prefetched_ro_results.contains_key(&call_idx)
@@ -3715,7 +3849,20 @@ async fn execute_worker_body(
                         .await;
                         (idx, res)
                     });
-                    for (idx, res) in futures::future::join_all(futs).await {
+                    let prefetched = match await_unless_cancelled(
+                        &ctx.storage,
+                        &ctx.swarm_id,
+                        &ctx.job_id,
+                        futures::future::join_all(futs),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(()) => {
+                            return Err(swarm_cancelled_error("worker read-only tool batch"));
+                        }
+                    };
+                    for (idx, res) in prefetched {
                         prefetched_ro_results.insert(idx, res);
                     }
                 }
@@ -3952,21 +4099,34 @@ async fn execute_worker_body(
             let call_res = if let Some(prefetched) = prefetched_ro_results.remove(&call_idx) {
                 prefetched
             } else {
-                dispatch_tool_call(
+                match await_unless_cancelled(
                     &ctx.storage,
-                    &ctx.mcp,
-                    &ctx.hybrid_executor,
-                    ctx.research_executor.as_deref(),
-                    &ctx.paths.scratch_dir,
-                    Some(Path::new(&ctx.workspace)),
+                    &ctx.swarm_id,
                     &ctx.job_id,
-                    ctx.app_config.harness.max_file_chunk_bytes,
-                    &tc.name,
-                    &normalized_args,
-                    swarm_is_read_only,
+                    dispatch_tool_call(
+                        &ctx.storage,
+                        &ctx.mcp,
+                        &ctx.hybrid_executor,
+                        ctx.research_executor.as_deref(),
+                        &ctx.paths.scratch_dir,
+                        Some(Path::new(&ctx.workspace)),
+                        &ctx.job_id,
+                        ctx.app_config.harness.max_file_chunk_bytes,
+                        &tc.name,
+                        &normalized_args,
+                        swarm_is_read_only,
+                    ),
                 )
                 .await
+                {
+                    Ok(res) => res,
+                    Err(()) => return Err(swarm_cancelled_error("worker tool call")),
+                }
             };
+
+            if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+                return Err(swarm_cancelled_error("after worker tool call"));
+            }
 
             let args_preview = context::truncate_for_prompt(&normalized_args.to_string(), 512);
             let _ = ctx.storage.append_swarm_message(
@@ -4059,6 +4219,29 @@ async fn execute_worker_body(
                         );
                     }
                     let mut result_for_llm = processed.text;
+                    if !res.is_error && tc.name == "file__write_text" {
+                        let content_len = normalized_args
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .map(str::len)
+                            .unwrap_or(0);
+                        let write_path = normalized_args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if !write_path.is_empty() && content_len >= 8_192 {
+                            let count = file_write_counts
+                                .entry(write_path.clone())
+                                .and_modify(|c| *c += 1)
+                                .or_insert(1);
+                            if *count >= 2 {
+                                result_for_llm.push_str(&format!(
+                                    "\n\n[System Hint: `{write_path}` has been overwritten {count} times ({content_len} bytes). Avoid reading only offset 0 and rewriting the entire file after compaction; inspect the tail offset or use targeted edits/appends instead.]"
+                                ));
+                            }
+                        }
+                    }
                     if !res.is_error
                         && let Some(reminder) = craft_tracker.take_save_early_reminder(
                             Path::new(&ctx.workspace),
@@ -4178,6 +4361,10 @@ async fn execute_worker_body(
         }
     }
 
+    if is_swarm_or_job_cancelled(&ctx.storage, &ctx.swarm_id, &ctx.job_id) {
+        return Err(swarm_cancelled_error("before worker finalization"));
+    }
+
     if craft_tracker.has_dirty_handles() {
         let flushed = crate::flush_dirty_craft_handles(
             &mut craft_tracker,
@@ -4209,16 +4396,25 @@ async fn execute_worker_body(
             "Tool turn limit reached. Do NOT call any more tools. Based strictly on the tool results above (including any errors or failed saves), summarize what succeeded, exact file paths written, and any failures.",
         ));
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, false)?;
-        let (synth_req, synth_resp) = chat_toolless_with_overflow_recovery(
-            worker_llm.as_ref(),
-            &ctx.app_config.harness,
-            &ctx.paths.scratch_dir,
-            &ctx.paths.traces_dir,
+        let (synth_req, synth_resp) = match await_unless_cancelled(
+            &ctx.storage,
+            &ctx.swarm_id,
             &ctx.job_id,
-            &worker.agent_key,
-            &mut messages,
+            chat_toolless_with_overflow_recovery(
+                worker_llm.as_ref(),
+                &ctx.app_config.harness,
+                &ctx.paths.scratch_dir,
+                &ctx.paths.traces_dir,
+                &ctx.job_id,
+                &worker.agent_key,
+                &mut messages,
+            ),
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res?,
+            Err(()) => return Err(swarm_cancelled_error("worker final synthesis LLM call")),
+        };
         let (d_in, d_out) = record_worker_tokens(ctx, &worker.agent_key, &synth_req, &synth_resp)?;
         tok_in += d_in;
         tok_out += d_out;
@@ -9656,5 +9852,297 @@ mod tests {
                 .is_some_and(|e| e.contains("Gợi ý khắc phục:"))
         );
         assert_eq!(w2.status, SwarmAgentStatus::Skipped);
+    }
+
+    #[tokio::test]
+    async fn cancel_job_stops_swarm_worker_and_finalizes_cancelled_status() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelMidTurnLlm {
+            storage: Storage,
+            job_id: String,
+            worker_calls: AtomicUsize,
+            cancelled_once: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for CancelMidTurnLlm {
+            fn model_name(&self) -> &str {
+                "custom-test-model"
+            }
+
+            async fn chat(&self, req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+                let sys_text = req
+                    .messages
+                    .first()
+                    .map(|m| m.content.as_str())
+                    .unwrap_or_default();
+                if sys_text.contains("Swarm Orchestrator Planner") {
+                    let plan_json = serde_json::json!({
+                        "goal": "Cancel propagation test",
+                        "analysis": "Two sequential workers: cancel during worker-1",
+                        "selectedSkills": [],
+                        "tasks": [
+                            {
+                                "agentKey": "market-researcher",
+                                "name": "Market Researcher",
+                                "objective": "Research loop",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": [],
+                                "expectedOutputs": []
+                            },
+                            {
+                                "agentKey": "swot-reporter",
+                                "name": "SWOT Reporter",
+                                "objective": "Should never run after cancel",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": ["market-researcher"],
+                                "expectedOutputs": []
+                            }
+                        ]
+                    });
+                    return Ok(ChatResponse {
+                        content: plan_json.to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+
+                let call_no = self.worker_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call_no == 1 && !self.cancelled_once.swap(true, Ordering::SeqCst) {
+                    // Simulate `harness.cancel_job(job_id)` setting only `jobs.status = cancelled`
+                    // while `swarm_runs.status` is still `executing`.
+                    let mut job = self.storage.get_job(&self.job_id).unwrap();
+                    job.status = JobStatus::Cancelled;
+                    self.storage.update_job(&job).unwrap();
+                    return Ok(ChatResponse {
+                        content: "Calling tool after cancel".into(),
+                        tool_calls: vec![agent_types::ToolCall {
+                            id: Some("tc-after-cancel".into()),
+                            name: "file__write_text".into(),
+                            arguments: serde_json::json!({
+                                "path": "should_not_exist.md",
+                                "content": "nope"
+                            }),
+                        }],
+                        usage: TokenUsage::default(),
+                    });
+                }
+
+                Ok(ChatResponse {
+                    content: "unexpected extra turn".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws_cancel");
+        fs::create_dir_all(&ws).unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let cfg = AppConfig::default();
+        let mcp = Arc::new(McpSupervisor::new(
+            Default::default(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+
+        // Create run first so we have job_id to hand to the mock LLM.
+        let placeholder_llm = Arc::new(agent_llm::ScriptedProvider::new(vec![]));
+        let setup_orch = SwarmOrchestrator::new(
+            storage.clone(),
+            knowledge.clone(),
+            Arc::clone(&mcp),
+            placeholder_llm,
+            paths.clone(),
+            &cfg,
+        );
+        let run = setup_orch
+            .create_run(CreateSwarmRequest {
+                prompt: "Test cancel_job stops swarm worker".into(),
+                input_path: None,
+                workspace: ws.to_string_lossy().to_string(),
+                max_rework_rounds: 0,
+                skill_hints: Vec::new(),
+                auto_apply_skill_improvements: false,
+            })
+            .unwrap();
+
+        let llm = Arc::new(CancelMidTurnLlm {
+            storage: storage.clone(),
+            job_id: run.job_id.clone(),
+            worker_calls: AtomicUsize::new(0),
+            cancelled_once: std::sync::atomic::AtomicBool::new(false),
+        });
+        let orch = SwarmOrchestrator::new(
+            storage.clone(),
+            knowledge,
+            mcp,
+            Arc::clone(&llm) as Arc<dyn LlmProvider>,
+            paths,
+            &cfg,
+        );
+
+        let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, SwarmStatus::Cancelled);
+        assert_eq!(
+            llm.worker_calls.load(Ordering::SeqCst),
+            1,
+            "worker must exit after cancel and never execute another turn or downstream worker"
+        );
+        assert!(
+            !ws.join("should_not_exist.md").exists(),
+            "tool call emitted after job_cancelled must not execute"
+        );
+        let live_job = storage.get_job(&run.job_id).unwrap();
+        assert_eq!(live_job.status, JobStatus::Cancelled);
+        for agent in &detail.agents {
+            assert!(
+                !matches!(
+                    agent.status,
+                    SwarmAgentStatus::Queued
+                        | SwarmAgentStatus::Thinking
+                        | SwarmAgentStatus::Running
+                        | SwarmAgentStatus::Reviewing
+                        | SwarmAgentStatus::Reworking
+                ),
+                "agent `{}` left stale in active status {:?}",
+                agent.agent_key,
+                agent.status
+            );
+            assert!(
+                agent.finished_at.is_some(),
+                "agent `{}` must have finished_at set on cancel",
+                agent.agent_key
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_job_aborts_inflight_swarm_llm_call() {
+        use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingLlm {
+            entered_worker: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for BlockingLlm {
+            fn model_name(&self) -> &str {
+                "custom-slow-model"
+            }
+
+            async fn chat(&self, req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+                let sys_text = req
+                    .messages
+                    .first()
+                    .map(|m| m.content.as_str())
+                    .unwrap_or_default();
+                if sys_text.contains("Swarm Orchestrator Planner") {
+                    let plan_json = serde_json::json!({
+                        "goal": "Inflight cancel test",
+                        "analysis": "Single slow worker",
+                        "selectedSkills": [],
+                        "tasks": [
+                            {
+                                "agentKey": "slow-worker",
+                                "name": "Slow Worker",
+                                "objective": "Hang forever",
+                                "assignedSkills": [],
+                                "servers": [],
+                                "dependsOn": [],
+                                "expectedOutputs": []
+                            }
+                        ]
+                    });
+                    return Ok(ChatResponse {
+                        content: plan_json.to_string(),
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                self.entered_worker.store(true, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(ChatResponse {
+                    content: "should never finish".into(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws_cancel_inflight");
+        fs::create_dir_all(&ws).unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let cfg = AppConfig::default();
+        let mcp = Arc::new(McpSupervisor::new(
+            Default::default(),
+            std::time::Duration::from_secs(5),
+            40,
+        ));
+        let entered_worker = Arc::new(AtomicBool::new(false));
+        let llm = Arc::new(BlockingLlm {
+            entered_worker: Arc::clone(&entered_worker),
+        });
+        let orch = SwarmOrchestrator::new(
+            storage.clone(),
+            knowledge,
+            mcp,
+            llm,
+            paths,
+            &cfg,
+        );
+        let run = orch
+            .create_run(CreateSwarmRequest {
+                prompt: "Test inflight cancel".into(),
+                input_path: None,
+                workspace: ws.to_string_lossy().to_string(),
+                max_rework_rounds: 0,
+                skill_hints: Vec::new(),
+                auto_apply_skill_improvements: false,
+            })
+            .unwrap();
+
+        let storage_bg = storage.clone();
+        let job_id_bg = run.job_id.clone();
+        let entered_bg = Arc::clone(&entered_worker);
+        let canceller = tokio::spawn(async move {
+            while !entered_bg.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let mut job = storage_bg.get_job(&job_id_bg).unwrap();
+            job.status = JobStatus::Cancelled;
+            storage_bg.update_job(&job).unwrap();
+        });
+
+        let detail = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            orch.execute_run(&run.id, &[], false),
+        )
+        .await
+        .expect("in-flight swarm LLM call must abort promptly after cancel")
+        .unwrap();
+        canceller.await.unwrap();
+
+        assert_eq!(detail.run.status, SwarmStatus::Cancelled);
+        let worker = detail
+            .agents
+            .iter()
+            .find(|a| a.agent_key == "slow-worker")
+            .unwrap();
+        assert_eq!(worker.status, SwarmAgentStatus::Skipped);
+        assert!(worker.finished_at.is_some());
     }
 }

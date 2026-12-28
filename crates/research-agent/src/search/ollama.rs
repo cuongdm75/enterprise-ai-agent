@@ -1,17 +1,35 @@
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::error::{ResearchError, Result};
+use crate::http::{
+    HttpClientOptions, build_pooled_client, format_reqwest_error,
+    is_transient_connect_timeout_or_reset,
+};
 use crate::search::{
-    SearchProvider, apply_query_domain_filters, build_extra_headers, build_http_client,
-    build_search_item, execute_text_request, normalize_endpoint, truncate_chars,
+    SearchProvider, apply_query_domain_filters, build_extra_headers, build_search_item,
+    normalize_endpoint, truncate_chars,
 };
 use crate::types::{SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResultItem};
 
 const DEFAULT_OLLAMA_WEB_SEARCH_ENDPOINT: &str = "https://ollama.com/api/web_search";
 const OLLAMA_API_KEY_ENV: &str = "OLLAMA_API_KEY";
 const MAX_SNIPPET_CHARS: usize = 400;
+const MIN_OLLAMA_TIMEOUT_SECS: u64 = 20;
+const OLLAMA_CONNECT_TIMEOUT_SECS: u64 = 8;
+
+/// Builds tuned HTTP options for `ollama.com` API endpoints:
+/// at least 20s total timeout, 8s connect timeout, optional IPv4-only binding.
+pub(crate) fn build_ollama_http_options(timeout_secs: u64, force_ipv4: bool) -> HttpClientOptions {
+    let effective_timeout = timeout_secs.max(MIN_OLLAMA_TIMEOUT_SECS);
+    HttpClientOptions::for_api(effective_timeout)
+        .with_connect_timeout(Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS))
+        .with_force_ipv4(force_ipv4)
+}
 
 /// Search provider backed by Ollama's hosted Web Search API (`POST /api/web_search`).
 ///
@@ -24,6 +42,9 @@ pub struct OllamaWebSearchProvider {
     endpoint: String,
     extra_headers: HeaderMap,
     client: reqwest::Client,
+    ipv4_client: reqwest::Client,
+    effective_timeout: Duration,
+    force_ipv4: bool,
 }
 
 impl OllamaWebSearchProvider {
@@ -42,7 +63,11 @@ impl OllamaWebSearchProvider {
         );
         let extra_headers = build_extra_headers(&config.extra_headers)?;
         // HttpClientOptions::for_api sets an explicit desktop User-Agent (required by ollama.com).
-        let client = build_http_client(config.timeout_secs)?;
+        let primary_opts = build_ollama_http_options(config.timeout_secs, false);
+        let ipv4_opts = build_ollama_http_options(config.timeout_secs, true);
+        let effective_timeout = primary_opts.timeout;
+        let client = build_pooled_client(&primary_opts)?;
+        let ipv4_client = build_pooled_client(&ipv4_opts)?;
 
         Ok(Self {
             id: config.id.clone(),
@@ -50,7 +75,20 @@ impl OllamaWebSearchProvider {
             endpoint,
             extra_headers,
             client,
+            ipv4_client,
+            effective_timeout,
+            force_ipv4: false,
         })
+    }
+
+    /// Configures whether the primary request binds strictly to IPv4 sockets.
+    /// Regardless of this flag, transient connect timeouts/resets retry once via IPv4.
+    pub fn with_force_ipv4(mut self, force_ipv4: bool) -> Self {
+        self.force_ipv4 = force_ipv4;
+        if force_ipv4 {
+            self.client = self.ipv4_client.clone();
+        }
+        self
     }
 
     /// Creates a provider reading `OLLAMA_API_KEY` from the process environment.
@@ -121,14 +159,7 @@ impl SearchProvider for OllamaWebSearchProvider {
             max_results,
         };
 
-        let request = self
-            .client
-            .post(&self.endpoint)
-            .headers(self.extra_headers.clone())
-            .bearer_auth(&self.api_key)
-            .json(&payload);
-
-        let body = execute_text_request(&self.id, request).await?;
+        let body = self.execute_search_request(&payload).await?;
         // Deliberately parse JSON directly regardless of Content-Type (ollama.com sends text/html).
         let parsed: OllamaSearchResponse =
             serde_json::from_str(&body).map_err(|err| ResearchError::ProviderFailed {
@@ -164,6 +195,106 @@ impl SearchProvider for OllamaWebSearchProvider {
         let mut filtered = apply_query_domain_filters(items, query);
         filtered.truncate(query.max_results.max(1) as usize);
         Ok(filtered)
+    }
+}
+
+impl OllamaWebSearchProvider {
+    async fn execute_search_request(&self, payload: &OllamaSearchRequest<'_>) -> Result<String> {
+        let started = Instant::now();
+        let primary_resp = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.extra_headers.clone())
+            .bearer_auth(&self.api_key)
+            .json(payload)
+            .send()
+            .await;
+
+        let response = match primary_resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                let is_connect_timeout = err.is_timeout()
+                    && started.elapsed() < self.effective_timeout.saturating_sub(Duration::from_secs(1));
+                if is_connect_timeout || is_transient_connect_timeout_or_reset(&err) {
+                    warn!(
+                        provider = %self.id,
+                        endpoint = %self.endpoint,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %format_reqwest_error(&self.endpoint, &err),
+                        "transient connect/timeout on ollama web_search; retrying once via IPv4"
+                    );
+                    self.ipv4_client
+                        .post(&self.endpoint)
+                        .headers(self.extra_headers.clone())
+                        .bearer_auth(&self.api_key)
+                        .json(payload)
+                        .send()
+                        .await
+                        .map_err(|retry_err| {
+                            let url = retry_err
+                                .url()
+                                .map(|u| u.as_str().to_string())
+                                .unwrap_or_else(|| self.endpoint.clone());
+                            ResearchError::from_reqwest(url, retry_err)
+                        })?
+                } else {
+                    let url = err
+                        .url()
+                        .map(|u| u.as_str().to_string())
+                        .unwrap_or_else(|| self.endpoint.clone());
+                    return Err(ResearchError::from_reqwest(url, err));
+                }
+            }
+        };
+
+        let status = response.status();
+        let final_url = response.url().to_string();
+        let body = response.text().await.map_err(|err| {
+            let mapped = ResearchError::from_reqwest(final_url.clone(), err);
+            match mapped {
+                ResearchError::Tls { .. }
+                | ResearchError::Proxy { .. }
+                | ResearchError::Timeout { .. } => mapped,
+                ResearchError::Http(inner) => ResearchError::ProviderFailed {
+                    provider: self.id.clone(),
+                    message: format!(
+                        "failed reading response body: {}",
+                        format_reqwest_error(&final_url, &inner)
+                    ),
+                },
+                other => other,
+            }
+        })?;
+
+        if status == reqwest::StatusCode::ACCEPTED {
+            return Err(ResearchError::Challenge {
+                provider: self.id.clone(),
+                url: final_url,
+                kind: "HTTP 202".to_string(),
+            });
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(ResearchError::HttpStatus {
+                url: final_url,
+                status: 429,
+            });
+        }
+        if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            let preview: String = body.chars().take(240).collect();
+            return Err(ResearchError::Proxy {
+                url: final_url,
+                message: format!("HTTP 407: {preview}"),
+            });
+        }
+        if !status.is_success() {
+            let preview: String = body.chars().take(240).collect();
+            return Err(ResearchError::ProviderFailed {
+                provider: self.id.clone(),
+                message: format!("HTTP {}: {}", status.as_u16(), preview),
+            });
+        }
+
+        Ok(body)
     }
 }
 
@@ -338,5 +469,33 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("401"));
         assert!(!msg.contains(secret));
+    }
+
+    #[test]
+    fn ollama_http_options_enforce_min_timeout_connect_cap_and_ipv4() {
+        let default_opts = build_ollama_http_options(15, false);
+        assert_eq!(default_opts.timeout, Duration::from_secs(MIN_OLLAMA_TIMEOUT_SECS));
+        assert_eq!(
+            default_opts.connect_timeout,
+            Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS)
+        );
+        assert!(!default_opts.force_ipv4);
+
+        let custom_opts = build_ollama_http_options(30, true);
+        assert_eq!(custom_opts.timeout, Duration::from_secs(30));
+        assert_eq!(
+            custom_opts.connect_timeout,
+            Duration::from_secs(OLLAMA_CONNECT_TIMEOUT_SECS)
+        );
+        assert!(custom_opts.force_ipv4);
+
+        let cfg = SearchProviderConfig::new("ollama-cfg", SearchProviderKind::OllamaWebSearch)
+            .with_api_key("test-key")
+            .with_timeout_secs(12);
+        let provider = OllamaWebSearchProvider::new(&cfg)
+            .expect("provider")
+            .with_force_ipv4(true);
+        assert_eq!(provider.effective_timeout, Duration::from_secs(MIN_OLLAMA_TIMEOUT_SECS));
+        assert!(provider.force_ipv4);
     }
 }
