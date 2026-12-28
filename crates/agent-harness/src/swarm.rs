@@ -53,6 +53,9 @@ impl SwarmEventSink for NoopEventSink {
     fn on_update(&self, _swarm_id: &str, _job_id: &str, _status: &str) {}
 }
 
+pub const DEFAULT_MAX_REWORK_ROUNDS: u32 = 10;
+pub const MAX_ALLOWED_REWORK_ROUNDS: u32 = 10;
+
 #[derive(Debug, Clone)]
 pub struct CreateSwarmRequest {
     pub prompt: String,
@@ -311,7 +314,7 @@ impl SwarmOrchestrator {
             plan: None,
             selected_skills: req.skill_hints,
             rework_round: 0,
-            max_rework_rounds: req.max_rework_rounds as i64,
+            max_rework_rounds: req.max_rework_rounds.min(MAX_ALLOWED_REWORK_ROUNDS) as i64,
             evaluation_score: None,
             evaluation_summary: None,
             final_output: None,
@@ -451,7 +454,7 @@ impl SwarmOrchestrator {
             plan: None,
             selected_skills: req.skill_hints,
             rework_round: 0,
-            max_rework_rounds: req.max_rework_rounds as i64,
+            max_rework_rounds: req.max_rework_rounds.min(MAX_ALLOWED_REWORK_ROUNDS) as i64,
             evaluation_score: None,
             evaluation_summary: None,
             final_output: None,
@@ -777,7 +780,7 @@ impl SwarmOrchestrator {
             }
         }
 
-        let selected_skill_docs: Vec<SkillDocument> = selected_skill_ids
+        let mut selected_skill_docs: Vec<SkillDocument> = selected_skill_ids
             .iter()
             .filter_map(|id| all_skills.iter().find(|s| s.id == *id).cloned())
             .collect();
@@ -919,7 +922,7 @@ impl SwarmOrchestrator {
         if let Some(ref pool) = self.model_pool {
             worker_ctx = worker_ctx.with_model_pool(Arc::clone(pool));
         }
-        let worker_ctx = Arc::new(worker_ctx);
+        let mut worker_ctx = Arc::new(worker_ctx);
 
         let workers_initial: Vec<SwarmAgentNode> = self
             .storage
@@ -1112,6 +1115,9 @@ impl SwarmOrchestrator {
         // Step 4: Orchestrator Review + Dedicated Evaluator Subagent + Rework Loop
         // ---------------------------------------------------------------------
         let mut final_approved;
+        let mut prior_eval_rounds: Vec<evaluator::PriorEvalRound> = Vec::new();
+        let mut prev_eval_signature: Option<(i64, Vec<String>, Vec<String>)> = None;
+        let mut stagnant_streak: u32 = 0;
         loop {
             if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
                 return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
@@ -1181,6 +1187,7 @@ impl SwarmOrchestrator {
                     &plan,
                     &selected_skill_docs,
                     &workers_now,
+                    &prior_eval_rounds,
                 ),
             )
             .await
@@ -1231,10 +1238,111 @@ impl SwarmOrchestrator {
                 Some(&serde_json::to_value(&outcome)?),
             )?;
 
-            if !outcome.approved
+            let has_unmet_req = outcome.requirement_checks.iter().any(|rc| !rc.met);
+            let perfect_pass = outcome.approved
+                && outcome.status != EvaluationStatus::ParseFailed
+                && outcome.score >= 95
+                && outcome.findings.is_empty()
+                && !has_unmet_req;
+
+            // Anti-stagnation guard: stop early if score fails to improve across 3 consecutive
+            // rework rounds with identical normalized findings and caps.
+            let mut norm_findings: Vec<String> = outcome
+                .findings
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            norm_findings.sort();
+            norm_findings.dedup();
+            let mut norm_caps: Vec<String> = outcome
+                .applied_caps
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            norm_caps.sort();
+            norm_caps.dedup();
+
+            if run.rework_round > 0 {
+                if let Some((prev_score, ref prev_f, ref prev_c)) = prev_eval_signature {
+                    if outcome.score <= prev_score
+                        && norm_findings == *prev_f
+                        && norm_caps == *prev_c
+                    {
+                        stagnant_streak += 1;
+                    } else {
+                        stagnant_streak = 0;
+                    }
+                }
+            }
+            prev_eval_signature = Some((outcome.score, norm_findings, norm_caps));
+
+            if stagnant_streak >= 3 {
+                let stop_msg = format!(
+                    "Anti-stagnation guard: dừng vòng rework sớm ở vòng {}/{} do điểm ({}/100) không cải thiện qua {} vòng liên tiếp với cùng danh sách lỗi/giới hạn.",
+                    run.rework_round, run.max_rework_rounds, outcome.score, stagnant_streak
+                );
+                self.storage.append_swarm_message(
+                    swarm_id,
+                    "orchestrator",
+                    "all",
+                    SwarmMessageKind::Review,
+                    &stop_msg,
+                    None,
+                )?;
+                self.update_system_node(
+                    swarm_id,
+                    "evaluator",
+                    SwarmAgentStatus::Completed,
+                    None,
+                    Some(&outcome.summary),
+                    false,
+                    true,
+                )?;
+                break;
+            }
+
+            let needs_rework = !perfect_pass
                 && run.rework_round < run.max_rework_rounds
-                && !outcome.rework_targets.is_empty()
-            {
+                && (!outcome.approved || outcome.score < 95 || has_unmet_req)
+                && (outcome.status != EvaluationStatus::ParseFailed
+                    || !outcome.rework_targets.is_empty());
+
+            if needs_rework {
+                // Ensure concrete rework directives exist even if the LLM omitted them.
+                let mut rework_targets = outcome.rework_targets.clone();
+                if rework_targets.is_empty()
+                    && let Some(fallback_worker) = workers_now
+                        .iter()
+                        .rev()
+                        .find(|w| w.status != SwarmAgentStatus::Skipped)
+                        .or_else(|| workers_now.last())
+                {
+                    let detail = if !outcome.findings.is_empty() {
+                        outcome.findings.join("; ")
+                    } else {
+                        format!(
+                            "Điểm hiện tại {}/100 (< 95): rà soát lại độ đầy đủ, dẫn chứng và chất lượng tệp đầu ra",
+                            outcome.score
+                        )
+                    };
+                    rework_targets.push(ReworkDirective {
+                        agent_key: fallback_worker.agent_key.clone(),
+                        feedback: format!(
+                            "[CHỈNH SỬA] {detail}. Mục tiêu đạt 100/100: khắc phục triệt để và kiểm chứng tệp trên đĩa."
+                        ),
+                    });
+                }
+
+                prior_eval_rounds.push(evaluator::PriorEvalRound {
+                    round: run.rework_round,
+                    score: outcome.score,
+                    approved: outcome.approved,
+                    findings: outcome.findings.clone(),
+                    applied_caps: outcome.applied_caps.clone(),
+                });
+
                 self.sync_run_tokens(&mut run)?;
                 run.rework_round += 1;
                 run.status = SwarmStatus::Reworking;
@@ -1251,9 +1359,28 @@ impl SwarmOrchestrator {
                 self.event_sink
                     .on_update(&run.id, &run.job_id, run.status.as_str());
 
+                // Refresh Claude Skills fresh from disk before rework waves so any edited/improved
+                // .md skills take effect immediately for workers, evaluator, and skill-improver.
+                let refreshed_skills = {
+                    let store_bg = skill_store.clone();
+                    tokio::task::spawn_blocking(move || store_bg.list_skills())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                };
+                if let Some(fresh_all) = refreshed_skills {
+                    selected_skill_docs = selected_skill_ids
+                        .iter()
+                        .filter_map(|id| fresh_all.iter().find(|s| s.id == *id).cloned())
+                        .collect();
+                    let mut updated_ctx = (*worker_ctx).clone();
+                    updated_ctx.all_skills = fresh_all;
+                    worker_ctx = Arc::new(updated_ctx);
+                }
+
                 let rework_initial = self.storage.list_swarm_agents(swarm_id)?;
                 let mut feedback_by_key: HashMap<String, String> = HashMap::new();
-                for directive in &outcome.rework_targets {
+                for directive in &rework_targets {
                     feedback_by_key
                         .entry(directive.agent_key.clone())
                         .or_insert_with(|| directive.feedback.clone());
@@ -1963,6 +2090,7 @@ impl SwarmOrchestrator {
         plan: &SwarmPlan,
         active_skills: &[SkillDocument],
         workers: &[SwarmAgentNode],
+        prior_rounds: &[evaluator::PriorEvalRound],
     ) -> Result<(EvaluationOutcome, i64, i64)> {
         let eval_llm = self.default_llm();
         if eval_llm.model_name().starts_with("scripted") {
@@ -1984,7 +2112,7 @@ impl SwarmOrchestrator {
                     ],
                     rework_targets: vec![ReworkDirective {
                         agent_key: first_key,
-                        feedback: "Hãy bổ sung bảng đối soát số liệu chi tiết, kiểm tra lại tổng hợp và ghi rõ giả định kiểm chứng."
+                        feedback: "[CẬP NHẬT] Hãy bổ sung bảng đối soát số liệu chi tiết, kiểm tra lại tổng hợp và ghi rõ giả định kiểm chứng. Mục tiêu đạt 100/100."
                             .to_string(),
                     }],
                     requirement_checks: Vec::new(),
@@ -1996,13 +2124,10 @@ impl SwarmOrchestrator {
             } else if wants_rework {
                 EvaluationOutcome {
                     approved: true,
-                    score: 94,
+                    score: 96,
                     summary: "Các điểm góp ý đã được khắc phục đầy đủ sau vòng rework; đầu ra đạt chuẩn chất lượng và skill."
                         .to_string(),
-                    findings: vec![
-                        "Số liệu đối soát đầy đủ và nhất quán giữa các tệp trong workspace."
-                            .to_string(),
-                    ],
+                    findings: Vec::new(),
                     rework_targets: Vec::new(),
                     requirement_checks: Vec::new(),
                     quoted_evidence: Vec::new(),
@@ -2013,12 +2138,10 @@ impl SwarmOrchestrator {
             } else {
                 EvaluationOutcome {
                     approved: true,
-                    score: 92,
+                    score: 96,
                     summary: "Kết quả từ các subagent đầy đủ, bám sát mục tiêu và tuân thủ hướng dẫn Claude Skills."
                         .to_string(),
-                    findings: vec![
-                        "Tệp đầu ra trong workspace hợp lệ và có cấu trúc rõ ràng.".to_string(),
-                    ],
+                    findings: Vec::new(),
                     rework_targets: Vec::new(),
                     requirement_checks: Vec::new(),
                     quoted_evidence: Vec::new(),
@@ -2071,7 +2194,7 @@ impl SwarmOrchestrator {
             &BTreeSet::new(),
         );
 
-        let (sys, user_msg) = evaluator::build_evaluator_prompts(
+        let (sys, user_msg) = evaluator::build_evaluator_prompts_with_history(
             run,
             plan,
             active_skills,
@@ -2082,6 +2205,7 @@ impl SwarmOrchestrator {
             &server_instrs,
             &self.user_rules,
             &used_servers,
+            prior_rounds,
         );
 
         self.check_run_token_budget(&run.id)?;

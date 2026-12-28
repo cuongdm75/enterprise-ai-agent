@@ -42,8 +42,8 @@ use agent_storage::{
 use agent_types::{
     AgentRule, AgentTokenUsage, AppConfig, Approval, DataPaths, FlowDefinition, FlowGraph, Job,
     JobStatus, McpAuthKind, McpServerConfig, McpTransportKind, Message, MessageRole, OAuthConfig,
-    PermissionTier, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal, SnapshotRecord,
-    StartSwarmInput, Step, SwarmDetailDto, SwarmMessageKind, SwarmRun, TaskRecord,
+    PermissionTier, RerunSwarmInput, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal,
+    SnapshotRecord, StartSwarmInput, Step, SwarmDetailDto, SwarmMessageKind, SwarmRun, TaskRecord,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -2530,7 +2530,7 @@ impl AgentRuntime {
 
     // ---- Claude-Compatible Skills & Improvement Proposals ----
 
-    fn invalidate_skills_cache(&self) {
+    pub fn invalidate_skills_cache(&self) {
         if let Ok(mut guard) = self.skills_cache.write() {
             *guard = None;
         }
@@ -2864,7 +2864,7 @@ impl AgentRuntime {
             prompt: effective_prompt,
             input_path,
             workspace: ws_str,
-            max_rework_rounds: input.max_rework_rounds.unwrap_or(2),
+            max_rework_rounds: input.max_rework_rounds.unwrap_or(10).min(10),
             skill_hints: input.skill_hints.unwrap_or_default(),
             auto_apply_skill_improvements: input.auto_apply_skill_improvements.unwrap_or(false),
         };
@@ -2875,6 +2875,51 @@ impl AgentRuntime {
         };
 
         Ok((run, orchestrator))
+    }
+
+    pub fn rerun_swarm(
+        &self,
+        input: RerunSwarmInput,
+        event_sink: Arc<dyn SwarmEventSink>,
+        llm_override: Option<&str>,
+    ) -> Result<(SwarmRun, Arc<SwarmOrchestrator>)> {
+        self.create_rerun_swarm_run(input, event_sink, llm_override)
+    }
+
+    pub fn create_rerun_swarm_run(
+        &self,
+        input: RerunSwarmInput,
+        event_sink: Arc<dyn SwarmEventSink>,
+        llm_override: Option<&str>,
+    ) -> Result<(SwarmRun, Arc<SwarmOrchestrator>)> {
+        let orig = self.storage.get_swarm_detail(&input.swarm_id)?;
+        let orig_job = self.storage.get_job(&orig.run.job_id)?;
+
+        // Always drop cached skills so execute_run re-reads fresh .md skills from disk.
+        self.invalidate_skills_cache();
+
+        let prompt = if !orig.run.user_prompt.trim().is_empty() {
+            orig.run.user_prompt.clone()
+        } else {
+            orig_job
+                .input_path
+                .clone()
+                .unwrap_or_else(|| orig.run.goal.clone())
+        };
+        let original_input_path = orig_job.input_path.clone();
+
+        // Do NOT lock to orig.run.selected_skills: pass only explicit user skill_hints or empty vec
+        // so SwarmOrchestrator::execute_run matches the latest .md skills fresh from disk.
+        let start_input = StartSwarmInput {
+            prompt,
+            conversation_id: None,
+            input_path: original_input_path,
+            max_rework_rounds: Some(input.max_rework_rounds.unwrap_or(10).min(10)),
+            skill_hints: Some(input.skill_hints.unwrap_or_default()),
+            auto_apply_skill_improvements: input.auto_apply_skill_improvements,
+        };
+
+        self.create_swarm_run(start_input, event_sink, llm_override)
     }
 
     pub fn list_swarm_runs(&self) -> Result<Vec<SwarmRun>> {
@@ -10593,5 +10638,87 @@ done
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rerun_swarm_invalidates_cache_defaults_to_10_and_picks_up_new_skill() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+
+        // Warm skills cache before adding a new skill directly on disk.
+        let initial_skills = rt.list_skills().unwrap();
+        assert!(!initial_skills.iter().any(|s| s.id == "fresh-disk-rerun-skill"));
+
+        // First run with default max_rework_rounds (None -> 10) and no skill hints.
+        let (orig_run, orig_orch) = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "Áp dụng quy trình kiểm tra nội bộ FreshDiskRerunToken".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: None,
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        assert_eq!(orig_run.max_rework_rounds, 10);
+        let orig_detail = orig_orch.execute_run(&orig_run.id, &[], false).await.unwrap();
+        assert_eq!(orig_detail.run.status, agent_types::SwarmStatus::Completed);
+        assert!(
+            !orig_detail
+                .run
+                .selected_skills
+                .iter()
+                .any(|s| s == "fresh-disk-rerun-skill")
+        );
+
+        // Write a brand-new matching skill directly to disk bypassing save_skill (stale cache!).
+        let skill_dir = rt.paths().skills_dir.join("fresh-disk-rerun-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_path,
+            "---\nname: fresh-disk-rerun-skill\ndescription: Skill kiểm tra nội bộ FreshDiskRerunToken.\ntags:\n  - freshdiskreruntoken\n  - noi bo\nversion: 1.0.0\n---\n\n# Fresh Disk Rerun Skill\n\nAlways apply FreshDiskRerunToken checklist.\n",
+        )
+        .unwrap();
+
+        // Rerun with max_rework_rounds > 10 should clamp to 10, invalidate cache, and pick up the new skill!
+        let (rerun, rerun_orch) = rt
+            .rerun_swarm(
+                RerunSwarmInput {
+                    swarm_id: orig_run.id.clone(),
+                    max_rework_rounds: Some(25),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        assert_ne!(rerun.id, orig_run.id);
+        assert_eq!(rerun.max_rework_rounds, 10);
+        assert_eq!(rerun.user_prompt, orig_run.user_prompt);
+        assert!(
+            rt.list_skills()
+                .unwrap()
+                .iter()
+                .any(|s| s.id == "fresh-disk-rerun-skill"),
+            "invalidate_skills_cache() must make list_skills() see the newly added skill"
+        );
+
+        let rerun_detail = rerun_orch.execute_run(&rerun.id, &[], false).await.unwrap();
+        assert_eq!(rerun_detail.run.status, agent_types::SwarmStatus::Completed);
+        assert!(
+            rerun_detail
+                .run
+                .selected_skills
+                .iter()
+                .any(|s| s == "fresh-disk-rerun-skill"),
+            "rerun_swarm must pick up newly written .md skill from disk, got {:?}",
+            rerun_detail.run.selected_skills
+        );
     }
 }

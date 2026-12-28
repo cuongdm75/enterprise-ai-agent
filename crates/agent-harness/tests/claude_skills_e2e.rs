@@ -186,7 +186,7 @@ async fn swarm_orchestrator_executes_with_imported_anthropic_skills() {
 
     assert_eq!(detail.run.status, SwarmStatus::Completed);
     assert_eq!(detail.run.rework_round, 1);
-    assert_eq!(detail.run.evaluation_score, Some(94));
+    assert_eq!(detail.run.evaluation_score, Some(96));
     assert!(
         detail.run.selected_skills.iter().any(|s| s == "pptx")
             && detail.run.selected_skills.iter().any(|s| s == "xlsx"),

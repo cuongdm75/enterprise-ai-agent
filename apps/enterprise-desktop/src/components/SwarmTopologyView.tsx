@@ -22,6 +22,7 @@ import {
 } from "../utils/artifacts";
 import ArtifactPreviewPanel from "./ArtifactPreviewPanel";
 import ChatMarkdown, { stripMarkdown } from "./ChatMarkdown";
+import "./SwarmTopologyView.css";
 
 export interface SwarmTopologyViewProps {
   initialSwarmId?: string | null;
@@ -300,12 +301,15 @@ export function SwarmTopologyView({
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [promptInput, setPromptInput] = useState("");
   const [inputPath, setInputPath] = useState("");
-  const [maxReworkRounds, setMaxReworkRounds] = useState<number>(2);
+  const [maxReworkRounds, setMaxReworkRounds] = useState<number>(10);
   const [selectedSkillHints, setSelectedSkillHints] = useState<string[]>([]);
   const [autoApplySkills, setAutoApplySkills] = useState<boolean>(false);
   const [launching, setLaunching] = useState(false);
+  const [rerunningId, setRerunningId] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
 
   // Topology measurement & lifecycle refs
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const canvasInnerRef = useRef<HTMLDivElement | null>(null);
   const nodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const selectedSwarmIdRef = useRef<string | null>(selectedSwarmId);
@@ -485,7 +489,7 @@ export function SwarmTopologyView({
     };
   }, [detail?.agents]);
 
-  // Compute SVG connections from measured DOM node boxes
+  // Compute horizontal SVG connections from measured DOM node boxes
   const recomputeEdges = useCallback(() => {
     const container = canvasInnerRef.current;
     if (!container || !detail) {
@@ -494,15 +498,15 @@ export function SwarmTopologyView({
     }
 
     const cRect = container.getBoundingClientRect();
-    const w = Math.max(container.scrollWidth, cRect.width);
-    const h = Math.max(container.scrollHeight, cRect.height);
-    setSvgSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    let maxRight = Math.ceil(cRect.width);
+    let maxBottom = Math.ceil(cRect.height);
 
     const boxes = new Map<
       string,
       { left: number; right: number; top: number; bottom: number; cx: number; cy: number }
     >();
 
+    let maxNodeBottom = 0;
     for (const agent of detail.agents) {
       if (agent.role === "skill_improver") continue;
       const el = nodeRefs.current[agent.agentKey];
@@ -510,11 +514,16 @@ export function SwarmTopologyView({
       const r = el.getBoundingClientRect();
       const left = r.left - cRect.left;
       const top = r.top - cRect.top;
+      const right = left + r.width;
+      const bottom = top + r.height;
+      maxNodeBottom = Math.max(maxNodeBottom, bottom);
+      maxRight = Math.max(maxRight, right + 24);
+      maxBottom = Math.max(maxBottom, bottom + 24);
       boxes.set(agent.agentKey, {
         left,
-        right: left + r.width,
+        right,
         top,
-        bottom: top + r.height,
+        bottom,
         cx: left + r.width / 2,
         cy: top + r.height / 2,
       });
@@ -523,7 +532,7 @@ export function SwarmTopologyView({
     const nextEdges: SvgEdge[] = [];
     const subKeySet = new Set(subagents.map((s) => s.agentKey));
 
-    const makeVerticalCurve = (
+    const makeHorizontalCurve = (
       fromKey: string,
       toKey: string,
       fromAgent?: SwarmAgentNode,
@@ -532,12 +541,12 @@ export function SwarmTopologyView({
       const b1 = boxes.get(fromKey);
       const b2 = boxes.get(toKey);
       if (!b1 || !b2) return;
-      const x1 = b1.cx;
-      const y1 = b1.bottom;
-      const x2 = b2.cx;
-      const y2 = b2.top;
-      const dy = Math.max(26, Math.abs(y2 - y1) * 0.52);
-      const d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+      const x1 = b1.right;
+      const y1 = b1.cy;
+      const x2 = b2.left;
+      const y2 = b2.cy;
+      const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
       let kind: SvgEdge["kind"] = "flow";
       if (
         (toAgent && isAgentActive(toAgent.status)) ||
@@ -550,7 +559,7 @@ export function SwarmTopologyView({
       ) {
         kind = "done";
       }
-      nextEdges.push({ id: `v_${fromKey}_${toKey}`, d, kind });
+      nextEdges.push({ id: `h_${fromKey}_${toKey}`, d, kind });
     };
 
     // 1. Orchestrator -> root subagents (those without subagent dependencies)
@@ -559,12 +568,12 @@ export function SwarmTopologyView({
       for (const sub of subagents) {
         const hasSubDep = sub.dependsOn.some((dep) => dep !== sub.agentKey && subKeySet.has(dep));
         if (!hasSubDep) {
-          makeVerticalCurve(primaryOrch.agentKey, sub.agentKey, primaryOrch, sub);
+          makeHorizontalCurve(primaryOrch.agentKey, sub.agentKey, primaryOrch, sub);
         }
       }
       // If no subagents yet, connect Orchestrator -> Evaluator if present
       if (subagents.length === 0 && evaluators[0]) {
-        makeVerticalCurve(primaryOrch.agentKey, evaluators[0].agentKey, primaryOrch, evaluators[0]);
+        makeHorizontalCurve(primaryOrch.agentKey, evaluators[0].agentKey, primaryOrch, evaluators[0]);
       }
     }
 
@@ -573,7 +582,7 @@ export function SwarmTopologyView({
     for (const sub of subagents) {
       for (const dep of sub.dependsOn) {
         if (dep !== sub.agentKey && subKeySet.has(dep)) {
-          makeVerticalCurve(dep, sub.agentKey, agentByKey.get(dep), sub);
+          makeHorizontalCurve(dep, sub.agentKey, agentByKey.get(dep), sub);
         }
       }
     }
@@ -592,11 +601,11 @@ export function SwarmTopologyView({
       const terminals = subagents.filter((s) => !dependedOn.has(s.agentKey));
       const feedEval = terminals.length > 0 ? terminals : subagents;
       for (const sub of feedEval) {
-        makeVerticalCurve(sub.agentKey, primaryEval.agentKey, sub, primaryEval);
+        makeHorizontalCurve(sub.agentKey, primaryEval.agentKey, sub, primaryEval);
       }
     }
 
-    // 4. Feedback Rework Loop: Evaluator -> any subagent with attempt > 1 or rework messages
+    // 4. Feedback Rework Loop: Evaluator -> target subagent along bottom lane
     if (primaryEval) {
       const evalBox = boxes.get(primaryEval.agentKey);
       const reworkedTargets = new Set<string>();
@@ -611,18 +620,21 @@ export function SwarmTopologyView({
         }
       }
 
-      if (evalBox) {
+      if (evalBox && maxNodeBottom > 0) {
         let idx = 0;
         for (const targetKey of reworkedTargets) {
           const targetBox = boxes.get(targetKey);
           const targetAgent = agentByKey.get(targetKey);
           if (!targetBox || !targetAgent) continue;
-          const x1 = evalBox.left;
-          const y1 = evalBox.cy;
-          const x2 = targetBox.left;
-          const y2 = targetBox.cy;
-          const laneX = Math.max(12, Math.min(x1, x2) - (58 + idx * 24));
-          const d = `M ${x1} ${y1} C ${laneX} ${y1}, ${laneX} ${y2}, ${x2} ${y2}`;
+          const x1 = evalBox.cx;
+          const y1 = evalBox.bottom;
+          const x2 = targetBox.cx;
+          const y2 = targetBox.bottom;
+          const laneY = maxNodeBottom + 34 + idx * 24;
+          const d = `M ${x1} ${y1} C ${x1} ${laneY}, ${x2} ${laneY}, ${x2} ${y2}`;
+          const curveMidY = 0.125 * (y1 + y2) + 0.75 * laneY;
+          const labelY = curveMidY + 15;
+          maxBottom = Math.max(maxBottom, labelY + 20, laneY + 16);
           const roundNum = Math.max(
             1,
             targetAgent.attempt > 1 ? targetAgent.attempt - 1 : detail.run.reworkRound,
@@ -632,13 +644,17 @@ export function SwarmTopologyView({
             d,
             kind: "rework",
             label: `Làm lại (Vòng ${roundNum})`,
-            labelX: laneX + 6,
-            labelY: (y1 + y2) / 2,
+            labelX: (x1 + x2) / 2,
+            labelY,
           });
           idx += 1;
         }
       }
     }
+
+    setSvgSize((prev) =>
+      prev.w === maxRight && prev.h === maxBottom ? prev : { w: maxRight, h: maxBottom },
+    );
 
     setEdges((prev) => {
       if (
@@ -662,6 +678,7 @@ export function SwarmTopologyView({
   useLayoutEffect(() => {
     recomputeEdges();
     const container = canvasInnerRef.current;
+    const outerCanvas = canvasRef.current;
     if (!container) return;
     let rafId: number | null = null;
     const scheduleRecompute = () => {
@@ -673,18 +690,21 @@ export function SwarmTopologyView({
     };
     const ro = new ResizeObserver(scheduleRecompute);
     ro.observe(container);
+    if (outerCanvas) ro.observe(outerCanvas);
     for (const el of Object.values(nodeRefs.current)) {
       if (el) ro.observe(el);
     }
     window.addEventListener("resize", scheduleRecompute);
+    const snapTimer = setTimeout(scheduleRecompute, 240);
     return () => {
+      clearTimeout(snapTimer);
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
       }
       ro.disconnect();
       window.removeEventListener("resize", scheduleRecompute);
     };
-  }, [recomputeEdges]);
+  }, [recomputeEdges, sidebarCollapsed]);
 
   const handlePickInputFile = async () => {
     try {
@@ -723,7 +743,7 @@ export function SwarmTopologyView({
       const payload: StartSwarmInput = {
         prompt: trimmed,
         inputPath: inputPath.trim() ? inputPath.trim() : undefined,
-        maxReworkRounds: Math.max(0, Math.min(5, Number(maxReworkRounds) || 0)),
+        maxReworkRounds: Math.max(0, Math.min(10, Number(maxReworkRounds) || 0)),
         skillHints: selectedSkillHints.length > 0 ? selectedSkillHints : undefined,
         autoApplySkillImprovements: autoApplySkills,
       };
@@ -741,6 +761,40 @@ export function SwarmTopologyView({
       setLaunching(false);
     }
   };
+
+  const handleRerunSwarm = useCallback(
+    async (run: SwarmRun) => {
+      if (isSwarmActive(run.status)) return;
+      setRerunningId(run.id);
+      setError(null);
+      setBusyMsg("Đang nạp Skill mới nhất và chạy lại Swarm...");
+      try {
+        await loadSkills();
+        const created = await api.rerunSwarm({
+          swarmId: run.id,
+          maxReworkRounds: Math.min(10, Math.max(run.maxReworkRounds || 10, 10)),
+        });
+        await loadRuns();
+        setSelectedSwarmId(created.id);
+        await loadDetail(created.id);
+        if (mountedRef.current) {
+          setBusyMsg("Đã khởi chạy lại Swarm với Skill mới nhất.");
+          if (busyTimerRef.current) clearTimeout(busyTimerRef.current);
+          busyTimerRef.current = setTimeout(() => {
+            if (mountedRef.current) setBusyMsg(null);
+          }, 2600);
+        }
+      } catch (e) {
+        if (mountedRef.current) {
+          setError(String(e));
+          setBusyMsg(null);
+        }
+      } finally {
+        if (mountedRef.current) setRerunningId(null);
+      }
+    },
+    [loadSkills, loadRuns, loadDetail],
+  );
 
   const handleCancelSwarm = async () => {
     if (!detail?.run) return;
@@ -832,6 +886,23 @@ export function SwarmTopologyView({
   const pendingProposalsCount = useMemo(() => {
     return (detail?.proposals ?? []).filter((p) => p.status === "pending").length;
   }, [detail?.proposals]);
+
+  const reworkTargetCount = useMemo(() => {
+    if (!detail) return 0;
+    const subKeySet = new Set(subagents.map((s) => s.agentKey));
+    const targets = new Set<string>();
+    for (const m of detail.messages) {
+      if (m.kind === "rework" && subKeySet.has(m.toAgent)) {
+        targets.add(m.toAgent);
+      }
+    }
+    for (const sub of subagents) {
+      if (sub.attempt > 1 || sub.status === "reworking") {
+        targets.add(sub.agentKey);
+      }
+    }
+    return targets.size;
+  }, [detail, subagents]);
 
   const currentRun = detail?.run ?? runs.find((r) => r.id === selectedSwarmId) ?? null;
   const activePhaseIdx = currentRun ? phaseIndexForStatus(currentRun.status) : -1;
@@ -1094,154 +1165,217 @@ export function SwarmTopologyView({
         </div>
       )}
 
-      <div className="swarm-shell">
-        {/* 1. LEFT PANEL: Swarm Runs History & Launcher */}
+      <div className={`swarm-shell swarm-horizontal ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+        {/* 1. LEFT PANEL: Swarm Runs History & Launcher (Collapsible) */}
         <aside className="card swarm-sidebar">
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-            <button
-              className="primary"
-              style={{ flex: 1 }}
-              onClick={() => {
-                setError(null);
-                setLauncherOpen(true);
-              }}
-            >
-              + Chạy Swarm mới
-            </button>
-            <button
-              title="Làm mới danh sách"
-              onClick={() => {
-                loadRuns();
-                if (selectedSwarmId) loadDetail(selectedSwarmId);
-              }}
-            >
-              ↻
-            </button>
-          </div>
-
-          <div className="section-title" style={{ marginTop: 4, marginBottom: 0 }}>
-            Lịch sử Swarm ({runs.length})
-          </div>
-
-          <div className="swarm-run-list">
-            {runs.length === 0 ? (
-              <div
-                style={{
-                  fontSize: 12,
-                  color: "var(--muted)",
-                  padding: "18px 8px",
-                  textAlign: "center",
+          {sidebarCollapsed ? (
+            <div className="swarm-sidebar-collapsed-rail">
+              <button
+                type="button"
+                className="swarm-sidebar-toggle-btn"
+                title="Mở rộng lịch sử Swarm"
+                aria-label="Mở rộng lịch sử Swarm"
+                onClick={() => setSidebarCollapsed(false)}
+              >
+                ▶
+              </button>
+              <button
+                type="button"
+                className="primary swarm-sidebar-toggle-btn"
+                title="Chạy Swarm mới"
+                aria-label="Chạy Swarm mới"
+                onClick={() => {
+                  setError(null);
+                  setLauncherOpen(true);
                 }}
               >
-                Chưa có phiên Swarm nào. Nhấn <strong>+ Chạy Swarm mới</strong> để điều phối đội
-                ngũ Agent song song.
+                +
+              </button>
+              <button
+                type="button"
+                className="swarm-sidebar-toggle-btn"
+                title="Làm mới danh sách"
+                aria-label="Làm mới danh sách"
+                onClick={() => {
+                  loadRuns();
+                  if (selectedSwarmId) loadDetail(selectedSwarmId);
+                }}
+              >
+                ↻
+              </button>
+              <span className="swarm-sidebar-count-pill" title={`${runs.length} phiên Swarm`}>
+                {runs.length}
+              </span>
+            </div>
+          ) : (
+            <>
+              <div className="swarm-sidebar-toolbar">
+                <button
+                  className="primary"
+                  style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap" }}
+                  onClick={() => {
+                    setError(null);
+                    setLauncherOpen(true);
+                  }}
+                >
+                  + Chạy Swarm mới
+                </button>
+                <button
+                  type="button"
+                  className="swarm-sidebar-toggle-btn"
+                  title="Làm mới danh sách"
+                  aria-label="Làm mới danh sách"
+                  onClick={() => {
+                    loadRuns();
+                    if (selectedSwarmId) loadDetail(selectedSwarmId);
+                  }}
+                >
+                  ↻
+                </button>
+                <button
+                  type="button"
+                  className="swarm-sidebar-toggle-btn"
+                  title="Thu gọn lịch sử Swarm để mở rộng sơ đồ"
+                  aria-label="Thu gọn lịch sử Swarm"
+                  onClick={() => setSidebarCollapsed(true)}
+                >
+                  ◀
+                </button>
               </div>
-            ) : (
-              runs.map((run) => {
-                const st = swarmStatusMeta(run.status);
-                const active = isSwarmActive(run.status);
-                const selected = run.id === selectedSwarmId;
-                return (
+
+              <div className="section-title" style={{ marginTop: 4, marginBottom: 0 }}>
+                Lịch sử Swarm ({runs.length})
+              </div>
+
+              <div className="swarm-run-list">
+                {runs.length === 0 ? (
                   <div
-                    key={run.id}
-                    className={`swarm-run-card ${selected ? "active" : ""}`}
-                    onClick={() => setSelectedSwarmId(run.id)}
+                    style={{
+                      fontSize: 12,
+                      color: "var(--muted)",
+                      padding: "18px 8px",
+                      textAlign: "center",
+                    }}
                   >
-                    <div
-                      style={{
-                        fontWeight: 600,
-                        fontSize: 13,
-                        marginBottom: 6,
-                        display: "-webkit-box",
-                        WebkitLineClamp: 2,
-                        WebkitBoxOrient: "vertical",
-                        overflow: "hidden",
-                      }}
-                    >
-                      {stripMarkdown(run.goal || run.userPrompt)}
-                    </div>
-
-                    <div
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        gap: 5,
-                        alignItems: "center",
-                        marginBottom: run.selectedSkills.length > 0 ? 6 : 0,
-                      }}
-                    >
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                          fontSize: 11,
-                          fontWeight: 600,
-                          padding: "1px 7px",
-                          borderRadius: 999,
-                          background: st.bg,
-                          color: st.color,
-                          border: `1px solid ${st.border}`,
-                        }}
+                    Chưa có phiên Swarm nào. Nhấn <strong>+ Chạy Swarm mới</strong> để điều phối đội
+                    ngũ Agent song song.
+                  </div>
+                ) : (
+                  runs.map((run) => {
+                    const st = swarmStatusMeta(run.status);
+                    const active = isSwarmActive(run.status);
+                    const selected = run.id === selectedSwarmId;
+                    const rerunning = rerunningId === run.id;
+                    return (
+                      <div
+                        key={run.id}
+                        className={`swarm-run-card ${selected ? "active" : ""}`}
+                        onClick={() => setSelectedSwarmId(run.id)}
                       >
-                        {active && <span className="swarm-pulse-dot" />}
-                        {st.label}
-                      </span>
+                        <div className="swarm-run-card-head">
+                          <div className="swarm-run-card-title">
+                            {stripMarkdown(run.goal || run.userPrompt)}
+                          </div>
+                          {!active && (
+                            <button
+                              type="button"
+                              className="swarm-rerun-icon-btn"
+                              disabled={rerunningId !== null}
+                              title="Chạy lại Swarm với Skill mới nhất"
+                              aria-label="Chạy lại Swarm với Skill mới nhất"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRerunSwarm(run);
+                              }}
+                            >
+                              {rerunning ? "…" : "↻"}
+                            </button>
+                          )}
+                        </div>
 
-                      <span className="badge" style={{ fontSize: 10 }}>
-                        Sửa: {run.reworkRound}/{run.maxReworkRounds}
-                      </span>
-
-                      <span
-                        className="token-pill"
-                        style={{ fontSize: 10, padding: "1px 6px" }}
-                        title={`Tổng: ${(run.tokenIn + run.tokenOut).toLocaleString()} tokens (${run.tokenIn.toLocaleString()} in / ${run.tokenOut.toLocaleString()} out)`}
-                      >
-                        🪙 {formatTokens(run.tokenIn + run.tokenOut)}
-                      </span>
-
-                      {run.evaluationScore !== null && (
-                        <span
-                          className="badge"
+                        <div
                           style={{
-                            fontSize: 10,
-                            background: "#f8fafc",
-                            border: `1px solid ${scoreColor(run.evaluationScore)}`,
-                            color: scoreColor(run.evaluationScore),
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: 5,
+                            alignItems: "center",
+                            marginBottom: run.selectedSkills.length > 0 ? 6 : 0,
                           }}
                         >
-                          ★ {run.evaluationScore}/100
-                        </span>
-                      )}
-                    </div>
-
-                    {run.selectedSkills.length > 0 && (
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                        {run.selectedSkills.slice(0, 3).map((sk) => (
                           <span
-                            key={sk}
-                            className="badge"
                             style={{
-                              fontSize: 10,
-                              background: "#ede9fe",
-                              color: "#5b21b6",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              background: st.bg,
+                              color: st.color,
+                              border: `1px solid ${st.border}`,
                             }}
                           >
-                            ✦ {sk}
+                            {active && <span className="swarm-pulse-dot" />}
+                            {st.label}
                           </span>
-                        ))}
-                        {run.selectedSkills.length > 3 && (
+
                           <span className="badge" style={{ fontSize: 10 }}>
-                            +{run.selectedSkills.length - 3}
+                            Sửa: {run.reworkRound}/{run.maxReworkRounds}
                           </span>
+
+                          <span
+                            className="token-pill"
+                            style={{ fontSize: 10, padding: "1px 6px" }}
+                            title={`Tổng: ${(run.tokenIn + run.tokenOut).toLocaleString()} tokens (${run.tokenIn.toLocaleString()} in / ${run.tokenOut.toLocaleString()} out)`}
+                          >
+                            🪙 {formatTokens(run.tokenIn + run.tokenOut)}
+                          </span>
+
+                          {run.evaluationScore !== null && (
+                            <span
+                              className="badge"
+                              style={{
+                                fontSize: 10,
+                                background: "#f8fafc",
+                                border: `1px solid ${scoreColor(run.evaluationScore)}`,
+                                color: scoreColor(run.evaluationScore),
+                              }}
+                            >
+                              ★ {run.evaluationScore}/100
+                            </span>
+                          )}
+                        </div>
+
+                        {run.selectedSkills.length > 0 && (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                            {run.selectedSkills.slice(0, 3).map((sk) => (
+                              <span
+                                key={sk}
+                                className="badge"
+                                style={{
+                                  fontSize: 10,
+                                  background: "#ede9fe",
+                                  color: "#5b21b6",
+                                }}
+                              >
+                                ✦ {sk}
+                              </span>
+                            ))}
+                            {run.selectedSkills.length > 3 && (
+                              <span className="badge" style={{ fontSize: 10 }}>
+                                +{run.selectedSkills.length - 3}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </aside>
 
         {/* RIGHT WORKSPACE: Phase Stepper + Visual Topology + 4-Tab Inspector */}
@@ -1335,6 +1469,19 @@ export function SwarmTopologyView({
                         ✦ {sk}
                       </span>
                     ))}
+                    {!isSwarmActive(currentRun.status) && (
+                      <button
+                        type="button"
+                        className="swarm-rerun-btn"
+                        disabled={rerunningId !== null}
+                        title="Nạp lại Skill (.md) mới nhất từ ổ đĩa và chạy lại Swarm này (tối đa 10 vòng sửa)"
+                        onClick={() => handleRerunSwarm(currentRun)}
+                      >
+                        {rerunningId === currentRun.id
+                          ? "Đang khởi chạy lại..."
+                          : "↻ Chạy lại Swarm (Skill mới nhất)"}
+                      </button>
+                    )}
                     {isSwarmActive(currentRun.status) && (
                       <button className="danger" onClick={handleCancelSwarm}>
                         Hủy Swarm
@@ -1433,9 +1580,16 @@ export function SwarmTopologyView({
                 </div>
               </div>
 
-              {/* 4. INTERACTIVE VISUAL TOPOLOGY DIAGRAM */}
-              <div className="swarm-canvas">
-                <div ref={canvasInnerRef} className="swarm-canvas-inner">
+              {/* 4. INTERACTIVE HORIZONTAL VISUAL TOPOLOGY DIAGRAM */}
+              <div ref={canvasRef} className="swarm-canvas">
+                <div
+                  ref={canvasInnerRef}
+                  className="swarm-canvas-inner"
+                  style={{
+                    paddingBottom:
+                      reworkTargetCount > 0 ? 64 + reworkTargetCount * 28 : 48,
+                  }}
+                >
                   {/* SVG Animated Connections */}
                   <svg className="swarm-svg-layer" width={svgSize.w} height={svgSize.h}>
                     <defs>
@@ -1510,6 +1664,8 @@ export function SwarmTopologyView({
                         animated = true;
                       }
 
+                      const pillWidth = ed.label ? Math.max(88, ed.label.length * 6.5 + 18) : 0;
+
                       return (
                         <g key={ed.id}>
                           <path
@@ -1522,11 +1678,14 @@ export function SwarmTopologyView({
                             markerEnd={marker}
                           />
                           {ed.label && ed.labelX !== undefined && ed.labelY !== undefined && (
-                            <g transform={`translate(${ed.labelX}, ${ed.labelY})`}>
+                            <g
+                              className="swarm-edge-label-pill"
+                              transform={`translate(${ed.labelX}, ${ed.labelY})`}
+                            >
                               <rect
-                                x={-4}
-                                y={-11}
-                                width={ed.label.length * 6.5 + 14}
+                                x={-pillWidth / 2}
+                                y={-10}
+                                width={pillWidth}
                                 height={20}
                                 rx={10}
                                 fill="#fffbeb"
@@ -1534,8 +1693,9 @@ export function SwarmTopologyView({
                                 strokeWidth={1}
                               />
                               <text
-                                x={3}
-                                y={3}
+                                x={0}
+                                y={3.5}
+                                textAnchor="middle"
                                 fontSize={10}
                                 fontWeight={700}
                                 fill="#b45309"
@@ -1549,65 +1709,49 @@ export function SwarmTopologyView({
                     })}
                   </svg>
 
-                  {/* Left/Center Pipeline Column: Orchestrator -> Subagent Waves -> Evaluator */}
-                  <div className="swarm-pipeline-col">
-                    {/* Orchestrator Row */}
-                    {orchestrators.length > 0 ? (
-                      <div className="swarm-wave-row">
-                        {orchestrators.map((orch) => renderNodeCard(orch))}
-                      </div>
-                    ) : (
-                      <div
-                        className="card"
-                        style={{
-                          padding: "10px 16px",
-                          fontSize: 12,
-                          color: "var(--muted)",
-                        }}
-                      >
-                        🧭 Đang khởi tạo Orchestrator...
-                      </div>
-                    )}
-
-                    {/* Parallel Subagent Waves */}
-                    {waves.length > 0 ? (
-                      waves.map((waveAgents, waveIdx) => (
-                        <div key={waveIdx} className="swarm-wave-group">
-                          <span
-                            className="badge"
-                            style={{
-                              fontSize: 10,
-                              background: "#e0f2fe",
-                              color: "#0369a1",
-                            }}
-                          >
-                            Wave {waveIdx + 1} •{" "}
-                            {waveAgents.length > 1
-                              ? `${waveAgents.length} Worker song song`
-                              : "1 Worker"}
-                          </span>
-                          <div className="swarm-wave-row">
-                            {waveAgents.map((sub) => renderNodeCard(sub))}
-                          </div>
+                  {/* Stage 1: Orchestrator Column */}
+                  <div className="swarm-stage-col">
+                    <span className="swarm-stage-header orchestrator">🧭 Orchestrator</span>
+                    <div className="swarm-wave-col">
+                      {orchestrators.length > 0 ? (
+                        orchestrators.map((orch) => renderNodeCard(orch))
+                      ) : (
+                        <div className="card swarm-stage-placeholder">
+                          🧭 Đang khởi tạo Orchestrator...
                         </div>
-                      ))
-                    ) : (
-                      <div
-                        className="card"
-                        style={{
-                          padding: "12px 18px",
-                          fontSize: 12,
-                          color: "var(--muted)",
-                          borderStyle: "dashed",
-                        }}
-                      >
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Stage 2..N: Parallel Subagent Wave Columns */}
+                  {waves.length > 0 ? (
+                    waves.map((waveAgents, waveIdx) => (
+                      <div key={waveIdx} className="swarm-stage-col">
+                        <span className="swarm-stage-header wave">
+                          Wave {waveIdx + 1} •{" "}
+                          {waveAgents.length > 1
+                            ? `${waveAgents.length} Worker song song`
+                            : "1 Worker"}
+                        </span>
+                        <div className="swarm-wave-col">
+                          {waveAgents.map((sub) => renderNodeCard(sub))}
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="swarm-stage-col">
+                      <span className="swarm-stage-header wave">Wave 1 • Workers</span>
+                      <div className="card swarm-stage-placeholder">
                         ⚙️ Chưa có Worker Subagent — Orchestrator đang phân tích & lập kế hoạch...
                       </div>
-                    )}
+                    </div>
+                  )}
 
-                    {/* Evaluator Row */}
-                    {evaluators.length > 0 && (
-                      <div className="swarm-wave-row">
+                  {/* Final Stage: Evaluator Column */}
+                  {evaluators.length > 0 && (
+                    <div className="swarm-stage-col">
+                      <span className="swarm-stage-header evaluator">⚖️ Evaluator</span>
+                      <div className="swarm-wave-col">
                         {evaluators.map((ev) =>
                           renderNodeCard(
                             ev,
@@ -1617,8 +1761,8 @@ export function SwarmTopologyView({
                           ),
                         )}
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -2417,13 +2561,15 @@ export function SwarmTopologyView({
               }}
             >
               <div className="form-field" style={{ marginBottom: 0 }}>
-                <label>Số vòng làm lại tối đa (Rework Rounds)</label>
+                <label>Số vòng làm lại tối đa (0–10 vòng)</label>
                 <input
                   type="number"
                   min={0}
-                  max={5}
+                  max={10}
                   value={maxReworkRounds}
-                  onChange={(e) => setMaxReworkRounds(Number(e.target.value))}
+                  onChange={(e) =>
+                    setMaxReworkRounds(Math.max(0, Math.min(10, Number(e.target.value) || 0)))
+                  }
                 />
               </div>
               <div

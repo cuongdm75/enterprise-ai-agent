@@ -725,6 +725,13 @@ export interface StartSwarmInput {
   autoApplySkillImprovements?: boolean;
 }
 
+export interface RerunSwarmInput {
+  swarmId: string;
+  maxReworkRounds?: number;
+  skillHints?: string[];
+  autoApplySkillImprovements?: boolean;
+}
+
 // ---- Session 8: Agent Stream Events, Checkpoints, HITL, MCP Inventory & LLM Gateway ----
 
 export interface ExecutionPlan {
@@ -1764,6 +1771,7 @@ export const api = {
       title,
     }),
   startSwarm: (input: StartSwarmInput) => invoke<SwarmRun>("start_swarm", { input }),
+  rerunSwarm: (input: RerunSwarmInput) => invoke<SwarmRun>("rerun_swarm", { input }),
   listSwarmRuns: () => invoke<SwarmRun[]>("list_swarm_runs"),
   getSwarmDetail: (swarmId: string) =>
     invoke<SwarmDetailDto>("get_swarm_detail", { swarmId }),

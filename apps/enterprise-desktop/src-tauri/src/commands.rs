@@ -15,7 +15,8 @@ use agent_storage::secrets;
 use agent_types::{
     AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, GatewayRouteConfig,
     HitlLevel, Job, LlmConfig, LlmModelProfile, PermissionTier, Role, SaveSkillInput,
-    SkillDocument, SkillImprovementProposal, StartSwarmInput, SwarmDetailDto, SwarmRun,
+    SkillDocument, SkillImprovementProposal, RerunSwarmInput, StartSwarmInput, SwarmDetailDto,
+    SwarmRun,
 };
 use llm_gateway::{ProviderKind, WebProviderKind, is_web_model_alias};
 use serde::{Deserialize, Serialize};
@@ -1265,6 +1266,56 @@ pub fn start_swarm(
             Ok(detail) => detail.run.status.as_str().to_string(),
             Err(e) => {
                 tracing::error!(swarm_id = %swarm_id, error = %e, "background swarm run failed");
+                "failed".to_string()
+            }
+        };
+        rt_bg.persist_job_model_attribution(&job_id);
+        drop(_guard);
+        let _ = app_bg.emit(
+            "swarm-updated",
+            SwarmUpdatedEvent {
+                swarm_id,
+                job_id: job_id.clone(),
+                status: final_status.clone(),
+            },
+        );
+        emit_job_updated(&app_bg, &job_id, &final_status, None);
+    });
+
+    Ok(run)
+}
+
+#[tauri::command]
+pub fn rerun_swarm(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    input: RerunSwarmInput,
+) -> Result<SwarmRun, String> {
+    let skill_hints = input.skill_hints.clone().unwrap_or_default();
+    let auto_apply = input.auto_apply_skill_improvements.unwrap_or(false);
+    let sink: Arc<dyn SwarmEventSink> = Arc::new(TauriSwarmEventSink { app: app.clone() });
+    let (run, orchestrator) = rt
+        .create_rerun_swarm_run(input, sink, None)
+        .map_err(err_str)?;
+
+    let job_guard = rt.try_acquire_job_guard(&run.job_id).map_err(err_str)?;
+    let swarm_id = run.id.clone();
+    let job_id = run.job_id.clone();
+    emit_job_updated(&app, &job_id, "queued", None);
+
+    let rt_bg = Arc::clone(rt.inner());
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = job_guard;
+        let final_status = match llm_gateway::scope_job_id(
+            job_id.clone(),
+            orchestrator.execute_run(&swarm_id, &skill_hints, auto_apply),
+        )
+        .await
+        {
+            Ok(detail) => detail.run.status.as_str().to_string(),
+            Err(e) => {
+                tracing::error!(swarm_id = %swarm_id, error = %e, "background swarm rerun failed");
                 "failed".to_string()
             }
         };

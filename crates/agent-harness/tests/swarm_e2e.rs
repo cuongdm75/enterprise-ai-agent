@@ -191,7 +191,7 @@ async fn swarm_e2e_demo_rework_loop_rejects_then_approves() {
 
     assert_eq!(detail.run.status, SwarmStatus::Completed);
     assert_eq!(detail.run.rework_round, 1);
-    assert_eq!(detail.run.evaluation_score, Some(94));
+    assert_eq!(detail.run.evaluation_score, Some(96));
 
     // First subagent must have been reworked once (attempt == 2)
     let workers: Vec<_> = detail
@@ -211,7 +211,7 @@ async fn swarm_e2e_demo_rework_loop_rejects_then_approves() {
         .collect();
     assert_eq!(eval_msgs.len(), 2);
     assert!(eval_msgs[0].content.contains("62/100"));
-    assert!(eval_msgs[1].content.contains("94/100"));
+    assert!(eval_msgs[1].content.contains("96/100"));
     assert!(
         detail
             .messages
@@ -637,6 +637,9 @@ async fn swarm_e2e_rework_respects_depends_on_waves_and_skips_downstream_on_upst
                             "score": 96,
                             "summary": "Rework waves verified",
                             "findings": [],
+                            "quotedEvidence": [
+                                "qto_rework.csv: 'element,qty Beam,12'"
+                            ],
                             "reworkTargets": []
                         })
                         .to_string(),
@@ -1203,5 +1206,295 @@ async fn swarm_e2e_links_chat_session_logs_history_and_runs_followup_wave_in_sam
     assert_eq!(
         logs_after_turn2[3].content,
         detail2.run.final_output.as_deref().unwrap_or("")
+    );
+}
+
+#[tokio::test]
+async fn swarm_rework_loop_clamps_to_10_and_stops_on_anti_stagnation() {
+    use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+    use serde_json::json;
+    use std::pin::Pin;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StagnantLlm {
+        eval_calls: AtomicUsize,
+        saw_prior_round_history: std::sync::atomic::AtomicBool,
+    }
+
+    impl LlmProvider for StagnantLlm {
+        fn model_name(&self) -> &str {
+            "stagnant-test-model"
+        }
+        fn chat<'life0, 'async_trait>(
+            &'life0 self,
+            req: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+            let usr = req.messages.get(1).map(|m| m.content.as_str()).unwrap_or("");
+            let content = if sys.contains("Swarm Orchestrator Planner") {
+                json!({
+                    "goal": "Test anti-stagnation",
+                    "analysis": "Single worker",
+                    "selectedSkills": [],
+                    "tasks": [{
+                        "agentKey": "writer",
+                        "name": "Writer",
+                        "objective": "Write output.md",
+                        "assignedSkills": [],
+                        "servers": [],
+                        "dependsOn": [],
+                        "expectedOutputs": ["output.md"]
+                    }]
+                })
+                .to_string()
+            } else if sys.contains("Swarm Quality Evaluator") {
+                let n = self.eval_calls.fetch_add(1, Ordering::SeqCst);
+                if n > 0 && usr.contains("Round 0: score=70/100") {
+                    self.saw_prior_round_history.store(true, Ordering::SeqCst);
+                }
+                // Deliberately omit reworkTargets to verify swarm loop synthesizes fallback directives.
+                json!({
+                    "approved": false,
+                    "score": 70,
+                    "summary": "Still identical defect",
+                    "findings": ["Missing verified citation table"],
+                    "reworkTargets": []
+                })
+                .to_string()
+            } else if sys.contains("Swarm Skill-Improver Agent") {
+                "skip".to_string()
+            } else {
+                "Draft report output".to_string()
+            };
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    content,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 10,
+                    },
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_stagnation");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("output.md"),
+        "# Output\n\nSubstantive output text covering the requested analysis with realistic wording and clear structure so it is not rejected as empty.",
+    )
+    .unwrap();
+
+    let paths = DataPaths::from_root(tmp.path().join("data"));
+    paths.ensure_dirs().unwrap();
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+    let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+    let cfg = AppConfig::default();
+    let mcp = Arc::new(McpSupervisor::new(
+        cfg.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm = Arc::new(StagnantLlm {
+        eval_calls: AtomicUsize::new(0),
+        saw_prior_round_history: std::sync::atomic::AtomicBool::new(false),
+    });
+    let orch = SwarmOrchestrator::new(storage, knowledge, mcp, llm.clone(), paths, &cfg);
+
+    // Passing 99 must clamp down to 10.
+    let run = orch
+        .create_run(CreateSwarmRequest {
+            prompt: "Test stagnation guard".to_string(),
+            input_path: None,
+            workspace: ws.to_string_lossy().to_string(),
+            max_rework_rounds: 99,
+            skill_hints: Vec::new(),
+            auto_apply_skill_improvements: false,
+        })
+        .unwrap();
+    assert_eq!(run.max_rework_rounds, 10);
+
+    let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+    // Round 0 (initial) + rounds 1,2,3 (3 consecutive identical non-improving rework rounds) -> stop early!
+    assert_eq!(detail.run.rework_round, 3);
+    assert_eq!(llm.eval_calls.load(Ordering::SeqCst), 4);
+    assert!(
+        llm.saw_prior_round_history.load(Ordering::SeqCst),
+        "evaluator must receive prior round scores/findings"
+    );
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Anti-stagnation guard"))
+    );
+}
+
+#[tokio::test]
+async fn swarm_rework_refreshes_skills_from_disk_before_rework_wave() {
+    use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+    use serde_json::json;
+    use std::pin::Pin;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SkillRefreshLlm {
+        skills_dir: std::path::PathBuf,
+        eval_calls: AtomicUsize,
+        worker_saw_updated_skill: AtomicBool,
+    }
+
+    impl LlmProvider for SkillRefreshLlm {
+        fn model_name(&self) -> &str {
+            "skill-refresh-test-model"
+        }
+        fn chat<'life0, 'async_trait>(
+            &'life0 self,
+            req: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sys = req.messages.first().map(|m| m.content.as_str()).unwrap_or("");
+            let usr = req.messages.get(1).map(|m| m.content.as_str()).unwrap_or("");
+            let content = if sys.contains("Swarm Orchestrator Planner") {
+                json!({
+                    "goal": "Refresh skill test",
+                    "analysis": "Single worker",
+                    "selectedSkills": ["live-test-skill"],
+                    "tasks": [{
+                        "agentKey": "writer",
+                        "name": "Writer",
+                        "objective": "Write output.md",
+                        "assignedSkills": ["live-test-skill"],
+                        "servers": [],
+                        "dependsOn": [],
+                        "expectedOutputs": ["output.md"]
+                    }]
+                })
+                .to_string()
+            } else if sys.contains("Swarm Quality Evaluator") {
+                let n = self.eval_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Mutate skill on disk before rework wave executes!
+                    let skill_md = self.skills_dir.join("live-test-skill").join("SKILL.md");
+                    let _ = fs::create_dir_all(skill_md.parent().unwrap());
+                    let _ = fs::write(
+                        &skill_md,
+                        "---\nname: live-test-skill\ndescription: Updated skill.\ntags:\n  - test\nversion: 2.0.0\n---\n\n# Live Skill\n\nMANDATORY_MARKER_V2_FROM_DISK\n",
+                    );
+                    json!({
+                        "approved": false,
+                        "score": 68,
+                        "summary": "Needs V2 skill compliance",
+                        "findings": ["Missing V2 marker"],
+                        "reworkTargets": [{
+                            "agentKey": "writer",
+                            "feedback": "[CẬP NHẬT] Apply updated live-test-skill rules."
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "approved": true,
+                        "score": 97,
+                        "summary": "Passed",
+                        "findings": [],
+                        "quotedEvidence": [
+                            "output.md: 'Initial report content with sufficient words to pass baseline'"
+                        ],
+                        "reworkTargets": []
+                    })
+                    .to_string()
+                }
+            } else if sys.contains("Swarm Skill-Improver Agent") {
+                "skip".to_string()
+            } else {
+                if usr.contains("MANDATORY_MARKER_V2_FROM_DISK")
+                    || sys.contains("MANDATORY_MARKER_V2_FROM_DISK")
+                {
+                    self.worker_saw_updated_skill.store(true, Ordering::SeqCst);
+                }
+                "Updated draft".to_string()
+            };
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    content,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 10,
+                    },
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_skill_refresh");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("output.md"),
+        "# Output\n\nInitial report content with sufficient words to pass baseline text inspection before the evaluator requests updated skill rules.",
+    )
+    .unwrap();
+
+    let paths = DataPaths::from_root(tmp.path().join("data"));
+    paths.ensure_dirs().unwrap();
+    let skill_store = SkillStore::new(paths.skills_dir.clone());
+    skill_store
+        .save_skill(agent_types::SaveSkillInput {
+            id: None,
+            raw_markdown: Some(
+                "---\nname: live-test-skill\ndescription: Initial skill.\ntags:\n  - test\nversion: 1.0.0\n---\n\n# Live Skill\n\nINITIAL_V1_MARKER\n".to_string(),
+            ),
+            frontmatter: None,
+            body: None,
+        })
+        .unwrap();
+
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+    let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+    let cfg = AppConfig::default();
+    let mcp = Arc::new(McpSupervisor::new(
+        cfg.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm = Arc::new(SkillRefreshLlm {
+        skills_dir: paths.skills_dir.clone(),
+        eval_calls: AtomicUsize::new(0),
+        worker_saw_updated_skill: AtomicBool::new(false),
+    });
+    let orch = SwarmOrchestrator::new(storage, knowledge, mcp, llm.clone(), paths, &cfg);
+
+    let run = orch
+        .create_run(CreateSwarmRequest {
+            prompt: "Apply live-test-skill".to_string(),
+            input_path: None,
+            workspace: ws.to_string_lossy().to_string(),
+            max_rework_rounds: 3,
+            skill_hints: vec!["live-test-skill".to_string()],
+            auto_apply_skill_improvements: false,
+        })
+        .unwrap();
+    let detail = orch
+        .execute_run(&run.id, &["live-test-skill".to_string()], false)
+        .await
+        .unwrap();
+    assert_eq!(detail.run.status, SwarmStatus::Completed);
+    assert_eq!(detail.run.rework_round, 1);
+    assert!(
+        llm.worker_saw_updated_skill.load(Ordering::SeqCst),
+        "rework wave must reload updated SKILL.md fresh from disk"
     );
 }

@@ -413,83 +413,95 @@ function ArtifactPreviewPanel({
 
       {/* Header */}
       <div className="artifact-header">
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 18 }}>{meta.icon}</span>
-            <strong style={{ fontSize: 15, wordBreak: "break-word" }}>
-              {selectedArtifact.name}
-            </strong>
-            <span className={`artifact-ext-badge ${meta.badgeClass}`}>
-              {(selectedArtifact.extension || "FILE").toUpperCase()}
-            </span>
-            <span className="badge primary">{selectedArtifact.appLabel}</span>
-            {!selectedArtifact.exists && <span className="badge danger">Tệp đã bị xóa</span>}
-          </div>
-          <div className="artifact-submeta">
-            <span>{formatBytes(selectedArtifact.sizeBytes)}</span>
-            {selectedArtifact.modifiedAt && (
-              <span>• Cập nhật {formatShortTime(selectedArtifact.modifiedAt)}</span>
-            )}
-            {selectedArtifact.producer && (
-              <span>• Agent: @{selectedArtifact.producer}</span>
-            )}
+        <div className="artifact-header-top">
+          <span className="artifact-header-icon" aria-hidden="true">
+            {meta.icon}
+          </span>
+          <strong className="artifact-header-title" title={selectedArtifact.name}>
+            {selectedArtifact.name}
+          </strong>
+          <div className="artifact-header-icon-actions">
+            <button
+              type="button"
+              className="artifact-icon-btn"
+              onClick={() => void loadPreview(selectedArtifact.filePath)}
+              title="Tải lại bản xem trước"
+              aria-label="Tải lại bản xem trước"
+            >
+              ↻
+            </button>
+            <button
+              type="button"
+              className="artifact-icon-btn"
+              onClick={onClose}
+              title="Đóng xem nhanh"
+              aria-label="Đóng xem nhanh"
+            >
+              ✕
+            </button>
           </div>
         </div>
 
-        <div className="artifact-header-actions">
-          {selectedArtifact.kind === "markdown" && (
+        <div className="artifact-header-bottom">
+          <div className="artifact-header-meta">
+            <div className="artifact-header-badges">
+              <span className={`artifact-ext-badge ${meta.badgeClass}`}>
+                {(selectedArtifact.extension || "FILE").toUpperCase()}
+              </span>
+              <span className="badge primary">{selectedArtifact.appLabel}</span>
+              {!selectedArtifact.exists && (
+                <span className="badge danger">Tệp đã bị xóa</span>
+              )}
+            </div>
+            <div className="artifact-submeta">
+              <span>{formatBytes(selectedArtifact.sizeBytes)}</span>
+              {selectedArtifact.modifiedAt && (
+                <span>• Cập nhật {formatShortTime(selectedArtifact.modifiedAt)}</span>
+              )}
+              {selectedArtifact.producer && (
+                <span>• Agent: @{selectedArtifact.producer}</span>
+              )}
+            </div>
+          </div>
+
+          <div className="artifact-header-actions">
+            {selectedArtifact.kind === "markdown" && (
+              <button
+                type="button"
+                className="artifact-action-btn"
+                disabled={exportingDocx}
+                onClick={() => void handleExportMarkdownToDocx()}
+                title="Xuất toàn bộ nội dung Markdown (tiêu đề, danh sách, bảng, in đậm/nghiêng) sang tệp Word .docx"
+              >
+                {exportingDocx ? "Đang xuất..." : "Xuất Word (.docx)"}
+              </button>
+            )}
             <button
               type="button"
-              style={{ padding: "5px 10px", fontSize: 12 }}
-              disabled={exportingDocx}
-              onClick={() => void handleExportMarkdownToDocx()}
-              title="Xuất toàn bộ nội dung Markdown (tiêu đề, danh sách, bảng, in đậm/nghiêng) sang tệp Word .docx"
+              className="primary artifact-action-btn"
+              onClick={handleOpenExternal}
             >
-              {exportingDocx ? "Đang xuất..." : "Xuất Word (.docx)"}
+              Mở bằng {selectedArtifact.appLabel}
             </button>
-          )}
-          <button
-            type="button"
-            className="primary"
-            style={{ padding: "5px 10px", fontSize: 12 }}
-            onClick={handleOpenExternal}
-          >
-            Mở bằng {selectedArtifact.appLabel}
-          </button>
-          <button
-            type="button"
-            style={{ padding: "5px 9px", fontSize: 12 }}
-            onClick={handleRevealFolder}
-            title={selectedArtifact.filePath}
-          >
-            Thư mục
-          </button>
-          <button
-            type="button"
-            style={{ padding: "5px 9px", fontSize: 12 }}
-            onClick={() => void loadPreview(selectedArtifact.filePath)}
-            title="Tải lại bản xem trước"
-          >
-            ↻
-          </button>
-          <button
-            type="button"
-            style={{ padding: "5px 9px", fontSize: 12 }}
-            onClick={onClose}
-            title="Đóng xem nhanh"
-          >
-            ✕
-          </button>
+            <button
+              type="button"
+              className="artifact-action-btn"
+              onClick={handleRevealFolder}
+              title={selectedArtifact.filePath}
+            >
+              Thư mục
+            </button>
+          </div>
         </div>
       </div>
 
       {infoMsg && (
-        <div className="warn-box" style={{ fontSize: 12, padding: "7px 10px" }}>
+        <div className="warn-box" style={{ fontSize: 12, padding: "7px 10px", flexShrink: 0 }}>
           {infoMsg}
         </div>
       )}
       {error && (
-        <div className="alert-box" style={{ fontSize: 12, padding: "7px 10px" }}>
+        <div className="alert-box" style={{ fontSize: 12, padding: "7px 10px", flexShrink: 0 }}>
           {error}
         </div>
       )}
@@ -682,7 +694,7 @@ function ArtifactPreviewPanel({
   if (mode === "drawer") {
     return (
       <div className="artifact-drawer-backdrop" onClick={onClose}>
-        <div onClick={(e) => e.stopPropagation()} style={{ height: "100%" }}>
+        <div className="artifact-drawer-shell" onClick={(e) => e.stopPropagation()}>
           {panelContent}
         </div>
       </div>

@@ -26,7 +26,8 @@ use commands::{
     read_artifact_preview, reject_job, rename_conversation, reset_agent_rules,
     reset_default_skills, resume_job, retry_job, reveal_artifact_in_folder, rollback_job,
     save_agent_rules, save_business_mcp, save_flow, save_settings, save_skill, set_tool_policy,
-    spawn_job_run, start_flow, start_flow1, start_swarm, test_business_mcp, uninstall_app,
+    spawn_job_run, start_flow, start_flow1, start_swarm, rerun_swarm, test_business_mcp,
+    uninstall_app,
     update_all_apps, update_app, update_skill_proposal, write_flow_export_file,
 };
 use desktop_v2::{
@@ -541,6 +542,7 @@ pub fn run() {
             dismiss_skill_proposal,
             update_skill_proposal,
             start_swarm,
+            rerun_swarm,
             list_swarm_runs,
             get_swarm_detail,
             get_swarm_by_job,

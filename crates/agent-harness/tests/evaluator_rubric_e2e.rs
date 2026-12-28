@@ -478,3 +478,254 @@ async fn evaluator_e2e_parse_failure_treats_as_fail_unknown_without_high_fallbac
     assert!(final_out.contains("Cảnh báo chất lượng Swarm"));
     assert!(final_out.contains("Không xác định"));
 }
+
+#[tokio::test]
+async fn evaluator_detects_md_placeholders_empty_sections_literal_newlines_and_broken_structure() {
+    use agent_harness::evaluator::{
+        EvaluationOutcome, EvaluationStatus, enforce_rubric_and_caps, inspect_workspace_evidence,
+    };
+    use agent_types::{SwarmAgentNode, SwarmAgentRole, SwarmAgentStatus, SwarmPlan, SwarmPlanTask};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_md_defects");
+    fs::create_dir_all(&ws).unwrap();
+
+    let md_path = ws.join("market_report.md");
+    fs::write(
+        &md_path,
+        concat!(
+            "# Báo cáo thị trường\n\n",
+            "## 1. Tóm tắt\n",
+            "Nội dung phân tích chi tiết với các số liệu thực tế tuần 21-27/12/2026 về VN-Index, tỷ giá USD/VND, giá dầu Brent và triển vọng lãi suất Fed trong giai đoạn tới.\n",
+            "Dòng lỗi có literal \\n và thêm một \\n nữa trong cùng văn bản.\n\n",
+            "## 2. Mục trống chưa viết\n",
+            "##3. Heading lỗi thiếu khoảng trắng\n",
+            "Còn sót [TODO] chưa hoàn thiện.\n\n",
+            "| Cột A | Cột B | Cột C |\n",
+            "| --- | --- |\n",
+            "| 1 | 2 | 3 |\n\n",
+            "```rust\nfn unclosed() {}\n"
+        ),
+    )
+    .unwrap();
+
+    let plan = SwarmPlan {
+        goal: "Soạn báo cáo thị trường markdown".to_string(),
+        analysis: "Test".to_string(),
+        selected_skills: Vec::new(),
+        tasks: vec![SwarmPlanTask {
+            agent_key: "md-writer".to_string(),
+            name: "MD Writer".to_string(),
+            objective: "Write market_report.md".to_string(),
+            assigned_skills: Vec::new(),
+            servers: Vec::new(),
+            depends_on: Vec::new(),
+            expected_outputs: vec!["market_report.md".to_string()],
+            model: None,
+            write_scope: Vec::new(),
+            concurrency_hint: None,
+        }],
+    };
+    let workers = vec![SwarmAgentNode {
+        id: "w1".to_string(),
+        swarm_id: "sw1".to_string(),
+        agent_key: "md-writer".to_string(),
+        name: "MD Writer".to_string(),
+        role: SwarmAgentRole::Subagent,
+        status: SwarmAgentStatus::Completed,
+        model: None,
+        assigned_skills: Vec::new(),
+        servers: Vec::new(),
+        depends_on: Vec::new(),
+        objective: "Write market_report.md".to_string(),
+        attempt: 1,
+        output_summary: Some("Wrote market_report.md".to_string()),
+        artifacts: vec![md_path.to_string_lossy().to_string()],
+        error: None,
+        token_in: 10,
+        token_out: 10,
+        started_at: None,
+        finished_at: None,
+    }];
+
+    let evidence = inspect_workspace_evidence(
+        "Soạn báo cáo thị trường",
+        &ws.to_string_lossy(),
+        None,
+        &plan,
+        &workers,
+        &[],
+    );
+    let art = &evidence.artifacts[0];
+    assert!(art.placeholder_hits.iter().any(|h| h == "[TODO]"));
+    assert!(art.literal_escaped_newline_count >= 2);
+    assert!(!art.md_empty_sections.is_empty(), "expected empty md section detection");
+    assert!(
+        art.md_structure_issues.len() >= 3,
+        "expected broken heading + table mismatch + unclosed code fence, got {:?}",
+        art.md_structure_issues
+    );
+    assert!(evidence.has_hard_reject_defect());
+
+    let outcome = enforce_rubric_and_caps(
+        EvaluationOutcome {
+            approved: true,
+            score: 98,
+            summary: "Looks fine".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: Vec::new(),
+            quoted_evidence: Vec::new(),
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        },
+        &evidence,
+        &workers,
+    );
+    assert!(!outcome.approved);
+    assert!(outcome.score <= 45, "got {}", outcome.score);
+    assert!(!outcome.rework_targets.is_empty());
+    let fb = &outcome.rework_targets[0].feedback;
+    assert!(
+        fb.contains("[CHỈNH SỬA]") || fb.contains("[LÀM LẠI]") || fb.contains("[CẬP NHẬT]"),
+        "expected explicit action label in directive: {fb}"
+    );
+    assert!(fb.contains("100/100"), "expected 100/100 target criteria: {fb}");
+}
+
+#[test]
+fn evaluator_enforces_unmet_requirement_checks_and_generates_directives_below_95() {
+    use agent_harness::evaluator::{
+        EvaluationOutcome, EvaluationStatus, RequirementCheck, enforce_rubric_and_caps,
+        inspect_workspace_evidence,
+    };
+    use agent_types::{SwarmAgentNode, SwarmAgentRole, SwarmAgentStatus, SwarmPlan, SwarmPlanTask};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_unmet_req");
+    fs::create_dir_all(&ws).unwrap();
+    let file_path = ws.join("summary.md");
+    fs::write(
+        &file_path,
+        "# Summary\n\nDetailed market summary covering VN-Index trends, macroeconomic indicators, liquidity analysis, and sector outlook for the final week of December 2026 with verified numbers and clear narrative.",
+    )
+    .unwrap();
+
+    let plan = SwarmPlan {
+        goal: "Write summary".to_string(),
+        analysis: "Test".to_string(),
+        selected_skills: Vec::new(),
+        tasks: vec![SwarmPlanTask {
+            agent_key: "writer".to_string(),
+            name: "Writer".to_string(),
+            objective: "Write summary.md".to_string(),
+            assigned_skills: Vec::new(),
+            servers: Vec::new(),
+            depends_on: Vec::new(),
+            expected_outputs: vec!["summary.md".to_string()],
+            model: None,
+            write_scope: Vec::new(),
+            concurrency_hint: None,
+        }],
+    };
+    let workers = vec![SwarmAgentNode {
+        id: "w1".to_string(),
+        swarm_id: "sw2".to_string(),
+        agent_key: "writer".to_string(),
+        name: "Writer".to_string(),
+        role: SwarmAgentRole::Subagent,
+        status: SwarmAgentStatus::Completed,
+        model: None,
+        assigned_skills: Vec::new(),
+        servers: Vec::new(),
+        depends_on: Vec::new(),
+        objective: "Write summary.md".to_string(),
+        attempt: 1,
+        output_summary: Some("Done".to_string()),
+        artifacts: vec![file_path.to_string_lossy().to_string()],
+        error: None,
+        token_in: 10,
+        token_out: 10,
+        started_at: None,
+        finished_at: None,
+    }];
+
+    let evidence = inspect_workspace_evidence(
+        "Write summary",
+        &ws.to_string_lossy(),
+        None,
+        &plan,
+        &workers,
+        &[],
+    );
+
+    // 1. Unmet requirement check MUST cap & reject even if judge approved at 97.
+    let unmet = enforce_rubric_and_caps(
+        EvaluationOutcome {
+            approved: true,
+            score: 97,
+            summary: "Almost perfect".to_string(),
+            findings: Vec::new(),
+            rework_targets: Vec::new(),
+            requirement_checks: vec![
+                RequirementCheck {
+                    requirement: "REQ-1 File exists".to_string(),
+                    met: true,
+                    evidence: "summary.md: 'Detailed market summary covering VN-Index trends'".to_string(),
+                },
+                RequirementCheck {
+                    requirement: "REQ-2 Risk table".to_string(),
+                    met: false,
+                    evidence: "Missing risk matrix table".to_string(),
+                },
+            ],
+            quoted_evidence: vec![
+                "summary.md: 'Detailed market summary covering VN-Index trends'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        },
+        &evidence,
+        &workers,
+    );
+    assert!(!unmet.approved);
+    assert!(unmet.score <= 55, "half unmet should cap <= 55, got {}", unmet.score);
+    assert!(
+        unmet
+            .applied_caps
+            .iter()
+            .any(|c| c.contains("unmet_requirement_checks"))
+    );
+    assert!(!unmet.rework_targets.is_empty());
+    assert!(unmet.rework_targets[0].feedback.contains("[CẬP NHẬT]"));
+
+    // 2. Score 92 (< 95) with all requirements met still produces [CHỈNH SỬA] directive.
+    let polish = enforce_rubric_and_caps(
+        EvaluationOutcome {
+            approved: true,
+            score: 92,
+            summary: "Good".to_string(),
+            findings: vec!["Add exact timestamps for each source.".to_string()],
+            rework_targets: Vec::new(),
+            requirement_checks: vec![RequirementCheck {
+                requirement: "REQ-1 File exists".to_string(),
+                met: true,
+                evidence: "summary.md: 'Detailed market summary covering VN-Index trends'".to_string(),
+            }],
+            quoted_evidence: vec![
+                "summary.md: 'Detailed market summary covering VN-Index trends'".to_string(),
+            ],
+            applied_caps: Vec::new(),
+            score_band: None,
+            status: EvaluationStatus::Evaluated,
+        },
+        &evidence,
+        &workers,
+    );
+    assert_eq!(polish.score, 92);
+    assert_eq!(polish.rework_targets.len(), 1);
+    assert!(polish.rework_targets[0].feedback.contains("[CHỈNH SỬA]"));
+    assert!(polish.rework_targets[0].feedback.contains("100/100"));
+}

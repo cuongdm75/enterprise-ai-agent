@@ -102,6 +102,18 @@ pub struct EvaluationOutcome {
     pub status: EvaluationStatus,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorEvalRound {
+    pub round: i64,
+    pub score: i64,
+    pub approved: bool,
+    #[serde(default)]
+    pub findings: Vec<String>,
+    #[serde(default)]
+    pub applied_caps: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequirementKind {
@@ -221,6 +233,10 @@ pub struct ArtifactInspection {
     pub svg_element_count: Option<usize>,
     #[serde(default)]
     pub svg_has_viewbox: bool,
+    #[serde(default)]
+    pub md_empty_sections: Vec<String>,
+    #[serde(default)]
+    pub md_structure_issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,7 +323,7 @@ impl EvaluationEvidencePacket {
             if !a.placeholder_hits.is_empty()
                 && matches!(
                     a.extension.as_str(),
-                    "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg"
+                    "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg" | "md" | "txt"
                 )
             {
                 reasons.push(format!(
@@ -315,6 +331,28 @@ impl EvaluationEvidencePacket {
                     a.display_name,
                     a.placeholder_hits.join(", ")
                 ));
+            }
+            if matches!(a.extension.as_str(), "md" | "txt") {
+                if !a.md_empty_sections.is_empty() {
+                    reasons.push(format!(
+                        "md_empty_sections: {} ({})",
+                        a.display_name,
+                        a.md_empty_sections.join(", ")
+                    ));
+                }
+                if !a.md_structure_issues.is_empty() {
+                    reasons.push(format!(
+                        "md_structure_issues: {} ({})",
+                        a.display_name,
+                        a.md_structure_issues.join("; ")
+                    ));
+                }
+                if a.literal_escaped_newline_count >= 2 {
+                    reasons.push(format!(
+                        "literal_newline_leak: {} ({} occurrences)",
+                        a.display_name, a.literal_escaped_newline_count
+                    ));
+                }
             }
             if a.pdf_valid == Some(false) || a.pdf_page_count == Some(0) {
                 reasons.push(format!("pdf_invalid_or_empty: {}", a.display_name));
@@ -1285,10 +1323,21 @@ pub fn inspect_workspace_evidence(
         if !art.placeholder_hits.is_empty()
             && matches!(
                 art.extension.as_str(),
-                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg"
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg" | "md" | "txt"
             )
         {
             apply_cap(45);
+        }
+        if matches!(art.extension.as_str(), "md" | "txt") {
+            if !art.md_empty_sections.is_empty() {
+                apply_cap(68);
+            }
+            if !art.md_structure_issues.is_empty() {
+                apply_cap(72);
+            }
+            if art.literal_escaped_newline_count >= 2 {
+                apply_cap(70);
+            }
         }
         if art.pdf_valid == Some(false)
             || art.pdf_page_count == Some(0)
@@ -1489,6 +1538,8 @@ fn inspect_single_artifact(
             svg_valid,
             svg_element_count,
             svg_has_viewbox: false,
+            md_empty_sections: Vec::new(),
+            md_structure_issues: Vec::new(),
         };
     }
 
@@ -1834,6 +1885,8 @@ fn inspect_single_artifact(
         svg_valid,
         svg_element_count,
         svg_has_viewbox,
+        md_empty_sections: analysis.md_empty_sections,
+        md_structure_issues: analysis.md_structure_issues,
     }
 }
 
@@ -2222,6 +2275,8 @@ struct ContentAnalysis {
     is_template_only: bool,
     template_reason: Option<String>,
     topic_matches: Vec<(String, bool)>,
+    md_empty_sections: Vec<String>,
+    md_structure_issues: Vec<String>,
 }
 
 fn analyze_document_content(
@@ -2240,10 +2295,15 @@ fn analyze_document_content(
     let mut substantive_text_buf = String::new();
     let mut in_fence = false;
 
-    let literal_escaped_newline_count = if matches!(ext, "docx" | "pptx") {
+    let literal_escaped_newline_count = if matches!(ext, "docx" | "pptx" | "md" | "txt") {
         text.matches("\\n").count()
     } else {
         0
+    };
+    let (md_empty_sections, md_structure_issues) = if matches!(ext, "md" | "txt") {
+        inspect_markdown_or_text_structure(text)
+    } else {
+        (Vec::new(), Vec::new())
     };
 
     for raw_line in text.lines() {
@@ -2372,16 +2432,48 @@ fn analyze_document_content(
                 (false, None)
             }
         }
-        "md" | "html" | "htm" => {
-            if body_lines > 0
+        "md" | "txt" | "html" | "htm" => {
+            if total_lines == 0 {
+                (true, Some("Document has 0 readable text lines".to_string()))
+            } else if body_lines == 0 && heading_lines > 0 {
+                (
+                    true,
+                    Some(format!(
+                        "Heading-only skeleton ({heading_lines} heading lines, 0 body lines)"
+                    )),
+                )
+            } else if body_lines > 0
                 && placeholder_body_lines > 0
-                && placeholder_body_lines * 2 >= body_lines
-                && substantive_word_count < 45
+                && (placeholder_body_lines * 2 >= body_lines || substantive_word_count < 45)
             {
                 (
                     true,
                     Some(format!(
-                        "Template/placeholder Markdown: {placeholder_body_lines}/{body_lines} body lines contain unresolved placeholders ({})",
+                        "Template/placeholder text: {placeholder_body_lines}/{body_lines} body lines contain unresolved placeholders ({}); only {substantive_word_count} substantive words",
+                        placeholder_hits.join(", ")
+                    )),
+                )
+            } else if strict_placeholder_count >= 2 && substantive_word_count < 120 {
+                (
+                    true,
+                    Some(format!(
+                        "Unfinished draft: {strict_placeholder_count} unresolved placeholders ({}) with only {substantive_word_count} substantive words",
+                        placeholder_hits.join(", ")
+                    )),
+                )
+            } else if strict_placeholder_count >= 1 && substantive_word_count < 60 {
+                (
+                    true,
+                    Some(format!(
+                        "Thin draft with unresolved placeholder ({}) and only {substantive_word_count} substantive words",
+                        placeholder_hits.join(", ")
+                    )),
+                )
+            } else if nodata_hits >= 3 && substantive_word_count < 90 {
+                (
+                    true,
+                    Some(format!(
+                        "No-data stub text: repeated missing-data placeholders ({}) with only {substantive_word_count} substantive words",
                         placeholder_hits.join(", ")
                     )),
                 )
@@ -2421,7 +2513,150 @@ fn analyze_document_content(
         is_template_only,
         template_reason,
         topic_matches,
+        md_empty_sections,
+        md_structure_issues,
     }
+}
+
+/// Deterministically checks `.md`/`.txt` deliverables for:
+/// 1. Empty/stub Markdown sections (`## Heading` with zero body lines before next heading/EOF,
+///    ignoring parent headings immediately followed by sub-headings).
+/// 2. Broken Markdown structure: unclosed fenced code blocks, malformed ATX headings missing a
+///    space after `##+`, and table header/separator column-count mismatches.
+fn inspect_markdown_or_text_structure(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut empty_sections: Vec<String> = Vec::new();
+    let mut structure_issues: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut open_fence_line: Option<usize> = None;
+
+    // Tracks `(level, title, has_body_or_child)` for active heading stack.
+    let mut active_heading: Option<(usize, String, bool)> = None;
+    let mut prev_table_header_cols: Option<(usize, usize)> = None;
+
+    let flush_heading = |h: Option<(usize, String, bool)>, empties: &mut Vec<String>| {
+        if let Some((level, title, has_content)) = h
+            && level >= 2
+            && !has_content
+            && empties.len() < 12
+        {
+            empties.push(format!("`{}`", title));
+        }
+    };
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+
+        if trimmed.starts_with("```") {
+            if !in_fence {
+                in_fence = true;
+                open_fence_line = Some(line_no);
+            } else {
+                in_fence = false;
+                open_fence_line = None;
+            }
+            if let Some(ref mut h) = active_heading {
+                h.2 = true;
+            }
+            prev_table_header_cols = None;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            prev_table_header_cols = None;
+            continue;
+        }
+
+        // Check broken ATX heading syntax (`##Heading` missing space after hashes).
+        let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (2..=6).contains(&hash_count) {
+            let after_hashes = &trimmed[hash_count..];
+            if let Some(first_ch) = after_hashes.chars().next() {
+                if !first_ch.is_whitespace() && first_ch != '#' && first_ch.is_alphanumeric() {
+                    if structure_issues.len() < 12 {
+                        structure_issues.push(format!(
+                            "Line {line_no}: malformed Markdown heading missing space after `#`: `{}`",
+                            trimmed.chars().take(60).collect::<String>()
+                        ));
+                    }
+                    // Still treat it as a heading transition for empty-section tracking.
+                    flush_heading(active_heading.take(), &mut empty_sections);
+                    active_heading = Some((hash_count, trimmed.to_string(), false));
+                    prev_table_header_cols = None;
+                    continue;
+                }
+            }
+        }
+
+        // Valid ATX heading (`# ...` .. `###### ...`).
+        if (1..=6).contains(&hash_count)
+            && trimmed
+                .as_bytes()
+                .get(hash_count)
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            let title = trimmed[hash_count..].trim().to_string();
+            if title.is_empty() {
+                if structure_issues.len() < 12 {
+                    structure_issues.push(format!(
+                        "Line {line_no}: empty Markdown heading with no title (`{trimmed}`)"
+                    ));
+                }
+            } else {
+                // If previous heading is a higher-level parent immediately followed by a sub-heading,
+                // mark parent as having content (it contains child sections).
+                if let Some((prev_level, _, ref mut has_content)) = active_heading {
+                    if hash_count > prev_level {
+                        *has_content = true;
+                    }
+                }
+                flush_heading(active_heading.take(), &mut empty_sections);
+                active_heading = Some((hash_count, title, false));
+            }
+            prev_table_header_cols = None;
+            continue;
+        }
+
+        // Markdown table separator column mismatch check.
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            let cols = trimmed
+                .trim_matches('|')
+                .split('|')
+                .count();
+            if is_table_separator_line(trimmed) {
+                if let Some((hdr_line, hdr_cols)) = prev_table_header_cols.take()
+                    && cols != hdr_cols
+                    && structure_issues.len() < 12
+                {
+                    structure_issues.push(format!(
+                        "Line {line_no}: Markdown table separator has {cols} columns vs header at line {hdr_line} with {hdr_cols} columns"
+                    ));
+                }
+            } else {
+                prev_table_header_cols = Some((line_no, cols));
+            }
+        } else {
+            prev_table_header_cols = None;
+        }
+
+        if let Some(ref mut h) = active_heading {
+            h.2 = true;
+        }
+    }
+
+    flush_heading(active_heading.take(), &mut empty_sections);
+
+    if in_fence {
+        structure_issues.push(format!(
+            "Unclosed Markdown fenced code block opened at line {}",
+            open_fence_line.unwrap_or(1)
+        ));
+    }
+
+    (empty_sections, structure_issues)
 }
 
 fn is_table_separator_line(line: &str) -> bool {
@@ -2830,6 +3065,35 @@ pub fn build_evaluator_prompts(
     user_rules: &[AgentRule],
     used_servers: &[String],
 ) -> (String, String) {
+    build_evaluator_prompts_with_history(
+        run,
+        plan,
+        active_skills,
+        workers,
+        evidence,
+        ecosystem,
+        playbooks,
+        server_instrs,
+        user_rules,
+        used_servers,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_evaluator_prompts_with_history(
+    run: &SwarmRun,
+    plan: &SwarmPlan,
+    active_skills: &[SkillDocument],
+    workers: &[SwarmAgentNode],
+    evidence: &EvaluationEvidencePacket,
+    ecosystem: &str,
+    playbooks: &str,
+    server_instrs: &[(String, String)],
+    user_rules: &[AgentRule],
+    used_servers: &[String],
+    prior_rounds: &[PriorEvalRound],
+) -> (String, String) {
     let valid_agent_keys: Vec<&str> = workers.iter().map(|w| w.agent_key.as_str()).collect();
     let valid_keys_display = if valid_agent_keys.is_empty() {
         "none".to_string()
@@ -2841,20 +3105,28 @@ pub fn build_evaluator_prompts(
     let mut sys = format!(
         "You are the Swarm Quality Evaluator. Your job is to grade strictly against the user's ORIGINAL request using ONLY verified workspace/file evidence — NEVER trust worker self-claims without corroborating file content.\n\n\
         ## Rubric & Non-Negotiable Rules\n\
-        1. **Anchor to Original User Request**: Check EVERY explicit requirement and deliverable from the user's original prompt (`Extracted Explicit Requirements Checklist`). Verify for each: (a) file exists on disk, (b) non-empty & valid structure, (c) actual extracted content covers the requirement (NOT a template skeleton, placeholder shell, repeated 'chưa có dữ liệu công bố', `DD/MM/YYYY`, `<<...>>`, `[TODO]`, empty sections, or stale pre-rework content).\n\
+        1. **Anchor to Original User Request & Strict Defect Detection**: Check EVERY explicit requirement and deliverable from the user's original prompt (`Extracted Explicit Requirements Checklist`). Inspect EVERY file type (`.docx`, `.xlsx`, `.pptx`, `.pdf`, `.dxf`, `.dwg`, `.svg`, `.md`, `.txt`). Verify for each: (a) file exists on disk, (b) non-empty & valid structure (no broken Markdown headings/unclosed fences/mismatched tables, no corrupt OOXML/formula errors), (c) actual extracted content covers the requirement (NO template skeleton, placeholder shell, repeated 'chưa có dữ liệu công bố', `DD/MM/YYYY`, `<<...>>`, `[TODO]`, literal `\\n` escapes, empty/stub sections, or stale pre-rework content).\n\
         2. **Hard Caps (enforced deterministically in code too)**:\n\
            - Any missing required deliverable (file missing or 0 bytes): `approved: false`, `score <= 50` (all required deliverables missing => `score <= 35`).\n\
-           - Template-only / empty-body / placeholder-shell deliverable (e.g. `.docx` with placeholder text, no-data stubs, or missing real analysis): `approved: false`, `score <= 45`.\n\
+           - Template-only / empty-body / placeholder-shell deliverable (including `.md`/`.txt`/`.docx`/`.xlsx`/`.pptx`/`.svg` with placeholder leaks): `approved: false`, `score <= 45`.\n\
+           - Any unmet requirement (`requirementChecks` with `met: false`): `approved: false`, `score <= 72` (<= 55 when half or more are unmet).\n\
+           - Empty/stub Markdown sections (`md_empty_sections`): `approved: false`, `score <= 68`; broken Markdown structure (`md_structure_issues`): `approved: false`, `score <= 72`.\n\
            - Any failed worker or deterministic verification/OOXML error: `approved: false`, `score <= 50`.\n\
            - Unverified claim (worker claims file saved/validated/complete when disk evidence contradicts it): penalize `-15` per claim and reject if deliverable is missing/broken/template-only.\n\
         3. **Calibrated Score Bands**:\n\
-           - `90-100 (exemplary)`: EVERY explicit requirement & deliverable verified on disk with substantive, accurate, well-structured content, zero placeholders/corruption, and direct quoted evidence.\n\
-           - `75-89 (good)`: All required deliverables exist with substantive content covering the user's core request; only minor polish gaps remain (`approved: true`).\n\
+           - `95-100 (exemplary/ship-ready)`: ZERO findings, ALL requirement checks `met: true`, every deliverable verified on disk with zero placeholders/structure defects/empty sections and direct quoted evidence. Stop reworking only at >= 95 with zero findings.\n\
+           - `90-94 (exemplary, minor polish remaining)`: Strong work, but still needs concrete `[CHỈNH SỬA]` directives to close remaining polish items and reach 100/100.\n\
+           - `75-89 (good)`: All required deliverables exist with substantive content covering core request; concrete minor defects/gaps remain — issue `[CHỈNH SỬA]` / `[CẬP NHẬT]` directives to reach 100/100.\n\
            - `60-74 (partial)`: Main deliverable exists with real content, but material requirement gaps or formatting defects remain (`approved: false`, request rework).\n\
            - `35-59 (poor)`: Missing required deliverable, template-only/placeholder shell, severe defects, or major unverified claims (`approved: false`).\n\
            - `0-34 (failed)`: Execution failed, zero usable deliverables, or output misses the user's goal (`approved: false`).\n\
         4. **Mandatory Evidence Quoting**: Populate `requirementChecks` and `quotedEvidence` with exact file names, byte/word counts, and verbatim snippets from `Deterministic Deliverable & Content Evidence`. High scores without quoted evidence will be penalized.\n\
-        5. Valid subagent `agentKey` values in this swarm: [{valid_keys_display}]. ONLY use exact `agentKey` values from this list in `reworkTargets` — NEVER invent new agent keys.\n\n\
+        5. **Mandatory Actionable Rework Directives whenever `score < 95` OR `!findings.is_empty()` OR any `requirementCheck` has `met: false`**:\n\
+           - ALWAYS populate `reworkTargets` with exact per-agent instructions targeting the responsible subagent(s).\n\
+           - Prefix every `feedback` with one explicit action label: `[LÀM LẠI]` (missing/empty/corrupt/template-only/failed), `[CẬP NHẬT]` (stale downstream file or missing required topics/requirements), or `[CHỈNH SỬA]` (placeholders, broken structure, literal `\\n`, empty sections, polish to reach 100/100).\n\
+           - Name the exact file(s), exact defect(s), and exact acceptance criteria required to reach 100/100.\n\
+           - When `Prior Evaluation Rounds` are listed, verify whether EVERY prior defect was genuinely fixed; call out any repeated or unresolved defect explicitly so workers never repeat mistakes.\n\
+        6. Valid subagent `agentKey` values in this swarm: [{valid_keys_display}]. ONLY use exact `agentKey` values from this list in `reworkTargets` — NEVER invent new agent keys.\n\n\
         Respond ONLY with valid JSON matching:\n\
         {{\n\
           \"approved\": true/false,\n\
@@ -2863,7 +3135,7 @@ pub fn build_evaluator_prompts(
           \"findings\": [\"concrete finding quoting file/content evidence\"],\n\
           \"requirementChecks\": [{{\"requirement\": \"REQ-1 ...\", \"met\": true/false, \"evidence\": \"file.docx (12608B, 850 words): '...quoted excerpt...'\"}}],\n\
           \"quotedEvidence\": [\"file.docx (12608B): '...exact quote from content...'\"],\n\
-          \"reworkTargets\": [{{\"agentKey\": \"{example_key}\", \"feedback\": \"concrete fix\"}}]\n\
+          \"reworkTargets\": [{{\"agentKey\": \"{example_key}\", \"feedback\": \"[CHỈNH SỬA] file.md: <exact defect> -> Mục tiêu đạt 100/100: <exact criteria>\"}}]\n\
         }}\n\n\
         ## ArtCraft / Craft Ecosystem\n{ecosystem}\n\n\
         ## App Playbooks\n{playbooks}"
@@ -2995,6 +3267,20 @@ pub fn build_evaluator_prompts(
                 a.svg_valid, a.svg_element_count, a.svg_has_viewbox
             ));
         }
+        if matches!(a.extension.as_str(), "md" | "txt") {
+            if !a.md_empty_sections.is_empty() {
+                block.push_str(&format!(
+                    "\n  md_empty_sections: {}",
+                    a.md_empty_sections.join(", ")
+                ));
+            }
+            if !a.md_structure_issues.is_empty() {
+                block.push_str(&format!(
+                    "\n  md_structure_issues: {}",
+                    a.md_structure_issues.join("; ")
+                ));
+            }
+        }
         if !a.topic_matches.is_empty() {
             let cov: Vec<String> = a
                 .topic_matches
@@ -3066,8 +3352,39 @@ pub fn build_evaluator_prompts(
     let worker_report_json =
         serde_json::to_string_pretty(&worker_report).unwrap_or_else(|_| "[]".to_string());
 
+    let prior_rounds_block = if prior_rounds.is_empty() {
+        "None (initial evaluation round)".to_string()
+    } else {
+        prior_rounds
+            .iter()
+            .map(|pr| {
+                let findings_str = if pr.findings.is_empty() {
+                    "none".to_string()
+                } else {
+                    pr.findings
+                        .iter()
+                        .take(8)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                };
+                let caps_str = if pr.applied_caps.is_empty() {
+                    "none".to_string()
+                } else {
+                    pr.applied_caps.join(", ")
+                };
+                format!(
+                    "- Round {}: score={}/100, approved={}, caps=[{}], findings=[{}]",
+                    pr.round, pr.score, pr.approved, caps_str, findings_str
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let user_msg = format!(
         "Original User Request:\n{}\n\nPlan Goal: {}\nRework Round: {}/{}\nActive Skill IDs: {}\n\n\
+        Prior Evaluation Rounds (verify fixes — do not let workers repeat defects):\n{}\n\n\
         Extracted Explicit Requirements Checklist:\n{}\n\n\
         Deterministic Pre-Audit Warnings:\n{}\n\n\
         Deterministic File Verification Issues:\n{}\n\n\
@@ -3082,6 +3399,7 @@ pub fn build_evaluator_prompts(
         } else {
             selected_skill_names.join(", ")
         },
+        prior_rounds_block,
         if req_lines.is_empty() {
             "- [REQ-1] Fulfill the user's original prompt accurately and completely.".to_string()
         } else {
@@ -3332,7 +3650,7 @@ pub fn enforce_rubric_and_caps(
         if !art.placeholder_hits.is_empty()
             && matches!(
                 art.extension.as_str(),
-                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg"
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "svg" | "md" | "txt"
             )
         {
             effective_score = effective_score.min(45);
@@ -3346,6 +3664,32 @@ pub fn enforce_rubric_and_caps(
                     art.placeholder_hits.join(", ")
                 ),
             );
+        }
+        if matches!(art.extension.as_str(), "md" | "txt") {
+            if !art.md_empty_sections.is_empty() {
+                effective_score = effective_score.min(68);
+                effective_approved = false;
+                caps.push("md_empty_sections: capped score <= 68".to_string());
+                push_finding(
+                    &mut outcome.findings,
+                    format!(
+                        "`{}` contains empty/stub section(s): {}",
+                        art.display_name,
+                        art.md_empty_sections.join(", ")
+                    ),
+                );
+            }
+            if !art.md_structure_issues.is_empty() {
+                effective_score = effective_score.min(72);
+                effective_approved = false;
+                caps.push("md_structure_issues: capped score <= 72".to_string());
+                for issue in &art.md_structure_issues {
+                    push_finding(
+                        &mut outcome.findings,
+                        format!("`{}` Markdown structure defect: {issue}", art.display_name),
+                    );
+                }
+            }
         }
         if (art.extension == "pdf" && (art.pdf_valid == Some(false) || art.pdf_page_count == Some(0)))
             || (art.extension == "dxf" && art.dxf_valid == Some(false))
@@ -3521,14 +3865,14 @@ pub fn enforce_rubric_and_caps(
         }
     }
 
-    // 6. Literal `\n` formatting corruption in non-template `.docx` deliverables
+    // 6. Literal `\n` formatting corruption in non-template deliverables (`.docx`, `.pptx`, `.md`, `.txt`)
     let corrupted_newline_docs: Vec<String> = evidence
         .artifacts
         .iter()
         .filter(|a| {
             a.exists
                 && !a.is_template_only
-                && matches!(a.extension.as_str(), "docx" | "pptx")
+                && matches!(a.extension.as_str(), "docx" | "pptx" | "md" | "txt")
                 && a.literal_escaped_newline_count >= 2
         })
         .map(|a| {
@@ -3582,13 +3926,50 @@ pub fn enforce_rubric_and_caps(
         );
     }
 
+    // 8b. Unmet requirement checks hard cap & rejection.
+    let had_pre_unmet = {
+        let unmet_checks: Vec<&RequirementCheck> = outcome
+            .requirement_checks
+            .iter()
+            .filter(|rc| !rc.met)
+            .collect();
+        if !unmet_checks.is_empty() {
+            let total_checks = outcome.requirement_checks.len();
+            let cap = if unmet_checks.len() * 2 >= total_checks {
+                55
+            } else {
+                72
+            };
+            effective_score = effective_score.min(cap);
+            effective_approved = false;
+            caps.push(format!(
+                "unmet_requirement_checks: {}/{} unmet -> capped score <= {cap}",
+                unmet_checks.len(),
+                total_checks
+            ));
+            for rc in &unmet_checks {
+                let ev_note = if rc.evidence.trim().is_empty() {
+                    "missing corroborating evidence".to_string()
+                } else {
+                    rc.evidence.clone()
+                };
+                push_finding(
+                    &mut outcome.findings,
+                    format!("Unmet requirement `{}`: {ev_note}", rc.requirement),
+                );
+            }
+            true
+        } else {
+            false
+        }
+    };
+
     // 9. Calibrated score band consistency: never approve a score below 65.
     if effective_score < 65 {
         effective_approved = false;
     }
 
-    // 10. If deterministic caps forced rejection, update summary if judge originally praised it,
-    // and attach concrete rework directives when none were supplied.
+    // 10. If deterministic caps forced rejection, update summary if judge originally praised it.
     if !effective_approved && outcome.approved && !caps.is_empty() {
         outcome.summary = format!(
             "Không đạt chuẩn nghiệm thu sau kiểm chứng bằng chứng (điểm điều chỉnh {}/100 từ {}/100): {}.",
@@ -3598,16 +3979,48 @@ pub fn enforce_rubric_and_caps(
         );
     }
 
-    if !effective_approved && outcome.rework_targets.is_empty() {
-        outcome.rework_targets = build_deterministic_rework_targets(evidence, workers);
-    }
-
     // Always enrich requirement_checks and quoted_evidence with deterministic evidence if judge omitted them.
     if outcome.requirement_checks.is_empty() {
         outcome.requirement_checks = build_deterministic_requirement_checks(evidence);
     }
     if outcome.quoted_evidence.is_empty() {
         outcome.quoted_evidence = build_deterministic_evidence_quotes(evidence);
+    }
+
+    // Re-check unmet requirements if deterministic checks were just populated.
+    let post_unmet = outcome
+        .requirement_checks
+        .iter()
+        .filter(|rc| !rc.met)
+        .count();
+    if post_unmet > 0 && !had_pre_unmet {
+        let cap = if post_unmet * 2 >= outcome.requirement_checks.len() {
+            55
+        } else {
+            72
+        };
+        effective_score = effective_score.min(cap);
+        effective_approved = false;
+        caps.push(format!(
+            "unmet_requirement_checks: {}/{} unmet -> capped score <= {cap}",
+            post_unmet,
+            outcome.requirement_checks.len()
+        ));
+    }
+
+    // Whenever score < 95 OR findings exist OR any requirement is unmet OR rejected,
+    // ALWAYS produce concrete per-agent rework directives if the LLM omitted them.
+    let has_unmet_req = outcome.requirement_checks.iter().any(|rc| !rc.met);
+    let needs_directives =
+        !effective_approved || effective_score < 95 || !outcome.findings.is_empty() || has_unmet_req;
+    if needs_directives && outcome.rework_targets.is_empty() {
+        outcome.rework_targets = build_deterministic_rework_targets_for_outcome(
+            evidence,
+            workers,
+            effective_score,
+            &outcome.findings,
+            &outcome.requirement_checks,
+        );
     }
 
     outcome.score = effective_score;
@@ -3865,44 +4278,136 @@ fn build_deterministic_rework_targets(
     evidence: &EvaluationEvidencePacket,
     workers: &[SwarmAgentNode],
 ) -> Vec<ReworkDirective> {
+    build_deterministic_rework_targets_for_outcome(evidence, workers, 0, &[], &[])
+}
+
+/// Deterministically synthesizes concrete per-agent `ReworkDirective`s with explicit Vietnamese
+/// action labels (`[LÀM LẠI]`, `[CẬP NHẬT]`, `[CHỈNH SỬA]`), exact file/defect details, and
+/// acceptance criteria to reach 100/100.
+pub fn build_deterministic_rework_targets_for_outcome(
+    evidence: &EvaluationEvidencePacket,
+    workers: &[SwarmAgentNode],
+    score: i64,
+    findings: &[String],
+    requirement_checks: &[RequirementCheck],
+) -> Vec<ReworkDirective> {
     let mut targets: Vec<ReworkDirective> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
-    let mut reasons: Vec<String> = Vec::new();
-    reasons.extend(evidence.missing_deliverables.iter().cloned());
-    reasons.extend(
+    let unmet_reqs: Vec<String> = requirement_checks
+        .iter()
+        .filter(|rc| !rc.met)
+        .map(|rc| {
+            if rc.evidence.trim().is_empty() {
+                rc.requirement.clone()
+            } else {
+                format!("{} ({})", rc.requirement, rc.evidence)
+            }
+        })
+        .collect();
+
+    let mut rebuild_reasons: Vec<String> = Vec::new();
+    rebuild_reasons.extend(evidence.missing_deliverables.iter().cloned());
+    rebuild_reasons.extend(
         evidence
             .template_only_deliverables
             .iter()
-            .map(|t| format!("Replace template/placeholder shell with real content in {t}")),
+            .map(|t| format!("Tệp rỗng/khung mẫu cần viết lại nội dung thực tế: {t}")),
     );
-    reasons.extend(evidence.stale_downstream_deliverables.iter().cloned());
-    reasons.extend(evidence.verify_issue_lines.iter().cloned());
-    if !evidence.missing_topics.is_empty() && evidence.topic_coverage_met * 2 < evidence.topic_coverage_total
-    {
-        reasons.push(format!(
-            "Cover missing required topics in deliverable: {}",
+    rebuild_reasons.extend(evidence.verify_issue_lines.iter().cloned());
+
+    let mut update_reasons: Vec<String> = Vec::new();
+    update_reasons.extend(evidence.stale_downstream_deliverables.iter().cloned());
+    if !evidence.missing_topics.is_empty() {
+        update_reasons.push(format!(
+            "Bổ sung các chủ đề yêu cầu còn thiếu: {}",
             evidence.missing_topics.join(", ")
         ));
     }
-    let summary_feedback = if reasons.is_empty() {
-        "Khắc phục các lỗi thực thi và đảm bảo tệp đầu ra đầy đủ nội dung theo yêu cầu người dùng."
-            .to_string()
-    } else {
-        reasons.join("; ")
+    if !unmet_reqs.is_empty() {
+        update_reasons.push(format!(
+            "Hoàn thành các yêu cầu chưa đạt ({}): {}",
+            unmet_reqs.len(),
+            unmet_reqs.join("; ")
+        ));
+    }
+
+    let mut edit_reasons: Vec<String> = Vec::new();
+    for art in &evidence.artifacts {
+        if !art.exists {
+            continue;
+        }
+        if !art.placeholder_hits.is_empty() {
+            edit_reasons.push(format!(
+                "Tệp `{}` còn placeholder chưa điền: {}",
+                art.display_name,
+                art.placeholder_hits.join(", ")
+            ));
+        }
+        if !art.md_empty_sections.is_empty() {
+            edit_reasons.push(format!(
+                "Tệp `{}` có mục trống/stub cần viết nội dung: {}",
+                art.display_name,
+                art.md_empty_sections.join(", ")
+            ));
+        }
+        if !art.md_structure_issues.is_empty() {
+            edit_reasons.push(format!(
+                "Tệp `{}` có lỗi cấu trúc Markdown: {}",
+                art.display_name,
+                art.md_structure_issues.join("; ")
+            ));
+        }
+        if art.literal_escaped_newline_count >= 2 {
+            edit_reasons.push(format!(
+                "Tệp `{}` bị lộ {} ký tự `\\n` nguyên văn",
+                art.display_name, art.literal_escaped_newline_count
+            ));
+        }
+    }
+    for f in findings {
+        if !edit_reasons.contains(f)
+            && !rebuild_reasons.contains(f)
+            && !update_reasons.contains(f)
+        {
+            edit_reasons.push(f.clone());
+        }
+    }
+
+    let target_criteria =
+        "Mục tiêu đạt 100/100: khắc phục toàn bộ lỗi nêu trên, đảm bảo 0 placeholder, 0 mục trống, cấu trúc hợp lệ, đáp ứng 100% yêu cầu người dùng và kiểm chứng tệp thực tế trên đĩa trước khi bàn giao.";
+
+    let format_directive = |label: &str, details: &[String], fallback: &str| -> String {
+        let body = if details.is_empty() {
+            fallback.to_string()
+        } else {
+            details.join("; ")
+        };
+        format!("{label} {body}. {target_criteria}")
     };
 
-    // 1. Target any failed workers first.
+    // 1. Target any failed workers -> [LÀM LẠI].
+    let mut failed_details = rebuild_reasons.clone();
+    if failed_details.is_empty() {
+        failed_details.extend(edit_reasons.iter().cloned());
+    }
     for w in workers.iter().filter(|w| w.status == SwarmAgentStatus::Failed) {
         if seen.insert(w.agent_key.clone()) {
+            let err_note = w.error.as_deref().unwrap_or("thực thi thất bại");
+            let mut per_worker = vec![format!("Worker `{}` lỗi: {err_note}", w.agent_key)];
+            per_worker.extend(failed_details.iter().cloned());
             targets.push(ReworkDirective {
                 agent_key: w.agent_key.clone(),
-                feedback: summary_feedback.clone(),
+                feedback: format_directive(
+                    "[LÀM LẠI]",
+                    &per_worker,
+                    "Thực thi lại nhiệm vụ và tạo đầy đủ tệp đầu ra hợp lệ",
+                ),
             });
         }
     }
 
-    // 1b. Target stale downstream workers whose upstream dependency was reworked.
+    // 1b. Target stale downstream workers whose upstream dependency was reworked -> [CẬP NHẬT].
     for w in workers {
         if w.depends_on.is_empty() || w.artifacts.is_empty() {
             continue;
@@ -3913,25 +4418,120 @@ fn build_deterministic_rework_targets(
                 .any(|u| u.agent_key == *dep && u.attempt > w.attempt)
         });
         if is_stale && seen.insert(w.agent_key.clone()) {
+            let mut details = vec![format!(
+                "Tệp đầu ra ({}) đã cũ so với dữ liệu mới từ tuyến trước",
+                w.artifacts.join(", ")
+            )];
+            details.extend(update_reasons.iter().cloned());
             targets.push(ReworkDirective {
                 agent_key: w.agent_key.clone(),
-                feedback: summary_feedback.clone(),
+                feedback: format_directive(
+                    "[CẬP NHẬT]",
+                    &details,
+                    "Đồng bộ lại toàn bộ tệp đầu ra dựa trên kết quả mới nhất từ tuyến trước",
+                ),
             });
         }
     }
 
-    // 2. Target workers whose artifacts are template-only, missing, or invalid.
+    // 2. Target workers owning defective artifacts with exact per-file action labels.
     for art in &evidence.artifacts {
-        if (!art.exists || art.is_empty || art.is_template_only || art.ooxml_valid == Some(false))
-            && !art.claimed_by_workers.is_empty()
-        {
-            for key in &art.claimed_by_workers {
-                if seen.insert(key.clone()) {
-                    targets.push(ReworkDirective {
-                        agent_key: key.clone(),
-                        feedback: summary_feedback.clone(),
-                    });
-                }
+        let needs_rebuild = !art.exists
+            || art.is_empty
+            || art.is_template_only
+            || art.ooxml_valid == Some(false)
+            || art.pdf_valid == Some(false)
+            || art.dxf_valid == Some(false)
+            || art.dwg_valid == Some(false)
+            || art.svg_valid == Some(false);
+        let needs_edit = !art.placeholder_hits.is_empty()
+            || !art.md_empty_sections.is_empty()
+            || !art.md_structure_issues.is_empty()
+            || art.literal_escaped_newline_count >= 2
+            || !art.docx_table_cell_issues.is_empty()
+            || art.xlsx_audit_errors > 0
+            || art.pptx_empty_slides > 0
+            || art.pptx_overflow_risks > 0;
+
+        if !(needs_rebuild || needs_edit) || art.claimed_by_workers.is_empty() {
+            continue;
+        }
+
+        let (label, mut file_details) = if needs_rebuild {
+            let reason = art
+                .template_reason
+                .clone()
+                .or_else(|| art.ooxml_errors.first().cloned())
+                .unwrap_or_else(|| "thiếu file, rỗng, khung mẫu hoặc lỗi cấu trúc nghiêm trọng".to_string());
+            (
+                "[LÀM LẠI]",
+                vec![format!("Tệp `{}`: {reason}", art.display_name)],
+            )
+        } else {
+            let mut ds = Vec::new();
+            if !art.placeholder_hits.is_empty() {
+                ds.push(format!(
+                    "Tệp `{}` còn placeholder: {}",
+                    art.display_name,
+                    art.placeholder_hits.join(", ")
+                ));
+            }
+            if !art.md_empty_sections.is_empty() {
+                ds.push(format!(
+                    "Tệp `{}` có mục trống/stub: {}",
+                    art.display_name,
+                    art.md_empty_sections.join(", ")
+                ));
+            }
+            if !art.md_structure_issues.is_empty() {
+                ds.push(format!(
+                    "Tệp `{}` lỗi cấu trúc Markdown: {}",
+                    art.display_name,
+                    art.md_structure_issues.join("; ")
+                ));
+            }
+            if art.literal_escaped_newline_count >= 2 {
+                ds.push(format!(
+                    "Tệp `{}` lộ {} ký tự `\\n` nguyên văn",
+                    art.display_name, art.literal_escaped_newline_count
+                ));
+            }
+            if !art.docx_table_cell_issues.is_empty() {
+                ds.push(format!(
+                    "Tệp `{}` lỗi bảng DOCX: {}",
+                    art.display_name,
+                    art.docx_table_cell_issues.join("; ")
+                ));
+            }
+            if art.xlsx_audit_errors > 0 {
+                ds.push(format!(
+                    "Tệp `{}` có {} lỗi công thức Excel: {}",
+                    art.display_name,
+                    art.xlsx_audit_errors,
+                    art.xlsx_formula_error_codes.join(", ")
+                ));
+            }
+            if art.pptx_empty_slides > 0 || art.pptx_overflow_risks > 0 {
+                ds.push(format!(
+                    "Tệp `{}` lỗi slide PPTX (trống={}, tràn={})",
+                    art.display_name, art.pptx_empty_slides, art.pptx_overflow_risks
+                ));
+            }
+            ("[CHỈNH SỬA]", ds)
+        };
+        if !update_reasons.is_empty() {
+            file_details.extend(update_reasons.iter().cloned());
+        }
+        for key in &art.claimed_by_workers {
+            if seen.insert(key.clone()) {
+                targets.push(ReworkDirective {
+                    agent_key: key.clone(),
+                    feedback: format_directive(
+                        label,
+                        &file_details,
+                        "Khắc phục toàn bộ lỗi của tệp đầu ra",
+                    ),
+                });
             }
         }
     }
@@ -3944,9 +4544,28 @@ fn build_deterministic_rework_targets(
             .find(|w| w.status != SwarmAgentStatus::Skipped)
             .or_else(|| workers.last())
     {
+        let (label, details) = if !rebuild_reasons.is_empty() {
+            ("[LÀM LẠI]", rebuild_reasons)
+        } else if !update_reasons.is_empty() {
+            let mut d = update_reasons;
+            d.extend(edit_reasons);
+            ("[CẬP NHẬT]", d)
+        } else {
+            let mut d = edit_reasons;
+            if d.is_empty() {
+                d.push(format!(
+                    "Điểm hiện tại {score}/100 (< 95): rà soát lại độ đầy đủ, số liệu, dẫn chứng và trình bày để đạt chuẩn tuyệt đối"
+                ));
+            }
+            ("[CHỈNH SỬA]", d)
+        };
         targets.push(ReworkDirective {
             agent_key: w.agent_key.clone(),
-            feedback: summary_feedback,
+            feedback: format_directive(
+                label,
+                &details,
+                "Hoàn thiện tệp đầu ra và kiểm tra lại toàn bộ yêu cầu người dùng",
+            ),
         });
     }
 

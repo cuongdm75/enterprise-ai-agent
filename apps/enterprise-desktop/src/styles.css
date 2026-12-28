@@ -945,6 +945,30 @@ textarea:focus {
   letter-spacing: -0.025em;
 }
 
+.control-board-root {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+}
+
+.control-board-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: rgba(245, 247, 251, 0.94);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  padding: 12px 24px 10px;
+  margin: 0 -24px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.control-board-root:first-child > .control-board-topbar {
+  margin-top: -18px;
+  padding-top: 18px;
+}
+
 .toolbar {
   display: flex;
   gap: 8px;
@@ -2059,9 +2083,9 @@ input[type="checkbox"] {
   gap: 10px;
   overflow: hidden;
   padding: 12px;
-  max-height: calc(100vh - 110px);
+  max-height: calc(100vh - 96px);
   position: sticky;
-  top: 0;
+  top: 76px;
 }
 
 .swarm-run-list {
@@ -2340,6 +2364,7 @@ input[type="checkbox"] {
   flex-direction: column;
   height: 100%;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
   padding: 0;
   border: 1px solid #bfdbfe;
@@ -2358,9 +2383,18 @@ input[type="checkbox"] {
   z-index: 95;
 }
 
+.artifact-drawer-shell {
+  height: 100%;
+  max-width: 100%;
+  min-height: 0;
+  display: flex;
+}
+
 .artifact-drawer {
   width: min(660px, 94vw);
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   background: var(--surface);
   border-left: 1px solid var(--border);
   display: flex;
@@ -2382,13 +2416,84 @@ input[type="checkbox"] {
 
 .artifact-header {
   display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
   background: linear-gradient(180deg, #f8fafd 0%, #ffffff 100%);
   flex-shrink: 0;
+  min-width: 0;
+}
+
+.artifact-header-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.artifact-header-icon {
+  font-size: 18px;
+  line-height: 1.25;
+  flex-shrink: 0;
+}
+
+.artifact-header-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.artifact-header-icon-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.artifact-icon-btn {
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.2;
+  min-width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.artifact-header-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  min-width: 0;
+}
+
+.artifact-header-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.artifact-header-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -2398,7 +2503,7 @@ input[type="checkbox"] {
   flex-wrap: wrap;
   font-size: 11px;
   color: var(--muted);
-  margin-top: 4px;
+  margin-top: 0;
 }
 
 .artifact-header-actions {
@@ -2406,10 +2511,19 @@ input[type="checkbox"] {
   gap: 6px;
   align-items: center;
   flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.artifact-action-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .artifact-preview-body {
   flex: 1;
+  min-height: 0;
+  min-width: 0;
   overflow: auto;
   padding: 12px 14px;
   background: #ffffff;

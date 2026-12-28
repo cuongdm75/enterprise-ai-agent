@@ -296,6 +296,18 @@ pub struct StartSwarmInput {
     pub auto_apply_skill_improvements: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RerunSwarmInput {
+    pub swarm_id: String,
+    #[serde(default)]
+    pub max_rework_rounds: Option<u32>,
+    #[serde(default)]
+    pub skill_hints: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_apply_skill_improvements: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

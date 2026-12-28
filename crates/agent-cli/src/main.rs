@@ -390,7 +390,7 @@ enum SwarmCmd {
         prompt: String,
         #[arg(long)]
         input: Option<PathBuf>,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 10)]
         max_rework: u32,
         #[arg(long = "skill")]
         skills: Vec<String>,

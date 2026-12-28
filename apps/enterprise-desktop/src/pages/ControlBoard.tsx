@@ -520,8 +520,8 @@ export default function ControlBoard({
   }, [detail]);
 
   return (
-    <div>
-      <div className="page-header" style={viewMode === "swarm" ? { marginBottom: 12 } : undefined}>
+    <div className="control-board-root">
+      <div className="page-header control-board-topbar">
         <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
           <h1>Control Board — Giám sát & Duyệt công việc</h1>
           <div className="view-switcher" role="tablist" aria-label="Chế độ hiển thị Control Board">
