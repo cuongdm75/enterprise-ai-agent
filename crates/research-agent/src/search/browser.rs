@@ -1,21 +1,31 @@
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use scraper::{Html, Selector};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::error::{ResearchError, Result};
+use crate::http::{
+    HttpClientOptions, build_pooled_client, format_reqwest_error, is_connect_or_reset_error,
+    shared_ipv4_http_client,
+};
 use crate::search::ddg::{detect_ddg_challenge, parse_ddg_lite_html};
-use crate::search::{SearchProvider, build_search_item};
+use crate::search::{SearchProvider, build_search_item, is_vietnamese_query};
 use crate::types::{SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResultItem};
 use crate::url_utils::dedupe_search_results;
 
-const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// Global concurrency gate for headless Chromium/Edge CLI launches to prevent
+/// Windows cold-start thrashing and temp-profile storms.
+fn headless_cli_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(1))
+}
 
 /// Rendered DOM snapshot returned by a [`HiddenBrowserBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +96,10 @@ impl BrowserSearchEngine {
                 url
             }
             Self::Bing => format!("https://www.bing.com/search?q={encoded}&count={max}"),
-            Self::Google => format!("https://www.google.com/search?q={encoded}&hl=en&num={max}"),
+            Self::Google => {
+                let hl = if is_vietnamese_query(query) { "vi" } else { "en" };
+                format!("https://www.google.com/search?q={encoded}&hl={hl}&num={max}")
+            }
         }
     }
 }
@@ -106,12 +119,7 @@ impl HeadlessBrowserBackend {
     }
 
     pub fn with_binary(browser_bin: Option<PathBuf>) -> Result<Self> {
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(BROWSER_USER_AGENT)
-            .build()
-            .map_err(ResearchError::Http)?;
+        let http_client = build_pooled_client(&HttpClientOptions::for_browser_fetch(20))?;
         Ok(Self {
             browser_bin,
             http_client,
@@ -127,6 +135,14 @@ impl HeadlessBrowserBackend {
         url: &str,
         timeout_secs: u64,
     ) -> Result<BrowserPageSnapshot> {
+        let _permit = headless_cli_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| ResearchError::ProviderFailed {
+                provider: "hidden-browser-cli".to_string(),
+                message: "headless browser semaphore closed".to_string(),
+            })?;
+
         // Use an isolated temporary user-data-dir so headless Edge/Chrome never
         // collides with or hands off to an already-running desktop browser profile.
         let temp_profile = std::env::temp_dir().join(format!(
@@ -151,6 +167,10 @@ impl HeadlessBrowserBackend {
             "--no-default-browser-check",
             "--disable-extensions",
             "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=CalculateNativeWinOcclusion",
             "--disable-sync",
             "--mute-audio",
             "--window-size=1280,900",
@@ -209,34 +229,64 @@ impl HeadlessBrowserBackend {
         url: &str,
         timeout_secs: u64,
     ) -> Result<BrowserPageSnapshot> {
-        let resp = self
-            .http_client
-            .get(url)
-            .timeout(Duration::from_secs(timeout_secs.max(3)))
-            .header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
-            .header("Upgrade-Insecure-Requests", "1")
-            .send()
-            .await
-            .map_err(|err| ResearchError::ProviderFailed {
-                provider: "hidden-browser-http".to_string(),
-                message: err.to_string(),
-            })?;
+        let timeout = Duration::from_secs(timeout_secs.max(3));
+        let send_with_client = |client: &reqwest::Client| {
+            client
+                .get(url)
+                .timeout(timeout)
+                .header("Upgrade-Insecure-Requests", "1")
+                .send()
+        };
+
+        let resp = match send_with_client(&self.http_client).await {
+            Ok(r) => r,
+            Err(first_err) if is_connect_or_reset_error(&first_err) => {
+                debug!(
+                    url,
+                    error = %format_reqwest_error(url, &first_err),
+                    "browser HTTP connect/reset error; retrying once over IPv4"
+                );
+                let v4_client = shared_ipv4_http_client()?;
+                send_with_client(&v4_client)
+                    .await
+                    .map_err(|err| ResearchError::from_reqwest(url, err))?
+            }
+            Err(err) => return Err(ResearchError::from_reqwest(url, err)),
+        };
 
         let final_url = resp.url().to_string();
         let status = resp.status();
-        let html = resp
-            .text()
-            .await
-            .map_err(|err| ResearchError::ProviderFailed {
-                provider: "hidden-browser-http".to_string(),
-                message: format!("failed reading response body: {err}"),
-            })?;
+        let html = resp.text().await.map_err(|err| {
+            let mapped = ResearchError::from_reqwest(final_url.clone(), err);
+            match mapped {
+                ResearchError::Tls { .. }
+                | ResearchError::Proxy { .. }
+                | ResearchError::Timeout { .. } => mapped,
+                ResearchError::Http(inner) => ResearchError::ProviderFailed {
+                    provider: "hidden-browser-http".to_string(),
+                    message: format!(
+                        "failed reading response body: {}",
+                        format_reqwest_error(&final_url, &inner)
+                    ),
+                },
+                other => other,
+            }
+        })?;
 
-        if !status.is_success() || status == reqwest::StatusCode::ACCEPTED {
+        if status == reqwest::StatusCode::ACCEPTED {
+            return Err(ResearchError::Challenge {
+                provider: "hidden-browser-http".to_string(),
+                url: final_url,
+                kind: "HTTP 202".to_string(),
+            });
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(ResearchError::HttpStatus {
+                url: final_url,
+                status: 429,
+            });
+        }
+        if !status.is_success() {
             return Err(ResearchError::ProviderFailed {
                 provider: "hidden-browser-http".to_string(),
                 message: format!("HTTP {}", status.as_u16()),
@@ -265,9 +315,10 @@ impl HiddenBrowserBackend for HeadlessBrowserBackend {
         url: &str,
         timeout_secs: u64,
     ) -> Result<BrowserPageSnapshot> {
-        let budget = timeout_secs.clamp(4, 25);
+        let budget = timeout_secs.clamp(4, 30);
         if let Some(ref bin) = self.browser_bin {
-            let cli_timeout = budget.min(10).max(4);
+            // Generous cold-start budget on Windows where headless Chromium/Edge takes 5-15s.
+            let cli_timeout = budget.clamp(12, 25);
             match Self::fetch_via_headless_cli(bin, url, cli_timeout).await {
                 Ok(snap) => return Ok(snap),
                 Err(err) => {
@@ -280,7 +331,7 @@ impl HiddenBrowserBackend for HeadlessBrowserBackend {
                 }
             }
         }
-        let http_timeout = budget.min(10).max(4);
+        let http_timeout = budget.clamp(6, 15);
         self.fetch_via_browser_http(url, http_timeout).await
     }
 }
@@ -552,9 +603,10 @@ pub(crate) fn detect_serp_challenge(html: &str) -> Option<&'static str> {
 /// Parses DuckDuckGo HTML or full rendered DOM results, tagged as `HiddenBrowser`.
 pub fn parse_ddg_browser_html(html: &str, max_results: usize) -> Result<Vec<SearchResultItem>> {
     if let Some(marker) = detect_serp_challenge(html) {
-        return Err(ResearchError::ProviderFailed {
+        return Err(ResearchError::Challenge {
             provider: "hidden-browser:duckduckgo".to_string(),
-            message: format!("DuckDuckGo returned an anti-bot challenge ({marker})"),
+            url: String::new(),
+            kind: marker.to_string(),
         });
     }
 
@@ -616,9 +668,10 @@ pub fn parse_ddg_browser_html(html: &str, max_results: usize) -> Result<Vec<Sear
 /// Parses Bing web search SERP HTML into normalized [`SearchResultItem`] entries.
 pub fn parse_bing_serp_html(html: &str, max_results: usize) -> Result<Vec<SearchResultItem>> {
     if let Some(marker) = detect_serp_challenge(html) {
-        return Err(ResearchError::ProviderFailed {
+        return Err(ResearchError::Challenge {
             provider: "hidden-browser:bing".to_string(),
-            message: format!("Bing returned an anti-bot challenge ({marker})"),
+            url: String::new(),
+            kind: marker.to_string(),
         });
     }
 
@@ -673,15 +726,20 @@ pub fn parse_bing_serp_html(html: &str, max_results: usize) -> Result<Vec<Search
 /// Parses Google web search SERP HTML into normalized [`SearchResultItem`] entries.
 pub fn parse_google_serp_html(html: &str, max_results: usize) -> Result<Vec<SearchResultItem>> {
     if let Some(marker) = detect_serp_challenge(html) {
-        return Err(ResearchError::ProviderFailed {
+        return Err(ResearchError::Challenge {
             provider: "hidden-browser:google".to_string(),
-            message: format!("Google returned an anti-bot challenge ({marker})"),
+            url: String::new(),
+            kind: marker.to_string(),
         });
     }
 
     let document = Html::parse_document(html);
-    let container_sel = Selector::parse("div.g, div.MjjYud, div.tF2Cxc")
-        .map_err(|e| ResearchError::ParseError(format!("google container selector: {e}")))?;
+    let tf2cxc_sel = Selector::parse("div.tF2Cxc")
+        .map_err(|e| ResearchError::ParseError(format!("google tF2Cxc selector: {e}")))?;
+    let mjjyud_sel = Selector::parse("div.MjjYud")
+        .map_err(|e| ResearchError::ParseError(format!("google MjjYud selector: {e}")))?;
+    let g_sel = Selector::parse("div.g")
+        .map_err(|e| ResearchError::ParseError(format!("google div.g selector: {e}")))?;
     let link_sel = Selector::parse("a[href]")
         .map_err(|e| ResearchError::ParseError(format!("google link selector: {e}")))?;
     let h3_sel = Selector::parse("h3")
@@ -689,10 +747,35 @@ pub fn parse_google_serp_html(html: &str, max_results: usize) -> Result<Vec<Sear
     let snippet_sel = Selector::parse("div.VwiC3b, span.aCOpRe, div.IsZvec, div.s3v9rd")
         .map_err(|e| ResearchError::ParseError(format!("google snippet selector: {e}")))?;
 
+    // Prefer non-overlapping leaf containers so wrapper `div.MjjYud` never eats sibling
+    // results or pairs the wrong snippet with a nested card.
+    let containers: Vec<scraper::ElementRef<'_>> = {
+        let tf_nodes: Vec<_> = document.select(&tf2cxc_sel).collect();
+        if !tf_nodes.is_empty() {
+            tf_nodes
+        } else {
+            let mjj_leaf: Vec<_> = document
+                .select(&mjjyud_sel)
+                .filter(|node| {
+                    node.select(&mjjyud_sel).nth(1).is_none()
+                        && node.select(&tf2cxc_sel).next().is_none()
+                })
+                .collect();
+            if !mjj_leaf.is_empty() {
+                mjj_leaf
+            } else {
+                document
+                    .select(&g_sel)
+                    .filter(|node| node.select(&g_sel).nth(1).is_none())
+                    .collect()
+            }
+        }
+    };
+
     let mut items = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
 
-    for container in document.select(&container_sel) {
+    for container in containers {
         if items.len() >= max_results {
             break;
         }
@@ -1027,5 +1110,69 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].domain, "arxiv.org");
         assert_eq!(mock.seen().len(), 3);
+    }
+
+    #[test]
+    fn google_parser_prefers_tf2cxc_and_skips_outer_nested_mjjyud() {
+        let html = r#"
+        <html><body>
+          <div class="MjjYud">
+            <div class="MjjYud">
+              <div class="tF2Cxc">
+                <a href="https://example.com/first"><h3>First Result</h3></a>
+                <div class="VwiC3b">First snippet text.</div>
+              </div>
+            </div>
+            <div class="MjjYud">
+              <div class="tF2Cxc">
+                <a href="https://example.org/second"><h3>Second Result</h3></a>
+                <div class="VwiC3b">Second snippet text.</div>
+              </div>
+            </div>
+          </div>
+        </body></html>
+        "#;
+
+        let items = parse_google_serp_html(html, 5).expect("parse nested google");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "First Result");
+        assert_eq!(items[0].snippet, "First snippet text.");
+        assert_eq!(items[1].title, "Second Result");
+        assert_eq!(items[1].snippet, "Second snippet text.");
+
+        // Also test leaf MjjYud fallback when no tF2Cxc exists.
+        let leaf_html = r#"
+        <html><body>
+          <div class="MjjYud">
+            <div class="MjjYud">
+              <a href="https://example.com/a"><h3>Card A</h3></a>
+              <div class="VwiC3b">Snippet A.</div>
+            </div>
+            <div class="MjjYud">
+              <a href="https://example.org/b"><h3>Card B</h3></a>
+              <div class="VwiC3b">Snippet B.</div>
+            </div>
+          </div>
+        </body></html>
+        "#;
+        let leaf_items = parse_google_serp_html(leaf_html, 5).expect("parse leaf mjjyud");
+        assert_eq!(leaf_items.len(), 2);
+        assert_eq!(leaf_items[0].snippet, "Snippet A.");
+        assert_eq!(leaf_items[1].snippet, "Snippet B.");
+    }
+
+    #[test]
+    fn google_search_url_is_language_aware() {
+        let vn_url = BrowserSearchEngine::Google
+            .build_search_url(&SearchQuery::new("lãi suất ngân hàng nhà nước"));
+        assert!(vn_url.contains("hl=vi"));
+
+        let en_url = BrowserSearchEngine::Google
+            .build_search_url(&SearchQuery::new("federal reserve interest rate"));
+        assert!(en_url.contains("hl=en"));
+
+        let explicit_vi = BrowserSearchEngine::Google
+            .build_search_url(&SearchQuery::new("VN-Index today").with_language("vi"));
+        assert!(explicit_vi.contains("hl=vi"));
     }
 }

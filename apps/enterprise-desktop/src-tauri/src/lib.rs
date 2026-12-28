@@ -37,7 +37,9 @@ use desktop_v2::{
     reject_improvement_proposal, resume_task_checkpoint, revert_last_improvement, rollback_snapshot,
     send_message, switch_llm_route, sync_mcp_tools,
 };
-use hidden_browser::{TauriHiddenBrowserBackend, on_research_browser_snapshot};
+use hidden_browser::{
+    TauriHiddenBrowserBackend, on_research_browser_snapshot, research_bridge_plugin,
+};
 use kb_commands::{
     kb_add_file, kb_add_manual_note, kb_add_watch_folder, kb_backup_db, kb_delete_chunk,
     kb_delete_document, kb_export_workspace, kb_get_document_chunks, kb_get_health,
@@ -47,8 +49,8 @@ use kb_commands::{
     kb_update_chunk, kb_update_document_content, kb_update_document_metadata,
 };
 use research_commands::{
-    research_deep_research, research_list_providers, research_save_provider,
-    research_web_read_urls, research_web_search,
+    research_deep_research, research_diagnose_connectivity, research_list_providers,
+    research_save_provider, research_web_read_urls, research_web_search,
 };
 use self_updater::{
     EaaSelfUpdater, eaa_check_for_updates, eaa_dismiss_update_version, eaa_download_update,
@@ -259,6 +261,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(web_bridge_plugin())
+        .plugin(research_bridge_plugin())
         .manage(Arc::clone(&runtime))
         .manage(Arc::clone(&app_state))
         .manage(Arc::clone(&self_updater))
@@ -597,6 +600,7 @@ pub fn run() {
             research_deep_research,
             research_list_providers,
             research_save_provider,
+            research_diagnose_connectivity,
             on_research_browser_snapshot,
             open_web_login_window,
             complete_web_login_manually,

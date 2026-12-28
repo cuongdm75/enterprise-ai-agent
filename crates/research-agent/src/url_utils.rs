@@ -17,12 +17,153 @@ const TRACKING_PARAMS: &[&str] = &[
     "yclid",
 ];
 
-/// Canonicalizes a URL by normalizing scheme/host, stripping default ports and
-/// fragments, removing common tracking query parameters, sorting remaining
-/// query parameters deterministically, and removing trailing slashes on
-/// non-root paths.
+/// Unwraps common LLM / Markdown / prose wrappers around URLs so callers receive a
+/// clean URL candidate before parsing:
+/// - Markdown links: `[label](https://example.com/a)` or `[https://...](https://...)`
+///   (including optional Markdown title `"..."` and balanced parens in Wikipedia URLs)
+/// - Angle-bracket autolinks: `<https://example.com/a>`
+/// - Surrounding whitespace or matching quotes/backticks
+/// - Trailing prose punctuation (`.,;:!?'`) and unmatched closing delimiters (`)`, `]`, `>`)
+pub fn unwrap_url_input(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+
+    for _ in 0..4 {
+        let prev = s.clone();
+        s = s.trim().to_string();
+
+        // Strip matching outer quotes or backticks.
+        if s.len() >= 2 {
+            let bytes = s.as_bytes();
+            let first = bytes[0];
+            let last = bytes[s.len() - 1];
+            if (first == b'"' && last == b'"')
+                || (first == b'\'' && last == b'\'')
+                || (first == b'`' && last == b'`')
+            {
+                s = s[1..s.len() - 1].trim().to_string();
+                continue;
+            }
+        }
+
+        // Unwrap Markdown link `[label](target)` (with optional trailing prose punctuation).
+        if let Some(extracted) = extract_markdown_link_url(&s) {
+            s = extracted;
+            continue;
+        }
+
+        // Unwrap `<https://...>` autolinks.
+        if let Some(inner) = s.strip_prefix('<').and_then(|rest| rest.strip_suffix('>')) {
+            let inner = inner.trim();
+            if !inner.is_empty() {
+                s = inner.to_string();
+                continue;
+            }
+        }
+
+        // Strip trailing prose punctuation and unmatched closing brackets/parens.
+        let trimmed_trailing = strip_trailing_prose_punctuation(&s);
+        if trimmed_trailing.len() != s.len() {
+            s = trimmed_trailing.to_string();
+            continue;
+        }
+
+        if s == prev {
+            break;
+        }
+    }
+
+    s.trim().to_string()
+}
+
+fn extract_markdown_link_url(s: &str) -> Option<String> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let sep = s.find("](")?;
+    let rest = &s[sep + 2..];
+
+    // Match balanced parentheses so URLs like `https://en.wikipedia.org/wiki/Foo_(bar)` survive.
+    let mut depth: usize = 0;
+    let mut end_idx: Option<usize> = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    end_idx = Some(idx);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+
+    let close_idx = end_idx?;
+    let trailing = rest[close_idx + 1..].trim();
+    // Only unwrap if nothing substantive follows the Markdown link (allow prose punctuation).
+    if !trailing
+        .chars()
+        .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | ')'))
+    {
+        return None;
+    }
+
+    let mut target = rest[..close_idx].trim();
+    // Handle Markdown link `<url>` inside parens.
+    if let Some(inner) = target
+        .strip_prefix('<')
+        .and_then(|r| r.split_once('>').map(|(u, _)| u.trim()))
+    {
+        target = inner;
+    } else if let Some((first_token, _rest)) = target.split_once(char::is_whitespace) {
+        // Handle optional Markdown title: `[text](https://example.com "Title")`.
+        target = first_token.trim();
+    }
+
+    if target.starts_with("http://") || target.starts_with("https://") {
+        Some(target.to_string())
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_prose_punctuation(s: &str) -> &str {
+    let mut cur = s.trim_end();
+    loop {
+        let Some(last) = cur.chars().next_back() else {
+            break;
+        };
+        let should_strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => count_char(cur, ')') > count_char(cur, '('),
+            ']' => count_char(cur, ']') > count_char(cur, '['),
+            '>' => count_char(cur, '>') > count_char(cur, '<'),
+            _ => false,
+        };
+        if should_strip {
+            cur = cur[..cur.len() - last.len_utf8()].trim_end();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn count_char(s: &str, needle: char) -> usize {
+    s.chars().filter(|&c| c == needle).count()
+}
+
+/// Canonicalizes a URL by unwrapping Markdown/prose wrappers, normalizing scheme/host,
+/// stripping default ports and fragments, removing common tracking query parameters,
+/// sorting remaining query parameters deterministically, and removing trailing slashes
+/// on non-root paths.
 pub fn canonicalize_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
+    let unwrapped = unwrap_url_input(raw);
+    let trimmed = unwrapped.trim();
     if trimmed.is_empty() {
         return Err(ResearchError::InvalidUrl("empty URL".to_string()));
     }
@@ -96,7 +237,8 @@ pub fn extract_domain(url: &Url) -> String {
 
 /// Extracts a lowercase domain from a raw URL string, returning empty string if invalid.
 pub fn extract_domain_str(raw: &str) -> String {
-    Url::parse(raw.trim())
+    let unwrapped = unwrap_url_input(raw);
+    Url::parse(unwrapped.trim())
         .map(|u| extract_domain(&u))
         .unwrap_or_default()
 }
@@ -215,6 +357,217 @@ pub fn dedupe_search_results(items: Vec<SearchResultItem>) -> Vec<SearchResultIt
     deduped
 }
 
+/// Returns a deterministic domain quality/authority hint in `[0.0, 1.0]`
+/// (baseline `0.50`) for candidate ranking and source prioritization.
+pub fn domain_quality_score(domain: &str) -> f64 {
+    let d = domain
+        .trim()
+        .trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if d.is_empty() {
+        return 0.0;
+    }
+
+    let matches_suffix = |suffix: &str| {
+        d == suffix
+            || (d.len() > suffix.len()
+                && d.ends_with(suffix)
+                && d.as_bytes()[d.len() - suffix.len() - 1] == b'.')
+    };
+
+    // High-authority primary/official institutional and technical reference domains.
+    if d.ends_with(".gov")
+        || d.ends_with(".gov.vn")
+        || d.ends_with(".mil")
+        || d.ends_with(".int")
+        || d.ends_with(".edu")
+        || d.ends_with(".edu.vn")
+        || d.ends_with(".ac.uk")
+    {
+        return 0.92;
+    }
+
+    const HIGH_AUTHORITY: &[&str] = &[
+        "reuters.com",
+        "apnews.com",
+        "bloomberg.com",
+        "ft.com",
+        "wsj.com",
+        "economist.com",
+        "worldbank.org",
+        "imf.org",
+        "oecd.org",
+        "bis.org",
+        "who.int",
+        "ietf.org",
+        "w3.org",
+        "rust-lang.org",
+        "docs.rs",
+        "developer.mozilla.org",
+        "learn.microsoft.com",
+        "cloud.google.com",
+        "docs.aws.amazon.com",
+        "wikipedia.org",
+        "tradingeconomics.com",
+        "vnexpress.net",
+        "vietnamnews.vn",
+        "baochinhphu.vn",
+        "cafef.vn",
+        "vietstock.vn",
+    ];
+    if HIGH_AUTHORITY.iter().any(|s| matches_suffix(s)) {
+        return 0.85;
+    }
+
+    const GOOD_REFERENCE: &[&str] = &[
+        "github.com",
+        "arxiv.org",
+        "nature.com",
+        "sciencedirect.com",
+        "stackoverflow.com",
+        "cnbc.com",
+        "bbc.com",
+        "bbc.co.uk",
+        "theguardian.com",
+        "tuoitre.vn",
+        "thanhnien.vn",
+        "vneconomy.vn",
+        "ndh.vn",
+    ];
+    if GOOD_REFERENCE.iter().any(|s| matches_suffix(s)) {
+        return 0.72;
+    }
+
+    // Low-signal aggregators / social feeds.
+    const LOW_SIGNAL: &[&str] = &[
+        "pinterest.com",
+        "quora.com",
+        "tiktok.com",
+        "instagram.com",
+        "facebook.com",
+        "x.com",
+        "twitter.com",
+    ];
+    if LOW_SIGNAL.iter().any(|s| matches_suffix(s)) || d.starts_with("pinterest.") {
+        return 0.18;
+    }
+
+    if matches_suffix("reddit.com") || matches_suffix("medium.com") {
+        return 0.38;
+    }
+
+    0.50
+}
+
+/// Computes a composite ranking score combining provider score, domain authority,
+/// snippet/content richness, and HTTPS preference.
+pub fn score_search_result(item: &SearchResultItem) -> f64 {
+    let provider_score = item.score.unwrap_or(0.50).clamp(0.0, 1.0);
+    let fallback_domain;
+    let domain = if !item.domain.is_empty() {
+        item.domain.as_str()
+    } else {
+        fallback_domain = extract_domain_str(&item.url);
+        fallback_domain.as_str()
+    };
+    let authority = domain_quality_score(domain);
+    let content_bonus = if item
+        .content
+        .as_deref()
+        .is_some_and(|c| c.trim().len() >= 120)
+    {
+        0.10
+    } else if item.snippet.trim().len() >= 80 {
+        0.04
+    } else {
+        0.0
+    };
+    let https_bonus = if item.canonical_url.starts_with("https://")
+        || item.url.starts_with("https://")
+    {
+        0.03
+    } else {
+        0.0
+    };
+    let recency_bonus = if item.published_at.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        0.02
+    } else {
+        0.0
+    };
+
+    (provider_score * 0.45) + (authority * 0.40) + content_bonus + https_bonus + recency_bonus
+}
+
+/// Deduplicates, scores, and diversifies search results so no single domain dominates
+/// the candidate pool. When `max_per_domain == 0`, per-domain capping is disabled.
+/// When `limit == 0`, all deduplicated candidates are returned.
+pub fn rank_and_diversify_results(
+    items: Vec<SearchResultItem>,
+    max_per_domain: usize,
+    limit: usize,
+) -> Vec<SearchResultItem> {
+    let deduped = dedupe_search_results(items);
+    if deduped.is_empty() {
+        return deduped;
+    }
+
+    let mut scored: Vec<(f64, usize, SearchResultItem)> = deduped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let s = score_search_result(&item);
+            (s, idx, item)
+        })
+        .collect();
+
+    // Sort highest score first; preserve original order on ties.
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let target_len = if limit == 0 {
+        scored.len()
+    } else {
+        limit.min(scored.len())
+    };
+
+    if max_per_domain == 0 {
+        return scored
+            .into_iter()
+            .take(target_len)
+            .map(|(_, _, item)| item)
+            .collect();
+    }
+
+    let mut selected: Vec<SearchResultItem> = Vec::with_capacity(target_len);
+    let mut deferred: Vec<SearchResultItem> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+
+    for (_, _, item) in scored {
+        let domain_key = item
+            .domain
+            .trim()
+            .trim_start_matches("www.")
+            .to_ascii_lowercase();
+        let count = counts.entry(domain_key).or_insert(0);
+        if *count < max_per_domain && selected.len() < target_len {
+            *count += 1;
+            selected.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+
+    // Backfill remaining slots with highest-scoring deferred items if diversity cap left room.
+    for item in deferred {
+        if selected.len() >= target_len {
+            break;
+        }
+        selected.push(item);
+    }
+
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +653,82 @@ mod tests {
         assert_eq!(out[0].published_at.as_deref(), Some("2026-01-01"));
         assert_eq!(out[0].score, Some(0.9));
         assert_eq!(out[1].title, "Other");
+    }
+
+    #[test]
+    fn unwrap_url_input_handles_markdown_angles_quotes_and_balanced_parens() {
+        // Exact failure pattern observed from web/gemini/4-hydrogen (#5).
+        assert_eq!(
+            unwrap_url_input(
+                "[https://www.federalreserve.gov/monetarypolicy/openmarket.htm](https://www.federalreserve.gov/monetarypolicy/openmarket.htm)"
+            ),
+            "https://www.federalreserve.gov/monetarypolicy/openmarket.htm"
+        );
+        assert_eq!(
+            unwrap_url_input(
+                "\"[Brent Oil](https://tradingeconomics.com/commodity/brent-crude-oil).\""
+            ),
+            "https://tradingeconomics.com/commodity/brent-crude-oil"
+        );
+        assert_eq!(
+            unwrap_url_input(
+                "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language) \"Wiki\"),"
+            ),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(
+            unwrap_url_input("<https://fred.stlouisfed.org/series/DFF>;"),
+            "https://fred.stlouisfed.org/series/DFF"
+        );
+        // Balanced parens in plain URL must survive while trailing period is stripped.
+        assert_eq!(
+            unwrap_url_input("https://en.wikipedia.org/wiki/Rust_(programming_language)."),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        // Unmatched trailing paren/bracket stripped cleanly.
+        assert_eq!(
+            unwrap_url_input("https://example.com/report)."),
+            "https://example.com/report"
+        );
+        // canonicalize_url also accepts wrapped markdown links cleanly.
+        assert_eq!(
+            canonicalize_url("[https://example.com/a/?utm_source=x](https://example.com/a/?utm_source=x)")
+                .expect("canonical"),
+            "https://example.com/a"
+        );
+    }
+
+    #[test]
+    fn domain_quality_and_diversity_ranking_prioritize_authority_and_spread() {
+        assert!(domain_quality_score("www.federalreserve.gov") > domain_quality_score("example.com"));
+        assert!(domain_quality_score("reuters.com") > domain_quality_score("pinterest.com"));
+        assert!(domain_quality_score("sbv.gov.vn") > domain_quality_score("quora.com"));
+
+        let mk = |url: &str, domain: &str, score: f64| SearchResultItem {
+            url: url.to_string(),
+            canonical_url: String::new(),
+            title: url.to_string(),
+            snippet: "Relevant economic update with enough detail to earn a small snippet bonus.".to_string(),
+            content: None,
+            domain: domain.to_string(),
+            published_at: None,
+            score: Some(score),
+            provider: SearchProviderKind::Tavily,
+        };
+
+        let items = vec![
+            mk("https://reuters.com/1", "reuters.com", 0.9),
+            mk("https://reuters.com/2", "reuters.com", 0.88),
+            mk("https://reuters.com/3", "reuters.com", 0.85),
+            mk("https://www.federalreserve.gov/1", "www.federalreserve.gov", 0.8),
+            mk("https://pinterest.com/pin/1", "pinterest.com", 0.95),
+        ];
+
+        let ranked = rank_and_diversify_results(items, 1, 3);
+        assert_eq!(ranked.len(), 3);
+        // Diversity cap of 1 per domain keeps top distinct domains (reuters.com, federalreserve.gov, pinterest.com).
+        assert_eq!(ranked[0].domain, "reuters.com");
+        assert_eq!(ranked[1].domain, "www.federalreserve.gov");
+        assert_eq!(ranked[2].domain, "pinterest.com");
     }
 }

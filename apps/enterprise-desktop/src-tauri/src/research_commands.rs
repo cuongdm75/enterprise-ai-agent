@@ -4,6 +4,7 @@ use agent_knowledge::DEFAULT_WORKSPACE_ID;
 use agent_runtime::{
     KB_INDEXING_UPDATED_EVENT, KbIndexingUpdatedEvent, ResearchProviderDto,
     SaveResearchProviderInput, WebReadUrlDocumentDto, WebReadUrlErrorDto, WebReadUrlsResultDto,
+    research_service::ResearchConnectivityDiagnosticDto,
 };
 use research_agent::{
     ContradictionNote, DeepResearchReport, DeepResearchRequest, ResearchDepth,
@@ -343,6 +344,20 @@ pub async fn research_save_provider(
     tokio::task::spawn_blocking(move || runtime.save_research_provider(input).map_err(err_str))
         .await
         .map_err(|e| format!("research_save_provider join error: {e}"))?
+}
+
+/// Diagnoses active research providers, `OLLAMA_API_KEY` presence (boolean only),
+/// proxy env configuration, and optional bounded probe status without exposing secrets.
+#[tauri::command]
+pub async fn research_diagnose_connectivity(
+    rt: State<'_, AppRuntime>,
+    run_probe: Option<bool>,
+) -> Result<ResearchConnectivityDiagnosticDto, String> {
+    let service = rt.research_service();
+    service
+        .diagnose_research_connectivity(run_probe.unwrap_or(false))
+        .await
+        .map_err(err_str)
 }
 
 #[cfg(test)]

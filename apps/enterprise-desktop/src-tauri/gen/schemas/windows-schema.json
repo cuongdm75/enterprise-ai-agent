@@ -2583,6 +2583,24 @@
           "markdownDescription": "Denies the reveal_item_in_dir command without any pre-configured scope."
         },
         {
+          "description": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-on-research-browser-snapshot`",
+          "type": "string",
+          "const": "research-bridge:default",
+          "markdownDescription": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-on-research-browser-snapshot`"
+        },
+        {
+          "description": "Enables the on_research_browser_snapshot command without any pre-configured scope.",
+          "type": "string",
+          "const": "research-bridge:allow-on-research-browser-snapshot",
+          "markdownDescription": "Enables the on_research_browser_snapshot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the on_research_browser_snapshot command without any pre-configured scope.",
+          "type": "string",
+          "const": "research-bridge:deny-on-research-browser-snapshot",
+          "markdownDescription": "Denies the on_research_browser_snapshot command without any pre-configured scope."
+        },
+        {
           "description": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-on-web-stream-chunk`\n- `allow-on-web-bridge-event`",
           "type": "string",
           "const": "web-bridge:default",

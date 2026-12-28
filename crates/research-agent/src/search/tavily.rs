@@ -125,15 +125,15 @@ impl SearchProvider for TavilyProvider {
             .results
             .into_iter()
             .filter_map(|r| {
-                let raw = if query.include_raw_content {
-                    r.raw_content
-                } else {
-                    None
-                };
+                let raw = r
+                    .raw_content
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let snippet = r.content.trim().to_string();
                 build_search_item(
                     r.url,
                     r.title,
-                    r.content,
+                    snippet,
                     raw,
                     r.published_date,
                     r.score,

@@ -15,6 +15,11 @@ pub enum SearchProviderKind {
     Searxng,
     DuckDuckGoLite,
     HiddenBrowser,
+    OllamaWebSearch,
+    RssSearch,
+    Wikipedia,
+    Serper,
+    GeminiGrounded,
 }
 
 impl SearchProviderKind {
@@ -26,6 +31,11 @@ impl SearchProviderKind {
             Self::Searxng => "searxng",
             Self::DuckDuckGoLite => "duckduckgo_lite",
             Self::HiddenBrowser => "hidden_browser",
+            Self::OllamaWebSearch => "ollama_web_search",
+            Self::RssSearch => "rss_search",
+            Self::Wikipedia => "wikipedia",
+            Self::Serper => "serper",
+            Self::GeminiGrounded => "gemini_grounded",
         }
     }
 }
@@ -107,6 +117,12 @@ pub struct SearchQuery {
     pub topic: Option<String>,
     #[serde(default)]
     pub days: Option<u32>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub include_domains: Vec<String>,
+    #[serde(default)]
+    pub exclude_domains: Vec<String>,
 }
 
 fn default_max_results() -> u8 {
@@ -121,6 +137,9 @@ impl Default for SearchQuery {
             include_raw_content: false,
             topic: None,
             days: None,
+            language: None,
+            include_domains: Vec::new(),
+            exclude_domains: Vec::new(),
         }
     }
 }
@@ -140,6 +159,57 @@ impl SearchQuery {
 
     pub fn with_include_raw_content(mut self, include: bool) -> Self {
         self.include_raw_content = include;
+        self
+    }
+
+    pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
+        let trimmed = topic.into().trim().to_string();
+        self.topic = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    pub fn with_days(mut self, days: u32) -> Self {
+        self.days = Some(days);
+        self
+    }
+
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        let trimmed = language.into().trim().to_string();
+        self.language = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    pub fn with_include_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.include_domains = domains
+            .into_iter()
+            .map(|d| d.as_ref().trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_exclude_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.exclude_domains = domains
+            .into_iter()
+            .map(|d| d.as_ref().trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
         self
     }
 }

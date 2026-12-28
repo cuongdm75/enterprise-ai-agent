@@ -1,23 +1,31 @@
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use tracing::warn;
+use tokio::sync::Semaphore;
+use tracing::{debug, warn};
 
-use crate::error::{ResearchError, Result};
+use crate::error::{ResearchError, ResearchErrorCategory, Result};
 use crate::search::{
     BraveSearchProvider, DuckDuckGoLiteProvider, ExaProvider, HiddenBrowserBackend,
-    HiddenBrowserSearchProvider, SearchProvider, SearxngProvider, TavilyProvider,
+    HiddenBrowserSearchProvider, OllamaWebSearchProvider, RssSearchProvider, SearchProvider,
+    SearxngProvider, TavilyProvider, WikipediaSearchProvider,
 };
 use crate::types::{
     SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResponse, SearchResultItem,
     SearchTelemetry,
 };
-use crate::url_utils::{DomainFilter, dedupe_search_results};
+use crate::url_utils::{
+    DomainFilter, canonicalize_url, dedupe_search_results, rank_and_diversify_results,
+};
+
+const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(90);
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
+const DEFAULT_CACHE_CAPACITY: usize = 128;
+const RRF_K: f64 = 60.0;
 
 /// Builder for [`SearchRouter`], mirroring `LlmGatewayBuilder`.
-#[derive(Default)]
 pub struct SearchRouterBuilder {
     configs: Vec<SearchProviderConfig>,
     custom_backends: Vec<Arc<dyn SearchProvider>>,
@@ -27,6 +35,33 @@ pub struct SearchRouterBuilder {
     browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
     browser_fallback: bool,
     ddg_fallback: bool,
+    auto_ollama_fallback: bool,
+    rss_fallback: bool,
+    wikipedia_fallback: bool,
+    circuit_breaker_cooldown: Duration,
+    cache_ttl: Duration,
+    cache_capacity: usize,
+}
+
+impl Default for SearchRouterBuilder {
+    fn default() -> Self {
+        Self {
+            configs: Vec::new(),
+            custom_backends: Vec::new(),
+            primary_route: None,
+            fallback_routes: Vec::new(),
+            domain_filter: DomainFilter::default(),
+            browser_backend: None,
+            browser_fallback: false,
+            ddg_fallback: false,
+            auto_ollama_fallback: false,
+            rss_fallback: false,
+            wikipedia_fallback: false,
+            circuit_breaker_cooldown: DEFAULT_CIRCUIT_BREAKER_COOLDOWN,
+            cache_ttl: DEFAULT_CACHE_TTL,
+            cache_capacity: DEFAULT_CACHE_CAPACITY,
+        }
+    }
 }
 
 impl SearchRouterBuilder {
@@ -85,9 +120,51 @@ impl SearchRouterBuilder {
         self
     }
 
+    /// Enables automatic fallback to `OllamaWebSearchProvider` when `OLLAMA_API_KEY`
+    /// is set in the environment and no `OllamaWebSearch` provider is already configured.
+    pub fn with_auto_ollama_fallback(mut self, enabled: bool) -> Self {
+        self.auto_ollama_fallback = enabled;
+        self
+    }
+
+    /// Enables automatic fallback to keyless multi-feed RSS search (Google News, Bing Web,
+    /// Bing News) when no `RssSearch` provider is already configured.
+    pub fn with_rss_fallback(mut self, enabled: bool) -> Self {
+        self.rss_fallback = enabled;
+        self
+    }
+
+    /// Enables automatic fallback to keyless Wikipedia + DuckDuckGo Instant Answer search
+    /// when no `Wikipedia` provider is already configured.
+    pub fn with_wikipedia_fallback(mut self, enabled: bool) -> Self {
+        self.wikipedia_fallback = enabled;
+        self
+    }
+
+    /// Enables all resilient default fallbacks (Ollama when keyed, RSS, Wikipedia, and
+    /// hidden-browser).
+    pub fn with_resilient_defaults(self) -> Self {
+        self.with_auto_ollama_fallback(true)
+            .with_rss_fallback(true)
+            .with_wikipedia_fallback(true)
+            .with_browser_fallback(true)
+    }
+
+    /// Configures the TTL circuit-breaker cooldown duration after 429/202/Challenge/TLS errors.
+    pub fn with_circuit_breaker_cooldown(mut self, cooldown: Duration) -> Self {
+        self.circuit_breaker_cooldown = cooldown;
+        self
+    }
+
+    /// Configures the bounded query result cache TTL (`Duration::ZERO` disables caching).
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
     pub fn build(self) -> Result<SearchRouter> {
         let mut providers: Vec<Arc<dyn SearchProvider>> =
-            Vec::with_capacity(self.configs.len() + self.custom_backends.len() + 2);
+            Vec::with_capacity(self.configs.len() + self.custom_backends.len() + 5);
         let mut startup_warnings = Vec::new();
 
         for cfg in self.configs {
@@ -104,13 +181,39 @@ impl SearchRouterBuilder {
 
         providers.extend(self.custom_backends);
 
-        let ordered = order_routes(
+        let mut routes = order_routes(
             providers,
             self.primary_route.as_deref(),
             &self.fallback_routes,
         );
 
-        let mut routes = ordered;
+        if self.auto_ollama_fallback
+            && OllamaWebSearchProvider::has_env_api_key()
+            && !routes
+                .iter()
+                .any(|p| p.kind() == SearchProviderKind::OllamaWebSearch)
+        {
+            match OllamaWebSearchProvider::from_env() {
+                Ok(p) => routes.push(Arc::new(p)),
+                Err(err) => startup_warnings.push(format!(
+                    "skipped auto OllamaWebSearch fallback: {err}"
+                )),
+            }
+        }
+        if self.rss_fallback
+            && !routes
+                .iter()
+                .any(|p| p.kind() == SearchProviderKind::RssSearch)
+        {
+            routes.push(Arc::new(RssSearchProvider::default_fallback()?));
+        }
+        if self.wikipedia_fallback
+            && !routes
+                .iter()
+                .any(|p| p.kind() == SearchProviderKind::Wikipedia)
+        {
+            routes.push(Arc::new(WikipediaSearchProvider::default_fallback()?));
+        }
         if self.browser_fallback
             && !routes
                 .iter()
@@ -134,18 +237,144 @@ impl SearchRouterBuilder {
             ));
         }
 
+        let semaphores = routes
+            .iter()
+            .map(|p| {
+                let permits = provider_concurrency_limit(p.kind());
+                (p.id().to_string(), Arc::new(Semaphore::new(permits)))
+            })
+            .collect();
+
         Ok(SearchRouter {
             routes,
+            semaphores,
+            cooldowns: Mutex::new(HashMap::new()),
+            circuit_breaker_cooldown: self.circuit_breaker_cooldown,
+            cache: Mutex::new(QueryCache::new(self.cache_ttl, self.cache_capacity)),
             domain_filter: self.domain_filter,
             startup_warnings,
         })
     }
 }
 
-/// Multi-provider search router with ordered failover, parallel multi-query
-/// execution, canonical URL deduplication, and domain blocklist filtering.
+fn provider_concurrency_limit(kind: SearchProviderKind) -> usize {
+    match kind {
+        // Scrapers are throttled strictly to 1 concurrent request to avoid CAPTCHAs.
+        SearchProviderKind::DuckDuckGoLite | SearchProviderKind::HiddenBrowser => 1,
+        // API, RSS, and encyclopedia endpoints safely handle up to 3 concurrent requests.
+        SearchProviderKind::Tavily
+        | SearchProviderKind::Exa
+        | SearchProviderKind::Brave
+        | SearchProviderKind::Searxng
+        | SearchProviderKind::OllamaWebSearch
+        | SearchProviderKind::RssSearch
+        | SearchProviderKind::Wikipedia
+        | SearchProviderKind::Serper
+        | SearchProviderKind::GeminiGrounded => 3,
+    }
+}
+
+fn should_trip_circuit_breaker(err: &ResearchError) -> bool {
+    matches!(
+        err.category(),
+        ResearchErrorCategory::RateLimited
+            | ResearchErrorCategory::Challenge
+            | ResearchErrorCategory::Tls
+    )
+}
+
+#[derive(Clone)]
+struct CachedQueryOutcome {
+    inserted_at: Instant,
+    provider_kind: SearchProviderKind,
+    provider_id: String,
+    used_fallback: bool,
+    items: Vec<SearchResultItem>,
+}
+
+struct QueryCache {
+    ttl: Duration,
+    capacity: usize,
+    entries: HashMap<String, CachedQueryOutcome>,
+    order: Vec<(String, Instant)>,
+}
+
+impl QueryCache {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity: capacity.max(1),
+            entries: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<CachedQueryOutcome> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let now = Instant::now();
+        let entry = self.entries.get(key)?;
+        if now.duration_since(entry.inserted_at) >= self.ttl {
+            self.entries.remove(key);
+            self.order.retain(|(k, _)| k != key);
+            return None;
+        }
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: String, mut value: CachedQueryOutcome) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        value.inserted_at = now;
+
+        // Evict expired entries first.
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, v| now.duration_since(v.inserted_at) < ttl);
+        self.order.retain(|(k, _)| self.entries.contains_key(k));
+
+        // Evict oldest entries if at capacity.
+        while self.entries.len() >= self.capacity && !self.order.is_empty() {
+            let (oldest_key, _) = self.order.remove(0);
+            self.entries.remove(&oldest_key);
+        }
+
+        self.order.retain(|(k, _)| k != &key);
+        self.order.push((key.clone(), now));
+        self.entries.insert(key, value);
+    }
+}
+
+fn cache_key_for_query(query: &SearchQuery) -> String {
+    let mut include = query.include_domains.clone();
+    include.sort();
+    let mut exclude = query.exclude_domains.clone();
+    exclude.sort();
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        query.query.trim().to_ascii_lowercase(),
+        query.max_results,
+        query.include_raw_content,
+        query.topic.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        query.days.map(|d| d.to_string()).unwrap_or_default(),
+        query.language.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        include.join(","),
+        exclude.join(",")
+    )
+}
+
+/// Multi-provider search router with ordered failover, per-provider concurrency
+/// semaphores, TTL circuit-breaker cooldowns, bounded TTL query caching,
+/// RRF multi-query/multi-provider fusion ranking, and domain blocklist filtering.
 pub struct SearchRouter {
     routes: Vec<Arc<dyn SearchProvider>>,
+    semaphores: HashMap<String, Arc<Semaphore>>,
+    cooldowns: Mutex<HashMap<String, Instant>>,
+    circuit_breaker_cooldown: Duration,
+    cache: Mutex<QueryCache>,
     domain_filter: DomainFilter,
     startup_warnings: Vec<String>,
 }
@@ -163,15 +392,50 @@ impl SearchRouter {
         &self.domain_filter
     }
 
+    /// Returns `true` if `provider_id` is currently inside its circuit-breaker cooldown window.
+    pub fn is_provider_cooling_down(&self, provider_id: &str) -> bool {
+        let Ok(mut guard) = self.cooldowns.lock() else {
+            return false;
+        };
+        let Some(&until) = guard.get(provider_id) else {
+            return false;
+        };
+        if Instant::now() < until {
+            true
+        } else {
+            guard.remove(provider_id);
+            false
+        }
+    }
+
+    fn trip_cooldown(&self, provider_id: &str) {
+        if self.circuit_breaker_cooldown.is_zero() {
+            return;
+        }
+        if let Ok(mut guard) = self.cooldowns.lock() {
+            guard.insert(
+                provider_id.to_string(),
+                Instant::now() + self.circuit_breaker_cooldown,
+            );
+        }
+    }
+
+    fn clear_cooldown(&self, provider_id: &str) {
+        if let Ok(mut guard) = self.cooldowns.lock() {
+            guard.remove(provider_id);
+        }
+    }
+
     /// Executes a single search query against the ordered provider chain.
     pub async fn search_single(&self, query: &SearchQuery) -> Result<SearchResponse> {
         self.search_many(std::slice::from_ref(query), query.max_results as usize)
             .await
     }
 
-    /// Executes multiple queries concurrently via `join_all`, failing over per
-    /// query when a provider errors (e.g. HTTP 429/5xx), then deduplicates and
-    /// applies domain filtering and result capping.
+    /// Executes multiple queries concurrently (gated by per-provider semaphores),
+    /// failing over per query when a provider errors or is in cooldown, then fuses
+    /// results via Reciprocal Rank Fusion (RRF), applies domain filtering, and
+    /// ranks/diversifies via `rank_and_diversify_results`.
     pub async fn search_many(
         &self,
         queries: &[SearchQuery],
@@ -200,7 +464,8 @@ impl SearchRouter {
         let futures = queries.iter().map(|q| self.execute_query_with_failover(q));
         let outcomes = join_all(futures).await;
 
-        let mut raw_results: Vec<SearchResultItem> = Vec::new();
+        let mut result_lists: Vec<Vec<SearchResultItem>> = Vec::new();
+        let mut raw_count = 0usize;
         let mut any_success = false;
         let mut fallback_used = false;
         let mut winning_provider: Option<(SearchProviderKind, String)> = None;
@@ -223,7 +488,8 @@ impl SearchRouter {
                         winning_provider = Some((provider_kind, provider_id));
                     }
                     warnings.extend(q_warnings);
-                    raw_results.extend(items);
+                    raw_count += items.len();
+                    result_lists.push(items);
                 }
                 QueryAttemptOutcome::Failed { errors } => {
                     all_errors.extend(errors);
@@ -239,14 +505,16 @@ impl SearchRouter {
             warnings.extend(all_errors);
         }
 
-        let raw_count = raw_results.len();
-        let deduped = dedupe_search_results(raw_results);
-        let deduped_count = raw_count.saturating_sub(deduped.len());
+        let fused = rrf_fuse_result_lists(result_lists);
+        let deduped_count = raw_count.saturating_sub(fused.len());
 
-        let mut filtered = self.domain_filter.filter_results(deduped);
-        if max_results > 0 && filtered.len() > max_results {
-            filtered.truncate(max_results);
-        }
+        let domain_filtered = self.domain_filter.filter_results(fused);
+        let max_per_domain = if max_results == 0 || max_results <= 3 {
+            0
+        } else {
+            3
+        };
+        let filtered = rank_and_diversify_results(domain_filtered, max_per_domain, max_results);
 
         let (provider, provider_id) = winning_provider.unwrap_or_else(|| {
             (self.routes[0].kind(), self.routes[0].id().to_string())
@@ -270,23 +538,95 @@ impl SearchRouter {
     }
 
     async fn execute_query_with_failover(&self, query: &SearchQuery) -> QueryAttemptOutcome {
+        let key = cache_key_for_query(query);
+        if let Ok(mut guard) = self.cache.lock() {
+            if let Some(cached) = guard.get(&key) {
+                debug!(query = %query.query, provider = %cached.provider_id, "search cache hit");
+                return QueryAttemptOutcome::Success {
+                    provider_kind: cached.provider_kind,
+                    provider_id: cached.provider_id,
+                    used_fallback: cached.used_fallback,
+                    items: cached.items,
+                    warnings: Vec::new(),
+                };
+            }
+        }
+
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
         for (idx, provider) in self.routes.iter().enumerate() {
-            match provider.search(query).await {
+            let pid = provider.id();
+            if self.is_provider_cooling_down(pid) {
+                let msg = format!(
+                    "provider '{}' ({}) skipped (circuit breaker cooldown)",
+                    pid,
+                    provider.kind()
+                );
+                debug!("{msg}");
+                warnings.push(msg.clone());
+                errors.push(msg);
+                continue;
+            }
+
+            let permit = match self.semaphores.get(pid) {
+                Some(sem) => match sem.acquire().await {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        let msg = format!("provider '{pid}' semaphore closed");
+                        warnings.push(msg.clone());
+                        errors.push(msg);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
+            let result = provider.search(query).await;
+            drop(permit);
+
+            match result {
                 Ok(items) => {
+                    self.clear_cooldown(pid);
+                    if !items.is_empty() {
+                        if let Ok(mut guard) = self.cache.lock() {
+                            guard.insert(
+                                key,
+                                CachedQueryOutcome {
+                                    inserted_at: Instant::now(),
+                                    provider_kind: provider.kind(),
+                                    provider_id: pid.to_string(),
+                                    used_fallback: idx > 0,
+                                    items: items.clone(),
+                                },
+                            );
+                        }
+                    }
                     return QueryAttemptOutcome::Success {
                         provider_kind: provider.kind(),
-                        provider_id: provider.id().to_string(),
+                        provider_id: pid.to_string(),
                         used_fallback: idx > 0,
                         items,
                         warnings,
                     };
                 }
                 Err(err) => {
-                    let msg = format!("provider '{}' ({}) failed: {err}", provider.id(), provider.kind());
-                    warn!(provider_id = provider.id(), kind = %provider.kind(), "search failover: {err}");
+                    if should_trip_circuit_breaker(&err) {
+                        self.trip_cooldown(pid);
+                    }
+                    let msg = format!(
+                        "provider '{}' ({}) failed: {}",
+                        pid,
+                        provider.kind(),
+                        err.detailed_message()
+                    );
+                    warn!(
+                        provider_id = pid,
+                        kind = %provider.kind(),
+                        category = err.category().as_str(),
+                        "search failover: {}",
+                        err.detailed_message()
+                    );
                     warnings.push(msg.clone());
                     errors.push(msg);
                 }
@@ -295,6 +635,61 @@ impl SearchRouter {
 
         QueryAttemptOutcome::Failed { errors }
     }
+}
+
+/// Fuses multiple ranked result lists using Reciprocal Rank Fusion (`1 / (k + rank)`),
+/// boosting URLs that appear across multiple queries or providers while deduplicating
+/// canonical URLs and merging metadata.
+pub(crate) fn rrf_fuse_result_lists(lists: Vec<Vec<SearchResultItem>>) -> Vec<SearchResultItem> {
+    if lists.len() <= 1 {
+        let single = lists.into_iter().next().unwrap_or_default();
+        return dedupe_search_results(single);
+    }
+
+    let mut rrf_scores: HashMap<String, f64> = HashMap::new();
+    let mut hit_counts: HashMap<String, usize> = HashMap::new();
+    let mut flat: Vec<SearchResultItem> = Vec::new();
+
+    for list in lists {
+        let mut seen_in_list: HashSet<String> = HashSet::new();
+        for (rank_idx, item) in list.into_iter().enumerate() {
+            let key = if !item.canonical_url.is_empty() {
+                canonicalize_url(&item.canonical_url).unwrap_or_else(|_| item.canonical_url.clone())
+            } else {
+                canonicalize_url(&item.url).unwrap_or_else(|_| item.url.clone())
+            };
+            if seen_in_list.insert(key.clone()) {
+                let contrib = 1.0 / (RRF_K + (rank_idx + 1) as f64);
+                *rrf_scores.entry(key.clone()).or_insert(0.0) += contrib;
+                *hit_counts.entry(key).or_insert(0) += 1;
+            }
+            flat.push(item);
+        }
+    }
+
+    let mut deduped = dedupe_search_results(flat);
+    let max_rrf = rrf_scores
+        .values()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .max(f64::EPSILON);
+
+    for item in &mut deduped {
+        let rrf = rrf_scores.get(&item.canonical_url).copied().unwrap_or(0.0);
+        let hits = hit_counts.get(&item.canonical_url).copied().unwrap_or(1);
+        let normalized_rrf = (rrf / max_rrf).clamp(0.0, 1.0);
+        let multi_hit_bonus = if hits > 1 { 0.15 } else { 0.0 };
+        let base_score = item.score.unwrap_or(0.50).clamp(0.0, 1.0);
+        // Blend RRF signal so cross-query consensus URLs rise clearly while retaining quality priors.
+        item.score = Some(((normalized_rrf * 0.65) + (base_score * 0.35) + multi_hit_bonus).clamp(0.0, 1.0));
+    }
+
+    deduped.sort_by(|a, b| {
+        b.score
+            .unwrap_or(0.0)
+            .total_cmp(&a.score.unwrap_or(0.0))
+    });
+    deduped
 }
 
 enum QueryAttemptOutcome {
@@ -353,6 +748,15 @@ fn instantiate_provider(
         SearchProviderKind::HiddenBrowser => {
             Arc::new(HiddenBrowserSearchProvider::new(cfg, browser_backend)?)
         }
+        SearchProviderKind::OllamaWebSearch => {
+            if !has_non_empty(&cfg.api_key) && !OllamaWebSearchProvider::has_env_api_key() {
+                return Ok(None);
+            }
+            Arc::new(OllamaWebSearchProvider::new(cfg)?)
+        }
+        SearchProviderKind::RssSearch => Arc::new(RssSearchProvider::new(cfg)?),
+        SearchProviderKind::Wikipedia => Arc::new(WikipediaSearchProvider::new(cfg)?),
+        SearchProviderKind::Serper | SearchProviderKind::GeminiGrounded => return Ok(None),
     };
 
     Ok(Some(provider))
@@ -926,5 +1330,166 @@ mod tests {
         assert_eq!(resp.results[0].title, "Zero-Key Study");
         assert_eq!(resp.results[0].provider, SearchProviderKind::HiddenBrowser);
         assert_eq!(resp.telemetry.provider, SearchProviderKind::HiddenBrowser);
+    }
+
+    #[tokio::test]
+    async fn router_circuit_breaker_skips_challenged_provider_during_cooldown() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let p_calls = Arc::clone(&primary_calls);
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let f_calls = Arc::clone(&fallback_calls);
+
+        struct CountingProvider {
+            id: &'static str,
+            kind: SearchProviderKind,
+            calls: Arc<AtomicUsize>,
+            fail_with_challenge: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl SearchProvider for CountingProvider {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn kind(&self) -> SearchProviderKind {
+                self.kind
+            }
+            async fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchResultItem>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_with_challenge {
+                    return Err(ResearchError::Challenge {
+                        provider: self.id.to_string(),
+                        url: "https://example.com".to_string(),
+                        kind: "anomaly-modal".to_string(),
+                    });
+                }
+                Ok(vec![SearchResultItem {
+                    url: "https://example.org/ok".to_string(),
+                    canonical_url: "https://example.org/ok".to_string(),
+                    title: "Fallback OK".to_string(),
+                    snippet: "Healthy fallback result.".to_string(),
+                    content: None,
+                    domain: "example.org".to_string(),
+                    published_at: None,
+                    score: Some(0.8),
+                    provider: self.kind,
+                }])
+            }
+        }
+
+        let router = SearchRouter::builder()
+            .add_backend(Arc::new(CountingProvider {
+                id: "primary-ddg",
+                kind: SearchProviderKind::DuckDuckGoLite,
+                calls: p_calls,
+                fail_with_challenge: true,
+            }))
+            .add_backend(Arc::new(CountingProvider {
+                id: "fallback-rss",
+                kind: SearchProviderKind::RssSearch,
+                calls: f_calls,
+                fail_with_challenge: false,
+            }))
+            .with_circuit_breaker_cooldown(Duration::from_secs(60))
+            .with_cache_ttl(Duration::ZERO)
+            .build()
+            .expect("router");
+
+        let r1 = router
+            .search_single(&SearchQuery::new("first query"))
+            .await
+            .expect("r1");
+        assert!(r1.telemetry.fallback_used);
+        assert!(router.is_provider_cooling_down("primary-ddg"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+        // Second distinct query must skip primary-ddg completely without calling it again.
+        let r2 = router
+            .search_single(&SearchQuery::new("second query"))
+            .await
+            .expect("r2");
+        assert!(r2.telemetry.fallback_used);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+        assert!(r2.warnings.iter().any(|w| w.contains("cooldown")));
+    }
+
+    #[tokio::test]
+    async fn router_query_cache_serves_repeat_query_without_rehitting_provider() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+
+        let base_url = spawn_mock_server(move |_req| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::json!({
+                "results": [
+                    {
+                        "title": "Cached Guide",
+                        "url": "https://example.org/cached",
+                        "content": "Cache hit test"
+                    }
+                ]
+            })
+            .to_string();
+            (200, "application/json", body)
+        })
+        .await;
+
+        let router = SearchRouter::builder()
+            .add_provider(
+                SearchProviderConfig::new("searx", SearchProviderKind::Searxng)
+                    .with_endpoint(base_url),
+            )
+            .with_cache_ttl(Duration::from_secs(60))
+            .build()
+            .expect("router");
+
+        let q = SearchQuery::new("  Cache Test  ").with_max_results(5);
+        let r1 = router.search_single(&q).await.expect("r1");
+        let r2 = router
+            .search_single(&SearchQuery::new("cache test").with_max_results(5))
+            .await
+            .expect("r2");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.results[0].canonical_url, r2.results[0].canonical_url);
+    }
+
+    #[test]
+    fn rrf_fusion_promotes_consensus_url_across_multiple_queries() {
+        let mk = |url: &str, domain: &str, score: f64| SearchResultItem {
+            url: url.to_string(),
+            canonical_url: url.to_string(),
+            title: url.to_string(),
+            snippet: "Relevant research snippet.".to_string(),
+            content: None,
+            domain: domain.to_string(),
+            published_at: None,
+            score: Some(score),
+            provider: SearchProviderKind::RssSearch,
+        };
+
+        let list1 = vec![
+            mk("https://only-q1.example.com/a", "only-q1.example.com", 0.9),
+            mk("https://consensus.example.org/doc", "consensus.example.org", 0.6),
+        ];
+        let list2 = vec![
+            mk("https://only-q2.example.com/b", "only-q2.example.com", 0.85),
+            mk("https://consensus.example.org/doc", "consensus.example.org", 0.65),
+        ];
+
+        let fused = rrf_fuse_result_lists(vec![list1, list2]);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].canonical_url, "https://consensus.example.org/doc");
+    }
+
+    #[test]
+    fn router_opt_in_rss_and_wikipedia_fallbacks_wire_cleanly() {
+        let router = SearchRouter::builder()
+            .with_rss_fallback(true)
+            .with_wikipedia_fallback(true)
+            .build()
+            .expect("build opt-in fallbacks");
+        assert_eq!(router.route_order(), vec!["rss-search", "wikipedia"]);
     }
 }

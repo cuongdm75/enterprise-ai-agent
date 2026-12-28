@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime};
 
 use agent_harness::ResearchToolExecutor;
+use agent_harness::research_tools::WebSearchOptions;
 use agent_knowledge::{
     ActiveCliLookup, DEFAULT_WORKSPACE_ID, EPHEMERAL_RESEARCH_WORKSPACE_ID, KnowledgeStore,
     StorageCliLookup, WebDocumentInput,
@@ -22,7 +23,7 @@ use research_agent::{
     FetchedPayloadKind, HiddenBrowserBackend, PdfExtractor, ReportExporter, ResearchDepth,
     ResearchError, ResearchProgressCallback, ResearchSourceCard, SafeWebFetcher,
     SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResponse, SearchRouter,
-    SearchRouterBuilder,
+    SearchRouterBuilder, unwrap_url_input,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -38,6 +39,12 @@ use llm_gateway::{LlmGateway, WebSessionTransport, is_web_model_alias};
 pub const RESEARCH_APP_NAME: &str = "research";
 pub const RESEARCH_DOMAIN_SCOPE: &str = "research.web";
 
+const QUICK_ORCHESTRATOR_DEADLINE_SECS: u64 = 90;
+const DEEP_ORCHESTRATOR_DEADLINE_SECS: u64 = 180;
+const OUTER_TIMEOUT_BUFFER_SECS: u64 = 10;
+const DIAGNOSTIC_PROBE_TIMEOUT_SECS: u64 = 5;
+const MAX_CACHED_FETCHERS: usize = 4;
+
 /// Secret key names in OS Keychain for search providers (never stored in SQLite).
 pub fn secret_key_for_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id.trim().to_ascii_lowercase().as_str() {
@@ -45,8 +52,196 @@ pub fn secret_key_for_provider(provider_id: &str) -> Option<&'static str> {
         "exa" => Some("research_exa_api_key"),
         "brave" => Some("research_brave_api_key"),
         "searxng" => Some("research_searxng_api_key"),
+        "ollama" | "ollama_web_search" => Some("research_ollama_api_key"),
+        "serper" => Some("research_serper_api_key"),
+        "gemini_grounded" | "gemini" => Some("research_gemini_grounded_api_key"),
         _ => None,
     }
+}
+
+fn env_ollama_api_key() -> Option<String> {
+    std::env::var("OLLAMA_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn secret_fingerprint(value: Option<&str>) -> Option<[u8; 32]> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| *blake3::hash(s.as_bytes()).as_bytes())
+}
+
+fn proxy_env_var_names() -> Vec<String> {
+    const CANDIDATES: &[&str] = &[
+        "EAA_RESEARCH_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    CANDIDATES
+        .iter()
+        .filter(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+fn no_proxy_env_configured() -> bool {
+    ["NO_PROXY", "no_proxy"].iter().any(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+/// Resolves an explicit proxy URL to pass to `SafeWebFetcher::with_proxy_url`.
+///
+/// Always honors `EAA_RESEARCH_PROXY` first. For standard `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`,
+/// returns `Some(...)` when `NO_PROXY` is unset so reqwest routes explicitly and SSRF skips
+/// local DNS pinning; when `NO_PROXY` is set, returns `None` so reqwest enforces `NO_PROXY`
+/// natively while `ssrf.rs::has_env_proxy_for_url` handles per-URL proxy-aware checks.
+fn resolve_explicit_proxy_url() -> Option<String> {
+    if let Ok(explicit) = std::env::var("EAA_RESEARCH_PROXY") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if no_proxy_env_configured() {
+        return None;
+    }
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn provider_tier(kind: SearchProviderKind) -> u8 {
+    match kind {
+        SearchProviderKind::Tavily
+        | SearchProviderKind::Exa
+        | SearchProviderKind::Brave
+        | SearchProviderKind::Searxng
+        | SearchProviderKind::Serper
+        | SearchProviderKind::GeminiGrounded => 0,
+        SearchProviderKind::OllamaWebSearch => 1,
+        SearchProviderKind::RssSearch => 2,
+        SearchProviderKind::Wikipedia => 3,
+        SearchProviderKind::HiddenBrowser => 4,
+        SearchProviderKind::DuckDuckGoLite => 5,
+    }
+}
+
+fn parse_provider_kind(provider_id: &str) -> Option<SearchProviderKind> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "tavily" => Some(SearchProviderKind::Tavily),
+        "exa" => Some(SearchProviderKind::Exa),
+        "brave" => Some(SearchProviderKind::Brave),
+        "searxng" => Some(SearchProviderKind::Searxng),
+        "ollama" | "ollama_web_search" => Some(SearchProviderKind::OllamaWebSearch),
+        "rss" | "rss_search" => Some(SearchProviderKind::RssSearch),
+        "wikipedia" => Some(SearchProviderKind::Wikipedia),
+        "serper" => Some(SearchProviderKind::Serper),
+        "gemini_grounded" | "gemini" => Some(SearchProviderKind::GeminiGrounded),
+        "duckduckgo" | "duckduckgo_lite" => Some(SearchProviderKind::DuckDuckGoLite),
+        "browser" | "hidden_browser" => Some(SearchProviderKind::HiddenBrowser),
+        _ => None,
+    }
+}
+
+fn is_supported_provider_id(provider_id: &str) -> bool {
+    parse_provider_kind(provider_id).is_some()
+}
+
+fn apply_search_options(mut q: SearchQuery, options: &WebSearchOptions) -> SearchQuery {
+    if let Some(days) = options.days {
+        q = q.with_days(days);
+    }
+    if let Some(ref topic) = options.topic {
+        q = q.with_topic(topic.clone());
+    }
+    if let Some(ref language) = options.language {
+        q = q.with_language(language.clone());
+    }
+    if !options.include_domains.is_empty() {
+        q = q.with_include_domains(options.include_domains.iter().cloned());
+    }
+    if !options.exclude_domains.is_empty() {
+        q = q.with_exclude_domains(options.exclude_domains.iter().cloned());
+    }
+    q
+}
+
+fn format_anyhow_chain(err: &anyhow::Error) -> String {
+    format!("{err:#}")
+}
+
+/// Diagnostic status of a single search provider (never exposes secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchProviderDiagnosticDto {
+    pub provider_id: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub active_in_router: bool,
+    pub has_api_key: bool,
+    pub endpoint_url: Option<String>,
+    pub priority: i64,
+    pub cooling_down: bool,
+    pub source: String,
+}
+
+/// Structured diagnostic snapshot for research connectivity (never exposes secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchConnectivityDiagnosticDto {
+    pub route_order: Vec<String>,
+    pub providers: Vec<ResearchProviderDiagnosticDto>,
+    pub ollama_api_key_present: bool,
+    pub proxy_configured: bool,
+    pub proxy_env_vars: Vec<String>,
+    pub no_proxy_configured: bool,
+    pub hidden_browser_attached: bool,
+    pub probe_status: String,
+    pub probe_provider: Option<String>,
+    pub probe_latency_ms: Option<u64>,
+    pub probe_result_count: Option<usize>,
+    pub probe_error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouterCacheKey {
+    providers: Vec<(String, bool, Option<String>, i64, i64, Option<[u8; 32]>)>,
+    ollama_env_key_hash: Option<[u8; 32]>,
+    browser_backend_ptr: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FetcherCacheKey {
+    browser_backend_ptr: usize,
+    proxy_hash: Option<[u8; 32]>,
+    allow_pdf_handoff: bool,
 }
 
 /// Public DTO describing a configured web search provider (never exposes plaintext API keys).
@@ -198,6 +393,10 @@ pub fn ensure_research_app_registered(storage: &Storage) -> Result<()> {
 }
 
 /// Lists configured search providers without ever returning plaintext API keys.
+///
+/// Automatically surfaces built-in resilient fallback providers (`ollama`, `rss`,
+/// `wikipedia`) when not explicitly persisted in `eaa_system.db` so UI views match
+/// the active router chain without modifying existing DB rows.
 pub fn list_research_providers(
     storage: &Storage,
     secret_resolver: &dyn SecretResolver,
@@ -205,10 +404,61 @@ pub fn list_research_providers(
     let rows = storage
         .list_research_providers()
         .context("failed to list research_providers")?;
-    Ok(rows
-        .into_iter()
-        .map(|row| provider_row_to_dto(row, secret_resolver))
-        .collect())
+    let mut present_kinds = std::collections::HashSet::new();
+    let mut dtos = Vec::with_capacity(rows.len() + 3);
+    for row in rows {
+        if let Some(kind) = parse_provider_kind(&row.provider_id) {
+            present_kinds.insert(kind);
+        }
+        dtos.push(provider_row_to_dto(row, secret_resolver));
+    }
+
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    if !present_kinds.contains(&SearchProviderKind::OllamaWebSearch) {
+        let has_ollama_key = secret_resolver
+            .resolve("research_ollama_api_key")
+            .is_some_and(|v| !v.trim().is_empty())
+            || env_ollama_api_key().is_some();
+        dtos.push(ResearchProviderDto {
+            provider_id: "ollama".to_string(),
+            enabled: has_ollama_key,
+            endpoint_url: None,
+            priority: 35,
+            default_ttl_hours: 24,
+            has_api_key: has_ollama_key,
+            updated_at: now_rfc3339.clone(),
+        });
+    }
+    if !present_kinds.contains(&SearchProviderKind::RssSearch) {
+        dtos.push(ResearchProviderDto {
+            provider_id: "rss".to_string(),
+            enabled: true,
+            endpoint_url: None,
+            priority: 42,
+            default_ttl_hours: 24,
+            has_api_key: false,
+            updated_at: now_rfc3339.clone(),
+        });
+    }
+    if !present_kinds.contains(&SearchProviderKind::Wikipedia) {
+        dtos.push(ResearchProviderDto {
+            provider_id: "wikipedia".to_string(),
+            enabled: true,
+            endpoint_url: None,
+            priority: 44,
+            default_ttl_hours: 24,
+            has_api_key: false,
+            updated_at: now_rfc3339,
+        });
+    }
+
+    dtos.sort_by_key(|d| {
+        let tier = parse_provider_kind(&d.provider_id)
+            .map(provider_tier)
+            .unwrap_or(u8::MAX);
+        (tier, d.priority, d.provider_id.clone())
+    });
+    Ok(dtos)
 }
 
 /// Updates a search provider record in `eaa_system.db` and optionally updates its
@@ -223,10 +473,7 @@ pub fn save_research_provider(
     if provider_id.is_empty() {
         anyhow::bail!("provider_id must not be empty");
     }
-    if !matches!(
-        provider_id.as_str(),
-        "tavily" | "exa" | "brave" | "searxng" | "duckduckgo" | "duckduckgo_lite" | "browser" | "hidden_browser"
-    ) {
+    if !is_supported_provider_id(&provider_id) {
         anyhow::bail!("unsupported research provider `{provider_id}`");
     }
 
@@ -285,9 +532,15 @@ fn provider_row_to_dto(
     row: ResearchProviderRecord,
     secret_resolver: &dyn SecretResolver,
 ) -> ResearchProviderDto {
-    let has_api_key = secret_key_for_provider(&row.provider_id)
+    let resolver_has_key = secret_key_for_provider(&row.provider_id)
         .and_then(|key_name| secret_resolver.resolve(key_name))
         .is_some_and(|v| !v.trim().is_empty());
+    let has_api_key = match parse_provider_kind(&row.provider_id) {
+        Some(SearchProviderKind::OllamaWebSearch) => {
+            resolver_has_key || env_ollama_api_key().is_some()
+        }
+        _ => resolver_has_key,
+    };
 
     ResearchProviderDto {
         provider_id: row.provider_id,
@@ -300,8 +553,9 @@ fn provider_row_to_dto(
     }
 }
 
-/// Builds a [`SearchRouter`] ordered by SQLite `research_providers` priority and
-/// hydrated with Keychain API keys.
+/// Builds a [`SearchRouter`] ordered by resilient tier priority:
+/// paid/API providers -> `OllamaWebSearch` (when keyed) -> `RssSearch` -> `Wikipedia` ->
+/// `HiddenBrowser` -> `DuckDuckGoLite`.
 pub fn build_search_router(
     storage: &Storage,
     secret_resolver: &dyn SecretResolver,
@@ -309,8 +563,9 @@ pub fn build_search_router(
     build_search_router_with_browser(storage, secret_resolver, None)
 }
 
-/// Builds a [`SearchRouter`] ordered by SQLite `research_providers` priority,
-/// hydrated with Keychain API keys and an optional EAA hidden-browser backend.
+/// Builds a [`SearchRouter`] ordered by resilient tier priority and SQLite
+/// `research_providers` priority, hydrated with Keychain API keys and an optional
+/// EAA hidden-browser backend.
 pub fn build_search_router_with_browser(
     storage: &Storage,
     secret_resolver: &dyn SecretResolver,
@@ -319,20 +574,17 @@ pub fn build_search_router_with_browser(
     let mut rows = storage
         .list_research_providers()
         .context("failed to load research_providers")?;
-    rows.sort_by_key(|r| r.priority);
+    rows.sort_by_key(|r| (r.priority, r.provider_id.clone()));
 
-    let ddg_explicitly_disabled = rows.iter().any(|r| {
-        matches!(
-            r.provider_id.trim().to_ascii_lowercase().as_str(),
-            "duckduckgo" | "duckduckgo_lite"
-        ) && !r.enabled
-    });
-    let browser_explicitly_disabled = rows.iter().any(|r| {
-        matches!(
-            r.provider_id.trim().to_ascii_lowercase().as_str(),
-            "browser" | "hidden_browser"
-        ) && !r.enabled
-    });
+    let is_explicitly_disabled = |target_kind: SearchProviderKind| -> bool {
+        rows.iter()
+            .any(|r| parse_provider_kind(&r.provider_id) == Some(target_kind) && !r.enabled)
+    };
+    let ollama_explicitly_disabled = is_explicitly_disabled(SearchProviderKind::OllamaWebSearch);
+    let rss_explicitly_disabled = is_explicitly_disabled(SearchProviderKind::RssSearch);
+    let wiki_explicitly_disabled = is_explicitly_disabled(SearchProviderKind::Wikipedia);
+    let ddg_explicitly_disabled = is_explicitly_disabled(SearchProviderKind::DuckDuckGoLite);
+    let browser_explicitly_disabled = is_explicitly_disabled(SearchProviderKind::HiddenBrowser);
 
     let mut builder = SearchRouterBuilder::new()
         .domain_filter(DomainFilter::with_default_junk_domains());
@@ -340,22 +592,19 @@ pub fn build_search_router_with_browser(
         builder = builder.with_browser_backend(backend);
     }
 
-    let mut ordered_ids: Vec<String> = Vec::new();
-    for row in rows {
+    let mut candidates: Vec<(u8, i64, String, SearchProviderConfig)> = Vec::new();
+    let mut has_ollama = false;
+    let mut has_rss = false;
+    let mut has_wiki = false;
+    let env_ollama_present = env_ollama_api_key().is_some();
+
+    for row in &rows {
         if !row.enabled {
             continue;
         }
-        let kind = match row.provider_id.trim().to_ascii_lowercase().as_str() {
-            "tavily" => SearchProviderKind::Tavily,
-            "exa" => SearchProviderKind::Exa,
-            "brave" => SearchProviderKind::Brave,
-            "searxng" => SearchProviderKind::Searxng,
-            "duckduckgo" | "duckduckgo_lite" => SearchProviderKind::DuckDuckGoLite,
-            "browser" | "hidden_browser" => SearchProviderKind::HiddenBrowser,
-            other => {
-                warn!(provider = %other, "ignoring unknown research provider id");
-                continue;
-            }
+        let Some(kind) = parse_provider_kind(&row.provider_id) else {
+            warn!(provider = %row.provider_id, "ignoring unknown research provider id");
+            continue;
         };
 
         let api_key = secret_key_for_provider(&row.provider_id)
@@ -372,9 +621,16 @@ pub fn build_search_router_with_browser(
 
         if matches!(
             kind,
-            SearchProviderKind::Tavily | SearchProviderKind::Exa | SearchProviderKind::Brave
+            SearchProviderKind::Tavily
+                | SearchProviderKind::Exa
+                | SearchProviderKind::Brave
+                | SearchProviderKind::Serper
+                | SearchProviderKind::GeminiGrounded
         ) && api_key.is_none()
         {
+            continue;
+        }
+        if kind == SearchProviderKind::OllamaWebSearch && api_key.is_none() && !env_ollama_present {
             continue;
         }
         if kind == SearchProviderKind::Searxng && endpoint_clean.is_none() {
@@ -382,14 +638,63 @@ pub fn build_search_router_with_browser(
         }
 
         let mut cfg = SearchProviderConfig::new(&row.provider_id, kind);
-        if let Some(ref key) = api_key {
-            cfg = cfg.with_api_key(key.clone());
+        if let Some(key) = api_key {
+            cfg = cfg.with_api_key(key);
         }
         if let Some(endpoint) = endpoint_clean {
             cfg = cfg.with_endpoint(endpoint);
         }
 
-        ordered_ids.push(row.provider_id.clone());
+        match kind {
+            SearchProviderKind::OllamaWebSearch => has_ollama = true,
+            SearchProviderKind::RssSearch => has_rss = true,
+            SearchProviderKind::Wikipedia => has_wiki = true,
+            _ => {}
+        }
+
+        candidates.push((
+            provider_tier(kind),
+            row.priority,
+            row.provider_id.clone(),
+            cfg,
+        ));
+    }
+
+    // Ensure resilient defaults are injected in the right tier BEFORE unauthenticated scrapers
+    // so existing DBs that only enabled `browser` / `duckduckgo` try reliable backends first.
+    if !has_ollama && !ollama_explicitly_disabled && env_ollama_present {
+        let cfg = SearchProviderConfig::new("ollama", SearchProviderKind::OllamaWebSearch);
+        candidates.push((
+            provider_tier(SearchProviderKind::OllamaWebSearch),
+            35,
+            "ollama".to_string(),
+            cfg,
+        ));
+    }
+    if !has_rss && !rss_explicitly_disabled {
+        let cfg = SearchProviderConfig::new("rss", SearchProviderKind::RssSearch);
+        candidates.push((
+            provider_tier(SearchProviderKind::RssSearch),
+            42,
+            "rss".to_string(),
+            cfg,
+        ));
+    }
+    if !has_wiki && !wiki_explicitly_disabled {
+        let cfg = SearchProviderConfig::new("wikipedia", SearchProviderKind::Wikipedia);
+        candidates.push((
+            provider_tier(SearchProviderKind::Wikipedia),
+            44,
+            "wikipedia".to_string(),
+            cfg,
+        ));
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(candidates.len());
+    for (_, _, id, cfg) in candidates {
+        ordered_ids.push(id);
         builder = builder.add_provider(cfg);
     }
 
@@ -400,16 +705,17 @@ pub fn build_search_router_with_browser(
         }
     }
 
-    // Always retain the zero-config hidden-browser search provider when no external
-    // API key provider is configured (or whenever browser search has not been
-    // explicitly disabled), plus DuckDuckGo Lite as a secondary zero-config fallback.
+    let has_any = !ordered_ids.is_empty();
     builder = builder
-        .with_browser_fallback(!browser_explicitly_disabled || ordered_ids.is_empty())
-        .with_ddg_fallback(!ddg_explicitly_disabled || ordered_ids.is_empty());
+        .with_auto_ollama_fallback(!ollama_explicitly_disabled || !has_any)
+        .with_rss_fallback(!rss_explicitly_disabled || !has_any)
+        .with_wikipedia_fallback(!wiki_explicitly_disabled || !has_any)
+        .with_browser_fallback(!browser_explicitly_disabled || !has_any)
+        .with_ddg_fallback(!ddg_explicitly_disabled || !has_any);
 
     builder
         .build()
-        .map_err(|e| anyhow::anyhow!("failed to build SearchRouter: {e}"))
+        .map_err(|e| anyhow::anyhow!("failed to build SearchRouter: {}", e.detailed_message()))
 }
 
 /// RAII cleanup guard for temporary scratch files created during PDF/export handoffs.
@@ -627,7 +933,8 @@ pub struct ResearchService {
     config: Arc<RwLock<AppConfig>>,
     config_file_meta: Arc<RwLock<Option<(Option<SystemTime>, u64)>>>,
     browser_backend: Arc<RwLock<Option<Arc<dyn HiddenBrowserBackend>>>>,
-    cached_fetcher: Arc<RwLock<Option<(usize, Arc<SafeWebFetcher>)>>>,
+    cached_router: Arc<RwLock<Option<(RouterCacheKey, Arc<SearchRouter>)>>>,
+    cached_fetchers: Arc<RwLock<Vec<(FetcherCacheKey, Arc<SafeWebFetcher>)>>>,
     web_transport: Arc<RwLock<Option<Arc<dyn WebSessionTransport>>>>,
 }
 
@@ -654,7 +961,8 @@ impl ResearchService {
             config: Arc::new(RwLock::new(initial_config)),
             config_file_meta: Arc::new(RwLock::new(initial_meta)),
             browser_backend: Arc::new(RwLock::new(None)),
-            cached_fetcher: Arc::new(RwLock::new(None)),
+            cached_router: Arc::new(RwLock::new(None)),
+            cached_fetchers: Arc::new(RwLock::new(Vec::new())),
             web_transport: Arc::new(RwLock::new(None)),
         }
     }
@@ -747,25 +1055,114 @@ impl ResearchService {
             .unwrap_or_default()
     }
 
-    fn web_fetcher(&self) -> Result<Arc<SafeWebFetcher>> {
+    fn router_cache_key(&self, browser_backend_ptr: usize) -> Result<RouterCacheKey> {
+        let mut rows = self
+            .storage
+            .list_research_providers()
+            .context("failed to load research_providers for cache key")?;
+        rows.sort_by_key(|r| (r.priority, r.provider_id.clone()));
+
+        let providers = rows
+            .into_iter()
+            .map(|r| {
+                let secret_hash = secret_key_for_provider(&r.provider_id)
+                    .and_then(|k| self.secret_resolver.resolve(k))
+                    .and_then(|v| secret_fingerprint(Some(&v)));
+                (
+                    r.provider_id,
+                    r.enabled,
+                    r.endpoint_url,
+                    r.priority,
+                    r.default_ttl_hours,
+                    secret_hash,
+                )
+            })
+            .collect();
+
+        let ollama_env_key_hash = secret_fingerprint(env_ollama_api_key().as_deref());
+
+        Ok(RouterCacheKey {
+            providers,
+            ollama_env_key_hash,
+            browser_backend_ptr,
+        })
+    }
+
+    /// Returns a cached [`SearchRouter`] keyed by provider config, secret fingerprints
+    /// (blake3 digests only, never plaintext secrets), `OLLAMA_API_KEY` fingerprint, and
+    /// attached browser backend identity so circuit breakers, semaphores, connection
+    /// pools, and TTL query caches persist across turns.
+    fn search_router(&self) -> Result<Arc<SearchRouter>> {
         let backend = self.browser_backend_snapshot();
         let backend_ptr = backend
             .as_ref()
             .map(|b| Arc::as_ptr(b) as *const () as usize)
             .unwrap_or(0);
-        if let Ok(guard) = self.cached_fetcher.read()
-            && let Some((cached_ptr, ref fetcher)) = *guard
-            && cached_ptr == backend_ptr
+        let cache_key = self.router_cache_key(backend_ptr)?;
+
+        if let Ok(guard) = self.cached_router.read()
+            && let Some((ref cached_key, ref router)) = *guard
+            && *cached_key == cache_key
+        {
+            return Ok(Arc::clone(router));
+        }
+
+        let router = Arc::new(build_search_router_with_browser(
+            &self.storage,
+            self.secret_resolver.as_ref(),
+            backend,
+        )?);
+        if let Ok(mut guard) = self.cached_router.write() {
+            *guard = Some((cache_key, Arc::clone(&router)));
+        }
+        Ok(router)
+    }
+
+    fn web_fetcher(&self, allow_pdf_handoff: bool) -> Result<Arc<SafeWebFetcher>> {
+        let backend = self.browser_backend_snapshot();
+        let backend_ptr = backend
+            .as_ref()
+            .map(|b| Arc::as_ptr(b) as *const () as usize)
+            .unwrap_or(0);
+        let proxy_url = resolve_explicit_proxy_url();
+        let cache_key = FetcherCacheKey {
+            browser_backend_ptr: backend_ptr,
+            proxy_hash: secret_fingerprint(proxy_url.as_deref()),
+            allow_pdf_handoff,
+        };
+
+        if let Ok(guard) = self.cached_fetchers.read()
+            && let Some((_, fetcher)) = guard.iter().find(|(k, _)| *k == cache_key)
         {
             return Ok(Arc::clone(fetcher));
         }
+
+        let policy = FetchPolicy {
+            allow_pdf_handoff,
+            ..FetchPolicy::default()
+        };
         let fetcher = Arc::new(
-            SafeWebFetcher::new(FetchPolicy::default())
-                .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?
+            SafeWebFetcher::new(policy)
+                .map_err(|e| {
+                    anyhow::anyhow!("failed to initialize SafeWebFetcher: {}", e.detailed_message())
+                })?
+                .with_proxy_url(proxy_url)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to configure SafeWebFetcher proxy: {}",
+                        e.detailed_message()
+                    )
+                })?
+                .with_ollama_fetch_fallback(true)
                 .with_browser_backend(backend),
         );
-        if let Ok(mut guard) = self.cached_fetcher.write() {
-            *guard = Some((backend_ptr, Arc::clone(&fetcher)));
+
+        if let Ok(mut guard) = self.cached_fetchers.write() {
+            guard.retain(|(k, _)| *k != cache_key);
+            if guard.len() >= MAX_CACHED_FETCHERS {
+                guard.remove(0);
+            }
+            guard.push((cache_key, Arc::clone(&fetcher)));
         }
         Ok(fetcher)
     }
@@ -775,19 +1172,26 @@ impl ResearchService {
         queries: Vec<String>,
         max_results: u8,
     ) -> Result<SearchResponse> {
+        self.web_search_with_options(queries, max_results, WebSearchOptions::default())
+            .await
+    }
+
+    pub async fn web_search_with_options(
+        &self,
+        queries: Vec<String>,
+        max_results: u8,
+        options: WebSearchOptions,
+    ) -> Result<SearchResponse> {
         let started = Instant::now();
-        let router = build_search_router_with_browser(
-            &self.storage,
-            self.secret_resolver.as_ref(),
-            self.browser_backend_snapshot(),
-        )?;
+        let router = self.search_router()?;
+        let clamped_max = max_results.clamp(1, 20);
         let search_queries: Vec<SearchQuery> = queries
             .into_iter()
-            .map(|q| SearchQuery::new(q).with_max_results(max_results.clamp(1, 20)))
+            .map(|q| apply_search_options(SearchQuery::new(q).with_max_results(clamped_max), &options))
             .collect();
 
         let res = router
-            .search_many(&search_queries, max_results.clamp(1, 20) as usize)
+            .search_many(&search_queries, clamped_max as usize)
             .await;
         let latency_ms = started.elapsed().as_millis() as i64;
         self.record_research_telemetry(
@@ -797,10 +1201,10 @@ impl ResearchService {
             latency_ms,
             res.as_ref().map(|r| r.telemetry.fallback_used).unwrap_or(false),
             res.is_ok(),
-            res.as_ref().err().map(|e| e.to_string()),
+            res.as_ref().err().map(|e| e.detailed_message()),
         );
 
-        res.map_err(|e| anyhow::anyhow!("web_search failed: {e}"))
+        res.map_err(|e| anyhow::anyhow!("web_search failed: {}", e.detailed_message()))
     }
 
     pub async fn web_read_urls(
@@ -810,8 +1214,19 @@ impl ResearchService {
         workspace_id: Option<&str>,
     ) -> Result<WebReadUrlsResultDto> {
         let started = Instant::now();
-        let fetcher = self.web_fetcher()?;
-        let outcomes = fetcher.fetch_many(&urls).await;
+        let fetcher = self.web_fetcher(true)?;
+        let unwrapped_urls: Vec<String> = urls
+            .into_iter()
+            .map(|raw| {
+                let unwrapped = unwrap_url_input(&raw);
+                if unwrapped.is_empty() {
+                    raw
+                } else {
+                    unwrapped
+                }
+            })
+            .collect();
+        let outcomes = fetcher.fetch_many(&unwrapped_urls).await;
 
         let target_ws = if save_to_workspace {
             workspace_id
@@ -838,10 +1253,27 @@ impl ResearchService {
                                 Arc::clone(&self.cli_executor),
                                 self.paths.scratch_dir.clone(),
                             );
-                            extractor
-                                .extract_pdf_markdown(bytes, &doc.final_url)
-                                .await
-                                .unwrap_or_default()
+                            match extractor.extract_pdf_markdown(bytes, &doc.final_url).await {
+                                Ok(text) => text,
+                                Err(err) => {
+                                    if doc.markdown.trim().is_empty() {
+                                        errors.push(WebReadUrlErrorDto {
+                                            url: outcome.url,
+                                            error: format!(
+                                                "PDF extraction failed: {}",
+                                                err.detailed_message()
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                    warn!(
+                                        url = %doc.final_url,
+                                        error = %err.detailed_message(),
+                                        "PDF extraction failed; keeping fallback markdown"
+                                    );
+                                    doc.markdown.clone()
+                                }
+                            }
                         } else {
                             doc.markdown.clone()
                         }
@@ -874,7 +1306,7 @@ impl ResearchService {
                         Err(err) => {
                             errors.push(WebReadUrlErrorDto {
                                 url: outcome.url,
-                                error: format!("KB ingest failed: {err}"),
+                                error: format!("KB ingest failed: {}", format_anyhow_chain(&err.into())),
                             });
                             continue;
                         }
@@ -912,7 +1344,7 @@ impl ResearchService {
                 Err(err) => {
                     errors.push(WebReadUrlErrorDto {
                         url: outcome.url,
-                        error: err.to_string(),
+                        error: err.detailed_message(),
                     });
                 }
             }
@@ -956,21 +1388,8 @@ impl ResearchService {
         provider_override: Option<&str>,
     ) -> Result<DeepResearchReport> {
         let started = Instant::now();
-        let browser_backend = self.browser_backend_snapshot();
-        let router = Arc::new(build_search_router_with_browser(
-            &self.storage,
-            self.secret_resolver.as_ref(),
-            browser_backend.clone(),
-        )?);
-        let fetch_policy = FetchPolicy {
-            allow_pdf_handoff: request.allow_pdf_handoff,
-            ..FetchPolicy::default()
-        };
-        let fetcher = Arc::new(
-            SafeWebFetcher::new(fetch_policy)
-                .map_err(|e| anyhow::anyhow!("failed to initialize SafeWebFetcher: {e}"))?
-                .with_browser_backend(browser_backend),
-        );
+        let router = self.search_router()?;
+        let fetcher = self.web_fetcher(request.allow_pdf_handoff)?;
 
         let pdf_extractor = Arc::new(RuntimePdfExtractor::new(
             self.storage.clone(),
@@ -983,8 +1402,16 @@ impl ResearchService {
             self.paths.root.join("research_exports"),
         ));
 
+        let orchestrator_deadline = std::time::Duration::from_secs(match request.depth {
+            research_agent::ResearchDepth::Quick => QUICK_ORCHESTRATOR_DEADLINE_SECS,
+            research_agent::ResearchDepth::Deep => DEEP_ORCHESTRATOR_DEADLINE_SECS,
+        });
+        let outer_deadline =
+            orchestrator_deadline + std::time::Duration::from_secs(OUTER_TIMEOUT_BUFFER_SECS);
+
         let mut orchestrator =
             DeepResearchOrchestrator::new(router, fetcher, (*self.knowledge_store).clone())
+                .with_timeout(orchestrator_deadline)
                 .with_pdf_extractor(pdf_extractor)
                 .with_report_exporter(exporter);
 
@@ -998,16 +1425,12 @@ impl ResearchService {
                     provider = %cfg.llm.provider,
                     model = %cfg.llm.model,
                     override_route = ?provider_override,
-                    error = %err,
+                    error = %format_anyhow_chain(&err),
                     "deep_research could not build LlmGateway; continuing with deterministic synthesis fallback"
                 );
             }
         }
 
-        let outer_deadline = std::time::Duration::from_secs(match request.depth {
-            research_agent::ResearchDepth::Quick => 95,
-            research_agent::ResearchDepth::Deep => 185,
-        });
         let res = match tokio::time::timeout(
             outer_deadline,
             orchestrator.run(request, on_progress),
@@ -1016,7 +1439,11 @@ impl ResearchService {
         {
             Ok(inner) => inner,
             Err(_) => Err(research_agent::ResearchError::Timeout {
-                url: format!("deep_research exceeded {}s outer deadline", outer_deadline.as_secs()),
+                url: format!(
+                    "deep_research exceeded {}s outer deadline (orchestrator deadline {}s)",
+                    outer_deadline.as_secs(),
+                    orchestrator_deadline.as_secs()
+                ),
             }),
         };
         let latency_ms = started.elapsed().as_millis() as i64;
@@ -1029,10 +1456,173 @@ impl ResearchService {
                 .map(|r| r.search_telemetry.fallback_used)
                 .unwrap_or(false),
             res.is_ok(),
-            res.as_ref().err().map(|e| e.to_string()),
+            res.as_ref().err().map(|e| e.detailed_message()),
         );
 
-        res.map_err(|e| anyhow::anyhow!("deep_research failed: {e}"))
+        res.map_err(|e| anyhow::anyhow!("deep_research failed: {}", e.detailed_message()))
+    }
+
+    /// Diagnoses active search providers, secret/env presence (booleans only, never
+    /// exposing keys or proxy credentials), circuit-breaker cooldowns, and an optional
+    /// bounded non-blocking probe.
+    pub async fn diagnose_research_connectivity(
+        &self,
+        run_probe: bool,
+    ) -> Result<ResearchConnectivityDiagnosticDto> {
+        let mut warnings = Vec::new();
+        let router = match self.search_router() {
+            Ok(r) => Some(r),
+            Err(err) => {
+                warnings.push(format_anyhow_chain(&err));
+                None
+            }
+        };
+
+        let route_order: Vec<String> = router
+            .as_ref()
+            .map(|r| r.route_order().into_iter().map(str::to_string).collect())
+            .unwrap_or_default();
+        let active_set: std::collections::HashSet<&str> =
+            route_order.iter().map(String::as_str).collect();
+
+        let db_rows = self
+            .storage
+            .list_research_providers()
+            .context("failed to list research_providers for diagnostics")?;
+        let mut db_ids = std::collections::HashSet::new();
+        let mut providers = Vec::with_capacity(db_rows.len() + 3);
+        let ollama_api_key_present = env_ollama_api_key().is_some()
+            || self
+                .secret_resolver
+                .resolve("research_ollama_api_key")
+                .is_some_and(|v| !v.trim().is_empty());
+
+        for row in db_rows {
+            let kind_opt = parse_provider_kind(&row.provider_id);
+            let kind_label = kind_opt
+                .map(|k| k.as_str().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let dto = provider_row_to_dto(row.clone(), self.secret_resolver.as_ref());
+            let cooling_down = router
+                .as_ref()
+                .is_some_and(|r| r.is_provider_cooling_down(&row.provider_id));
+            db_ids.insert(row.provider_id.clone());
+            providers.push(ResearchProviderDiagnosticDto {
+                active_in_router: active_set.contains(row.provider_id.as_str()),
+                provider_id: dto.provider_id,
+                kind: kind_label,
+                enabled: dto.enabled,
+                has_api_key: dto.has_api_key,
+                endpoint_url: dto.endpoint_url,
+                priority: dto.priority,
+                cooling_down,
+                source: "database".to_string(),
+            });
+        }
+
+        for &(auto_id, kind, default_priority, has_key) in &[
+            ("ollama", SearchProviderKind::OllamaWebSearch, 35i64, ollama_api_key_present),
+            ("rss", SearchProviderKind::RssSearch, 42i64, false),
+            ("wikipedia", SearchProviderKind::Wikipedia, 44i64, false),
+        ] {
+            if !db_ids.contains(auto_id) && active_set.contains(auto_id) {
+                let cooling_down = router
+                    .as_ref()
+                    .is_some_and(|r| r.is_provider_cooling_down(auto_id));
+                providers.push(ResearchProviderDiagnosticDto {
+                    provider_id: auto_id.to_string(),
+                    kind: kind.as_str().to_string(),
+                    enabled: true,
+                    active_in_router: true,
+                    has_api_key: has_key,
+                    endpoint_url: None,
+                    priority: default_priority,
+                    cooling_down,
+                    source: "auto_fallback".to_string(),
+                });
+            }
+        }
+
+        providers.sort_by_key(|p| {
+            let tier = parse_provider_kind(&p.provider_id)
+                .map(provider_tier)
+                .unwrap_or(u8::MAX);
+            (tier, p.priority, p.provider_id.clone())
+        });
+
+        let proxy_env_vars = proxy_env_var_names();
+        let proxy_configured = !proxy_env_vars.is_empty();
+        let no_proxy_configured = no_proxy_env_configured();
+        let hidden_browser_attached = self.browser_backend_snapshot().is_some();
+
+        let (probe_status, probe_provider, probe_latency_ms, probe_result_count, probe_error) =
+            if !run_probe {
+                ("skipped".to_string(), None, None, None, None)
+            } else if let Some(ref router_ref) = router {
+                let probe_started = Instant::now();
+                let probe_query = SearchQuery::new("rust programming language").with_max_results(1);
+                let probe_timeout = std::time::Duration::from_secs(DIAGNOSTIC_PROBE_TIMEOUT_SECS);
+                match tokio::time::timeout(probe_timeout, router_ref.search_single(&probe_query))
+                    .await
+                {
+                    Ok(Ok(resp)) => {
+                        let status = if resp.results.is_empty() {
+                            "empty"
+                        } else {
+                            "ok"
+                        };
+                        warnings.extend(resp.warnings);
+                        (
+                            status.to_string(),
+                            Some(resp.telemetry.provider_id),
+                            Some(probe_started.elapsed().as_millis() as u64),
+                            Some(resp.results.len()),
+                            None,
+                        )
+                    }
+                    Ok(Err(err)) => (
+                        "error".to_string(),
+                        None,
+                        Some(probe_started.elapsed().as_millis() as u64),
+                        None,
+                        Some(err.detailed_message()),
+                    ),
+                    Err(_) => (
+                        "timeout".to_string(),
+                        None,
+                        Some(probe_started.elapsed().as_millis() as u64),
+                        None,
+                        Some(format!(
+                            "diagnostic probe exceeded {}s timeout",
+                            DIAGNOSTIC_PROBE_TIMEOUT_SECS
+                        )),
+                    ),
+                }
+            } else {
+                (
+                    "unavailable".to_string(),
+                    None,
+                    None,
+                    None,
+                    warnings.first().cloned(),
+                )
+            };
+
+        Ok(ResearchConnectivityDiagnosticDto {
+            route_order,
+            providers,
+            ollama_api_key_present,
+            proxy_configured,
+            proxy_env_vars,
+            no_proxy_configured,
+            hidden_browser_attached,
+            probe_status,
+            probe_provider,
+            probe_latency_ms,
+            probe_result_count,
+            probe_error,
+            warnings,
+        })
     }
 
     pub fn save_research_source(
@@ -1092,10 +1682,24 @@ impl ResearchService {
 #[async_trait]
 impl ResearchToolExecutor for ResearchService {
     async fn web_search(&self, queries: Vec<String>, max_results: u8) -> Result<String, String> {
-        let res = self
-            .web_search(queries, max_results)
+        <Self as ResearchToolExecutor>::web_search_with_options(
+            self,
+            queries,
+            max_results,
+            WebSearchOptions::default(),
+        )
+        .await
+    }
+
+    async fn web_search_with_options(
+        &self,
+        queries: Vec<String>,
+        max_results: u8,
+        options: WebSearchOptions,
+    ) -> Result<String, String> {
+        let res = ResearchService::web_search_with_options(self, queries, max_results, options)
             .await
-            .map_err(|e| format!("ERROR: {e}"))?;
+            .map_err(|e| format!("ERROR: {}", format_anyhow_chain(&e)))?;
         serde_json::to_string(&res).map_err(|e| format!("ERROR: {e}"))
     }
 
@@ -1107,7 +1711,7 @@ impl ResearchToolExecutor for ResearchService {
         let res = self
             .web_read_urls(urls, save_to_workspace, None)
             .await
-            .map_err(|e| format!("ERROR: {e}"))?;
+            .map_err(|e| format!("ERROR: {}", format_anyhow_chain(&e)))?;
         serde_json::to_string(&res).map_err(|e| format!("ERROR: {e}"))
     }
 
@@ -1131,7 +1735,7 @@ impl ResearchToolExecutor for ResearchService {
         let report = self
             .deep_research(req, None)
             .await
-            .map_err(|e| format!("ERROR: {e}"))?;
+            .map_err(|e| format!("ERROR: {}", format_anyhow_chain(&e)))?;
         serde_json::to_string(&report).map_err(|e| format!("ERROR: {e}"))
     }
 }
@@ -1154,6 +1758,25 @@ mod tests {
                 .read()
                 .ok()
                 .and_then(|m| m.get(secret_key).cloned())
+        }
+    }
+
+    fn disable_resilient_fallbacks(storage: &Storage, resolver: &MapSecretResolver) {
+        for id in ["ollama", "rss", "wikipedia"] {
+            save_research_provider(
+                storage,
+                resolver,
+                |_, _| {},
+                SaveResearchProviderInput {
+                    provider_id: id.to_string(),
+                    enabled: false,
+                    endpoint_url: None,
+                    priority: None,
+                    default_ttl_hours: Some(24),
+                    api_key: None,
+                },
+            )
+            .expect("disable fallback ok");
         }
     }
 
@@ -1234,9 +1857,22 @@ mod tests {
         assert!(!ddg_ok.has_api_key);
 
         let router_no_ddg = build_search_router(&storage, &resolver).expect("build router");
-        assert_eq!(router_no_ddg.route_order(), vec!["tavily", "browser"]);
+        let order_no_ddg = router_no_ddg.route_order();
+        assert_eq!(order_no_ddg.first().copied(), Some("tavily"));
+        assert!(order_no_ddg.contains(&"rss"));
+        assert!(order_no_ddg.contains(&"wikipedia"));
+        assert_eq!(order_no_ddg.last().copied(), Some("browser"));
+        assert!(!order_no_ddg.contains(&"duckduckgo"));
 
-        // Disabling browser as well leaves only the explicitly configured Tavily route.
+        let rss_pos = order_no_ddg.iter().position(|p| *p == "rss").unwrap();
+        let wiki_pos = order_no_ddg.iter().position(|p| *p == "wikipedia").unwrap();
+        let browser_pos = order_no_ddg.iter().position(|p| *p == "browser").unwrap();
+        assert!(rss_pos < wiki_pos && wiki_pos < browser_pos);
+        if let Some(ollama_pos) = order_no_ddg.iter().position(|p| *p == "ollama") {
+            assert!(ollama_pos < rss_pos);
+        }
+
+        // Disabling browser and auto fallbacks leaves only the explicitly configured Tavily route.
         let browser_off = save_research_provider(
             &storage,
             &resolver,
@@ -1252,6 +1888,7 @@ mod tests {
         )
         .expect("disable browser ok");
         assert!(!browser_off.enabled);
+        disable_resilient_fallbacks(&storage, &resolver);
         let router_tavily_only = build_search_router(&storage, &resolver).expect("build router");
         assert_eq!(router_tavily_only.route_order(), vec!["tavily"]);
 
@@ -1269,6 +1906,78 @@ mod tests {
             },
         );
         assert!(ddg_err.is_err());
+
+        // New provider IDs are accepted and secrets are never leaked in DTOs.
+        assert_eq!(secret_key_for_provider("ollama"), Some("research_ollama_api_key"));
+        assert_eq!(secret_key_for_provider("serper"), Some("research_serper_api_key"));
+        assert_eq!(
+            secret_key_for_provider("gemini_grounded"),
+            Some("research_gemini_grounded_api_key")
+        );
+        assert_eq!(secret_key_for_provider("rss"), None);
+        assert_eq!(secret_key_for_provider("wikipedia"), None);
+
+        let serper_dto = save_research_provider(
+            &storage,
+            &resolver,
+            |k, v| {
+                if let Ok(mut guard) = resolver.0.write() {
+                    match v {
+                        Some(val) => {
+                            guard.insert(k.to_string(), val.to_string());
+                        }
+                        None => {
+                            guard.remove(k);
+                        }
+                    }
+                }
+            },
+            SaveResearchProviderInput {
+                provider_id: "serper".to_string(),
+                enabled: true,
+                endpoint_url: None,
+                priority: Some(15),
+                default_ttl_hours: Some(24),
+                api_key: Some("serper-top-secret-xyz".to_string()),
+            },
+        )
+        .expect("save serper");
+        assert!(serper_dto.has_api_key);
+        assert!(!serde_json::to_string(&serper_dto).unwrap().contains("serper-top-secret-xyz"));
+        assert!(save_research_provider(
+            &storage,
+            &resolver,
+            |_, _| {},
+            SaveResearchProviderInput {
+                provider_id: "gemini_grounded".to_string(),
+                enabled: false,
+                endpoint_url: None,
+                priority: Some(25),
+                default_ttl_hours: Some(24),
+                api_key: None,
+            },
+        )
+        .is_ok());
+        assert!(save_research_provider(
+            &storage,
+            &resolver,
+            |_, _| {},
+            SaveResearchProviderInput {
+                provider_id: "rss".to_string(),
+                enabled: true,
+                endpoint_url: None,
+                priority: Some(42),
+                default_ttl_hours: Some(24),
+                api_key: Some("invalid".to_string()),
+            },
+        )
+        .is_err());
+
+        let listed = list_research_providers(&storage, &resolver).expect("list providers");
+        let listed_ids: Vec<&str> = listed.iter().map(|d| d.provider_id.as_str()).collect();
+        for expected in ["tavily", "serper", "gemini_grounded", "ollama", "rss", "wikipedia", "browser", "duckduckgo"] {
+            assert!(listed_ids.contains(&expected), "missing {expected} in {listed_ids:?}");
+        }
     }
 
     #[tokio::test]
@@ -1394,14 +2103,35 @@ mod tests {
         ));
         let hierarchical_router = Arc::new(HierarchicalRouter::new(storage.clone(), discovery));
 
-        // Zero API keys configured in storage or secret resolver.
+        // Zero API keys configured in storage or secret resolver: resilient order puts
+        // Ollama (when keyed) -> RSS -> Wikipedia BEFORE unauthenticated scrapers.
         let router = build_search_router_with_browser(
             &storage,
             resolver.as_ref(),
             Some(Arc::new(MockHiddenWebView)),
         )
         .expect("fresh install router builds");
-        assert_eq!(router.route_order(), vec!["browser", "duckduckgo"]);
+        let fresh_order = router.route_order();
+        let rss_pos = fresh_order.iter().position(|p| *p == "rss").expect("rss present");
+        let wiki_pos = fresh_order
+            .iter()
+            .position(|p| *p == "wikipedia")
+            .expect("wikipedia present");
+        let browser_pos = fresh_order
+            .iter()
+            .position(|p| *p == "browser")
+            .expect("browser present");
+        let ddg_pos = fresh_order
+            .iter()
+            .position(|p| *p == "duckduckgo")
+            .expect("duckduckgo present");
+        assert!(rss_pos < wiki_pos && wiki_pos < browser_pos && browser_pos < ddg_pos);
+        if let Some(ollama_pos) = fresh_order.iter().position(|p| *p == "ollama") {
+            assert!(ollama_pos < rss_pos);
+        }
+
+        // Disable network fallbacks so this unit test deterministically exercises MockHiddenWebView.
+        disable_resilient_fallbacks(&storage, resolver.as_ref());
 
         let svc = ResearchService::new(
             paths,
@@ -1525,6 +2255,8 @@ mod tests {
         cfg.llm.provider = "ollama".to_string();
         cfg.llm.model = "web/gemini-default".to_string();
 
+        disable_resilient_fallbacks(&storage, resolver.as_ref());
+
         let svc = ResearchService::new(
             paths,
             storage,
@@ -1601,7 +2333,7 @@ mod tests {
         let hits_srv = Arc::clone(&hits);
 
         let server = tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = vec![0u8; 8192];
                 let _ = socket.read(&mut buf).await;
                 hits_srv.fetch_add(1, Ordering::SeqCst);
@@ -1614,6 +2346,8 @@ mod tests {
                         "message": {
                             "role": "assistant",
                             "content": json!({
+                                "follow_up_queries": [],
+                                "gaps": [],
                                 "markdown_report": "# API LLM Synthesized Report\n\nEV battery costs dropped 18% in 2026 [1].",
                                 "contradictions": []
                             }).to_string()
@@ -1663,6 +2397,8 @@ mod tests {
         cfg.llm.base_url = format!("http://{addr}");
         cfg.llm.model = "gpt-4o-mini".to_string();
 
+        disable_resilient_fallbacks(&storage, resolver.as_ref());
+
         let svc = ResearchService::new(
             paths,
             storage,
@@ -1679,8 +2415,12 @@ mod tests {
             .await
             .expect("deep research via API LLM succeeds");
 
+        server.abort();
         let _ = server.await;
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "expected mock API LLM to be called once");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "expected mock API LLM to be called at least once"
+        );
         assert!(
             report
                 .markdown_report
@@ -1689,5 +2429,98 @@ mod tests {
             report.markdown_report
         );
         assert!(report.markdown_report.contains("## Sources"));
+    }
+
+    #[tokio::test]
+    async fn search_router_is_cached_and_invalidates_on_config_or_secret_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::from_root(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).expect("storage");
+        let knowledge = Arc::new(
+            KnowledgeStore::open(&paths.knowledge_db_path).expect("knowledge"),
+        );
+        let resolver = Arc::new(MapSecretResolver(RwLock::new(HashMap::new())));
+        let handoff = Arc::new(agent_mcp::FileLockHandoff::new());
+        let cli_executor = Arc::new(CliExecutor::new(paths.scratch_dir.clone(), handoff));
+        let discovery = Arc::new(AppDiscoveryWatcher::with_config(
+            paths.clone(),
+            storage.clone(),
+            AppDiscoveryConfig {
+                include_system_dirs: false,
+                probe_version_flag: false,
+                debounce: Duration::from_millis(50),
+                ..Default::default()
+            },
+        ));
+        let hierarchical_router = Arc::new(HierarchicalRouter::new(storage.clone(), discovery));
+
+        let svc = ResearchService::new(
+            paths,
+            storage.clone(),
+            knowledge,
+            Arc::clone(&resolver) as Arc<dyn SecretResolver>,
+            cli_executor,
+            hierarchical_router,
+            AppConfig::default(),
+        );
+
+        let r1 = svc.search_router().expect("router 1");
+        let r2 = svc.search_router().expect("router 2");
+        assert!(Arc::ptr_eq(&r1, &r2), "expected cached SearchRouter reuse");
+
+        // Rotating a secret invalidates the cached router.
+        resolver
+            .0
+            .write()
+            .expect("write")
+            .insert("research_tavily_api_key".to_string(), "tvly-key-1".to_string());
+        let r3 = svc.search_router().expect("router 3");
+        assert!(!Arc::ptr_eq(&r1, &r3), "secret change must rebuild router");
+
+        // Enabling Tavily in storage invalidates the cached router again.
+        save_research_provider(
+            &storage,
+            resolver.as_ref(),
+            |_, _| {},
+            SaveResearchProviderInput {
+                provider_id: "tavily".to_string(),
+                enabled: true,
+                endpoint_url: None,
+                priority: Some(5),
+                default_ttl_hours: Some(24),
+                api_key: None,
+            },
+        )
+        .expect("enable tavily");
+        let r4 = svc.search_router().expect("router 4");
+        assert!(!Arc::ptr_eq(&r3, &r4), "config change must rebuild router");
+        assert_eq!(r4.route_order().first().copied(), Some("tavily"));
+
+        let diag = svc
+            .diagnose_research_connectivity(false)
+            .await
+            .expect("diagnose ok");
+        assert_eq!(diag.probe_status, "skipped");
+        assert_eq!(diag.route_order.first().map(String::as_str), Some("tavily"));
+        let diag_json = serde_json::to_string(&diag).expect("serialize diag");
+        assert!(!diag_json.contains("tvly-key-1"), "diagnostic must never leak secrets");
+    }
+
+    #[test]
+    fn apply_search_options_forwards_all_filter_fields() {
+        let opts = WebSearchOptions {
+            days: Some(7),
+            topic: Some("news".to_string()),
+            language: Some("vi".to_string()),
+            include_domains: vec!["reuters.com".to_string()],
+            exclude_domains: vec!["spam.example".to_string()],
+        };
+        let q = apply_search_options(SearchQuery::new("giá dầu brent"), &opts);
+        assert_eq!(q.days, Some(7));
+        assert_eq!(q.topic.as_deref(), Some("news"));
+        assert_eq!(q.language.as_deref(), Some("vi"));
+        assert_eq!(q.include_domains, vec!["reuters.com"]);
+        assert_eq!(q.exclude_domains, vec!["spam.example"]);
     }
 }

@@ -4,6 +4,8 @@ use tokio::net::lookup_host;
 use url::{Host, Url};
 
 use crate::error::{ResearchError, Result};
+use crate::http::{has_env_proxy_for_url, sort_addrs_ipv4_first};
+use crate::url_utils::unwrap_url_input;
 
 /// SSRF validation policy controlling allowed schemes, hostnames, and IP ranges.
 ///
@@ -37,13 +39,46 @@ impl SsrfPolicy {
     }
 }
 
+/// Unwraps Markdown/prose wrappers (via [`unwrap_url_input`]) and parses a raw URL string.
+pub fn parse_target_url(raw: &str) -> Result<Url> {
+    let unwrapped = unwrap_url_input(raw);
+    let trimmed = unwrapped.trim();
+    if trimmed.is_empty() {
+        return Err(ResearchError::InvalidUrl("empty URL".to_string()));
+    }
+    Url::parse(trimmed).map_err(|err| ResearchError::InvalidUrl(format!("{trimmed}: {err}")))
+}
+
+/// Unwraps, parses, validates against SSRF policy, and resolves DNS (when direct).
+pub async fn validate_raw_url_and_resolve(
+    raw: &str,
+    policy: &SsrfPolicy,
+) -> Result<(Url, Vec<SocketAddr>)> {
+    let url = parse_target_url(raw)?;
+    let addrs = validate_url_and_resolve(&url, policy).await?;
+    Ok((url, addrs))
+}
+
 /// Validates a target URL against the SSRF policy and resolves all DNS records.
 ///
 /// Every resolved IP address is inspected; if any address falls into a blocked
 /// range, the entire request is rejected before any TCP connection is made.
+/// When an environment proxy applies to `url`, local DNS resolution is skipped
+/// while scheme, credentials, localhost/internal hostnames, and literal IPs are
+/// still strictly enforced. Direct resolutions are ordered IPv4-first.
 pub async fn validate_url_and_resolve(
     url: &Url,
     policy: &SsrfPolicy,
+) -> Result<Vec<SocketAddr>> {
+    validate_url_and_resolve_with_proxy(url, policy, false).await
+}
+
+/// Same as [`validate_url_and_resolve`], allowing callers with an explicit proxy
+/// URL configured on their HTTP client to skip local DNS pinning.
+pub async fn validate_url_and_resolve_with_proxy(
+    url: &Url,
+    policy: &SsrfPolicy,
+    explicit_proxy: bool,
 ) -> Result<Vec<SocketAddr>> {
     validate_url_basics(url, policy)?;
 
@@ -66,6 +101,10 @@ pub async fn validate_url_and_resolve(
                 return Ok(vec![SocketAddr::new(ip, port)]);
             }
 
+            if explicit_proxy || has_env_proxy_for_url(url) {
+                return Ok(Vec::new());
+            }
+
             let resolved: Vec<SocketAddr> = lookup_host((domain, port))
                 .await
                 .map_err(|err| ResearchError::SsrfBlocked {
@@ -85,7 +124,7 @@ pub async fn validate_url_and_resolve(
                 check_ip(addr.ip(), policy, url)?;
             }
 
-            Ok(resolved)
+            Ok(sort_addrs_ipv4_first(resolved))
         }
         None => Err(ResearchError::SsrfBlocked {
             url: url.to_string(),
@@ -345,5 +384,76 @@ mod tests {
         assert_blocked("http://169.254.169.254/latest/meta-data/", &testing).await;
         assert_blocked("http://10.0.0.1/", &testing).await;
         assert_blocked("http://service.internal/", &testing).await;
+    }
+
+    #[tokio::test]
+    async fn unwraps_markdown_urls_before_parsing_and_validating() {
+        let strict = SsrfPolicy::strict();
+        let (url, addrs) = validate_raw_url_and_resolve(
+            "[https://93.184.216.34/docs](https://93.184.216.34/docs).",
+            &strict,
+        )
+        .await
+        .expect("markdown-wrapped public URL should unwrap and validate");
+        assert_eq!(url.as_str(), "https://93.184.216.34/docs");
+        assert_eq!(addrs, vec![SocketAddr::from(([93, 184, 216, 34], 443))]);
+
+        let err = validate_raw_url_and_resolve(
+            "[http://127.0.0.1/secret](http://127.0.0.1/secret)",
+            &strict,
+        )
+        .await;
+        assert!(matches!(err, Err(ResearchError::SsrfBlocked { .. })));
+
+        let err = validate_raw_url_and_resolve(
+            "[file:///etc/passwd](file:///etc/passwd)",
+            &strict,
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Err(ResearchError::SsrfBlocked { .. } | ResearchError::InvalidUrl(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_skips_local_dns_while_still_blocking_unsafe_targets() {
+        let strict = SsrfPolicy::strict();
+
+        // Unresolvable hostname succeeds with empty pinned addr list when proxy is explicit.
+        let non_existent = Url::parse("https://nonexistent.invalid-proxy-host.example/path")
+            .expect("valid URL");
+        let addrs = validate_url_and_resolve_with_proxy(&non_existent, &strict, true)
+            .await
+            .expect("proxy mode skips local DNS");
+        assert!(addrs.is_empty());
+
+        // Still blocks schemes, credentials, localhost, internal hosts, and private literal IPs.
+        for blocked in [
+            "file:///etc/passwd",
+            "http://user:pass@example.com/",
+            "http://localhost/",
+            "http://service.internal/",
+            "http://printer.local/",
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/",
+            "http://[::1]/",
+        ] {
+            let url = Url::parse(blocked).expect("valid URL");
+            let res = validate_url_and_resolve_with_proxy(&url, &strict, true).await;
+            assert!(
+                matches!(res, Err(ResearchError::SsrfBlocked { .. })),
+                "expected SsrfBlocked in proxy mode for {blocked}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sort_addrs_ipv4_first_orders_resolved_addresses() {
+        let v6: SocketAddr = "[2600:9000:2120::1]:443".parse().unwrap();
+        let v4: SocketAddr = "99.84.41.67:443".parse().unwrap();
+        let sorted = sort_addrs_ipv4_first(vec![v6, v4]);
+        assert_eq!(sorted, vec![v4, v6]);
     }
 }

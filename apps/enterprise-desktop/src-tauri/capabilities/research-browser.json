@@ -1,25 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "research-browser",
-  "description": "Minimal IPC bridge capability for EAA's hidden web-research WebView",
+  "description": "Minimal write-only IPC bridge capability for EAA's hidden web-research WebView",
   "windows": ["research-hidden-browser"],
   "remote": {
     "urls": [
-      "https://html.duckduckgo.com/*",
-      "https://duckduckgo.com/*",
-      "https://lite.duckduckgo.com/*",
-      "https://*.duckduckgo.com/*",
-      "https://www.bing.com/*",
-      "https://bing.com/*",
-      "https://*.bing.com/*",
-      "https://www.google.com/*",
-      "https://google.com/*",
-      "https://*.google.com/*",
-      "https://www.google.com.vn/*",
-      "https://*.google.com.vn/*"
+      "https://*/*",
+      "http://*/*"
     ]
   },
   "permissions": [
-    "core:default"
+    "research-bridge:default"
   ]
 }

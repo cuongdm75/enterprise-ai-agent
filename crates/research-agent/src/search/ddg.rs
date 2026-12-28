@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::error::{ResearchError, Result};
 use crate::search::{
-    SearchProvider, build_extra_headers, build_http_client, build_search_item,
+    SearchProvider, build_browser_http_client, build_extra_headers, build_search_item,
     execute_text_request,
 };
 use crate::types::{SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResultItem};
@@ -29,7 +29,7 @@ impl DuckDuckGoLiteProvider {
             .unwrap_or(DEFAULT_DDG_LITE_ENDPOINT)
             .to_string();
         let extra_headers = build_extra_headers(&config.extra_headers)?;
-        let client = build_http_client(config.timeout_secs)?;
+        let client = build_browser_http_client(config.timeout_secs)?;
 
         Ok(Self {
             id: config.id.clone(),
@@ -76,16 +76,24 @@ impl SearchProvider for DuckDuckGoLiteProvider {
             .client
             .post(&self.endpoint)
             .headers(self.extra_headers.clone())
-            .header("Accept", "text/html")
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Origin", "https://lite.duckduckgo.com")
+            .header("Referer", "https://lite.duckduckgo.com/")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Upgrade-Insecure-Requests", "1")
             .form(&form);
 
         let html = execute_text_request(&self.id, request).await?;
         if let Some(marker) = detect_ddg_challenge(&html) {
-            return Err(ResearchError::ProviderFailed {
+            return Err(ResearchError::Challenge {
                 provider: self.id.clone(),
-                message: format!(
-                    "DuckDuckGo returned an anti-bot challenge ({marker}); configure a search API provider (Tavily/Brave/Exa/SearXNG) for reliable search"
-                ),
+                url: self.endpoint.clone(),
+                kind: marker.to_string(),
             });
         }
         parse_ddg_lite_html(&html, query.max_results as usize)
@@ -117,11 +125,10 @@ pub(crate) fn detect_ddg_challenge(html: &str) -> Option<&'static str> {
 /// Parses DuckDuckGo Lite HTML into normalized `SearchResultItem` entries.
 pub fn parse_ddg_lite_html(html: &str, max_results: usize) -> Result<Vec<SearchResultItem>> {
     if let Some(marker) = detect_ddg_challenge(html) {
-        return Err(ResearchError::ProviderFailed {
+        return Err(ResearchError::Challenge {
             provider: "duckduckgo-lite".to_string(),
-            message: format!(
-                "DuckDuckGo returned an anti-bot challenge ({marker}); configure a search API provider (Tavily/Brave/Exa/SearXNG) for reliable search"
-            ),
+            url: String::new(),
+            kind: marker.to_string(),
         });
     }
     let document = Html::parse_document(html);
@@ -271,6 +278,7 @@ mod tests {
         </body></html>"#;
         assert!(detect_ddg_challenge(challenge_html).is_some());
         let err = parse_ddg_lite_html(challenge_html, 5).expect_err("challenge must error");
-        assert!(matches!(err, ResearchError::ProviderFailed { .. }));
+        assert!(matches!(err, ResearchError::Challenge { .. }));
+        assert!(err.is_challenge());
     }
 }
