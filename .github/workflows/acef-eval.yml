@@ -48,6 +48,11 @@ jobs:
       - name: Cache Rust build artifacts for EAA
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux D-Bus dependencies (keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
       - name: Run WebLLM Bridge unit tests
         run: node --test apps/enterprise-desktop/src-tauri/assets/web_bridge.test.mjs
 
@@ -97,6 +102,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: .acef-eval
+
+      - name: Install Linux D-Bus dependencies (keyring)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Build EAA CLI and mock-craft-mcp
         run: cargo build -p agent-cli -p mock-craft-mcp
