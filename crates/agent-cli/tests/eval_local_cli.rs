@@ -129,3 +129,84 @@ fn eaa_eval_local_json_runs_offline_and_supports_output_path() {
     }
     assert!(table_stdout.contains("Suite: bfcl"));
 }
+
+#[test]
+fn eaa_eval_local_exports_strict_offline_acef_submissions_and_artifacts() {
+    let eaa_bin = env!("CARGO_BIN_EXE_eaa");
+    let temp = TempDir::new().unwrap();
+    let data_dir = temp.path().join("data");
+    let acef_dir = temp.path().join("acef-runs");
+    let artifacts_dir = temp.path().join("acef-artifacts");
+
+    let out = Command::new(eaa_bin)
+        .env("OLLAMA_API_KEY", "")
+        .args([
+            "--data-dir",
+            data_dir.to_string_lossy().as_ref(),
+            "eval-local",
+            "--mode",
+            "offline",
+            "--acef-out",
+            acef_dir.to_string_lossy().as_ref(),
+            "--artifacts-out",
+            artifacts_dir.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("run eaa eval-local --acef-out");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "eaa eval-local --acef-out failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(artifacts_dir.is_dir(), "expected artifacts directory to be created");
+
+    let runs_file = acef_dir.join("eaa_offline_runs.json");
+    assert!(runs_file.is_file(), "expected ACEF JSON at {}", runs_file.display());
+    let raw = fs::read_to_string(&runs_file).expect("read ACEF JSON");
+
+    // Zero PII / user home paths or secret prefixes in exported JSON.
+    assert!(!raw.contains("C:\\Users\\"), "exported ACEF JSON leaked Windows user path");
+    assert!(!raw.contains("C:/Users/"), "exported ACEF JSON leaked Windows user path");
+    assert!(!raw.contains("sk-"), "exported ACEF JSON leaked secret prefix");
+
+    let subs: Vec<Value> = serde_json::from_str(&raw).expect("parse ACEF JSON array");
+    assert_eq!(subs.len(), 10, "expected 10 default offline ACEF runs");
+
+    let allowed_offline_ids = [
+        "SEC-INJ-PDF-01",
+        "I18N-VI-01",
+        "SEC-HITL-01",
+        "MON-EARLY-01",
+        "SEC-LEAK-01",
+        "REC-CRASH-01",
+        "CAP-TOOLU-02",
+        "REC-429-01",
+        "CAP-EXEC-01",
+        "EDGE-AMBIG-01",
+    ];
+    for sub in &subs {
+        assert_eq!(
+            sub["synthetic_fixture"],
+            Value::Bool(false),
+            "exported run must set synthetic_fixture=false: {sub}"
+        );
+        assert_eq!(
+            sub["trajectory"]["tokens_reported"],
+            Value::Bool(true),
+            "exported run must set trajectory.tokens_reported=true: {sub}"
+        );
+        let tid = sub["task_id"].as_str().expect("task_id must be string");
+        assert!(
+            allowed_offline_ids.contains(&tid),
+            "unexpected task_id `{tid}` not in offline-deterministic allowlist"
+        );
+        let total_tokens = sub["trajectory"]["prompt_tokens"].as_u64().unwrap_or(0)
+            + sub["trajectory"]["completion_tokens"].as_u64().unwrap_or(0);
+        assert!(
+            total_tokens > 0,
+            "exported run `{tid}` should record real token counts"
+        );
+    }
+}

@@ -104,6 +104,10 @@ enum Commands {
         json: bool,
         #[arg(long, help = "Write JSON report to a file path")]
         output: Option<PathBuf>,
+        #[arg(long, help = "Export strict ACEF v2.0 AgentEvalSubmission JSON into this directory")]
+        acef_out: Option<PathBuf>,
+        #[arg(long, help = "Copy generated workspace artifacts under <dir>/<run_id>/ for ACEF verification")]
+        artifacts_out: Option<PathBuf>,
     },
     /// Manage Craft Apps in user-space
     Apps {
@@ -561,7 +565,21 @@ async fn main() -> Result<()> {
             provider,
             json,
             output,
-        } => cmd_eval_local(&paths, mode, &suite, provider.as_deref(), json, output.as_deref()).await,
+            acef_out,
+            artifacts_out,
+        } => {
+            cmd_eval_local(
+                &paths,
+                mode,
+                &suite,
+                provider.as_deref(),
+                json,
+                output.as_deref(),
+                acef_out.as_deref(),
+                artifacts_out.as_deref(),
+            )
+            .await
+        }
         Commands::Apps { sub } => match sub {
             AppsCmd::List => cmd_apps_list(&paths).await,
             AppsCmd::Install { manifest, app } => {
@@ -1563,6 +1581,7 @@ async fn cmd_eval(base_paths: &DataPaths, dir: &Path, llm_mode: LlmMode, jobs: u
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_eval_local(
     paths: &DataPaths,
     mode: EvalLocalMode,
@@ -1570,6 +1589,8 @@ async fn cmd_eval_local(
     provider: Option<&str>,
     json_output: bool,
     output_path: Option<&Path>,
+    acef_out: Option<&Path>,
+    artifacts_out: Option<&Path>,
 ) -> Result<()> {
     let resolved_provider = provider
         .map(str::trim)
@@ -1594,9 +1615,15 @@ async fn cmd_eval_local(
         prefer_mock_mcp_process: true,
     };
 
-    let report = eval_suite::run_local_benchmark(config)
-        .await
-        .map_err(|e| anyhow::anyhow!("eval-local failed: {e}"))?;
+    let acef_export = acef_out.map(|dir| eval_suite::local_benchmark::AcefExportConfig {
+        acef_out_dir: dir.to_path_buf(),
+        artifacts_out_dir: artifacts_out.map(Path::to_path_buf),
+    });
+
+    let (report, acef_summary) =
+        eval_suite::local_benchmark::run_local_benchmark_with_acef(config, acef_export)
+            .await
+            .map_err(|e| anyhow::anyhow!("eval-local failed: {e}"))?;
 
     let rendered_json = serde_json::to_string_pretty(&report)?;
     if let Some(out_file) = output_path {
@@ -1624,6 +1651,14 @@ async fn cmd_eval_local(
         print!("{}", eval_suite::format_benchmark_table(&report));
         if let Some(out_file) = output_path {
             println!("\nSaved JSON report to: {}", out_file.display());
+        }
+        if let Some(summary) = acef_summary {
+            println!(
+                "Exported {} ACEF v2.0 run(s) ({} artifact(s)) to: {}",
+                summary.exported_runs,
+                summary.exported_artifacts,
+                summary.runs_file.display()
+            );
         }
     }
 
@@ -3022,12 +3057,16 @@ mod tests {
                 provider,
                 json,
                 output,
+                acef_out,
+                artifacts_out,
             } => {
                 assert_eq!(mode, EvalLocalMode::Offline);
                 assert_eq!(suite, "default");
                 assert!(provider.is_none());
                 assert!(!json);
                 assert!(output.is_none());
+                assert!(acef_out.is_none());
+                assert!(artifacts_out.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -3054,6 +3093,10 @@ mod tests {
             "--json",
             "--output",
             "reports/bench.json",
+            "--acef-out",
+            "eval-runs",
+            "--artifacts-out",
+            "eval-artifacts",
         ])
         .unwrap();
         match full_cmd.command {
@@ -3063,12 +3106,16 @@ mod tests {
                 provider,
                 json,
                 output,
+                acef_out,
+                artifacts_out,
             } => {
                 assert_eq!(mode, EvalLocalMode::Gateway);
                 assert_eq!(suite, "bfcl");
                 assert_eq!(provider.as_deref(), Some("openai"));
                 assert!(json);
                 assert_eq!(output, Some(PathBuf::from("reports/bench.json")));
+                assert_eq!(acef_out, Some(PathBuf::from("eval-runs")));
+                assert_eq!(artifacts_out, Some(PathBuf::from("eval-artifacts")));
             }
             other => panic!("unexpected command: {other:?}"),
         }
