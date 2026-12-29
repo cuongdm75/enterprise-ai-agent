@@ -7,7 +7,7 @@ EAA chạy hoàn toàn trong **user-space** (không yêu cầu quyền Administr
 Bạn có thể kết nối linh hoạt giữa **Tài khoản Web ($0 phí API)** (ChatGPT, Claude, Gemini qua WebView cô lập), **API Key đám mây** (Ollama Cloud, OpenAI, Anthropic, Google Gemini) và **Mô hình Cục bộ** (Ollama Local / Local Bridge) thông qua **LLM Gateway** có retry, fallback chain và circuit breaker.
 
 > 📘 **Tài liệu hướng dẫn chi tiết:**
-> - Hướng dẫn sử dụng đầy đủ: [`docs/USER_GUIDE_VI.md`](docs/USER_GUIDE_VI.md)
+> - **Hướng dẫn sử dụng đầy đủ (kèm 18 ảnh minh họa giao diện):** [`docs/USER_GUIDE_VI.md`](docs/USER_GUIDE_VI.md) — từ cài đặt, Setup Wizard 4 bước, LLM & Tài khoản Web `$0`, 24 Craft Apps, Business MCPs, Multi-Agent Swarm, Flow Designer, Knowledge Base, Kỹ năng, Quy tắc Agent, Tìm kiếm Web, HITL đến CLI `eaa`.
 > - Kiến trúc cổng kiểm định chất lượng 2 giai đoạn **ACEF v2.0**: [`docs/ACEF_V2_GATEKEEPER.md`](docs/ACEF_V2_GATEKEEPER.md)
 > - Hướng dẫn kỹ thuật **FilmCraft & EffectCraft** (alpha-overlay interop, batch CLI, MCP tools): [`docs/filmcraft_effectcraft_guide.md`](docs/filmcraft_effectcraft_guide.md)
 > - Báo cáo kiểm toán toàn diện CLI & MCP: [`docs/craft_cli_audit.md`](docs/craft_cli_audit.md)
@@ -35,6 +35,8 @@ Bạn có thể kết nối linh hoạt giữa **Tài khoản Web ($0 phí API)*
 ---
 
 ## 1. Bắt đầu nhanh & Hướng dẫn cho Người sử dụng
+
+> 📖 Xem hướng dẫn chi tiết từng bước kèm **18 ảnh chụp màn hình minh họa** tại [**Hướng dẫn Sử dụng Toàn diện (`docs/USER_GUIDE_VI.md`)**](docs/USER_GUIDE_VI.md).
 
 ### 1.1. Cài đặt lần đầu & Setup Wizard 4 bước
 
