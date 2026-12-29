@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, BusinessMcpDto, FlowEdge, FlowGraph, FlowNode, FlowNodeKind } from "../api";
+import { useDialogA11y } from "../hooks/useDialogA11y";
+import { confirmAction } from "../utils/dialog";
+import { reportNonFatalError } from "../utils/errorReport";
 
 interface Props {
   initialFlowId?: string | null;
@@ -110,6 +113,11 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
   const [ioModal, setIoModal] = useState<{ mode: "export" | "import"; text: string } | null>(
     null,
   );
+  const closeIoModal = useCallback(() => setIoModal(null), []);
+  const ioModalRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(ioModal),
+    onClose: closeIoModal,
+  });
   const [zoom, setZoom] = useState<number>(1);
   const zoomRef = useRef<number>(1);
   const lastFittedFlowKeyRef = useRef<string | null>(null);
@@ -456,8 +464,14 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
 
   const handleResetOrDelete = async () => {
     if (!active) return;
-    setError(null);
     const wasBuiltin = BUILTIN_FLOW_IDS.has(active.id);
+    const confirmed = await confirmAction(
+      wasBuiltin
+        ? `Khôi phục luồng "${active.name}" về cấu hình mặc định? Mọi tùy chỉnh chưa sao lưu sẽ bị mất.`
+        : `Bạn có chắc chắn muốn xóa vĩnh viễn luồng "${active.name}" không?`,
+    );
+    if (!confirmed) return;
+    setError(null);
     try {
       await api.deleteFlow(active.id);
       lastFittedFlowKeyRef.current = null;
@@ -533,7 +547,9 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
     if (dest) {
       try {
         await api.writeFlowExportFile(dest, ioModal.text);
-        await navigator.clipboard?.writeText(ioModal.text).catch(() => {});
+        await navigator.clipboard?.writeText(ioModal.text).catch((err) => {
+          reportNonFatalError("FlowDesigner.copyExportClipboard", err);
+        });
         setStatusMsg(`Đã lưu Flow ra tệp: ${dest}`);
       } catch (e) {
         setError(String(e));
@@ -620,6 +636,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
         <div className="toolbar">
           <select
             className="flow-select"
+            aria-label="Chọn Flow"
             title={active ? `${active.name} (${active.id})` : ""}
             value={active?.id ?? ""}
             onChange={(e) => {
@@ -893,16 +910,18 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
           {selectedNode ? (
             <div>
               <div className="form-field">
-                <label>Nhãn Node</label>
+                <label htmlFor="flow-node-label">Nhãn Node</label>
                 <input
+                  id="flow-node-label"
                   type="text"
                   value={selectedNode.label}
                   onChange={(e) => updateSelectedNode({ label: e.target.value })}
                 />
               </div>
               <div className="form-field">
-                <label>Mô tả / Lệnh cho AI</label>
+                <label htmlFor="flow-node-description">Mô tả / Lệnh cho AI</label>
                 <textarea
+                  id="flow-node-description"
                   rows={4}
                   value={String(selectedNode.config.description ?? "")}
                   onChange={(e) => updateNodeConfig("description", e.target.value)}
@@ -911,9 +930,10 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
 
               {availableTargets.length > 0 && (
                 <div className="form-field">
-                  <label>Nối nhanh tới Node</label>
+                  <label htmlFor="flow-node-connect-target">Nối nhanh tới Node</label>
                   <div style={{ display: "flex", gap: 6 }}>
                     <select
+                      id="flow-node-connect-target"
                       value={connectTargetSelect}
                       onChange={(e) => setConnectTargetSelect(e.target.value)}
                     >
@@ -942,8 +962,9 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
               {selectedNode.kind === "trigger" && (
                 <>
                   <div className="form-field">
-                    <label>Loại Trigger</label>
+                    <label htmlFor="flow-trigger-type">Loại Trigger</label>
                     <select
+                      id="flow-trigger-type"
                       value={String(selectedNode.config.trigger_type ?? "manual")}
                       onChange={(e) => updateNodeConfig("trigger_type", e.target.value)}
                     >
@@ -955,8 +976,9 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
                   </div>
                   {selectedNode.config.trigger_type === "file_watcher" && (
                     <div className="form-field">
-                      <label>Thư mục theo dõi</label>
+                      <label htmlFor="flow-trigger-folder">Thư mục theo dõi</label>
                       <input
+                        id="flow-trigger-folder"
                         type="text"
                         value={String(selectedNode.config.folder ?? "")}
                         onChange={(e) => updateNodeConfig("folder", e.target.value)}
@@ -965,8 +987,9 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
                   )}
                   {selectedNode.config.trigger_type === "cron" && (
                     <div className="form-field">
-                      <label>Chu kỳ (giây)</label>
+                      <label htmlFor="flow-trigger-interval">Chu kỳ (giây)</label>
                       <input
+                        id="flow-trigger-interval"
                         type="number"
                         min={10}
                         value={Number(selectedNode.config.interval_secs ?? 3600)}
@@ -982,16 +1005,18 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
               {selectedNode.kind === "knowledge" && (
                 <>
                   <div className="form-field">
-                    <label>Truy vấn Knowledge</label>
+                    <label htmlFor="flow-knowledge-query">Truy vấn Knowledge</label>
                     <input
+                      id="flow-knowledge-query"
                       type="text"
                       value={String(selectedNode.config.query ?? "")}
                       onChange={(e) => updateNodeConfig("query", e.target.value)}
                     />
                   </div>
                   <div className="form-field">
-                    <label>Nhãn phân loại (Tag)</label>
+                    <label htmlFor="flow-knowledge-tag">Nhãn phân loại (Tag)</label>
                     <select
+                      id="flow-knowledge-tag"
                       value={String(selectedNode.config.tag ?? "SOP")}
                       onChange={(e) => updateNodeConfig("tag", e.target.value)}
                     >
@@ -1011,9 +1036,10 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
                 selectedNode.kind === "human_gate") && (
                 <>
                   <div className="form-field">
-                    <label>MCP Server</label>
+                    <label htmlFor="flow-action-server">MCP Server</label>
                     {selectedNode.kind === "business_mcp_action" && bizMcps.length > 0 ? (
                       <select
+                        id="flow-action-server"
                         value={String(selectedNode.config.server ?? "")}
                         onChange={(e) => updateNodeConfig("server", e.target.value)}
                       >
@@ -1031,6 +1057,7 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
                     ) : (
                       <>
                         <input
+                          id="flow-action-server"
                           type="text"
                           list="craft-servers-list"
                           value={String(selectedNode.config.server ?? "")}
@@ -1059,16 +1086,18 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
                     )}
                   </div>
                   <div className="form-field">
-                    <label>Tool ưu tiên (server__tool)</label>
+                    <label htmlFor="flow-action-tool">Tool ưu tiên (server__tool)</label>
                     <input
+                      id="flow-action-tool"
                       type="text"
                       value={String(selectedNode.config.tool ?? "")}
                       onChange={(e) => updateNodeConfig("tool", e.target.value)}
                     />
                   </div>
                   <div className="form-field">
-                    <label>File kết quả kỳ vọng (nếu có)</label>
+                    <label htmlFor="flow-action-expected-output">File kết quả kỳ vọng (nếu có)</label>
                     <input
+                      id="flow-action-expected-output"
                       type="text"
                       placeholder="VD: quote_report.md"
                       value={String(selectedNode.config.expected_output ?? "")}
@@ -1085,8 +1114,9 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
           ) : selectedEdge && active ? (
             <div>
               <div className="form-field">
-                <label>Điều kiện rẽ nhánh (tùy chọn)</label>
+                <label htmlFor="flow-edge-condition">Điều kiện rẽ nhánh (tùy chọn)</label>
                 <input
+                  id="flow-edge-condition"
                   type="text"
                   placeholder="VD: priority == high"
                   value={selectedEdge.condition ?? ""}
@@ -1118,23 +1148,26 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
           ) : active ? (
             <div>
               <div className="form-field">
-                <label>Tên Flow</label>
+                <label htmlFor="flow-name">Tên Flow</label>
                 <input
+                  id="flow-name"
                   type="text"
                   value={active.name}
                   onChange={(e) => setActive({ ...active, name: e.target.value })}
                 />
               </div>
               <div className="form-field">
-                <label>Mô tả</label>
+                <label htmlFor="flow-description">Mô tả</label>
                 <textarea
+                  id="flow-description"
                   rows={5}
                   value={active.description}
                   onChange={(e) => setActive({ ...active, description: e.target.value })}
                 />
               </div>
-              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+              <label htmlFor="flow-tainted-input" style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
                 <input
+                  id="flow-tainted-input"
                   type="checkbox"
                   checked={active.tainted_input}
                   onChange={(e) => setActive({ ...active, tainted_input: e.target.checked })}
@@ -1150,25 +1183,33 @@ export default function FlowDesigner({ initialFlowId, onFlowStarted, onDirtyChan
       </div>
 
       {ioModal && (
-        <div className="palette-backdrop" onClick={() => setIoModal(null)}>
+        <div
+          className="palette-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="flow-io-modal-title"
+          onClick={closeIoModal}
+        >
           <div
+            ref={ioModalRef}
             className="palette-box"
             style={{ width: "min(680px, 94vw)" }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div style={{ fontWeight: 700, marginBottom: 8 }}>
+            <div id="flow-io-modal-title" style={{ fontWeight: 700, marginBottom: 8 }}>
               {ioModal.mode === "export"
                 ? "Export Flow (JSON / YAML)"
                 : "Import Flow (Dán JSON hoặc YAML)"}
             </div>
             <textarea
+              aria-label={ioModal.mode === "export" ? "Nội dung Flow export" : "Nội dung Flow import"}
               rows={14}
               value={ioModal.text}
               onChange={(e) => setIoModal({ ...ioModal, text: e.target.value })}
               style={{ fontFamily: "monospace", fontSize: 12 }}
             />
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
-              <button onClick={() => setIoModal(null)}>Đóng</button>
+              <button onClick={closeIoModal}>Đóng</button>
               {ioModal.mode === "export" ? (
                 <button className="primary" onClick={handleSaveExportFile}>
                   Sao chép / Lưu

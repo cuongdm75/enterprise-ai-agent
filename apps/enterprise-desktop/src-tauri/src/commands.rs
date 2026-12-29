@@ -20,10 +20,10 @@ use agent_types::{
 };
 use llm_gateway::{ProviderKind, WebProviderKind, is_web_model_alias};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::desktop_v2::{SharedAppState, spawn_watched_job_with_guard, spawn_watched_retry_job};
-use crate::state::{AppState, SETTINGS_UPDATED_EVENT};
+use crate::state::{AppState, InFlightJobGuard, SETTINGS_UPDATED_EVENT};
 
 pub type AppRuntime = Arc<AgentRuntime>;
 
@@ -175,14 +175,17 @@ impl SwarmEventSink for TauriSwarmEventSink {
     }
 }
 
-pub(crate) fn secret_key_for_provider(provider: &str) -> &'static str {
+pub(crate) fn secret_key_for_provider(provider: &str) -> Result<&'static str, String> {
     match provider.trim().to_ascii_lowercase().as_str() {
+        "ollama" | "ollama_cloud" | "ollama_local" => Ok("ollama_api_key"),
         "openai" | "openai_compatible" | "openai-compatible" | "openrouter" | "vllm"
-        | "lmstudio" => "openai_api_key",
-        "anthropic" | "claude" => "anthropic_api_key",
-        "gemini" | "google" | "google_gemini" => "gemini_api_key",
-        "local_bridge" | "local-bridge" | "bridge" => "local_bridge_api_key",
-        _ => "ollama_api_key",
+        | "lmstudio" => Ok("openai_api_key"),
+        "anthropic" | "claude" => Ok("anthropic_api_key"),
+        "gemini" | "google" | "google_gemini" => Ok("gemini_api_key"),
+        "local_bridge" | "local-bridge" | "bridge" => Ok("local_bridge_api_key"),
+        other => Err(format!(
+            "Unsupported provider for API key storage: '{other}'"
+        )),
     }
 }
 
@@ -344,13 +347,15 @@ fn sync_gateway_routes_from_llm(
     cfg.gateway.primary_route.clone()
 }
 
-pub fn spawn_job_run_with_guard(
+pub(crate) fn spawn_job_run_with_guard_and_slot(
     app: AppHandle,
     rt: Arc<AgentRuntime>,
     job_id: String,
     guard: agent_runtime::JobRunGuard,
+    slot: Option<InFlightJobGuard>,
 ) {
     tauri::async_runtime::spawn(async move {
+        let _slot = slot;
         let (status, error) = match rt.run_with_guard(&job_id, guard).await {
             Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
@@ -360,6 +365,26 @@ pub fn spawn_job_run_with_guard(
         };
         emit_job_updated(&app, &job_id, &status, error);
     });
+}
+
+pub fn spawn_job_run_with_guard(
+    app: AppHandle,
+    rt: Arc<AgentRuntime>,
+    job_id: String,
+    guard: agent_runtime::JobRunGuard,
+) {
+    let slot = if let Some(state) = app.try_state::<SharedAppState>() {
+        match state.try_reserve_job_slot(&job_id) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(job_id = %job_id, error = %e, "skipping duplicate spawn_job_run_with_guard");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    spawn_job_run_with_guard_and_slot(app, rt, job_id, guard, slot);
 }
 
 pub fn spawn_job_run(app: AppHandle, rt: Arc<AgentRuntime>, job_id: String) {
@@ -397,7 +422,7 @@ pub async fn complete_setup(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        secrets::set_secret(secret_key_for_provider(&input.provider), key).map_err(err_str)?;
+        secrets::set_secret(secret_key_for_provider(&input.provider)?, key).map_err(err_str)?;
     }
 
     let mut knowledge_dirs = Vec::new();
@@ -544,12 +569,15 @@ pub async fn get_job_detail(
 pub fn start_flow1(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     input_path: String,
 ) -> Result<String, String> {
     let job_id = rt
         .start_flow1(PathBuf::from(&input_path).as_path())
         .map_err(err_str)?;
-    spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
+    spawn_job_run_with_guard_and_slot(app, Arc::clone(rt.inner()), job_id.clone(), guard, Some(slot));
     Ok(job_id)
 }
 
@@ -566,6 +594,7 @@ pub async fn check_mail(app: AppHandle, rt: State<'_, AppRuntime>) -> Result<Vec
 pub fn chat_send(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     text: String,
     conversation_id: Option<String>,
     input_path: Option<String>,
@@ -575,10 +604,25 @@ pub fn chat_send(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let conv_trimmed = conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pre_slot = match conv_trimmed {
+        Some(conv_id) => Some(state.try_reserve_job_slot(conv_id)?),
+        None => None,
+    };
     let (job_id, guard) = rt
-        .chat_send_for_run(&text, conversation_id.as_deref(), inp.as_deref(), None)
+        .chat_send_for_run(&text, conv_trimmed, inp.as_deref(), None)
         .map_err(err_str)?;
-    spawn_job_run_with_guard(app, Arc::clone(rt.inner()), job_id.clone(), guard);
+    let slot = match pre_slot {
+        Some(s) if Some(job_id.as_str()) == conv_trimmed => s,
+        other => {
+            drop(other);
+            state.try_reserve_job_slot(&job_id)?
+        }
+    };
+    spawn_job_run_with_guard_and_slot(app, Arc::clone(rt.inner()), job_id.clone(), guard, Some(slot));
     Ok(job_id)
 }
 
@@ -621,9 +665,11 @@ pub async fn delete_conversation(
 pub async fn approve_job(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     job_id: String,
     note: Option<String>,
 ) -> Result<Job, String> {
+    let _slot = state.try_reserve_job_slot(&job_id)?;
     let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
     emit_job_updated(&app, &job_id, "executing", None);
     match rt.approve_with_guard(&job_id, note, None, guard).await {
@@ -765,11 +811,18 @@ pub fn pause_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> R
 }
 
 #[tauri::command]
-pub fn resume_job(app: AppHandle, rt: State<'_, AppRuntime>, job_id: String) -> Result<(), String> {
+pub fn resume_job(
+    app: AppHandle,
+    rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
+    job_id: String,
+) -> Result<(), String> {
+    let slot = state.try_reserve_job_slot(&job_id)?;
     let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
     let rt_arc = Arc::clone(rt.inner());
     emit_job_updated(&app, &job_id, "executing", None);
     tauri::async_runtime::spawn(async move {
+        let _slot = slot;
         let (status, error) = match rt_arc.resume_with_guard(&job_id, guard).await {
             Ok(j) => (j.status.as_str().to_string(), None),
             Err(e) => {
@@ -885,6 +938,7 @@ pub async fn write_flow_export_file(file_path: String, content: String) -> Resul
 pub fn start_flow(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     flow_id: String,
     input_path: Option<String>,
     prompt: Option<String>,
@@ -893,7 +947,9 @@ pub fn start_flow(
     let job_id = rt
         .start_custom_flow(&flow_id, inp.as_deref(), prompt.as_deref(), None)
         .map_err(err_str)?;
-    spawn_job_run(app, Arc::clone(rt.inner()), job_id.clone());
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
+    spawn_job_run_with_guard_and_slot(app, Arc::clone(rt.inner()), job_id.clone(), guard, Some(slot));
     Ok(job_id)
 }
 
@@ -965,7 +1021,7 @@ async fn save_settings_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        secrets::set_secret(secret_key_for_provider(&input.provider), key).map_err(err_str)?;
+        secrets::set_secret(secret_key_for_provider(&input.provider)?, key).map_err(err_str)?;
     }
 
     let roles_to_apply = input.roles.clone();
@@ -1223,6 +1279,7 @@ pub fn update_skill_proposal(
 pub fn start_swarm(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     input: StartSwarmInput,
 ) -> Result<SwarmRun, String> {
     let target_conv_id = input
@@ -1231,9 +1288,12 @@ pub fn start_swarm(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let pre_guard = match target_conv_id.as_deref() {
-        Some(conv_id) => Some(rt.try_acquire_job_guard(conv_id).map_err(err_str)?),
-        None => None,
+    let (pre_slot, pre_guard) = match target_conv_id.as_deref() {
+        Some(conv_id) => (
+            Some(state.try_reserve_job_slot(conv_id)?),
+            Some(rt.try_acquire_job_guard(conv_id).map_err(err_str)?),
+        ),
+        None => (None, None),
     };
 
     let skill_hints = input.skill_hints.clone().unwrap_or_default();
@@ -1241,6 +1301,13 @@ pub fn start_swarm(
     let sink: Arc<dyn SwarmEventSink> = Arc::new(TauriSwarmEventSink { app: app.clone() });
     let (run, orchestrator) = rt.create_swarm_run(input, sink, None).map_err(err_str)?;
 
+    let slot = match pre_slot {
+        Some(s) if target_conv_id.as_deref() == Some(run.job_id.as_str()) => s,
+        other => {
+            drop(other);
+            state.try_reserve_job_slot(&run.job_id)?
+        }
+    };
     let job_guard = match pre_guard {
         Some(g) if target_conv_id.as_deref() == Some(run.job_id.as_str()) => g,
         other => {
@@ -1256,6 +1323,7 @@ pub fn start_swarm(
     let rt_bg = Arc::clone(rt.inner());
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _slot = slot;
         let _guard = job_guard;
         let final_status = match llm_gateway::scope_job_id(
             job_id.clone(),
@@ -1289,6 +1357,7 @@ pub fn start_swarm(
 pub fn rerun_swarm(
     app: AppHandle,
     rt: State<'_, AppRuntime>,
+    state: State<'_, SharedAppState>,
     input: RerunSwarmInput,
 ) -> Result<SwarmRun, String> {
     let skill_hints = input.skill_hints.clone().unwrap_or_default();
@@ -1298,6 +1367,7 @@ pub fn rerun_swarm(
         .create_rerun_swarm_run(input, sink, None)
         .map_err(err_str)?;
 
+    let slot = state.try_reserve_job_slot(&run.job_id)?;
     let job_guard = rt.try_acquire_job_guard(&run.job_id).map_err(err_str)?;
     let swarm_id = run.id.clone();
     let job_id = run.job_id.clone();
@@ -1306,6 +1376,7 @@ pub fn rerun_swarm(
     let rt_bg = Arc::clone(rt.inner());
     let app_bg = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _slot = slot;
         let _guard = job_guard;
         let final_status = match llm_gateway::scope_job_id(
             job_id.clone(),
@@ -1495,6 +1566,31 @@ pub fn edit_artifact_with_eaa(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn secret_key_for_provider_rejects_unknown_providers() {
+        assert_eq!(secret_key_for_provider("ollama").unwrap(), "ollama_api_key");
+        assert_eq!(
+            secret_key_for_provider("ollama_local").unwrap(),
+            "ollama_api_key"
+        );
+        assert_eq!(
+            secret_key_for_provider("ollama_cloud").unwrap(),
+            "ollama_api_key"
+        );
+        assert_eq!(secret_key_for_provider("openai").unwrap(), "openai_api_key");
+        assert_eq!(
+            secret_key_for_provider("anthropic").unwrap(),
+            "anthropic_api_key"
+        );
+        assert_eq!(secret_key_for_provider("gemini").unwrap(), "gemini_api_key");
+        assert_eq!(
+            secret_key_for_provider("local_bridge").unwrap(),
+            "local_bridge_api_key"
+        );
+        assert!(secret_key_for_provider("unknown-vendor").is_err());
+        assert!(secret_key_for_provider("").is_err());
+    }
 
     #[tokio::test]
     async fn settings_hitl_level_roundtrip_and_serde() {

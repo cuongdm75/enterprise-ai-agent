@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 
 export interface KbRestoreConfirmModalProps {
   open: boolean;
@@ -25,16 +26,11 @@ export default function KbRestoreConfirmModal({
     }
   }, [open, bundlePath]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, busy, onCancel]);
+  const modalRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(open && bundlePath),
+    onClose: onCancel,
+    canClose: !busy,
+  });
 
   if (!open || !bundlePath) return null;
 
@@ -50,7 +46,7 @@ export default function KbRestoreConfirmModal({
         if (!busy) onCancel();
       }}
     >
-      <div className="hitl-modal kb-restore-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={modalRef} className="hitl-modal kb-restore-modal" onClick={(e) => e.stopPropagation()}>
         <div className="hitl-modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <span className="hitl-shield-icon" aria-hidden="true">

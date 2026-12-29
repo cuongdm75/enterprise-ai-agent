@@ -1,0 +1,127 @@
+name: Live-LLM pass^k Evaluation (Opt-in)
+
+# Opt-in Tau-bench-style multi-trial consistency gate (`pass^k`, k = 3).
+# - Safe on forks & unconfigured repos: nightly runs check for a configured live API key secret
+#   and skip cleanly with a summary notice when no secret is present.
+# - Manual `workflow_dispatch` lets maintainers select suite, k (>= 3), and optional gateway route.
+# - Exports JSON report to `eval-reports/live-passk-report.json` and uploads as a CI artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite (default, bfcl, stable-toolbench, craft-office, craft-cad-pdf, adversarial, all)"
+        required: false
+        default: "default"
+      k:
+        description: "Number of independent trials per task (k >= 3)"
+        required: false
+        default: "3"
+      provider:
+        description: "Optional gateway route/provider override"
+        required: false
+        default: ""
+  schedule:
+    # Nightly at 03:00 UTC — automatically skipped when no live API key secret is configured.
+    - cron: "0 3 * * *"
+
+concurrency:
+  group: eval-live-passk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live-passk-eval:
+    name: Live-LLM pass^k (k=${{ github.event.inputs.k || '3' }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check live API key secret availability
+        id: gate
+        shell: bash
+        env:
+          EAA_LIVE_API_KEY: ${{ secrets.EAA_LIVE_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+        run: |
+          if [[ -n "$EAA_LIVE_API_KEY" || -n "$OPENAI_API_KEY" || -n "$ANTHROPIC_API_KEY" || -n "$GEMINI_API_KEY" || -n "$OLLAMA_API_KEY" ]]; then
+            echo "run_live=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_live=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Live-LLM pass^k Evaluation"
+              echo ""
+              echo "Skipped: no live API key secret configured (\`EAA_LIVE_API_KEY\`, \`OPENAI_API_KEY\`, \`ANTHROPIC_API_KEY\`, \`GEMINI_API_KEY\`, or \`OLLAMA_API_KEY\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout EAA repository
+        if: steps.gate.outputs.run_live == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        if: steps.gate.outputs.run_live == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts for EAA
+        if: steps.gate.outputs.run_live == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux D-Bus dependencies (keyring)
+        if: steps.gate.outputs.run_live == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Pre-build mock-craft-mcp binary
+        if: steps.gate.outputs.run_live == 'true'
+        run: cargo build -p mock-craft-mcp
+
+      - name: Run opt-in live pass^k evaluation (EAA_LIVE_EVAL=1)
+        if: steps.gate.outputs.run_live == 'true'
+        shell: bash
+        env:
+          EAA_LIVE_EVAL: "1"
+          EAA_LIVE_SUITE: ${{ github.event.inputs.suite || 'default' }}
+          EAA_LIVE_K: ${{ github.event.inputs.k || '3' }}
+          EAA_LIVE_PROVIDER: ${{ github.event.inputs.provider || '' }}
+          EAA_LIVE_REPORT_PATH: "${{ github.workspace }}/eval-reports/live-passk-report.json"
+          EAA_LIVE_API_KEY: ${{ secrets.EAA_LIVE_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+        run: |
+          mkdir -p "${{ github.workspace }}/eval-reports"
+          cargo test -p eval-suite --test live_passk_eval -- --nocapture
+
+      - name: Publish pass^k summary
+        if: steps.gate.outputs.run_live == 'true' && always()
+        shell: bash
+        run: |
+          REPORT="${{ github.workspace }}/eval-reports/live-passk-report.json"
+          if [[ -f "$REPORT" ]]; then
+            python3 - "$REPORT" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          print("## Live-LLM pass^k Report")
+          print()
+          print(f"- **Suite:** `{data.get('suite')}`")
+          print(f"- **Provider:** `{data.get('provider')}` (key env: `{data.get('api_key_env')}`)")
+          print(f"- **k:** `{data.get('k')}`")
+          print(f"- **Tasks passing all k trials:** `{data.get('tasks_passing_all_k')}/{data.get('total_tasks')}` (`{data.get('pass_hat_k_rate', 0.0):.2%}`)")
+          PY
+          fi
+
+      - name: Upload live pass^k JSON report artifact
+        if: steps.gate.outputs.run_live == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-live-passk-report-${{ github.run_id }}
+          path: eval-reports/live-passk-report.json
+          if-no-files-found: warn

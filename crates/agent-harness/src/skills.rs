@@ -16,7 +16,7 @@ const BACKUPS_DIR_NAME: &str = ".backups";
 const MIN_DEDUP_SECTION_CHARS: usize = 40;
 
 /// Maximum allowed trimmed Markdown body length (in Unicode scalar chars) for skill proposals.
-pub const MAX_SKILL_BODY_CHARS: usize = 3_800;
+pub const MAX_SKILL_BODY_CHARS: usize = 5_500;
 
 /// Category of a validation violation returned by [`SkillProposalGuard::validate_skill_proposal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2124,8 +2124,8 @@ pub fn format_skills_catalog(skills: &[SkillDocument]) -> String {
 /// Full Markdown instruction block for active skills passed to execution agents,
 /// bounded per-skill and in total to prevent system prompt context overflow.
 pub fn format_active_skills_prompt(skills: &[SkillDocument]) -> String {
-    const MAX_SINGLE_SKILL_BODY_CHARS: usize = 4_000;
-    const MAX_TOTAL_ACTIVE_SKILLS_CHARS: usize = 8_000;
+    const MAX_SINGLE_SKILL_BODY_CHARS: usize = 6_000;
+    const MAX_TOTAL_ACTIVE_SKILLS_CHARS: usize = 12_000;
 
     let enabled: Vec<&SkillDocument> = skills.iter().filter(|s| s.frontmatter.enabled).collect();
     if enabled.is_empty() {
@@ -2715,7 +2715,11 @@ mod tests {
             make_skill("big-three", big_body),
         ];
         let out = format_active_skills_prompt(&skills);
-        assert!(out.chars().count() <= 8_256, "len was {}", out.chars().count());
+        assert!(
+            out.chars().count() <= 12_256,
+            "len was {}",
+            out.chars().count()
+        );
         assert!(out.contains("## Skill: big-one"));
         assert!(out.contains("truncated") || out.contains("capped"));
 

@@ -1,6 +1,7 @@
 import { Fragment, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { confirmAction } from "../utils/dialog";
+import { reportNonFatalError } from "../utils/errorReport";
 import {
   api,
   LlmModelProfile,
@@ -163,7 +164,9 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
           ]);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        reportNonFatalError("SkillsPage.loadConfiguredModels", err);
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -546,6 +549,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
         >
           <input
             type="text"
+            aria-label="Tìm kiếm skill"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Tìm theo tên, mô tả, tag, tool..."
@@ -853,11 +857,12 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                     }}
                   >
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>
+                      <label htmlFor="skill-name-input">
                         Tên Skill (<code>name</code> — kebab-case) *
                       </label>
                       <div style={{ display: "flex", gap: 6 }}>
                         <input
+                          id="skill-name-input"
                           type="text"
                           value={draftFrontmatter.name}
                           onChange={(e) => updateFrontmatter({ name: e.target.value })}
@@ -885,10 +890,11 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                     </div>
 
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>
+                      <label htmlFor="skill-version-input">
                         Phiên bản (<code>version</code>)
                       </label>
                       <input
+                        id="skill-version-input"
                         type="text"
                         value={draftFrontmatter.version}
                         onChange={(e) => updateFrontmatter({ version: e.target.value })}
@@ -898,7 +904,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>
+                    <label htmlFor="skill-model-select">
                       Model ưu tiên (<code>model</code>)
                     </label>
                     {(() => {
@@ -929,6 +935,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                             }}
                           >
                             <select
+                              id="skill-model-select"
                               value={selectValue}
                               onChange={(e) => {
                                 const val = e.target.value;
@@ -964,6 +971,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
 
                             <input
                               type="text"
+                              aria-label="Tên model tùy chỉnh cho skill"
                               value={draftFrontmatter.model ?? ""}
                               onChange={(e) =>
                                 updateFrontmatter({
@@ -1050,10 +1058,11 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>
+                    <label htmlFor="skill-description-input">
                       Mô tả kích hoạt (<code>description</code>) *
                     </label>
                     <textarea
+                      id="skill-description-input"
                       rows={2}
                       value={draftFrontmatter.description}
                       onChange={(e) => updateFrontmatter({ description: e.target.value })}
@@ -1069,10 +1078,11 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                     }}
                   >
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>
+                      <label htmlFor="skill-tags-input">
                         Thẻ phân loại (<code>tags</code>, phân cách bởi dấu phẩy)
                       </label>
                       <input
+                        id="skill-tags-input"
                         type="text"
                         value={tagsInput}
                         onChange={(e) => handleTagsTextChange(e.target.value)}
@@ -1081,10 +1091,11 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                     </div>
 
                     <div className="form-field" style={{ marginBottom: 0 }}>
-                      <label>
+                      <label htmlFor="skill-arg-hint-input">
                         Gợi ý tham số (<code>argument-hint</code>)
                       </label>
                       <input
+                        id="skill-arg-hint-input"
                         type="text"
                         value={draftFrontmatter.argumentHint ?? ""}
                         onChange={(e) =>
@@ -1098,10 +1109,11 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>
+                    <label htmlFor="skill-allowed-tools-input">
                       Công cụ được phép (<code>allowed-tools</code>, phân cách bởi dấu phẩy)
                     </label>
                     <input
+                      id="skill-allowed-tools-input"
                       type="text"
                       value={allowedToolsInput}
                       onChange={(e) => handleAllowedToolsTextChange(e.target.value)}
@@ -1152,24 +1164,27 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                       border: "1px solid var(--border)",
                     }}
                   >
-                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                    <label htmlFor="skill-enabled-checkbox" style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
                       <input
+                        id="skill-enabled-checkbox"
                         type="checkbox"
                         checked={draftFrontmatter.enabled}
                         onChange={(e) => updateFrontmatter({ enabled: e.target.checked })}
                       />
                       Đang bật (<code>enabled</code>)
                     </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
+                    <label htmlFor="skill-user-invocable-checkbox" style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
                       <input
+                        id="skill-user-invocable-checkbox"
                         type="checkbox"
                         checked={draftFrontmatter.userInvocable}
                         onChange={(e) => updateFrontmatter({ userInvocable: e.target.checked })}
                       />
                       Người dùng gọi trực tiếp (<code>user-invocable</code>)
                     </label>
-                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
+                    <label htmlFor="skill-disable-model-checkbox" style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
                       <input
+                        id="skill-disable-model-checkbox"
                         type="checkbox"
                         checked={draftFrontmatter.disableModelInvocation}
                         onChange={(e) =>
@@ -1181,10 +1196,11 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
                   </div>
 
                   <div className="form-field" style={{ marginBottom: 0 }}>
-                    <label>
+                    <label htmlFor="skill-body-textarea">
                       Nội dung hướng dẫn Markdown (<code>SKILL.md</code> Body)
                     </label>
                     <textarea
+                      id="skill-body-textarea"
                       rows={13}
                       value={draftBody}
                       onChange={(e) => syncFromForm(draftFrontmatter, e.target.value)}
@@ -1238,6 +1254,7 @@ export default function SkillsPage({ onDirtyChange }: SkillsPageProps) {
 
                   <textarea
                     rows={22}
+                    aria-label="Nội dung SKILL.md thô"
                     value={draftRaw}
                     onChange={(e) => handleRawChange(e.target.value)}
                     spellCheck={false}

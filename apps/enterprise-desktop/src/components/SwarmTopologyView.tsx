@@ -22,6 +22,7 @@ import {
 } from "../utils/artifacts";
 import ArtifactPreviewPanel from "./ArtifactPreviewPanel";
 import ChatMarkdown, { stripMarkdown } from "./ChatMarkdown";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 import "./SwarmTopologyView.css";
 
 export interface SwarmTopologyViewProps {
@@ -305,6 +306,14 @@ export function SwarmTopologyView({
   const [selectedSkillHints, setSelectedSkillHints] = useState<string[]>([]);
   const [autoApplySkills, setAutoApplySkills] = useState<boolean>(false);
   const [launching, setLaunching] = useState(false);
+  const closeLauncher = useCallback(() => {
+    if (!launching) setLauncherOpen(false);
+  }, [launching]);
+  const launcherDialogRef = useDialogA11y<HTMLDivElement>({
+    open: launcherOpen,
+    onClose: closeLauncher,
+    canClose: !launching,
+  });
   const [rerunningId, setRerunningId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
 
@@ -2489,8 +2498,14 @@ export function SwarmTopologyView({
 
       {/* LAUNCHER MODAL */}
       {launcherOpen && (
-        <div className="swarm-modal-backdrop" onClick={() => !launching && setLauncherOpen(false)}>
-          <div className="swarm-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="swarm-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="swarm-launcher-title"
+          onClick={closeLauncher}
+        >
+          <div ref={launcherDialogRef} className="swarm-modal" onClick={(e) => e.stopPropagation()}>
             <div
               style={{
                 display: "flex",
@@ -2499,15 +2514,18 @@ export function SwarmTopologyView({
                 marginBottom: 14,
               }}
             >
-              <h2 style={{ margin: 0, fontSize: 18 }}>Khởi chạy Agent Swarm mới</h2>
-              <button disabled={launching} onClick={() => setLauncherOpen(false)}>
+              <h2 id="swarm-launcher-title" style={{ margin: 0, fontSize: 18 }}>
+                Khởi chạy Agent Swarm mới
+              </h2>
+              <button disabled={launching} onClick={closeLauncher}>
                 Đóng
               </button>
             </div>
 
             <div className="form-field">
-              <label>Yêu cầu công việc (Prompt)</label>
+              <label htmlFor="swarm-prompt-input">Yêu cầu công việc (Prompt)</label>
               <textarea
+                id="swarm-prompt-input"
                 rows={4}
                 placeholder="Mô tả mục tiêu tổng thể để Orchestrator tự động phân tích, chọn Claude Skills, chia các Worker chạy song song và Evaluator kiểm tra chéo..."
                 value={promptInput}
@@ -2533,9 +2551,10 @@ export function SwarmTopologyView({
             </div>
 
             <div className="form-field">
-              <label>Tệp đầu vào đính kèm (tùy chọn)</label>
+              <label htmlFor="swarm-input-path">Tệp đầu vào đính kèm (tùy chọn)</label>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
+                  id="swarm-input-path"
                   type="text"
                   placeholder="Chưa chọn tệp (PDF, Excel, Word, DXF, TXT...)"
                   value={inputPath}
@@ -2561,8 +2580,9 @@ export function SwarmTopologyView({
               }}
             >
               <div className="form-field" style={{ marginBottom: 0 }}>
-                <label>Số vòng làm lại tối đa (0–10 vòng)</label>
+                <label htmlFor="swarm-max-rework-rounds">Số vòng làm lại tối đa (0–10 vòng)</label>
                 <input
+                  id="swarm-max-rework-rounds"
                   type="number"
                   min={0}
                   max={10}
@@ -2582,6 +2602,7 @@ export function SwarmTopologyView({
                 }}
               >
                 <label
+                  htmlFor="swarm-auto-apply-skills"
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -2591,6 +2612,7 @@ export function SwarmTopologyView({
                   }}
                 >
                   <input
+                    id="swarm-auto-apply-skills"
                     type="checkbox"
                     checked={autoApplySkills}
                     onChange={(e) => setAutoApplySkills(e.target.checked)}
@@ -2601,13 +2623,15 @@ export function SwarmTopologyView({
             </div>
 
             <div className="form-field">
-              <label>Gợi ý Claude Skills ưu tiên (tùy chọn — {selectedSkillHints.length} đã chọn)</label>
+              <div id="swarm-skill-hints-label" style={{ fontWeight: 600, marginBottom: 6 }}>
+                Gợi ý Claude Skills ưu tiên (tùy chọn — {selectedSkillHints.length} đã chọn)
+              </div>
               {skills.length === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--muted)" }}>
                   Chưa có Skill nào được nạp. Orchestrator sẽ tự lập kế hoạch theo ngữ cảnh.
                 </div>
               ) : (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <div role="group" aria-labelledby="swarm-skill-hints-label" style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {skills.map((sk) => {
                     const picked = selectedSkillHints.includes(sk.frontmatter.name);
                     return (

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, HybridCitationHit } from "../api";
+import { reportNonFatalError } from "../utils/errorReport";
 
 export interface CitationChipItem {
   id: string;
@@ -124,7 +125,8 @@ export function parseCitationString(raw: string, index: number): CitationChipIte
         sourceUrl,
         domain,
       };
-    } catch {
+    } catch (err) {
+      reportNonFatalError("CitationChips.parseCitationJson", err);
       // fall through to text parsing
     }
   }

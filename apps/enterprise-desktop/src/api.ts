@@ -271,6 +271,17 @@ export interface AppsUpdateEvent {
   error?: string | null;
 }
 
+export interface AppIndexUpdatedEvent {
+  reason: string;
+  addedApps: string[];
+  updatedApps: string[];
+  removedApps: string[];
+  activatedOverrides: number;
+  invalidatedCacheEntries: number;
+  affectedDomains: string[];
+  timestamp: string;
+}
+
 export interface LlmModelProfile {
   id: string;
   label: string;
@@ -1034,6 +1045,9 @@ export interface LlmGatewayStatusDto {
   requestedRoute?: string | null;
   fallbackUsed?: boolean | null;
   fallbackReason?: string | null;
+  costPerTaskUsd?: number | null;
+  passK?: number | null;
+  passKTrials?: number | null;
 }
 
 // ---- Session 9: One-Click Self-Tuning Routing Proposals ----
@@ -1444,6 +1458,34 @@ export interface SaveResearchProviderInput {
   apiKey?: string | null;
 }
 
+export interface ResearchProviderDiagnosticDto {
+  providerId: string;
+  kind: string;
+  enabled: boolean;
+  activeInRouter: boolean;
+  hasApiKey: boolean;
+  endpointUrl: string | null;
+  priority: number;
+  coolingDown: boolean;
+  source: string;
+}
+
+export interface ResearchConnectivityDiagnosticDto {
+  routeOrder: string[];
+  providers: ResearchProviderDiagnosticDto[];
+  ollamaApiKeyPresent: boolean;
+  proxyConfigured: boolean;
+  proxyEnvVars: string[];
+  noProxyConfigured: boolean;
+  hiddenBrowserAttached: boolean;
+  probeStatus: string;
+  probeProvider: string | null;
+  probeLatencyMs: number | null;
+  probeResultCount: number | null;
+  probeError: string | null;
+  warnings: string[];
+}
+
 export interface SearchResultItemDto {
   url: string;
   canonicalUrl: string;
@@ -1697,8 +1739,6 @@ export const api = {
   getJobDetail: (jobId: string) => invoke<JobDetailDto>("get_job_detail", { jobId }),
   startFlow1: (inputPath: string) => invoke<string>("start_flow1", { inputPath }),
   checkMail: () => invoke<string[]>("check_mail"),
-  chatSend: (text: string, conversationId?: string, inputPath?: string) =>
-    invoke<string>("chat_send", { text, conversationId, inputPath }),
   listConversations: () => invoke<ConversationSummaryDto[]>("list_conversations"),
   renameConversation: (jobId: string, title: string) =>
     invoke<void>("rename_conversation", { jobId, title }),
@@ -1714,14 +1754,7 @@ export const api = {
   retryJob: (jobId: string) => invoke<void>("retry_job", { jobId }),
   assignTask: (taskId: string, assignee: string) =>
     invoke<void>("assign_task", { taskId, assignee }),
-  knowledgeIndex: (dir: string) => invoke<number>("knowledge_index", { dir }),
-  knowledgeSearch: (query: string) => invoke<KnowledgeHit[]>("knowledge_search", { query }),
-  knowledgeIndexTagged: (dir: string, tag: string) =>
-    invoke<number>("knowledge_index_tagged", { dir, tag }),
-  knowledgeSearchTagged: (query: string, tag?: string) =>
-    invoke<KnowledgeHit[]>("knowledge_search_tagged", { query, tag }),
   listFlows: () => invoke<FlowGraph[]>("list_flows"),
-  getFlow: (id: string) => invoke<FlowGraph | null>("get_flow", { id }),
   saveFlow: (graph: FlowGraph) => invoke<FlowDefinition>("save_flow", { graph }),
   deleteFlow: (id: string) => invoke<void>("delete_flow", { id }),
   exportFlow: (id: string, format: "json" | "yaml") =>
@@ -2040,21 +2073,14 @@ export const api = {
       saveToWorkspace: saveToWorkspace ?? null,
       workspaceId: workspaceId ?? null,
     }),
-  researchDeepResearch: (input: DeepResearchInput) =>
-    invoke<DeepResearchReportDto>("research_deep_research", {
-      topic: input.topic,
-      depth: input.depth ?? null,
-      maxSources: input.maxSources ?? null,
-      saveToWorkspace: input.saveToWorkspace ?? null,
-      workspaceId: input.workspaceId ?? null,
-      ttlHours: input.ttlHours ?? null,
-      exportFormat: input.exportFormat ?? null,
-      allowPdfHandoff: input.allowPdfHandoff ?? null,
-    }),
   researchListProviders: () =>
     invoke<ResearchProviderDto[]>("research_list_providers"),
   researchSaveProvider: (input: SaveResearchProviderInput) =>
     invoke<ResearchProviderDto>("research_save_provider", { input }),
+  researchDiagnoseConnectivity: (runProbe?: boolean) =>
+    invoke<ResearchConnectivityDiagnosticDto>("research_diagnose_connectivity", {
+      runProbe: runProbe ?? false,
+    }),
 
   // ---- Phase 5: Web Account Provider (No API Key) Commands ----
   openWebLoginWindow: (provider: WebProviderId) =>

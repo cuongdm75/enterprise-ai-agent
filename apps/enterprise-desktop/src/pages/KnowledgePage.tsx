@@ -718,10 +718,12 @@ export default function KnowledgePage() {
             ↻ Làm mới
           </button>
           <label
+            htmlFor="kb-compacted-backup-toggle"
             className="kb-compact-toggle"
             title="Chạy VACUUM INTO (gọn dung lượng) thay vì Live Online Backup"
           >
             <input
+              id="kb-compacted-backup-toggle"
               type="checkbox"
               checked={compactedBackup}
               onChange={(e) => setCompactedBackup(e.target.checked)}

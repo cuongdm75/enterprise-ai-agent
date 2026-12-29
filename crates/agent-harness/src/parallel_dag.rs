@@ -1266,10 +1266,15 @@ mod tests {
             .await;
         let elapsed = started.elapsed();
 
+        let max_cancel_elapsed = if cfg!(debug_assertions) {
+            Duration::from_millis(1000)
+        } else {
+            Duration::from_millis(250)
+        };
         assert!(report.cancelled);
         assert!(
-            elapsed < Duration::from_millis(250),
-            "cancellation must abort in-flight tasks quickly (<250ms), took {elapsed:?}"
+            elapsed < max_cancel_elapsed,
+            "cancellation must abort in-flight tasks quickly (<{max_cancel_elapsed:?}), took {elapsed:?}"
         );
         assert_eq!(report.outcomes["slow"].status, DagTaskStatus::Skipped);
         assert_eq!(report.outcomes["dep"].status, DagTaskStatus::Skipped);

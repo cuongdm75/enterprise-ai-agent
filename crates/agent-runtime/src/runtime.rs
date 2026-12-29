@@ -4016,7 +4016,15 @@ impl AgentRuntime {
     }
 
     pub async fn resume_from_checkpoint(&self, job_id: &str) -> Result<Job> {
-        let _guard = self.try_acquire_job_guard(job_id)?;
+        let guard = self.try_acquire_job_guard(job_id)?;
+        self.resume_from_checkpoint_with_guard(job_id, guard).await
+    }
+
+    pub async fn resume_from_checkpoint_with_guard(
+        &self,
+        job_id: &str,
+        _guard: JobRunGuard,
+    ) -> Result<Job> {
         self.ensure_idle_reaper_started();
         let cfg = self.config_snapshot();
         let job = self.storage.get_job(job_id)?;
@@ -7770,7 +7778,10 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let bin = workspace_root.join("target").join("debug").join(bin_name);
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let bin = target_dir.join("debug").join(bin_name);
         if !bin.exists() {
             let st = std::process::Command::new("cargo")
                 .args(["build", "-p", "mock-craft-mcp"])
@@ -7828,7 +7839,10 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let bin = workspace_root.join("target").join("debug").join(bin_name);
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        let bin = target_dir.join("debug").join(bin_name);
         if !bin.exists() {
             let st = std::process::Command::new("cargo")
                 .args(["build", "-p", "mock-craft-mcp"])

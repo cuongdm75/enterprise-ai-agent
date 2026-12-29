@@ -281,16 +281,32 @@
     return true;
   }
 
-  function enqueueInvokeChunk(requestId, delta, isDone, error) {
+  function enqueueInvokeChunk(requestId, delta, isDone, error, replace) {
     const payload = {
       requestId: String(requestId),
       delta: delta || "",
       isDone: Boolean(isDone),
       error: error ? String(error) : null,
     };
+    if (replace) {
+      payload.replace = true;
+    }
     state.ipcChain = state.ipcChain
       .then(() => tauriInvoke(CMD_WEB_STREAM_CHUNK, payload))
       .catch(() => {});
+  }
+
+  function emitReplace(requestId, fullText) {
+    if (!requestId || typeof fullText !== "string") return;
+    const reqId = String(requestId);
+    if (state.activeRequestId !== reqId) return;
+    if (state.flushTimer) {
+      clearTimeout(state.flushTimer);
+      state.flushTimer = null;
+    }
+    state.pendingDelta = "";
+    state.hasEmittedFirstDelta = true;
+    enqueueInvokeChunk(reqId, fullText, false, null, true);
   }
 
   function flushChunkBuffer(requestId, isDone, error) {
@@ -510,6 +526,44 @@
       }
       return urlStr.includes(p);
     });
+  }
+
+  function computeCumulativeUpdate(fullText, streamCtx) {
+    if (typeof fullText !== "string" || !fullText) {
+      return { kind: "none", text: "" };
+    }
+    const prev = (streamCtx && streamCtx.lastCumulativeText) || "";
+    if (fullText === prev) return { kind: "none", text: "" };
+    if (!prev) {
+      if (streamCtx) streamCtx.lastCumulativeText = fullText;
+      return { kind: "delta", text: fullText };
+    }
+    if (fullText.length < prev.length && prev.startsWith(fullText)) {
+      return { kind: "none", text: "" };
+    }
+    if (fullText.startsWith(prev)) {
+      const delta = fullText.slice(prev.length);
+      if (streamCtx) streamCtx.lastCumulativeText = fullText;
+      return { kind: "delta", text: delta };
+    }
+    // Prefix mutated mid-stream (e.g. Gemini auto-linked/unlinked a partial URL):
+    // emit an authoritative full-snapshot replacement so downstream parsers never
+    // concatenate corrupted duplicate suffixes onto the previously emitted prefix.
+    if (streamCtx) streamCtx.lastCumulativeText = fullText;
+    return { kind: "replace", text: fullText };
+  }
+
+  function emitCumulativeUpdate(requestId, fullText, streamCtx) {
+    const upd = computeCumulativeUpdate(fullText, streamCtx);
+    if (upd.kind === "delta" && upd.text) {
+      emitChunk(requestId, upd.text, false, null);
+      return true;
+    }
+    if (upd.kind === "replace" && upd.text) {
+      emitReplace(requestId, upd.text);
+      return true;
+    }
+    return false;
   }
 
   function computeCumulativeDelta(fullText, streamCtx) {
@@ -1166,10 +1220,7 @@
       if (decoded.text !== null && decoded.text.length > 0) {
         clearDomFallback();
         if (streamCtx) streamCtx.hasExtractedText = true;
-        const delta = computeCumulativeDelta(decoded.text, streamCtx);
-        if (delta) {
-          emitChunk(requestId, delta, false, null);
-        }
+        emitCumulativeUpdate(requestId, decoded.text, streamCtx);
       }
       if (decoded.done || (decoded.trailingDone && streamCtx && streamCtx.hasExtractedText)) {
         emitChunk(requestId, "", true, null);
@@ -1333,10 +1384,7 @@
           clearDomFallback();
           if (streamCtx) streamCtx.hasExtractedText = true;
         }
-        const delta = computeCumulativeDelta(env.text, streamCtx);
-        if (delta) {
-          emitChunk(requestId, delta, false, null);
-        }
+        emitCumulativeUpdate(requestId, env.text, streamCtx);
       }
       if (env.error) {
         if (env.error.startsWith("AUTH_REQUIRED")) {
@@ -2837,10 +2885,8 @@
         clearStreamStartWatchdog();
       }
 
-      const delta = computeCumulativeDelta(found.text, domCtx);
-      if (delta) {
+      if (emitCumulativeUpdate(reqId, found.text, domCtx)) {
         lastChangeAt = Date.now();
-        emitChunk(reqId, delta, false, null);
         if (state.domFallbackIdleTimer) clearTimeout(state.domFallbackIdleTimer);
         state.domFallbackIdleTimer = setTimeout(() => {
           if (state.domFallbackActiveRequestId !== reqId || state.activeRequestId !== reqId) return;

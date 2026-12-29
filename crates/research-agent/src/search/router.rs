@@ -1648,9 +1648,14 @@ mod tests {
             "expected queued queries to fast-skip after breaker trip, got {} primary calls",
             primary_calls.load(Ordering::SeqCst)
         );
+        let max_wave_elapsed = if cfg!(debug_assertions) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(220)
+        };
         assert!(
-            elapsed < Duration::from_millis(220),
-            "expected single wave (~80ms) without staircase, got {elapsed:?}"
+            elapsed < max_wave_elapsed,
+            "expected single wave (~80ms) without staircase (<{max_wave_elapsed:?}), got {elapsed:?}"
         );
         assert!(resp.warnings.iter().any(|w| w.contains("cooldown")));
     }

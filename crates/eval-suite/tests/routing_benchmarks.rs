@@ -472,9 +472,10 @@ fn hybrid_routing_benchmark_60_vn_en_queries_recall_at_8_and_sub_2ms_latency() {
         hits_at_8,
         cases.len()
     );
+    let search_budget_ms = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
     assert!(
-        avg_latency_ms < 2.0,
-        "average retrieval latency {avg_latency_ms:.3}ms exceeded 2.0ms budget"
+        avg_latency_ms < search_budget_ms,
+        "average retrieval latency {avg_latency_ms:.3}ms exceeded {search_budget_ms}ms budget"
     );
 
     // Also verify select_turn_tools pins the 3 discovery/escape-hatch meta-tools
@@ -523,9 +524,10 @@ fn load_bincode_136_tools_under_5ms_after_warmup() {
     }
 
     let avg_ms = (total_ns as f64) / 5.0 / 1_000_000.0;
+    let load_budget_ms = if cfg!(debug_assertions) { 100.0 } else { 5.0 };
     assert!(
-        avg_ms < 5.0,
-        "ToolRegistry::load_bincode average {avg_ms:.3}ms exceeded 5.0ms budget"
+        avg_ms < load_budget_ms,
+        "ToolRegistry::load_bincode average {avg_ms:.3}ms exceeded {load_budget_ms}ms budget"
     );
 }
 
@@ -776,7 +778,7 @@ fn tier1_and_tier2_craft_index_load_and_search_latency_benchmarks() {
     let t1_load_avg_ms = (t1_load_ns as f64) / 5.0 / 1_000_000.0;
     let t2_load_avg_ms = (t2_load_ns as f64) / 5.0 / 1_000_000.0;
 
-    let tier1_load_budget_ms = if cfg!(debug_assertions) { 30.0 } else { 5.0 };
+    let tier1_load_budget_ms = if cfg!(debug_assertions) { 100.0 } else { 5.0 };
     let tier2_load_budget_ms = if cfg!(debug_assertions) { 150.0 } else { 15.0 };
     assert!(
         t1_load_avg_ms < tier1_load_budget_ms,

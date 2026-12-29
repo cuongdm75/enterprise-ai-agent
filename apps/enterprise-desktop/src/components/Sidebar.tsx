@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AppStatusDto } from "../api";
+import { reportNonFatalError } from "../utils/errorReport";
 import {
   BrandLogo,
   CraftAppIcon,
@@ -106,8 +107,8 @@ export default function Sidebar({
   useEffect(() => {
     try {
       localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(collapsed));
-    } catch {
-      // ignore storage errors
+    } catch (err) {
+      reportNonFatalError("Sidebar.persistCollapsedState", err);
     }
   }, [collapsed]);
 

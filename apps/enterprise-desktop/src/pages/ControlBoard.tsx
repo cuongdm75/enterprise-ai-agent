@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -18,9 +18,12 @@ import {
   fallbackArtifactsFromSnapshots,
   openArtifactExternal,
 } from "../utils/artifacts";
+import { useDialogA11y } from "../hooks/useDialogA11y";
+import { reportNonFatalError } from "../utils/errorReport";
 import ArtifactPreviewPanel from "../components/ArtifactPreviewPanel";
 import CitationChips, { hybridHitToCitationChip } from "../components/CitationChips";
-import SwarmTopologyView from "../components/SwarmTopologyView";
+
+const SwarmTopologyView = lazy(() => import("../components/SwarmTopologyView"));
 
 export interface ControlBoardProps {
   initialViewMode?: "kanban" | "swarm";
@@ -129,6 +132,17 @@ export default function ControlBoard({
   const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
+  const closeDrawer = useCallback(() => setSelectedId(null), []);
+  const closeLightbox = useCallback(() => setLightboxUrl(null), []);
+  const drawerRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(detail) && !lightboxUrl && !previewArtifactPath,
+    onClose: closeDrawer,
+  });
+  const lightboxRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(lightboxUrl),
+    onClose: closeLightbox,
+  });
+
   useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
@@ -164,7 +178,10 @@ export default function ControlBoard({
       const [list, fl, runs] = await Promise.all([
         api.listJobs(),
         api.listFlows(),
-        api.listSwarmRuns().catch(() => [] as SwarmRun[]),
+        api.listSwarmRuns().catch((err) => {
+          reportNonFatalError("ControlBoard.listSwarmRuns", err);
+          return [] as SwarmRun[];
+        }),
       ]);
       if (!mountedRef.current) return;
       setCards(list);
@@ -597,11 +614,13 @@ export default function ControlBoard({
       )}
 
       {viewMode === "swarm" ? (
-        <SwarmTopologyView
-          initialSwarmId={focusedSwarmId}
-          onOpenSkillManager={onOpenSkills}
-          onEditArtifactInChat={onEditArtifactInChat}
-        />
+        <Suspense fallback={<div role="status" style={{ padding: 24 }}>Đang tải Sơ đồ Swarm...</div>}>
+          <SwarmTopologyView
+            initialSwarmId={focusedSwarmId}
+            onOpenSkillManager={onOpenSkills}
+            onEditArtifactInChat={onEditArtifactInChat}
+          />
+        </Suspense>
       ) : (
         <>
           <div className="token-summary-bar" aria-label="Thống kê Token toàn bảng Kanban">
@@ -765,11 +784,17 @@ export default function ControlBoard({
       )}
 
       {detail && (
-        <div className="drawer-backdrop" onClick={() => setSelectedId(null)}>
-          <div className="drawer" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="drawer-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="control-board-drawer-title"
+          onClick={closeDrawer}
+        >
+          <div ref={drawerRef} className="drawer" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
               <div>
-                <h2 style={{ margin: "0 0 4px" }}>{formatJobTitle(detail.job.title)}</h2>
+                <h2 id="control-board-drawer-title" style={{ margin: "0 0 4px" }}>{formatJobTitle(detail.job.title)}</h2>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <span className="badge primary">{statusLabel(detail.job.status)}</span>
                   {detail.job.source === "swarm" ? (
@@ -966,8 +991,8 @@ export default function ControlBoard({
                   let formattedArgs = ap.args_json;
                   try {
                     formattedArgs = JSON.stringify(JSON.parse(ap.args_json), null, 2);
-                  } catch {
-                    // keep raw
+                  } catch (err) {
+                    reportNonFatalError("ControlBoard.formatApprovalArgs", err);
                   }
                   return (
                     <div
@@ -1176,15 +1201,22 @@ export default function ControlBoard({
       )}
 
       {lightboxUrl && (
-        <div className="palette-backdrop" onClick={() => setLightboxUrl(null)}>
+        <div
+          className="palette-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="control-board-lightbox-title"
+          onClick={closeLightbox}
+        >
           <div
+            ref={lightboxRef}
             className="palette-box"
             style={{ width: "min(860px, 95vw)" }}
             onClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-              <strong>Xem Preview Tài liệu (Visual Verifier)</strong>
-              <button onClick={() => setLightboxUrl(null)}>Đóng</button>
+              <strong id="control-board-lightbox-title">Xem Preview Tài liệu (Visual Verifier)</strong>
+              <button onClick={closeLightbox}>Đóng</button>
             </div>
             <img src={lightboxUrl} alt="Document preview" style={{ width: "100%", borderRadius: 8 }} />
           </div>

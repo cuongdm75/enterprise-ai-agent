@@ -1,7 +1,117 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, AppStatusDto, CompleteSetupInput, RoleId, RolePack } from "../api";
+import {
+  api,
+  AppStatusDto,
+  CompleteSetupInput,
+  ProviderMode,
+  RoleId,
+  RolePack,
+} from "../api";
 import LocalReadinessCard from "../components/LocalReadinessCard";
+
+type WizardProviderOption =
+  | "ollama_cloud"
+  | "ollama_local"
+  | "chatgpt_web"
+  | "claude_web"
+  | "gemini_web"
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "scripted";
+
+interface WizardProviderMeta {
+  value: WizardProviderOption;
+  label: string;
+  baseUrl: string;
+  model: string;
+  isWebLlm?: boolean;
+  needsApiKey?: boolean;
+  keyLabel?: string;
+  keyPlaceholder?: string;
+}
+
+const WIZARD_PROVIDERS: WizardProviderMeta[] = [
+  {
+    value: "ollama_cloud",
+    label: "Ollama Cloud (Khuyên dùng — mặc định)",
+    baseUrl: "https://ollama.com",
+    model: "gpt-oss:120b",
+    needsApiKey: true,
+    keyLabel: "API Key (lưu an toàn vào OS Keychain)",
+    keyPlaceholder: "Nhập OLLAMA_API_KEY (hoặc để trống nếu đã đặt biến môi trường)",
+  },
+  {
+    value: "ollama_local",
+    label: "Local Ollama (Chạy cục bộ)",
+    baseUrl: "http://localhost:11434",
+    model: "llama3.2",
+    needsApiKey: false,
+    keyLabel: "API Key (tùy chọn)",
+    keyPlaceholder: "Không bắt buộc khi chạy Ollama cục bộ",
+  },
+  {
+    value: "chatgpt_web",
+    label: "Web LLM — ChatGPT Web ($0, không cần API Key)",
+    baseUrl: "",
+    model: "web/chatgpt-default",
+    isWebLlm: true,
+  },
+  {
+    value: "claude_web",
+    label: "Web LLM — Claude Web ($0, không cần API Key)",
+    baseUrl: "",
+    model: "web/claude-default",
+    isWebLlm: true,
+  },
+  {
+    value: "gemini_web",
+    label: "Web LLM — Gemini Web ($0, không cần API Key)",
+    baseUrl: "",
+    model: "web/gemini-default",
+    isWebLlm: true,
+  },
+  {
+    value: "openai",
+    label: "OpenAI / Compatible API",
+    baseUrl: "https://api.openai.com",
+    model: "gpt-4o-mini",
+    needsApiKey: true,
+    keyLabel: "OpenAI API Key (lưu an toàn vào OS Keychain)",
+    keyPlaceholder: "Nhập OPENAI_API_KEY...",
+  },
+  {
+    value: "anthropic",
+    label: "Anthropic (Claude API)",
+    baseUrl: "https://api.anthropic.com",
+    model: "claude-sonnet-4-20250514",
+    needsApiKey: true,
+    keyLabel: "Anthropic API Key (lưu an toàn vào OS Keychain)",
+    keyPlaceholder: "Nhập ANTHROPIC_API_KEY...",
+  },
+  {
+    value: "gemini",
+    label: "Google Gemini API",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    model: "gemini-2.5-flash",
+    needsApiKey: true,
+    keyLabel: "Gemini API Key (lưu an toàn vào OS Keychain)",
+    keyPlaceholder: "Nhập GEMINI_API_KEY...",
+  },
+  {
+    value: "scripted",
+    label: "Scripted (Chạy thử Offline không cần API Key)",
+    baseUrl: "http://localhost:11434",
+    model: "scripted-m1",
+    isWebLlm: false,
+    needsApiKey: false,
+  },
+];
+
+function getWizardProviderMeta(value: WizardProviderOption): WizardProviderMeta {
+  return WIZARD_PROVIDERS.find((p) => p.value === value) ?? WIZARD_PROVIDERS[0];
+}
 
 const HEAVY_APPS = new Set(["cad", "solid", "photo", "vector", "fig", "film", "effect"]);
 const APP_LABELS: Record<string, string> = {
@@ -33,9 +143,7 @@ export default function SetupWizard({ onComplete }: Props) {
   const [apps, setApps] = useState<AppStatusDto[]>([]);
   const [installingApps, setInstallingApps] = useState(false);
 
-  const [provider, setProvider] = useState<"ollama_cloud" | "ollama_local" | "scripted">(
-    "ollama_cloud",
-  );
+  const [provider, setProvider] = useState<WizardProviderOption>("ollama_cloud");
   const [baseUrl, setBaseUrl] = useState("https://ollama.com");
   const [model, setModel] = useState("gpt-oss:120b");
   const [apiKey, setApiKey] = useState("");
@@ -112,18 +220,15 @@ export default function SetupWizard({ onComplete }: Props) {
     }
   };
 
-  const handleProviderChange = (p: "ollama_cloud" | "ollama_local" | "scripted") => {
+  const handleProviderChange = (p: WizardProviderOption) => {
+    const meta = getWizardProviderMeta(p);
     setProvider(p);
     setPingResult(null);
-    if (p === "ollama_cloud") {
-      setBaseUrl("https://ollama.com");
-      setModel("gpt-oss:120b");
-    } else if (p === "ollama_local") {
-      setBaseUrl("http://localhost:11434");
-      setModel("llama3.2");
-    } else {
-      setBaseUrl("http://localhost:11434");
-      setModel("scripted-m1");
+    setError(null);
+    setBaseUrl(meta.baseUrl);
+    setModel(meta.model);
+    if (meta.isWebLlm || p === "scripted") {
+      setApiKey("");
     }
   };
 
@@ -131,13 +236,17 @@ export default function SetupWizard({ onComplete }: Props) {
     setPinging(true);
     setPingResult(null);
     setError(null);
+    const meta = getWizardProviderMeta(provider);
     try {
       await api.saveSettings({
-        provider,
+        provider: provider as ProviderMode,
         baseUrl,
         model,
         pollSecs: 60,
-        apiKey: apiKey.trim() ? apiKey.trim() : undefined,
+        apiKey:
+          !meta.isWebLlm && provider !== "scripted" && apiKey.trim()
+            ? apiKey.trim()
+            : undefined,
       });
       const res = await api.llmPing();
       setPingResult(`Kết nối thành công (${res.model}): ${res.reply}`);
@@ -158,13 +267,17 @@ export default function SetupWizard({ onComplete }: Props) {
   const handleFinish = async () => {
     setSubmitting(true);
     setError(null);
+    const meta = getWizardProviderMeta(provider);
     try {
       const input: CompleteSetupInput = {
         roles: selectedRoles,
-        provider,
+        provider: provider as ProviderMode,
         baseUrl,
         model,
-        apiKey: apiKey.trim() ? apiKey.trim() : undefined,
+        apiKey:
+          !meta.isWebLlm && provider !== "scripted" && apiKey.trim()
+            ? apiKey.trim()
+            : undefined,
         knowledgeDir: knowledgeDir.trim() ? knowledgeDir.trim() : undefined,
       };
       await api.completeSetup(input);
@@ -311,57 +424,76 @@ export default function SetupWizard({ onComplete }: Props) {
           </div>
         )}
 
-        {step === 3 && (
+        {step === 3 && (() => {
+          const activeMeta = getWizardProviderMeta(provider);
+          return (
           <div>
             <h3>Chọn nhà cung cấp AI (LLM)</h3>
             <div style={{ marginBottom: 14 }}>
               <LocalReadinessCard compact />
             </div>
             <div className="form-field">
-              <label>Chế độ</label>
+              <label htmlFor="wizard-provider-select">Chế độ</label>
               <select
+                id="wizard-provider-select"
                 value={provider}
                 onChange={(e) =>
-                  handleProviderChange(
-                    e.target.value as "ollama_cloud" | "ollama_local" | "scripted",
-                  )
+                  handleProviderChange(e.target.value as WizardProviderOption)
                 }
               >
-                <option value="ollama_cloud">Ollama Cloud (Khuyên dùng — mặc định)</option>
-                <option value="ollama_local">Local Ollama (Chạy cục bộ)</option>
-                <option value="scripted">Scripted (Chạy thử Offline không cần API Key)</option>
+                {WIZARD_PROVIDERS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
 
-            <>
+            {activeMeta.isWebLlm ? (
+              <div className="warn-box" style={{ fontSize: 13, marginBottom: 12 }}>
+                <strong>Web LLM ($0)</strong> không yêu cầu API Key hay cài Ollama. Sau khi hoàn tất
+                thiết lập, bạn có thể đăng nhập tài khoản web tại mục{" "}
+                <em>Cài đặt → Tài khoản Web</em> để sử dụng <code>{activeMeta.model}</code>.
+              </div>
+            ) : (
+              <>
                 <div className="form-field">
-                  <label>Endpoint URL</label>
+                  <label htmlFor="wizard-endpoint-input">Endpoint URL</label>
                   <input
+                    id="wizard-endpoint-input"
                     type="text"
                     value={baseUrl}
                     onChange={(e) => setBaseUrl(e.target.value)}
                   />
                 </div>
                 <div className="form-field">
-                  <label>Model</label>
+                  <label htmlFor="wizard-model-input">Model</label>
                   <input
+                    id="wizard-model-input"
                     type="text"
                     value={model}
                     onChange={(e) => setModel(e.target.value)}
                   />
                 </div>
-                <div className="form-field">
-                  <label>
-                    API Key {provider === "ollama_cloud" ? "(lưu an toàn vào OS Keychain)" : "(tùy chọn)"}
-                  </label>
-                  <input
-                    type="password"
-                    placeholder="Nhập OLLAMA_API_KEY (hoặc để trống nếu đã đặt biến môi trường)"
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                  />
-                </div>
-            </>
+                {provider !== "scripted" && (
+                  <div className="form-field">
+                    <label htmlFor="wizard-apikey-input">
+                      {activeMeta.keyLabel ?? "API Key (tùy chọn)"}
+                    </label>
+                    <input
+                      id="wizard-apikey-input"
+                      type="password"
+                      placeholder={
+                        activeMeta.keyPlaceholder ??
+                        "Nhập API Key (lưu an toàn trong OS Keychain)"
+                      }
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                    />
+                  </div>
+                )}
+              </>
+            )}
 
             <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10 }}>
               <button onClick={handlePing} disabled={pinging}>
@@ -377,7 +509,8 @@ export default function SetupWizard({ onComplete }: Props) {
               </button>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {step === 4 && (
           <div>

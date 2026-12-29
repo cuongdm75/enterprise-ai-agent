@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
+  AppIndexUpdatedEvent,
   AppsUpdateEvent,
   AppStatusDto,
   ArtifactDto,
@@ -12,12 +13,16 @@ import {
 } from "./api";
 import EaaUpdateNotice from "./components/EaaUpdateNotice";
 import Sidebar, { MainTabKey } from "./components/Sidebar";
-import ControlBoard from "./pages/ControlBoard";
 import CopilotChat from "./pages/CopilotChat";
-import SettingsHub, { SettingsTabKey } from "./pages/SettingsHub";
-import { ProviderSettingsSubTab } from "./pages/Settings";
-import SetupWizard from "./pages/SetupWizard";
+import type { SettingsTabKey } from "./pages/SettingsHub";
+import type { ProviderSettingsSubTab } from "./pages/Settings";
+import { useDialogA11y } from "./hooks/useDialogA11y";
 import { confirmAction } from "./utils/dialog";
+import { reportNonFatalError } from "./utils/errorReport";
+
+const ControlBoard = lazy(() => import("./pages/ControlBoard"));
+const SettingsHub = lazy(() => import("./pages/SettingsHub"));
+const SetupWizard = lazy(() => import("./pages/SetupWizard"));
 
 const ACTIVE_CONV_STORAGE_KEY = "eaa_active_conversation_id";
 const LAST_SEEN_VERSION_STORAGE_KEY = "eaa_last_seen_version";
@@ -45,7 +50,8 @@ export default function App() {
   const [chatJobId, setChatJobId] = useState<string | null>(() => {
     try {
       return localStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
-    } catch {
+    } catch (err) {
+      reportNonFatalError("App.readActiveConversation", err);
       return null;
     }
   });
@@ -143,8 +149,8 @@ export default function App() {
           pushToast("ok", `Đã cập nhật EAA lên phiên bản v${normalized}!`, 7000);
         }
         localStorage.setItem(LAST_SEEN_VERSION_STORAGE_KEY, normalized);
-      } catch {
-        // ignore storage errors
+      } catch (err) {
+        reportNonFatalError("App.checkUpgradedVersionToast", err);
       }
     },
     [pushToast],
@@ -154,8 +160,8 @@ export default function App() {
     try {
       const list = await api.listApps();
       setApps(list);
-    } catch {
-      // ignore non-fatal app list refresh error
+    } catch (err) {
+      reportNonFatalError("App.refreshApps", err);
     }
   }, []);
 
@@ -171,8 +177,8 @@ export default function App() {
             setVisionStatus(vs);
             setVisionBannerDismissed(false);
           })
-          .catch(() => {
-            // ignore non-fatal capability probe errors
+          .catch((err) => {
+            reportNonFatalError("App.checkVisionStatus", err);
           });
       }
     } catch (e) {
@@ -191,8 +197,8 @@ export default function App() {
       } else {
         localStorage.removeItem(ACTIVE_CONV_STORAGE_KEY);
       }
-    } catch {
-      // ignore storage errors
+    } catch (err) {
+      reportNonFatalError("App.persistActiveConversation", err);
     }
   }, [chatJobId]);
 
@@ -359,11 +365,28 @@ export default function App() {
         });
       }
     });
+    const unlistenIndexPromise = listen<AppIndexUpdatedEvent>(
+      "app-index-updated",
+      () => {
+        if (!active) return;
+        void refreshApps();
+      },
+    );
     return () => {
       active = false;
       void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenIndexPromise.then((unlisten) => unlisten());
     };
   }, [refreshApps]);
+
+  const closePalette = useCallback(() => {
+    if (!paletteBusy) setPaletteOpen(false);
+  }, [paletteBusy]);
+  const paletteDialogRef = useDialogA11y<HTMLDivElement>({
+    open: paletteOpen,
+    onClose: closePalette,
+    canClose: !paletteBusy,
+  });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -371,8 +394,6 @@ export default function App() {
         e.preventDefault();
         setPaletteError(null);
         setPaletteOpen((v) => !v);
-      } else if (e.key === "Escape") {
-        setPaletteOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -467,7 +488,11 @@ export default function App() {
   }
 
   if (!setupState.completed) {
-    return <SetupWizard onComplete={loadSetup} />;
+    return (
+      <Suspense fallback={<div role="status" style={{ padding: 24 }}>Đang tải trình thiết lập...</div>}>
+        <SetupWizard onComplete={loadSetup} />
+      </Suspense>
+    );
   }
 
   const appVersion =
@@ -596,17 +621,19 @@ export default function App() {
           </div>
         )}
         {tab === "board" && (
-          <ControlBoard
-            initialViewMode={boardInitialView}
-            initialSwarmId={selectedSwarmId}
-            onViewModeChange={(mode) => setBoardInitialView(mode)}
-            onOpenSkills={() => void switchTab("settings", "skills")}
-            onOpenChatJob={(jobId) => {
-              setChatJobId(jobId);
-              void switchTab("chat");
-            }}
-            onEditArtifactInChat={handleEditArtifactInChat}
-          />
+          <Suspense fallback={<div role="status" style={{ padding: 24 }}>Đang tải Control Board...</div>}>
+            <ControlBoard
+              initialViewMode={boardInitialView}
+              initialSwarmId={selectedSwarmId}
+              onViewModeChange={(mode) => setBoardInitialView(mode)}
+              onOpenSkills={() => void switchTab("settings", "skills")}
+              onOpenChatJob={(jobId) => {
+                setChatJobId(jobId);
+                void switchTab("chat");
+              }}
+              onEditArtifactInChat={handleEditArtifactInChat}
+            />
+          </Suspense>
         )}
         <div
           style={{
@@ -639,17 +666,19 @@ export default function App() {
           />
         </div>
         {tab === "settings" && (
-          <SettingsHub
-            activeTab={settingsTab}
-            onTabChange={(next) => setSettingsTab(next)}
-            tabDirty={tabDirty}
-            onDirtyChange={setTabDirty}
-            onSettingsSaved={() => void loadSetup()}
-            onAppsChanged={() => void refreshApps()}
-            flowIdToOpen={flowIdToOpen}
-            onFlowStarted={() => void switchTab("board")}
-            initialProviderTab={providerSettingsSubTab}
-          />
+          <Suspense fallback={<div role="status" style={{ padding: 24 }}>Đang tải Cài đặt...</div>}>
+            <SettingsHub
+              activeTab={settingsTab}
+              onTabChange={(next) => setSettingsTab(next)}
+              tabDirty={tabDirty}
+              onDirtyChange={setTabDirty}
+              onSettingsSaved={() => void loadSetup()}
+              onAppsChanged={() => void refreshApps()}
+              flowIdToOpen={flowIdToOpen}
+              onFlowStarted={() => void switchTab("board")}
+              initialProviderTab={providerSettingsSubTab}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -669,18 +698,28 @@ export default function App() {
       )}
 
       {paletteOpen && (
-        <div className="palette-backdrop" onClick={() => !paletteBusy && setPaletteOpen(false)}>
-          <div className="palette-box" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="palette-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="command-palette-title"
+          onClick={closePalette}
+        >
+          <div
+            ref={paletteDialogRef}
+            className="palette-box"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="palette-header">
               <div className="palette-title">
-                <span>Command Palette</span>
+                <span id="command-palette-title">Command Palette</span>
                 <kbd className="palette-kbd">Ctrl+K</kbd>
               </div>
               <button
                 type="button"
                 className="palette-close-btn"
                 disabled={paletteBusy}
-                onClick={() => setPaletteOpen(false)}
+                onClick={closePalette}
                 aria-label="Đóng Command Palette"
                 title="Đóng (Esc)"
               >
@@ -696,6 +735,7 @@ export default function App() {
               <input
                 type="text"
                 autoFocus
+                aria-label="Lệnh cho Copilot Chat"
                 disabled={paletteBusy}
                 placeholder="Nhập lệnh cho Copilot Chat rồi nhấn Enter..."
                 value={paletteQuery}

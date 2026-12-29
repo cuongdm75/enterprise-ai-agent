@@ -4,13 +4,14 @@ use std::sync::{OnceLock, RwLock};
 
 use keyring::Entry;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "EnterpriseAIAgent";
 
-static SECRET_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+static SECRET_CACHE: OnceLock<RwLock<HashMap<String, Zeroizing<String>>>> = OnceLock::new();
 static SECRET_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn secret_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
+fn secret_cache() -> &'static RwLock<HashMap<String, Zeroizing<String>>> {
     SECRET_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -28,13 +29,12 @@ pub enum SecretError {
 pub fn set_secret(key: &str, value: &str) -> Result<(), SecretError> {
     let entry = Entry::new(SERVICE_NAME, key)?;
     entry.set_password(value)?;
-    let cached = if value.trim().is_empty() {
-        None
-    } else {
-        Some(value.to_string())
-    };
     if let Ok(mut guard) = secret_cache().write() {
-        guard.insert(key.to_string(), cached);
+        if value.trim().is_empty() {
+            guard.remove(key);
+        } else {
+            guard.insert(key.to_string(), Zeroizing::new(value.to_string()));
+        }
     }
     SECRET_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
@@ -44,7 +44,7 @@ pub fn get_secret(key: &str) -> Option<String> {
     if let Ok(guard) = secret_cache().read()
         && let Some(cached) = guard.get(key)
     {
-        return cached.clone();
+        return Some(cached.as_str().to_string());
     }
 
     let entry = match Entry::new(SERVICE_NAME, key) {
@@ -57,14 +57,12 @@ pub fn get_secret(key: &str) -> Option<String> {
     match entry.get_password() {
         Ok(val) if !val.trim().is_empty() => {
             if let Ok(mut guard) = secret_cache().write() {
-                guard.insert(key.to_string(), Some(val.clone()));
+                guard.insert(key.to_string(), Zeroizing::new(val.clone()));
             }
             Some(val)
         }
         Ok(_) | Err(keyring::Error::NoEntry) => {
-            if let Ok(mut guard) = secret_cache().write() {
-                guard.insert(key.to_string(), None);
-            }
+            // Do not negative-cache missing entries so secrets added externally are seen immediately.
             None
         }
         Err(err) => {
@@ -79,7 +77,7 @@ pub fn delete_secret(key: &str) -> Result<(), SecretError> {
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {
             if let Ok(mut guard) = secret_cache().write() {
-                guard.insert(key.to_string(), None);
+                guard.remove(key);
             }
             SECRET_GENERATION.fetch_add(1, Ordering::Release);
             Ok(())
@@ -93,21 +91,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secret_cache_serves_cached_hits_and_negative_entries() {
+    fn secret_cache_serves_cached_hits_and_skips_negative_entries() {
         let test_key = "__eaa_test_cached_secret_key__";
         {
             let mut guard = secret_cache().write().unwrap();
-            guard.insert(test_key.to_string(), Some("sk-cached-123".to_string()));
+            guard.insert(
+                test_key.to_string(),
+                Zeroizing::new("sk-cached-123".to_string()),
+            );
         }
         assert_eq!(get_secret(test_key).as_deref(), Some("sk-cached-123"));
 
         {
             let mut guard = secret_cache().write().unwrap();
-            guard.insert(test_key.to_string(), None);
+            guard.remove(test_key);
         }
-        assert_eq!(get_secret(test_key), None);
-
-        let mut guard = secret_cache().write().unwrap();
-        guard.remove(test_key);
+        // Calling get_secret for a missing entry must not insert a negative cache entry.
+        assert_eq!(get_secret("__eaa_test_nonexistent_secret_key__"), None);
+        let guard = secret_cache().read().unwrap();
+        assert!(!guard.contains_key("__eaa_test_nonexistent_secret_key__"));
+        assert!(!guard.contains_key(test_key));
     }
 }

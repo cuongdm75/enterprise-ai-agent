@@ -1246,11 +1246,12 @@ impl SwarmOrchestrator {
                 && !has_unmet_req;
 
             // Anti-stagnation guard: stop early if score fails to improve across 3 consecutive
-            // rework rounds with identical normalized findings and caps.
+            // rework rounds under the same deterministic hard caps or equivalent findings
+            // (ignoring round/revision/attempt counters that naturally increment each round).
             let mut norm_findings: Vec<String> = outcome
                 .findings
                 .iter()
-                .map(|s| s.trim().to_ascii_lowercase())
+                .map(|s| normalize_finding_for_stagnation(s))
                 .filter(|s| !s.is_empty())
                 .collect();
             norm_findings.sort();
@@ -1266,10 +1267,9 @@ impl SwarmOrchestrator {
 
             if run.rework_round > 0 {
                 if let Some((prev_score, ref prev_f, ref prev_c)) = prev_eval_signature {
-                    if outcome.score <= prev_score
-                        && norm_findings == *prev_f
-                        && norm_caps == *prev_c
-                    {
+                    let same_hard_caps = !norm_caps.is_empty() && norm_caps == *prev_c;
+                    let same_findings = norm_caps == *prev_c && norm_findings == *prev_f;
+                    if outcome.score <= prev_score && (same_hard_caps || same_findings) {
                         stagnant_streak += 1;
                     } else {
                         stagnant_streak = 0;
@@ -2286,7 +2286,8 @@ impl SwarmOrchestrator {
         skill_store: &SkillStore,
     ) -> Result<(Vec<SkillImprovementProposal>, i64, i64)> {
         let improver_llm = self.default_llm();
-        let (candidate, used_llm, tok_in, tok_out) = if improver_llm.model_name().starts_with("scripted") {
+        let mut llm_repair_ctx: Option<(Vec<Message>, String)> = None;
+        let (candidate, used_llm, mut tok_in, mut tok_out) = if improver_llm.model_name().starts_with("scripted") {
             let p = deterministic_skill_proposal(run, selected_skills, messages)?;
             self.persist_system_tokens(&run.id, "skill-improver", 70, 50)?;
             (p, false, 70i64, 50i64)
@@ -2301,16 +2302,21 @@ impl SwarmOrchestrator {
             let compact_pdf = is_compact_pdf(&self.app_config, &[]);
             let ecosystem = app_guides::build_active_ecosystem_overview(&used_servers);
             let playbooks = app_guides::build_app_playbooks_with_unlocked(
-            &used_servers,
-            &[],
-            compact_pdf,
-            &BTreeSet::new(),
-        );
+                &used_servers,
+                &[],
+                compact_pdf,
+                &BTreeSet::new(),
+            );
 
+            let max_body_chars = crate::skills::MAX_SKILL_BODY_CHARS;
             let mut sys = format!(
                 "You are the Swarm Skill-Improver Agent. Review the swarm execution messages, evaluation outcome, and active Claude Skills (.md). \
                 Propose ONE improvement to an existing skill or ONE new reusable skill in valid Anthropic Claude SKILL.md format (YAML frontmatter with name, description, allowed-tools, tags, version + Markdown body).\n\
-                Ensure any tool references in proposed skills use ONLY verified real ArtCraft/MCP tool names.\n\
+                HARD CONSTRAINTS (enforced by SkillProposalGuard — violating any rejects the proposal):\n\
+                - The Markdown body (excluding YAML frontmatter) MUST be <= {max_body_chars} characters. When updating an existing skill that is already near the budget, CONSOLIDATE, deduplicate, and tighten redundant bullets instead of endlessly appending.\n\
+                - NO duplicate section headings or duplicate section blocks.\n\
+                - Ensure any tool references in proposed skills use ONLY verified real ArtCraft/MCP tool names.\n\
+                - Focus on the concrete root-cause defects observed in this run's evaluation findings.\n\
                 Respond ONLY with JSON:\n\
                 {{\n\
                   \"skillName\": \"slug\",\n\
@@ -2333,6 +2339,22 @@ impl SwarmOrchestrator {
             crate::refresh_user_rules_block(&mut sys, &self.user_rules, &used_servers);
 
             // Inject active skills once (in user_msg) without duplicating them inside <active_skills>.
+            let skill_budgets = if selected_skills.is_empty() {
+                "None".to_string()
+            } else {
+                selected_skills
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{}: {} / {} chars",
+                            s.id,
+                            s.body.trim().chars().count(),
+                            max_body_chars
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let active_md = if selected_skills.is_empty() {
                 "None".to_string()
             } else {
@@ -2360,11 +2382,12 @@ impl SwarmOrchestrator {
                 .map(|s| context::truncate_for_prompt(s, 1500))
                 .unwrap_or_default();
             let user_msg = format!(
-                "Prompt: {}\nEvaluation score: {:?}\nEvaluation summary: {}\nRework rounds: {}\n\nActive Skill Markdown:\n{}\n\nSwarm Messages:\n{}",
+                "Prompt: {}\nEvaluation score: {:?}\nEvaluation summary: {}\nRework rounds: {}\nActive Skill Body Budgets (max {max_body_chars} chars): {}\n\nActive Skill Markdown:\n{}\n\nSwarm Messages:\n{}",
                 run.user_prompt,
                 run.evaluation_score,
                 capped_eval,
                 run.rework_round,
+                skill_budgets,
                 active_md,
                 msg_digest.join("\n")
             );
@@ -2390,7 +2413,10 @@ impl SwarmOrchestrator {
                 .and_then(repair_skill_proposal_payload);
 
             let (p, from_llm) = match parsed {
-                Some(p) => (p, true),
+                Some(p) => {
+                    llm_repair_ctx = Some((llm_messages, resp.content.clone()));
+                    (p, true)
+                }
                 None => {
                     warn!(swarm_id = %run.id, "Skill-Improver LLM output was not valid proposal JSON; using deterministic fallback");
                     let _ = append_trace(
@@ -2461,41 +2487,106 @@ impl SwarmOrchestrator {
                 );
 
                 if used_llm {
-                    let fallback = deterministic_skill_proposal(run, selected_skills, messages)?;
-                    match validate_candidate(&fallback) {
-                        Ok(()) => fallback,
-                        Err((fb_slug, fb_violations)) => {
-                            let fb_summary = fb_violations
-                                .iter()
-                                .map(|v| format!("[{:?}] {}", v.kind, v.message))
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            let _ = append_trace(
-                                &self.paths.traces_dir,
-                                &run.job_id,
-                                "skill_proposal_rejected",
-                                json!({
-                                    "agent": "skill-improver",
-                                    "skill_name": fb_slug,
-                                    "source": "deterministic_fallback",
-                                    "violations": fb_violations,
-                                }),
-                            );
-                            self.storage.append_swarm_message(
-                                &run.id,
-                                "skill-improver",
-                                "orchestrator",
-                                SwarmMessageKind::SkillProposal,
-                                &format!(
-                                    "Đề xuất cải tiến skill `{fb_slug}` bị chặn bởi SkillProposalGuard: {fb_summary}"
-                                ),
-                                Some(&json!({
-                                    "skillName": fb_slug,
-                                    "status": "blocked",
-                                    "violations": fb_violations,
-                                })),
-                            )?;
-                            return Ok((Vec::new(), tok_in, tok_out));
+                    // Give the Skill-Improver LLM one targeted self-repair turn to fix guard
+                    // violations (e.g. condense BodyTooLong or remove duplicate sections) before
+                    // falling back to a deterministic proposal.
+                    let mut repaired_payload: Option<LlmSkillProposalPayload> = None;
+                    if let Some((mut repair_msgs, prev_raw)) = llm_repair_ctx.take()
+                        && self.check_run_token_budget(&run.id).is_ok()
+                    {
+                        let max_body_chars = crate::skills::MAX_SKILL_BODY_CHARS;
+                        repair_msgs.push(Message::assistant(prev_raw, Vec::new()));
+                        repair_msgs.push(Message::user(format!(
+                            "Your previous skill proposal for `{bad_slug}` was rejected by SkillProposalGuard with violations:\n{summary}\n\n\
+                            Fix ALL violations and respond ONLY with the corrected JSON object:\n\
+                            - Keep the Markdown body strictly <= {max_body_chars} characters by consolidating/tightening redundant text (do not drop core rules).\n\
+                            - Remove any duplicate headings/sections or unknown/forbidden tool references."
+                        )));
+                        self.compact_system_messages(
+                            &run.job_id,
+                            "skill-improver",
+                            &mut repair_msgs,
+                        );
+                        if let Ok((r_req, r_resp)) = chat_toolless_with_overflow_recovery(
+                            improver_llm.as_ref(),
+                            &self.app_config.harness,
+                            &self.paths.scratch_dir,
+                            &self.paths.traces_dir,
+                            &run.job_id,
+                            "skill-improver",
+                            &mut repair_msgs,
+                        )
+                        .await
+                        {
+                            let (r_in, r_out) = context::resolve_token_usage(&r_req, &r_resp);
+                            let _ = self.persist_system_tokens(&run.id, "skill-improver", r_in, r_out);
+                            tok_in += r_in;
+                            tok_out += r_out;
+                            if let Some(repaired) = extract_json_object(&r_resp.content)
+                                .and_then(|s| serde_json::from_str::<LlmSkillProposalPayload>(s).ok())
+                                .and_then(repair_skill_proposal_payload)
+                            {
+                                match validate_candidate(&repaired) {
+                                    Ok(()) => {
+                                        repaired_payload = Some(repaired);
+                                    }
+                                    Err((rep_slug, rep_violations)) => {
+                                        let _ = append_trace(
+                                            &self.paths.traces_dir,
+                                            &run.job_id,
+                                            "skill_proposal_rejected",
+                                            json!({
+                                                "agent": "skill-improver",
+                                                "skill_name": rep_slug,
+                                                "source": "llm_self_repair",
+                                                "violations": rep_violations,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(valid_repaired) = repaired_payload {
+                        valid_repaired
+                    } else {
+                        let fallback = deterministic_skill_proposal(run, selected_skills, messages)?;
+                        match validate_candidate(&fallback) {
+                            Ok(()) => fallback,
+                            Err((fb_slug, fb_violations)) => {
+                                let fb_summary = fb_violations
+                                    .iter()
+                                    .map(|v| format!("[{:?}] {}", v.kind, v.message))
+                                    .collect::<Vec<_>>()
+                                    .join("; ");
+                                let _ = append_trace(
+                                    &self.paths.traces_dir,
+                                    &run.job_id,
+                                    "skill_proposal_rejected",
+                                    json!({
+                                        "agent": "skill-improver",
+                                        "skill_name": fb_slug,
+                                        "source": "deterministic_fallback",
+                                        "violations": fb_violations,
+                                    }),
+                                );
+                                self.storage.append_swarm_message(
+                                    &run.id,
+                                    "skill-improver",
+                                    "orchestrator",
+                                    SwarmMessageKind::SkillProposal,
+                                    &format!(
+                                        "Đề xuất cải tiến skill `{fb_slug}` bị chặn bởi SkillProposalGuard: {fb_summary}"
+                                    ),
+                                    Some(&json!({
+                                        "skillName": fb_slug,
+                                        "status": "blocked",
+                                        "violations": fb_violations,
+                                    })),
+                                )?;
+                                return Ok((Vec::new(), tok_in, tok_out));
+                            }
                         }
                     }
                 } else {
@@ -7494,6 +7585,34 @@ fn merge_checklist_section_in_place(existing_body: &str, lesson_note: &str) -> S
     format!("{}\n", out_lines.join("\n").trim())
 }
 
+fn normalize_finding_for_stagnation(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    let mut prev_digit = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+                prev_digit = true;
+                prev_space = false;
+            }
+        } else if ch.is_whitespace() {
+            prev_digit = false;
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_digit = false;
+            prev_space = false;
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 fn deterministic_skill_proposal(
     run: &SwarmRun,
     selected_skills: &[SkillDocument],
@@ -7508,7 +7627,41 @@ fn deterministic_skill_proposal(
         .evaluation_score
         .map(|s| format!("{s}/100"))
         .unwrap_or_else(|| "Chưa xác định".to_string());
-    let lesson_note = if had_rework {
+
+    // Extract concrete evaluation findings from the latest Evaluation message so fallback
+    // lessons reflect real observed defects instead of generic boilerplate.
+    let concrete_findings: Vec<String> = messages
+        .iter()
+        .rev()
+        .find(|m| m.kind == SwarmMessageKind::Evaluation)
+        .and_then(|m| m.metadata.as_ref())
+        .and_then(|meta| meta.get("findings"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(2)
+                .map(|s| {
+                    let short: String = s.chars().take(180).collect();
+                    if s.chars().count() > 180 {
+                        format!("{short}…")
+                    } else {
+                        short
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let lesson_note = if !concrete_findings.is_empty() {
+        format!(
+            "- Khắc phục triệt để các lỗi Evaluator ghi nhận ({score_display}, {} vòng rework): {}",
+            run.rework_round,
+            concrete_findings.join(" | "),
+        )
+    } else if had_rework {
         format!(
             "- Luôn thực hiện đối soát số liệu, kiểm tra tổng hợp và ghi rõ giả định kiểm chứng ngay từ vòng đầu (rút kinh nghiệm từ {} vòng rework, điểm đánh giá cuối: {score_display}).",
             run.rework_round,

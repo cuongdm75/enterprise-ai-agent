@@ -433,6 +433,7 @@ async fn process_stream_chunk(
     is_done: bool,
     error: Option<String>,
     heartbeat: Option<bool>,
+    replace: Option<bool>,
 ) {
     let tx_opt = streams
         .lock()
@@ -453,7 +454,11 @@ async fn process_stream_chunk(
         let _ = tx.send(classify_stream_error_event(&err_msg)).await;
     } else {
         if !delta.is_empty() {
-            let _ = tx.send(WebStreamEvent::Delta(delta)).await;
+            if replace == Some(true) {
+                let _ = tx.send(WebStreamEvent::Replace(delta)).await;
+            } else {
+                let _ = tx.send(WebStreamEvent::Delta(delta)).await;
+            }
         }
         if is_done {
             let _ = tx.send(WebStreamEvent::Done).await;
@@ -1729,6 +1734,7 @@ impl TauriWebSessionTransport {
         is_done: bool,
         error: Option<String>,
         heartbeat: Option<bool>,
+        replace: Option<bool>,
     ) {
         process_stream_chunk(
             &self.streams,
@@ -1738,6 +1744,7 @@ impl TauriWebSessionTransport {
             is_done,
             error,
             heartbeat,
+            replace,
         )
         .await;
     }
@@ -2235,9 +2242,10 @@ pub async fn on_web_stream_chunk(
     is_done: bool,
     error: Option<String>,
     heartbeat: Option<bool>,
+    replace: Option<bool>,
 ) -> Result<(), String> {
     transport
-        .handle_stream_chunk(request_id, delta, is_done, error, heartbeat)
+        .handle_stream_chunk(request_id, delta, is_done, error, heartbeat, replace)
         .await;
     Ok(())
 }
@@ -2249,9 +2257,19 @@ pub async fn on_web_bridge_event(
     event: String,
     detail: Option<String>,
 ) -> Result<(), String> {
-    if let Ok(kind) = parse_web_provider(&provider) {
-        transport.handle_bridge_event(kind, event, detail).await;
-    }
+    let kind = match parse_web_provider(&provider) {
+        Ok(k) => k,
+        Err(err) => {
+            tracing::warn!(
+                provider = %provider,
+                event = %event,
+                error = %err,
+                "rejected web bridge event for unknown provider"
+            );
+            return Err(err);
+        }
+    };
+    transport.handle_bridge_event(kind, event, detail).await;
     Ok(())
 }
 
@@ -2539,6 +2557,7 @@ mod tests {
             false,
             None,
             Some(true),
+            None,
         )
         .await;
         assert_eq!(rx.recv().await, Some(WebStreamEvent::Heartbeat));
@@ -2558,6 +2577,7 @@ mod tests {
             false,
             None,
             Some(true),
+            None,
         )
         .await;
         assert_eq!(
@@ -2572,6 +2592,7 @@ mod tests {
             "req-hb".to_string(),
             String::new(),
             true,
+            None,
             None,
             None,
         )

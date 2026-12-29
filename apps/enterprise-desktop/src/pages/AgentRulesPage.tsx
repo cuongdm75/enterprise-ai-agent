@@ -151,8 +151,9 @@ export default function AgentRulesPage({ onDirtyChange }: AgentRulesPageProps) {
                 marginBottom: 10,
               }}
             >
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+              <label htmlFor={`agent-rule-enabled-${r.id}`} style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
                 <input
+                  id={`agent-rule-enabled-${r.id}`}
                   type="checkbox"
                   checked={r.enabled}
                   onChange={(e) => updateRule(r.id, { enabled: e.target.checked })}

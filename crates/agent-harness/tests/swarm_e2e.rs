@@ -1498,3 +1498,269 @@ async fn swarm_rework_refreshes_skills_from_disk_before_rework_wave() {
         "rework wave must reload updated SKILL.md fresh from disk"
     );
 }
+
+#[tokio::test]
+async fn anti_stagnation_guard_stops_when_round_numbers_change_in_findings() {
+    use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+    use serde_json::json;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DriftingFindingLlm {
+        eval_calls: AtomicUsize,
+    }
+
+    impl LlmProvider for DriftingFindingLlm {
+        fn model_name(&self) -> &str {
+            "drifting-finding-test-model"
+        }
+        fn chat<'life0, 'async_trait>(
+            &'life0 self,
+            req: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let sys = req
+                    .messages
+                    .first()
+                    .map(|m| m.content.as_str())
+                    .unwrap_or("");
+                let content = if sys.contains("Swarm Orchestrator Planner") {
+                    json!({
+                        "goal": "Test anti-stagnation with drifting round numbers",
+                        "analysis": "Single worker",
+                        "selectedSkills": [],
+                        "tasks": [{
+                            "agentKey": "writer",
+                            "name": "Writer",
+                            "objective": "Write report.md",
+                            "assignedSkills": [],
+                            "servers": [],
+                            "dependsOn": [],
+                            "expectedOutputs": ["report.md"]
+                        }]
+                    })
+                    .to_string()
+                } else if sys.contains("Swarm Quality Evaluator") {
+                    let round = self.eval_calls.fetch_add(1, Ordering::SeqCst);
+                    json!({
+                        "approved": false,
+                        "score": 55,
+                        "summary": format!("Round {round} still has same defect"),
+                        "findings": [format!("Lỗi lặp lại lần thứ {} (Revision v{}): liên kết hỏng", round + 1, round + 2)],
+                        "requirementChecks": [{ "requirement": "REQ-1", "met": false, "evidence": "report.md" }],
+                        "quotedEvidence": ["report.md: 'hello'"],
+                        "reworkTargets": [{ "agentKey": "writer", "feedback": "[CHỈNH SỬA] Sửa report.md" }]
+                    })
+                    .to_string()
+                } else if sys.contains("Swarm Skill-Improver") {
+                    json!({
+                        "skillName": "drifting-test-skill",
+                        "isNewSkill": true,
+                        "title": "Test",
+                        "rationale": "Test",
+                        "diffSummary": "Test",
+                        "proposedContent": "---\nname: drifting-test-skill\ndescription: Test\nversion: 1.0.0\n---\n\n# Drifting Test\n\n- Check links.\n"
+                    })
+                    .to_string()
+                } else {
+                    "Đã ghi report.md".to_string()
+                };
+                Ok(ChatResponse {
+                    content,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 10,
+                    },
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_drift_stagnation");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("report.md"), "# Report\n\nNội dung báo cáo thực tế đầy đủ số liệu.\n").unwrap();
+
+    let paths = DataPaths::from_root(tmp.path().join("data"));
+    paths.ensure_dirs().unwrap();
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+    let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+    let cfg = AppConfig::default();
+    let mcp = Arc::new(McpSupervisor::new(
+        cfg.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm = Arc::new(DriftingFindingLlm {
+        eval_calls: AtomicUsize::new(0),
+    });
+    let orch = SwarmOrchestrator::new(storage, knowledge, mcp, llm.clone(), paths, &cfg);
+
+    let run = orch
+        .create_run(CreateSwarmRequest {
+            prompt: "Test drifting finding stagnation".to_string(),
+            input_path: None,
+            workspace: ws.to_string_lossy().to_string(),
+            max_rework_rounds: 10,
+            skill_hints: Vec::new(),
+            auto_apply_skill_improvements: false,
+        })
+        .unwrap();
+    let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+    assert_eq!(detail.run.rework_round, 3);
+    assert_eq!(llm.eval_calls.load(Ordering::SeqCst), 4);
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Anti-stagnation guard"))
+    );
+}
+
+#[tokio::test]
+async fn skill_improver_self_repairs_oversized_proposal_before_fallback() {
+    use agent_llm::{ChatRequest, ChatResponse, LlmProvider, TokenUsage};
+    use serde_json::json;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SelfRepairImproverLlm {
+        improver_calls: AtomicUsize,
+        saw_guard_feedback: AtomicBool,
+    }
+
+    impl LlmProvider for SelfRepairImproverLlm {
+        fn model_name(&self) -> &str {
+            "self-repair-improver-test-model"
+        }
+        fn chat<'life0, 'async_trait>(
+            &'life0 self,
+            req: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = agent_llm::Result<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let sys = req
+                    .messages
+                    .first()
+                    .map(|m| m.content.as_str())
+                    .unwrap_or("");
+                let content = if sys.contains("Swarm Orchestrator Planner") {
+                    json!({
+                        "goal": "Test skill improver self-repair",
+                        "analysis": "Single worker",
+                        "selectedSkills": [],
+                        "tasks": [{
+                            "agentKey": "writer",
+                            "name": "Writer",
+                            "objective": "Write report.md",
+                            "assignedSkills": [],
+                            "servers": [],
+                            "dependsOn": [],
+                            "expectedOutputs": ["report.md"]
+                        }]
+                    })
+                    .to_string()
+                } else if sys.contains("Swarm Quality Evaluator") {
+                    json!({
+                        "approved": true,
+                        "score": 88,
+                        "summary": "Good report with minor link issue",
+                        "findings": ["Need stricter link check"],
+                        "requirementChecks": [{ "requirement": "REQ-1", "met": true, "evidence": "report.md" }],
+                        "quotedEvidence": ["report.md: 'Nội dung báo cáo'"],
+                        "reworkTargets": []
+                    })
+                    .to_string()
+                } else if sys.contains("Swarm Skill-Improver") {
+                    let call_no = self.improver_calls.fetch_add(1, Ordering::SeqCst);
+                    if call_no == 0 {
+                        let oversized = "A".repeat(agent_harness::MAX_SKILL_BODY_CHARS + 300);
+                        json!({
+                            "skillName": "repaired-skill",
+                            "isNewSkill": true,
+                            "title": "Initial oversized proposal",
+                            "rationale": "First attempt",
+                            "diffSummary": "Too long",
+                            "proposedContent": format!("---\nname: repaired-skill\ndescription: Test\nversion: 1.0.0\n---\n\n# Repaired Skill\n\n{oversized}\n")
+                        })
+                        .to_string()
+                    } else {
+                        if req.messages.iter().any(|m| m.content.contains("BodyTooLong")) {
+                            self.saw_guard_feedback.store(true, Ordering::SeqCst);
+                        }
+                        json!({
+                            "skillName": "repaired-skill",
+                            "isNewSkill": true,
+                            "title": "Condensed valid skill proposal",
+                            "rationale": "Condensed after guard rejection",
+                            "diffSummary": "Shortened within budget",
+                            "proposedContent": "---\nname: repaired-skill\ndescription: Condensed test skill\nversion: 1.0.0\n---\n\n# Repaired Skill\n\n- Verify Markdown links before saving.\n"
+                        })
+                        .to_string()
+                    }
+                } else {
+                    "Đã ghi report.md".to_string()
+                };
+                Ok(ChatResponse {
+                    content,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 10,
+                    },
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_skill_self_repair");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("report.md"), "# Report\n\nNội dung báo cáo đầy đủ số liệu.\n").unwrap();
+
+    let paths = DataPaths::from_root(tmp.path().join("data"));
+    paths.ensure_dirs().unwrap();
+    let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+    let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+    let cfg = AppConfig::default();
+    let mcp = Arc::new(McpSupervisor::new(
+        cfg.mcp.servers.clone(),
+        Duration::from_secs(5),
+        40,
+    ));
+    let llm = Arc::new(SelfRepairImproverLlm {
+        improver_calls: AtomicUsize::new(0),
+        saw_guard_feedback: AtomicBool::new(false),
+    });
+    let orch = SwarmOrchestrator::new(storage, knowledge, mcp, llm.clone(), paths, &cfg);
+
+    let run = orch
+        .create_run(CreateSwarmRequest {
+            prompt: "Test skill improver self-repair".to_string(),
+            input_path: None,
+            workspace: ws.to_string_lossy().to_string(),
+            max_rework_rounds: 0,
+            skill_hints: Vec::new(),
+            auto_apply_skill_improvements: false,
+        })
+        .unwrap();
+    let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+    assert_eq!(llm.improver_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        llm.saw_guard_feedback.load(Ordering::SeqCst),
+        "second skill-improver turn must receive BodyTooLong violation feedback"
+    );
+    assert_eq!(detail.proposals.len(), 1);
+    assert_eq!(detail.proposals[0].title, "Condensed valid skill proposal");
+    assert_eq!(detail.proposals[0].skill_name, "repaired-skill");
+}

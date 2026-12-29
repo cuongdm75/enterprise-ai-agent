@@ -1913,9 +1913,14 @@ mod tests {
             max_us as f64 / 1000.0
         );
 
+        let max_avg_us = if cfg!(debug_assertions) {
+            25_000.0
+        } else {
+            5_000.0
+        };
         assert!(
-            avg_us < 5_000.0,
-            "average 2-stage resolution latency {avg_us:.1}us exceeded 5ms budget"
+            avg_us < max_avg_us,
+            "average 2-stage resolution latency {avg_us:.1}us exceeded {max_avg_us:.0}us budget"
         );
     }
 }

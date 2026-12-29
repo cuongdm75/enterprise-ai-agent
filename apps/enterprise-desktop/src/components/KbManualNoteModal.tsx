@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { api, KbDocumentDto, KbWorkspaceProgressDto } from "../api";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 
 export type ManualSourceKind = "manual_note" | "markdown" | "qa";
 
@@ -63,16 +64,11 @@ export default function KbManualNoteModal({
     setWorkspaceId(initialWs);
   }, [open, defaultWorkspaceId, workspaces]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, saving, onClose]);
+  const modalRef = useDialogA11y<HTMLFormElement>({
+    open,
+    onClose,
+    canClose: !saving,
+  });
 
   if (!open) return null;
 
@@ -126,6 +122,7 @@ export default function KbManualNoteModal({
       }}
     >
       <form
+        ref={modalRef}
         className="hitl-modal kb-manual-modal"
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}

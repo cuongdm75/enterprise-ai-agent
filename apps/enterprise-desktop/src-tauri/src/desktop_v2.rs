@@ -1751,34 +1751,47 @@ pub fn rollback_snapshot_impl(
 ) -> Result<RollbackSnapshotResponse, String> {
     let rt = &state.runtime;
     let job = rt.storage().get_job(&job_id).map_err(err_str)?;
-    let restored_files = if reject_pending.unwrap_or(false)
+    let (final_status, restored_files) = if reject_pending.unwrap_or(false)
         && job.status == JobStatus::WaitingApproval
     {
-        let expected_paths: Vec<String> = rt
-            .storage()
-            .list_snapshots(&job_id)
-            .map_err(err_str)?
+        let snapshots_before = rt.storage().list_snapshots(&job_id).map_err(err_str)?;
+        let rejected_job = rt.reject(&job_id, note).map_err(err_str)?;
+        // `rt.reject` invokes `storage.restore_job` atomically; verify actual post-restore
+        // filesystem state for each snapshot rather than blindly echoing pre-computed paths.
+        let actual_restored: Vec<String> = snapshots_before
             .into_iter()
-            .map(|s| s.file_path)
+            .filter_map(|s| {
+                let p = std::path::Path::new(&s.file_path);
+                let restored_ok = if s.existed { p.exists() } else { !p.exists() };
+                if !restored_ok {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        file_path = %s.file_path,
+                        existed = s.existed,
+                        "snapshot path did not match expected post-reject restored state"
+                    );
+                }
+                restored_ok.then_some(s.file_path)
+            })
             .collect();
-        let _ = rt.reject(&job_id, note).map_err(err_str)?;
-        expected_paths
+        (rejected_job.status.as_str().to_string(), actual_restored)
     } else {
-        rt.rollback(&job_id).map_err(err_str)?
+        let restored = rt.rollback(&job_id).map_err(err_str)?;
+        ("rolled_back".to_string(), restored)
     };
 
     let emitter = StreamEmitter::from_state(state, app);
     emitter.emit_stream(AgentStreamEvent::StatusChanged {
         job_id: job_id.clone(),
-        status: "rolled_back".to_string(),
+        status: final_status.clone(),
         error: None,
         timestamp: now_iso(),
     });
-    emitter.emit_job_status(&job_id, "rolled_back", None);
+    emitter.emit_job_status(&job_id, &final_status, None);
 
     Ok(RollbackSnapshotResponse {
         job_id,
-        status: "rolled_back".to_string(),
+        status: final_status,
         restored_files,
     })
 }
@@ -2955,8 +2968,25 @@ pub async fn probe_local_readiness_with_options_impl(
     let compact_trigger_ratio = cfg.harness.compact_trigger_ratio;
     let effective_compact_trigger_ratio =
         agent_harness::context::effective_compact_trigger_ratio(compact_trigger_ratio);
-    let prefix_cache_stable = true;
-    let prefix_status = if report.is_active_web_llm {
+    let norm_provider = |p: &str| match p.trim().to_ascii_lowercase().as_str() {
+        "ollama_local" | "ollama_cloud" => "ollama".to_string(),
+        other => other.to_string(),
+    };
+    let route_switched = fallback_used
+        || norm_provider(&effective_provider) != norm_provider(&report.active_provider)
+        || !effective_model.eq_ignore_ascii_case(&report.active_model);
+    let prefix_cache_stable = !route_switched;
+    let prefix_status = if route_switched {
+        format!(
+            "Prefix thay đổi ({}/{} → {}/{}) • Compact sớm {:.0}% (cấu hình {:.0}%)",
+            report.active_provider,
+            report.active_model,
+            effective_provider,
+            effective_model,
+            effective_compact_trigger_ratio * 100.0,
+            compact_trigger_ratio * 100.0
+        )
+    } else if report.is_active_web_llm {
         format!(
             "Prefix cố định • Compact sớm {:.0}% (cấu hình {:.0}%)",
             effective_compact_trigger_ratio * 100.0,
@@ -3056,12 +3086,24 @@ pub async fn resume_task_checkpoint_impl(
     app: Option<&AppHandle>,
     job_id: String,
 ) -> Result<Job, String> {
-    let mut job = state.runtime.storage().get_job(&job_id).map_err(err_str)?;
+    // Acquire both the AppState in-flight slot and the runtime JobRunGuard BEFORE
+    // reading/validating the job and move both into the background task so there is
+    // zero drop-and-reacquire TOCTOU gap across check-and-resume.
     let slot = state.try_reserve_job_slot(&job_id)?;
-    let probe_guard = state
+    let guard = state
         .runtime
         .try_acquire_job_guard(&job_id)
         .map_err(err_str)?;
+    let mut job = state.runtime.storage().get_job(&job_id).map_err(err_str)?;
+    if matches!(
+        job.status,
+        JobStatus::Completed | JobStatus::Cancelled | JobStatus::RolledBack
+    ) {
+        return Err(format!(
+            "Phiên `{job_id}` đang ở trạng thái `{}` nên không thể tiếp tục từ checkpoint.",
+            job.status.as_str()
+        ));
+    }
 
     let emitter = StreamEmitter::from_state(state, app);
     let cursor = WatchCursor::snapshot_existing(&state.runtime, &job_id, Some("executing"));
@@ -3085,11 +3127,8 @@ pub async fn resume_task_checkpoint_impl(
         slot,
         "resume_task_checkpoint",
         async move {
-            // Drop the synchronous probe guard immediately before `resume_from_checkpoint`,
-            // which acquires the runtime `JobRunGuard` internally; `InFlightJobGuard` keeps
-            // desktop_v2 callers serialized across the full execution window.
-            drop(probe_guard);
-            rt.resume_from_checkpoint(&bg_job_id).await
+            rt.resume_from_checkpoint_with_guard(&bg_job_id, guard)
+                .await
         },
     );
 
@@ -3426,21 +3465,15 @@ pub async fn send_message(
     input_path: Option<String>,
     route_id: Option<String>,
 ) -> Result<SendMessageResponse, String> {
-    let state_arc = Arc::clone(state.inner());
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let _guard = handle.enter();
-        handle.block_on(send_message_impl(
-            state_arc.as_ref(),
-            Some(&app),
-            text,
-            conversation_id,
-            input_path,
-            route_id,
-        ))
-    })
+    send_message_impl(
+        state.inner().as_ref(),
+        Some(&app),
+        text,
+        conversation_id,
+        input_path,
+        route_id,
+    )
     .await
-    .map_err(|e| format!("send_message join error: {e}"))?
 }
 
 #[tauri::command]
@@ -3461,19 +3494,7 @@ pub async fn approve_destructive_action(
     job_id: String,
     note: Option<String>,
 ) -> Result<Job, String> {
-    let state_arc = Arc::clone(state.inner());
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let _guard = handle.enter();
-        handle.block_on(approve_destructive_action_impl(
-            state_arc.as_ref(),
-            Some(&app),
-            job_id,
-            note,
-        ))
-    })
-    .await
-    .map_err(|e| format!("approve_destructive_action join error: {e}"))?
+    approve_destructive_action_impl(state.inner().as_ref(), Some(&app), job_id, note).await
 }
 
 #[tauri::command]

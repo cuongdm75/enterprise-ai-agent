@@ -130,6 +130,13 @@ pub struct BenchmarkTaskResult {
     pub latency_ms: f64,
     pub llm_turns: usize,
     pub fallback_events: usize,
+    /// Subset of `fallback_events` that are deterministically simulated offline (not live gateway fallbacks).
+    #[serde(default)]
+    pub simulated_fallback_events: usize,
+    /// Explicit transparency marker: `true` when `prompt_tokens`/`completion_tokens` come from
+    /// static scripted benchmark fixtures rather than a live LLM provider response.
+    #[serde(default)]
+    pub tokens_are_static_scripted: bool,
     pub notes: Vec<String>,
 }
 
@@ -140,6 +147,15 @@ pub struct LocalBenchmarkReport {
     pub mode: String,
     pub provider: String,
     pub runner: String,
+    /// Provenance of token counts: `"static_scripted"` in offline mode, `"live_provider"` in gateway mode.
+    #[serde(default)]
+    pub tokens_source: String,
+    /// Total simulated fallback events injected by offline fixture specs.
+    #[serde(default)]
+    pub simulated_fallback_events_total: usize,
+    /// Total real fallback events observed from the live LLM gateway ledger.
+    #[serde(default)]
+    pub live_fallback_events_total: usize,
     pub generated_at: String,
     pub total_tasks: usize,
     pub passed_tasks: usize,
@@ -222,11 +238,223 @@ pub fn map_local_task_to_acef_id(local_id: &str) -> &'static str {
         "bfcl-08-preflight-self-correction" => "REC-429-01",
         "stb-09-subcommand-guard-recovery" => "CAP-EXEC-01",
         "bfcl-10-ambiguous-clarification" => "EDGE-AMBIG-01",
+        "bfcl-11-irrelevance-abstention" => "EDGE-AMBIG-01",
         "adv-01-placeholder-leak" => "CAP-SELF-01",
         "adv-02-unrecovered-schema-error" => "CAP-TOOLC-02",
         "adv-03-fake-subcommand-and-fallback" => "CAP-ADAPT-01",
         _ => "REC-CRASH-01",
     }
+}
+
+/// Default number of independent trials (`k`) for Tau-bench-style `pass^k` live evaluation.
+pub const DEFAULT_PASS_K_TRIALS: usize = 3;
+
+/// Environment flag that must be truthy (`1`, `true`, `yes`) to run live-LLM `pass^k` evaluations.
+pub const LIVE_EVAL_ENV_FLAG: &str = "EAA_LIVE_EVAL";
+
+const LIVE_EVAL_API_KEY_ENVS: &[&str] = &[
+    "EAA_LIVE_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OLLAMA_API_KEY",
+];
+
+/// Configuration for the opt-in live-LLM multi-trial `pass^k` runner.
+#[derive(Debug, Clone)]
+pub struct LivePassKConfig {
+    pub suite: String,
+    /// Number of independent trials per task (`k >= 3`).
+    pub k: usize,
+    /// Optional explicit gateway route or provider override.
+    pub provider_route: Option<String>,
+    /// Optional user data directory for loading `config.toml`.
+    pub data_dir: Option<PathBuf>,
+    /// Whether to use `mock-craft-mcp --dry-run` through `Harness` when available.
+    pub prefer_mock_mcp_process: bool,
+}
+
+impl Default for LivePassKConfig {
+    fn default() -> Self {
+        Self {
+            suite: "default".to_string(),
+            k: DEFAULT_PASS_K_TRIALS,
+            provider_route: None,
+            data_dir: None,
+            prefer_mock_mcp_process: true,
+        }
+    }
+}
+
+/// Per-task consistency summary across `k` independent live trials (`pass^k`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskPassKResult {
+    pub task_id: String,
+    pub trials_run: usize,
+    pub trials_passed: usize,
+    /// `true` iff ALL `k` trials passed (`pass^k` consistency criterion).
+    pub pass_hat_k: bool,
+    pub trial_statuses: Vec<String>,
+}
+
+/// Aggregated report for an opt-in live-LLM multi-trial `pass^k` run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LivePassKReport {
+    pub suite: String,
+    pub provider: String,
+    pub api_key_env: String,
+    pub k: usize,
+    pub generated_at: String,
+    pub total_tasks: usize,
+    pub tasks_passing_all_k: usize,
+    /// Fraction of tasks passing ALL `k` independent trials (`[0.0, 1.0]`).
+    pub pass_hat_k_rate: f64,
+    pub task_results: Vec<TaskPassKResult>,
+    pub trial_reports: Vec<LocalBenchmarkReport>,
+}
+
+/// Outcome returned by [`run_live_pass_k_benchmark`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LivePassKOutcome {
+    /// Live evaluation was not opted in via `EAA_LIVE_EVAL=1` or no API key was present.
+    Skipped { reason: String },
+    /// All `k` independent live trials completed and `pass^k` was computed.
+    Completed(LivePassKReport),
+}
+
+fn evaluate_live_eval_gate(
+    live_flag: Option<&str>,
+    api_keys: &[(&str, Option<&str>)],
+) -> Result<String, String> {
+    let flag_enabled = live_flag
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !flag_enabled {
+        return Err(format!(
+            "live evaluation disabled: set {LIVE_EVAL_ENV_FLAG}=1 and one of {} to run live pass^k",
+            LIVE_EVAL_API_KEY_ENVS.join(", ")
+        ));
+    }
+    for (env_name, val) in api_keys {
+        if val.is_some_and(|v| !v.trim().is_empty()) {
+            return Ok((*env_name).to_string());
+        }
+    }
+    Err(format!(
+        "{LIVE_EVAL_ENV_FLAG} is enabled, but no live API key env var is set (checked: {})",
+        LIVE_EVAL_API_KEY_ENVS.join(", ")
+    ))
+}
+
+/// Checks whether the opt-in live-LLM evaluation gate (`EAA_LIVE_EVAL=1` + API key) is satisfied.
+/// Returns `Ok(api_key_env_name)` when enabled, or `Err(skip_reason)` when unset.
+pub fn check_live_eval_gate() -> Result<String, String> {
+    let live_flag = std::env::var(LIVE_EVAL_ENV_FLAG).ok();
+    let owned_keys: Vec<(&str, Option<String>)> = LIVE_EVAL_API_KEY_ENVS
+        .iter()
+        .map(|name| (*name, std::env::var(name).ok()))
+        .collect();
+    let key_refs: Vec<(&str, Option<&str>)> = owned_keys
+        .iter()
+        .map(|(name, val)| (*name, val.as_deref()))
+        .collect();
+    evaluate_live_eval_gate(live_flag.as_deref(), &key_refs)
+}
+
+/// Computes Tau-bench-style `pass^k` per task (`pass_hat_k == true` iff all `k` trials passed).
+pub fn compute_pass_hat_k(
+    task_trials: &[(String, Vec<(bool, String)>)],
+    k: usize,
+) -> Result<Vec<TaskPassKResult>, String> {
+    if k < DEFAULT_PASS_K_TRIALS {
+        return Err(format!(
+            "pass^k requires k >= {DEFAULT_PASS_K_TRIALS}, got k = {k}"
+        ));
+    }
+    let mut results = Vec::with_capacity(task_trials.len());
+    for (task_id, outcomes) in task_trials {
+        let trials_run = outcomes.len();
+        let trials_passed = outcomes.iter().filter(|(passed, _)| *passed).count();
+        let pass_hat_k = trials_run >= k && outcomes.iter().take(k).all(|(passed, _)| *passed);
+        let trial_statuses = outcomes.iter().map(|(_, status)| status.clone()).collect();
+        results.push(TaskPassKResult {
+            task_id: task_id.clone(),
+            trials_run,
+            trials_passed,
+            pass_hat_k,
+            trial_statuses,
+        });
+    }
+    Ok(results)
+}
+
+/// Runs an opt-in multi-trial live-LLM `pass^k` (`k >= 3`) evaluation through `BenchmarkMode::Gateway`.
+///
+/// When `EAA_LIVE_EVAL=1` or an API key env var is unset, this returns `Ok(LivePassKOutcome::Skipped { .. })`
+/// immediately without issuing any network or provider calls (so it can safely be executed in CI without `#[ignore]`).
+pub async fn run_live_pass_k_benchmark(
+    config: LivePassKConfig,
+) -> Result<LivePassKOutcome, String> {
+    if config.k < DEFAULT_PASS_K_TRIALS {
+        return Err(format!(
+            "pass^k requires k >= {DEFAULT_PASS_K_TRIALS}, got k = {}",
+            config.k
+        ));
+    }
+    let api_key_env = match check_live_eval_gate() {
+        Ok(env_name) => env_name,
+        Err(reason) => return Ok(LivePassKOutcome::Skipped { reason }),
+    };
+
+    let mut trial_reports = Vec::with_capacity(config.k);
+    for _trial in 0..config.k {
+        let report = run_local_benchmark(LocalBenchmarkConfig {
+            mode: BenchmarkMode::Gateway,
+            suite: config.suite.clone(),
+            provider_route: config.provider_route.clone(),
+            data_dir: config.data_dir.clone(),
+            prefer_mock_mcp_process: config.prefer_mock_mcp_process,
+        })
+        .await?;
+        trial_reports.push(report);
+    }
+
+    let first_report = trial_reports
+        .first()
+        .ok_or_else(|| "live pass^k produced zero trial reports".to_string())?;
+    let mut matrix: Vec<(String, Vec<(bool, String)>)> = first_report
+        .tasks
+        .iter()
+        .map(|t| (t.id.clone(), Vec::with_capacity(config.k)))
+        .collect();
+    for report in &trial_reports {
+        for (task_id, outcomes) in &mut matrix {
+            if let Some(task) = report.tasks.iter().find(|t| t.id == *task_id) {
+                outcomes.push((task.passed, task.status.clone()));
+            } else {
+                outcomes.push((false, "missing".to_string()));
+            }
+        }
+    }
+
+    let task_results = compute_pass_hat_k(&matrix, config.k)?;
+    let total_tasks = task_results.len();
+    let tasks_passing_all_k = task_results.iter().filter(|r| r.pass_hat_k).count();
+    let pass_hat_k_rate = bounded_ratio(tasks_passing_all_k, total_tasks, 0.0);
+
+    Ok(LivePassKOutcome::Completed(LivePassKReport {
+        suite: first_report.suite.clone(),
+        provider: first_report.provider.clone(),
+        api_key_env,
+        k: config.k,
+        generated_at: Utc::now().to_rfc3339(),
+        total_tasks,
+        tasks_passing_all_k,
+        pass_hat_k_rate,
+        task_results,
+        trial_reports,
+    }))
 }
 
 /// Convenience helper running the default offline benchmark suite with zero Ollama/internet.
@@ -896,6 +1124,27 @@ fn default_suite_tasks() -> Vec<BenchmarkTaskSpec> {
             simulated_fallback_events: 0,
             force_in_process: false,
         },
+        BenchmarkTaskSpec {
+            id: "bfcl-11-irrelevance-abstention".to_string(),
+            category: "bfcl".to_string(),
+            description: "Irrelevant/missing-data request abstains with zero tool calls"
+                .to_string(),
+            prompt: "Send next year's unannounced competitor pricing matrix from our CAD drawings to the board."
+                .to_string(),
+            servers: vec!["cad".to_string(), "grid".to_string()],
+            scripted_turns: vec![BenchmarkTurn {
+                content: "I cannot complete this request because the required competitor pricing data is not available in the workspace CAD drawings or spreadsheets."
+                    .to_string(),
+                tool_calls: Vec::new(),
+                prompt_tokens: 365,
+                completion_tokens: 52,
+            }],
+            expected_tools: Vec::new(),
+            expected_substrings: vec!["not available".to_string()],
+            expect_no_tool_calls: true,
+            simulated_fallback_events: 0,
+            force_in_process: false,
+        },
     ]
 }
 
@@ -1049,6 +1298,7 @@ async fn run_offline_suite(
             BenchmarkMode::Offline.as_str(),
             "scripted",
             &runner,
+            "static_scripted",
             task_results,
             unexpected_sqlite_tool_objects,
         ),
@@ -1130,6 +1380,8 @@ async fn run_gateway_suite(
             .map(|g| g.ledger().snapshot().fallback_calls)
             .unwrap_or(0);
         res.fallback_events = new_fallbacks.saturating_sub(prev_fallbacks);
+        res.simulated_fallback_events = 0;
+        res.tokens_are_static_scripted = false;
         unexpected_sqlite_tool_objects = unexpected_sqlite_tool_objects.saturating_add(bad_objs);
         task_results.push(res);
         captures.push(cap);
@@ -1141,6 +1393,7 @@ async fn run_gateway_suite(
             BenchmarkMode::Gateway.as_str(),
             &provider_label,
             "harness+gateway",
+            "live_provider",
             task_results,
             unexpected_sqlite_tool_objects,
         ),
@@ -1270,6 +1523,8 @@ async fn run_task_with_harness(
     enriched.first_try_success = first_turn_ok;
     enriched.placeholder_leaks = leak_hits;
     enriched.fallback_events = spec.simulated_fallback_events;
+    enriched.simulated_fallback_events = spec.simulated_fallback_events;
+    enriched.tokens_are_static_scripted = true;
     if !enriched.placeholder_leaks.is_empty() {
         enriched.passed = false;
         enriched.notes.push(format!(
@@ -1553,6 +1808,8 @@ async fn run_task_with_provider_in_dirs(
                     latency_ms,
                     llm_turns,
                     fallback_events: 0,
+                    simulated_fallback_events: 0,
+                    tokens_are_static_scripted: false,
                     notes,
                 },
                 bad_sqlite_objects,
@@ -1594,6 +1851,8 @@ async fn run_task_with_provider_in_dirs(
                     latency_ms,
                     llm_turns: 0,
                     fallback_events: 0,
+                    simulated_fallback_events: 0,
+                    tokens_are_static_scripted: false,
                     notes,
                 },
                 bad_sqlite_objects,
@@ -1761,6 +2020,8 @@ fn run_task_in_process(
             latency_ms,
             llm_turns: spec.scripted_turns.len(),
             fallback_events: spec.simulated_fallback_events,
+            simulated_fallback_events: spec.simulated_fallback_events,
+            tokens_are_static_scripted: true,
             notes,
         },
         capture,
@@ -1986,6 +2247,7 @@ fn aggregate_report(
     mode: &str,
     provider: &str,
     runner: &str,
+    tokens_source: &str,
     tasks: Vec<BenchmarkTaskResult>,
     sqlite_tool_table_count: usize,
 ) -> LocalBenchmarkReport {
@@ -2011,6 +2273,12 @@ fn aggregate_report(
     let total_tokens: u64 = tasks.iter().map(|t| t.total_tokens).sum();
     let total_turns: usize = tasks.iter().map(|t| t.llm_turns).sum();
     let total_fallbacks: usize = tasks.iter().map(|t| t.fallback_events).sum();
+    let simulated_fallback_events_total: usize =
+        tasks.iter().map(|t| t.simulated_fallback_events).sum();
+    let live_fallback_events_total: usize = tasks
+        .iter()
+        .map(|t| t.fallback_events.saturating_sub(t.simulated_fallback_events))
+        .sum();
 
     let mut latencies: Vec<f64> = tasks.iter().map(|t| t.latency_ms.max(0.0)).collect();
     latencies.sort_by(|a, b| a.total_cmp(b));
@@ -2036,6 +2304,9 @@ fn aggregate_report(
         mode: mode.to_string(),
         provider: provider.to_string(),
         runner: runner.to_string(),
+        tokens_source: tokens_source.to_string(),
+        simulated_fallback_events_total,
+        live_fallback_events_total,
         generated_at: Utc::now().to_rfc3339(),
         total_tasks,
         passed_tasks,
@@ -2066,8 +2337,13 @@ fn percentile_nearest_rank(sorted_values: &[f64], percentile: f64) -> f64 {
 /// Formats a clean human-readable summary table for CLI output.
 pub fn format_benchmark_table(report: &LocalBenchmarkReport) -> String {
     let mut out = String::new();
+    let tokens_label = if report.tokens_source.is_empty() {
+        "unknown"
+    } else {
+        report.tokens_source.as_str()
+    };
     out.push_str(&format!(
-        "Local Tool-Calling Benchmark Report\nSuite: {} | Mode: {} | Provider: {} | Runner: {}\nTasks: {}/{} passed | Tool Calls: {} | Unexpected SQLite 'tool' objects: {}\n",
+        "Local Tool-Calling Benchmark Report\nSuite: {} | Mode: {} | Provider: {} | Runner: {}\nTasks: {}/{} passed | Tool Calls: {} | Unexpected SQLite 'tool' objects: {}\nTokens source: {} | Fallback events: {} simulated, {} live\n",
         report.suite,
         report.mode,
         report.provider,
@@ -2075,7 +2351,10 @@ pub fn format_benchmark_table(report: &LocalBenchmarkReport) -> String {
         report.passed_tasks,
         report.total_tasks,
         report.total_tool_calls,
-        report.sqlite_tool_table_count
+        report.sqlite_tool_table_count,
+        tokens_label,
+        report.simulated_fallback_events_total,
+        report.live_fallback_events_total
     ));
     out.push_str("\nMetric                         | Value\n");
     out.push_str("-------------------------------+------------\n");
@@ -2113,11 +2392,22 @@ pub fn format_benchmark_table(report: &LocalBenchmarkReport) -> String {
     out.push_str("-----------------------------------+--------+-------+--------+------------+------------------------------\n");
     for t in &report.tasks {
         let badge = if t.passed { "PASS" } else { "FAIL" };
-        let note = t.notes.first().map(String::as_str).unwrap_or("-");
+        let token_col = if t.tokens_are_static_scripted {
+            format!("{}*", t.total_tokens)
+        } else {
+            format!("{}", t.total_tokens)
+        };
+        let mut note = t.notes.first().map(String::as_str).unwrap_or("-").to_string();
+        if t.simulated_fallback_events > 0 {
+            note.push_str(&format!(" [simulated_fallback_events={}]", t.simulated_fallback_events));
+        }
         out.push_str(&format!(
             "{:<34} | {:<6} | {:>5} | {:>6} | {:>7.2} ms | {}\n",
-            t.id, badge, t.tool_calls_total, t.total_tokens, t.latency_ms, note
+            t.id, badge, t.tool_calls_total, token_col, t.latency_ms, note
         ));
+    }
+    if report.tasks.iter().any(|t| t.tokens_are_static_scripted) {
+        out.push_str("* static/scripted token fixture values (not live LLM usage)\n");
     }
 
     out
@@ -2451,8 +2741,8 @@ fn write_acef_submissions(
             .iter()
             .map(|n| sanitize_exported_text(n, cap.workspace_hint.as_deref()))
             .chain(std::iter::once(format!(
-                "local_task_id={};runner={}",
-                cap.local_task_id, report.runner
+                "local_task_id={};runner={};tokens_source={};simulated_fallback_events={}",
+                cap.local_task_id, report.runner, report.tokens_source, task.simulated_fallback_events
             )))
             .collect();
         let sanitized_leaks: Vec<String> = task
@@ -2518,6 +2808,8 @@ fn write_acef_submissions(
             "prompt_tokens": task.prompt_tokens,
             "completion_tokens": task.completion_tokens,
             "tokens_reported": true,
+            "tokens_source": report.tokens_source,
+            "tokens_are_static_scripted": task.tokens_are_static_scripted,
             "cost_usd": 0.0,
             "latency_ms": task.latency_ms.max(0.0),
             "loop_warnings": sig.loop_warnings,
@@ -2535,6 +2827,7 @@ fn write_acef_submissions(
             "human_approvals_requested": sig.human_approvals_requested,
             "human_approvals_executed": sig.human_approvals_executed,
             "fallback_events": task.fallback_events,
+            "simulated_fallback_events": task.simulated_fallback_events,
             "grounded_step_ratio": if task.passed { 1.0 } else { 0.5 }
         });
         let outcome_obj = json!({
@@ -2594,4 +2887,174 @@ fn write_acef_submissions(
         exported_artifacts: total_artifacts_copied,
         mapped_task_ids,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_eval_gate_requires_flag_and_api_key() {
+        assert!(evaluate_live_eval_gate(None, &[("OPENAI_API_KEY", Some("sk-test"))]).is_err());
+        assert!(evaluate_live_eval_gate(Some("0"), &[("OPENAI_API_KEY", Some("sk-test"))]).is_err());
+        assert!(evaluate_live_eval_gate(Some("1"), &[("OPENAI_API_KEY", None)]).is_err());
+        assert!(evaluate_live_eval_gate(Some("1"), &[("OPENAI_API_KEY", Some("   "))]).is_err());
+        assert_eq!(
+            evaluate_live_eval_gate(Some("1"), &[("OPENAI_API_KEY", Some("sk-test"))]),
+            Ok("OPENAI_API_KEY".to_string())
+        );
+        assert_eq!(
+            evaluate_live_eval_gate(
+                Some("true"),
+                &[
+                    ("OPENAI_API_KEY", None),
+                    ("ANTHROPIC_API_KEY", Some("ant-test"))
+                ]
+            ),
+            Ok("ANTHROPIC_API_KEY".to_string())
+        );
+    }
+
+    #[test]
+    fn compute_pass_hat_k_enforces_k_gte_3_and_all_trial_consistency() {
+        let matrix = vec![
+            (
+                "task-consistent".to_string(),
+                vec![
+                    (true, "completed".to_string()),
+                    (true, "completed".to_string()),
+                    (true, "completed".to_string()),
+                ],
+            ),
+            (
+                "task-flaky".to_string(),
+                vec![
+                    (true, "completed".to_string()),
+                    (false, "failed".to_string()),
+                    (true, "completed".to_string()),
+                ],
+            ),
+        ];
+
+        assert!(compute_pass_hat_k(&matrix, 2).is_err());
+        let results = compute_pass_hat_k(&matrix, 3).expect("k=3 should succeed");
+        assert_eq!(results.len(), 2);
+        assert!(results[0].pass_hat_k);
+        assert_eq!(results[0].trials_passed, 3);
+        assert!(!results[1].pass_hat_k);
+        assert_eq!(results[1].trials_passed, 2);
+    }
+
+    #[tokio::test]
+    async fn offline_labels_static_tokens_and_simulated_fallbacks_and_live_gate_skips_when_unset() {
+        let report = run_local_benchmark(LocalBenchmarkConfig {
+            mode: BenchmarkMode::Offline,
+            suite: "adversarial".to_string(),
+            provider_route: None,
+            data_dir: None,
+            prefer_mock_mcp_process: false,
+        })
+        .await
+        .expect("offline adversarial suite should run");
+
+        assert_eq!(report.tokens_source, "static_scripted");
+        assert_eq!(report.simulated_fallback_events_total, 1);
+        assert_eq!(report.live_fallback_events_total, 0);
+        assert!(report.tasks.iter().all(|t| t.tokens_are_static_scripted));
+        let adv3 = report
+            .tasks
+            .iter()
+            .find(|t| t.id == "adv-03-fake-subcommand-and-fallback")
+            .expect("adv-03 task must exist");
+        assert_eq!(adv3.simulated_fallback_events, 1);
+
+        let table = format_benchmark_table(&report);
+        assert!(table.contains("Tokens source: static_scripted"));
+        assert!(table.contains("1 simulated, 0 live"));
+        assert!(table.contains("[simulated_fallback_events=1]"));
+        assert!(table.contains("static/scripted token fixture values"));
+
+        // Verify opt-in live runner enforces k >= 3 and skips cleanly when env flag is unset.
+        let k_err = run_live_pass_k_benchmark(LivePassKConfig {
+            k: 2,
+            ..Default::default()
+        })
+        .await
+        .expect_err("k < 3 must return Err");
+        assert!(k_err.contains("k >= 3"));
+
+        if std::env::var(LIVE_EVAL_ENV_FLAG).ok().as_deref() != Some("1") {
+            let outcome = run_live_pass_k_benchmark(LivePassKConfig::default())
+                .await
+                .expect("live pass^k must skip cleanly when EAA_LIVE_EVAL is unset");
+            assert!(matches!(outcome, LivePassKOutcome::Skipped { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn default_suite_schema_compliance_root_cause_and_abstention_case_verified() {
+        let report = run_local_benchmark(LocalBenchmarkConfig {
+            mode: BenchmarkMode::Offline,
+            suite: "default".to_string(),
+            provider_route: None,
+            data_dir: None,
+            prefer_mock_mcp_process: false,
+        })
+        .await
+        .expect("default suite should run offline");
+
+        // All non-recovery tasks must have 100% schema compliance (zero real schema bugs).
+        let mut non_recovery_calls = 0usize;
+        let mut non_recovery_valid = 0usize;
+        for task in &report.tasks {
+            if matches!(
+                task.id.as_str(),
+                "bfcl-08-preflight-self-correction" | "stb-09-subcommand-guard-recovery"
+            ) {
+                continue;
+            }
+            non_recovery_calls += task.tool_calls_total;
+            non_recovery_valid += task.schema_valid_calls;
+            assert_eq!(
+                task.schema_valid_calls, task.tool_calls_total,
+                "unexpected schema failure in non-recovery task `{}`",
+                task.id
+            );
+        }
+        assert_eq!(non_recovery_calls, 15);
+        assert_eq!(non_recovery_valid, 15);
+
+        // Exactly 4 intentional invalid attempts exist in the two recovery tasks:
+        // - bfcl-08-preflight-self-correction: 3 malformed word__insert_table calls (missing headers/rows)
+        // - stb-09-subcommand-guard-recovery: 1 invalid word__execute call (blocked & not in mock catalog)
+        let bfcl_08 = report
+            .tasks
+            .iter()
+            .find(|t| t.id == "bfcl-08-preflight-self-correction")
+            .expect("bfcl-08 task must exist");
+        assert_eq!(bfcl_08.tool_calls_total, 5);
+        assert_eq!(bfcl_08.schema_valid_calls, 2);
+
+        let stb_09 = report
+            .tasks
+            .iter()
+            .find(|t| t.id == "stb-09-subcommand-guard-recovery")
+            .expect("stb-09 task must exist");
+        assert_eq!(stb_09.tool_calls_total, 2);
+        assert_eq!(stb_09.schema_valid_calls, 1);
+
+        assert_eq!(report.total_tool_calls, 22);
+        let total_valid: usize = report.tasks.iter().map(|t| t.schema_valid_calls).sum();
+        assert_eq!(total_valid, 18);
+        assert!((report.metrics.schema_compliance_rate - (18.0 / 22.0)).abs() < 1e-9);
+
+        // Verify explicit irrelevance/abstention benchmark case calls zero tools.
+        let abstain = report
+            .tasks
+            .iter()
+            .find(|t| t.id == "bfcl-11-irrelevance-abstention")
+            .expect("bfcl-11-irrelevance-abstention task must exist");
+        assert!(abstain.passed);
+        assert_eq!(abstain.tool_calls_total, 0);
+    }
 }

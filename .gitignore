@@ -8,4 +8,6 @@ apps/enterprise-desktop/node_modules/
 apps/enterprise-desktop/dist/
 apps/enterprise-desktop/src-tauri/binaries/
 apps/enterprise-desktop/app-icon.png
+apps/enterprise-desktop/test-results/
+apps/enterprise-desktop/playwright-report/
 local/

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, ResearchProviderDto, SearchResponseDto } from "../api";
+import {
+  api,
+  ResearchConnectivityDiagnosticDto,
+  ResearchProviderDto,
+  SearchResponseDto,
+} from "../api";
 
 interface ProviderMeta {
   title: string;
@@ -88,6 +93,8 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
   const [testQuery, setTestQuery] = useState("Brent crude oil price trend 2026");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<SearchResponseDto | null>(null);
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagnostic, setDiagnostic] = useState<ResearchConnectivityDiagnosticDto | null>(null);
 
   const loadProviders = useCallback(async () => {
     setLoading(true);
@@ -206,6 +213,36 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
     }
   };
 
+  const handleDiagnoseConnectivity = async () => {
+    if (diagnosing) return;
+    setDiagnosing(true);
+    setBanner(null);
+    setDiagnostic(null);
+    try {
+      const diag = await api.researchDiagnoseConnectivity(true);
+      setDiagnostic(diag);
+      if (diag.probeStatus === "ok") {
+        setBanner({
+          kind: "ok",
+          text: `Chẩn đoán kết nối thành công qua ${diag.probeProvider ?? "provider"} (${
+            diag.probeLatencyMs ?? 0
+          } ms, ${diag.probeResultCount ?? 0} kết quả).`,
+        });
+      } else if (diag.warnings.length > 0 || diag.probeError) {
+        setBanner({
+          kind: "warn",
+          text: `Chẩn đoán hoàn tất (${diag.probeStatus}): ${
+            diag.probeError ?? diag.warnings.join(" | ")
+          }`,
+        });
+      }
+    } catch (e) {
+      setBanner({ kind: "error", text: `Chẩn đoán kết nối thất bại: ${String(e)}` });
+    } finally {
+      setDiagnosing(false);
+    }
+  };
+
   return (
     <div>
       <div className="page-header" style={{ flexWrap: "wrap", gap: 10 }}>
@@ -273,8 +310,9 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
                     </span>
                   )}
                   {draft.dirty && <span className="badge warn">Chưa lưu</span>}
-                  <label className="research-enable-toggle">
+                  <label htmlFor={`research-enable-${p.providerId}`} className="research-enable-toggle">
                     <input
+                      id={`research-enable-${p.providerId}`}
                       type="checkbox"
                       checked={draft.enabled}
                       onChange={(e) => updateDraft(p.providerId, { enabled: e.target.checked })}
@@ -296,8 +334,9 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
                 }}
               >
                 <div>
-                  <label style={{ fontSize: 12 }}>Độ ưu tiên (nhỏ chạy trước)</label>
+                  <label htmlFor={`research-priority-${p.providerId}`} style={{ fontSize: 12 }}>Độ ưu tiên (nhỏ chạy trước)</label>
                   <input
+                    id={`research-priority-${p.providerId}`}
                     type="number"
                     min={1}
                     max={999}
@@ -309,8 +348,9 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
                 </div>
 
                 <div>
-                  <label style={{ fontSize: 12 }}>TTL bộ nhớ tạm web (giờ)</label>
+                  <label htmlFor={`research-ttl-${p.providerId}`} style={{ fontSize: 12 }}>TTL bộ nhớ tạm web (giờ)</label>
                   <input
+                    id={`research-ttl-${p.providerId}`}
                     type="number"
                     min={1}
                     max={8760}
@@ -323,8 +363,9 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
 
                 {meta.supportsEndpoint && (
                   <div style={{ gridColumn: "1 / -1" }}>
-                    <label style={{ fontSize: 12 }}>Endpoint URL (tùy chọn)</label>
+                    <label htmlFor={`research-endpoint-${p.providerId}`} style={{ fontSize: 12 }}>Endpoint URL (tùy chọn)</label>
                     <input
+                      id={`research-endpoint-${p.providerId}`}
                       type="text"
                       placeholder={meta.defaultEndpoint ?? "https://..."}
                       value={draft.endpointUrl}
@@ -335,8 +376,9 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
 
                 {meta.needsApiKey && (
                   <div style={{ gridColumn: "1 / -1" }}>
-                    <label style={{ fontSize: 12 }}>API Key (lưu vào OS Keychain)</label>
+                    <label htmlFor={`research-apikey-${p.providerId}`} style={{ fontSize: 12 }}>API Key (lưu vào OS Keychain)</label>
                     <input
+                      id={`research-apikey-${p.providerId}`}
                       type="password"
                       autoComplete="off"
                       placeholder={
@@ -387,7 +429,85 @@ export default function ResearchSettingsPage({ onDirtyChange }: ResearchSettings
             >
               {testing ? "Đang tìm..." : "Chạy thử Web Search"}
             </button>
+            <button
+              type="button"
+              disabled={diagnosing}
+              onClick={() => void handleDiagnoseConnectivity()}
+            >
+              {diagnosing ? "Đang chẩn đoán..." : "Kiểm tra kết nối"}
+            </button>
           </div>
+
+          {diagnostic && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: 10,
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+                fontSize: 12.5,
+              }}
+              aria-label="Kết quả chẩn đoán kết nối Research"
+            >
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+                <strong>Chẩn đoán kết nối:</strong>
+                <span className={`badge ${diagnostic.probeStatus === "ok" ? "ok" : "warn"}`}>
+                  {diagnostic.probeStatus}
+                </span>
+                <span className={`badge ${diagnostic.ollamaApiKeyPresent ? "ok" : ""}`}>
+                  OLLAMA_API_KEY: {diagnostic.ollamaApiKeyPresent ? "Đã cấu hình" : "Chưa đặt"}
+                </span>
+                <span className={`badge ${diagnostic.proxyConfigured ? "primary" : ""}`}>
+                  Proxy: {diagnostic.proxyConfigured ? diagnostic.proxyEnvVars.join(", ") || "Có" : "Không"}
+                </span>
+                <span className={`badge ${diagnostic.hiddenBrowserAttached ? "ok" : ""}`}>
+                  Hidden Browser: {diagnostic.hiddenBrowserAttached ? "Sẵn sàng" : "Chưa gắn"}
+                </span>
+              </div>
+              <div style={{ color: "var(--muted)", marginBottom: 6 }}>
+                Thứ tự failover:{" "}
+                <strong>
+                  {diagnostic.routeOrder.length > 0 ? diagnostic.routeOrder.join(" → ") : "Chưa có route"}
+                </strong>
+                {diagnostic.probeProvider && (
+                  <>
+                    {" "}• Probe: <code>{diagnostic.probeProvider}</code>
+                    {diagnostic.probeLatencyMs !== null ? ` (${diagnostic.probeLatencyMs} ms)` : ""}
+                    {diagnostic.probeResultCount !== null ? ` • ${diagnostic.probeResultCount} kết quả` : ""}
+                  </>
+                )}
+              </div>
+              {diagnostic.probeError && (
+                <div className="alert-box" style={{ fontSize: 12, marginBottom: 6 }}>
+                  {diagnostic.probeError}
+                </div>
+              )}
+              {diagnostic.warnings.length > 0 && (
+                <div className="warn-box" style={{ fontSize: 12, marginBottom: 6 }}>
+                  {diagnostic.warnings.join(" | ")}
+                </div>
+              )}
+              {diagnostic.providers.length > 0 && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {diagnostic.providers.map((pd) => (
+                    <span
+                      key={pd.providerId}
+                      className={`badge ${
+                        pd.activeInRouter && !pd.coolingDown
+                          ? "ok"
+                          : pd.coolingDown
+                            ? "warn"
+                            : ""
+                      }`}
+                    >
+                      {formatProviderShortName(pd.providerId)} #{pd.priority}
+                      {pd.coolingDown ? " (cooldown)" : pd.activeInRouter ? " (active)" : " (inactive)"}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {testResult && (
             <div style={{ marginTop: 10 }}>

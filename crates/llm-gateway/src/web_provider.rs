@@ -710,6 +710,38 @@ impl WebAccountProvider {
                                 );
                             }
                         }
+                        WebStreamEvent::Replace(snapshot) => {
+                            if !saw_first_chunk && !snapshot.is_empty() {
+                                saw_first_chunk = true;
+                                ttft_ms = Some(send_started.elapsed().as_millis() as u64);
+                                self.clear_auto_recovery_budget();
+                            }
+                            // Rebuild parser, content, and tool calls cleanly from the authoritative
+                            // cumulative snapshot so mid-stream prefix mutations (e.g. Gemini URL
+                            // auto-linking) never corrupt `<eaa_tool>` JSON or Markdown links.
+                            let prev_len = full_content.len();
+                            parser = StreamXmlToolParser::new();
+                            full_content.clear();
+                            tool_calls.clear();
+                            completion_token_counter = LocalTokenCounter::default();
+                            completion_token_counter.push_str(&snapshot);
+                            for parsed in parser.push_chunk(&snapshot) {
+                                dispatch_parser_event(
+                                    parsed,
+                                    &mut full_content,
+                                    &mut tool_calls,
+                                    None,
+                                );
+                            }
+                            if let Some(cb) = on_event.as_ref()
+                                && full_content.len() > prev_len
+                                && full_content.is_char_boundary(prev_len)
+                            {
+                                cb(StreamEvent::TextDelta(
+                                    full_content[prev_len..].to_string(),
+                                ));
+                            }
+                        }
                         WebStreamEvent::Heartbeat => {
                             tracing::trace!(
                                 provider = %self.id,
@@ -1930,6 +1962,32 @@ mod tests {
         assert_ne!(
             chatgpt.tab_concurrency_key(),
             chatgpt_work.tab_concurrency_key()
+        );
+    }
+
+    #[tokio::test]
+    async fn web_stream_replace_event_rebuilds_clean_content_without_url_corruption() {
+        let transport = Arc::new(RecordingMockTransport::new(vec![vec![
+            WebStreamEvent::Delta(
+                "Theo [VTC News]([https://vtcnews.vn/gia-dau-](https://vtcnews.vn/gia-dau-)".into(),
+            ),
+            WebStreamEvent::Replace(
+                "Theo [VTC News](https://vtcnews.vn/gia-dau-28-12.html) hôm nay.".into(),
+            ),
+            WebStreamEvent::Done,
+        ]]));
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, transport);
+        let req = ChatRequest {
+            messages: vec![Message::user("check oil price")],
+            tools: Vec::new(),
+        };
+        let resp = provider
+            .chat_normalized(req, &GatewayRequestOptions::default())
+            .await
+            .expect("replace snapshot stream should succeed");
+        assert_eq!(
+            resp.content,
+            "Theo [VTC News](https://vtcnews.vn/gia-dau-28-12.html) hôm nay."
         );
     }
 }

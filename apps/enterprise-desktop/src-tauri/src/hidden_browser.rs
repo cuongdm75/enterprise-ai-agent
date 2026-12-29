@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -224,9 +224,21 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> Option<&'static str> {
     }
 }
 
-/// Validates that a URL is safe to load in the hidden research WebView:
-/// only `http`/`https`, no embedded credentials, and no loopback/private/local/metadata hosts.
-pub fn is_safe_http_url(url: &Url) -> Result<(), String> {
+fn check_ip_addr_safe(ip: IpAddr) -> Result<(), String> {
+    let reason = match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    };
+    if let Some(r) = reason {
+        return Err(format!("IP {ip} falls within blocked range ({r})"));
+    }
+    Ok(())
+}
+
+fn is_safe_http_url_with_resolver<F>(url: &Url, resolve: F) -> Result<(), String>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<IpAddr>>,
+{
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -259,15 +271,167 @@ pub fn is_safe_http_url(url: &Url) -> Result<(), String> {
         return Err(format!("local/internal host '{host}' is blocked"));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let reason = match ip {
-            IpAddr::V4(v4) => is_blocked_ipv4(v4),
-            IpAddr::V6(v6) => is_blocked_ipv6(v6),
-        };
-        if let Some(r) = reason {
-            return Err(format!("IP {ip} falls within blocked range ({r})"));
-        }
+        return check_ip_addr_safe(ip);
+    }
+
+    let port = url.port_or_known_default().unwrap_or(80);
+    let resolved_ips = resolve(&host, port).map_err(|err| {
+        format!("DNS resolution failed for host '{host}' during SSRF check: {err}")
+    })?;
+    if resolved_ips.is_empty() {
+        return Err(format!(
+            "DNS resolution returned no addresses for host '{host}'"
+        ));
+    }
+    for ip in resolved_ips {
+        check_ip_addr_safe(ip)?;
     }
     Ok(())
+}
+
+/// Validates that a URL is safe to load in the hidden research WebView:
+/// only `http`/`https`, no embedded credentials, and no loopback/private/local/metadata hosts
+/// (including DNS resolution checks against rebinding).
+pub fn is_safe_http_url(url: &Url) -> Result<(), String> {
+    is_safe_http_url_with_resolver(url, |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(|iter| iter.map(|addr| addr.ip()).collect())
+    })
+}
+
+fn normalize_host_for_match(host: &str) -> String {
+    let lower = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+fn is_allowed_snapshot_host(expected: Option<&str>, delivered: Option<&str>, is_serp: bool) -> bool {
+    match (expected, delivered) {
+        (Some(exp), Some(got)) => {
+            if is_serp {
+                let exp_l = exp.trim_end_matches('.').to_ascii_lowercase();
+                let got_l = got.trim_end_matches('.').to_ascii_lowercase();
+                got_l == exp_l
+                    || is_subdomain_of(&got_l, &exp_l)
+                    || is_subdomain_of(&exp_l, &got_l)
+                    || (host_search_family(&exp_l).is_some()
+                        && host_search_family(&exp_l) == host_search_family(&got_l))
+            } else {
+                let exp_norm = normalize_host_for_match(exp);
+                let got_norm = normalize_host_for_match(got);
+                got_norm == exp_norm || is_subdomain_of(&got_norm, &exp_norm)
+            }
+        }
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+fn deliver_snapshot_with_validator<F>(
+    pending: &StdMutex<HashMap<String, PendingSnapshot>>,
+    request_id: &str,
+    url: String,
+    html: String,
+    validate_url: F,
+) where
+    F: FnOnce(&Url) -> Result<(), String>,
+{
+    let req_id = request_id.trim();
+    if url.trim().is_empty() || url.eq_ignore_ascii_case("about:blank") {
+        tracing::debug!(request_id = req_id, "ignoring blank hidden WebView snapshot");
+        return;
+    }
+    if req_id.is_empty() {
+        tracing::warn!(
+            url = %url,
+            "ignoring hidden WebView snapshot with empty request_id"
+        );
+        return;
+    }
+
+    let delivered_url = match Url::parse(&url) {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(request_id = req_id, url = %url, error = %err, "ignoring snapshot with invalid URL");
+            return;
+        }
+    };
+
+    // Run URL safety & DNS resolution outside the pending mutex lock.
+    let url_safety = validate_url(&delivered_url);
+
+    let sender = pending
+        .lock()
+        .ok()
+        .and_then(|mut map| {
+            let entry = map.get(req_id)?;
+            if let Err(reason) = &url_safety {
+                tracing::warn!(
+                    request_id = req_id,
+                    url = %url,
+                    reason = %reason,
+                    "dropping hidden WebView snapshot from unsafe redirect target"
+                );
+                return if !entry.is_serp {
+                    map.remove(req_id).map(|_| None)
+                } else {
+                    None
+                };
+            }
+
+            let delivered_host = delivered_url.host_str().map(|h| h.to_ascii_lowercase());
+            if !is_allowed_snapshot_host(
+                entry.expected_host.as_deref(),
+                delivered_host.as_deref(),
+                entry.is_serp,
+            ) {
+                tracing::warn!(
+                    request_id = req_id,
+                    is_serp = entry.is_serp,
+                    expected_host = ?entry.expected_host,
+                    delivered_host = ?delivered_host,
+                    "dropping hidden WebView snapshot with mismatched host"
+                );
+                return None;
+            }
+
+            if entry.is_serp {
+                let delivered_query = extract_normalized_query_param(&delivered_url);
+                if let (Some(exp_q), Some(got_q)) = (&entry.expected_query, &delivered_query)
+                    && exp_q != got_q
+                {
+                    tracing::debug!(
+                        request_id = req_id,
+                        expected_query = %exp_q,
+                        delivered_query = %got_q,
+                        "dropping SERP snapshot with mismatched query"
+                    );
+                    return None;
+                }
+            }
+            Some(map.remove(req_id))
+        })
+        .flatten();
+
+    if let Some(pending_entry) = sender {
+        tracing::debug!(
+            request_id = req_id,
+            url = %url,
+            html_len = html.len(),
+            "delivered hidden WebView snapshot"
+        );
+        let _ = pending_entry.tx.send(BrowserPageSnapshot { url, html });
+    } else {
+        tracing::debug!(
+            request_id = req_id,
+            url = %url,
+            "ignoring late or unmatched hidden WebView snapshot"
+        );
+    }
 }
 
 fn build_capture_eval_script(request_id: &str, is_serp: bool) -> String {
@@ -322,97 +486,7 @@ impl TauriHiddenBrowserBackend {
     }
 
     pub fn deliver_snapshot(&self, request_id: &str, url: String, html: String) {
-        let req_id = request_id.trim();
-        if url.trim().is_empty() || url.eq_ignore_ascii_case("about:blank") {
-            tracing::debug!(request_id = req_id, "ignoring blank hidden WebView snapshot");
-            return;
-        }
-        if req_id.is_empty() {
-            tracing::warn!(
-                url = %url,
-                "ignoring hidden WebView snapshot with empty request_id"
-            );
-            return;
-        }
-
-        let delivered_url = match Url::parse(&url) {
-            Ok(u) => u,
-            Err(err) => {
-                tracing::warn!(request_id = req_id, url = %url, error = %err, "ignoring snapshot with invalid URL");
-                return;
-            }
-        };
-
-        let sender = self
-            .pending
-            .lock()
-            .ok()
-            .and_then(|mut map| {
-                let entry = map.get(req_id)?;
-                if !entry.is_serp {
-                    if let Err(reason) = is_safe_http_url(&delivered_url) {
-                        tracing::warn!(
-                            request_id = req_id,
-                            url = %url,
-                            reason = %reason,
-                            "dropping hidden WebView snapshot from unsafe redirect target"
-                        );
-                        return map.remove(req_id).map(|_| None);
-                    }
-                    return Some(map.remove(req_id));
-                }
-
-                let delivered_host = delivered_url.host_str().map(|h| h.to_ascii_lowercase());
-                let host_ok = match (&entry.expected_host, &delivered_host) {
-                    (Some(exp), Some(got)) => {
-                        got == exp
-                            || is_subdomain_of(got, exp)
-                            || is_subdomain_of(exp, got)
-                            || (host_search_family(exp).is_some()
-                                && host_search_family(exp) == host_search_family(got))
-                    }
-                    _ => true,
-                };
-                if !host_ok {
-                    tracing::debug!(
-                        request_id = req_id,
-                        expected_host = ?entry.expected_host,
-                        delivered_host = ?delivered_host,
-                        "dropping SERP snapshot with mismatched host"
-                    );
-                    return None;
-                }
-                let delivered_query = extract_normalized_query_param(&delivered_url);
-                if let (Some(exp_q), Some(got_q)) = (&entry.expected_query, &delivered_query)
-                    && exp_q != got_q
-                {
-                    tracing::debug!(
-                        request_id = req_id,
-                        expected_query = %exp_q,
-                        delivered_query = %got_q,
-                        "dropping SERP snapshot with mismatched query"
-                    );
-                    return None;
-                }
-                Some(map.remove(req_id))
-            })
-            .flatten();
-
-        if let Some(pending) = sender {
-            tracing::debug!(
-                request_id = req_id,
-                url = %url,
-                html_len = html.len(),
-                "delivered hidden WebView snapshot"
-            );
-            let _ = pending.tx.send(BrowserPageSnapshot { url, html });
-        } else {
-            tracing::debug!(
-                request_id = req_id,
-                url = %url,
-                "ignoring late or unmatched hidden WebView snapshot"
-            );
-        }
+        deliver_snapshot_with_validator(&self.pending, request_id, url, html, is_safe_http_url);
     }
 
     fn clear_request_state(&self, request_id: &str) {
@@ -980,8 +1054,11 @@ mod tests {
 
     #[test]
     fn is_safe_http_url_blocks_non_http_and_private_targets() {
-        assert!(is_safe_http_url(&Url::parse("https://www.google.com/search?q=rust").unwrap()).is_ok());
-        assert!(is_safe_http_url(&Url::parse("http://example.com/page").unwrap()).is_ok());
+        let public_resolver = |_host: &str, _port: u16| -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        };
+        assert!(is_safe_http_url_with_resolver(&Url::parse("https://www.google.com/search?q=rust").unwrap(), public_resolver).is_ok());
+        assert!(is_safe_http_url_with_resolver(&Url::parse("http://example.com/page").unwrap(), public_resolver).is_ok());
         assert!(is_safe_http_url(&Url::parse("file:///etc/passwd").unwrap()).is_err());
         assert!(is_safe_http_url(&Url::parse("javascript:alert(1)").unwrap()).is_err());
         assert!(is_safe_http_url(&Url::parse("https://user:pass@example.com").unwrap()).is_err());
@@ -989,7 +1066,151 @@ mod tests {
         assert!(is_safe_http_url(&Url::parse("http://127.0.0.1/").unwrap()).is_err());
         assert!(is_safe_http_url(&Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()).is_err());
         assert!(is_safe_http_url(&Url::parse("http://10.0.0.5/").unwrap()).is_err());
+        assert!(is_safe_http_url(&Url::parse("http://100.64.0.1/").unwrap()).is_err());
+        assert!(is_safe_http_url(&Url::parse("http://224.0.0.1/").unwrap()).is_err());
+        assert!(is_safe_http_url(&Url::parse("http://0.0.0.0/").unwrap()).is_err());
         assert!(is_safe_http_url(&Url::parse("http://[::1]/").unwrap()).is_err());
         assert!(is_safe_http_url(&Url::parse("http://[::ffff:127.0.0.1]/").unwrap()).is_err());
+        assert!(is_safe_http_url(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()).is_err());
+        assert!(is_safe_http_url(&Url::parse("http://[fe80::1]/").unwrap()).is_err());
+        assert!(is_safe_http_url(&Url::parse("http://[fc00::1]/").unwrap()).is_err());
+    }
+
+    #[test]
+    fn is_safe_http_url_blocks_dns_rebinding_and_resolution_failures() {
+        let rebind_cases: Vec<(&str, Vec<IpAddr>)> = vec![
+            ("loopback", vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]),
+            ("private_10", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))]),
+            ("private_192", vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))]),
+            ("link_local", vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]),
+            ("cgnat", vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5))]),
+            ("multicast", vec![IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))]),
+            ("unspecified", vec![IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))]),
+            ("v6_loopback", vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+            (
+                "v4_mapped_v6_loopback",
+                vec![IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())],
+            ),
+            (
+                "mixed_public_and_private",
+                vec![
+                    IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+                ],
+            ),
+        ];
+
+        let target = Url::parse("https://rebind.example.org/data").unwrap();
+        for (label, ips) in rebind_cases {
+            let res = is_safe_http_url_with_resolver(&target, |_h, _p| Ok(ips.clone()));
+            assert!(res.is_err(), "expected DNS rebind case '{label}' to be blocked");
+        }
+
+        let empty_res = is_safe_http_url_with_resolver(&target, |_h, _p| Ok(vec![]));
+        assert!(empty_res.is_err(), "empty DNS answer must fail closed");
+
+        let err_res = is_safe_http_url_with_resolver(&target, |_h, _p| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "NXDOMAIN",
+            ))
+        });
+        assert!(err_res.is_err(), "DNS resolution error must fail closed");
+    }
+
+    #[test]
+    fn deliver_snapshot_enforces_request_id_and_safe_non_serp_redirect_allowlist() {
+        let public_ok = |u: &Url| {
+            is_safe_http_url_with_resolver(u, |_h, _p| {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+            })
+        };
+
+        // 1. Mismatched request_id is ignored and real entry remains pending.
+        let pending = StdMutex::new(HashMap::new());
+        let (tx, mut rx) = oneshot::channel();
+        pending.lock().unwrap().insert(
+            "req-1".to_string(),
+            PendingSnapshot {
+                expected_host: Some("example.com".to_string()),
+                expected_query: None,
+                is_serp: false,
+                tx,
+            },
+        );
+        deliver_snapshot_with_validator(
+            &pending,
+            "req-wrong",
+            "https://example.com/page".to_string(),
+            "<html>spoof</html>".to_string(),
+            public_ok,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(pending.lock().unwrap().contains_key("req-1"));
+
+        // 2. Non-SERP cross-host redirect is rejected.
+        deliver_snapshot_with_validator(
+            &pending,
+            "req-1",
+            "https://evil.example.net/steal".to_string(),
+            "<html>evil</html>".to_string(),
+            public_ok,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(pending.lock().unwrap().contains_key("req-1"));
+
+        // 3. Legitimate subdomain/www redirect for the same host is delivered.
+        deliver_snapshot_with_validator(
+            &pending,
+            "req-1",
+            "https://www.example.com/page".to_string(),
+            "<html>ok</html>".to_string(),
+            public_ok,
+        );
+        let snap = rx.try_recv().expect("expected valid snapshot");
+        assert_eq!(snap.html, "<html>ok</html>");
+        assert!(pending.lock().unwrap().is_empty());
+
+        // 4. Non-SERP unsafe redirect (e.g. loopback / metadata) is rejected and dropped.
+        let (tx2, mut rx2) = oneshot::channel();
+        pending.lock().unwrap().insert(
+            "req-2".to_string(),
+            PendingSnapshot {
+                expected_host: Some("example.com".to_string()),
+                expected_query: None,
+                is_serp: false,
+                tx: tx2,
+            },
+        );
+        deliver_snapshot_with_validator(
+            &pending,
+            "req-2",
+            "http://127.0.0.1:8080/internal".to_string(),
+            "<html>secret</html>".to_string(),
+            public_ok,
+        );
+        assert!(rx2.try_recv().is_err());
+        assert!(!pending.lock().unwrap().contains_key("req-2"));
+
+        // 5. Empty request_id is rejected.
+        let (tx3, mut rx3) = oneshot::channel();
+        pending.lock().unwrap().insert(
+            "req-3".to_string(),
+            PendingSnapshot {
+                expected_host: Some("example.com".to_string()),
+                expected_query: None,
+                is_serp: false,
+                tx: tx3,
+            },
+        );
+        deliver_snapshot_with_validator(
+            &pending,
+            "   ",
+            "https://example.com/page".to_string(),
+            "<html>ok</html>".to_string(),
+            public_ok,
+        );
+        assert!(rx3.try_recv().is_err());
+        assert!(pending.lock().unwrap().contains_key("req-3"));
     }
 }

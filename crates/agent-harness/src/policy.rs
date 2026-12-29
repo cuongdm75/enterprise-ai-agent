@@ -1585,21 +1585,69 @@ fn parse_ipv4_part(part: &str) -> Option<u64> {
     }
 }
 
-fn is_ssrf_guarded_tool(tool_name: &str) -> bool {
-    if matches!(
-        tool_name,
-        "research__web_search"
-            | "web_search"
-            | "research__web_read_urls"
+fn is_ssrf_guarded_inner_tool(inner: &str) -> bool {
+    let li = inner.trim().to_ascii_lowercase();
+    matches!(
+        li.as_str(),
+        "web_search"
+            | "web_read_url"
             | "web_read_urls"
-            | "research__deep_research"
             | "deep_research"
-    ) {
+            | "http_get"
+            | "http_post"
+            | "http_put"
+            | "http_patch"
+            | "http_delete"
+            | "http_head"
+            | "http_request"
+            | "http_fetch"
+            | "fetch"
+            | "fetch_url"
+            | "fetch_urls"
+            | "net_fetch"
+            | "curl"
+            | "wget"
+            | "download_url"
+            | "open_url"
+            | "browse_url"
+            | "browser_open"
+            | "web_fetch"
+            | "read_url"
+            | "read_urls"
+            | "http.get"
+            | "http.post"
+            | "http.put"
+            | "http.patch"
+            | "http.delete"
+            | "http.head"
+            | "http.request"
+            | "http.fetch"
+            | "web.search"
+            | "web.fetch"
+            | "web.read_url"
+            | "web.read_urls"
+            | "fetch.url"
+            | "net.fetch"
+            | "browser.open"
+            | "curl.run"
+    )
+}
+
+fn is_ssrf_guarded_tool(tool_name: &str) -> bool {
+    if is_ssrf_guarded_inner_tool(tool_name)
+        || matches!(
+            tool_name.trim().to_ascii_lowercase().as_str(),
+            "research__web_search" | "research__web_read_urls" | "research__deep_research"
+        )
+    {
         return true;
     }
-    let Some((server, _)) = tool_name.split_once("__") else {
+    let Some((server, inner)) = tool_name.split_once("__") else {
         return false;
     };
+    if is_ssrf_guarded_inner_tool(inner) {
+        return true;
+    }
     let ls = server.to_ascii_lowercase();
     if matches!(
         ls.as_str(),
@@ -1624,8 +1672,25 @@ fn is_ssrf_guarded_tool(tool_name: &str) -> bool {
     !is_builtin_policy_server(&ls) && !is_craft_app_server(&ls)
 }
 
+fn check_unwrapped_ssrf_args(
+    prefixed: Option<&str>,
+    inner: &str,
+    inner_args: &Value,
+    depth: u8,
+) -> std::result::Result<(), String> {
+    if let Some(p) = prefixed {
+        validate_tainted_ssrf_args_depth(p, inner_args, depth + 1)?;
+    }
+    if prefixed != Some(inner) {
+        validate_tainted_ssrf_args_depth(inner, inner_args, depth + 1)?;
+    }
+    Ok(())
+}
+
 /// Validates URL arguments on HTTP/web/research/external-fetch/external-MCP tool calls when a job
-/// is tainted. Unwraps `craft__craft_call_tool` and `pdf__tool_call` / `pdf__command_run`.
+/// is tainted. Unwraps `craft__craft_call_tool` and `pdf__tool_call` / `pdf__command_run` /
+/// `pdf__command_batch`, inspecting both the prefixed `{app}__{inner}` / `pdf__{inner}` name and
+/// the raw `inner` name.
 pub fn validate_tainted_ssrf_args(tool_name: &str, args: &Value) -> std::result::Result<(), String> {
     validate_tainted_ssrf_args_depth(tool_name, args, 0)
 }
@@ -1635,8 +1700,11 @@ fn validate_tainted_ssrf_args_depth(
     args: &Value,
     depth: u8,
 ) -> std::result::Result<(), String> {
+    let tool_name = tool_name.trim();
     if depth >= 4 {
-        return Ok(());
+        return Err(format!(
+            "SSRF guard blocked tainted call `{tool_name}`: wrapper nesting depth limit exceeded"
+        ));
     }
     if tool_name == "craft__craft_call_tool" {
         let app = args
@@ -1644,29 +1712,30 @@ fn validate_tainted_ssrf_args_depth(
             .and_then(|v| v.as_str())
             .map(normalize_craft_app_name)
             .unwrap_or_default();
-        let inner = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        let inner = args
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
         if let Some(inner_args) = args.get("arguments").or_else(|| args.get("args"))
-            && !app.is_empty()
             && !inner.is_empty()
         {
-            return validate_tainted_ssrf_args_depth(
-                &format!("{app}__{inner}"),
-                inner_args,
-                depth + 1,
-            );
+            let prefixed = (!app.is_empty()).then(|| format!("{app}__{inner}"));
+            return check_unwrapped_ssrf_args(prefixed.as_deref(), inner, inner_args, depth);
         }
         return Ok(());
     }
     if tool_name == "pdf__tool_call" {
-        let inner = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let inner = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
         if let Some(inner_args) = args.get("arguments").or_else(|| args.get("args"))
             && !inner.is_empty()
         {
-            return validate_tainted_ssrf_args_depth(
-                &format!("pdf__{inner}"),
-                inner_args,
-                depth + 1,
-            );
+            let prefixed = format!("pdf__{inner}");
+            return check_unwrapped_ssrf_args(Some(&prefixed), inner, inner_args, depth);
         }
         return Ok(());
     }
@@ -1675,15 +1744,38 @@ fn validate_tainted_ssrf_args_depth(
             .get("id")
             .or_else(|| args.get("command"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .unwrap_or("");
-        if let Some(inner_args) = args.get("params")
+        if let Some(inner_args) = args
+            .get("params")
+            .or_else(|| args.get("arguments"))
+            .or_else(|| args.get("args"))
             && !inner.is_empty()
         {
-            return validate_tainted_ssrf_args_depth(
-                &format!("pdf__{inner}"),
-                inner_args,
-                depth + 1,
-            );
+            let prefixed = format!("pdf__{inner}");
+            return check_unwrapped_ssrf_args(Some(&prefixed), inner, inner_args, depth);
+        }
+        return Ok(());
+    }
+    if tool_name == "pdf__command_batch" {
+        if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+            for step in steps {
+                let inner = step
+                    .get("id")
+                    .or_else(|| step.get("command"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if let Some(inner_args) = step
+                    .get("params")
+                    .or_else(|| step.get("arguments"))
+                    .or_else(|| step.get("args"))
+                    && !inner.is_empty()
+                {
+                    let prefixed = format!("pdf__{inner}");
+                    check_unwrapped_ssrf_args(Some(&prefixed), inner, inner_args, depth)?;
+                }
+            }
         }
         return Ok(());
     }

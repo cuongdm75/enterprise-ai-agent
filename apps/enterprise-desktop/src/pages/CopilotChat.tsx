@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { reportNonFatalError } from "../utils/errorReport";
 import {
   AgentStreamEvent,
   api,
@@ -48,6 +49,7 @@ import {
   fallbackArtifactsFromSnapshots,
   openArtifactExternal,
 } from "../utils/artifacts";
+import { confirmAction } from "../utils/dialog";
 import ArtifactPreviewPanel from "../components/ArtifactPreviewPanel";
 import CitationChips, {
   CitationChipItem,
@@ -155,7 +157,8 @@ function parseJsonObjectFromToolResult(raw: string): Record<string, unknown> | n
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
-  } catch {
+  } catch (err) {
+    reportNonFatalError("CopilotChat.parseToolJsonObject", err);
     // Fall through to scan outermost JSON object when wrapped/suffixed by guard or warnings
   }
   const start = trimmed.indexOf("{");
@@ -557,8 +560,8 @@ export default function CopilotChat({
   useEffect(() => {
     try {
       localStorage.setItem(CHAT_LEFT_COLLAPSED_STORAGE_KEY, String(leftCollapsed));
-    } catch {
-      // ignore storage errors
+    } catch (err) {
+      reportNonFatalError("CopilotChat.persistLeftCollapsed", err);
     }
   }, [leftCollapsed]);
 
@@ -617,8 +620,8 @@ export default function CopilotChat({
     try {
       const list = await api.listTaskCheckpoints();
       setCheckpoints(list);
-    } catch {
-      // non-fatal if checkpoint table is empty or backend is initializing
+    } catch (err) {
+      reportNonFatalError("CopilotChat.listTaskCheckpoints", err);
     }
   }, []);
 
@@ -685,8 +688,8 @@ export default function CopilotChat({
       activeSwarmIdRef.current = sw.run.id;
       setLastSwarmId(sw.run.id);
       setActiveSwarmDetail(sw);
-    } catch {
-      // Ignore if swarm run no longer exists
+    } catch (err) {
+      reportNonFatalError("CopilotChat.loadSwarmById", err);
     }
   }, []);
 
@@ -740,18 +743,24 @@ export default function CopilotChat({
     api
       .kbListWorkspaces()
       .then((ws) => setKbWorkspaces(ws))
-      .catch(() => {});
+      .catch((err) => {
+        reportNonFatalError("CopilotChat.kbListWorkspaces", err);
+      });
     api
       .getLlmGatewayStatus()
       .then((gw) => {
         setGatewayStatus(gw);
         setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
       })
-      .catch(() => {});
+      .catch((err) => {
+        reportNonFatalError("CopilotChat.getLlmGatewayStatus", err);
+      });
     api
       .getAllWebProvidersStatus()
       .then((list) => setWebAccounts(mergeWebAccounts(list)))
-      .catch(() => {});
+      .catch((err) => {
+        reportNonFatalError("CopilotChat.getAllWebProvidersStatus", err);
+      });
 
     const unlistenWebStatusPromise = listen<WebAccountInfo>(
       "web-provider-status-changed",
@@ -771,7 +780,9 @@ export default function CopilotChat({
             setGatewayStatus(gw);
             setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
           })
-          .catch(() => {});
+          .catch((err) => {
+            reportNonFatalError("CopilotChat.refreshGatewayOnWebEvent", err);
+          });
       },
     );
 
@@ -811,7 +822,9 @@ export default function CopilotChat({
       api
         .kbListWorkspaces()
         .then((ws) => setKbWorkspaces(ws))
-        .catch(() => {});
+        .catch((err) => {
+          reportNonFatalError("CopilotChat.refreshKbWorkspaces", err);
+        });
     });
 
     const unlistenResearchProgressPromise = listen<ResearchProgressEvent>(
@@ -902,7 +915,9 @@ export default function CopilotChat({
           setGatewayStatus(gw);
           setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
         })
-        .catch(() => {});
+        .catch((err) => {
+          reportNonFatalError("CopilotChat.refreshGatewayOnFallback", err);
+        });
     });
 
     const unlistenStreamPromise = listen<AgentStreamEvent>("agent://stream", (ev) => {
@@ -1276,7 +1291,9 @@ export default function CopilotChat({
           }));
         setInlineOptimizations(forActive);
       })
-      .catch(() => {});
+      .catch((err) => {
+        reportNonFatalError("CopilotChat.loadInlineOptimizations", err);
+      });
     return () => {
       cancelled = true;
     };
@@ -1306,8 +1323,8 @@ export default function CopilotChat({
             });
           }
         });
-      } catch {
-        // ignore malformed messages_json
+      } catch (err) {
+        reportNonFatalError("CopilotChat.parseMessagesJson", err);
       }
     }
 
@@ -1886,6 +1903,10 @@ export default function CopilotChat({
 
   const handleDeleteConversation = async (jobId: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const confirmed = await confirmAction(
+      "Bạn có chắc chắn muốn xóa cuộc hội thoại này không? Hành động này không thể hoàn tác.",
+    );
+    if (!confirmed) return;
     setError(null);
     try {
       await api.deleteConversation(jobId);
@@ -1931,11 +1952,22 @@ export default function CopilotChat({
     if (!selectedArtifactPath || !artifacts.some((a) => a.filePath === selectedArtifactPath)) {
       setSelectedArtifactPath(artifacts[0].filePath);
     }
-    if (artifactsSig !== lastAutoOpenedSig && artifactsSig !== manuallyClosedSig) {
+    if (
+      detail?.job.status !== "waiting_approval" &&
+      artifactsSig !== lastAutoOpenedSig &&
+      artifactsSig !== manuallyClosedSig
+    ) {
       setBubbleOpen(true);
       setLastAutoOpenedSig(artifactsSig);
     }
-  }, [artifacts, artifactsSig, selectedArtifactPath, lastAutoOpenedSig, manuallyClosedSig]);
+  }, [
+    artifacts,
+    artifactsSig,
+    detail?.job.status,
+    selectedArtifactPath,
+    lastAutoOpenedSig,
+    manuallyClosedSig,
+  ]);
 
   const handleOpenArtifactBubble = (filePath?: string) => {
     if (filePath) {
@@ -2893,7 +2925,9 @@ export default function CopilotChat({
                   api
                     .kbListWorkspaces()
                     .then((ws) => setKbWorkspaces(ws))
-                    .catch(() => {});
+                    .catch((err) => {
+                      reportNonFatalError("CopilotChat.refreshKbAfterSave", err);
+                    });
                 }}
               />
             )}
@@ -3128,10 +3162,12 @@ export default function CopilotChat({
                 />
               </div>
               <label
+                htmlFor="chat-swarm-mode-toggle"
                 className={`swarm-mode-toggle ${swarmMode ? "active" : ""}`}
                 title="Kích hoạt điều phối nhiều AI Agent chạy song song (Orchestrator → Worker Waves → Evaluator) và trả kết quả trực tiếp vào khung chat"
               >
                 <input
+                  id="chat-swarm-mode-toggle"
                   type="checkbox"
                   checked={swarmMode}
                   onChange={(e) => setSwarmMode(e.target.checked)}

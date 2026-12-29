@@ -7,7 +7,17 @@ use std::sync::OnceLock;
 
 use mcp_router::{ToolRegistry, build_mock_catalog, default_embedder};
 
+pub mod grader;
+pub mod live_sota;
+pub mod llm_judge;
 pub mod local_benchmark;
+pub use grader::{
+    CodeBasedGrader, CodeGraderConfig, CriterionScore, GraderVerdict, GradingInput, GradingTier,
+    HumanExportBundle, HumanReviewRecord, MODEL_GRADER_ENV_FLAG, ModelBasedGrader,
+    ModelGraderConfig, RubricCriterion, SystemTranscript, ThreeTierBatchReport, ThreeTierGrader,
+    ThreeTierGradingResult, TierGradeResult, TraceNode, TraceRecord, default_rubric,
+    model_grader_env_enabled,
+};
 pub use local_benchmark::{
     BenchmarkMode, BenchmarkTaskResult, BenchmarkTaskSpec, LocalBenchmarkConfig,
     LocalBenchmarkMetrics, LocalBenchmarkReport, available_suites, detect_placeholder_leaks,

@@ -240,6 +240,19 @@ jobs:
             console.log(`Patched desktop version to ${version}`);
           '
 
+      - name: Configure update signing public key
+        shell: bash
+        env:
+          PUBKEY: ${{ vars.EAA_UPDATE_ED25519_PUBKEY || secrets.EAA_UPDATE_ED25519_PUBKEY }}
+        run: |
+          trimmed="$(printf '%s' "${PUBKEY}" | tr -d '[:space:]')"
+          if [[ -n "${trimmed}" ]]; then
+            echo "EAA_UPDATE_ED25519_PUBKEY=${trimmed}" >> "${GITHUB_ENV}"
+            echo "Configured EAA_UPDATE_ED25519_PUBKEY (length=${#trimmed})."
+          else
+            echo "::warning::EAA_UPDATE_ED25519_PUBKEY is not configured; building desktop binary without embedded Ed25519 update-verification key (expected on forks). See docs/RELEASE_SIGNING.md."
+          fi
+
       - name: Build Tauri bundle
         working-directory: apps/enterprise-desktop
         env:
@@ -264,17 +277,44 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout signing helper
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release-sign.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           merge-multiple: true
           path: release-assets
 
-      - name: Generate SHA-256 checksums
+      - name: Flatten release assets
         shell: bash
         run: |
           find release-assets -mindepth 2 -type f -exec mv -t release-assets -- {} +
           find release-assets -mindepth 1 -type d -empty -delete
+          rm -f release-assets/checksums-sha256.txt release-assets/*.sig
+          ls -la release-assets
+
+      - name: Sign release assets with Ed25519
+        id: sign
+        shell: bash
+        env:
+          EAA_UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.EAA_UPDATE_ED25519_PRIVATE_KEY }}
+          EAA_UPDATE_ED25519_PUBKEY: ${{ vars.EAA_UPDATE_ED25519_PUBKEY || secrets.EAA_UPDATE_ED25519_PUBKEY }}
+        run: |
+          if [[ -z "${EAA_UPDATE_ED25519_PRIVATE_KEY}" ]]; then
+            echo "::warning::EAA_UPDATE_ED25519_PRIVATE_KEY is not configured; skipping Ed25519 .sig generation (expected on forks). Signed desktop builds require <asset>.sig to auto-update. See docs/RELEASE_SIGNING.md."
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          bash scripts/release-sign.sh sign release-assets
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
           (
             cd release-assets
             rm -f checksums-sha256.txt
@@ -289,11 +329,65 @@ jobs:
           )
           cat release-assets/checksums-sha256.txt
 
+      - name: Verify Ed25519 release signatures and checksums
+        shell: bash
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed }}
+          EAA_UPDATE_ED25519_PUBKEY: ${{ vars.EAA_UPDATE_ED25519_PUBKEY || secrets.EAA_UPDATE_ED25519_PUBKEY }}
+          EAA_UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.EAA_UPDATE_ED25519_PRIVATE_KEY }}
+        run: |
+          (
+            cd release-assets
+            sha256sum -c checksums-sha256.txt
+          )
+          if [[ "${SIGNED}" != "true" ]]; then
+            echo "Skipping detached Ed25519 signature verification (release was not signed)."
+            exit 0
+          fi
+          verify_key="$(printf '%s' "${EAA_UPDATE_ED25519_PUBKEY}" | tr -d '[:space:]')"
+          if [[ -z "${verify_key}" ]]; then
+            echo "::warning::EAA_UPDATE_ED25519_PUBKEY is not configured; deriving public key from EAA_UPDATE_ED25519_PRIVATE_KEY for signature verification."
+            tmp_dir="$(mktemp -d)"
+            trap 'rm -rf "${tmp_dir}"' EXIT
+            if [[ "${EAA_UPDATE_ED25519_PRIVATE_KEY}" == *"BEGIN PRIVATE KEY"* ]]; then
+              printf '%s\n' "${EAA_UPDATE_ED25519_PRIVATE_KEY}" > "${tmp_dir}/priv.pem"
+              chmod 600 "${tmp_dir}/priv.pem"
+              openssl pkey -in "${tmp_dir}/priv.pem" -pubout -out "${tmp_dir}/pub.pem"
+              verify_key="${tmp_dir}/pub.pem"
+            else
+              echo "error: EAA_UPDATE_ED25519_PUBKEY must be set to verify signatures created with a non-PEM private key" >&2
+              exit 1
+            fi
+          fi
+          verified=0
+          shopt -s nullglob
+          for file in release-assets/*; do
+            [[ -f "${file}" ]] || continue
+            base="$(basename "${file}")"
+            case "${base}" in
+              *.sig|checksums-sha256.txt)
+                continue
+                ;;
+            esac
+            if [[ ! -f "${file}.sig" ]]; then
+              echo "error: missing detached Ed25519 signature for ${base}" >&2
+              exit 1
+            fi
+            bash scripts/release-sign.sh verify "${file}" "${file}.sig" "${verify_key}"
+            verified=$((verified + 1))
+          done
+          if (( verified == 0 )); then
+            echo "error: no signed release assets were verified" >&2
+            exit 1
+          fi
+          echo "Verified ${verified} detached Ed25519 signature(s) and SHA-256 checksums."
+
       - name: Prepare release notes
         shell: bash
         env:
           TAG: ${{ needs.prepare-release.outputs.tag }}
           CHANGELOG_B64: ${{ needs.prepare-release.outputs.changelog_b64 }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           {
             echo "## What's Changed"
@@ -303,7 +397,13 @@ jobs:
             echo "---"
             echo "> **Windows Signing Notice:** Windows NSIS installer and standalone \`eaa.exe\` are currently unsigned (\`Authenticode: NotSigned\`). Windows SmartScreen may display an \"Unknown publisher\" prompt — verify downloaded files against \`checksums-sha256.txt\` before running."
             echo ""
-            echo "Verified desktop installers, standalone \`eaa\` CLI binaries (\`eaa.exe\`, \`eaa-macos-*\`, \`eaa-linux-*\`), and SHA-256 checksums (\`checksums-sha256.txt\`) for Windows, macOS, and Linux are attached to \`${TAG}\`."
+            if [[ "${SIGNED}" == "true" ]]; then
+              echo "Verified desktop installers, standalone \`eaa\` CLI binaries (\`eaa.exe\`, \`eaa-macos-*\`, \`eaa-linux-*\`), Ed25519 detached signatures (\`<asset>.sig\`), and SHA-256 checksums (\`checksums-sha256.txt\`) for Windows, macOS, and Linux are attached to \`${TAG}\`."
+            else
+              echo "> **Auto-Update Signature Notice:** Detached Ed25519 signatures (\`<asset>.sig\`) were skipped for this release because \`EAA_UPDATE_ED25519_PRIVATE_KEY\` is not configured."
+              echo ""
+              echo "Desktop installers, standalone \`eaa\` CLI binaries (\`eaa.exe\`, \`eaa-macos-*\`, \`eaa-linux-*\`), and SHA-256 checksums (\`checksums-sha256.txt\`) for Windows, macOS, and Linux are attached to \`${TAG}\`."
+            fi
           } > "${RUNNER_TEMP}/release-body.md"
           cat "${RUNNER_TEMP}/release-body.md"
 

@@ -1,4 +1,4 @@
-import { type ComponentType } from "react";
+import { lazy, Suspense, type ComponentType } from "react";
 import { confirmAction } from "../utils/dialog";
 import {
   IconBook,
@@ -11,14 +11,16 @@ import {
   IconWorkflow,
   type IconProps,
 } from "../components/Icons";
-import AgentRulesPage from "./AgentRulesPage";
-import AppManager from "./AppManager";
-import BusinessMcps from "./BusinessMcps";
-import FlowDesigner from "./FlowDesigner";
-import KnowledgePage from "./KnowledgePage";
-import ResearchSettingsPage from "./ResearchSettingsPage";
-import Settings, { ProviderSettingsSubTab } from "./Settings";
-import SkillsPage from "./SkillsPage";
+import type { ProviderSettingsSubTab } from "./Settings";
+
+const AgentRulesPage = lazy(() => import("./AgentRulesPage"));
+const AppManager = lazy(() => import("./AppManager"));
+const BusinessMcps = lazy(() => import("./BusinessMcps"));
+const FlowDesigner = lazy(() => import("./FlowDesigner"));
+const KnowledgePage = lazy(() => import("./KnowledgePage"));
+const ResearchSettingsPage = lazy(() => import("./ResearchSettingsPage"));
+const Settings = lazy(() => import("./Settings"));
+const SkillsPage = lazy(() => import("./SkillsPage"));
 
 export type SettingsTabKey =
   | "general"
@@ -115,51 +117,59 @@ export default function SettingsHub({
       </div>
 
       <div className="settings-hub-body">
-        {activeTab === "general" && (
-          <Settings
-            embedded
-            onSaved={onSettingsSaved}
-            onDirtyChange={onDirtyChange}
-            initialProviderTab={initialProviderTab}
-          />
-        )}
-        {activeTab === "flows" && (
-          <div className="embedded-page">
-            <FlowDesigner
-              initialFlowId={flowIdToOpen}
-              onFlowStarted={onFlowStarted}
+        <Suspense
+          fallback={
+            <div role="status" style={{ padding: 24, color: "var(--muted)" }}>
+              Đang tải mục cài đặt...
+            </div>
+          }
+        >
+          {activeTab === "general" && (
+            <Settings
+              embedded
+              onSaved={onSettingsSaved}
               onDirtyChange={onDirtyChange}
+              initialProviderTab={initialProviderTab}
             />
-          </div>
-        )}
-        {activeTab === "knowledge" && (
-          <div className="embedded-page">
-            <KnowledgePage />
-          </div>
-        )}
-        {activeTab === "research" && (
-          <div className="embedded-page">
-            <ResearchSettingsPage onDirtyChange={onDirtyChange} />
-          </div>
-        )}
-        {activeTab === "rules" && (
-          <div className="embedded-page">
-            <AgentRulesPage onDirtyChange={onDirtyChange} />
-          </div>
-        )}
-        {activeTab === "skills" && (
-          <div className="embedded-page">
-            <SkillsPage onDirtyChange={onDirtyChange} />
-          </div>
-        )}
-        {activeTab === "business_mcps" && (
-          <div className="embedded-page">
-            <BusinessMcps />
-          </div>
-        )}
-        {activeTab === "apps" && (
-          <AppManager embedded onAppsChanged={onAppsChanged} />
-        )}
+          )}
+          {activeTab === "flows" && (
+            <div className="embedded-page">
+              <FlowDesigner
+                initialFlowId={flowIdToOpen}
+                onFlowStarted={onFlowStarted}
+                onDirtyChange={onDirtyChange}
+              />
+            </div>
+          )}
+          {activeTab === "knowledge" && (
+            <div className="embedded-page">
+              <KnowledgePage />
+            </div>
+          )}
+          {activeTab === "research" && (
+            <div className="embedded-page">
+              <ResearchSettingsPage onDirtyChange={onDirtyChange} />
+            </div>
+          )}
+          {activeTab === "rules" && (
+            <div className="embedded-page">
+              <AgentRulesPage onDirtyChange={onDirtyChange} />
+            </div>
+          )}
+          {activeTab === "skills" && (
+            <div className="embedded-page">
+              <SkillsPage onDirtyChange={onDirtyChange} />
+            </div>
+          )}
+          {activeTab === "business_mcps" && (
+            <div className="embedded-page">
+              <BusinessMcps />
+            </div>
+          )}
+          {activeTab === "apps" && (
+            <AppManager embedded onAppsChanged={onAppsChanged} />
+          )}
+        </Suspense>
       </div>
     </div>
   );

@@ -1,5 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ArtifactDto, ArtifactPreviewDto } from "../api";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 import { badgeClassForKind, openArtifactExternal } from "../utils/artifacts";
 
 export interface ArtifactPreviewPanelProps {
@@ -250,6 +251,16 @@ function ArtifactPreviewPanel({
   const [submittingEdit, setSubmittingEdit] = useState(false);
   const [exportingDocx, setExportingDocx] = useState(false);
   const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
+  const closeZoom = useCallback(() => setZoomImageUrl(null), []);
+  const zoomDialogRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(zoomImageUrl),
+    onClose: closeZoom,
+  });
+  const drawerDialogRef = useDialogA11y<HTMLDivElement>({
+    open: mode === "drawer" && !zoomImageUrl,
+    onClose,
+  });
+
   const reqIdRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -670,15 +681,22 @@ function ArtifactPreviewPanel({
       )}
 
       {zoomImageUrl && (
-        <div className="palette-backdrop" onClick={() => setZoomImageUrl(null)}>
+        <div
+          className="palette-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="artifact-zoom-title"
+          onClick={closeZoom}
+        >
           <div
+            ref={zoomDialogRef}
             className="palette-box"
             style={{ width: "min(860px, 95vw)" }}
             onClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-              <strong>{selectedArtifact.name}</strong>
-              <button onClick={() => setZoomImageUrl(null)}>Đóng</button>
+              <strong id="artifact-zoom-title">{selectedArtifact.name}</strong>
+              <button onClick={closeZoom}>Đóng</button>
             </div>
             <img
               src={zoomImageUrl}
@@ -693,8 +711,18 @@ function ArtifactPreviewPanel({
 
   if (mode === "drawer") {
     return (
-      <div className="artifact-drawer-backdrop" onClick={onClose}>
-        <div className="artifact-drawer-shell" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="artifact-drawer-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Xem nhanh tài liệu ${selectedArtifact.name}`}
+        onClick={onClose}
+      >
+        <div
+          ref={drawerDialogRef}
+          className="artifact-drawer-shell"
+          onClick={(e) => e.stopPropagation()}
+        >
           {panelContent}
         </div>
       </div>

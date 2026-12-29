@@ -19,6 +19,8 @@ import {
   WebProviderId,
 } from "../api";
 import ModelSelector from "./ModelSelector";
+import { useDialogA11y } from "../hooks/useDialogA11y";
+import { reportNonFatalError } from "../utils/errorReport";
 import {
   DEFAULT_WEB_ACCOUNTS,
   isWebRouteOrModel,
@@ -219,7 +221,9 @@ function RightInspectorPane({
         api
           .getAllWebProvidersStatus()
           .then((list) => setLocalWebAccounts(mergeWebAccounts(list)))
-          .catch(() => {});
+          .catch((err) => {
+            reportNonFatalError("RightInspectorPane.getAllWebProvidersStatus", err);
+          });
       }
     } catch (e) {
       setError(String(e));
@@ -233,8 +237,8 @@ function RightInspectorPane({
     try {
       const res = await api.probeLocalReadiness();
       setReadiness(res);
-    } catch {
-      // Non-blocking: local readiness probe must never disrupt inspector usage.
+    } catch (err) {
+      reportNonFatalError("RightInspectorPane.probeLocalReadiness", err);
     } finally {
       setProbingReadiness(false);
     }
@@ -253,7 +257,9 @@ function RightInspectorPane({
     api
       .getLlmGatewayStatus()
       .then((gw) => setGateway(gw))
-      .catch(() => {});
+      .catch((err) => {
+        reportNonFatalError("RightInspectorPane.getLlmGatewayStatus", err);
+      });
   }, [gatewayVersion]);
 
   const refreshOptimizations = useCallback(async () => {
@@ -296,7 +302,9 @@ function RightInspectorPane({
       api
         .getLlmGatewayStatus()
         .then((gw) => setGateway(gw))
-        .catch(() => {});
+        .catch((err) => {
+          reportNonFatalError("RightInspectorPane.throttledGatewayRefresh", err);
+        });
     };
 
     if (elapsed >= THROTTLE_MS) {
@@ -471,22 +479,19 @@ function RightInspectorPane({
     }
   };
 
-  useEffect(() => {
-    if (!exportModalOpen && !previewData) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (exportModalOpen && !exportBusy) {
-        setExportModalOpen(false);
-        return;
-      }
-      if (previewData && !previewLoading && !applyBusy) {
-        setPreviewData(null);
-        setPreviewError(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [exportModalOpen, exportBusy, previewData, previewLoading, applyBusy]);
+  const exportModalRef = useDialogA11y<HTMLDivElement>({
+    open: exportModalOpen,
+    onClose: () => setExportModalOpen(false),
+    canClose: !exportBusy,
+  });
+  const previewModalRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(previewData),
+    onClose: () => {
+      setPreviewData(null);
+      setPreviewError(null);
+    },
+    canClose: !previewLoading && !applyBusy,
+  });
 
   const handleOpenExportModal = () => {
     setExportName("Team Routing Pack");
@@ -651,8 +656,19 @@ function RightInspectorPane({
   );
   const displayedCost = Math.max(gateway?.totalCostUsd ?? 0, sessionCostUsd);
 
+  const drawerA11yRef = useDialogA11y<HTMLElement>({
+    open: Boolean(isDrawer && onCloseDrawer && !exportModalOpen && !previewData),
+    onClose: () => onCloseDrawer?.(),
+  });
+
   return (
-    <aside className={`right-inspector-pane${isDrawer ? " is-drawer" : ""}`}>
+    <aside
+      ref={drawerA11yRef}
+      className={`right-inspector-pane${isDrawer ? " is-drawer" : ""}`}
+      role={isDrawer ? "dialog" : undefined}
+      aria-modal={isDrawer ? "true" : undefined}
+      aria-label={isDrawer ? "Inspector" : undefined}
+    >
       {isDrawer && onCloseDrawer && (
         <div className="inspector-drawer-bar">
           <span className="inspector-card-title">Inspector</span>
@@ -1125,6 +1141,30 @@ function RightInspectorPane({
             <span className="inspector-tel-label">Est. Cost</span>
             <strong className="inspector-tel-val">{formatCostUsd(displayedCost)}</strong>
           </div>
+          {(gateway?.costPerTaskUsd != null || (gateway && gateway.ledgerCalls > 0)) && (
+            <div className="inspector-telemetry-cell">
+              <span className="inspector-tel-label">
+                {gateway?.costPerTaskUsd != null ? "Cost / Task" : "Cost / Call"}
+              </span>
+              <strong className="inspector-tel-val">
+                {formatCostUsd(
+                  gateway?.costPerTaskUsd != null
+                    ? gateway.costPerTaskUsd
+                    : displayedCost / Math.max(1, gateway?.ledgerCalls ?? 1),
+                )}
+              </strong>
+            </div>
+          )}
+          {gateway?.passK != null && Number.isFinite(gateway.passK) && (
+            <div className="inspector-telemetry-cell">
+              <span className="inspector-tel-label">
+                {gateway.passKTrials ? `pass^${gateway.passKTrials}` : "pass^k"}
+              </span>
+              <strong className="inspector-tel-val">
+                {(gateway.passK <= 1 ? gateway.passK * 100 : gateway.passK).toFixed(1)}%
+              </strong>
+            </div>
+          )}
         </div>
 
         {lastTokenEvent && (
@@ -1433,6 +1473,7 @@ function RightInspectorPane({
           }}
         >
           <div
+            ref={exportModalRef}
             className="modal-card pack-modal-card"
             onClick={(e) => e.stopPropagation()}
           >
@@ -1590,6 +1631,7 @@ function RightInspectorPane({
           }}
         >
           <div
+            ref={previewModalRef}
             className="modal-card pack-preview-modal-card"
             onClick={(e) => e.stopPropagation()}
           >

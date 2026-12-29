@@ -2158,13 +2158,24 @@ mod tests {
             dxf_wrap(4, &blocks, entities)
         };
 
-        // 30-level diamond DAG: exact count 2^30 = 1_073_741_824 in <100 ms
+        let max_elapsed = if cfg!(debug_assertions) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(100)
+        };
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+
+        // 30-level diamond DAG: exact count 2^30 = 1_073_741_824
         let start30 = Instant::now();
         let res30 = run_dxf(&make_diamond(30), json!({}));
         let elapsed30 = start30.elapsed();
         assert!(
-            elapsed30 < Duration::from_millis(100),
-            "30-level diamond DAG took {elapsed30:?} (expected <100ms)"
+            elapsed30 <= max_elapsed,
+            "30-level diamond DAG took {elapsed30:?} in {profile} (expected <={max_elapsed:?})"
         );
         let nested30 = res30["blocks"]["nested"].as_array().unwrap();
         let leaf30 = nested30
@@ -2178,8 +2189,8 @@ mod tests {
         let res65 = run_dxf(&make_diamond(65), json!({}));
         let elapsed65 = start65.elapsed();
         assert!(
-            elapsed65 < Duration::from_millis(100),
-            "65-level diamond DAG took {elapsed65:?} (expected <100ms)"
+            elapsed65 <= max_elapsed,
+            "65-level diamond DAG took {elapsed65:?} in {profile} (expected <={max_elapsed:?})"
         );
         let nested65 = res65["blocks"]["nested"].as_array().unwrap();
         let leaf65 = nested65

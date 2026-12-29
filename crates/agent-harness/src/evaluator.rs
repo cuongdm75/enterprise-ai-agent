@@ -1090,8 +1090,9 @@ pub fn inspect_workspace_evidence(
         }
     }
 
-    // Check stale downstream deliverables: when an upstream dependency was reworked (higher attempt)
-    // but a downstream worker owning deliverable artifacts was never re-run (lower attempt).
+    // Check stale downstream deliverables: when an upstream dependency finished AFTER
+    // a downstream worker owning deliverable artifacts (falling back to attempt comparison
+    // only when timestamps are unavailable).
     let mut stale_downstream_deliverables: Vec<String> = Vec::new();
     for w in workers {
         if w.depends_on.is_empty() || w.artifacts.is_empty() {
@@ -1099,7 +1100,7 @@ pub fn inspect_workspace_evidence(
         }
         for dep_key in &w.depends_on {
             if let Some(upstream) = workers.iter().find(|u| u.agent_key == *dep_key)
-                && upstream.attempt > w.attempt
+                && is_downstream_worker_stale(upstream, w)
             {
                 let art_names: Vec<String> = w
                     .artifacts
@@ -2722,9 +2723,24 @@ fn is_heading_line(line: &str) -> bool {
     false
 }
 
-fn find_strict_placeholders(raw_line: &str, folded_line: &str, in_fence: bool) -> Vec<String> {
+fn is_downstream_worker_stale(upstream: &SwarmAgentNode, downstream: &SwarmAgentNode) -> bool {
+    match (upstream.finished_at, downstream.finished_at) {
+        (Some(up_fin), Some(down_fin)) => up_fin > down_fin,
+        (Some(_), None) => true,
+        _ => upstream.attempt > downstream.attempt,
+    }
+}
+
+fn find_strict_placeholders(raw_line: &str, _folded_line: &str, in_fence: bool) -> Vec<String> {
+    if in_fence {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
-    let lower_raw = raw_line.to_ascii_lowercase();
+    // Ignore inline-code spans (`...`) so syntax examples like `` `[Tên nguồn](https://...)` ``
+    // or `` `DD/MM/YYYY` `` are never falsely flagged as unresolved placeholders.
+    let no_inline = strip_inline_code(raw_line);
+    let lower_no_inline = no_inline.to_ascii_lowercase();
+    let folded_no_inline = fold_vietnamese_ascii(&no_inline);
 
     let direct_markers = [
         ("[todo]", "[TODO]"),
@@ -2742,7 +2758,7 @@ fn find_strict_placeholders(raw_line: &str, folded_line: &str, in_fence: bool) -
         ("[so lieu]", "[Số liệu]"),
     ];
     for (needle, label) in direct_markers {
-        if folded_line.contains(needle) || lower_raw.contains(needle) {
+        if folded_no_inline.contains(needle) || lower_no_inline.contains(needle) {
             hits.push(label.to_string());
         }
     }
@@ -2750,34 +2766,31 @@ fn find_strict_placeholders(raw_line: &str, folded_line: &str, in_fence: bool) -
     // Bracketed fill-in prompts like `[Điền ...]`, `[Nhập ...]`, `[Insert ...]`, `[Tên ...]`
     let bracket_prefixes = ["[dien ", "[nhap ", "[insert ", "[ten ", "[fill "];
     for pref in bracket_prefixes {
-        if folded_line.contains(pref) {
+        if folded_no_inline.contains(pref) {
             hits.push(format!("{pref}...]"));
         }
     }
 
-    if !in_fence {
-        // Double curly braces `{{...}}` outside inline backticks
-        let no_inline = strip_inline_code(raw_line);
-        if no_inline.contains("{{") {
-            hits.push("{{...}}".to_string());
-        }
-        // Double angle-bracket placeholders `<<...>>` (e.g., `<<Giá WTI Tháng 9>>`)
-        if let Some(start) = no_inline.find("<<")
-            && let Some(end_rel) = no_inline[start + 2..].find(">>")
-            && end_rel > 0
-            && end_rel <= 64
-        {
-            hits.push(no_inline[start..start + 2 + end_rel + 2].to_string());
-        }
+    // Double curly braces `{{...}}` outside inline backticks
+    if no_inline.contains("{{") {
+        hits.push("{{...}}".to_string());
+    }
+    // Double angle-bracket placeholders `<<...>>` (e.g., `<<Giá WTI Tháng 9>>`)
+    if let Some(start) = no_inline.find("<<")
+        && let Some(end_rel) = no_inline[start + 2..].find(">>")
+        && end_rel > 0
+        && end_rel <= 64
+    {
+        hits.push(no_inline[start..start + 2 + end_rel + 2].to_string());
     }
 
     // Unfilled date format templates `DD/MM/YYYY` or `MM/DD/YYYY` when NOT used as a
     // parenthesized table column label like `(DD/MM/YYYY)`.
     for date_pat in ["dd/mm/yyyy", "mm/dd/yyyy"] {
-        if let Some(pos) = folded_line.find(date_pat) {
+        if let Some(pos) = folded_no_inline.find(date_pat) {
             let wrapped_in_parens = pos > 0
-                && folded_line.as_bytes().get(pos - 1) == Some(&b'(')
-                && folded_line.as_bytes().get(pos + date_pat.len()) == Some(&b')');
+                && folded_no_inline.as_bytes().get(pos - 1) == Some(&b'(')
+                && folded_no_inline.as_bytes().get(pos + date_pat.len()) == Some(&b')');
             if !wrapped_in_parens {
                 hits.push(date_pat.to_ascii_uppercase());
             }
@@ -4415,7 +4428,7 @@ pub fn build_deterministic_rework_targets_for_outcome(
         let is_stale = w.depends_on.iter().any(|dep| {
             workers
                 .iter()
-                .any(|u| u.agent_key == *dep && u.attempt > w.attempt)
+                .any(|u| u.agent_key == *dep && is_downstream_worker_stale(u, w))
         });
         if is_stale && seen.insert(w.agent_key.clone()) {
             let mut details = vec![format!(
@@ -5614,5 +5627,55 @@ mod tests {
         let inv_with_qa = parse_pptx_inventory_json(&with_qa);
         assert_eq!(inv_with_qa.slide_count, Some(2));
         assert_eq!(inv_with_qa.empty_slides, 0);
+    }
+
+    #[test]
+    fn stale_downstream_uses_finished_at_so_reworked_downstream_catches_up() {
+        let now = chrono::Utc::now();
+        let mut upstream = make_worker("researcher", SwarmAgentStatus::Completed, "done", vec![]);
+        upstream.attempt = 3;
+        upstream.finished_at = Some(now - chrono::Duration::seconds(30));
+
+        let mut downstream = make_worker("reporter", SwarmAgentStatus::Completed, "done", vec!["report.docx".into()]);
+        downstream.depends_on = vec!["researcher".into()];
+        downstream.attempt = 2;
+        // Downstream ran AFTER upstream finished, even though its attempt count is lower (2 < 3).
+        downstream.finished_at = Some(now);
+        assert!(
+            !is_downstream_worker_stale(&upstream, &downstream),
+            "downstream that finished after upstream must NOT be flagged stale"
+        );
+
+        // If upstream is later reworked again (finishing after downstream), it IS stale.
+        upstream.attempt = 4;
+        upstream.finished_at = Some(now + chrono::Duration::seconds(15));
+        assert!(
+            is_downstream_worker_stale(&upstream, &downstream),
+            "downstream that finished before upstream's latest rework must be flagged stale"
+        );
+    }
+
+    #[test]
+    fn inline_code_bracket_syntax_examples_are_not_flagged_as_placeholders() {
+        let line = "- **Kiểm định cú pháp Markdown:** chuẩn hóa liên kết theo đúng định dạng `[Tên nguồn](https://...)` và ngày `DD/MM/YYYY`.";
+        let folded = fold_vietnamese_ascii(line);
+        let hits = find_strict_placeholders(line, &folded, false);
+        assert!(
+            hits.is_empty(),
+            "inline-code syntax examples must not trigger placeholder hits, got {hits:?}"
+        );
+
+        // Outside backticks, real unfilled placeholders must still be caught.
+        let bad_line = "- Nguồn tham chiếu: [Tên nguồn] cập nhật ngày DD/MM/YYYY";
+        let bad_folded = fold_vietnamese_ascii(bad_line);
+        let bad_hits = find_strict_placeholders(bad_line, &bad_folded, false);
+        assert!(
+            bad_hits.iter().any(|h| h.contains("[ten")),
+            "real bracket placeholder outside backticks must be flagged, got {bad_hits:?}"
+        );
+        assert!(
+            bad_hits.iter().any(|h| h == "DD/MM/YYYY"),
+            "real DD/MM/YYYY outside backticks must be flagged, got {bad_hits:?}"
+        );
     }
 }

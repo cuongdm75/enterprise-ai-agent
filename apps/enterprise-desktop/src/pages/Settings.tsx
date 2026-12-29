@@ -5,7 +5,10 @@ import {
   api,
   EaaUpdateEvent,
   EaaUpdateSettingsDto,
+  formatCostUsd,
+  formatTokens,
   HitlLevel,
+  LlmGatewayStatusDto,
   LlmModelProfile,
   ProviderMode,
   RoleId,
@@ -20,6 +23,7 @@ import {
 } from "../components/EaaUpdateNotice";
 import { IconExternalLink, IconRefresh } from "../components/Icons";
 import LocalReadinessCard from "../components/LocalReadinessCard";
+import { reportNonFatalError } from "../utils/errorReport";
 import WebAccountsPanel, {
   DEFAULT_WEB_ACCOUNTS,
   getWebProviderByAlias,
@@ -218,6 +222,7 @@ export default function Settings({
     normalizeInitialModels(undefined, "gpt-oss:120b"),
   );
   const [visionStatus, setVisionStatus] = useState<VisionStatusDto | null>(null);
+  const [gatewayStatus, setGatewayStatus] = useState<LlmGatewayStatusDto | null>(null);
   const [pollSecs, setPollSecs] = useState(60);
   const [apiKey, setApiKey] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
@@ -286,11 +291,21 @@ export default function Settings({
         setFallbackRoutes(s.fallbackRoutes ?? []);
         setRoles(r);
         setDirty(false);
-        api.checkVisionStatus().then(setVisionStatus).catch(() => {});
+        api.checkVisionStatus().then(setVisionStatus).catch((err) => {
+          reportNonFatalError("Settings.loadVisionStatus", err);
+        });
+        api
+          .getLlmGatewayStatus()
+          .then(setGatewayStatus)
+          .catch((err) => {
+            reportNonFatalError("Settings.loadLlmGatewayStatus", err);
+          });
         api
           .getAllWebProvidersStatus()
           .then((list) => setWebAccounts(mergeWebAccounts(list)))
-          .catch(() => {});
+          .catch((err) => {
+            reportNonFatalError("Settings.loadWebProviders", err);
+          });
       })
       .catch((e) => setError(String(e)));
 
@@ -472,7 +487,9 @@ export default function Settings({
       setApiKey("");
       setDirty(false);
       setStatusMsg("Đã lưu cấu hình.");
-      api.checkVisionStatus().then(setVisionStatus).catch(() => {});
+      api.checkVisionStatus().then(setVisionStatus).catch((err) => {
+        reportNonFatalError("Settings.refreshVisionStatusAfterSave", err);
+      });
       onSaved?.();
       return true;
     } catch (e) {
@@ -644,6 +661,75 @@ export default function Settings({
         <LocalReadinessCard />
       </div>
 
+      {gatewayStatus && (
+        <section
+          className="settings-telemetry-card"
+          aria-label="Thống kê LLM Gateway và Telemetry"
+          style={{ maxWidth: 820, marginBottom: 14 }}
+        >
+          <div className="settings-telemetry-head">
+            <div>
+              <div className="settings-telemetry-title">LLM Gateway &amp; Telemetry</div>
+              <div className="settings-telemetry-sub">
+                {gatewayStatus.gatewayEnabled ? "Gateway Enabled" : "Direct Provider"} •{" "}
+                <code>{gatewayStatus.activeModel || model}</code> • {gatewayStatus.ledgerCalls}{" "}
+                calls
+              </div>
+            </div>
+            <span className="badge primary">{gatewayStatus.activeProvider}</span>
+          </div>
+          <div className="settings-telemetry-grid">
+            <div className="inspector-telemetry-cell">
+              <span className="inspector-tel-label">Input / Output</span>
+              <strong className="inspector-tel-val">
+                {formatTokens(gatewayStatus.totalInputTokens)} /{" "}
+                {formatTokens(gatewayStatus.totalOutputTokens)}
+              </strong>
+            </div>
+            <div className="inspector-telemetry-cell">
+              <span className="inspector-tel-label">Total Tokens</span>
+              <strong className="inspector-tel-val">
+                {formatTokens(
+                  gatewayStatus.totalInputTokens + gatewayStatus.totalOutputTokens,
+                )}
+              </strong>
+            </div>
+            <div className="inspector-telemetry-cell">
+              <span className="inspector-tel-label">Est. Cost</span>
+              <strong className="inspector-tel-val">
+                {formatCostUsd(gatewayStatus.totalCostUsd)}
+              </strong>
+            </div>
+            <div className="inspector-telemetry-cell">
+              <span className="inspector-tel-label">
+                {gatewayStatus.costPerTaskUsd != null ? "Cost / Task" : "Cost / Call"}
+              </span>
+              <strong className="inspector-tel-val">
+                {gatewayStatus.costPerTaskUsd != null
+                  ? formatCostUsd(gatewayStatus.costPerTaskUsd)
+                  : gatewayStatus.ledgerCalls > 0
+                    ? formatCostUsd(gatewayStatus.totalCostUsd / gatewayStatus.ledgerCalls)
+                    : "—"}
+              </strong>
+            </div>
+            {gatewayStatus.passK != null && Number.isFinite(gatewayStatus.passK) && (
+              <div className="inspector-telemetry-cell">
+                <span className="inspector-tel-label">
+                  {gatewayStatus.passKTrials ? `pass^${gatewayStatus.passKTrials}` : "pass^k"}
+                </span>
+                <strong className="inspector-tel-val">
+                  {(gatewayStatus.passK <= 1
+                    ? gatewayStatus.passK * 100
+                    : gatewayStatus.passK
+                  ).toFixed(1)}
+                  %
+                </strong>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       <div className="card" style={{ maxWidth: 820 }}>
         {/* Provider Mode Sub-Tabs: API Keys | Local (Ollama) | Tài khoản Web (Không cần API Key) */}
         <div
@@ -723,8 +809,9 @@ export default function Settings({
           </div>
         )}
         <div className="form-field">
-          <label>Nhà cung cấp LLM</label>
+          <label htmlFor="settings-provider">Nhà cung cấp LLM</label>
           <select
+            id="settings-provider"
             value={provider}
             onChange={(e) => handleProviderChange(e.target.value as ProviderMode)}
           >
@@ -760,8 +847,9 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>Endpoint URL</label>
+          <label htmlFor="settings-base-url">Endpoint URL</label>
           <input
+            id="settings-base-url"
             type="text"
             value={baseUrl}
             onChange={(e) => {
@@ -772,7 +860,7 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>
+          <label htmlFor="settings-primary-model">
             Model chính (Slot 1)
             {primarySupportsVision && (
               <span className="badge ok" style={{ marginLeft: 6 }}>
@@ -781,6 +869,7 @@ export default function Settings({
             )}
           </label>
           <input
+            id="settings-primary-model"
             type="text"
             value={model}
             onChange={(e) => {
@@ -815,9 +904,9 @@ export default function Settings({
             }}
           >
             <div>
-              <label style={{ marginBottom: 2 }}>
+              <div style={{ fontWeight: 600, marginBottom: 2 }}>
                 Cấu hình Đa Model LLM (Tối đa 3 model)
-              </label>
+              </div>
               <div style={{ fontSize: 12, color: "var(--muted)" }}>
                 Kết hợp tối đa 3 model bổ trợ nhau (suy luận sâu, Vision đọc ảnh, tốc độ cao) để
                 Orchestrator phân công tự động cho các Subagent.
@@ -884,8 +973,9 @@ export default function Settings({
                   }}
                 >
                   <div>
-                    <label style={{ fontSize: 12 }}>Tên hiển thị (`label`)</label>
+                    <label htmlFor={`settings-model-label-${idx}`} style={{ fontSize: 12 }}>Tên hiển thị (`label`)</label>
                     <input
+                      id={`settings-model-label-${idx}`}
                       type="text"
                       value={slot.label}
                       placeholder={idx === 0 ? "Model chính" : `Model ${idx + 1}`}
@@ -893,8 +983,9 @@ export default function Settings({
                     />
                   </div>
                   <div>
-                    <label style={{ fontSize: 12 }}>Vai trò (`role`)</label>
+                    <label htmlFor={`settings-model-role-${idx}`} style={{ fontSize: 12 }}>Vai trò (`role`)</label>
                     <select
+                      id={`settings-model-role-${idx}`}
                       value={slot.role}
                       onChange={(e) => {
                         const nextRole = e.target.value;
@@ -915,8 +1006,9 @@ export default function Settings({
                 </div>
 
                 <div>
-                  <label style={{ fontSize: 12 }}>Tên model (`model`)</label>
+                  <label htmlFor={`settings-model-name-${idx}`} style={{ fontSize: 12 }}>Tên model (`model`)</label>
                   <input
+                    id={`settings-model-name-${idx}`}
                     type="text"
                     value={slot.model}
                     placeholder="Ví dụ: gpt-oss:120b, gemma4:31b, deepseek-v4.1-flash"
@@ -963,10 +1055,11 @@ export default function Settings({
                 </div>
 
                 <div>
-                  <label style={{ fontSize: 12 }}>
+                  <label htmlFor={`settings-model-strengths-${idx}`} style={{ fontSize: 12 }}>
                     Điểm mạnh để Orchestrator phân công (`strengths`)
                   </label>
                   <input
+                    id={`settings-model-strengths-${idx}`}
                     type="text"
                     value={slot.strengths}
                     placeholder="Ví dụ: Suy luận sâu, đọc bản vẽ kỹ thuật, hoặc phản hồi nhanh..."
@@ -975,6 +1068,7 @@ export default function Settings({
                 </div>
 
                 <label
+                  htmlFor={`settings-model-vision-${idx}`}
                   style={{
                     fontWeight: 500,
                     fontSize: 12,
@@ -985,6 +1079,7 @@ export default function Settings({
                   }}
                 >
                   <input
+                    id={`settings-model-vision-${idx}`}
                     type="checkbox"
                     checked={slot.supportsVision}
                     onChange={(e) =>
@@ -999,7 +1094,7 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>
+          <label htmlFor="settings-vision-model">
             Vision Model dự phòng / đồng bộ (đọc ảnh, bản vẽ PDF/CAD, Visual Verifier){" "}
             <span
               className={`badge ${effectiveVisionReady ? "ok" : "warn"}`}
@@ -1013,6 +1108,7 @@ export default function Settings({
             </span>
           </label>
           <input
+            id="settings-vision-model"
             type="text"
             placeholder="Ví dụ: gemma4:31b (Ollama Cloud) — tự đồng bộ với slot hỗ trợ Vision"
             value={visionModel}
@@ -1060,7 +1156,7 @@ export default function Settings({
         </div>
 
         <form className="form-field" onSubmit={(e) => e.preventDefault()}>
-          <label>
+          <label htmlFor="settings-api-key">
             API Key (OS Keychain){" "}
             {hasApiKey ? (
               <span className="badge ok">Đã lưu trong Keychain</span>
@@ -1069,6 +1165,7 @@ export default function Settings({
             )}
           </label>
           <input
+            id="settings-api-key"
             type="password"
             autoComplete="off"
             placeholder="Nhập key mới để cập nhật vào OS Keychain (để trống nếu giữ nguyên)"
@@ -1092,9 +1189,9 @@ export default function Settings({
             background: "var(--surface-alt)",
           }}
         >
-          <label style={{ marginBottom: 2 }}>
+          <div style={{ fontWeight: 600, marginBottom: 2 }}>
             Chuỗi Model Dự phòng (Fallback Chain)
-          </label>
+          </div>
           <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>
             Tự động chuyển sang model tiếp theo khi model chính gặp giới hạn tốc độ (Rate Limit)
             hoặc hết phiên đăng nhập. Hỗ trợ cả các tài khoản Web (<code>web/chatgpt-default</code>,{" "}
@@ -1193,6 +1290,7 @@ export default function Settings({
           <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
             <input
               type="text"
+              aria-label="Route hoặc model ID dự phòng tùy chỉnh"
               placeholder="Hoặc nhập route/model ID tùy chỉnh (VD: web/claude-default, openai)..."
               value={customFallbackInput}
               onChange={(e) => setCustomFallbackInput(e.target.value)}
@@ -1220,9 +1318,10 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>Thư mục Workspace mặc định (nơi lưu tệp kết quả của Agent)</label>
+          <label htmlFor="settings-workspaces-dir">Thư mục Workspace mặc định (nơi lưu tệp kết quả của Agent)</label>
           <div style={{ display: "flex", gap: 8 }}>
             <input
+              id="settings-workspaces-dir"
               type="text"
               placeholder="Để trống để dùng thư mục mặc định trong AppData"
               value={workspacesDir}
@@ -1236,8 +1335,9 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>ArtCraft Manifest URL (tùy chọn)</label>
+          <label htmlFor="settings-manifest-url">ArtCraft Manifest URL (tùy chọn)</label>
           <input
+            id="settings-manifest-url"
             type="text"
             placeholder="Để trống để dùng Manifest tích hợp sẵn / tự tìm CLI cục bộ"
             value={manifestUrl}
@@ -1249,8 +1349,9 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center" }}>
+          <label htmlFor="settings-auto-update-apps" style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center" }}>
             <input
+              id="settings-auto-update-apps"
               type="checkbox"
               checked={autoUpdateOnStartup}
               onChange={(e) => {
@@ -1274,7 +1375,7 @@ export default function Settings({
         >
           <div className="eaa-update-settings-head">
             <div>
-              <label style={{ marginBottom: 2 }}>Cập nhật ứng dụng EAA</label>
+              <div style={{ fontWeight: 600, marginBottom: 2 }}>Cập nhật ứng dụng EAA</div>
               <div style={{ fontSize: 12, color: "var(--muted)" }}>
                 Phiên bản hiện tại: <code>v{eaaCurrentVersion}</code>
               </div>
@@ -1317,8 +1418,9 @@ export default function Settings({
           </div>
 
           <div className="eaa-update-settings-toggles">
-            <label style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
+            <label htmlFor="settings-eaa-update-enabled" style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
               <input
+                id="settings-eaa-update-enabled"
                 type="checkbox"
                 checked={eaaUpdateEnabled}
                 onChange={(e) => {
@@ -1329,8 +1431,9 @@ export default function Settings({
               />
               Tự động kiểm tra cập nhật khi khởi động & định kỳ
             </label>
-            <label style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center", marginBottom: 0 }}>
+            <label htmlFor="settings-eaa-auto-download" style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center", marginBottom: 0 }}>
               <input
+                id="settings-eaa-auto-download"
                 type="checkbox"
                 checked={eaaAutoDownload}
                 disabled={!eaaUpdateEnabled}
@@ -1446,8 +1549,9 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>Chu kỳ kiểm tra MailCraft tự động (giây, 0 = tắt)</label>
+          <label htmlFor="settings-poll-secs">Chu kỳ kiểm tra MailCraft tự động (giây, 0 = tắt)</label>
           <input
+            id="settings-poll-secs"
             type="number"
             min={0}
             value={pollSecs}
@@ -1459,11 +1563,12 @@ export default function Settings({
         </div>
 
         <div className="form-field">
-          <label>Vai trò hoạt động</label>
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <div id="settings-roles-group-label" style={{ fontWeight: 600, marginBottom: 6 }}>Vai trò hoạt động</div>
+          <div role="group" aria-labelledby="settings-roles-group-label" style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
             {roles.map((r) => (
-              <label key={r.role} style={{ fontWeight: 400, display: "flex", gap: 6 }}>
+              <label key={r.role} htmlFor={`settings-role-${r.role}`} style={{ fontWeight: 400, display: "flex", gap: 6 }}>
                 <input
+                  id={`settings-role-${r.role}`}
                   type="checkbox"
                   checked={selectedRoles.includes(r.role)}
                   onChange={() => toggleRole(r.role)}
@@ -1478,8 +1583,9 @@ export default function Settings({
           className="form-field"
           style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 12 }}
         >
-          <label>Quyền đọc tệp ngoài Sandbox (Read-Only)</label>
+          <div style={{ fontWeight: 600, marginBottom: 6 }}>Quyền đọc tệp ngoài Sandbox (Read-Only)</div>
           <label
+            htmlFor="settings-allow-external-read"
             style={{
               fontWeight: 400,
               display: "flex",
@@ -1489,6 +1595,7 @@ export default function Settings({
             }}
           >
             <input
+              id="settings-allow-external-read"
               type="checkbox"
               checked={allowExternalRead}
               onChange={(e) => {
@@ -1537,11 +1644,11 @@ export default function Settings({
           className="form-field"
           style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 12 }}
         >
-          <label>Cấp độ xác nhận người dùng (HITL)</label>
+          <div id="settings-hitl-group-label" style={{ fontWeight: 600, marginBottom: 6 }}>Cấp độ xác nhận người dùng (HITL)</div>
           <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>
             Chọn mức độ Agent tự động thực thi với snapshot bảo vệ hay dừng lại chờ bạn xác nhận.
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div role="radiogroup" aria-labelledby="settings-hitl-group-label" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {(
               [
                 {
@@ -1565,6 +1672,7 @@ export default function Settings({
               return (
                 <label
                   key={opt.value}
+                  htmlFor={`settings-hitl-${opt.value}`}
                   style={{
                     display: "flex",
                     alignItems: "flex-start",
@@ -1579,6 +1687,7 @@ export default function Settings({
                   }}
                 >
                   <input
+                    id={`settings-hitl-${opt.value}`}
                     type="radio"
                     name="hitl-level"
                     value={opt.value}

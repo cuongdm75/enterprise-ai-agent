@@ -255,7 +255,7 @@ fn tauri_v2_remote_origin_acl_and_inlined_plugin_contract() {
     );
 
     // 3. web-providers.json: strict allowlisted provider hosts, zero wildcard `*` hosts,
-    //    only `core:default` + `web-bridge:default`.
+    //    ONLY `web-bridge:default` (forbid `core:default`, matching `research-browser.json`).
     let web_cap: Value = serde_json::from_str(&read_repo_file(
         "apps/enterprise-desktop/src-tauri/capabilities/web-providers.json",
     ))
@@ -270,15 +270,14 @@ fn tauri_v2_remote_origin_acl_and_inlined_plugin_contract() {
         ]
     );
     let web_perms = json_str_array(&web_cap, "permissions", "web-providers.json");
-    for perm in &web_perms {
-        assert!(
-            matches!(perm.as_str(), "core:default" | "web-bridge:default"),
-            "web-providers.json contains forbidden permission `{perm}`"
-        );
-    }
     assert!(
-        web_perms.iter().any(|p| p == "web-bridge:default"),
-        "web-providers.json must grant `web-bridge:default`"
+        !web_perms.iter().any(|p| p == "core:default"),
+        "web-providers.json must NOT grant `core:default` (remote WebView ACL hardening)"
+    );
+    assert_eq!(
+        web_perms,
+        vec!["web-bridge:default".to_string()],
+        "web-providers.json must ONLY grant `web-bridge:default`"
     );
 
     let remote_urls = web_cap

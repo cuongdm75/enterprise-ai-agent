@@ -19,8 +19,10 @@ pub use path_jail::{
     strip_windows_verbatim_prefix,
 };
 pub use sandbox::{
-    PreparedCommand, ProcessSandboxGuard, SandboxConfig, SandboxMode, SandboxRunner,
-    default_env_allowlist, is_sensitive_env_key, validate_docker_mount_path,
+    DEFAULT_MAX_ACTIVE_PROCESSES, DEFAULT_MAX_MEMORY_BYTES, McpProcessAuditEvent,
+    McpProcessAuditKind, McpSandboxAuditLog, PreparedCommand, ProcessSandboxGuard, SandboxConfig,
+    SandboxMode, SandboxRunner, default_env_allowlist, default_max_active_processes,
+    default_max_memory_bytes, is_sensitive_env_key, validate_docker_mount_path,
 };
 pub use schema_pinning::{
     McpSchemaPinStore, PinCheckReport, PinEnforcementMode, SCHEMA_PINS_SIDECAR_FILENAME,
@@ -485,6 +487,14 @@ fn extract_jsonrpc_id_from_prefix(prefix: &[u8]) -> Option<u64> {
 
 pub struct StdioMcpClient {
     server_name: String,
+    command: String,
+    child_pid: Option<u32>,
+    working_dir: Option<std::path::PathBuf>,
+    windows_job_attached: bool,
+    max_memory_bytes: Option<u64>,
+    max_active_processes: Option<u32>,
+    audit_log: McpSandboxAuditLog,
+    shutdown_recorded: AtomicBool,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
     next_id: AtomicU64,
@@ -516,36 +526,134 @@ impl StdioMcpClient {
         sandbox: &SandboxRunner,
     ) -> Result<Self> {
         let effective_timeout = effective_init_timeout(server_name, init_timeout);
-        let mut cmd = sandbox.to_tokio_command(cfg);
-        if let Some(cwd) = resolve_spawn_cwd(server_name, cfg) {
-            if let Err(err) = std::fs::create_dir_all(&cwd) {
-                tracing::warn!(
-                    server = %server_name,
-                    cwd = %cwd.display(),
-                    error = %err,
-                    "failed creating isolated MCP working directory; falling back to temp_dir"
-                );
-                cmd.current_dir(std::env::temp_dir());
-            } else {
-                cmd.current_dir(&cwd);
-            }
-        }
+        let max_memory_bytes = sandbox.config().max_memory_bytes;
+        let max_active_processes = sandbox.config().max_active_processes;
 
-        let mut child = cmd.spawn().map_err(|source| McpError::Spawn {
-            server: server_name.to_string(),
-            source,
+        // Validate and lock working directory strictly BEFORE spawning the subprocess.
+        let resolved_cwd = match sandbox.resolve_and_validate_working_dir(server_name, cfg) {
+            Ok(cwd) => cwd,
+            Err(err) => {
+                sandbox.record_audit(McpProcessAuditEvent {
+                    timestamp_ms: now_epoch_ms(),
+                    kind: McpProcessAuditKind::SpawnDenied,
+                    server_name: server_name.to_string(),
+                    command: cfg.command.clone(),
+                    pid: None,
+                    working_dir: sandbox.config().working_dir.clone(),
+                    windows_job_attached: false,
+                    max_memory_bytes,
+                    max_active_processes,
+                    scrubbed_env_count: 0,
+                    reason: Some(err.to_string()),
+                });
+                return Err(err);
+            }
+        };
+
+        let (mut cmd, scrubbed_env_count) = sandbox.to_tokio_command_with_stats(cfg);
+        let effective_cwd = if let Err(err) = std::fs::create_dir_all(&resolved_cwd) {
+            if sandbox.config().allowed_workspace_root.is_some()
+                || sandbox.config().working_dir.is_some()
+            {
+                let mcp_err = McpError::Spawn {
+                    server: server_name.to_string(),
+                    source: err,
+                };
+                sandbox.record_audit(McpProcessAuditEvent {
+                    timestamp_ms: now_epoch_ms(),
+                    kind: McpProcessAuditKind::SpawnFailed,
+                    server_name: server_name.to_string(),
+                    command: cfg.command.clone(),
+                    pid: None,
+                    working_dir: Some(resolved_cwd),
+                    windows_job_attached: false,
+                    max_memory_bytes,
+                    max_active_processes,
+                    scrubbed_env_count,
+                    reason: Some(mcp_err.to_string()),
+                });
+                return Err(mcp_err);
+            }
+            tracing::warn!(
+                server = %server_name,
+                cwd = %resolved_cwd.display(),
+                error = %err,
+                "failed creating isolated MCP working directory; falling back to temp_dir"
+            );
+            std::env::temp_dir()
+        } else {
+            resolved_cwd
+        };
+        cmd.current_dir(&effective_cwd);
+
+        let mut child = cmd.spawn().map_err(|source| {
+            let err = McpError::Spawn {
+                server: server_name.to_string(),
+                source,
+            };
+            sandbox.record_audit(McpProcessAuditEvent {
+                timestamp_ms: now_epoch_ms(),
+                kind: McpProcessAuditKind::SpawnFailed,
+                server_name: server_name.to_string(),
+                command: cfg.command.clone(),
+                pid: None,
+                working_dir: Some(effective_cwd.clone()),
+                windows_job_attached: false,
+                max_memory_bytes,
+                max_active_processes,
+                scrubbed_env_count,
+                reason: Some(err.to_string()),
+            });
+            err
         })?;
-        let sandbox_guard = match sandbox.try_attach_child_process(&child) {
+        let child_pid = child.id();
+        let sandbox_guard = match sandbox.try_attach_child_process_with_context(
+            &child,
+            server_name,
+            &cfg.command,
+            Some(effective_cwd.clone()),
+        ) {
             Ok(guard) => guard,
             Err(source) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                return Err(McpError::Spawn {
+                let err = McpError::Spawn {
                     server: server_name.to_string(),
                     source,
+                };
+                sandbox.record_audit(McpProcessAuditEvent {
+                    timestamp_ms: now_epoch_ms(),
+                    kind: McpProcessAuditKind::SpawnFailed,
+                    server_name: server_name.to_string(),
+                    command: cfg.command.clone(),
+                    pid: child_pid,
+                    working_dir: Some(effective_cwd.clone()),
+                    windows_job_attached: false,
+                    max_memory_bytes,
+                    max_active_processes,
+                    scrubbed_env_count,
+                    reason: Some(err.to_string()),
                 });
+                return Err(err);
             }
         };
+        let windows_job_attached = sandbox_guard
+            .as_ref()
+            .is_some_and(ProcessSandboxGuard::is_windows_job_attached);
+
+        sandbox.record_audit(McpProcessAuditEvent {
+            timestamp_ms: now_epoch_ms(),
+            kind: McpProcessAuditKind::Spawned,
+            server_name: server_name.to_string(),
+            command: cfg.command.clone(),
+            pid: child_pid,
+            working_dir: Some(effective_cwd.clone()),
+            windows_job_attached,
+            max_memory_bytes,
+            max_active_processes,
+            scrubbed_env_count,
+            reason: None,
+        });
 
         let stdin = child
             .stdin
@@ -651,6 +759,14 @@ impl StdioMcpClient {
 
         let mut client = Self {
             server_name: server_name.to_string(),
+            command: cfg.command.clone(),
+            child_pid,
+            working_dir: Some(effective_cwd),
+            windows_job_attached,
+            max_memory_bytes,
+            max_active_processes,
+            audit_log: sandbox.audit_log(),
+            shutdown_recorded: AtomicBool::new(false),
             stdin: Arc::new(Mutex::new(stdin)),
             pending,
             next_id: AtomicU64::new(1),
@@ -827,6 +943,21 @@ impl McpTransport for StdioMcpClient {
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
+        if !self.shutdown_recorded.swap(true, Ordering::SeqCst) {
+            self.audit_log.record(McpProcessAuditEvent {
+                timestamp_ms: now_epoch_ms(),
+                kind: McpProcessAuditKind::Terminated,
+                server_name: self.server_name.clone(),
+                command: self.command.clone(),
+                pid: self.child_pid,
+                working_dir: self.working_dir.clone(),
+                windows_job_attached: self.windows_job_attached,
+                max_memory_bytes: self.max_memory_bytes,
+                max_active_processes: self.max_active_processes,
+                scrubbed_env_count: 0,
+                reason: Some("explicit shutdown".to_string()),
+            });
+        }
         tracing::debug!(server = %self.server_name, "mcp server shut down");
         Ok(())
     }
@@ -1052,6 +1183,10 @@ impl McpSupervisor {
 
     pub fn sandbox_runner(&self) -> &SandboxRunner {
         &self.sandbox_runner
+    }
+
+    pub fn audit_log(&self) -> McpSandboxAuditLog {
+        self.sandbox_runner.audit_log()
     }
 
     pub fn schema_pin_store(&self) -> Option<Arc<McpSchemaPinStore>> {

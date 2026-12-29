@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import {
   api,
   ApprovalKind,
@@ -7,6 +7,7 @@ import {
   RollbackSnapshotResponse,
   SnapshotRecord,
 } from "../api";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 
 interface Props {
   approval: PendingApprovalDto | null;
@@ -91,16 +92,15 @@ function HitlApprovalModal({
     setBusyAction(null);
   }, [approval?.approval.id, open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && busyAction === null) {
-        onDismiss();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, busyAction, onDismiss]);
+  const handleDismiss = useCallback(() => {
+    if (busyAction === null) onDismiss();
+  }, [busyAction, onDismiss]);
+
+  const dialogRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(open && approval),
+    onClose: handleDismiss,
+    canClose: busyAction === null,
+  });
 
   if (!open || !approval) return null;
 
@@ -201,7 +201,7 @@ function HitlApprovalModal({
         if (busyAction === null) onDismiss();
       }}
     >
-      <div className="hitl-modal" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} className="hitl-modal" onClick={(e) => e.stopPropagation()}>
         <div className="hitl-modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <span className="hitl-shield-icon" aria-hidden="true">

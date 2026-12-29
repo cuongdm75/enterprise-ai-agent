@@ -19,7 +19,6 @@
     ]
   },
   "permissions": [
-    "core:default",
     "web-bridge:default"
   ]
 }

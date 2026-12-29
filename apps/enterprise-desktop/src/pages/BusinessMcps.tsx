@@ -7,6 +7,7 @@ import {
   McpTransportKind,
   PermissionTier,
 } from "../api";
+import { confirmAction } from "../utils/dialog";
 
 export default function BusinessMcps() {
   const [servers, setServers] = useState<BusinessMcpDto[]>([]);
@@ -21,6 +22,11 @@ export default function BusinessMcps() {
   const [authKind, setAuthKind] = useState<McpAuthKind>("bearer");
   const [authHeader, setAuthHeader] = useState("X-API-Key");
   const [secret, setSecret] = useState("");
+  const [oauthAuthUrl, setOauthAuthUrl] = useState("");
+  const [oauthTokenUrl, setOauthTokenUrl] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthScopes, setOauthScopes] = useState("");
+  const [oauthRedirectUri, setOauthRedirectUri] = useState("");
   const [enabled, setEnabled] = useState(true);
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -44,8 +50,20 @@ export default function BusinessMcps() {
       setError("Vui lòng nhập Server ID (vd: jira, erp, crm).");
       return;
     }
+    if (authKind === "o_auth2_pkce") {
+      if (!oauthAuthUrl.trim() || !oauthTokenUrl.trim() || !oauthClientId.trim()) {
+        setError(
+          "OAuth 2.0 PKCE yêu cầu nhập đầy đủ Authorization URL, Token URL và Client ID.",
+        );
+        return;
+      }
+    }
     setError(null);
     setMsg(null);
+    const parsedScopes = oauthScopes
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
     try {
       await api.saveBusinessMcp({
         id: id.trim(),
@@ -57,6 +75,16 @@ export default function BusinessMcps() {
         authHeader: authKind === "api_key" ? authHeader.trim() : undefined,
         secret: secret.trim() ? secret.trim() : undefined,
         enabled,
+        oauth:
+          authKind === "o_auth2_pkce"
+            ? {
+                auth_url: oauthAuthUrl.trim(),
+                token_url: oauthTokenUrl.trim(),
+                client_id: oauthClientId.trim(),
+                scopes: parsedScopes,
+                redirect_uri: oauthRedirectUri.trim() ? oauthRedirectUri.trim() : null,
+              }
+            : undefined,
       });
       setShowForm(false);
       setSecret("");
@@ -83,6 +111,10 @@ export default function BusinessMcps() {
   };
 
   const handleDelete = async (serverId: string) => {
+    const confirmed = await confirmAction(
+      `Bạn có chắc chắn muốn xóa kết nối Business MCP "${serverId}" không?`,
+    );
+    if (!confirmed) return;
     setError(null);
     try {
       await api.deleteBusinessMcp(serverId);
@@ -144,8 +176,9 @@ export default function BusinessMcps() {
           <div className="section-title">Cấu hình kết nối Business MCP mới</div>
           <div className="role-grid">
             <div className="form-field">
-              <label>Server ID (viết liền không dấu)</label>
+              <label htmlFor="mcp-server-id">Server ID (viết liền không dấu)</label>
               <input
+                id="mcp-server-id"
                 type="text"
                 placeholder="vd: jira, erp, sap"
                 value={id}
@@ -153,8 +186,9 @@ export default function BusinessMcps() {
               />
             </div>
             <div className="form-field">
-              <label>Tên hiển thị</label>
+              <label htmlFor="mcp-display-name">Tên hiển thị</label>
               <input
+                id="mcp-display-name"
                 type="text"
                 placeholder="vd: Jira Cloud Nội bộ"
                 value={displayName}
@@ -162,8 +196,9 @@ export default function BusinessMcps() {
               />
             </div>
             <div className="form-field">
-              <label>Giao thức (Transport)</label>
+              <label htmlFor="mcp-transport">Giao thức (Transport)</label>
               <select
+                id="mcp-transport"
                 value={transport}
                 onChange={(e) => setTransport(e.target.value as McpTransportKind)}
               >
@@ -174,8 +209,9 @@ export default function BusinessMcps() {
             </div>
             {transport === "stdio" ? (
               <div className="form-field">
-                <label>Lệnh thực thi (Command)</label>
+                <label htmlFor="mcp-command">Lệnh thực thi (Command)</label>
                 <input
+                  id="mcp-command"
                   type="text"
                   placeholder="vd: C:\\path\\to\\biz-mcp.exe"
                   value={command}
@@ -184,8 +220,9 @@ export default function BusinessMcps() {
               </div>
             ) : (
               <div className="form-field">
-                <label>Endpoint URL</label>
+                <label htmlFor="mcp-endpoint-url">Endpoint URL</label>
                 <input
+                  id="mcp-endpoint-url"
                   type="text"
                   placeholder="https://erp.company.vn/mcp"
                   value={url}
@@ -194,8 +231,9 @@ export default function BusinessMcps() {
               </div>
             )}
             <div className="form-field">
-              <label>Xác thực (Authentication)</label>
+              <label htmlFor="mcp-auth-kind">Xác thực (Authentication)</label>
               <select
+                id="mcp-auth-kind"
                 value={authKind}
                 onChange={(e) => setAuthKind(e.target.value as McpAuthKind)}
               >
@@ -207,18 +245,74 @@ export default function BusinessMcps() {
             </div>
             {authKind === "api_key" && (
               <div className="form-field">
-                <label>Tên HTTP Header</label>
+                <label htmlFor="mcp-auth-header">Tên HTTP Header</label>
                 <input
+                  id="mcp-auth-header"
                   type="text"
                   value={authHeader}
                   onChange={(e) => setAuthHeader(e.target.value)}
                 />
               </div>
             )}
+            {authKind === "o_auth2_pkce" && (
+              <>
+                <div className="form-field">
+                  <label htmlFor="mcp-oauth-auth-url">OAuth Authorization URL</label>
+                  <input
+                    id="mcp-oauth-auth-url"
+                    type="text"
+                    placeholder="https://auth.company.vn/oauth/authorize"
+                    value={oauthAuthUrl}
+                    onChange={(e) => setOauthAuthUrl(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="mcp-oauth-token-url">OAuth Token URL</label>
+                  <input
+                    id="mcp-oauth-token-url"
+                    type="text"
+                    placeholder="https://auth.company.vn/oauth/token"
+                    value={oauthTokenUrl}
+                    onChange={(e) => setOauthTokenUrl(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="mcp-oauth-client-id">OAuth Client ID</label>
+                  <input
+                    id="mcp-oauth-client-id"
+                    type="text"
+                    placeholder="vd: eaa-desktop-client"
+                    value={oauthClientId}
+                    onChange={(e) => setOauthClientId(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="mcp-oauth-scopes">OAuth Scopes (cách nhau bằng dấu phẩy hoặc khoảng trắng)</label>
+                  <input
+                    id="mcp-oauth-scopes"
+                    type="text"
+                    placeholder="read:jira-work offline_access"
+                    value={oauthScopes}
+                    onChange={(e) => setOauthScopes(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="mcp-oauth-redirect-uri">OAuth Redirect URI (tùy chọn)</label>
+                  <input
+                    id="mcp-oauth-redirect-uri"
+                    type="text"
+                    placeholder="http://127.0.0.1:0/callback"
+                    value={oauthRedirectUri}
+                    onChange={(e) => setOauthRedirectUri(e.target.value)}
+                  />
+                </div>
+              </>
+            )}
             {authKind !== "none" && (
               <div className="form-field">
-                <label>API Key / Token (Lưu vào OS Keychain)</label>
+                <label htmlFor="mcp-secret-token">API Key / Token (Lưu vào OS Keychain)</label>
                 <input
+                  id="mcp-secret-token"
                   type="password"
                   placeholder="Nhập token xác thực..."
                   value={secret}
@@ -228,8 +322,9 @@ export default function BusinessMcps() {
             )}
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <label htmlFor="mcp-enabled-toggle" style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <input
+                id="mcp-enabled-toggle"
                 type="checkbox"
                 checked={enabled}
                 onChange={(e) => setEnabled(e.target.checked)}

@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, AppsUpdateEvent, AppStatusDto, SetupStateDto } from "../api";
+import {
+  api,
+  AppIndexUpdatedEvent,
+  AppsUpdateEvent,
+  AppStatusDto,
+  SetupStateDto,
+} from "../api";
 import { CraftAppIcon } from "../components/Icons";
 import { getAppToneClass } from "../components/Sidebar";
 import { ARTCRAFT_APPS } from "../utils/artifacts";
+import { confirmAction } from "../utils/dialog";
 
 function sourceLabel(app: AppStatusDto): string {
   switch (app.releaseSource) {
@@ -94,11 +101,20 @@ export default function AppManager({
         void load();
       }
     });
+    const unlistenIndexPromise = listen<AppIndexUpdatedEvent>(
+      "app-index-updated",
+      () => {
+        if (!active) return;
+        void load();
+        onAppsChanged?.();
+      },
+    );
     return () => {
       active = false;
       void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenIndexPromise.then((unlisten) => unlisten());
     };
-  }, [load]);
+  }, [load, onAppsChanged]);
 
   const handleDirectInstall = async (appName: string) => {
     setBusy(appName);
@@ -198,6 +214,10 @@ export default function AppManager({
   };
 
   const handleUninstall = async (appName: string) => {
+    const confirmed = await confirmAction(
+      `Bạn có chắc chắn muốn gỡ cài đặt "${appName}" khỏi máy không?`,
+    );
+    if (!confirmed) return;
     setBusy(appName);
     setError(null);
     setStatusMsg(null);

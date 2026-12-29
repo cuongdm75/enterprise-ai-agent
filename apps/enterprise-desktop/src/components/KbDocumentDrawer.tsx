@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, KbChunkDto, KbDocumentDto, KbWorkspaceProgressDto } from "../api";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 import { confirmAction } from "../utils/dialog";
 
 export interface KbDocumentDrawerProps {
@@ -223,16 +224,11 @@ export default function KbDocumentDrawer({
     setWorkspaceId(doc.workspaceId || "default");
   }, [doc?.fileName, doc?.tag, doc?.workspaceId]);
 
-  useEffect(() => {
-    if (!doc) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !anyBusy) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [doc, anyBusy, onClose]);
+  const drawerDialogRef = useDialogA11y<HTMLDivElement>({
+    open: Boolean(doc),
+    onClose,
+    canClose: !anyBusy,
+  });
 
   if (!doc) return null;
 
@@ -417,7 +413,7 @@ export default function KbDocumentDrawer({
         if (!anyBusy) onClose();
       }}
     >
-      <div className="drawer kb-doc-drawer" onClick={(e) => e.stopPropagation()}>
+      <div ref={drawerDialogRef} className="drawer kb-doc-drawer" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="kb-drawer-header">
           <div style={{ minWidth: 0, flex: 1 }}>

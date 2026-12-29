@@ -234,6 +234,10 @@ pub struct WebDiscoveredModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebStreamEvent {
     Delta(String),
+    /// Authoritative full-response snapshot emitted when a cumulative web provider (e.g. Gemini)
+    /// rewrites an earlier prefix mid-stream (such as auto-linking/unlinking a partial URL).
+    /// Receivers must reset their incremental accumulator/parser and rebuild from this snapshot.
+    Replace(String),
     /// Non-content keepalive emitted while a web model is thinking/generating before
     /// the next visible text delta arrives.
     Heartbeat,
