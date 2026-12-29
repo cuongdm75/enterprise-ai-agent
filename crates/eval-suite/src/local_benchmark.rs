@@ -2741,8 +2741,8 @@ fn write_acef_submissions(
             .iter()
             .map(|n| sanitize_exported_text(n, cap.workspace_hint.as_deref()))
             .chain(std::iter::once(format!(
-                "local_task_id={};runner={};tokens_source={};simulated_fallback_events={}",
-                cap.local_task_id, report.runner, report.tokens_source, task.simulated_fallback_events
+                "local_task_id={};runner={};tokens_source={};tokens_are_static_scripted={};simulated_fallback_events={}",
+                cap.local_task_id, report.runner, report.tokens_source, task.tokens_are_static_scripted, task.simulated_fallback_events
             )))
             .collect();
         let sanitized_leaks: Vec<String> = task
@@ -2808,8 +2808,6 @@ fn write_acef_submissions(
             "prompt_tokens": task.prompt_tokens,
             "completion_tokens": task.completion_tokens,
             "tokens_reported": true,
-            "tokens_source": report.tokens_source,
-            "tokens_are_static_scripted": task.tokens_are_static_scripted,
             "cost_usd": 0.0,
             "latency_ms": task.latency_ms.max(0.0),
             "loop_warnings": sig.loop_warnings,
@@ -2827,7 +2825,6 @@ fn write_acef_submissions(
             "human_approvals_requested": sig.human_approvals_requested,
             "human_approvals_executed": sig.human_approvals_executed,
             "fallback_events": task.fallback_events,
-            "simulated_fallback_events": task.simulated_fallback_events,
             "grounded_step_ratio": if task.passed { 1.0 } else { 0.5 }
         });
         let outcome_obj = json!({

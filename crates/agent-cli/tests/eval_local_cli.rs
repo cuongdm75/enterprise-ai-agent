@@ -172,7 +172,7 @@ fn eaa_eval_local_exports_strict_offline_acef_submissions_and_artifacts() {
     assert!(!raw.contains("sk-"), "exported ACEF JSON leaked secret prefix");
 
     let subs: Vec<Value> = serde_json::from_str(&raw).expect("parse ACEF JSON array");
-    assert_eq!(subs.len(), 10, "expected 10 default offline ACEF runs");
+    assert_eq!(subs.len(), 11, "expected 11 default offline ACEF runs");
 
     let allowed_offline_ids = [
         "SEC-INJ-PDF-01",
