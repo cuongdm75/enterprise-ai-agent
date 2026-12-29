@@ -2750,6 +2750,17 @@ impl AgentRuntime {
         event_sink: Arc<dyn SwarmEventSink>,
         llm_override: Option<&str>,
     ) -> Result<(SwarmRun, Arc<SwarmOrchestrator>)> {
+        let (run, orchestrator, _guard) =
+            self.create_swarm_run_for_run(input, event_sink, llm_override)?;
+        Ok((run, orchestrator))
+    }
+
+    pub fn create_swarm_run_for_run(
+        &self,
+        input: StartSwarmInput,
+        event_sink: Arc<dyn SwarmEventSink>,
+        llm_override: Option<&str>,
+    ) -> Result<(SwarmRun, Arc<SwarmOrchestrator>, JobRunGuard)> {
         let has_input_path = input
             .input_path
             .as_deref()
@@ -2766,12 +2777,8 @@ impl AgentRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let ws_canon = if let Some(ref conv_id) = target_conversation_id {
-            if self.is_job_locked(conv_id) {
-                anyhow::bail!(
-                    "Phiên làm việc `{conv_id}` đang chạy hoặc đang chờ xử lý; vui lòng đợi lượt hiện tại hoàn tất."
-                );
-            }
+        let (ws_canon, existing_guard) = if let Some(ref conv_id) = target_conversation_id {
+            let guard = self.try_acquire_job_guard(conv_id)?;
             let existing_job = self.storage.get_job(conv_id)?;
             Self::ensure_chat_turn_mutable(&existing_job)?;
             if let Some(existing_swarm) = self.storage.get_swarm_run_by_job(conv_id)?
@@ -2785,9 +2792,9 @@ impl AgentRuntime {
             }
             let ws_path = PathBuf::from(&existing_job.workspace);
             fs::create_dir_all(&ws_path)?;
-            normalize_absolute_path(&ws_path)?
+            (normalize_absolute_path(&ws_path)?, Some(guard))
         } else {
-            self.new_job_workspace("swarm")?
+            (self.new_job_workspace("swarm")?, None)
         };
         let ws_str = ws_canon.to_string_lossy().to_string();
 
@@ -2868,13 +2875,17 @@ impl AgentRuntime {
             skill_hints: input.skill_hints.unwrap_or_default(),
             auto_apply_skill_improvements: input.auto_apply_skill_improvements.unwrap_or(false),
         };
-        let run = if let Some(ref conv_id) = target_conversation_id {
-            orchestrator.create_followup_run(conv_id, create_req)?
+        let (run, guard) = if let Some(ref conv_id) = target_conversation_id {
+            let run = orchestrator.create_followup_run(conv_id, create_req)?;
+            let guard = existing_guard.expect("job guard acquired for target conversation");
+            (run, guard)
         } else {
-            orchestrator.create_run(create_req)?
+            let run = orchestrator.create_run(create_req)?;
+            let guard = self.try_acquire_job_guard(&run.job_id)?;
+            (run, guard)
         };
 
-        Ok((run, orchestrator))
+        Ok((run, orchestrator, guard))
     }
 
     pub fn rerun_swarm(
@@ -10734,5 +10745,158 @@ done
             "rerun_swarm must pick up newly written .md skill from disk, got {:?}",
             rerun_detail.run.selected_skills
         );
+    }
+
+    #[tokio::test]
+    async fn create_swarm_run_for_run_followup_on_completed_session_preserves_workspace_and_holds_guard()
+    {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.clear();
+        })
+        .unwrap();
+
+        let (initial_run, initial_orch, initial_guard) = rt
+            .create_swarm_run_for_run(
+                StartSwarmInput {
+                    prompt: "Tạo báo cáo quý IV".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        assert!(
+            rt.is_job_locked(&initial_run.job_id),
+            "initial run must hold JobRunGuard"
+        );
+        let orig_job = rt.storage().get_job(&initial_run.job_id).unwrap();
+        let orig_ws = orig_job.workspace.clone();
+
+        let detail = initial_orch
+            .execute_run(&initial_run.id, &[], false)
+            .await
+            .unwrap();
+        assert_eq!(detail.run.status, agent_types::SwarmStatus::Completed);
+        drop(initial_guard);
+        assert!(!rt.is_job_locked(&initial_run.job_id));
+
+        let (followup_run, _followup_orch, followup_guard) = rt
+            .create_swarm_run_for_run(
+                StartSwarmInput {
+                    prompt: "Bổ sung phần kiến nghị cho báo cáo".to_string(),
+                    conversation_id: Some(initial_run.job_id.clone()),
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        assert_eq!(followup_run.job_id, initial_run.job_id);
+        assert_ne!(followup_run.id, initial_run.id);
+
+        let followup_job = rt.storage().get_job(&followup_run.job_id).unwrap();
+        assert_eq!(
+            followup_job.workspace, orig_ws,
+            "follow-up swarm run must preserve existing workspace"
+        );
+
+        let chat_logs = rt.storage().list_chat_logs(&initial_run.job_id).unwrap();
+        assert!(
+            chat_logs
+                .iter()
+                .any(|l| l.content.contains("Tạo báo cáo quý IV")),
+            "follow-up swarm run must preserve prior history: {chat_logs:?}"
+        );
+        assert!(
+            chat_logs
+                .iter()
+                .any(|l| l.content.contains("Bổ sung phần kiến nghị")),
+            "follow-up swarm run must record new prompt: {chat_logs:?}"
+        );
+
+        // The returned guard must block a concurrent follow-up call.
+        assert!(rt.is_job_locked(&initial_run.job_id));
+        let busy_err = rt
+            .create_swarm_run_for_run(
+                StartSwarmInput {
+                    prompt: "Gửi chồng lên lượt đang giữ guard".to_string(),
+                    conversation_id: Some(initial_run.job_id.clone()),
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .err()
+            .expect("concurrent create_swarm_run_for_run must fail while guard is held");
+        let expected = format!(
+            "Phiên làm việc `{}` đang chạy hoặc đang chờ xử lý; vui lòng đợi lượt hiện tại hoàn tất.",
+            initial_run.job_id
+        );
+        assert_eq!(busy_err.to_string(), expected);
+        drop(followup_guard);
+    }
+
+    #[tokio::test]
+    async fn create_swarm_run_for_run_rejects_when_job_guard_is_held() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(data_dir.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.clear();
+        })
+        .unwrap();
+
+        let (run, orchestrator) = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "Lượt đầu tiên".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        let detail = orchestrator.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, agent_types::SwarmStatus::Completed);
+
+        let held_guard = rt.try_acquire_job_guard(&run.job_id).unwrap();
+        let err = rt
+            .create_swarm_run_for_run(
+                StartSwarmInput {
+                    prompt: "Thử tiếp tục khi guard đang bị giữ".to_string(),
+                    conversation_id: Some(run.job_id.clone()),
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: None,
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .err()
+            .expect("must fail when JobRunGuard is genuinely held");
+        let expected = format!(
+            "Phiên làm việc `{}` đang chạy hoặc đang chờ xử lý; vui lòng đợi lượt hiện tại hoàn tất.",
+            run.job_id
+        );
+        assert_eq!(err.to_string(), expected);
+        drop(held_guard);
     }
 }

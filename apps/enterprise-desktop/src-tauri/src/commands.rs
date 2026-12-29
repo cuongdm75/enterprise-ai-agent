@@ -1288,31 +1288,23 @@ pub fn start_swarm(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let (pre_slot, pre_guard) = match target_conv_id.as_deref() {
-        Some(conv_id) => (
-            Some(state.try_reserve_job_slot(conv_id)?),
-            Some(rt.try_acquire_job_guard(conv_id).map_err(err_str)?),
-        ),
-        None => (None, None),
+    let pre_slot = match target_conv_id.as_deref() {
+        Some(conv_id) => Some(state.try_reserve_job_slot(conv_id)?),
+        None => None,
     };
 
     let skill_hints = input.skill_hints.clone().unwrap_or_default();
     let auto_apply = input.auto_apply_skill_improvements.unwrap_or(false);
     let sink: Arc<dyn SwarmEventSink> = Arc::new(TauriSwarmEventSink { app: app.clone() });
-    let (run, orchestrator) = rt.create_swarm_run(input, sink, None).map_err(err_str)?;
+    let (run, orchestrator, job_guard) = rt
+        .create_swarm_run_for_run(input, sink, None)
+        .map_err(err_str)?;
 
     let slot = match pre_slot {
         Some(s) if target_conv_id.as_deref() == Some(run.job_id.as_str()) => s,
         other => {
             drop(other);
             state.try_reserve_job_slot(&run.job_id)?
-        }
-    };
-    let job_guard = match pre_guard {
-        Some(g) if target_conv_id.as_deref() == Some(run.job_id.as_str()) => g,
-        other => {
-            drop(other);
-            rt.try_acquire_job_guard(&run.job_id).map_err(err_str)?
         }
     };
 
@@ -1537,15 +1529,24 @@ pub fn edit_artifact_with_eaa(
     file_path: String,
     instruction: String,
 ) -> Result<String, String> {
+    let conv_trimmed = conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pre_slot = match conv_trimmed {
+        Some(conv_id) => Some(state.try_reserve_job_slot(conv_id)?),
+        None => None,
+    };
     let (job_id, guard) = state
         .runtime
         .edit_artifact_in_chat_for_run(
-            conversation_id.as_deref(),
+            conv_trimmed,
             PathBuf::from(&file_path).as_path(),
             &instruction,
             None,
         )
         .map_err(err_str)?;
+    drop(pre_slot);
     let initial_status = state
         .runtime
         .storage()
