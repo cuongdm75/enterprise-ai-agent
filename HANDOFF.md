@@ -477,6 +477,30 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
 - **Non-blocking follow-ups**: Turn-11 `step_timeout` (`29s`) error message formatting (`web_provider.rs:655-659`), `ModelSelector.tsx` pill overlap, `CopilotChat.tsx` raw markdown in single-turn bubble, `GatewayRouteInfoDto` missing `circuitOpen`, legacy `eval-local` `3/13` scripted fixtures, `GATEWAY_CACHE` `guard.clear()` race (`llm.rs:507`), `notecraft-cli` `0.0.44` vs restored `config.toml`, `OLLAMA_API_KEY` env present (`Process`/`User` `SET`, value never printed).
 - **Verdict**: **PASS — `v0.4.11` production-verified**.
 
+## [Stages 1–4 Summary — 5-Pillar CAD 2D/3D, Arch QTO, Clarification & Multi-Session Projects]
+
+- **Foundation commits (Stages 1–2)**:
+  - `a31d1c8` — CAD/QTO/3D routing, `awaiting_input` job status, clarifications storage (`agent-storage/src/clarifications.rs`), and persistent design projects (`agent-storage/src/design_projects.rs`).
+  - `eedfaff` — Parametric 2D/3D floorplan builders (`floorplan_spec.rs`, `floorplan_dxf.rs`, `floorplan_solid.rs`), arch QTO basis (`cad_qto.rs`), stair/door checks, and `arch-qto` / `cad-floorplan-drafting` skill & flow parity (`flows/arch-qto.toml`, `skills/arch-qto/SKILL.md`, `skills/cad-floorplan-drafting/SKILL.md`).
+  - `73d4925` — Multi-session project CLI (`eaa project create|list|show|revisions|diff|rollback`), structured clarification CLI (`eaa reply` + `eaa chat --project/--session/--auto-defaults/--allow-pending`), 1-strike circuit breaker, and safe orphan recovery.
+  - `5f55d67` — Desktop UI `ClarificationCard.tsx`, revision diff/rollback controls in `ArtifactPreviewPanel.tsx` / `CopilotChat.tsx`, and Vitest coverage (`ClarificationAndRevision.test.tsx`).
+- **Stage 3 — Hardening Outcomes**:
+  - Compact stair & enclosed-room door validation in `floorplan_spec.rs`.
+  - Per-floor QTO explicitly reporting `wall_surface_basis = "two_sided_face"` and `estimated_wall_centerline_m` in `cad_qto.rs`.
+  - 3D mid-floor slab seam fix in `floorplan_solid.rs`.
+  - Manifest schema aliases and nested project manifest synchronization.
+  - Compact Turn-2 context handoff on multi-session continuations.
+  - Revision XML stripping in `agent-runtime/src/runtime.rs` (`strip_active_design_project_xml`) so `eaa project revisions` records only the user's prompt rather than `<active_design_project>...</active_design_project>` wrapper blocks.
+  - Read-only CLI safety (`ORPHAN_RECOVERY_COUNT=0`) preventing read-only inspection commands from triggering orphan job recovery.
+  - Updated `skills/cad-floorplan-drafting/SKILL.md` to stop and present final output once DXF/Solid + PNG/QTO verification pass without redundant `cad__execute` loops.
+- **Stage 4 — Release Build & 5-Pillar Smoke**:
+  - Release CLI binary path: `target\release\eaa.exe` (built for Stage 4 5-pillar smoke verification across `doc__floorplan_to_dxf`, `doc__floorplan_to_solid`, `doc__dxf_qto`, `awaiting_input` / `eaa reply`, and multi-session design projects).
+  - **Operational note**: On existing local installations, re-import updated CAD drafting & QTO skills into `%LOCALAPPDATA%\EnterpriseAIAgent\data\skills\` using:
+    ```powershell
+    eaa skills add skills\cad-floorplan-drafting\SKILL.md
+    eaa skills add skills\arch-qto\SKILL.md
+    ```
+
 ## [Next Session Prompt — Phase 5]
 
 ```text

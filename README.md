@@ -100,7 +100,7 @@ Vào **Cài đặt → Chung & LLM**, bạn có 3 cách kết nối AI:
 - **Chat & Tạo tài liệu bằng Craft Apps:**
   1. Trong **Copilot Chat**, bấm **Đính kèm...** (nếu có file đầu vào) hoặc **Workspace...** (nếu muốn đổi thư mục lưu kết quả).
   2. Gõ yêu cầu bằng tiếng Việt/Anh (`Enter` để gửi, `Shift+Enter` để xuống dòng). EAA tự định tuyến đúng Craft App và tool tối giản cần thiết.
-  3. Theo dõi tiến độ qua **`ExecutionPlanTracker`**; kết hợp các native Office/CAD builders (`md_to_docx`, `xlsx_builder`, `pptx_builder`, `doc__dxf_qto`) cùng **0-token Deliverable QA Gate** chặn file rỗng, placeholder `[TBD]` hoặc lỗi công thức Excel (`#REF!`, `#DIV/0!`) trước khi hoàn tất; xem trước kết quả ngay trong **`ArtifactPreviewPanel`** (hoặc bấm `↗` mở bằng ứng dụng ArtCraft).
+  3. Theo dõi tiến độ qua **`ExecutionPlanTracker`**; kết hợp các native Office/CAD builders (`md_to_docx`, `xlsx_builder`, `pptx_builder`, `doc__floorplan_to_dxf`, `doc__floorplan_to_solid`, `doc__dxf_qto` kèm `wall_surface_basis` / `estimated_wall_centerline_m`) cùng **0-token Deliverable QA Gate** chặn file rỗng, placeholder `[TBD]` hoặc lỗi công thức Excel (`#REF!`, `#DIV/0!`) trước khi hoàn tất; hỗ trợ **hỏi làm rõ có cấu trúc (`awaiting_input` / `eaa reply`)**, **dự án thiết kế đa phiên bền vững** (lưu revision, diff, forward-revert không mất lịch sử) và xem trước kết quả ngay trong **`ArtifactPreviewPanel`** (hoặc bấm `↗` mở bằng ứng dụng ArtCraft).
   4. Sau khi hoàn tất, bấm **Lưu Flow** để biến chuỗi bước vừa chạy thành quy trình tái sử dụng.
 - **Chạy Multi-Agent Swarm (tác vụ phức tạp):**
   - Tích chọn **Chế độ Swarm (Đa Agent)** dưới ô chat → nhập mục tiêu → bấm **Chạy Swarm**. Kết quả tổng hợp hiển thị **inline ngay trong Copilot Chat**, đồng thời theo dõi topology trực tiếp tại **Control Board → Sơ đồ Swarm Multi-Agent**.
@@ -264,6 +264,7 @@ Trong `config.toml` mục `[craft]`, `auto_update_on_startup` mặc định là 
 13. **Hiệu năng & Độ mượt End-to-End (API & Web LLM + Craft MCP):** Tối ưu xuyên suốt từ backend tới UI — zero-clone dispatch, typed Anthropic SSE & zero-Vec streaming ở `llm-gateway`; streaming ~60fps qua `web_bridge.js`, Gemini WebChannel protobuf decoder, bỏ chọn model lặp & `std::sync::Mutex` ở `web_transport.rs`; cache schema/spec `meta_tools`/`ToolRegistry`, lazy `tool_is_safe_to_retry`, gom lưu warmup và HTTP/SSE pool ở Craft MCP/Router; SQLite WAL `prepare_cached` kèm index & cache RAG O(1); `spawn_blocking` cho fs/CPU/BLAKE3/render PNG và `join_all` song song trong Harness; cùng `CopilotChat` memoized, gom `ThoughtDelta` IPC và throttle `SwarmTopologyView` trên Desktop UI.
 14. **Context Engineering tối ưu chi phí & bộ nhớ:** Đóng băng tiền tố prompt phục vụ **KV-cache**, auto-compaction sớm tại ngưỡng **68%** (`compact_trigger_ratio = 0.68`) và cơ chế **Save-Early checkpoint** bảo toàn trạng thái dài hạn.
 15. **Trace-to-LoRA & Benchmark tự đánh giá (ACEF v2.0):** Xuất dữ liệu huấn luyện JSONL đã ẩn danh lọc theo điểm QA (`eaa export-training-data`), chạy benchmark offline chuẩn BFCL/StableToolBench (`eaa eval-local`), và bảo vệ chất lượng trên CI qua cổng kiểm định **ACEF v2.0** 2 giai đoạn.
+16. **Bộ 5 trụ cột CAD 2D/3D, QTO, Làm rõ yêu cầu & Dự án đa phiên:** Sinh bản vẽ mặt bằng DXF tham số (`doc__floorplan_to_dxf`) và mô hình khối 3D Solid (`doc__floorplan_to_solid`); bóc tách khối lượng DXF (`doc__dxf_qto` chuẩn hóa `wall_surface_basis` và `estimated_wall_centerline_m`); luồng hỏi đáp làm rõ có cấu trúc (`awaiting_input` qua `ClarificationCard` hoặc `eaa reply`); và quản lý dự án thiết kế đa phiên bền vững (theo dõi `revisions`, `diff`, `rollback` kiểu forward-revert) cùng skill/flow chuyên dụng (`cad-floorplan-drafting`, `arch-qto` / `cad-qto`).
 
 ---
 
@@ -325,22 +326,26 @@ Tất cả lệnh đều hỗ trợ cờ toàn cục `--data-dir <PATH>`. Các l
 | `eaa knowledge search <query> [--workspace <ws>] [--tag <t>] [--limit N] [--json]` | Tìm kiếm tri thức Hybrid RRF (FTS5 + Vector) kèm trích dẫn nguồn. |
 | `eaa knowledge delete-doc <doc_id>` | Xóa tài liệu cùng các chunk/vector liên quan khỏi Knowledge Base. |
 | `eaa knowledge health [--json]` / `repair [--json]` | Chẩn đoán sức khỏe & tự sửa chỉ mục Knowledge Base (dọn vector mồ côi, dựng lại vector/FTS5 thiếu). |
-| `eaa chat "<prompt>" [--input <file>] [--llm <mode>]` | Gửi yêu cầu Copilot Chat một lượt (tự định tuyến Craft Apps & Skills). |
+| `eaa chat "<prompt>" [--input <file>] [--llm <mode>] [--project <id\|slug>] [--session <id>] [--auto-defaults] [--allow-pending]` | Gửi yêu cầu Copilot Chat (hỗ trợ tiếp nối dự án/phiên đa lượt, tự áp dụng mặc định an toàn khi gặp `awaiting_input`, hoặc trả mã `0` khi pending với `--allow-pending`). |
+| `eaa reply <job_id> [--defaults] [--answers <json>] [--text <text>] [--llm <mode>] [--allow-pending]` | Trả lời câu hỏi làm rõ có cấu trúc cho job đang ở trạng thái `awaiting_input` và tiếp tục thực thi. |
+| `eaa project create <slug> [--name <n>] [--domain <d>]` \| `list` \| `show <id>` \| `revisions <id>` \| `diff <id> <rev_a> <rev_b>` \| `rollback <id> <rev>` | Quản lý dự án thiết kế đa phiên bền vững (tạo, xem, duyệt lịch sử phiên bản, so sánh diff và khôi phục forward-revert). |
 | `eaa mail check [--llm <mode>]` | Kiểm tra hộp thư MailCraft, phân loại email mới và tạo task. |
 | `eaa sync-tools [--server ...] [--config ...] [--overrides ...] [--output ...]` | Quét MCP tools và xây dựng `tools_index.bin`. |
 | `eaa diagnose-routing "<prompt>" [--top-k N] [--domain <d>] [--json]` | Chẩn đoán điểm hybrid tool routing và cảnh báo chồng lặp domain. |
+
+**Mã thoát chuẩn của CLI (Exit Codes):** `0` = hoàn tất (hoặc đang chờ khi truyền `--allow-pending`), `1` = thất bại (`failed`), `2` = chờ tương tác (`awaiting_input` / `waiting_approval`), `3` = đã hủy hoặc đã rollback (`cancelled` / `rolled_back`).
 
 #### Flows, Jobs, Approvals, MCP, Skills, Swarm, Eval & Training Data
 | Lệnh | Mô tả |
 |---|---|
 | `eaa flows list` / `validate <file>` | Liệt kê flow hoặc kiểm tra DAG & biên dịch file Flow JSON/YAML/TOML. |
-| `eaa flows run <flow_id> [--input <file>] [--prompt <text>] [--workspace <dir>] [--llm <mode>]` | Chạy một Flow theo ID (vd `cad-qto`, `pdf-grid-word`). |
+| `eaa flows run <flow_id> [--input <file>] [--prompt <text>] [--workspace <dir>] [--llm <mode>]` | Chạy một Flow theo ID (vd `arch-qto`, `cad-qto`, `pdf-grid-word`). |
 | `eaa run --flow <file> --input <file> --workspace <dir> [--llm <mode>]` | Chạy trực tiếp một tệp Flow vào workspace chỉ định. |
 | `eaa jobs` / `eaa tasks` / `eaa show <job_id>` | Xem danh sách Jobs, Tasks hoặc chi tiết một Job. |
 | `eaa approve <job_id>` / `reject <job_id>` / `rollback <job_id>` | Phê duyệt Tier 3, từ chối kèm rollback hoặc khôi phục snapshot. |
 | `eaa pause <job_id>` / `resume <job_id>` / `cancel <job_id>` | Tạm dừng, tiếp tục hoặc hủy Job. |
 | `eaa mcp list` / `test <server>` / `sync-tools` | Liệt kê, kiểm tra kết nối MCP server hoặc đồng bộ `tools_index.bin`. |
-| `eaa skills list` / `show <id>` / `add <file>` / `delete <id>` | Quản lý kỹ năng chuẩn `SKILL.md`. |
+| `eaa skills list` / `show <id>` / `add <file>` / `delete <id>` | Quản lý kỹ năng chuẩn `SKILL.md` (vd `cad-floorplan-drafting`, `arch-qto`). |
 | `eaa swarm run "<prompt>" [--input <file>] [--max-rework N] [--skill <id>] [--auto-apply-skills] [--llm <mode>]` | Chạy Multi-Agent Swarm (`list` / `show <swarm_id>` để xem lại). |
 | `eaa eval <dir> [--llm <mode>] [--jobs N]` | Chạy bộ regression eval từ thư mục (vd `evals/`). |
 | `eaa eval-local [--mode offline\|gateway] [--suite <name>] [--provider <p>] [--json] [--output <path>] [--acef-out <dir>] [--artifacts-out <dir>]` | Chạy benchmark tool-calling offline chuẩn BFCL/StableToolBench & xuất submission/artifacts cho ACEF v2.0. |
