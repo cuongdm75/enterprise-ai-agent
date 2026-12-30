@@ -39,6 +39,8 @@ pub struct StickyToolTracker {
     entries: HashMap<String, StickyEntry>,
     unlocked_escape_hatch_servers: HashSet<String>,
     pinned_unminified_tools: HashSet<String>,
+    pinned_lifecycle: HashSet<String>,
+    pinned_lifecycle_order: Vec<String>,
 }
 
 impl Default for StickyToolTracker {
@@ -57,7 +59,48 @@ impl StickyToolTracker {
             entries: HashMap::new(),
             unlocked_escape_hatch_servers: HashSet::new(),
             pinned_unminified_tools: HashSet::new(),
+            pinned_lifecycle: HashSet::new(),
+            pinned_lifecycle_order: Vec::new(),
         }
+    }
+
+    /// Pins a domain lifecycle tool so it is never evicted by the TTL window
+    /// and is always inserted right after discovery meta-tools when allowed.
+    pub fn pin_lifecycle(&mut self, full_name: &str) {
+        let trimmed = full_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.pinned_lifecycle.insert(trimmed.to_string()) {
+            self.pinned_lifecycle_order.push(trimmed.to_string());
+        }
+    }
+
+    /// Pins multiple lifecycle tools at once, preserving caller priority order.
+    pub fn pin_lifecycle_many<I>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        for name in names {
+            self.pin_lifecycle(&name);
+        }
+    }
+
+    /// Removes a lifecycle pin for `full_name`.
+    pub fn unpin_lifecycle(&mut self, full_name: &str) {
+        if self.pinned_lifecycle.remove(full_name) {
+            self.pinned_lifecycle_order.retain(|n| n != full_name);
+        }
+    }
+
+    /// Returns `true` if `full_name` is pinned as a TTL-exempt lifecycle tool.
+    pub fn is_lifecycle_pinned(&self, full_name: &str) -> bool {
+        self.pinned_lifecycle.contains(full_name)
+    }
+
+    /// Returns lifecycle-pinned tool names in deterministic insertion priority order.
+    pub fn lifecycle_pinned_tools(&self) -> &[String] {
+        &self.pinned_lifecycle_order
     }
 
     /// Explicitly unlocks Tier-3 raw Craft MCP escape-hatch tools for `server`.
@@ -171,11 +214,14 @@ impl StickyToolTracker {
         }
     }
 
-    /// Returns `true` if `full_name` is currently active in the sticky window.
+    /// Returns `true` if `full_name` is currently active in the sticky window
+    /// or pinned as a TTL-exempt lifecycle tool.
     pub fn is_active(&self, full_name: &str) -> bool {
-        self.entries
-            .get(full_name)
-            .is_some_and(|e| e.expires_at_turn >= self.current_turn)
+        self.pinned_lifecycle.contains(full_name)
+            || self
+                .entries
+                .get(full_name)
+                .is_some_and(|e| e.expires_at_turn >= self.current_turn)
     }
 
     /// Returns active tool full names ordered by recency and usage.
@@ -342,8 +388,34 @@ pub fn select_turn_tools_with_cache_for_servers(
         }
     }
 
-    // 2. Active sticky and meta-unlocked tools (filtered by allowed_servers if set).
+    // 1b. TTL-exempt lifecycle-pinned tools (inserted right after meta-tools, filtered by allowed_servers if set).
     let mut sticky_count = 0usize;
+    for full_name in tracker.lifecycle_pinned_tools() {
+        if selected.len() >= cap {
+            break;
+        }
+        if seen.contains(full_name) {
+            continue;
+        }
+        if let Some(idx) = registry.index_of(full_name) {
+            if let Some(ref set) = allowed_set
+                && let Some(entry) = registry.entries.get(idx)
+                && !set.contains(&entry.server_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let spec = if minify && !tracker.is_pinned_unminified(full_name) {
+                registry.to_minified_tool_spec(idx)?
+            } else {
+                registry.to_tool_spec(idx)?
+            };
+            seen.insert(spec.name.clone());
+            selected.push(spec);
+            sticky_count += 1;
+        }
+    }
+
+    // 2. Active sticky and meta-unlocked tools (filtered by allowed_servers if set).
     for full_name in tracker.active_tools() {
         if selected.len() >= cap {
             break;
@@ -537,8 +609,32 @@ pub fn select_scoped_turn_tools(
         }
     }
 
-    // 2. Active sticky tools passing active_apps + domain_scope filters.
+    // 1b. TTL-exempt lifecycle-pinned tools passing active_apps + domain_scope filters.
     let mut sticky_count = 0usize;
+    for full_name in tracker.lifecycle_pinned_tools() {
+        if selected.len() >= cap {
+            break;
+        }
+        if seen.contains(full_name) {
+            continue;
+        }
+        if let Some(idx) = registry.index_of(full_name)
+            && entry_allowed(idx)
+        {
+            let spec = if tracker.is_pinned_unminified(full_name) {
+                registry.to_tool_spec(idx)?
+            } else if options.aggressive_minify {
+                registry.to_aggressive_tool_spec(idx)?
+            } else {
+                registry.to_minified_tool_spec(idx)?
+            };
+            seen.insert(spec.name.clone());
+            selected.push(spec);
+            sticky_count += 1;
+        }
+    }
+
+    // 2. Active sticky tools passing active_apps + domain_scope filters.
     for full_name in tracker.active_tools() {
         if selected.len() >= cap {
             break;
@@ -648,6 +744,56 @@ mod tests {
         // 4th turn exceeds TTL=3
         tracker.advance_turn();
         assert!(!tracker.is_active("grid__read_range"));
+    }
+
+    #[test]
+    fn lifecycle_pinned_tools_survive_twenty_turns_and_precede_ttl_sticky() {
+        let embedder = default_embedder();
+        let registry = Arc::new(
+            ToolRegistry::build_from_tools(build_mock_catalog(), embedder.as_ref()).unwrap(),
+        );
+        let retriever = HybridRetriever::new(Arc::clone(&registry), embedder);
+        let mut tracker = StickyToolTracker::new(3);
+
+        tracker.pin_lifecycle_many([
+            "cad__draw_polyline".to_string(),
+            "cad__list_layers".to_string(),
+            "cad__draw_polyline".to_string(), // duplicate ignored
+        ]);
+        assert_eq!(
+            tracker.lifecycle_pinned_tools(),
+            &["cad__draw_polyline", "cad__list_layers"]
+        );
+        tracker.record_used("grid__read_range");
+
+        for _ in 0..20 {
+            tracker.advance_turn();
+            assert!(tracker.is_active("cad__draw_polyline"));
+            assert!(tracker.is_active("cad__list_layers"));
+            assert!(tracker.is_lifecycle_pinned("cad__draw_polyline"));
+        }
+        assert!(!tracker.is_active("grid__read_range"));
+
+        let sel = select_turn_tools(
+            &registry,
+            &retriever,
+            &tracker,
+            "something unrelated",
+            None,
+            6,
+        )
+        .unwrap();
+        let names: Vec<&str> = sel.tools.iter().map(|t| t.name.as_str()).collect();
+        // Pinned meta tools (3) first, then lifecycle-pinned tools right after.
+        assert_eq!(names[0], "search_available_tools");
+        assert_eq!(names[1], "activate_app_domain");
+        assert_eq!(names[2], "unlock_raw_craft_tools");
+        assert_eq!(names[3], "cad__draw_polyline");
+        assert_eq!(names[4], "cad__list_layers");
+
+        tracker.unpin_lifecycle("cad__draw_polyline");
+        assert!(!tracker.is_lifecycle_pinned("cad__draw_polyline"));
+        assert!(!tracker.is_active("cad__draw_polyline"));
     }
 
     #[test]

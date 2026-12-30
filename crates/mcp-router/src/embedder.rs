@@ -213,7 +213,10 @@ fn expand_token_synonyms(token: &str) -> &'static [&'static str] {
         "powerpoint" | "deck" | "pptx" | "ppt" | "slide" | "slides" => {
             &["powerpoint", "deck", "slide", "presentation"]
         }
-        "autocad" | "cad" | "dwg" | "dxf" => &["autocad", "cad", "drawing", "layer", "polyline"],
+        "autocad" | "cad" | "dwg" | "dxf" | "floorplan" | "blueprint" | "stair" | "stairs" => {
+            &["autocad", "cad", "drawing", "layer", "polyline"]
+        }
+        "qto" | "takeoff" => &["autocad", "cad", "dxf", "qto"],
         "word" | "docx" => &["word", "document", "paragraph", "heading"],
         "doc" => &["word", "document", "read", "inspect", "get", "extract"],
         "pdf" => &["pdf", "page", "document", "extract", "redact"],
@@ -234,7 +237,9 @@ fn expand_token_synonyms(token: &str) -> &'static [&'static str] {
             "keyframe",
             "motion",
         ],
-        "solid" | "solidworks" | "step" | "stl" | "3d" => &["solid", "3d", "extrude", "assembly"],
+        "solid" | "solidworks" | "solidcraft" | "step" | "stl" | "3mf" | "glb" | "usdz" | "3d" => {
+            &["solid", "3d", "extrude", "assembly"]
+        }
         "mail" | "email" | "thu" => &["mail", "email", "inbox", "send", "reply"],
         "note" | "markdown" | "md" => &["note", "markdown", "memo", "checklist"],
         "xoa" | "delete" | "remove" | "purge" => &["delete", "remove", "purge", "clear"],
@@ -255,7 +260,34 @@ fn expand_bigram_synonyms(a: &str, b: &str) -> &'static [&'static str] {
             &["excel", "grid", "spreadsheet", "worksheet", "range"]
         }
         ("cong", "thuc") => &["formula", "evaluate", "excel", "grid"],
-        ("ban", "ve") | ("mat", "bang") => &["autocad", "cad", "drawing", "layer", "polyline"],
+        ("ban", "ve")
+        | ("mat", "bang")
+        | ("ngoi", "nha")
+        | ("nha", "pho")
+        | ("nha", "ong")
+        | ("biet", "thu")
+        | ("manh", "dat")
+        | ("lo", "dat")
+        | ("khu", "dat")
+        | ("phong", "khach")
+        | ("phong", "bep")
+        | ("phong", "ngu")
+        | ("cau", "thang")
+        | ("kien", "truc")
+        | ("floor", "plan")
+        | ("room", "layout")
+        | ("ve", "nha")
+        | ("len", "tang")
+        | ("tang", "tret")
+        | ("tang", "1")
+        | ("tang", "2")
+        | ("tang", "3") => &["autocad", "cad", "drawing", "floorplan", "mat", "bang"],
+        ("boc", "tach") | ("khoi", "luong") | ("dem", "cua") => {
+            &["autocad", "cad", "dxf", "qto"]
+        }
+        ("dung", "3d") | ("phoi", "canh") | ("mo", "hinh") | ("nha", "3d") | ("khoi", "3d") => {
+            &["solid", "3d", "extrude"]
+        }
         ("thuyet", "trinh") | ("trinh", "chieu") => &["powerpoint", "deck", "slide", "presentation"],
         ("van", "ban") | ("hop", "dong") => &["word", "document", "paragraph"],
         ("che", "mo") => &["redact", "pdf"],

@@ -28,6 +28,7 @@ pub enum JobStatus {
     Executing,
     Paused,
     WaitingApproval,
+    AwaitingInput,
     Verifying,
     Completed,
     Failed,
@@ -43,6 +44,7 @@ impl JobStatus {
             Self::Executing => "executing",
             Self::Paused => "paused",
             Self::WaitingApproval => "waiting_approval",
+            Self::AwaitingInput => "awaiting_input",
             Self::Verifying => "verifying",
             Self::Completed => "completed",
             Self::Failed => "failed",
@@ -58,6 +60,7 @@ impl JobStatus {
             "executing" => Some(Self::Executing),
             "paused" => Some(Self::Paused),
             "waiting_approval" => Some(Self::WaitingApproval),
+            "awaiting_input" => Some(Self::AwaitingInput),
             "verifying" => Some(Self::Verifying),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
@@ -66,6 +69,229 @@ impl JobStatus {
             _ => None,
         }
     }
+
+    pub fn is_waiting_for_human(&self) -> bool {
+        matches!(self, Self::WaitingApproval | Self::AwaitingInput)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarificationInputType {
+    Select,
+    MultiSelect,
+    Text,
+    Number,
+    Boolean,
+    FilePath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClarificationValidation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClarificationQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub input_type: ClarificationInputType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ClarificationOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ClarificationValidation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClarificationStatus {
+    Pending,
+    Answered,
+    SkippedDefaults,
+    Superseded,
+}
+
+impl ClarificationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::SkippedDefaults => "skipped_defaults",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "answered" => Some(Self::Answered),
+            "skipped_defaults" => Some(Self::SkippedDefaults),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationRecord {
+    pub id: String,
+    pub job_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub round_no: i64,
+    pub status: ClarificationStatus,
+    pub domain: String,
+    pub reason: String,
+    pub questions_json: String,
+    #[serde(default)]
+    pub answers_json: Option<String>,
+    #[serde(default)]
+    pub used_defaults: bool,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub answered_at: Option<DateTime<Utc>>,
+}
+
+impl ClarificationRecord {
+    pub fn parse_questions(&self) -> serde_json::Result<Vec<ClarificationQuestion>> {
+        serde_json::from_str(&self.questions_json)
+    }
+
+    pub fn parse_answers(&self) -> serde_json::Result<Option<Value>> {
+        self.answers_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignProjectPhase {
+    #[default]
+    Brief,
+    Clarifying,
+    Detail2d,
+    Detail3d,
+    Iterating,
+    Finalized,
+}
+
+impl DesignProjectPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Brief => "brief",
+            Self::Clarifying => "clarifying",
+            Self::Detail2d => "detail_2d",
+            Self::Detail3d => "detail_3d",
+            Self::Iterating => "iterating",
+            Self::Finalized => "finalized",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "brief" => Some(Self::Brief),
+            "clarifying" => Some(Self::Clarifying),
+            "detail_2d" => Some(Self::Detail2d),
+            "detail_3d" => Some(Self::Detail3d),
+            "iterating" => Some(Self::Iterating),
+            "finalized" => Some(Self::Finalized),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignProjectRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub domain: String,
+    pub root_path: String,
+    pub phase: DesignProjectPhase,
+    #[serde(default)]
+    pub active_revision_id: Option<String>,
+    #[serde(default)]
+    pub latest_manifest_json: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignArtifactRef {
+    pub kind: String,
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignRevisionRecord {
+    pub id: String,
+    pub project_id: String,
+    pub rev_no: i64,
+    pub label: String,
+    #[serde(default)]
+    pub parent_rev_id: Option<String>,
+    pub phase: DesignProjectPhase,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub instruction: String,
+    pub manifest_json: String,
+    pub artifacts_json: String,
+    #[serde(default)]
+    pub diff_summary_json: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignRevisionFieldChange {
+    pub path: String,
+    pub before: Value,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignArtifactDelta {
+    pub rel_path: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_after: Option<u64>,
+    pub blake3_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignRevisionDiff {
+    pub project_id: String,
+    pub from_rev_no: i64,
+    pub to_rev_no: i64,
+    pub changed_fields: Vec<DesignRevisionFieldChange>,
+    pub artifact_deltas: Vec<DesignArtifactDelta>,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1542,6 +1768,65 @@ mod tests {
             assert_eq!(decoded, expected);
             let reencoded = serde_json::to_string(&decoded).unwrap();
             assert_eq!(reencoded, quoted);
+        }
+    }
+
+    #[test]
+    fn awaiting_input_clarification_and_design_project_types_roundtrip() {
+        assert_eq!(JobStatus::AwaitingInput.as_str(), "awaiting_input");
+        assert_eq!(
+            JobStatus::parse("awaiting_input"),
+            Some(JobStatus::AwaitingInput)
+        );
+        assert!(JobStatus::AwaitingInput.is_waiting_for_human());
+        assert!(JobStatus::WaitingApproval.is_waiting_for_human());
+        assert!(!JobStatus::Executing.is_waiting_for_human());
+        assert_eq!(
+            serde_json::to_string(&JobStatus::AwaitingInput).unwrap(),
+            r#""awaiting_input""#
+        );
+
+        for (raw, status) in [
+            ("pending", ClarificationStatus::Pending),
+            ("answered", ClarificationStatus::Answered),
+            ("skipped_defaults", ClarificationStatus::SkippedDefaults),
+            ("superseded", ClarificationStatus::Superseded),
+        ] {
+            assert_eq!(status.as_str(), raw);
+            assert_eq!(ClarificationStatus::parse(raw), Some(status));
+        }
+
+        let q = ClarificationQuestion {
+            id: "floor_height_mm".to_string(),
+            prompt: "Chiều cao mỗi tầng (mm)?".to_string(),
+            input_type: ClarificationInputType::Select,
+            required: true,
+            options: vec![ClarificationOption {
+                value: "3300".to_string(),
+                label: "3.3m".to_string(),
+            }],
+            default: Some(serde_json::json!("3300")),
+            validation: Some(ClarificationValidation {
+                min: Some(2400.0),
+                max: Some(6000.0),
+                unit: Some("mm".to_string()),
+                pattern: None,
+            }),
+        };
+        let q_json = serde_json::to_string(&q).unwrap();
+        let q_back: ClarificationQuestion = serde_json::from_str(&q_json).unwrap();
+        assert_eq!(q_back, q);
+
+        for (raw, phase) in [
+            ("brief", DesignProjectPhase::Brief),
+            ("clarifying", DesignProjectPhase::Clarifying),
+            ("detail_2d", DesignProjectPhase::Detail2d),
+            ("detail_3d", DesignProjectPhase::Detail3d),
+            ("iterating", DesignProjectPhase::Iterating),
+            ("finalized", DesignProjectPhase::Finalized),
+        ] {
+            assert_eq!(phase.as_str(), raw);
+            assert_eq!(DesignProjectPhase::parse(raw), Some(phase));
         }
     }
 }

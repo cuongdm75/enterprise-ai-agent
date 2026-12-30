@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::AppDomain;
 use crate::embedder::{fold_vietnamese_ascii, tokenize_folded};
 use crate::error::Result;
-use crate::retriever::{HybridRetriever, RetrieveOptions};
+use crate::retriever::{
+    HybridRetriever, RetrieveOptions, RoutingConfidence, assess_routing_confidence,
+};
 use crate::subtool_index::{SubtoolIndex, SubtoolKind, SubtoolSearchOptions};
 
 const VAGUE_DESCRIPTION_MIN_CHARS: usize = 24;
@@ -164,6 +166,9 @@ pub struct RoutingDiagnosticReport {
     pub rows: Vec<RoutingDiagnosticRow>,
     /// Cross-domain near-tie or keyword collision warnings across `rows`.
     pub overlap_warnings: Vec<String>,
+    /// True when no domain was inferred and top retrieval hits are weak or cross-domain tied.
+    #[serde(default)]
+    pub low_confidence: bool,
     /// Optional Phase 5 hybrid CLI/MCP app status & routing telemetry report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_report: Option<HybridRoutingReport>,
@@ -206,6 +211,9 @@ pub fn diagnose_routing(
 
     let query_tokens = unique_query_tokens(trimmed_query);
     let registry = retriever.registry();
+
+    let low_confidence = domain.is_none()
+        && assess_routing_confidence(&inferred_domains, &hits) == RoutingConfidence::Low;
 
     let mut rows = Vec::with_capacity(hits.len());
     for (idx, hit) in hits.into_iter().enumerate() {
@@ -259,6 +267,7 @@ pub fn diagnose_routing(
         top_k,
         rows,
         overlap_warnings,
+        low_confidence,
         hybrid_report: None,
     })
 }
@@ -284,8 +293,8 @@ pub fn format_diagnostic_table(report: &RoutingDiagnosticReport) -> String {
         .map_or("none", AppDomain::canonical_name);
     let _ = writeln!(
         out,
-        "Filter domain: {filter_str} | Inferred domains: {inferred_str} | Embedder: {} | Index tools: {} | Top-K: {} | Latency: {} us",
-        report.embedder_id, report.index_total_tools, report.top_k, report.latency_us
+        "Filter domain: {filter_str} | Inferred domains: {inferred_str} | Low confidence: {} | Embedder: {} | Index tools: {} | Top-K: {} | Latency: {} us",
+        report.low_confidence, report.embedder_id, report.index_total_tools, report.top_k, report.latency_us
     );
 
     let rank_header = "#";

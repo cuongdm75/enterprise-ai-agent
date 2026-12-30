@@ -376,6 +376,62 @@ impl AppDomain {
                 "kich thuoc ban ve",
                 "ghi kich thuoc",
                 "dimlinear",
+                "ngoi nha",
+                "nha pho",
+                "nha ong",
+                "biet thu",
+                "nha 1 tang",
+                "nha 2 tang",
+                "nha 3 tang",
+                "tang 1",
+                "tang 2",
+                "tang 3",
+                "tang tret",
+                "len tang",
+                "phong khach",
+                "phong bep",
+                "phong ngu",
+                "phong tam",
+                "nha ve sinh",
+                "wc",
+                "cau thang",
+                "hanh lang",
+                "ban cong",
+                "san thuong",
+                "manh dat",
+                "khu dat",
+                "lo dat",
+                "mat tien",
+                "chieu rong",
+                "chieu dai",
+                "kien truc",
+                "quy hoach",
+                "thiet ke nha",
+                "ve nha",
+                "cua di",
+                "cua so",
+                "dien tich tuong",
+                "dien tich tran",
+                "dien tich san",
+                "tran nha",
+                "san nha",
+                "boc tach",
+                "khoi luong",
+                "dem cua",
+                "qto",
+                "takeoff",
+                "floorplan",
+                "floor plan",
+                "blueprint",
+                "room layout",
+                "stair",
+                "stairs",
+                "wall",
+                "walls",
+                "door",
+                "doors",
+                "window",
+                "windows",
             ],
             Self::Pdf => &[
                 "pdf",
@@ -469,6 +525,12 @@ impl AppDomain {
                 "artboard",
                 "do hoa vector",
                 "duong ve",
+                "ban ve svg",
+                "so do svg",
+                "mat bang svg",
+                "ve vector",
+                "illustration",
+                "diagram",
             ],
             Self::Film => &[
                 "film",
@@ -515,6 +577,18 @@ impl AppDomain {
                 "stl",
                 "mo hinh 3d",
                 "khoi dac",
+                "dung 3d",
+                "phoi canh 3d",
+                "phoi canh",
+                "nha 3d",
+                "solidcraft",
+                "3mf",
+                "obj",
+                "glb",
+                "usd",
+                "usdz",
+                "tuong 3d",
+                "khoi 3d",
             ],
             Self::Mail => &[
                 "mail",
@@ -749,6 +823,12 @@ impl AppDomain {
             }
         }
 
+        // Architectural dimension pair (e.g. "8x24m", "8 x 24 m", "8000×24000mm")
+        // paired with an architectural noun infers AutoCad.
+        if !out.contains(&Self::AutoCad) && Self::has_arch_dimension_with_noun(&lower) {
+            out.push(Self::AutoCad);
+        }
+
         // Visual diagram/chart terms ("biểu đồ", "sơ đồ") map to Photo only when no
         // dedicated chart/diagram domain (Excel, PowerPoint, AutoCad, Vector, Fig) matched,
         // avoiding crosstalk on prompts like "tạo bảng tính Excel và vẽ biểu đồ".
@@ -770,7 +850,103 @@ impl AppDomain {
         out
     }
 
-    /// Parses a domain from either canonical name, hierarchical domain scope, or any server alias.
+    fn has_arch_dimension_with_noun(lower: &str) -> bool {
+    const ARCH_NOUNS: &[&str] = &[
+        "nha",
+        "dat",
+        "phong",
+        "tang",
+        "mat bang",
+        "lo dat",
+        "manh dat",
+        "khu dat",
+        "kien truc",
+        "floor",
+        "room",
+        "plot",
+        "house",
+        "building",
+    ];
+    if !ARCH_NOUNS.iter().any(|n| contains_phrase(lower, n)) {
+        return false;
+    }
+    Self::contains_dimension_pair(lower)
+}
+
+/// Zero-dependency matcher equivalent to `\d+(\.\d+)?\s*[x×]\s*\d+(\.\d+)?\s*(m|mm|cm)?`
+/// bounded away from leading/trailing alphanumeric characters (ignoring valid unit suffix).
+fn contains_dimension_pair(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        if chars[i].is_ascii_digit()
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i;
+            while j < len && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < len && chars[j] == '.' && j + 1 < len && chars[j + 1].is_ascii_digit() {
+                j += 1;
+                while j < len && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            while j < len && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < len && matches!(chars[j], 'x' | '×') {
+                j += 1;
+                while j < len && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < len && chars[j].is_ascii_digit() {
+                    while j < len && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j < len && chars[j] == '.' && j + 1 < len && chars[j + 1].is_ascii_digit() {
+                        j += 1;
+                        while j < len && chars[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                    }
+                    let mut u = j;
+                    while u < len && chars[u].is_whitespace() {
+                        u += 1;
+                    }
+                    let rest = &chars[u..];
+                    let unit_len = if rest.len() >= 2
+                        && rest[0] == 'm'
+                        && rest[1] == 'm'
+                    {
+                        2
+                    } else if rest.len() >= 2 && rest[0] == 'c' && rest[1] == 'm' {
+                        2
+                    } else if !rest.is_empty() && rest[0] == 'm' {
+                        1
+                    } else {
+                        0
+                    };
+                    if unit_len > 0 {
+                        let end = u + unit_len;
+                        if end == len || !chars[end].is_ascii_alphanumeric() {
+                            return true;
+                        }
+                    } else if j == len || !chars[j].is_ascii_alphanumeric() {
+                        return true;
+                    }
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Parses a domain from either canonical name, hierarchical domain scope, or any server alias.
     pub fn parse_alias(value: &str) -> Option<Self> {
         Self::from_domain_scope(value)
             .or_else(|| Self::from_server_id(value))
@@ -1498,5 +1674,36 @@ mod tests {
             AppDomain::infer_from_query("Chỉnh sửa video, ghép video và thêm phụ đề srt"),
             vec![AppDomain::Film]
         );
+    }
+
+    #[test]
+    fn architectural_qto_and_3d_queries_infer_expected_domains() {
+        let house = "vẽ 1 ngôi nhà 2 tầng trên mảnh đất 8x24m, sau đó chia các phòng khách, phòng bếp, 2 phòng ngủ ở tầng 2, có cầu thang lên tầng";
+        let inferred_house = AppDomain::infer_from_query(house);
+        assert!(
+            inferred_house.contains(&AppDomain::AutoCad),
+            "expected AutoCad for house prompt, got {inferred_house:?}"
+        );
+        assert!(!inferred_house.contains(&AppDomain::Effect));
+        assert!(!inferred_house.contains(&AppDomain::Word));
+        assert!(!inferred_house.contains(&AppDomain::Fig));
+
+        let dim_only = AppDomain::infer_from_query("khu dat 10 × 20 m");
+        assert!(dim_only.contains(&AppDomain::AutoCad));
+
+        // Non-architectural dimension must NOT trigger AutoCad.
+        assert!(!AppDomain::infer_from_query("ảnh kích thước 8x24m").contains(&AppDomain::AutoCad));
+
+        // QTO query.
+        let qto = AppDomain::infer_from_query("đếm cửa và tính diện tích tường trần từ file mat_bang.dxf");
+        assert!(qto.contains(&AppDomain::AutoCad));
+
+        // 3D cross-domain query.
+        let house_3d = AppDomain::infer_from_query("dựng mô hình 3D ngôi nhà 2 tầng 8x24m xuất STL");
+        assert!(house_3d.contains(&AppDomain::Solid));
+        assert!(house_3d.contains(&AppDomain::AutoCad));
+
+        // Low-confidence / ambiguous prompt without domain terms.
+        assert!(AppDomain::infer_from_query("thiết kế giúp tôi thứ gì đó đẹp").is_empty());
     }
 }

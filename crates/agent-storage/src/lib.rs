@@ -1,4 +1,6 @@
 pub mod chat_logs;
+pub mod clarifications;
+pub mod design_projects;
 pub mod installed_apps;
 pub mod research_providers;
 pub mod routing_proposals;
@@ -10,6 +12,8 @@ pub mod tool_embeddings;
 pub mod web_provider_accounts;
 
 pub use chat_logs::{ChatLogEntry, ChatSession, ModelAttribution, NewChatLogEntry, NewChatSession};
+pub use clarifications::NewClarification;
+pub use design_projects::{NewDesignProject, NewDesignRevision};
 pub use installed_apps::{
     CommandIndexEntry, DisabledAppToolsCount, InstalledApp, InstalledAppStatus, McpToolEntry,
     NewRoutingTelemetry, RoutingTelemetryAggregate, RoutingTelemetryEntry,
@@ -66,6 +70,12 @@ pub enum StorageError {
     ProposalNotFound(String),
     #[error("installed app not found: {0}")]
     InstalledAppNotFound(String),
+    #[error("clarification not found: {0}")]
+    ClarificationNotFound(String),
+    #[error("design project not found: {0}")]
+    DesignProjectNotFound(String),
+    #[error("design revision not found: {0}")]
+    DesignRevisionNotFound(String),
     #[error("sqlite mutex poisoned")]
     LockPoisoned,
 }
@@ -652,6 +662,54 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_security_audit_events_created ON security_audit_events(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_security_audit_events_job ON security_audit_events(job_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS clarifications (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                session_id TEXT,
+                round_no INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                questions_json TEXT NOT NULL,
+                answers_json TEXT,
+                used_defaults INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                answered_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_clarifications_job_status ON clarifications(job_id, status, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS design_projects (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                phase TEXT NOT NULL DEFAULT 'brief',
+                active_revision_id TEXT,
+                latest_manifest_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_design_projects_updated ON design_projects(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS design_revisions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES design_projects(id) ON DELETE CASCADE,
+                rev_no INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                parent_rev_id TEXT,
+                phase TEXT NOT NULL,
+                job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+                session_id TEXT,
+                instruction TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                artifacts_json TEXT NOT NULL,
+                diff_summary_json TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(project_id, rev_no)
+            );
+            CREATE INDEX IF NOT EXISTS idx_design_revisions_project ON design_revisions(project_id, rev_no DESC);
             "#,
         )?;
 
@@ -719,6 +777,32 @@ impl Storage {
                 }
             }
         }
+
+        // Migrate legacy `jobs` and `chat_sessions` tables if nullable `project_id` is missing.
+        for tbl in ["jobs", "chat_sessions"] {
+            let mut col_stmt = conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+            let cols: HashSet<String> = col_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(col_stmt);
+            if !cols.contains("project_id") {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE {tbl} ADD COLUMN project_id TEXT REFERENCES design_projects(id) ON DELETE SET NULL"
+                    ),
+                    [],
+                )?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_sessions_project ON chat_sessions(project_id)",
+            [],
+        )?;
 
         // Backfill `chat_sessions` for any legacy `chat_logs` rows imported from `state.db`.
         conn.execute(

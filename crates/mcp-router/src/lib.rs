@@ -87,7 +87,9 @@ pub use registry::{
     ToolRegistry, ToolSchemaPayload, extract_required_fields, extract_tags, make_namespaced,
     normalize_input_schema, split_namespaced,
 };
-pub use retriever::{HybridRetriever, RetrieveOptions, RetrievedTool};
+pub use retriever::{
+    HybridRetriever, RetrieveOptions, RetrievedTool, RoutingConfidence, assess_routing_confidence,
+};
 pub use routing_cache::{
     DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_SIMILARITY, ROUTING_CACHE_MAGIC, ROUTING_CACHE_VERSION,
     RoutingCacheEntry, SemanticRoutingCache,
