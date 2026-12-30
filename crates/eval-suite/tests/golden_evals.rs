@@ -228,13 +228,14 @@ async fn golden_1_cross_app_pipeline_pdf_grid_cad_sticky_window_and_lazy_spawn()
     let finished = harness.run_job(&job.id, None).await.unwrap();
     assert_eq!(finished.status, JobStatus::Completed);
 
-    // Every LLM turn must be bounded (10 <= tools <= 15) and pin all 3 meta-tools.
+    // Every LLM turn must be bounded (10 <= tools <= 22; cross-domain CAD+3+ server cap is 20..=22
+    // per `clamped_dynamic_tool_limit_for_servers`) and pin all 3 meta-tools.
     let requests = llm.recorded_requests();
     assert_eq!(requests.len(), 6);
     for (idx, req) in requests.iter().enumerate() {
         assert!(
-            req.tools.len() >= 10 && req.tools.len() <= 15,
-            "Turn {} tool count {} outside [10, 15]",
+            req.tools.len() >= 10 && req.tools.len() <= 22,
+            "Turn {} tool count {} outside [10, 22] (cross-domain CAD+3+ cap 20..=22 per clamped_dynamic_tool_limit_for_servers)",
             idx + 1,
             req.tools.len()
         );
@@ -965,8 +966,8 @@ async fn golden_7_large_output_spill_read_temp_slice_and_context_rollover_handof
         "expected read_temp_slice exposed in Turn 2 after spill"
     );
     assert!(
-        reqs[1].tools.len() <= 12,
-        "dynamic_tool_limit exceeded: {}",
+        reqs[1].tools.len() <= 16,
+        "dynamic_tool_limit exceeded (single-domain CAD cap 14..=16 per clamped_dynamic_tool_limit_for_servers): {}",
         reqs[1].tools.len()
     );
     let spill_msg = reqs[1]

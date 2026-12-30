@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub const FLOORPLAN_SCHEMA_VERSION: u32 = 1;
 pub const FLOORPLAN_UNITS: &str = "mm";
+const MANIFEST_SCHEMA_HINT: &str = "\nExpected FloorplanManifest v1 schema: {\"schema_version\":1,\"units\":\"mm\",\"plot\":{\"width\":8000,\"length\":24000,\"setback_front\":4000,\"setback_back\":2000},\"walls\":{\"ext_mm\":220,\"int_mm\":110,\"slab_mm\":200},\"floors\":[{\"id\":\"F1\",\"level\":1,\"elevation_mm\":0,\"height_mm\":3300,\"offset_x_mm\":0,\"rooms\":[{\"id\":\"living\",\"name\":\"Phòng khách\",\"bounds\":[0,4000,8000,10000],\"openings\":[{\"kind\":\"door\",\"wall\":\"south\",\"offset_mm\":2800,\"width_mm\":1800,\"height_mm\":2200,\"sill_mm\":0}]}]}],\"stairs\":[{\"id\":\"main_stair\",\"type\":\"U\",\"side\":\"right\",\"bounds\":[5800,10000,8000,14000],\"aligned_floors\":[1,2],\"risers\":18,\"tread_mm\":280,\"riser_mm\":183}]}";
 
 /// Canonical `FloorplanManifest` v1 (all linear dimensions in millimetres).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -22,7 +23,7 @@ pub struct FloorplanManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub plot: PlotSpec,
-    #[serde(default)]
+    #[serde(default, alias = "wall")]
     pub walls: WallSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaults_applied: Vec<String>,
@@ -93,6 +94,7 @@ impl Default for WallSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FloorSpec {
+    #[serde(default)]
     pub id: String,
     pub level: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,9 +114,11 @@ fn default_floor_height_mm() -> f64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoomSpec {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     /// `[x1, y1, x2, y2]` in floor-local millimetres (`0 <= x1 < x2 <= plot.width`).
+    #[serde(deserialize_with = "deserialize_bounds_rect")]
     pub bounds: [f64; 4],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -127,8 +131,10 @@ pub struct RoomSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpeningSpec {
     /// `"door"` or `"window"`.
+    #[serde(alias = "type")]
     pub kind: String,
     /// Host wall edge: `"south"` (y1), `"north"` (y2), `"west"` (x1), `"east"` (x2).
+    #[serde(alias = "edge", alias = "side")]
     pub wall: String,
     /// Distance from lower X (for south/north) or lower Y (for west/east) end of the wall edge.
     pub offset_mm: f64,
@@ -142,6 +148,7 @@ pub struct OpeningSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StairSpec {
+    #[serde(default)]
     pub id: String,
     /// `"U"`, `"L"`, or `"straight"`.
     #[serde(rename = "type", default = "default_stair_type")]
@@ -150,6 +157,7 @@ pub struct StairSpec {
     #[serde(default = "default_stair_side")]
     pub side: String,
     /// `[x1, y1, x2, y2]` in floor-local millimetres (shared vertically across `aligned_floors`).
+    #[serde(deserialize_with = "deserialize_bounds_rect")]
     pub bounds: [f64; 4],
     #[serde(default)]
     pub aligned_floors: Vec<u32>,
@@ -161,6 +169,46 @@ pub struct StairSpec {
     pub riser_mm: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+}
+
+fn deserialize_bounds_rect<'de, D>(deserializer: D) -> std::result::Result<[f64; 4], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    if let Some(arr) = val.as_array() {
+        if arr.len() == 4 {
+            let mut out = [0.0f64; 4];
+            for (i, item) in arr.iter().enumerate() {
+                out[i] = item.as_f64().ok_or_else(|| {
+                    serde::de::Error::custom(format!("bounds[{i}] must be a finite number"))
+                })?;
+            }
+            return Ok(out);
+        }
+        return Err(serde::de::Error::custom(
+            "bounds array must have exactly 4 numbers [x1, y1, x2, y2]",
+        ));
+    }
+    if let Some(obj) = val.as_object() {
+        let num = |k: &str| obj.get(k).and_then(Value::as_f64);
+        if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+            (num("x1"), num("y1"), num("x2"), num("y2"))
+        {
+            return Ok([x1, y1, x2, y2]);
+        }
+        if let (Some(x), Some(y), Some(w), Some(h)) = (
+            num("x"),
+            num("y"),
+            num("w").or_else(|| num("width")),
+            num("h").or_else(|| num("height")),
+        ) {
+            return Ok([x, y, x + w, y + h]);
+        }
+    }
+    Err(serde::de::Error::custom(
+        "bounds must be [x1, y1, x2, y2], {\"x\",\"y\",\"w\",\"h\"}, or {\"x1\",\"y1\",\"x2\",\"y2\"}",
+    ))
 }
 
 fn default_stair_type() -> String {
@@ -278,6 +326,9 @@ pub fn normalize_manifest(manifest: &mut FloorplanManifest) {
 
     let mut running_elev = 0.0;
     for (idx, floor) in manifest.floors.iter_mut().enumerate() {
+        if floor.id.trim().is_empty() {
+            floor.id = format!("F{}", floor.level);
+        }
         if all_offsets_zero {
             floor.offset_x_mm = idx as f64 * stride;
         }
@@ -288,7 +339,10 @@ pub fn normalize_manifest(manifest: &mut FloorplanManifest) {
             floor.height_mm = default_floor_height_mm();
         }
         running_elev += floor.height_mm;
-        for room in &mut floor.rooms {
+        for (r_idx, room) in floor.rooms.iter_mut().enumerate() {
+            if room.id.trim().is_empty() {
+                room.id = format!("room_{}_{}", floor.level, r_idx + 1);
+            }
             for op in &mut room.openings {
                 let is_window = op.kind.eq_ignore_ascii_case("window");
                 if is_window && op.sill_mm <= 0.0 {
@@ -299,7 +353,10 @@ pub fn normalize_manifest(manifest: &mut FloorplanManifest) {
     }
 
     let floor_levels: Vec<u32> = manifest.floors.iter().map(|f| f.level).collect();
-    for stair in &mut manifest.stairs {
+    for (s_idx, stair) in manifest.stairs.iter_mut().enumerate() {
+        if stair.id.trim().is_empty() {
+            stair.id = format!("stair_{}", s_idx + 1);
+        }
         if stair.aligned_floors.is_empty() && floor_levels.len() >= 2 {
             stair.aligned_floors = floor_levels.clone();
         }
@@ -349,20 +406,47 @@ fn is_enclosed_room(room: &RoomSpec) -> bool {
     if room.kind.as_deref().is_some_and(|k| {
         matches!(
             k.trim().to_ascii_lowercase().as_str(),
-            "wc" | "bedroom" | "storage" | "bathroom" | "closet"
+            "wc" | "bedroom" | "storage" | "bathroom" | "closet" | "toilet"
         )
     }) {
         return true;
     }
     let lc = room.name.to_lowercase();
     lc.contains("wc")
+        || lc.contains("toilet")
         || lc.contains("phòng ngủ")
         || lc.contains("phong ngu")
-        || lc.contains("kho")
+        || lc.contains("phòng tắm")
+        || lc.contains("phong tam")
+        || lc.contains("nhà vệ sinh")
+        || lc.contains("nha ve sinh")
         || lc.contains("vệ sinh")
         || lc.contains("ve sinh")
+        || lc.contains("kho")
         || lc.contains("bedroom")
         || lc.contains("storage")
+}
+
+fn check_stair_proportions(
+    subject: &str,
+    bounds: [f64; 4],
+    eps: f64,
+    errors: &mut Vec<String>,
+) {
+    let [x1, y1, x2, y2] = bounds;
+    let stair_long = (x2 - x1).max(y2 - y1);
+    let stair_short = (x2 - x1).min(y2 - y1);
+    if stair_long > 5500.0 + eps {
+        errors.push(format!(
+            "{subject} is abnormally long ({stair_long:.0}mm > 5500mm); use a compact stair (typical U-stair 2200x3600..4200mm)"
+        ));
+    }
+    if stair_short > 0.0 && (stair_long / stair_short) > 3.5 {
+        errors.push(format!(
+            "{subject} has extreme aspect ratio ({:.2} > 3.5) for bounds [{x1},{y1},{x2},{y2}]",
+            stair_long / stair_short
+        ));
+    }
 }
 
 fn bounds_nearly_match(a: [f64; 4], b: [f64; 4], tol: f64) -> bool {
@@ -547,6 +631,14 @@ pub fn validate_manifest(
                     room.id, floor.id
                 ));
             }
+            if is_stair_room_name(room) {
+                check_stair_proportions(
+                    &format!("stair room `{}` ({}) on floor `{}`", room.id, room.name, floor.id),
+                    room.bounds,
+                    EPS,
+                    &mut errors,
+                );
+            }
             total_room_area_m2 += ((x2 - x1) * (y2 - y1)) / 1_000_000.0;
 
             // Overlap check against subsequent rooms (shared wall edges are allowed).
@@ -642,21 +734,7 @@ pub fn validate_manifest(
                 stair.id
             ));
         }
-        let stair_long = (sx2 - sx1).max(sy2 - sy1);
-        let stair_short = (sx2 - sx1).min(sy2 - sy1);
-        if stair_long > 5500.0 + EPS {
-            errors.push(format!(
-                "stair `{}` is abnormally long ({stair_long:.0}mm > 5500mm); use a compact stair (typical U-stair 2200x3600..4200mm)",
-                stair.id
-            ));
-        }
-        if stair_short > 0.0 && (stair_long / stair_short) > 3.5 {
-            errors.push(format!(
-                "stair `{}` has extreme aspect ratio ({:.2} > 3.5) for bounds [{sx1},{sy1},{sx2},{sy2}]",
-                stair.id,
-                stair_long / stair_short
-            ));
-        }
+        check_stair_proportions(&format!("stair `{}`", stair.id), stair.bounds, EPS, &mut errors);
         if stair.risers == 0 || stair.tread_mm <= 0.0 || stair.riser_mm <= 0.0 {
             errors.push(format!(
                 "stair `{}` has invalid riser/tread parameters",
@@ -749,10 +827,11 @@ pub fn load_manifest_from_args(
 ) -> std::result::Result<FloorplanManifest, String> {
     let mut manifest: FloorplanManifest = if let Some(val) = args.get("manifest") {
         if let Some(s) = val.as_str() {
-            serde_json::from_str(s).map_err(|e| format!("invalid `manifest` JSON string: {e}"))?
+            serde_json::from_str(s)
+                .map_err(|e| format!("invalid `manifest` JSON string: {e}{MANIFEST_SCHEMA_HINT}"))?
         } else {
             serde_json::from_value(val.clone())
-                .map_err(|e| format!("invalid `manifest` object: {e}"))?
+                .map_err(|e| format!("invalid `manifest` object: {e}{MANIFEST_SCHEMA_HINT}"))?
         }
     } else if let Some(raw_p) = args.get("manifest_path").and_then(Value::as_str) {
         let path = if let Some(ws) = workspace {
@@ -777,8 +856,12 @@ pub fn load_manifest_from_args(
         };
         let content = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read manifest `{}`: {e}", path.display()))?;
-        serde_json::from_str(&content)
-            .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))?
+        serde_json::from_str(&content).map_err(|e| {
+            format!(
+                "invalid JSON in `{}`: {e}{MANIFEST_SCHEMA_HINT}",
+                path.display()
+            )
+        })?
     } else {
         return Err("missing `manifest` object or `manifest_path`".to_string());
     };
@@ -1174,22 +1257,187 @@ mod tests {
             ceiling_hatch: false,
             openings: vec![],
         });
+        // Add Vietnamese/English wet-room variants without kind or door
+        m.floors[0].rooms.push(RoomSpec {
+            id: "nvs_t1".to_string(),
+            name: "Nhà vệ sinh chung".to_string(),
+            bounds: [5000.0, 20000.0, 6000.0, 22000.0],
+            kind: None,
+            ceiling_hatch: true,
+            openings: vec![],
+        });
+        m.floors[0].rooms.push(RoomSpec {
+            id: "tam_t1".to_string(),
+            name: "Phòng tắm".to_string(),
+            bounds: [6000.0, 20000.0, 7000.0, 22000.0],
+            kind: None,
+            ceiling_hatch: true,
+            openings: vec![],
+        });
+        m.floors[0].rooms.push(RoomSpec {
+            id: "phong_tam_ascii".to_string(),
+            name: "Phong tam phu".to_string(),
+            bounds: [7000.0, 20000.0, 8000.0, 22000.0],
+            kind: None,
+            ceiling_hatch: true,
+            openings: vec![],
+        });
+        m.floors[1].rooms.push(RoomSpec {
+            id: "toilet_f2".to_string(),
+            name: "Guest room bath".to_string(),
+            bounds: [3000.0, 20000.0, 5000.0, 22000.0],
+            kind: Some("toilet".to_string()),
+            ceiling_hatch: true,
+            openings: vec![],
+        });
+        m.floors[1].rooms.push(RoomSpec {
+            id: "toilet_by_name".to_string(),
+            name: "Toilet khách".to_string(),
+            bounds: [5000.0, 20000.0, 7000.0, 22000.0],
+            kind: None,
+            ceiling_hatch: true,
+            openings: vec![],
+        });
 
         let summary = validate_manifest(&m).expect("missing door should warn, not error");
+        for id in [
+            "wc_t1",
+            "bed2",
+            "kho_t1",
+            "nvs_t1",
+            "tam_t1",
+            "phong_tam_ascii",
+            "toilet_f2",
+            "toilet_by_name",
+        ] {
+            assert!(
+                summary.warnings.iter().any(|w| w.contains(id)),
+                "missing warning for {id}: {:?}",
+                summary.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_stretched_stair_room_even_when_separate_stairs_entry_is_compact() {
+        // Long stair room (> 5500mm) alongside a valid compact stairs[] entry
+        let mut m_long = sample_house_8x24();
+        m_long.floors[0].rooms.retain(|r| r.id != "hall_t1");
+        m_long.floors[0].rooms.push(RoomSpec {
+            id: "stair_room_long".to_string(),
+            name: "Cầu thang".to_string(),
+            bounds: [5600.0, 10000.0, 8000.0, 16000.0], // 2400 x 6000 (ratio 2.5)
+            kind: None,
+            ceiling_hatch: false,
+            openings: vec![],
+        });
+        // Adjust kitchen so there is no overlap
+        m_long.floors[0].rooms.iter_mut().find(|r| r.id == "kitchen").unwrap().bounds[1] = 16000.0;
+        let errs_long = validate_manifest(&m_long)
+            .expect_err("stretched stair room > 5500mm must fail even if stairs[] is compact");
         assert!(
-            summary.warnings.iter().any(|w| w.contains("wc_t1")),
-            "{:?}",
-            summary.warnings
+            errs_long
+                .iter()
+                .any(|e| e.contains("stair room `stair_room_long`") && e.contains("abnormally long")),
+            "{errs_long:?}"
         );
+
+        // Extreme aspect-ratio stair room (> 3.5) alongside a valid compact stairs[] entry
+        let mut m_ratio = sample_house_8x24();
+        m_ratio.floors[1].rooms.retain(|r| r.id != "hall_t2");
+        m_ratio.floors[1].rooms.push(RoomSpec {
+            id: "stair_room_thin".to_string(),
+            name: "Stairwell".to_string(),
+            bounds: [6800.0, 10000.0, 7800.0, 14000.0], // 1000 x 4000 (ratio 4.0)
+            kind: Some("stairwell".to_string()),
+            ceiling_hatch: false,
+            openings: vec![],
+        });
+        let errs_ratio = validate_manifest(&m_ratio)
+            .expect_err("stair room ratio > 3.5 must fail even if stairs[] is compact");
         assert!(
-            summary.warnings.iter().any(|w| w.contains("bed2")),
-            "{:?}",
-            summary.warnings
+            errs_ratio
+                .iter()
+                .any(|e| e.contains("stair room `stair_room_thin`") && e.contains("aspect ratio")),
+            "{errs_ratio:?}"
         );
+    }
+
+    #[test]
+    fn accepts_common_manifest_aliases_and_appends_schema_hint_on_error() {
+        let aliased = serde_json::json!({
+            "manifest": {
+                "schema_version": 1,
+                "units": "mm",
+                "plot": { "width": 8000, "length": 24000, "setback_front": 4000, "setback_back": 2000 },
+                "wall": { "ext_mm": 220, "int_mm": 110, "slab_mm": 200 },
+                "floors": [
+                    {
+                        "level": 1,
+                        "rooms": [
+                            {
+                                "name": "Phòng khách",
+                                "bounds": { "x": 0, "y": 4000, "w": 8000, "h": 6000 },
+                                "openings": [
+                                    { "type": "door", "edge": "south", "offset_mm": 3000, "width_mm": 1800, "height_mm": 2200 }
+                                ]
+                            },
+                            {
+                                "name": "WC",
+                                "bounds": { "x1": 0, "y1": 10000, "x2": 3000, "y2": 12000 },
+                                "openings": [
+                                    { "type": "door", "side": "south", "offset_mm": 800, "width_mm": 800, "height_mm": 2100 }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "level": 2,
+                        "rooms": [
+                            {
+                                "name": "Phòng ngủ 1",
+                                "bounds": { "x": 0, "y": 4000, "width": 8000, "height": 6000 },
+                                "openings": [
+                                    { "type": "door", "edge": "north", "offset_mm": 2000, "width_mm": 900, "height_mm": 2100 }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                "stairs": [
+                    {
+                        "type": "U",
+                        "side": "right",
+                        "bounds": { "x": 5800, "y": 10000, "w": 2200, "h": 3800 },
+                        "aligned_floors": [1, 2],
+                        "risers": 18,
+                        "tread_mm": 280,
+                        "riser_mm": 183.3
+                    }
+                ]
+            }
+        });
+
+        let m = load_manifest_from_args(None, &aliased).expect("aliased manifest should load");
+        assert_eq!(m.walls.ext_mm, 220.0);
+        assert_eq!(m.floors[0].id, "F1");
+        assert_eq!(m.floors[0].rooms[0].id, "room_1_1");
+        assert_eq!(m.floors[0].rooms[0].bounds, [0.0, 4000.0, 8000.0, 10000.0]);
+        assert_eq!(m.floors[0].rooms[0].openings[0].kind, "door");
+        assert_eq!(m.floors[0].rooms[0].openings[0].wall, "south");
+        assert_eq!(m.floors[0].rooms[1].openings[0].wall, "south");
+        assert_eq!(m.floors[1].rooms[0].bounds, [0.0, 4000.0, 8000.0, 10000.0]);
+        assert_eq!(m.stairs[0].id, "stair_1");
+        assert_eq!(m.stairs[0].bounds, [5800.0, 10000.0, 8000.0, 13800.0]);
+        validate_manifest(&m).expect("normalized aliased manifest should pass validation");
+
+        let invalid = serde_json::json!({
+            "manifest": { "schema_version": 1, "units": "mm" }
+        });
+        let err = load_manifest_from_args(None, &invalid).expect_err("invalid manifest must fail");
         assert!(
-            summary.warnings.iter().any(|w| w.contains("kho_t1")),
-            "{:?}",
-            summary.warnings
+            err.contains("Expected FloorplanManifest v1 schema:"),
+            "missing schema hint in error: {err}"
         );
     }
 }

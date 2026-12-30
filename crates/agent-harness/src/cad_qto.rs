@@ -837,6 +837,7 @@ struct FloorArchQtoOut {
     door_count: u64,
     window_count: u64,
     wall_length_m: f64,
+    wall_surface_basis: &'static str,
     estimated_wall_centerline_m: f64,
     gross_wall_area_m2: f64,
     opening_deduction_m2: f64,
@@ -1733,6 +1734,7 @@ fn build_arch_qto_summary(
         fl_out.floor_area_m2 = round6(fl_out.floor_area_m2);
         fl_out.ceiling_area_m2 = round6(fl_out.ceiling_area_m2);
         fl_out.wall_length_m = round6(fl_out.wall_length_m);
+        fl_out.wall_surface_basis = "two_sided_face";
         fl_out.estimated_wall_centerline_m = round6(fl_out.wall_length_m * 0.5);
         fl_out.gross_wall_area_m2 = round6(fl_out.wall_length_m * height_m);
         fl_out.opening_deduction_m2 = round6(fl_out.opening_deduction_m2);
@@ -3158,6 +3160,7 @@ mod tests {
         assert!(floors["T1"]["room_count"].as_u64().unwrap() >= 5);
         assert!(floors["T2"]["room_count"].as_u64().unwrap() >= 3);
         for key in ["T1", "T2"] {
+            assert_eq!(floors[key]["wall_surface_basis"], json!("two_sided_face"));
             let fl_len = floors[key]["wall_length_m"].as_f64().unwrap();
             assert_close(
                 floors[key]["estimated_wall_centerline_m"].as_f64().unwrap(),
@@ -3206,6 +3209,20 @@ mod tests {
         assert_eq!(res["arch_qto"]["doors"][0]["source"], json!("heuristic_arc"));
         assert_eq!(res["arch_qto"]["rooms"][0]["label"], json!("Phòng họp"));
         assert!((res["arch_qto"]["rooms"][0]["ceiling_area_m2"].as_f64().unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(res["arch_qto"]["walls"]["wall_surface_basis"], json!("two_sided_face"));
+        assert_close(
+            res["arch_qto"]["walls"]["estimated_wall_centerline_m"].as_f64().unwrap(),
+            2.0,
+            1e-6,
+            "external walls estimated_wall_centerline_m",
+        );
+        assert_eq!(res["arch_qto"]["floors"]["T1"]["wall_surface_basis"], json!("two_sided_face"));
+        assert_close(
+            res["arch_qto"]["floors"]["T1"]["estimated_wall_centerline_m"].as_f64().unwrap(),
+            2.0,
+            1e-6,
+            "external T1 estimated_wall_centerline_m",
+        );
         assert!((res["arch_qto"]["walls"]["gross_wall_area_m2"].as_f64().unwrap() - 12.0).abs() < 0.01);
         assert!((res["arch_qto"]["walls"]["net_wall_area_m2"].as_f64().unwrap() - 10.11).abs() < 0.01);
     }

@@ -31,7 +31,7 @@ source-origin: "enterprise-ai-agent native Phase 4 architectural QTO skill"
      - Các trường chuẩn: chiều dài theo layer, diện tích polyline đóng (`excluded_open_polylines_from_area`), `HATCH` (mẫu hatch & diện tích theo layer), `TEXT`/`MTEXT`/`DIMENSION` kèm tọa độ.
      - Khối **`arch_qto`**:
        - **Đếm cửa đi / cửa sổ**: ưu tiên `source: "block"` (`DOOR_*`/`WIN_*`, đọc thuộc tính `WIDTH_MM`/`HEIGHT_MM`/`FLOOR`), bổ sung `source: "heuristic_arc"` (cặp cung + đường cánh cửa trên bản vẽ ngoài chưa đóng block).
-       - **Diện tích tường**: `gross_wall_area_m2` (`wall_length_m * height_m`), `opening_deduction_m2` (`Σ width_m * height_m`), và **`net_wall_area_m2`**.
+       - **Diện tích tường**: `gross_wall_area_m2` (`wall_length_m * height_m`), `opening_deduction_m2` (`Σ width_m * height_m`), và **`net_wall_area_m2`**, đi kèm `wall_surface_basis = "two_sided_face"` và `estimated_wall_centerline_m`. Lưu ý **`wall_length_m` là tổng chu vi mặt tường hai bên** (~`2 × estimated_wall_centerline_m`), nên việc `wall_length_m ≈ 2 × estimated_wall_centerline_m` là **đúng thiết kế**, KHÔNG phải sai lệch cần điều tra lại.
        - **Diện tích trần / sàn theo phòng**: ghép point-in-polygon giữa nhãn `TEXT`/`MTEXT` và polyline đóng (`T{n}-ROOM` hoặc polyline đóng `>= 1.0 m²`).
        - **Phân tầng**: tự nhóm theo tiền tố `T1-`/`T2-`/`F1-`/`F2-` hoặc cụm bbox X khi bản vẽ không có tiền tố chuẩn.
 4. **Đối chiếu & Xuất báo cáo**:
@@ -39,11 +39,14 @@ source-origin: "enterprise-ai-agent native Phase 4 architectural QTO skill"
      - Luôn tách bạch dòng có `source: "block"` (chính xác) và `source: "heuristic_arc"` (cần kỹ sư kiểm tra lại).
      - **Chống đếm trùng block lồng nhau**: đối chiếu `blocks.top_level` vs `blocks.nested` — tuyệt đối không cộng gộp block con trong cụm block cha.
      - Dùng `cad__find_text` (`limit <= 50`) và `cad__query_entities` (luôn lọc `layer` + `type` + `limit <= 50`) để kiểm chứng phòng thiếu nhãn hoặc layer tiếng Việt tự đặt (`KT-TUONG`, `CUA-DI`, v.v.).
-   - Kết xuất 1 ảnh kiểm tra `cad__render {background:"white", plot_style:"monochrome.ctb", width:1600}`.
-   - Xuất bảng tính `<workspace>/khoi_luong_kien_truc.xlsx` bằng **`doc__spec_to_xlsx`** (3 sheet `Input`, `Detail`, `Summary` có công thức `=` và `GRAND_TOTAL`, kiểm toán qua `doc__xlsx_audit` + `doc__ooxml_validate`) và báo cáo `<workspace>/arch_qto_report.md` (hoặc `.docx` qua `doc__markdown_to_docx` khi yêu cầu).
+   - **Dừng sớm khi đủ số liệu `doc__dxf_qto`**: ngay khi `doc__dxf_qto` trả về số liệu hợp lệ (`arch_qto` phòng, cửa đi/cửa sổ, `net_wall_area_m2`, `ceiling_area_m2`, `wall_surface_basis`, `estimated_wall_centerline_m`), **KHÔNG** lặp thêm `cad__query_entities` / `read_temp_slice` / `grid__new_workbook` — trình bày chính xác các chỉ số đó ngay (chỉ tạo `.xlsx`/`.md` khi người dùng yêu cầu và giữ số bước dưới xa `max_steps`).
+   - Kết xuất 1 ảnh kiểm tra `cad__render {background:"white", plot_style:"monochrome.ctb", width:1600}` (khi cần kiểm tra trực quan).
+   - Khi người dùng yêu cầu xuất tệp: tạo bảng tính `<workspace>/khoi_luong_kien_truc.xlsx` bằng **`doc__spec_to_xlsx`** (3 sheet `Input`, `Detail`, `Summary` có công thức `=` và `GRAND_TOTAL`, kiểm toán qua `doc__xlsx_audit` + `doc__ooxml_validate`) và báo cáo `<workspace>/arch_qto_report.md` (hoặc `.docx` qua `doc__markdown_to_docx`).
 
 ## 2. Quy tắc an toàn & chống lỗi
 
+- **Quy ước tường hai mặt (`wall_surface_basis = "two_sided_face"`)**: `wall_length_m` tính tổng hai mặt tường, xấp xỉ `2 × estimated_wall_centerline_m`; luôn nêu rõ cả hai trường và không coi tỷ lệ `2×` là lỗi.
+- **Không lặp quá `max_steps`**: khi `doc__dxf_qto` đã trả về kết quả hợp lệ, không gọi lặp `cad__query_entities` / `read_temp_slice` / `grid__new_workbook`.
 - **Không nhẩm toán**: mọi con số diện tích/tổng cửa phải khớp 100% với đầu ra `doc__dxf_qto` và công thức Excel.
 - **Không tính diện tích polyline hở**: luôn nêu rõ cảnh báo `excluded_open_polylines_from_area` nếu tồn tại.
 - **Không dùng `cad__script`**: chỉ đọc/đối chiếu bằng `doc__dxf_qto`, `cad__find_text`, `cad__query_entities`, `cad__render`.

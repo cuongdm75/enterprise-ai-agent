@@ -18,6 +18,9 @@ use crate::floorplan_spec::{
 };
 
 const SOLID_TIMEOUT_SECS: u64 = 90;
+/// Inward clearance kept between a Floor2+ stairwell slab cutout and the inner
+/// face of the exterior wall shell (`ext_t`) to avoid coplanar B-rep seams.
+const STAIR_CUT_RIM_MARGIN_MM: f64 = 10.0;
 
 /// Tool specification for `doc__floorplan_to_solid`.
 pub fn floorplan_to_solid_tool_spec() -> ToolSpec {
@@ -29,7 +32,7 @@ pub fn floorplan_to_solid_tool_spec() -> ToolSpec {
             "properties": {
                 "manifest": {
                     "type": "object",
-                    "description": "Canonical `FloorplanManifest` v1 object (units in mm)."
+                    "description": "Canonical `FloorplanManifest` v1 object (units in mm): {schema_version:1, units:\"mm\", plot:{width,length,setback_front?,setback_back?}, walls:{ext_mm,int_mm,slab_mm}, floors:[{id,level,elevation_mm,height_mm,offset_x_mm,rooms:[{id,name,bounds:[x1,y1,x2,y2],openings:[{kind,wall,offset_mm,width_mm,height_mm,sill_mm}]}]}], stairs:[{id,type,side,bounds:[x1,y1,x2,y2],aligned_floors:[1,2],risers,tread_mm,riser_mm}]}."
                 },
                 "manifest_path": {
                     "type": "string",
@@ -292,6 +295,8 @@ pub fn build_solidcraft_commands(manifest: &FloorplanManifest) -> Vec<Value> {
         let fh = floor.height_mm;
         let ew = (ex2 - ex1).max(ext_t * 2.0 + 100.0);
         let el = (ey2 - ey1).max(ext_t * 2.0 + 100.0);
+        let slab_x2 = ex1 + ew;
+        let slab_y2 = ey1 + el;
         let body_shell = format!("Floor{}Shell", floor.level);
         let body_slab = format!("Floor{}Slab", floor.level);
 
@@ -311,13 +316,14 @@ pub fn build_solidcraft_commands(manifest: &FloorplanManifest) -> Vec<Value> {
             for stair in &manifest.stairs {
                 if stair.aligned_floors.is_empty() || stair.aligned_floors.contains(&floor.level) {
                     let [sx1, sy1, sx2, sy2] = stair.bounds;
-                    let cut_x1 = sx1.max(ex1 + ext_t);
-                    let cut_y1 = sy1.max(ey1 + ext_t);
-                    let cut_x2 = sx2.min(ex2 - ext_t);
-                    let cut_y2 = sy2.min(ey2 - ext_t);
+                    let rim = ext_t + STAIR_CUT_RIM_MARGIN_MM;
+                    let cut_x1 = sx1.max(ex1 + rim);
+                    let cut_y1 = sy1.max(ey1 + rim);
+                    let cut_x2 = sx2.min(slab_x2 - rim);
+                    let cut_y2 = sy2.min(slab_y2 - rim);
                     let cut_len = cut_x2 - cut_x1;
                     let cut_wid = cut_y2 - cut_y1;
-                    if cut_len <= 0.0 || cut_wid <= 0.0 {
+                    if cut_len <= 1.0 || cut_wid <= 1.0 {
                         continue;
                     }
                     cmds.push(json!({
@@ -537,15 +543,42 @@ mod tests {
     }
 
     #[test]
-    fn stairwell_slab_cut_clamps_inward_by_ext_t_and_preserves_z_seam() {
+    fn stairwell_slab_cut_clamps_inward_by_ext_t_plus_margin_and_preserves_seams() {
         let mut manifest = sample_house_8x24();
         let ext_t = manifest.walls.ext_mm;
+        let rim = ext_t + STAIR_CUT_RIM_MARGIN_MM;
+        let floor1 = manifest
+            .floors
+            .iter()
+            .find(|f| f.level == 1)
+            .expect("floor 1");
         let floor2 = manifest
             .floors
             .iter()
             .find(|f| f.level == 2)
             .expect("floor 2");
+        let [f1_ex1, _, f1_ex2, _] = built_envelope(floor1).expect("floor 1 envelope");
         let [ex1, ey1, ex2, ey2] = built_envelope(floor2).expect("floor 2 envelope");
+
+        // Verify Floor1 and Floor2 built X envelopes align on left/right edges.
+        assert!((f1_ex1 - ex1).abs() < 1e-6);
+        assert!((f1_ex2 - ex2).abs() < 1e-6);
+
+        // Even the default sample stair (whose x2 == ex2 - ext_t) must stay strictly
+        // inward from Floor2Shell's inner wall face by STAIR_CUT_RIM_MARGIN_MM.
+        let default_cmds = build_solidcraft_commands(&manifest);
+        let default_cut = default_cmds
+            .iter()
+            .find(|c| {
+                c["command"] == "solid.box"
+                    && c["params"]["operation"] == "cut"
+                    && c["params"]["targets"] == json!(["Floor2Slab"])
+            })
+            .expect("expected default Floor2Slab stairwell cut");
+        let dp = &default_cut["params"];
+        let def_cut_x2 = dp["corner"][0].as_f64().unwrap() + dp["length"].as_f64().unwrap();
+        assert!((def_cut_x2 - (ex2 - rim)).abs() < 1e-6, "def_cut_x2={def_cut_x2}");
+        assert!(def_cut_x2 < ex2 - ext_t, "cut must not be coplanar with inner wall face");
 
         // Place stair flush against the right exterior wall (ex2).
         manifest.stairs[0].bounds = [ex2 - 2200.0, ey1 + 4000.0, ex2, ey1 + 7800.0];
@@ -566,13 +599,14 @@ mod tests {
         let cut_x2 = cut_x1 + p["length"].as_f64().unwrap();
         let cut_y2 = cut_y1 + p["width"].as_f64().unwrap();
 
-        assert!(cut_x1 >= ex1 + ext_t, "cut_x1={cut_x1} < ex1+ext_t={}", ex1 + ext_t);
-        assert!(cut_y1 >= ey1 + ext_t, "cut_y1={cut_y1} < ey1+ext_t={}", ey1 + ext_t);
-        assert!(cut_x2 <= ex2 - ext_t, "cut_x2={cut_x2} > ex2-ext_t={}", ex2 - ext_t);
-        assert!(cut_y2 <= ey2 - ext_t, "cut_y2={cut_y2} > ey2-ext_t={}", ey2 - ext_t);
-        assert!((cut_x2 - (ex2 - ext_t)).abs() < 1e-6);
+        assert!(cut_x1 >= ex1 + rim, "cut_x1={cut_x1} < ex1+rim={}", ex1 + rim);
+        assert!(cut_y1 >= ey1 + rim, "cut_y1={cut_y1} < ey1+rim={}", ey1 + rim);
+        assert!(cut_x2 <= ex2 - rim, "cut_x2={cut_x2} > ex2-rim={}", ex2 - rim);
+        assert!(cut_y2 <= ey2 - rim, "cut_y2={cut_y2} > ey2-rim={}", ey2 - rim);
+        assert!((cut_x2 - (ex2 - rim)).abs() < 1e-6);
 
-        // Verify Floor1Shell top is flush with Floor2Slab bottom (z0 + fh == next_z0).
+        // Verify Floor1Shell top is flush with Floor2Slab bottom (z0 + fh == next_z0)
+        // and outer right faces match across Floor1Shell, Floor2Slab, and Floor2Shell.
         let f1_shell = cmds
             .iter()
             .find(|c| c["command"] == "solid.box" && c["params"]["body_name"] == "Floor1Shell")
@@ -581,6 +615,10 @@ mod tests {
             .iter()
             .find(|c| c["command"] == "solid.box" && c["params"]["body_name"] == "Floor2Slab")
             .expect("Floor2Slab");
+        let f2_shell = cmds
+            .iter()
+            .find(|c| c["command"] == "solid.box" && c["params"]["body_name"] == "Floor2Shell")
+            .expect("Floor2Shell");
         let f1_top = f1_shell["params"]["corner"][2].as_f64().unwrap()
             + f1_shell["params"]["height"].as_f64().unwrap();
         let f2_bottom = f2_slab["params"]["corner"][2].as_f64().unwrap();
@@ -588,6 +626,31 @@ mod tests {
             (f1_top - f2_bottom).abs() < 1e-6,
             "Floor1Shell top {f1_top} != Floor2Slab bottom {f2_bottom}"
         );
+        let right_edge = |b: &Value| {
+            b["params"]["corner"][0].as_f64().unwrap() + b["params"]["length"].as_f64().unwrap()
+        };
+        assert!((right_edge(f1_shell) - right_edge(f2_slab)).abs() < 1e-6);
+        assert!((right_edge(f2_slab) - right_edge(f2_shell)).abs() < 1e-6);
+
+        // When Floor 2 has a narrower right built envelope than Floor 1, cutout clamps
+        // to Floor 2's own rim without breaching Floor2Slab's exterior wall.
+        let mut m_narrow = sample_house_8x24();
+        for r in &mut m_narrow.floors[1].rooms {
+            r.bounds[2] = r.bounds[2].min(7400.0);
+        }
+        m_narrow.stairs[0].bounds = [5600.0, ey1 + 4000.0, 7800.0, ey1 + 7800.0];
+        let narrow_cmds = build_solidcraft_commands(&m_narrow);
+        let narrow_cut = narrow_cmds
+            .iter()
+            .find(|c| {
+                c["command"] == "solid.box"
+                    && c["params"]["operation"] == "cut"
+                    && c["params"]["targets"] == json!(["Floor2Slab"])
+            })
+            .expect("expected narrowed Floor2Slab cut");
+        let np = &narrow_cut["params"];
+        let narrow_cut_x2 = np["corner"][0].as_f64().unwrap() + np["length"].as_f64().unwrap();
+        assert!((narrow_cut_x2 - (7400.0 - rim)).abs() < 1e-6);
 
         // A stair completely inside the exterior wall rim produces no slab cut.
         manifest.stairs[0].bounds = [ex2 - ext_t * 0.5, ey1 + 4000.0, ex2, ey1 + 7800.0];
