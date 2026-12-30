@@ -11,6 +11,7 @@ pub fn builtin_flow_graphs() -> Vec<FlowGraph> {
         default_mail_triage_graph(),
         default_business_jira_triage_graph(),
         default_cad_qto_graph(),
+        default_arch_qto_graph(),
         default_media_brief_graph(),
         default_video_vfx_pipeline_graph(),
         default_meeting_notes_actions_graph(),
@@ -1074,6 +1075,134 @@ pub fn flow_graph_from_job(job: &Job, steps: &[Step], name: Option<&str>) -> Flo
         nodes,
         edges,
         tool_tiers: BTreeMap::new(),
+        updated_at: Some(Utc::now()),
+    }
+}
+
+pub fn default_arch_qto_graph() -> FlowGraph {
+    let mut tool_tiers = BTreeMap::new();
+    // Clarification (Phase 3)
+    tool_tiers.insert("ask_user_clarification".into(), PermissionTier::ReadOnly);
+    // CADCraft 0.22.1
+    tool_tiers.insert("cad__open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__agent_folders".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__inspect_drawing".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__query_entities".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__find_text".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__list_commands".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("cad__execute".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__render".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("cad__save".into(), PermissionTier::DraftWrite);
+    // PdfCraft 0.23.1-vector.1 (PDF vector/scan triage)
+    tool_tiers.insert("pdf__doc_open".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__doc_info".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__text_extract".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__page_render".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__tool_search".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("pdf__tool_call".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("pdf__doc_close".into(), PermissionTier::DraftWrite);
+    // GridCraft
+    tool_tiers.insert("grid__new_workbook".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__write_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__set_cell".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__format_range".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("grid__read_range".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__evaluate_formula".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("grid__save_workbook".into(), PermissionTier::DraftWrite);
+    // WordCraft
+    tool_tiers.insert("word__new_document".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__open_document".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__batch".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("word__save_document".into(), PermissionTier::DraftWrite);
+    // Deterministic builders & verification tools
+    tool_tiers.insert("doc__dxf_qto".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("doc__spec_to_xlsx".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("doc__markdown_to_docx".into(), PermissionTier::DraftWrite);
+    tool_tiers.insert("doc__extract_text".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("doc__xlsx_audit".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("doc__ooxml_validate".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("file__inspect".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("file__list_dir".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("file__read_chunk".into(), PermissionTier::ReadOnly);
+    tool_tiers.insert("file__write_text".into(), PermissionTier::DraftWrite);
+
+    FlowGraph {
+        id: "arch-qto".to_string(),
+        name: "Đọc hiểu bản vẽ kiến trúc -> Bóc tách khối lượng (cửa, tường, trần, sàn)".to_string(),
+        description: "Phân loại bản vẽ kiến trúc `.dxf`/`.dwg`/`.pdf` (vector hoặc scan), làm rõ tham số còn thiếu (`wall_height_mm`, tỷ lệ PDF) qua `ask_user_clarification`, bóc tách xác định bằng `doc__dxf_qto` (`arch_qto` summary: số cửa đi/cửa sổ từ block + nhận diện heuristic cung mở cửa, diện tích tường ròng đã trừ ô mở, diện tích trần/sàn theo phòng và phân tầng), đối chiếu trên CADCraft và xuất bảng tổng hợp `.xlsx`/`.csv`/`.md`/`.docx`.".to_string(),
+        tainted_input: false,
+        nodes: vec![
+            FlowNode {
+                id: "inspect_input".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "Kiểm tra đầu vào CAD/PDF & làm rõ".into(),
+                x: 80.0,
+                y: 120.0,
+                config: json!({
+                    "server": "cad",
+                    "tool": "cad__open",
+                    "description": "Xác định tệp đầu vào (`.dxf`/`.dwg`/`.pdf`) bằng `file__list_dir`/`file__inspect` (tối đa 1 lần). Nếu là `.pdf`: mở bằng `pdf__doc_open`, gọi `pdf__tool_search` + `pdf__tool_call` chạy `doc_extract_vectors {summary_only:true}`; nếu PDF vector (`polylines > 0`) thì xuất `doc_export_dxf {preserve_layers:true, include_text:true}` và kiểm tra/hiệu chuẩn tỷ lệ 2 điểm; nếu PDF scan tiếng Việt (`polylines == 0`, `skipped_images > 0`) thì kết xuất `pdf__page_render` + Vision LLM + HITL (KHÔNG dùng `ocrs` EN-only để tính BOQ). Nếu là `.dxf`/`.dwg`, mở bằng `cad__open {path}` (dùng `cad__agent_folders` nếu cần), kiểm tra `getvar INSUNITS` (cảnh báo nếu `0`). Nếu thiếu `wall_height_mm` hoặc tỷ lệ PDF/đơn vị bản vẽ chưa rõ (`INSUNITS=0`), gọi `ask_user_clarification` (kèm mặc định hợp lý `wall_height_mm=3300`)."
+                }),
+            },
+            FlowNode {
+                id: "arch_qto".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "Bóc tách kiến trúc: doc__dxf_qto".into(),
+                x: 340.0,
+                y: 120.0,
+                config: json!({
+                    "server": "cad",
+                    "tool": "doc__dxf_qto",
+                    "description": "Chạy bóc tách xác định bằng `doc__dxf_qto` (`space:\"model\"`, truyền `wall_height_mm` đã xác nhận, mặc định `3300` nếu người dùng chọn mặc định). Đọc cả tổng hợp chuẩn lẫn khối `arch_qto`: cửa đi/cửa sổ (`block` vs `heuristic_arc`), diện tích tường thô/trừ ô mở/ròng (`net_wall_area_m2`), diện tích trần/sàn theo từng phòng và phân cụm theo tầng."
+                }),
+            },
+            FlowNode {
+                id: "verify_takeoff".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "Đối chiếu chéo trên CADCraft".into(),
+                x: 600.0,
+                y: 120.0,
+                config: json!({
+                    "server": "cad",
+                    "tool": "cad__render",
+                    "description": "Đối chiếu chéo kết quả `doc__dxf_qto`: so sánh `blocks.top_level` vs `blocks.nested`, tách rõ nguồn `block` vs `heuristic_arc`, kiểm tra nhãn phòng tiếng Việt bằng `cad__find_text` (`limit<=50`) và `cad__query_entities`, rồi kết xuất ảnh đối chiếu `cad__render {background:\"white\", plot_style:\"monochrome.ctb\", width:1600}` (1 lần)."
+                }),
+            },
+            FlowNode {
+                id: "report".into(),
+                kind: FlowNodeKind::CraftAction,
+                label: "Xuất bảng tổng hợp XLSX & báo cáo".into(),
+                x: 860.0,
+                y: 120.0,
+                config: json!({
+                    "server": "grid",
+                    "tool": "doc__spec_to_xlsx",
+                    "description": "Xuất `<workspace>/khoi_luong_kien_truc.xlsx` bằng `doc__spec_to_xlsx` (3 sheet: `Input`, `Detail`, `Summary`, kiểm toán bằng `doc__xlsx_audit` + `doc__ooxml_validate`). Đồng thời ghi `<workspace>/arch_qto_report.md` (nêu rõ đơn vị `INSUNITS`, `wall_height_mm`, nguồn `block` vs `heuristic_arc`, giả định mặc định và cảnh báo polyline hở); xuất `.docx` qua `doc__markdown_to_docx` khi được yêu cầu. Xác nhận tệp tồn tại trên đĩa bằng `file__inspect`.",
+                    "expected_output": "arch_qto_report.md"
+                }),
+            },
+        ],
+        edges: vec![
+            FlowEdge {
+                id: "e1".into(),
+                source: "inspect_input".into(),
+                target: "arch_qto".into(),
+                condition: None,
+            },
+            FlowEdge {
+                id: "e2".into(),
+                source: "arch_qto".into(),
+                target: "verify_takeoff".into(),
+                condition: None,
+            },
+            FlowEdge {
+                id: "e3".into(),
+                source: "verify_takeoff".into(),
+                target: "report".into(),
+                condition: None,
+            },
+        ],
+        tool_tiers,
         updated_at: Some(Utc::now()),
     }
 }

@@ -1,6 +1,7 @@
-//! Tracks open stateful Craft MCP document handles (`word`, `grid`, `deck`, `pdf`) and guarantees
-//! save-early reminders plus automatic checkpoint saves/closes before context compaction, context
-//! handoff, step/turn exhaustion, or final verification.
+//! Tracks open stateful Craft MCP document handles (`word`, `grid`, `deck`, `pdf`, `cad`,
+//! `vector`, `solid`) and guarantees save-early reminders, destructive-reset checkpoints
+//! (`cad__new_drawing`), plus automatic checkpoint saves/closes before context compaction,
+//! context handoff, step/turn exhaustion, or final verification.
 
 use std::path::{Path, PathBuf};
 
@@ -36,10 +37,13 @@ pub struct CraftClosePlan {
     pub args: Value,
 }
 
-/// Per-job / per-worker tracker for stateful Craft MCP document sessions (`word`, `grid`, `deck`, `pdf`).
+/// Per-job / per-worker tracker for stateful Craft MCP document sessions
+/// (`word`, `grid`, `deck`, `pdf`, `cad`, `vector`, `solid`).
 #[derive(Debug, Clone, Default)]
 pub struct CraftSessionTracker {
     handles: Vec<OpenCraftHandle>,
+    cad_has_unsaved_entities: bool,
+    cad_reset_count: u32,
 }
 
 impl CraftSessionTracker {
@@ -55,6 +59,48 @@ impl CraftSessionTracker {
         &self.handles
     }
 
+    pub fn cad_has_unsaved_entities(&self) -> bool {
+        self.cad_has_unsaved_entities
+    }
+
+    pub fn cad_reset_count(&self) -> u32 {
+        self.cad_reset_count
+    }
+
+    /// Returns `true` when `cad`/`vector`/`solid` has been touched in this job.
+    pub fn has_design_activity(&self) -> bool {
+        self.handles
+            .iter()
+            .any(|h| matches!(h.server.as_str(), "cad" | "vector" | "solid"))
+    }
+
+    /// Returns `true` when a `cad__new_drawing` call would wipe unsaved CAD entities without
+    /// explicit `confirm_discard: true`.
+    pub fn needs_cad_pre_reset_checkpoint(&self, tool_name: &str, args: &Value) -> bool {
+        if !tool_name.eq_ignore_ascii_case("cad__new_drawing") {
+            return false;
+        }
+        if !self.cad_has_unsaved_entities {
+            return false;
+        }
+        args.get("confirm_discard")
+            .and_then(Value::as_bool)
+            != Some(true)
+    }
+
+    /// Returns the next deterministic pre-reset checkpoint DXF path under `<workspace>/_checkpoints/`.
+    pub fn next_cad_pre_reset_path(&self, workspace: &Path) -> PathBuf {
+        workspace
+            .join("_checkpoints")
+            .join(format!("pre_reset_{}.dxf", self.cad_reset_count + 1))
+    }
+
+    /// Records that a pre-reset checkpoint save was attempted/completed and clears the dirty flag.
+    pub fn record_cad_pre_reset_checkpoint(&mut self) {
+        self.cad_reset_count = self.cad_reset_count.saturating_add(1);
+        self.cad_has_unsaved_entities = false;
+    }
+
     /// Updates tracked Craft document handles after a successful tool call.
     pub fn record_tool_success(
         &mut self,
@@ -68,7 +114,10 @@ impl CraftSessionTracker {
             return;
         };
         let srv = raw_srv.trim().to_ascii_lowercase();
-        if !matches!(srv.as_str(), "word" | "grid" | "deck" | "pdf") {
+        if !matches!(
+            srv.as_str(),
+            "word" | "grid" | "deck" | "pdf" | "cad" | "vector" | "solid"
+        ) {
             return;
         }
         let tool = raw_tool.trim().to_ascii_lowercase();
@@ -89,6 +138,10 @@ impl CraftSessionTracker {
                 .unwrap_or(Value::Null);
             let opened_path = extract_path_from_args(args)
                 .and_then(|raw| resolve_writable_workspace_path(workspace, &raw));
+
+            if srv == "cad" && tool == "new_drawing" {
+                self.cad_has_unsaved_entities = false;
+            }
 
             if let Some(existing) = self
                 .handles
@@ -118,6 +171,9 @@ impl CraftSessionTracker {
         }
 
         if is_craft_save_call(&tool, args) {
+            if srv == "cad" {
+                self.cad_has_unsaved_entities = false;
+            }
             let saved_path = extract_path_from_args(args)
                 .or_else(|| extract_path_from_result(result_text))
                 .and_then(|raw| resolve_writable_workspace_path(workspace, &raw));
@@ -150,11 +206,14 @@ impl CraftSessionTracker {
             return;
         }
 
-        if is_read_only || is_craft_readonly_inspection(&tool, args) {
+        if is_read_only || is_craft_readonly_inspection(&srv, &tool, args) {
             return;
         }
 
-        // Mutating call on `word` / `grid` / `deck`.
+        // Mutating call on `word` / `grid` / `deck` / `pdf` / `cad` / `vector` / `solid`.
+        if srv == "cad" {
+            self.cad_has_unsaved_entities = true;
+        }
         let target_handle = extract_handle_from_args(args);
         let entry_opt = if let Some(ref h) = target_handle {
             self.handles
@@ -170,6 +229,18 @@ impl CraftSessionTracker {
             self.handles.push(OpenCraftHandle {
                 server: srv,
                 handle: h,
+                backing_path: None,
+                dirty: true,
+                mutations_since_save: 1,
+                saved_at_least_once: false,
+                save_early_reminded: false,
+            });
+        } else if matches!(srv.as_str(), "cad" | "vector" | "solid") {
+            // CADCraft / VectorCraft / SolidCraft often operate on a single implicit active
+            // document without requiring an explicit `new_drawing` / `doc` handle first.
+            self.handles.push(OpenCraftHandle {
+                server: srv,
+                handle: Value::Null,
                 backing_path: None,
                 dirty: true,
                 mutations_since_save: 1,
@@ -225,7 +296,14 @@ impl CraftSessionTracker {
             let target_path = self.resolve_checkpoint_path(entry, workspace, promised_files);
             let save_tool = save_tool_for_server(&entry.server).to_string();
             let path_str = target_path.to_string_lossy().to_string();
-            let args = if entry.server == "deck" || entry.handle.is_null() {
+            let args = if entry.server == "solid" {
+                json!({
+                    "command": "file.save",
+                    "params": { "path": path_str }
+                })
+            } else if matches!(entry.server.as_str(), "deck" | "cad" | "vector")
+                || entry.handle.is_null()
+            {
                 json!({ "path": path_str })
             } else {
                 json!({ "doc": entry.handle, "path": path_str })
@@ -298,7 +376,11 @@ impl CraftSessionTracker {
             {
                 continue;
             }
-            let close_tool = close_tool_for_server(&entry.server).to_string();
+            let close_tool = close_tool_for_server(&entry.server);
+            if close_tool == "noop" {
+                continue;
+            }
+            let close_tool = close_tool.to_string();
             let args = if entry.server == "deck" || entry.handle.is_null() {
                 json!({})
             } else {
@@ -361,6 +443,9 @@ impl CraftSessionTracker {
             "grid" => "draft_workbook.xlsx",
             "deck" => "draft_presentation.pptx",
             "pdf" => "draft_document.pdf",
+            "cad" => "draft_drawing.dxf",
+            "vector" => "draft_drawing.svg",
+            "solid" => "draft_model.sc",
             _ => "draft_output.bin",
         };
         workspace.join(fallback_name)
@@ -373,6 +458,9 @@ pub fn save_tool_for_server(server: &str) -> &'static str {
         "grid" => "grid__save_workbook",
         "deck" => "deck__save_presentation",
         "pdf" => "pdf__doc_save",
+        "cad" => "cad__save",
+        "vector" => "vector__save_file",
+        "solid" => "solid__call_command",
         _ => "file__write_text",
     }
 }
@@ -393,6 +481,9 @@ pub fn default_extension_for_server(server: &str) -> &'static str {
         "grid" => "xlsx",
         "deck" => "pptx",
         "pdf" => "pdf",
+        "cad" => "dxf",
+        "vector" => "svg",
+        "solid" => "sc",
         _ => "dat",
     }
 }
@@ -459,14 +550,17 @@ fn is_craft_open_or_new_call(raw_tool: &str, args: &Value) -> bool {
             | "open_presentation"
             | "doc_new"
             | "doc_open"
+            | "new_drawing"
+            | "open"
+            | "open_file"
     ) {
         return true;
     }
-    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command" | "call_command")
         && let Some(cmd) = extract_subcommand(args)
     {
         let lc = cmd.to_ascii_lowercase();
-        return matches!(lc.as_str(), "file.new" | "file.open" | "file.newfromtemplate");
+        return matches!(lc.as_str(), "file.new" | "file.open" | "file.newfromtemplate" | "new");
     }
     false
 }
@@ -474,16 +568,25 @@ fn is_craft_open_or_new_call(raw_tool: &str, args: &Value) -> bool {
 fn is_craft_save_call(raw_tool: &str, args: &Value) -> bool {
     if matches!(
         raw_tool,
-        "save_document" | "save_workbook" | "save_presentation" | "doc_save" | "export"
+        "save_document"
+            | "save_workbook"
+            | "save_presentation"
+            | "doc_save"
+            | "save"
+            | "save_file"
+            | "export"
     ) || raw_tool.starts_with("save_")
     {
         return true;
     }
-    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command" | "call_command")
         && let Some(cmd) = extract_subcommand(args)
     {
         let lc = cmd.to_ascii_lowercase();
-        return matches!(lc.as_str(), "file.save" | "file.saveas" | "file.export");
+        return matches!(
+            lc.as_str(),
+            "file.save" | "file.saveas" | "file.export" | "save" | "saveas" | "export" | "drawing.export"
+        );
     }
     if raw_tool == "batch"
         && let Some(arr) = args.get("commands").and_then(Value::as_array)
@@ -493,7 +596,10 @@ fn is_craft_save_call(raw_tool: &str, args: &Value) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|c| {
                     let lc = c.trim().to_ascii_lowercase();
-                    matches!(lc.as_str(), "file.save" | "file.saveas" | "file.export")
+                    matches!(
+                        lc.as_str(),
+                        "file.save" | "file.saveas" | "file.export" | "drawing.export"
+                    )
                 })
         });
     }
@@ -516,13 +622,14 @@ fn is_craft_close_call(raw_tool: &str, args: &Value) -> bool {
     false
 }
 
-fn is_craft_readonly_inspection(raw_tool: &str, args: &Value) -> bool {
+fn is_craft_readonly_inspection(server: &str, raw_tool: &str, args: &Value) -> bool {
     if raw_tool.starts_with("inspect")
         || raw_tool.starts_with("list_")
         || raw_tool.starts_with("read_")
         || raw_tool.starts_with("get_")
         || raw_tool.starts_with("render_")
         || raw_tool.starts_with("text_")
+        || raw_tool.starts_with("find_")
         || matches!(
             raw_tool,
             "evaluate_formula"
@@ -531,18 +638,38 @@ fn is_craft_readonly_inspection(raw_tool: &str, args: &Value) -> bool {
                 | "page_render"
                 | "tool_search"
                 | "command_list"
+                | "query_entities"
+                | "render"
+                | "screenshot"
+                | "agent_folders"
+                | "cancel"
+                | "measure"
+                | "body_topology"
+                | "skill_reference"
+                | "pending"
         )
     {
         return true;
     }
-    if matches!(raw_tool, "execute" | "execute_command" | "run_command")
+    if server == "cad"
+        && raw_tool == "execute"
+        && let Some(cmd) = extract_subcommand(args)
+    {
+        let lc = cmd.to_ascii_lowercase();
+        return matches!(
+            lc.as_str(),
+            "getvar" | "countlist" | "counttable" | "list" | "dist" | "area" | "zoom" | "measuregeom"
+        );
+    }
+    if matches!(raw_tool, "execute" | "execute_command" | "run_command" | "call_command")
         && let Some(cmd) = extract_subcommand(args)
     {
         let lc = cmd.to_ascii_lowercase();
         return lc.ends_with(".inspect")
             || lc.ends_with(".info")
             || lc.ends_with(".list")
-            || lc.starts_with("view.");
+            || lc.starts_with("view.")
+            || lc.starts_with("inspect.");
     }
     false
 }
@@ -822,5 +949,98 @@ mod tests {
         assert_eq!(close_plans.len(), 1);
         assert_eq!(close_plans[0].close_tool, "pdf__doc_close");
         assert_eq!(close_plans[0].args["doc"], json!(3));
+    }
+
+    #[test]
+    fn tracks_cad_vector_solid_dirty_state_and_pre_reset_guard() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let mut tracker = CraftSessionTracker::new();
+
+        // CAD: fresh drawing is clean and does not trigger pre-reset checkpoint.
+        tracker.record_tool_success("cad__new_drawing", &json!({}), r#"{"ok": true}"#, false, ws);
+        assert!(!tracker.has_dirty_handles());
+        assert!(!tracker.needs_cad_pre_reset_checkpoint("cad__new_drawing", &json!({})));
+        assert!(tracker.has_design_activity());
+
+        // CAD: read-only getvar keeps drawing clean.
+        tracker.record_tool_success(
+            "cad__execute",
+            &json!({ "command": "getvar", "params": { "name": "INSUNITS" } }),
+            r#"{"value": 4}"#,
+            false,
+            ws,
+        );
+        assert!(!tracker.cad_has_unsaved_entities());
+
+        // CAD: drawing entity marks dirty + triggers pre-reset guard.
+        tracker.record_tool_success(
+            "cad__execute",
+            &json!({ "command": "rectang", "params": { "p1": [0, 0], "p2": [8000, 24000] } }),
+            r#"{"handle": "100"}"#,
+            false,
+            ws,
+        );
+        assert!(tracker.has_dirty_handles());
+        assert!(tracker.cad_has_unsaved_entities());
+        assert!(tracker.needs_cad_pre_reset_checkpoint("cad__new_drawing", &json!({})));
+        assert!(!tracker.needs_cad_pre_reset_checkpoint(
+            "cad__new_drawing",
+            &json!({ "confirm_discard": true })
+        ));
+        let cp1 = tracker.next_cad_pre_reset_path(ws);
+        assert!(cp1.to_string_lossy().ends_with(r"pre_reset_1.dxf"));
+        tracker.record_cad_pre_reset_checkpoint();
+        assert_eq!(tracker.cad_reset_count(), 1);
+        assert!(!tracker.cad_has_unsaved_entities());
+        let cp2 = tracker.next_cad_pre_reset_path(ws);
+        assert!(cp2.to_string_lossy().ends_with(r"pre_reset_2.dxf"));
+
+        // CAD autosave plans cad__save with {path}, no autoclose noop.
+        let cad_plans = tracker.plan_autosave_calls(ws, &["house.dxf".to_string()]);
+        assert_eq!(cad_plans.len(), 1);
+        assert_eq!(cad_plans[0].save_tool, "cad__save");
+        assert!(cad_plans[0].args.get("doc").is_none());
+        assert!(tracker.plan_autoclose_calls(Some("cad")).is_empty());
+
+        // CAD save clears dirty flag.
+        tracker.record_tool_success(
+            "cad__save",
+            &json!({ "path": "house.dxf" }),
+            r#"{"ok": true}"#,
+            false,
+            ws,
+        );
+        assert!(!tracker.has_dirty_handles());
+
+        // Solid: implicit run_script marks dirty and plans solid__call_command file.save.
+        tracker.record_tool_success(
+            "solid__run_script",
+            &json!({ "source": "solid.box({length: 10, width: 10, height: 10})" }),
+            r#"{"value": {}}"#,
+            false,
+            ws,
+        );
+        let solid_plans = tracker.plan_autosave_calls(ws, &[]);
+        assert_eq!(solid_plans.len(), 1);
+        assert_eq!(solid_plans[0].save_tool, "solid__call_command");
+        assert_eq!(solid_plans[0].args["command"], json!("file.save"));
+        assert!(
+            solid_plans[0].args["params"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("draft_model.sc")
+        );
+
+        // Vector: implicit draw_shape marks dirty and plans vector__save_file.
+        tracker.record_tool_success(
+            "vector__draw_shape",
+            &json!({ "shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100 }),
+            r#"{"id": 2}"#,
+            false,
+            ws,
+        );
+        let all_plans = tracker.plan_autosave_calls(ws, &[]);
+        assert!(all_plans.iter().any(|p| p.save_tool == "vector__save_file"));
     }
 }

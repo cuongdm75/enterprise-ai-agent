@@ -303,8 +303,8 @@ async fn dynamic_routing_lazy_spawns_executes_meta_tools_validates_preflight_and
     let tools_per_turn = llm.observed_tools_per_turn.lock().unwrap().clone();
     for (idx, turn_tools) in tools_per_turn.iter().enumerate() {
         assert!(
-            turn_tools.len() <= 12,
-            "Turn {} exceeded dynamic_tool_limit=12: {}",
+            turn_tools.len() <= 22,
+            "Turn {} exceeded dynamic_tool_limit=22: {}",
             idx + 1,
             turn_tools.len()
         );

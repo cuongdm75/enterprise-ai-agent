@@ -54,6 +54,11 @@ pub fn dxf_qto_tool_spec() -> ToolSpec {
                     "type": "string",
                     "enum": ["model", "paper", "all"],
                     "description": "DXF space to include (default: \"model\", skipping group `67 == 1` Paper Space entities)"
+                },
+                "wall_height_mm": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Optional wall height in mm used to compute gross/net wall surface areas in `arch_qto` (default: 3300)."
                 }
             }
         }),
@@ -77,6 +82,11 @@ pub fn execute_dxf_qto_tool_with_read_dirs(
 ) -> std::result::Result<String, String> {
     let space = parse_space_mode(args.get("space").and_then(Value::as_str))?;
     let scale_factor = parse_scale_factor(args.get("scale_factor"))?;
+    let wall_height_mm = args
+        .get("wall_height_mm")
+        .and_then(Value::as_f64)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(3300.0);
     let unit_override_raw = args.get("unit_override");
     let layer_filter = parse_layer_filter(args.get("layer_filter"));
 
@@ -165,7 +175,7 @@ pub fn execute_dxf_qto_tool_with_read_dirs(
     };
 
     let unit_info = resolve_units(parsed.insunits, unit_override_raw, scale_factor)?;
-    let report = build_qto_report(source_path, format, space, unit_info, parsed);
+    let report = build_qto_report(source_path, format, space, unit_info, wall_height_mm, parsed);
     serde_json::to_string(&report).map_err(|e| format!("failed to serialize QTO report: {e}"))
 }
 
@@ -515,6 +525,51 @@ impl RawInsert {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TextAnnotation {
+    #[allow(dead_code)]
+    layer: String,
+    text: String,
+    x: f64,
+    y: f64,
+    is_dimension: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ClosedPoly2D {
+    layer: String,
+    vertices: Vec<(f64, f64)>,
+    area_raw: f64,
+    bbox: [f64; 4],
+}
+
+#[derive(Debug, Clone)]
+struct Line2D {
+    layer: String,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    len: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Arc2D {
+    layer: String,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    sweep_deg: f64,
+}
+
+#[derive(Debug, Clone)]
+struct HatchRec {
+    layer: String,
+    #[allow(dead_code)]
+    pattern: String,
+    area_raw: f64,
+}
+
 #[derive(Debug, Default)]
 struct LayerAcc {
     entity_count: u64,
@@ -526,6 +581,8 @@ struct LayerAcc {
     circle_count: u64,
     arc_count: u64,
     insert_count: u64,
+    hatch_count: u64,
+    hatch_area_raw: f64,
     text_count: u64,
     mtext_count: u64,
     dimension_count: u64,
@@ -543,6 +600,11 @@ struct ParsedDrawing {
     top_level_inserts: Vec<RawInsert>,
     layers: BTreeMap<String, LayerAcc>,
     warnings: Vec<String>,
+    annotations: Vec<TextAnnotation>,
+    closed_polys: Vec<ClosedPoly2D>,
+    lines_2d: Vec<Line2D>,
+    arcs_2d: Vec<Arc2D>,
+    hatches: Vec<HatchRec>,
 }
 
 impl ParsedDrawing {
@@ -562,6 +624,18 @@ impl ParsedDrawing {
         acc.length_raw += len;
     }
 
+    fn record_line_geom(&mut self, layer: &str, x1: f64, y1: f64, x2: f64, y2: f64, len: f64) {
+        self.record_line(layer, len);
+        self.lines_2d.push(Line2D {
+            layer: layer.trim().to_string(),
+            x1,
+            y1,
+            x2,
+            y2,
+            len,
+        });
+    }
+
     fn record_polyline(&mut self, layer: &str, vertices: &[Vertex2D], closed: bool) {
         let (len, area) = polyline_metrics(vertices, closed);
         let acc = self.layer_mut(layer);
@@ -572,6 +646,23 @@ impl ParsedDrawing {
             acc.closed_polyline_count += 1;
             if let Some(a) = area {
                 acc.area_raw += a;
+                if vertices.len() >= 3 && a > EPS {
+                    let pts: Vec<(f64, f64)> = vertices.iter().map(|v| (v.x, v.y)).collect();
+                    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                        (pts[0].0, pts[0].1, pts[0].0, pts[0].1);
+                    for &(px, py) in &pts[1..] {
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    }
+                    self.closed_polys.push(ClosedPoly2D {
+                        layer: layer.trim().to_string(),
+                        vertices: pts,
+                        area_raw: a,
+                        bbox: [min_x, min_y, max_x, max_y],
+                    });
+                }
             }
         } else {
             acc.open_polyline_count += 1;
@@ -597,6 +688,42 @@ impl ParsedDrawing {
         acc.length_raw += len;
     }
 
+    fn record_arc_geom(
+        &mut self,
+        layer: &str,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+    ) {
+        let sweep_deg = (end_deg - start_deg).rem_euclid(360.0);
+        self.record_arc(layer, arc_length_deg(radius, start_deg, end_deg));
+        if radius.is_finite() && radius > 0.0 {
+            self.arcs_2d.push(Arc2D {
+                layer: layer.trim().to_string(),
+                cx,
+                cy,
+                radius,
+                sweep_deg,
+            });
+        }
+    }
+
+    fn record_hatch(&mut self, layer: &str, pattern: String, area_raw: f64) {
+        let acc = self.layer_mut(layer);
+        acc.entity_count += 1;
+        acc.hatch_count += 1;
+        if area_raw.is_finite() && area_raw > 0.0 {
+            acc.hatch_area_raw += area_raw;
+        }
+        self.hatches.push(HatchRec {
+            layer: layer.trim().to_string(),
+            pattern,
+            area_raw: area_raw.max(0.0),
+        });
+    }
+
     fn record_insert(&mut self, insert: RawInsert) {
         let mult = insert.multiplier();
         let acc = self.layer_mut(&insert.layer);
@@ -611,16 +738,55 @@ impl ParsedDrawing {
         acc.text_count += 1;
     }
 
+    fn record_text_annotation(&mut self, layer: &str, text: String, x: f64, y: f64) {
+        self.record_text(layer);
+        if !text.trim().is_empty() {
+            self.annotations.push(TextAnnotation {
+                layer: layer.trim().to_string(),
+                text,
+                x,
+                y,
+                is_dimension: false,
+            });
+        }
+    }
+
     fn record_mtext(&mut self, layer: &str) {
         let acc = self.layer_mut(layer);
         acc.entity_count += 1;
         acc.mtext_count += 1;
     }
 
+    fn record_mtext_annotation(&mut self, layer: &str, text: String, x: f64, y: f64) {
+        self.record_mtext(layer);
+        if !text.trim().is_empty() {
+            self.annotations.push(TextAnnotation {
+                layer: layer.trim().to_string(),
+                text,
+                x,
+                y,
+                is_dimension: false,
+            });
+        }
+    }
+
     fn record_dimension(&mut self, layer: &str) {
         let acc = self.layer_mut(layer);
         acc.entity_count += 1;
         acc.dimension_count += 1;
+    }
+
+    fn record_dimension_annotation(&mut self, layer: &str, text: String, x: f64, y: f64) {
+        self.record_dimension(layer);
+        if !text.trim().is_empty() {
+            self.annotations.push(TextAnnotation {
+                layer: layer.trim().to_string(),
+                text,
+                x,
+                y,
+                is_dimension: true,
+            });
+        }
     }
 }
 
@@ -633,7 +799,85 @@ struct QtoReport {
     totals: TotalsOut,
     by_layer: BTreeMap<String, LayerOut>,
     blocks: BlocksOut,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arch_qto: Option<ArchQtoOut>,
     warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ArchQtoOut {
+    wall_height_mm: f64,
+    totals: ArchQtoTotalsOut,
+    floors: BTreeMap<String, FloorArchQtoOut>,
+    rooms: Vec<RoomQtoOut>,
+    doors: Vec<OpeningQtoOut>,
+    windows: Vec<OpeningQtoOut>,
+    walls: WallQtoSummaryOut,
+    hatch_summary: HatchQtoOut,
+}
+
+#[derive(Serialize)]
+struct ArchQtoTotalsOut {
+    room_count: usize,
+    total_room_floor_area_m2: f64,
+    total_ceiling_area_m2: f64,
+    door_count_block: u64,
+    door_count_heuristic: u64,
+    window_count_block: u64,
+    gross_wall_area_m2: f64,
+    opening_deduction_m2: f64,
+    net_wall_area_m2: f64,
+}
+
+#[derive(Serialize, Default)]
+struct FloorArchQtoOut {
+    room_count: usize,
+    floor_area_m2: f64,
+    ceiling_area_m2: f64,
+    door_count: u64,
+    window_count: u64,
+    wall_length_m: f64,
+    estimated_wall_centerline_m: f64,
+    gross_wall_area_m2: f64,
+    opening_deduction_m2: f64,
+    net_wall_area_m2: f64,
+}
+
+#[derive(Serialize)]
+struct RoomQtoOut {
+    floor: String,
+    layer: String,
+    label: String,
+    area_m2: f64,
+    ceiling_area_m2: f64,
+}
+
+#[derive(Serialize)]
+struct OpeningQtoOut {
+    floor: String,
+    name: String,
+    source: &'static str,
+    count: u64,
+    width_mm: f64,
+    height_mm: f64,
+    total_area_m2: f64,
+}
+
+#[derive(Serialize)]
+struct WallQtoSummaryOut {
+    wall_length_m: f64,
+    wall_surface_basis: &'static str,
+    estimated_wall_centerline_m: f64,
+    gross_wall_area_m2: f64,
+    opening_deduction_m2: f64,
+    net_wall_area_m2: f64,
+}
+
+#[derive(Serialize)]
+struct HatchQtoOut {
+    hatch_count: u64,
+    total_hatch_area_m2: f64,
+    by_layer: BTreeMap<String, f64>,
 }
 
 #[derive(Serialize)]
@@ -657,6 +901,10 @@ struct TotalsOut {
     circle_count: u64,
     arc_count: u64,
     insert_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    hatch_count: u64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    hatch_area_raw: f64,
     text_count: u64,
     mtext_count: u64,
     dimension_count: u64,
@@ -669,6 +917,10 @@ struct TotalsOut {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[derive(Serialize)]
@@ -690,6 +942,10 @@ struct LayerOut {
     arc_count: u64,
     #[serde(skip_serializing_if = "is_zero_u64")]
     insert_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    hatch_count: u64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    hatch_area_raw: f64,
     #[serde(skip_serializing_if = "is_zero_u64")]
     text_count: u64,
     #[serde(skip_serializing_if = "is_zero_u64")]
@@ -831,6 +1087,7 @@ fn build_qto_report(
     format: &'static str,
     space: SpaceMode,
     units: UnitResolution,
+    wall_height_mm: f64,
     parsed: ParsedDrawing,
 ) -> QtoReport {
     let linear_factor = units.to_meters.map(|u| u * units.scale_factor);
@@ -845,6 +1102,8 @@ fn build_qto_report(
     let mut circle_count = 0u64;
     let mut arc_count = 0u64;
     let mut insert_count = 0u64;
+    let mut hatch_count = 0u64;
+    let mut total_hatch_area_raw = 0.0f64;
     let mut text_count = 0u64;
     let mut mtext_count = 0u64;
     let mut dimension_count = 0u64;
@@ -862,6 +1121,8 @@ fn build_qto_report(
         circle_count += acc.circle_count;
         arc_count += acc.arc_count;
         insert_count += acc.insert_count;
+        hatch_count += acc.hatch_count;
+        total_hatch_area_raw += acc.hatch_area_raw;
         text_count += acc.text_count;
         mtext_count += acc.mtext_count;
         dimension_count += acc.dimension_count;
@@ -880,6 +1141,8 @@ fn build_qto_report(
                 circle_count: acc.circle_count,
                 arc_count: acc.arc_count,
                 insert_count: acc.insert_count,
+                hatch_count: acc.hatch_count,
+                hatch_area_raw: round6(acc.hatch_area_raw),
                 text_count: acc.text_count,
                 mtext_count: acc.mtext_count,
                 dimension_count: acc.dimension_count,
@@ -927,6 +1190,7 @@ fn build_qto_report(
         )
         .collect();
 
+    let arch_qto = build_arch_qto_summary(&parsed, linear_factor, area_factor, wall_height_mm);
     let mut warnings = parsed.warnings;
     if let Some(w) = units.warning {
         warnings.push(w);
@@ -1008,6 +1272,8 @@ fn build_qto_report(
             circle_count,
             arc_count,
             insert_count,
+            hatch_count,
+            hatch_area_raw: round6(total_hatch_area_raw),
             text_count,
             mtext_count,
             dimension_count,
@@ -1019,8 +1285,510 @@ fn build_qto_report(
         },
         by_layer,
         blocks: BlocksOut { top_level, nested },
+        arch_qto,
         warnings,
     }
+}
+
+fn floor_prefix_from_layer(layer: &str) -> Option<String> {
+    let uc = layer.trim().to_ascii_uppercase();
+    for sep in ['-', '_', ' '] {
+        if let Some((prefix, _rest)) = uc.split_once(sep)
+            && prefix.len() >= 2
+            && (prefix.starts_with('T') || prefix.starts_with('F'))
+            && prefix[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("T{}", &prefix[1..]));
+        }
+    }
+    None
+}
+
+fn point_in_polygon(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let crosses = (yi > py) != (yj > py);
+        if crosses {
+            let x_int = (xj - xi) * (py - yi) / (yj - yi) + xi;
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn is_numeric_or_area_tag(s: &str) -> bool {
+    let t = s.trim().to_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    if t.ends_with("m²") || t.ends_with("m2") {
+        let num_part = t
+            .trim_end_matches("m²")
+            .trim_end_matches("m2")
+            .trim();
+        if num_part.parse::<f64>().is_ok() {
+            return true;
+        }
+    }
+    t.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | ' ' | '×' | 'x'))
+}
+
+fn parse_trailing_number(name: &str) -> Option<f64> {
+    let mut digits = String::new();
+    for ch in name.chars().rev() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    digits.chars().rev().collect::<String>().parse::<f64>().ok()
+}
+
+fn is_wall_layer(layer: &str) -> bool {
+    let lc = layer.to_lowercase();
+    lc.contains("wall") || lc.contains("tuong") || lc.contains("tường")
+}
+
+fn is_room_layer(layer: &str) -> bool {
+    let lc = layer.to_lowercase();
+    lc.contains("room") || lc.contains("phong") || lc.contains("phòng") || lc.contains("ceiling") || lc.contains("tran")
+}
+
+fn clean_mtext_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == 'P' || next == 'p' {
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if matches!(next, 'f' | 'F' | 'H' | 'h' | 'C' | 'c' | 'W' | 'w' | 'Q' | 'T' | 'A') {
+                while i < chars.len() && chars[i] != ';' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(chars[i], '{' | '}') {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_hatch_area_raw(pairs: &[DxfPair]) -> (String, f64) {
+    let mut pattern = String::new();
+    let mut total_area = 0.0f64;
+    let mut i = 0usize;
+    while i < pairs.len() {
+        match pairs[i].code {
+            2 if pattern.is_empty() => {
+                pattern = pairs[i].value.trim().to_string();
+                i += 1;
+            }
+            92 => {
+                let loop_flag = parse_i32_pair(&pairs[i].value);
+                let is_polyline = (loop_flag & 2) != 0;
+                i += 1;
+                let mut verts: Vec<Vertex2D> = Vec::new();
+                if is_polyline {
+                    let mut has_bulge = false;
+                    let mut is_closed = true;
+                    let mut expected = 0usize;
+                    while i < pairs.len() && pairs[i].code != 92 && pairs[i].code != 97 && pairs[i].code != 75 {
+                        match pairs[i].code {
+                            72 => has_bulge = parse_i32_pair(&pairs[i].value) != 0,
+                            73 => is_closed = parse_i32_pair(&pairs[i].value) != 0,
+                            93 => expected = parse_i32_pair(&pairs[i].value).max(0) as usize,
+                            10 => {
+                                if expected > 0 && verts.len() >= expected {
+                                    break;
+                                }
+                                verts.push(Vertex2D {
+                                    x: parse_f64_pair(&pairs[i].value),
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                });
+                            }
+                            20 => {
+                                if let Some(v) = verts.last_mut() {
+                                    v.y = parse_f64_pair(&pairs[i].value);
+                                }
+                            }
+                            42 if has_bulge => {
+                                if let Some(v) = verts.last_mut() {
+                                    v.bulge = parse_f64_pair(&pairs[i].value);
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if is_closed && verts.len() >= 3 {
+                        let (_, area) = polyline_metrics(&verts, true);
+                        if let Some(a) = area {
+                            total_area += a;
+                        }
+                    }
+                } else {
+                    let mut edge_pts: Vec<(f64, f64)> = Vec::new();
+                    let mut cur_edge_type = 0i32;
+                    while i < pairs.len() && pairs[i].code != 92 && pairs[i].code != 97 && pairs[i].code != 75 {
+                        match pairs[i].code {
+                            72 => cur_edge_type = parse_i32_pair(&pairs[i].value),
+                            10 if cur_edge_type == 1 => {
+                                edge_pts.push((parse_f64_pair(&pairs[i].value), 0.0));
+                            }
+                            20 if cur_edge_type == 1 => {
+                                if let Some(pt) = edge_pts.last_mut() {
+                                    pt.1 = parse_f64_pair(&pairs[i].value);
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if edge_pts.len() >= 3 {
+                        let poly_verts: Vec<Vertex2D> = edge_pts
+                            .into_iter()
+                            .map(|(x, y)| Vertex2D { x, y, bulge: 0.0 })
+                            .collect();
+                        let (_, area) = polyline_metrics(&poly_verts, true);
+                        if let Some(a) = area {
+                            total_area += a;
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (pattern, total_area)
+}
+
+fn build_arch_qto_summary(
+    parsed: &ParsedDrawing,
+    linear_factor: Option<f64>,
+    area_factor: Option<f64>,
+    wall_height_mm: f64,
+) -> Option<ArchQtoOut> {
+    let lf = linear_factor.unwrap_or(0.001);
+    let af = area_factor.unwrap_or(1e-6);
+    let height_m = wall_height_mm / 1000.0;
+
+    let has_room_layers = parsed.closed_polys.iter().any(|p| is_room_layer(&p.layer));
+    let mut rooms: Vec<RoomQtoOut> = Vec::new();
+    for poly in &parsed.closed_polys {
+        let is_explicit_room = is_room_layer(&poly.layer);
+        if has_room_layers && !is_explicit_room {
+            continue;
+        }
+        let area_m2 = poly.area_raw * af;
+        if area_m2 < 1.0 {
+            continue;
+        }
+        let [bx1, by1, bx2, by2] = poly.bbox;
+        let label = parsed
+            .annotations
+            .iter()
+            .filter(|a| !a.is_dimension && !is_numeric_or_area_tag(&a.text))
+            .filter(|a| {
+                a.x >= bx1 && a.x <= bx2 && a.y >= by1 && a.y <= by2
+                    && point_in_polygon(a.x, a.y, &poly.vertices)
+            })
+            .map(|a| a.text.trim().to_string())
+            .next();
+        let Some(label) = label else {
+            if !is_explicit_room {
+                continue;
+            }
+            let floor = floor_prefix_from_layer(&poly.layer).unwrap_or_else(|| "T1".to_string());
+            rooms.push(RoomQtoOut {
+                floor,
+                layer: poly.layer.clone(),
+                label: "(unlabeled)".to_string(),
+                area_m2: round6(area_m2),
+                ceiling_area_m2: round6(area_m2),
+            });
+            continue;
+        };
+        let floor = floor_prefix_from_layer(&poly.layer)
+            .or_else(|| infer_floor_from_x(parsed, (bx1 + bx2) * 0.5))
+            .unwrap_or_else(|| "T1".to_string());
+        rooms.push(RoomQtoOut {
+            floor,
+            layer: poly.layer.clone(),
+            label,
+            area_m2: round6(area_m2),
+            ceiling_area_m2: round6(area_m2),
+        });
+    }
+
+    let mut door_block_map: BTreeMap<(String, String, u64, u64), u64> = BTreeMap::new();
+    let mut win_block_map: BTreeMap<(String, String, u64, u64), u64> = BTreeMap::new();
+    for ins in &parsed.top_level_inserts {
+        let uc = ins.name.to_ascii_uppercase();
+        let is_door = uc.starts_with("DOOR") || uc.starts_with("CUA_DI") || uc.contains("_DOOR");
+        let is_win = uc.starts_with("WIN") || uc.starts_with("CUA_SO") || uc.contains("_WIN");
+        if !is_door && !is_win {
+            continue;
+        }
+        let attr_val = |tag: &str| -> Option<String> {
+            ins.attribs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(tag))
+                .map(|(_, v)| v.trim().to_string())
+        };
+        let width_mm = attr_val("WIDTH_MM")
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| parse_trailing_number(&ins.name))
+            .unwrap_or(if is_door { 900.0 } else { 1500.0 });
+        let height_mm = attr_val("HEIGHT_MM")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(if is_door { 2100.0 } else { 1500.0 });
+        let floor = attr_val("FLOOR")
+            .map(|s| if s.starts_with('T') { s } else { format!("T{s}") })
+            .or_else(|| floor_prefix_from_layer(&ins.layer))
+            .unwrap_or_else(|| "T1".to_string());
+        let mult = ins.multiplier();
+        let key = (
+            floor,
+            ins.name.clone(),
+            width_mm.round() as u64,
+            height_mm.round() as u64,
+        );
+        if is_door {
+            *door_block_map.entry(key).or_insert(0) += mult;
+        } else {
+            *win_block_map.entry(key).or_insert(0) += mult;
+        }
+    }
+
+    let mut doors: Vec<OpeningQtoOut> = door_block_map
+        .into_iter()
+        .map(|((floor, name, w, h), count)| OpeningQtoOut {
+            floor,
+            name,
+            source: "block",
+            count,
+            width_mm: w as f64,
+            height_mm: h as f64,
+            total_area_m2: round6(count as f64 * (w as f64 / 1000.0) * (h as f64 / 1000.0)),
+        })
+        .collect();
+
+    let windows: Vec<OpeningQtoOut> = win_block_map
+        .into_iter()
+        .map(|((floor, name, w, h), count)| OpeningQtoOut {
+            floor,
+            name,
+            source: "block",
+            count,
+            width_mm: w as f64,
+            height_mm: h as f64,
+            total_area_m2: round6(count as f64 * (w as f64 / 1000.0) * (h as f64 / 1000.0)),
+        })
+        .collect();
+
+    let mut heuristic_doors: BTreeMap<(String, u64), u64> = BTreeMap::new();
+    for arc in &parsed.arcs_2d {
+        if !(70.0..=110.0).contains(&arc.sweep_deg) {
+            continue;
+        }
+        let r_m = arc.radius * lf;
+        if !(0.55..=1.50).contains(&r_m) {
+            continue;
+        }
+        let tol = arc.radius * 0.18;
+        let has_leaf = parsed.lines_2d.iter().any(|ln| {
+            let len_ok = (ln.len - arc.radius).abs() <= tol;
+            let d1 = ((ln.x1 - arc.cx).powi(2) + (ln.y1 - arc.cy).powi(2)).sqrt();
+            let d2 = ((ln.x2 - arc.cx).powi(2) + (ln.y2 - arc.cy).powi(2)).sqrt();
+            len_ok && (d1 <= tol || d2 <= tol)
+        });
+        if has_leaf {
+            let floor = floor_prefix_from_layer(&arc.layer)
+                .or_else(|| infer_floor_from_x(parsed, arc.cx))
+                .unwrap_or_else(|| "T1".to_string());
+            let w_mm = ((r_m * 1000.0) / 50.0).round() as u64 * 50;
+            *heuristic_doors.entry((floor, w_mm)).or_insert(0) += 1;
+        }
+    }
+    let mut door_count_heuristic = 0u64;
+    for ((floor, w_mm), count) in heuristic_doors {
+        door_count_heuristic += count;
+        doors.push(OpeningQtoOut {
+            floor,
+            name: format!("HEURISTIC_DOOR_{w_mm}"),
+            source: "heuristic_arc",
+            count,
+            width_mm: w_mm as f64,
+            height_mm: 2100.0,
+            total_area_m2: round6(count as f64 * (w_mm as f64 / 1000.0) * 2.1),
+        });
+    }
+
+    let mut floor_wall_len_m: BTreeMap<String, f64> = BTreeMap::new();
+    for ln in &parsed.lines_2d {
+        if is_wall_layer(&ln.layer) {
+            let fl = floor_prefix_from_layer(&ln.layer)
+                .or_else(|| infer_floor_from_x(parsed, (ln.x1 + ln.x2) * 0.5))
+                .unwrap_or_else(|| "T1".to_string());
+            *floor_wall_len_m.entry(fl).or_insert(0.0) += ln.len * lf;
+        }
+    }
+    for poly in &parsed.closed_polys {
+        if is_wall_layer(&poly.layer) {
+            let [x1, y1, x2, y2] = poly.bbox;
+            let dx = (x2 - x1).abs();
+            let dy = (y2 - y1).abs();
+            let seg_len = dx.max(dy);
+            let fl = floor_prefix_from_layer(&poly.layer)
+                .or_else(|| infer_floor_from_x(parsed, (x1 + x2) * 0.5))
+                .unwrap_or_else(|| "T1".to_string());
+            *floor_wall_len_m.entry(fl).or_insert(0.0) += seg_len * lf;
+        }
+    }
+
+    let mut hatch_by_layer: BTreeMap<String, f64> = BTreeMap::new();
+    let mut total_hatch_area_m2 = 0.0f64;
+    for h in &parsed.hatches {
+        let a_m2 = h.area_raw * af;
+        total_hatch_area_m2 += a_m2;
+        *hatch_by_layer.entry(h.layer.clone()).or_insert(0.0) += a_m2;
+    }
+    for v in hatch_by_layer.values_mut() {
+        *v = round6(*v);
+    }
+
+    let has_arch_signal = !rooms.is_empty()
+        || !doors.is_empty()
+        || !windows.is_empty()
+        || !floor_wall_len_m.is_empty()
+        || !parsed.hatches.is_empty();
+    if !has_arch_signal {
+        return None;
+    }
+
+    let mut floors: BTreeMap<String, FloorArchQtoOut> = BTreeMap::new();
+    for r in &rooms {
+        let entry = floors.entry(r.floor.clone()).or_default();
+        entry.room_count += 1;
+        entry.floor_area_m2 += r.area_m2;
+        entry.ceiling_area_m2 += r.ceiling_area_m2;
+    }
+    let mut door_count_block = 0u64;
+    for d in &doors {
+        if d.source == "block" {
+            door_count_block += d.count;
+        }
+        let entry = floors.entry(d.floor.clone()).or_default();
+        entry.door_count += d.count;
+        entry.opening_deduction_m2 += d.total_area_m2;
+    }
+    let mut window_count_block = 0u64;
+    for w in &windows {
+        window_count_block += w.count;
+        let entry = floors.entry(w.floor.clone()).or_default();
+        entry.window_count += w.count;
+        entry.opening_deduction_m2 += w.total_area_m2;
+    }
+    for (fl, len_m) in &floor_wall_len_m {
+        let entry = floors.entry(fl.clone()).or_default();
+        entry.wall_length_m += *len_m;
+    }
+
+    let mut total_room_floor_area_m2 = 0.0;
+    let mut total_ceiling_area_m2 = 0.0;
+    let mut total_wall_len_m = 0.0;
+    let mut total_gross_wall_m2 = 0.0;
+    let mut total_opening_ded_m2 = 0.0;
+    let mut total_net_wall_m2 = 0.0;
+    for fl_out in floors.values_mut() {
+        fl_out.floor_area_m2 = round6(fl_out.floor_area_m2);
+        fl_out.ceiling_area_m2 = round6(fl_out.ceiling_area_m2);
+        fl_out.wall_length_m = round6(fl_out.wall_length_m);
+        fl_out.estimated_wall_centerline_m = round6(fl_out.wall_length_m * 0.5);
+        fl_out.gross_wall_area_m2 = round6(fl_out.wall_length_m * height_m);
+        fl_out.opening_deduction_m2 = round6(fl_out.opening_deduction_m2);
+        fl_out.net_wall_area_m2 = round6((fl_out.gross_wall_area_m2 - fl_out.opening_deduction_m2).max(0.0));
+        total_room_floor_area_m2 += fl_out.floor_area_m2;
+        total_ceiling_area_m2 += fl_out.ceiling_area_m2;
+        total_wall_len_m += fl_out.wall_length_m;
+        total_gross_wall_m2 += fl_out.gross_wall_area_m2;
+        total_opening_ded_m2 += fl_out.opening_deduction_m2;
+        total_net_wall_m2 += fl_out.net_wall_area_m2;
+    }
+
+    Some(ArchQtoOut {
+        wall_height_mm,
+        totals: ArchQtoTotalsOut {
+            room_count: rooms.len(),
+            total_room_floor_area_m2: round6(total_room_floor_area_m2),
+            total_ceiling_area_m2: round6(total_ceiling_area_m2),
+            door_count_block,
+            door_count_heuristic,
+            window_count_block,
+            gross_wall_area_m2: round6(total_gross_wall_m2),
+            opening_deduction_m2: round6(total_opening_ded_m2),
+            net_wall_area_m2: round6(total_net_wall_m2),
+        },
+        floors,
+        rooms,
+        doors,
+        windows,
+        walls: WallQtoSummaryOut {
+            wall_length_m: round6(total_wall_len_m),
+            wall_surface_basis: "two_sided_face",
+            estimated_wall_centerline_m: round6(total_wall_len_m * 0.5),
+            gross_wall_area_m2: round6(total_gross_wall_m2),
+            opening_deduction_m2: round6(total_opening_ded_m2),
+            net_wall_area_m2: round6(total_net_wall_m2),
+        },
+        hatch_summary: HatchQtoOut {
+            hatch_count: parsed.hatches.len() as u64,
+            total_hatch_area_m2: round6(total_hatch_area_m2),
+            by_layer: hatch_by_layer,
+        },
+    })
+}
+
+fn infer_floor_from_x(parsed: &ParsedDrawing, x: f64) -> Option<String> {
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in &parsed.closed_polys {
+        min_x = min_x.min(p.bbox[0]);
+        max_x = max_x.max(p.bbox[2]);
+    }
+    if min_x.is_finite() && max_x.is_finite() && (max_x - min_x) > 10_000.0 {
+        let mid = (min_x + max_x) * 0.5;
+        return Some(if x >= mid { "T2".to_string() } else { "T1".to_string() });
+    }
+    None
 }
 
 // ============================================================================
@@ -1345,7 +2113,7 @@ fn parse_entities_section(
                     let dx = x2 - x1;
                     let dy = y2 - y1;
                     let dz = z2 - z1;
-                    drawing.record_line(&layer, (dx * dx + dy * dy + dz * dz).sqrt());
+                    drawing.record_line_geom(&layer, x1, y1, x2, y2, (dx * dx + dy * dy + dz * dz).sqrt());
                 }
                 i += 1;
             }
@@ -1468,18 +2236,22 @@ fn parse_entities_section(
                     continue;
                 }
                 if layer_allowed(layer_filter.as_ref(), &layer) {
+                    let mut cx = 0.0;
+                    let mut cy = 0.0;
                     let mut radius = 0.0;
                     let mut start_deg = 0.0;
                     let mut end_deg = 0.0;
                     for p in &ent.pairs {
                         match p.code {
+                            10 => cx = parse_f64_pair(&p.value),
+                            20 => cy = parse_f64_pair(&p.value),
                             40 => radius = parse_f64_pair(&p.value),
                             50 => start_deg = parse_f64_pair(&p.value),
                             51 => end_deg = parse_f64_pair(&p.value),
                             _ => {}
                         }
                     }
-                    drawing.record_arc(&layer, arc_length_deg(radius, start_deg, end_deg));
+                    drawing.record_arc_geom(&layer, cx, cy, radius, start_deg, end_deg);
                 }
                 i += 1;
             }
@@ -1511,6 +2283,18 @@ fn parse_entities_section(
                 }
                 i = j;
             }
+            "HATCH" => {
+                let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
+                if !space.allows_paper_flag(paper_flag) {
+                    if paper_flag == 1 {
+                        drawing.paper_space_skipped_count += 1;
+                    }
+                } else if layer_allowed(layer_filter.as_ref(), &layer) {
+                    let (pattern, area_raw) = parse_hatch_area_raw(&ent.pairs);
+                    drawing.record_hatch(&layer, pattern, area_raw);
+                }
+                i += 1;
+            }
             "TEXT" => {
                 let (layer, paper_flag) = parse_entity_common_layer_space(&ent.pairs);
                 if !space.allows_paper_flag(paper_flag) {
@@ -1518,7 +2302,24 @@ fn parse_entities_section(
                         drawing.paper_space_skipped_count += 1;
                     }
                 } else if layer_allowed(layer_filter.as_ref(), &layer) {
-                    drawing.record_text(&layer);
+                    let (mut x, mut y, mut ax, mut ay) = (0.0, 0.0, 0.0, 0.0);
+                    let mut halign = 0i32;
+                    let mut valign = 0i32;
+                    let mut text = String::new();
+                    for p in &ent.pairs {
+                        match p.code {
+                            1 => text = p.value.trim().to_string(),
+                            10 => x = parse_f64_pair(&p.value),
+                            20 => y = parse_f64_pair(&p.value),
+                            11 => ax = parse_f64_pair(&p.value),
+                            21 => ay = parse_f64_pair(&p.value),
+                            72 => halign = parse_i32_pair(&p.value),
+                            73 => valign = parse_i32_pair(&p.value),
+                            _ => {}
+                        }
+                    }
+                    let (tx, ty) = if halign != 0 || valign != 0 { (ax, ay) } else { (x, y) };
+                    drawing.record_text_annotation(&layer, text, tx, ty);
                 }
                 i += 1;
             }
@@ -1529,7 +2330,17 @@ fn parse_entities_section(
                         drawing.paper_space_skipped_count += 1;
                     }
                 } else if layer_allowed(layer_filter.as_ref(), &layer) {
-                    drawing.record_mtext(&layer);
+                    let (mut x, mut y) = (0.0, 0.0);
+                    let mut text = String::new();
+                    for p in &ent.pairs {
+                        match p.code {
+                            1 | 3 => text.push_str(&p.value),
+                            10 => x = parse_f64_pair(&p.value),
+                            20 => y = parse_f64_pair(&p.value),
+                            _ => {}
+                        }
+                    }
+                    drawing.record_mtext_annotation(&layer, clean_mtext_string(&text), x, y);
                 }
                 i += 1;
             }
@@ -1540,7 +2351,17 @@ fn parse_entities_section(
                         drawing.paper_space_skipped_count += 1;
                     }
                 } else if layer_allowed(layer_filter.as_ref(), &layer) {
-                    drawing.record_dimension(&layer);
+                    let (mut x, mut y) = (0.0, 0.0);
+                    let mut text = String::new();
+                    for p in &ent.pairs {
+                        match p.code {
+                            1 => text = p.value.trim().to_string(),
+                            10 => x = parse_f64_pair(&p.value),
+                            20 => y = parse_f64_pair(&p.value),
+                            _ => {}
+                        }
+                    }
+                    drawing.record_dimension_annotation(&layer, text, x, y);
                 }
                 i += 1;
             }
@@ -2293,5 +3114,99 @@ mod tests {
 
         let found = find_cadcraft_in_apps_dir(&apps_cad, exe_name).unwrap();
         assert_eq!(found, apps_cad.join("0.10.0").join(exe_name));
+    }
+
+    #[test]
+    fn arch_qto_analyzes_generated_8x24_two_story_floorplan_dxf() {
+        let tmp = TempDir::new().unwrap();
+        let manifest = crate::floorplan_spec::sample_house_8x24();
+        let (dxf, _, _) = crate::floorplan_dxf::emit_floorplan_dxf(&manifest);
+        let dxf_path = tmp.path().join("house_8x24.dxf");
+        std::fs::write(&dxf_path, dxf.as_bytes()).unwrap();
+
+        let raw = execute_dxf_qto_tool(
+            Some(tmp.path()),
+            &json!({ "path": "house_8x24.dxf", "space": "model", "wall_height_mm": 3300 }),
+        )
+        .expect("doc__dxf_qto should analyze architectural DXF");
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        let arch = &res["arch_qto"];
+        assert!(arch.is_object(), "expected arch_qto summary in {res}");
+
+        assert_eq!(arch["totals"]["door_count_block"], json!(4));
+        assert_eq!(arch["totals"]["window_count_block"], json!(5));
+        assert!(arch["totals"]["room_count"].as_u64().unwrap() >= 8);
+        assert!(arch["totals"]["total_ceiling_area_m2"].as_f64().unwrap() > 200.0);
+        assert!(arch["totals"]["gross_wall_area_m2"].as_f64().unwrap() > 0.0);
+        assert!(arch["totals"]["opening_deduction_m2"].as_f64().unwrap() > 10.0);
+        assert!(
+            arch["totals"]["net_wall_area_m2"].as_f64().unwrap()
+                < arch["totals"]["gross_wall_area_m2"].as_f64().unwrap()
+        );
+        assert_eq!(arch["walls"]["wall_surface_basis"], json!("two_sided_face"));
+        let total_wall_len_m = arch["walls"]["wall_length_m"].as_f64().unwrap();
+        assert_close(
+            arch["walls"]["estimated_wall_centerline_m"].as_f64().unwrap(),
+            round6(total_wall_len_m * 0.5),
+            1e-6,
+            "walls estimated_wall_centerline_m",
+        );
+
+        let floors = arch["floors"].as_object().unwrap();
+        assert!(floors.contains_key("T1"), "missing T1 in {floors:?}");
+        assert!(floors.contains_key("T2"), "missing T2 in {floors:?}");
+        assert!(floors["T1"]["room_count"].as_u64().unwrap() >= 5);
+        assert!(floors["T2"]["room_count"].as_u64().unwrap() >= 3);
+        for key in ["T1", "T2"] {
+            let fl_len = floors[key]["wall_length_m"].as_f64().unwrap();
+            assert_close(
+                floors[key]["estimated_wall_centerline_m"].as_f64().unwrap(),
+                round6(fl_len * 0.5),
+                1e-6,
+                &format!("{key} estimated_wall_centerline_m"),
+            );
+        }
+
+        let room_labels: Vec<&str> = arch["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["label"].as_str())
+            .collect();
+        assert!(room_labels.iter().any(|l| l.contains("Phòng khách")), "{room_labels:?}");
+        assert!(room_labels.iter().any(|l| l.contains("Phòng ngủ 1")), "{room_labels:?}");
+        assert!(room_labels.iter().any(|l| l.contains("Phòng ngủ 2")), "{room_labels:?}");
+    }
+
+    #[test]
+    fn arch_qto_parses_hatch_raw_text_and_heuristic_arc_door_swing() {
+        let tmp = TempDir::new().unwrap();
+        let ext_dxf = "\
+  0\nSECTION\n  2\nHEADER\n  9\n$INSUNITS\n 70\n4\n  0\nENDSEC\n\
+  0\nSECTION\n  2\nENTITIES\n\
+  0\nLWPOLYLINE\n  8\nROOM_AREA\n 90\n4\n 70\n1\n 10\n0\n 20\n0\n 10\n4000\n 20\n0\n 10\n4000\n 20\n5000\n 10\n0\n 20\n5000\n\
+  0\nTEXT\n  8\nLABELS\n 10\n2000\n 20\n2500\n 40\n250\n  1\nPhòng họp\n\
+  0\nHATCH\n  8\nCEILING_HATCH\n  2\nANSI31\n 92\n2\n 72\n0\n 73\n1\n 93\n4\n 10\n0\n 20\n0\n 10\n4000\n 20\n0\n 10\n4000\n 20\n5000\n 10\n0\n 20\n5000\n 97\n0\n\
+  0\nLINE\n  8\nWALL_EXT\n 10\n0\n 20\n0\n 11\n4000\n 21\n0\n\
+  0\nLINE\n  8\nDOOR_SWING\n 10\n1000\n 20\n0\n 11\n1000\n 21\n900\n\
+  0\nARC\n  8\nDOOR_SWING\n 10\n1000\n 20\n0\n 40\n900\n 50\n0\n 51\n90\n\
+  0\nENDSEC\n  0\nEOF\n";
+        let dxf_path = tmp.path().join("external.dxf");
+        std::fs::write(&dxf_path, ext_dxf.as_bytes()).unwrap();
+
+        let raw = execute_dxf_qto_tool(
+            Some(tmp.path()),
+            &json!({ "path": "external.dxf", "space": "model", "wall_height_mm": 3000 }),
+        )
+        .expect("external DXF should parse cleanly");
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(res["totals"]["hatch_count"], json!(1));
+        assert!((res["arch_qto"]["hatch_summary"]["total_hatch_area_m2"].as_f64().unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(res["arch_qto"]["totals"]["door_count_heuristic"], json!(1));
+        assert_eq!(res["arch_qto"]["doors"][0]["source"], json!("heuristic_arc"));
+        assert_eq!(res["arch_qto"]["rooms"][0]["label"], json!("Phòng họp"));
+        assert!((res["arch_qto"]["rooms"][0]["ceiling_area_m2"].as_f64().unwrap() - 20.0).abs() < 0.01);
+        assert!((res["arch_qto"]["walls"]["gross_wall_area_m2"].as_f64().unwrap() - 12.0).abs() < 0.01);
+        assert!((res["arch_qto"]["walls"]["net_wall_area_m2"].as_f64().unwrap() - 10.11).abs() < 0.01);
     }
 }

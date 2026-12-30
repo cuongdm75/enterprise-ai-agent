@@ -235,6 +235,234 @@ pub fn orchestrator_spawn_subagents_tool_spec() -> ToolSpec {
     crate::parallel_dag::orchestrator_spawn_subagents_tool_spec()
 }
 
+pub const ASK_USER_CLARIFICATION_TOOL: &str = "ask_user_clarification";
+pub const MAX_CLARIFICATION_ROUNDS_PER_JOB: i64 = 2;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClarificationRequest {
+    pub domain: String,
+    pub reason: String,
+    pub can_proceed_with_defaults: bool,
+    pub questions: Vec<agent_types::ClarificationQuestion>,
+}
+
+pub fn ask_user_clarification_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: ASK_USER_CLARIFICATION_TOOL.to_string(),
+        description: "Ask the user 1-5 structured clarifying questions BEFORE generating an ambiguous deliverable (e.g. missing dimensions, floor count, room list, audience, target file, output format). Every `required: true` question MUST include a safe `default` when `can_proceed_with_defaults` is true. Anti-nag cap: max 2 rounds per job; if user says \"bạn tự chọn hợp lý\" or defaults apply, proceed immediately and disclose assumptions. Do NOT use for security/destructive approvals or post-work review.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "domain": { "type": "string", "minLength": 1 },
+                "reason": { "type": "string", "minLength": 1 },
+                "can_proceed_with_defaults": { "type": "boolean" },
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 5,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "minLength": 1 },
+                            "prompt": { "type": "string", "minLength": 1 },
+                            "input_type": {
+                                "type": "string",
+                                "enum": ["select", "multi_select", "text", "number", "boolean", "file_path"]
+                            },
+                            "required": { "type": "boolean" },
+                            "default": {},
+                            "unit": { "type": "string" },
+                            "options": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "value": { "type": "string" },
+                                        "label": { "type": "string" }
+                                    },
+                                    "required": ["value", "label"]
+                                }
+                            },
+                            "validation": {
+                                "type": "object",
+                                "properties": {
+                                    "min": { "type": "number" },
+                                    "max": { "type": "number" },
+                                    "pattern": { "type": "string" }
+                                }
+                            }
+                        },
+                        "required": ["id", "prompt", "input_type", "required"]
+                    }
+                }
+            },
+            "required": ["domain", "reason", "questions"]
+        }),
+    }
+}
+
+pub fn parse_ask_user_clarification(
+    args: &Value,
+) -> std::result::Result<ClarificationRequest, String> {
+    let domain = args
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general")
+        .to_string();
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing or empty `reason`".to_string())?
+        .to_string();
+    let can_proceed_with_defaults = args
+        .get("can_proceed_with_defaults")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let raw_qs = args
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing `questions` array".to_string())?;
+    if raw_qs.is_empty() || raw_qs.len() > 5 {
+        return Err(format!(
+            "`questions` must contain between 1 and 5 items (got {})",
+            raw_qs.len()
+        ));
+    }
+
+    let mut questions = Vec::with_capacity(raw_qs.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, item) in raw_qs.iter().enumerate() {
+        let q: agent_types::ClarificationQuestion = serde_json::from_value(item.clone())
+            .map_err(|e| format!("questions[{idx}] invalid schema: {e}"))?;
+        let qid = q.id.trim();
+        if qid.is_empty() {
+            return Err(format!("questions[{idx}].id must not be empty"));
+        }
+        if !seen_ids.insert(qid.to_string()) {
+            return Err(format!("duplicate question id `{qid}`"));
+        }
+        if q.prompt.trim().is_empty() {
+            return Err(format!("questions[{idx}].prompt must not be empty"));
+        }
+        if matches!(
+            q.input_type,
+            agent_types::ClarificationInputType::Select
+                | agent_types::ClarificationInputType::MultiSelect
+        ) && q.options.is_empty()
+        {
+            return Err(format!(
+                "questions[{idx}] (`{qid}`) with select/multi_select requires non-empty `options`"
+            ));
+        }
+        if can_proceed_with_defaults
+            && q.required
+            && q.default.as_ref().is_none_or(Value::is_null)
+        {
+            return Err(format!(
+                "questions[{idx}] (`{qid}`) is required=true and must provide a non-null `default` when can_proceed_with_defaults=true"
+            ));
+        }
+        questions.push(q);
+    }
+
+    Ok(ClarificationRequest {
+        domain,
+        reason,
+        can_proceed_with_defaults,
+        questions,
+    })
+}
+
+pub fn clarification_question_signature(questions: &[agent_types::ClarificationQuestion]) -> String {
+    let mut ids: Vec<String> = questions
+        .iter()
+        .map(|q| q.id.trim().to_ascii_lowercase())
+        .collect();
+    ids.sort();
+    ids.join(",")
+}
+
+/// Detects Vietnamese / English user phrases delegating choices to safe defaults.
+pub fn is_delegate_to_agent_defaults(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "bạn tự chọn",
+        "ban tu chon",
+        "tự chọn hợp lý",
+        "tu chon hop ly",
+        "tự quyết",
+        "tu quyet",
+        "tùy bạn",
+        "tuy ban",
+        "tuỳ bạn",
+        "dùng mặc định",
+        "dung mac dinh",
+        "mặc định",
+        "mac dinh",
+        "ok luôn",
+        "ok luon",
+        "làm luôn",
+        "lam luon",
+        "use defaults",
+        "use default",
+        "auto defaults",
+        "you decide",
+        "up to you",
+        "default",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    matches!(lower.as_str(), "auto" | "skip" | "ok")
+}
+
+/// Merges provided answers with safe defaults. Returns `(answers_object, used_defaults)`.
+pub fn resolve_clarification_answers(
+    questions: &[agent_types::ClarificationQuestion],
+    provided: Option<&Value>,
+    use_defaults: bool,
+    free_text: Option<&str>,
+) -> (Value, bool) {
+    let delegated = use_defaults || free_text.is_some_and(is_delegate_to_agent_defaults);
+    let provided_obj = provided.and_then(Value::as_object);
+    let mut out = serde_json::Map::new();
+    let mut filled_default = false;
+
+    for q in questions {
+        if let Some(val) = provided_obj.and_then(|m| m.get(&q.id))
+            && !val.is_null()
+        {
+            out.insert(q.id.clone(), val.clone());
+        } else if let Some(def) = q.default.as_ref().filter(|v| !v.is_null()) {
+            out.insert(q.id.clone(), def.clone());
+            filled_default = true;
+        }
+    }
+    if let Some(ft) = free_text.map(str::trim).filter(|s| !s.is_empty()) {
+        out.insert("_free_text".to_string(), Value::String(ft.to_string()));
+    }
+    (Value::Object(out), delegated || filled_default)
+}
+
+pub fn format_clarification_resolved_xml(
+    round_no: i64,
+    used_defaults: bool,
+    answers: &Value,
+) -> String {
+    let body = serde_json::to_string_pretty(answers).unwrap_or_else(|_| answers.to_string());
+    format!(
+        "<clarification_resolved round=\"{round_no}\" used_defaults=\"{used_defaults}\">\n{body}\n</clarification_resolved>\nProceed directly with the task using these confirmed answers (and disclose any defaults used)."
+    )
+}
+
 pub fn parse_request_user_checkpoint(
     args: &Value,
 ) -> std::result::Result<UserCheckpointRequest, String> {
@@ -673,6 +901,14 @@ pub fn doc_spec_to_xlsx_tool_spec() -> ToolSpec {
 
 pub fn doc_outline_to_pptx_tool_spec() -> ToolSpec {
     crate::doc_tools::doc_outline_to_pptx_tool_spec()
+}
+
+pub fn doc_floorplan_to_dxf_tool_spec() -> ToolSpec {
+    crate::floorplan_dxf::floorplan_to_dxf_tool_spec()
+}
+
+pub fn doc_floorplan_to_solid_tool_spec() -> ToolSpec {
+    crate::floorplan_solid::floorplan_to_solid_tool_spec()
 }
 
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {

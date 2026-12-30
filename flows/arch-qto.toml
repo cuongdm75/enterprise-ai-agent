@@ -1,0 +1,72 @@
+id = "arch-qto"
+name = "Đọc hiểu bản vẽ kiến trúc -> Bóc tách khối lượng (cửa, tường, trần, sàn)"
+description = "Phân loại bản vẽ kiến trúc `.dxf`/`.dwg`/`.pdf` (vector hoặc scan), làm rõ tham số còn thiếu (`wall_height_mm`, tỷ lệ PDF) qua `ask_user_clarification`, bóc tách xác định bằng `doc__dxf_qto` (`arch_qto` summary: số cửa đi/cửa sổ từ block + nhận diện heuristic cung mở cửa, diện tích tường ròng đã trừ ô mở, diện tích trần/sàn theo phòng và phân tầng), đối chiếu trên CADCraft và xuất bảng tổng hợp `.xlsx`/`.csv`/`.md`/`.docx`."
+tainted_input = false
+servers = ["cad", "pdf", "grid", "word"]
+
+[tool_tiers]
+# Clarification (Phase 3)
+"ask_user_clarification" = "ReadOnly"
+# CADCraft 0.22.1
+"cad__open" = "DraftWrite"
+"cad__agent_folders" = "ReadOnly"
+"cad__inspect_drawing" = "ReadOnly"
+"cad__query_entities" = "ReadOnly"
+"cad__find_text" = "ReadOnly"
+"cad__list_commands" = "ReadOnly"
+"cad__execute" = "DraftWrite"
+"cad__render" = "DraftWrite"
+"cad__save" = "DraftWrite"
+# PdfCraft 0.23.1-vector.1 (PDF vector/scan triage)
+"pdf__doc_open" = "DraftWrite"
+"pdf__doc_info" = "ReadOnly"
+"pdf__text_extract" = "ReadOnly"
+"pdf__page_render" = "ReadOnly"
+"pdf__tool_search" = "ReadOnly"
+"pdf__tool_call" = "DraftWrite"
+"pdf__doc_close" = "DraftWrite"
+# GridCraft (interactive spreadsheet export)
+"grid__new_workbook" = "DraftWrite"
+"grid__write_range" = "DraftWrite"
+"grid__set_cell" = "DraftWrite"
+"grid__format_range" = "DraftWrite"
+"grid__read_range" = "ReadOnly"
+"grid__evaluate_formula" = "ReadOnly"
+"grid__save_workbook" = "DraftWrite"
+# WordCraft (optional report polish)
+"word__new_document" = "DraftWrite"
+"word__open_document" = "DraftWrite"
+"word__batch" = "DraftWrite"
+"word__save_document" = "DraftWrite"
+# Deterministic builders & verification tools
+"doc__dxf_qto" = "ReadOnly"
+"doc__spec_to_xlsx" = "DraftWrite"
+"doc__markdown_to_docx" = "DraftWrite"
+"doc__extract_text" = "ReadOnly"
+"doc__xlsx_audit" = "ReadOnly"
+"doc__ooxml_validate" = "ReadOnly"
+"file__inspect" = "ReadOnly"
+"file__list_dir" = "ReadOnly"
+"file__read_chunk" = "ReadOnly"
+"file__write_text" = "DraftWrite"
+
+[[steps]]
+id = "inspect_input"
+description = "Xác định tệp đầu vào (`.dxf`/`.dwg`/`.pdf`) bằng `file__list_dir`/`file__inspect` (tối đa 1 lần). Nếu là `.pdf`: mở bằng `pdf__doc_open`, gọi `pdf__tool_search` + `pdf__tool_call` chạy `doc_extract_vectors {summary_only:true}`; nếu PDF vector (`polylines > 0`) thì xuất `doc_export_dxf {preserve_layers:true, include_text:true}` và kiểm tra/hiệu chuẩn tỷ lệ 2 điểm; nếu PDF scan tiếng Việt (`polylines == 0`, `skipped_images > 0`) thì kết xuất `pdf__page_render` + Vision LLM + HITL (KHÔNG dùng `ocrs` EN-only để tính BOQ). Nếu là `.dxf`/`.dwg`, mở bằng `cad__open {path}` (dùng `cad__agent_folders` nếu cần), kiểm tra `getvar INSUNITS` (cảnh báo nếu `0`). Nếu thiếu `wall_height_mm` hoặc tỷ lệ PDF/đơn vị bản vẽ chưa rõ (`INSUNITS=0`), gọi `ask_user_clarification` (kèm mặc định hợp lý `wall_height_mm=3300`)."
+server = "cad"
+
+[[steps]]
+id = "arch_qto"
+description = "Chạy bóc tách xác định bằng **`doc__dxf_qto`** (`space:\"model\"`, truyền `wall_height_mm` đã xác nhận, mặc định `3300` nếu người dùng chọn mặc định). Đọc cả tổng hợp chuẩn (chiều dài, diện tích polyline đóng, `HATCH` theo layer, `TEXT`/`MTEXT`/`DIMENSION` kèm tọa độ) lẫn khối **`arch_qto`**: số lượng cửa đi/cửa sổ (`DOOR_*`/`WIN_*` block vs heuristic cung mở cửa `source: \"block\" | \"heuristic_arc\"`), diện tích tường thô / phần trừ ô mở / diện tích tường ròng (`net_wall_area_m2`), diện tích trần/sàn theo từng phòng (point-in-polygon), và phân cụm theo tầng (`T1`/`T2`/`F1`/`F2` hoặc cụm bbox X)."
+server = "cad"
+
+[[steps]]
+id = "verify_takeoff"
+description = "Đối chiếu chéo kết quả `doc__dxf_qto`: (1) so sánh `blocks.top_level` vs `blocks.nested` tránh đếm trùng cụm block; (2) tách rõ số lượng cửa có nguồn `block` (chính xác cao) và `heuristic_arc` (cần người dùng rà soát trên bản vẽ không chuẩn hóa); (3) kiểm tra nhãn phòng tiếng Việt bằng `cad__find_text` (`limit<=50`) và `cad__query_entities` (lọc `layer`/`type`/`limit<=50`) đối với các phòng thiếu nhãn hoặc polyline hở (`excluded_open_polylines_from_area`); (4) kết xuất ảnh đối chiếu `cad__render {background:\"white\", plot_style:\"monochrome.ctb\", width:1600}` (1 lần)."
+server = "cad"
+
+[[steps]]
+id = "report"
+description = "Xuất bảng tổng hợp khối lượng kiến trúc theo tầng (cửa đi, cửa sổ, tường thô/trừ ô mở/tường ròng, trần/sàn từng phòng, hatch) ra `<workspace>/khoi_luong_kien_truc.xlsx` bằng **`doc__spec_to_xlsx`** (3 sheet: `Input`, `Detail`, `Summary` có công thức động `=` và `GRAND_TOTAL`, kiểm toán bằng `doc__xlsx_audit` + `doc__ooxml_validate`). Đồng thời ghi báo cáo đối chiếu `<workspace>/arch_qto_report.md` (nêu rõ đơn vị `INSUNITS`, `wall_height_mm`, nguồn `block` vs `heuristic_arc`, các giả định mặc định và cảnh báo polyline hở nếu có); xuất `.docx` qua **`doc__markdown_to_docx`** khi được yêu cầu. Xác nhận tệp tồn tại trên đĩa bằng `file__inspect`."
+server = "grid"
+expected_output = "arch_qto_report.md"

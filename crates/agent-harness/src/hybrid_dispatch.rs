@@ -733,8 +733,27 @@ pub fn plan_turn_routing(
         ],
     );
 
+    let is_stateful_design_app = matches!(
+        app_name.as_deref(),
+        Some("cad" | "solid" | "vector")
+    );
+    let pure_cad_cli_query = is_stateful_design_app
+        && contains_any(&lower, &["convert", "chuyển đổi", "info", "commands"])
+        && !contains_any(
+            &lower,
+            &[
+                "draw", "vẽ", "draft", "create", "tạo", "edit", "sửa", "modify", "move",
+                "dời", "đổi", "render", "script", "floor", "nhà", "phòng", "3d", "extrude",
+            ],
+        );
+
     let (routing_tier, execution_mode, cli_preferred, est_tokens_saved) =
-        if mail_hitl || note_stateful || interactive_mcp || !has_cli {
+        if mail_hitl
+            || note_stateful
+            || interactive_mcp
+            || !has_cli
+            || (is_stateful_design_app && !pure_cad_cli_query)
+        {
             (
                 "tier2_intent_complexity".to_string(),
                 ExecutionMode::McpStateful,
@@ -836,7 +855,17 @@ pub fn select_turn_tools_hybrid(
     };
 
     // Single-domain scoped selection via Phase 3 `select_scoped_turn_tools` (5-10 tools).
-    if domain_hints.len() <= 1
+    // Skip for CAD/3D/vector when `dynamic_cap > SCOPED_TURN_MAX_TOOLS` so expanded
+    // 14-20 tool budgets are not silently clamped back down to 10.
+    let preserve_expanded_design_cap = dynamic_cap > SCOPED_TURN_MAX_TOOLS
+        && (matches!(
+            plan.app_name.as_deref(),
+            Some("cad" | "solid" | "vector")
+        ) || allowed_servers
+            .iter()
+            .any(|s| matches!(s.to_ascii_lowercase().as_str(), "cad" | "solid" | "vector")));
+    if !preserve_expanded_design_cap
+        && domain_hints.len() <= 1
         && let Some(ref scope) = plan.domain_scope
     {
         let max_tools = if plan.cli_preferred {
@@ -1167,7 +1196,24 @@ fn is_policy_blocked_cli_action(app_name: &str, action_name: &str) -> bool {
     {
         return true;
     }
+    // - CADCraft / SolidCraft / VectorCraft interactive/stateful actions MUST stay on MCP.
+    //   Only explicitly verified standalone CLI subcommands are permitted.
+    if !is_allowed_cli_action(app_name, action_name) {
+        return true;
+    }
     false
+}
+
+/// Per-app CLI allowlist for drafting/3D backends whose stateful/interactive MCP tools
+/// do NOT have matching standalone CLI subcommands (prevents exit-2 `unrecognized subcommand`
+/// churn on e.g. `cadcraft-cli script` / `cadcraft-cli render`).
+fn is_allowed_cli_action(app_name: &str, action_name: &str) -> bool {
+    match app_name {
+        "cad" => matches!(action_name, "info" | "convert" | "commands"),
+        "solid" => matches!(action_name, "info" | "commands" | "gpu"),
+        "vector" => matches!(action_name, "info" | "convert" | "commands" | "thumbnail"),
+        _ => true,
+    }
 }
 
 fn is_readonly_cli_action(action_name: &str) -> bool {
@@ -1216,6 +1262,10 @@ fn build_cli_dispatch_plan_from_entry(
     action_name: &str,
     args: &Value,
 ) -> Option<CliDispatchPlan> {
+    if is_policy_blocked_cli_action(app_name, action_name) {
+        return None;
+    }
+
     let indexed_cmd = entry.commands.iter().find(|c| {
         let norm_cmd = c.command_name.to_ascii_lowercase().replace('-', "_");
         (norm_cmd == action_name || c.command_name.eq_ignore_ascii_case(action_name))
@@ -1946,5 +1996,89 @@ mod tests {
         assert!(fc_tmp.is_none());
         assert_eq!(fc_mode, ExecutionMode::CliBatch);
         assert_eq!(estimated_cli_tokens_saved("film"), 2_750);
+    }
+
+    #[test]
+    fn cad_solid_vector_interactive_tools_stay_on_mcp_even_when_indexed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = test_storage(tmp.path());
+
+        for (app_name, domain, bin_name, stale_cmds) in [
+            ("cad", "engineering.cad", "cadcraft-cli", vec!["execute", "script", "render", "save", "new_drawing", "command_line", "info", "convert"]),
+            ("solid", "engineering.solid", "solidcraft-cli", vec!["run_script", "batch", "call_command", "screenshot", "measure", "commands", "gpu"]),
+            ("vector", "design.vector", "vectorcraft-cli", vec!["draw_path", "draw_shape", "render_preview", "export", "save_file", "info", "convert"]),
+        ] {
+            let bin = create_mock_cli_script(tmp.path(), bin_name, true, false);
+            let mut app = InstalledApp::new(app_name, domain, "v1");
+            app.cli_path = Some(bin.to_string_lossy().to_string());
+            app.batch_transport = "temp_file".to_string();
+            storage.upsert_installed_app(&app).expect("upsert app");
+            let entries: Vec<CommandIndexEntry> = stale_cmds
+                .into_iter()
+                .map(|cmd| CommandIndexEntry {
+                    id: format!("{app_name}::{cmd}"),
+                    app_name: app_name.to_string(),
+                    domain_scope: domain.to_string(),
+                    action_group: "edit".to_string(),
+                    command_name: cmd.to_string(),
+                    execution_mode: "cli_direct".to_string(),
+                    summary: cmd.to_string(),
+                    schema_json: None,
+                    batch_schema_json: None,
+                    updated_at: Utc::now(),
+                })
+                .collect();
+            storage.replace_app_commands(app_name, &entries).expect("replace cmds");
+        }
+
+        // Interactive / stateful actions MUST NOT resolve to CLI dispatch.
+        for blocked in [
+            "cad__execute",
+            "cad__script",
+            "cad__render",
+            "cad__save",
+            "cad__new_drawing",
+            "cad__command_line",
+            "solid__run_script",
+            "solid__batch",
+            "solid__call_command",
+            "solid__screenshot",
+            "solid__measure",
+            "vector__draw_path",
+            "vector__draw_shape",
+            "vector__render_preview",
+            "vector__export",
+            "vector__save_file",
+        ] {
+            assert!(
+                resolve_cli_dispatch_plan(&storage, blocked, &json!({})).is_none(),
+                "{blocked} must stay on MCP stateful, not CLI"
+            );
+        }
+
+        // Explicitly verified standalone CLI commands MUST still resolve.
+        for allowed in [
+            "cad__info",
+            "cad__convert",
+            "solid__commands",
+            "solid__gpu",
+            "vector__info",
+            "vector__convert",
+        ] {
+            assert!(
+                resolve_cli_dispatch_plan(&storage, allowed, &json!({})).is_some(),
+                "{allowed} should remain allowed via CLI"
+            );
+        }
+
+        // Drafting queries for CAD must keep `cli_preferred = false` so MCP tool window isn't capped to 6.
+        let plan = plan_turn_routing(
+            &storage,
+            "vẽ mặt bằng nhà 2 tầng 8x24m và render xuất dxf",
+            &[AppDomain::AutoCad],
+            &["cad".to_string()],
+        );
+        assert!(!plan.cli_preferred);
+        assert_eq!(plan.execution_mode, ExecutionMode::McpStateful);
     }
 }

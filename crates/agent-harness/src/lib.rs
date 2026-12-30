@@ -15,6 +15,9 @@ pub mod doc_tools;
 pub mod docx_template;
 pub mod domain_verifier;
 pub mod evaluator;
+pub mod floorplan_dxf;
+pub mod floorplan_solid;
+pub mod floorplan_spec;
 pub mod friction;
 pub mod guard;
 pub mod handoff;
@@ -53,13 +56,13 @@ use agent_knowledge::{
 use agent_llm::{ChatRequest, ChatResponse, LlmError, LlmProvider};
 use agent_mcp::{McpCallResult, McpError, McpImageContent, McpSupervisor, McpToolAnnotations};
 use agent_storage::{
-    ExecutionPlan, NewChatLogEntry, NewTaskCheckpoint, Storage, StorageError,
+    ExecutionPlan, NewChatLogEntry, NewClarification, NewTaskCheckpoint, Storage, StorageError,
     normalize_absolute_path,
 };
 use agent_types::{
-    AgentRule, AppConfig, Approval, ApprovalDecision, DataPaths, FlowDefinition, HarnessConfig,
-    HitlLevel, Job, JobStatus, LlmModelProfile, Message, MessageRole, PermissionTier,
-    SkillDocument, Step, ToolCall, ToolSpec,
+    AgentRule, AppConfig, Approval, ApprovalDecision, ClarificationRecord, DataPaths,
+    FlowDefinition, HarnessConfig, HitlLevel, Job, JobStatus, LlmModelProfile, Message,
+    MessageRole, PermissionTier, SkillDocument, Step, ToolCall, ToolSpec,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -96,6 +99,10 @@ pub enum HarnessError {
     NotWaitingApproval(String),
     #[error("no pending approval found for job `{0}`")]
     MissingPendingApproval(String),
+    #[error("job `{0}` is not awaiting input")]
+    NotAwaitingInput(String),
+    #[error("no pending clarification found for job `{0}`")]
+    MissingPendingClarification(String),
 }
 
 pub type Result<T> = std::result::Result<T, HarnessError>;
@@ -687,6 +694,7 @@ impl Harness {
                 | JobStatus::Paused
                 | JobStatus::RolledBack
                 | JobStatus::WaitingApproval
+                | JobStatus::AwaitingInput
         ) {
             return Ok(job);
         }
@@ -864,6 +872,7 @@ impl Harness {
             let mut sticky =
                 mcp_router::StickyToolTracker::new(self.config.sticky_turn_window.max(1));
             seed_sticky_from_messages(&messages, &reg, &mut sticky);
+            sticky.pin_lifecycle_many(lifecycle_pinned_tools_for_servers(&servers));
 
             if let Some(sys) = messages.iter_mut().find(|m| m.role == MessageRole::System) {
                 // Keep messages[0] immutable across turns for LLM KV/prompt caching:
@@ -884,7 +893,7 @@ impl Harness {
                 reattach_system_dynamic_tail(&mut sys.content, &dynamic_tail);
             }
 
-            let dynamic_cap = clamped_dynamic_tool_limit(&self.config);
+            let dynamic_cap = clamped_dynamic_tool_limit_for_servers(&self.config, &servers);
             append_trace(
                 &self.paths.traces_dir,
                 &job.id,
@@ -1058,6 +1067,19 @@ impl Harness {
                     doc_specs.push(outline_to_pptx_spec);
                 }
             }
+            let has_cad_or_solid_server = servers.iter().any(|s| {
+                matches!(s.trim().to_ascii_lowercase().as_str(), "cad" | "solid" | "vector")
+            });
+            if has_cad_or_solid_server {
+                let fp_dxf = builtin::doc_floorplan_to_dxf_tool_spec();
+                if !doc_specs.iter().any(|s| s.name == fp_dxf.name) {
+                    doc_specs.push(fp_dxf);
+                }
+                let fp_solid = builtin::doc_floorplan_to_solid_tool_spec();
+                if !doc_specs.iter().any(|s| s.name == fp_solid.name) {
+                    doc_specs.push(fp_solid);
+                }
+            }
             for spec in deliverable_gate::priority_doc_tools_for_intent(
                 &latest_user_intent,
                 &servers,
@@ -1095,6 +1117,7 @@ impl Harness {
             let plan_spec = builtin::plan_tool_spec();
             schema_map.insert(plan_spec.name.clone(), plan_spec.input_schema.clone());
             let checkpoint_spec = builtin::request_user_checkpoint_tool_spec();
+            let clarify_spec = builtin::ask_user_clarification_tool_spec();
             schema_map.insert(
                 checkpoint_spec.name.clone(),
                 checkpoint_spec.input_schema.clone(),
@@ -1154,6 +1177,13 @@ impl Harness {
                     .next()
             {
                 ensure_tool_within_cap(&mut tools, pruned_cp, total_cap, 0);
+            }
+            if policy.classify(builtin::ASK_USER_CLARIFICATION_TOOL) != PermissionTier::Disabled
+                && let Some(pruned_cl) = toolset::prune_tool_schemas(vec![clarify_spec])
+                    .into_iter()
+                    .next()
+            {
+                ensure_tool_within_cap(&mut tools, pruned_cl, total_cap, 0);
             }
 
             append_trace(
@@ -1348,6 +1378,7 @@ impl Harness {
         seed_discovery_guard_from_current_turn(&messages, &mut discovery_guard);
         let mut turn_saved_output = current_turn_has_saved_output(&messages);
         let mut progress_nudge_sent = current_turn_has_progress_nudge(&messages);
+        let mut design_save_nudge_sent = false;
         let mut save_early_pressure_reminded = false;
         let mut ro_memo_cache = ReadOnlyMemoCache::default();
         let mut handoff_count: usize = count_existing_handoffs(&messages);
@@ -1495,7 +1526,8 @@ impl Harness {
                     if llm_turn_index > 0 {
                         sticky.advance_turn();
                     }
-                    let dynamic_cap = clamped_dynamic_tool_limit(&self.config);
+                    let dynamic_cap =
+                        clamped_dynamic_tool_limit_for_servers(&self.config, &effective_mcp_servers);
                     let (query, domain_hints) = build_turn_retrieval_context_multi(
                         &messages,
                         &job,
@@ -3284,7 +3316,10 @@ impl Harness {
 
                 let eval = if matches!(
                     tc.name.as_str(),
-                    "scratch__read_chunk" | "read_temp_slice" | "commit_execution_plan"
+                    "scratch__read_chunk"
+                        | "read_temp_slice"
+                        | "commit_execution_plan"
+                        | builtin::ASK_USER_CLARIFICATION_TOOL
                 ) {
                     let tier = policy.classify(&tc.name);
                     if tier == PermissionTier::Disabled {
@@ -3691,13 +3726,236 @@ impl Harness {
                     continue;
                 }
 
+                if tc.name == builtin::ASK_USER_CLARIFICATION_TOOL {
+                    let latency = started.elapsed().as_millis() as i64;
+                    let req = match builtin::parse_ask_user_clarification(&normalized_args) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let err_msg = format!("ERROR: Invalid ask_user_clarification: {err}");
+                            self.storage.insert_step(&Step {
+                                id: step_id,
+                                job_id: job.id.clone(),
+                                step_no,
+                                phase: "executing".to_string(),
+                                tool_name: Some(tc.name.clone()),
+                                args_json: Some(normalized_args.to_string()),
+                                result_ref: Some(err_msg.clone()),
+                                status: "error".to_string(),
+                                latency_ms: latency,
+                                created_at: Utc::now(),
+                            })?;
+                            messages.push(Message::tool_result(&tc.name, tc.id.clone(), err_msg));
+                            continue;
+                        }
+                    };
+                    let prior_rounds = self
+                        .storage
+                        .count_clarification_rounds(&job.id)
+                        .unwrap_or(0);
+                    let sig = builtin::clarification_question_signature(&req.questions);
+                    let dup_round = self
+                        .storage
+                        .list_clarifications_for_job(&job.id)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|c| {
+                            c.parse_questions()
+                                .ok()
+                                .is_some_and(|qs| builtin::clarification_question_signature(&qs) == sig)
+                        });
+                    if prior_rounds >= builtin::MAX_CLARIFICATION_ROUNDS_PER_JOB || dup_round {
+                        let cap_payload = json!({
+                            "status": "cap_reached",
+                            "round_count": prior_rounds,
+                            "duplicate_questions": dup_round,
+                            "instruction": "Proceed immediately using stated defaults and clearly disclose assumptions."
+                        })
+                        .to_string();
+                        self.storage.insert_step(&Step {
+                            id: step_id,
+                            job_id: job.id.clone(),
+                            step_no,
+                            phase: "executing".to_string(),
+                            tool_name: Some(tc.name.clone()),
+                            args_json: Some(normalized_args.to_string()),
+                            result_ref: Some(cap_payload.clone()),
+                            status: "cap_reached".to_string(),
+                            latency_ms: latency,
+                            created_at: Utc::now(),
+                        })?;
+                        append_trace(
+                            &self.paths.traces_dir,
+                            &job.id,
+                            "clarification_cap_reached",
+                            json!({
+                                "step_no": step_no,
+                                "prior_rounds": prior_rounds,
+                                "duplicate_questions": dup_round,
+                            }),
+                        )?;
+                        messages.push(Message::tool_result(
+                            &tc.name,
+                            tc.id.clone(),
+                            cap_payload,
+                        ));
+                        continue;
+                    }
+
+                    let round_no = prior_rounds + 1;
+                    let questions_json = serde_json::to_string(&req.questions)?;
+                    let clar = self.storage.create_clarification(&NewClarification {
+                        id: None,
+                        job_id: job.id.clone(),
+                        session_id: None,
+                        round_no,
+                        domain: req.domain.clone(),
+                        reason: req.reason.clone(),
+                        questions_json,
+                    })?;
+                    self.storage.insert_step(&Step {
+                        id: step_id,
+                        job_id: job.id.clone(),
+                        step_no,
+                        phase: "executing".to_string(),
+                        tool_name: Some(tc.name.clone()),
+                        args_json: Some(normalized_args.to_string()),
+                        result_ref: Some(format!("Awaiting user clarification (round {round_no})")),
+                        status: "awaiting_input".to_string(),
+                        latency_ms: latency,
+                        created_at: Utc::now(),
+                    })?;
+                    job.status = JobStatus::AwaitingInput;
+                    job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
+                    self.storage.update_job(&job)?;
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    persist_task_checkpoint(
+                        &self.storage,
+                        &job.id,
+                        step_no,
+                        &checkpoint_state,
+                        &active_tools,
+                        "awaiting_input",
+                    )?;
+                    if routing_cache_dirty
+                        && let Some(ref cache) = routing_cache
+                    {
+                        persist_routing_cache_best_effort(cache, &routing_cache_path);
+                    }
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "clarification_requested",
+                        json!({
+                            "step_no": step_no,
+                            "clarification_id": clar.id,
+                            "round_no": round_no,
+                            "domain": req.domain,
+                            "question_count": req.questions.len(),
+                        }),
+                    )?;
+                    return Ok(job);
+                }
+
+                let mut cad_pre_reset_note: Option<String> = None;
+                let mut dispatch_args = normalized_args.clone();
+                if tc.name.eq_ignore_ascii_case("cad__new_drawing") {
+                    if let Some(obj) = dispatch_args.as_object_mut() {
+                        obj.remove("confirm_discard");
+                    }
+                    if craft_tracker.needs_cad_pre_reset_checkpoint(&tc.name, &normalized_args) {
+                        let cp_path =
+                            craft_tracker.next_cad_pre_reset_path(Path::new(&job.workspace));
+                        if let Some(parent) = cp_path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let cp_path_str = cp_path.to_string_lossy().to_string();
+                        let allowed_reads = build_allowed_read_dirs_for_job(
+                            &self.allowed_read_dirs,
+                            job.input_path.as_deref(),
+                        );
+                        let cp_res = dispatch_tool_call_with_read_dirs(
+                            &self.storage,
+                            &self.mcp,
+                            &self.hybrid_executor,
+                            self.research_executor.as_deref(),
+                            &self.paths.scratch_dir,
+                            Some(Path::new(&job.workspace)),
+                            &allowed_reads,
+                            &job.id,
+                            self.config.max_file_chunk_bytes,
+                            "cad__save",
+                            &json!({ "path": cp_path_str }),
+                            false,
+                        )
+                        .await;
+                        let cp_ok = matches!(cp_res, Ok(ref r) if !r.is_error)
+                            && fs::metadata(&cp_path)
+                                .is_ok_and(|m| m.is_file() && m.len() > 0);
+                        if cp_ok {
+                            craft_tracker.record_cad_pre_reset_checkpoint();
+                            cad_pre_reset_note = Some(format!(
+                                "[Pre-Reset Guard] Auto-checkpointed unsaved CAD drawing to `{cp_path_str}` before resetting with `cad__new_drawing`."
+                            ));
+                            append_trace(
+                                &self.paths.traces_dir,
+                                &job.id,
+                                "cad_pre_reset_checkpoint",
+                                json!({
+                                    "step_no": step_no,
+                                    "path": cp_path_str,
+                                    "reset_count": craft_tracker.cad_reset_count(),
+                                }),
+                            )?;
+                        } else {
+                            let cp_err = match cp_res {
+                                Ok(r) if r.is_error => r.text,
+                                Ok(_) => "checkpoint file was empty or missing after save".to_string(),
+                                Err(e) => e.to_string(),
+                            };
+                            let guard_msg = format!(
+                                "GUARDRAIL: Refused `cad__new_drawing` because unsaved CAD entities exist and automatic pre-reset checkpoint to `{cp_path_str}` failed ({cp_err}). Call `cad__save` first to preserve your work, or retry `cad__new_drawing` with `{{\"confirm_discard\": true}}`."
+                            );
+                            append_trace(
+                                &self.paths.traces_dir,
+                                &job.id,
+                                "cad_pre_reset_blocked",
+                                json!({
+                                    "step_no": step_no,
+                                    "path": cp_path_str,
+                                    "error": cp_err,
+                                }),
+                            )?;
+                            self.storage.insert_step(&Step {
+                                id: Uuid::new_v4().to_string(),
+                                job_id: job.id.clone(),
+                                step_no,
+                                phase: "executing".to_string(),
+                                tool_name: Some(tc.name.clone()),
+                                args_json: Some(normalized_args.to_string()),
+                                result_ref: Some(guard_msg.clone()),
+                                status: "guardrail_blocked".to_string(),
+                                latency_ms: started.elapsed().as_millis() as i64,
+                                created_at: Utc::now(),
+                            })?;
+                            messages.push(Message::tool_result(
+                                &tc.name,
+                                tc.id.clone(),
+                                guard_msg,
+                            ));
+                            continue;
+                        }
+                    }
+                }
+
                 let (call_res, latency) = if let Some(prefetched) = prefetched_ro_results.remove(&tc_idx) {
                     prefetched
                 } else if tc.name == parallel_dag::ORCHESTRATOR_SPAWN_SUBAGENTS_TOOL {
                     let res = self
                         .execute_spawn_subagents_tool(
                             &job,
-                            &normalized_args,
+                            &dispatch_args,
                         )
                         .await;
                     (Ok(res), started.elapsed().as_millis() as i64)
@@ -3717,7 +3975,7 @@ impl Harness {
                         &job.id,
                         self.config.max_file_chunk_bytes,
                         &tc.name,
-                        &normalized_args,
+                        &dispatch_args,
                         is_read_only_call,
                     )
                     .await;
@@ -3726,6 +3984,12 @@ impl Harness {
 
                 match call_res {
                     Ok(mut res) => {
+                        if let Some(note) = cad_pre_reset_note.take() {
+                            if !res.text.is_empty() {
+                                res.text.push_str("\n\n");
+                            }
+                            res.text.push_str(&note);
+                        }
                         let batch_failure = promote_batch_failure_if_needed(&tc.name, &mut res);
                         if res.is_error {
                             friction_tracker.record_execution_failure(&tc.name, &res.text);
@@ -4226,6 +4490,55 @@ impl Harness {
                         &self.paths.traces_dir,
                         &job.id,
                         "progress_nudge",
+                        json!({
+                            "turn_steps": turn_steps,
+                            "max_steps": self.config.max_steps,
+                            "remaining_steps": remaining,
+                        }),
+                    )?;
+                }
+            }
+
+            if should_send_design_save_nudge_80pct(
+                design_save_nudge_sent,
+                !craft_tracker.has_dirty_handles() && turn_saved_output,
+                turn_steps,
+                self.config.max_steps,
+                craft_tracker.has_design_activity()
+                    || effective_mcp_servers
+                        .iter()
+                        .any(|s| matches!(s.to_ascii_lowercase().as_str(), "cad" | "solid" | "vector")),
+            ) {
+                let remaining = self.config.max_steps.saturating_sub(turn_steps);
+                let save_hint = if effective_mcp_servers.iter().any(|s| s.eq_ignore_ascii_case("solid"))
+                    && effective_mcp_servers.iter().any(|s| s.eq_ignore_ascii_case("cad"))
+                {
+                    "`cad__save` + `cad__render` (2D) and `solid__call_command` (`file.save`/`file.export`) + `solid__screenshot` (3D)"
+                } else if effective_mcp_servers.iter().any(|s| s.eq_ignore_ascii_case("solid")) {
+                    "`solid__call_command` (`file.save`/`file.export`) + `solid__screenshot`"
+                } else if effective_mcp_servers.iter().any(|s| s.eq_ignore_ascii_case("vector"))
+                    && !effective_mcp_servers.iter().any(|s| s.eq_ignore_ascii_case("cad"))
+                {
+                    "`vector__save_file` + `vector__export`"
+                } else {
+                    "`cad__save` + `cad__render`"
+                };
+                let nudge80 = format!(
+                    "[MANDATORY 80% SAVE/EXPORT NUDGE] You have used {turn_steps}/{} steps ({remaining} step(s) left) in a CAD/3D workflow with no saved output yet. Stop editing or resetting and IMMEDIATELY persist & preview your current deliverable using {save_hint}.",
+                    self.config.max_steps
+                );
+                if let Some(last_msg) = messages.last_mut()
+                    && matches!(last_msg.role, MessageRole::Tool | MessageRole::User)
+                {
+                    if !last_msg.content.is_empty() {
+                        last_msg.content.push_str("\n\n");
+                    }
+                    last_msg.content.push_str(&nudge80);
+                    design_save_nudge_sent = true;
+                    append_trace(
+                        &self.paths.traces_dir,
+                        &job.id,
+                        "design_save_80pct_nudge",
                         json!({
                             "turn_steps": turn_steps,
                             "max_steps": self.config.max_steps,
@@ -4781,6 +5094,9 @@ impl Harness {
                     Some("Cancelled by user".to_string()),
                 )?;
             }
+            let _ = self
+                .storage
+                .supersede_pending_clarifications(job_id);
             job.status = JobStatus::Cancelled;
             self.storage.update_job(&job)?;
             let _ = self
@@ -4789,6 +5105,81 @@ impl Harness {
             append_trace(&self.paths.traces_dir, &job.id, "job_cancelled", json!({}))?;
         }
         Ok(job)
+    }
+
+    /// Synchronously resolves a pending clarification on an `AwaitingInput` job, appends
+    /// `<clarification_resolved>` tool output to `messages_json`, and transitions the job back
+    /// to `Executing` so callers can resume execution.
+    pub fn resolve_pending_clarification(
+        &self,
+        job_id: &str,
+        answers_json: Option<&str>,
+        use_defaults: bool,
+        free_text: Option<&str>,
+    ) -> Result<(Job, ClarificationRecord)> {
+        let mut job = self.storage.get_job(job_id)?;
+        if job.status != JobStatus::AwaitingInput {
+            return Err(HarnessError::NotAwaitingInput(job_id.to_string()));
+        }
+        let pending = self
+            .storage
+            .get_pending_clarification(job_id)?
+            .ok_or_else(|| HarnessError::MissingPendingClarification(job_id.to_string()))?;
+        let questions = pending
+            .parse_questions()
+            .map_err(|e| HarnessError::Json(serde::ser::Error::custom(e)))?;
+        let provided: Option<Value> = match answers_json {
+            Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(raw)?),
+            _ => None,
+        };
+        let (answers, used_defaults) =
+            builtin::resolve_clarification_answers(&questions, provided.as_ref(), use_defaults, free_text);
+        let answers_str = serde_json::to_string(&answers)?;
+        let resolved = self
+            .storage
+            .resolve_clarification(&pending.id, &answers_str, used_defaults)?;
+
+        let mut messages: Vec<Message> = serde_json::from_str(&job.messages_json)?;
+        let tc_id = find_pending_tool_call_id(&messages, builtin::ASK_USER_CLARIFICATION_TOOL);
+        let xml = builtin::format_clarification_resolved_xml(
+            resolved.round_no,
+            used_defaults,
+            &answers,
+        );
+        messages.push(Message::tool_result(
+            builtin::ASK_USER_CLARIFICATION_TOOL,
+            tc_id,
+            xml,
+        ));
+        job.messages_json = serde_json::to_string(&messages)?;
+        job.status = JobStatus::Executing;
+        job.last_error = None;
+        self.storage.update_job(&job)?;
+        append_trace(
+            &self.paths.traces_dir,
+            &job.id,
+            "clarification_resolved",
+            json!({
+                "clarification_id": resolved.id,
+                "round_no": resolved.round_no,
+                "used_defaults": used_defaults,
+            }),
+        )?;
+        Ok((job, resolved))
+    }
+
+    /// Resolves a pending clarification and immediately resumes the job execution loop.
+    pub async fn submit_clarification(
+        &self,
+        job_id: &str,
+        answers_json: Option<&str>,
+        use_defaults: bool,
+        free_text: Option<&str>,
+        flow: Option<&FlowDefinition>,
+    ) -> Result<Job> {
+        let (_job, _resolved) =
+            self.resolve_pending_clarification(job_id, answers_json, use_defaults, free_text)?;
+        self.run_job(job_id, flow).await
     }
 
     pub async fn retry_job(&self, job_id: &str, flow: Option<&FlowDefinition>) -> Result<Job> {
@@ -4906,6 +5297,7 @@ fn is_protected_dynamic_builtin(name: &str) -> bool {
         "read_temp_slice"
             | "scratch__read_chunk"
             | "request_user_checkpoint"
+            | builtin::ASK_USER_CLARIFICATION_TOOL
             | "commit_execution_plan"
             | "image__render_svg"
             | "file__write_text"
@@ -4965,8 +5357,35 @@ fn inject_dynamic_builtins(
         ensure_tool_within_cap(selected, spec, dynamic_cap, prefix);
     };
 
-    // Priority 1: Critical control / offload tools (must never be starved even at tight cap=10)
+    // Priority 1: Critical control / offload tools + deterministic CAD/3D/QTO tools
+    // (inserted at `meta_tool_count` so tight `cap=14` / cross-domain `cap=20` runs never
+    // crowd out `doc__dxf_qto`, `doc__floorplan_to_dxf`, or `doc__floorplan_to_solid`).
     try_add(builtin::request_user_checkpoint_tool_spec(), Some(meta_tool_count));
+    try_add(builtin::ask_user_clarification_tool_spec(), Some(meta_tool_count));
+    let is_qto_context = is_cad_qto_task(query, job.input_path.as_deref());
+    let is_design_context = mcp_servers
+        .iter()
+        .chain(servers.iter())
+        .any(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "cad" | "solid" | "vector"));
+    if is_qto_context && (is_design_context || job.input_path.as_deref().is_some_and(|p| {
+        let lc = p.to_ascii_lowercase();
+        lc.ends_with(".dxf") || lc.ends_with(".dwg")
+    })) {
+        try_add(cad_qto::dxf_qto_tool_spec(), Some(meta_tool_count));
+    }
+    if is_design_context && !is_qto_context {
+        if mcp_servers
+            .iter()
+            .chain(servers.iter())
+            .any(|s| s.trim().eq_ignore_ascii_case("solid"))
+        {
+            try_add(builtin::doc_floorplan_to_solid_tool_spec(), Some(meta_tool_count));
+        }
+        try_add(builtin::doc_floorplan_to_dxf_tool_spec(), Some(meta_tool_count));
+    } else if is_design_context && is_qto_context {
+        // Still make drafting builders available only if spare slots remain after QTO tool.
+        try_add(builtin::doc_floorplan_to_dxf_tool_spec(), None);
+    }
     if !checkpoint_state.temp_files.is_empty() {
         try_add(builtin::read_temp_slice_tool_spec(), Some(meta_tool_count));
     }
@@ -4999,7 +5418,15 @@ fn inject_dynamic_builtins(
     // `doc__outline_to_pptx`) and paired QA tools (`doc__ooxml_validate`, `doc__xlsx_audit`,
     // `doc__pptx_inventory`, `doc__extract_text`) get high priority ahead of navigation/plan
     // builtins so they are never evicted at `dynamic_cap = 12`.
+    let has_pdf_signal = job
+        .input_path
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".pdf"))
+        || query.to_ascii_lowercase().contains("pdf");
     for spec in deliverable_gate::priority_doc_tools_for_intent(query, servers, mcp_servers) {
+        if !has_pdf_signal && spec.name.starts_with("doc__pdf_") {
+            continue;
+        }
         try_add(spec, None);
     }
 
@@ -5521,6 +5948,38 @@ pub(crate) async fn dispatch_tool_call_with_read_dirs(
                 images: Vec::new(),
             },
         })
+    } else if matches!(
+        tool_name,
+        "doc__floorplan_to_dxf" | "doc__floorplan_to_solid"
+    ) {
+        let ws_bg = workspace.map(Path::to_path_buf);
+        let tool_bg = tool_name.to_string();
+        let args_bg = normalized_args.clone();
+        let res = tokio::task::spawn_blocking(move || match tool_bg.as_str() {
+            "doc__floorplan_to_dxf" => {
+                floorplan_dxf::execute_floorplan_to_dxf_tool(ws_bg.as_deref(), &args_bg)
+            }
+            "doc__floorplan_to_solid" => {
+                floorplan_solid::execute_floorplan_to_solid_tool(ws_bg.as_deref(), &args_bg)
+            }
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("floorplan builder task failed: {e}")));
+        Ok(match res {
+            Ok(text) => McpCallResult {
+                text,
+                structured: None,
+                is_error: false,
+                images: Vec::new(),
+            },
+            Err(msg) => McpCallResult {
+                text: msg,
+                structured: None,
+                is_error: true,
+                images: Vec::new(),
+            },
+        })
     } else if tool_name.starts_with("doc__") {
         let ws_bg = workspace.map(Path::to_path_buf);
         let read_dirs_bg = allowed_read_dirs.to_vec();
@@ -5628,6 +6087,128 @@ pub(crate) async fn dispatch_tool_call_with_read_dirs(
 
 pub(crate) fn clamped_dynamic_tool_limit(config: &HarnessConfig) -> usize {
     config.dynamic_tool_limit.clamp(10, 15)
+}
+
+/// Domain-aware dynamic tool window cap:
+/// - Office / General: `10..=12`
+/// - CAD / 3D / Vector (single design domain): `14..=16`
+/// - Cross-domain (`cad` + `solid`, or design + 3+ servers): `16..=20`
+pub(crate) fn clamped_dynamic_tool_limit_for_servers(
+    config: &HarnessConfig,
+    servers: &[String],
+) -> usize {
+    let has_cad = servers.iter().any(|s| s.eq_ignore_ascii_case("cad"));
+    let has_solid = servers.iter().any(|s| s.eq_ignore_ascii_case("solid"));
+    let has_vector = servers.iter().any(|s| s.eq_ignore_ascii_case("vector"));
+    if (has_cad && has_solid) || ((has_cad || has_solid) && servers.len() >= 3) {
+        // Cross-domain `cad+solid` needs room for both deterministic floorplan builders
+        // plus core CAD & SolidCraft lifecycle tools without crowding out `doc__floorplan_to_solid`.
+        config.dynamic_tool_limit.max(20).clamp(20, 22)
+    } else if has_cad || has_solid || has_vector {
+        config.dynamic_tool_limit.max(14).clamp(14, 16)
+    } else {
+        config.dynamic_tool_limit.clamp(10, 12)
+    }
+}
+
+/// Returns `true` when the task reads/analyzes/takes off quantities from CAD drawings.
+pub(crate) fn is_cad_qto_task(query: &str, input_path: Option<&str>) -> bool {
+    if input_path.is_some_and(|p| {
+        let lc = p.trim().to_ascii_lowercase();
+        lc.ends_with(".dxf") || lc.ends_with(".dwg")
+    }) {
+        return true;
+    }
+    let lc = query.to_lowercase();
+    if lc.contains(".dxf") || lc.contains(".dwg") {
+        return true;
+    }
+    [
+        "đếm",
+        "dem cua",
+        "diện tích",
+        "dien tich",
+        "bóc tách",
+        "boc tach",
+        "khối lượng",
+        "khoi luong",
+        "tường",
+        "tuong",
+        "trần",
+        "tran",
+        "cửa đi",
+        "cửa sổ",
+        "qto",
+        "takeoff",
+        "boq",
+        "count doors",
+        "wall area",
+        "ceiling area",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+/// Essential CAD/3D/Vector lifecycle tools exempt from TTL eviction during active design runs.
+pub(crate) fn lifecycle_pinned_tools_for_servers(servers: &[String]) -> Vec<String> {
+    let mut pinned = Vec::new();
+    let has = |name: &str| servers.iter().any(|s| s.eq_ignore_ascii_case(name));
+    if has("cad") {
+        for t in [
+            "doc__floorplan_to_dxf",
+            "doc__floorplan_to_solid",
+            "doc__dxf_qto",
+            "cad__save",
+            "cad__render",
+            "cad__execute",
+            "cad__inspect_drawing",
+            "cad__open",
+            "cad__query_entities",
+            "cad__find_text",
+        ] {
+            pinned.push(t.to_string());
+        }
+    }
+    if has("solid") {
+        for t in [
+            "doc__floorplan_to_solid",
+            "solid__run_script",
+            "solid__screenshot",
+            "solid__call_command",
+            "solid__measure",
+            "solid__find_commands",
+        ] {
+            pinned.push(t.to_string());
+        }
+    }
+    if has("vector") {
+        for t in [
+            "vector__save_file",
+            "vector__export",
+            "vector__render_preview",
+            "vector__draw_shape",
+            "vector__inspect_document",
+        ] {
+            pinned.push(t.to_string());
+        }
+    }
+    pinned
+}
+
+/// Returns `true` when the mandatory 80% CAD/3D save/export nudge should fire.
+pub(crate) fn should_send_design_save_nudge_80pct(
+    already_sent: bool,
+    turn_saved_output: bool,
+    turn_steps: usize,
+    max_steps: usize,
+    is_design_run: bool,
+) -> bool {
+    !already_sent
+        && !turn_saved_output
+        && is_design_run
+        && max_steps >= 3
+        && turn_steps < max_steps
+        && turn_steps.saturating_mul(100) >= max_steps.saturating_mul(80)
 }
 
 pub(crate) struct ToolOutputCtx<'a> {
@@ -7442,6 +8023,9 @@ pub(crate) fn resolve_tool_schema(
     if tool_name == "request_user_checkpoint" {
         return Some(builtin::request_user_checkpoint_tool_spec().input_schema);
     }
+    if tool_name == builtin::ASK_USER_CLARIFICATION_TOOL {
+        return Some(builtin::ask_user_clarification_tool_spec().input_schema);
+    }
     if tool_name.starts_with("file__")
         && let Some(spec) = builtin::file_tool_specs(16_384)
             .into_iter()
@@ -7509,6 +8093,7 @@ pub(crate) fn is_builtin_tool(tool_name: &str) -> bool {
             | "read_temp_slice"
             | "commit_execution_plan"
             | "request_user_checkpoint"
+            | builtin::ASK_USER_CLARIFICATION_TOOL
             | parallel_dag::ORCHESTRATOR_SPAWN_SUBAGENTS_TOOL
     ) || tool_name.starts_with("file__")
         || tool_name.starts_with("image__")
@@ -9251,7 +9836,7 @@ mod tests {
 
         let reqs = llm.reqs.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        assert!(reqs[0].tools.len() <= 12);
+        assert!(reqs[0].tools.len() <= 16);
         assert_eq!(reqs[0].tools[0].name, "search_available_tools");
         assert_eq!(reqs[0].tools[1].name, "activate_app_domain");
         assert!(
@@ -10385,7 +10970,7 @@ mod tests {
 
         let reqs = llm.reqs.lock().unwrap();
         assert_eq!(reqs.len(), 2);
-        assert!(reqs[0].tools.len() <= 12);
+        assert!(reqs[0].tools.len() <= 16);
 
         let turn1_ctx = reqs[0]
             .messages
@@ -10617,5 +11202,286 @@ mod tests {
             20,
         );
         assert!(!ok_dec.should_trigger);
+    }
+
+    #[test]
+    fn domain_aware_tool_limit_lifecycle_pins_and_80pct_nudge() {
+        let mut cfg = AppConfig::default();
+        cfg.harness.dynamic_tool_limit = 12;
+
+        // Office/General stays 10..=12.
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(&cfg.harness, &["word".into(), "grid".into()]),
+            12
+        );
+        cfg.harness.dynamic_tool_limit = 40;
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(&cfg.harness, &["word".into()]),
+            12
+        );
+
+        // Single CAD / Solid / Vector expands to 14..=16 even when default config is 12.
+        cfg.harness.dynamic_tool_limit = 12;
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(&cfg.harness, &["cad".into()]),
+            14
+        );
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(&cfg.harness, &["solid".into()]),
+            14
+        );
+        cfg.harness.dynamic_tool_limit = 25;
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(&cfg.harness, &["cad".into()]),
+            16
+        );
+
+        // Cross-domain cad + solid (or cad + 2 more servers) expands to 20..=22.
+        cfg.harness.dynamic_tool_limit = 12;
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(&cfg.harness, &["cad".into(), "solid".into()]),
+            20
+        );
+        cfg.harness.dynamic_tool_limit = 25;
+        assert_eq!(
+            clamped_dynamic_tool_limit_for_servers(
+                &cfg.harness,
+                &["cad".into(), "vector".into(), "photo".into()]
+            ),
+            22
+        );
+
+        // Lifecycle pins place deterministic floorplan builders FIRST ahead of secondary CAD tools.
+        let cad_pins = lifecycle_pinned_tools_for_servers(&["cad".into()]);
+        assert_eq!(cad_pins[0], "doc__floorplan_to_dxf");
+        assert_eq!(cad_pins[1], "doc__floorplan_to_solid");
+        for expected in [
+            "doc__floorplan_to_dxf",
+            "doc__floorplan_to_solid",
+            "cad__save",
+            "cad__render",
+            "cad__execute",
+            "cad__inspect_drawing",
+            "cad__open",
+            "cad__query_entities",
+            "cad__find_text",
+            "doc__dxf_qto",
+        ] {
+            assert!(cad_pins.contains(&expected.to_string()), "missing pin {expected}");
+        }
+        let solid_pins = lifecycle_pinned_tools_for_servers(&["solid".into()]);
+        assert_eq!(solid_pins[0], "doc__floorplan_to_solid");
+        for expected in [
+            "doc__floorplan_to_solid",
+            "solid__run_script",
+            "solid__screenshot",
+            "solid__call_command",
+            "solid__measure",
+            "solid__find_commands",
+        ] {
+            assert!(solid_pins.contains(&expected.to_string()), "missing pin {expected}");
+        }
+        assert!(lifecycle_pinned_tools_for_servers(&["word".into()]).is_empty());
+
+        // Mandatory 80% design save/export nudge.
+        assert!(!should_send_design_save_nudge_80pct(false, false, 19, 25, true));
+        assert!(should_send_design_save_nudge_80pct(false, false, 20, 25, true));
+        assert!(!should_send_design_save_nudge_80pct(true, false, 21, 25, true));
+        assert!(!should_send_design_save_nudge_80pct(false, true, 21, 25, true));
+        assert!(!should_send_design_save_nudge_80pct(false, false, 21, 25, false));
+        assert!(!should_send_design_save_nudge_80pct(false, false, 25, 25, true));
+    }
+
+    #[tokio::test]
+    async fn clarification_validation_delegation_cap_and_awaiting_input_pause() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+        use agent_types::ToolCall;
+
+        // 1. Validation rejects required question missing default when can_proceed_with_defaults=true.
+        let bad_args = json!({
+            "domain": "cad.draft",
+            "reason": "Missing floor height",
+            "can_proceed_with_defaults": true,
+            "questions": [{
+                "id": "floor_height",
+                "prompt": "Chiều cao tầng (mm)?",
+                "input_type": "number",
+                "required": true
+            }]
+        });
+        assert!(builtin::parse_ask_user_clarification(&bad_args).is_err());
+
+        // 2. Delegation phrase detection (VI + EN).
+        assert!(builtin::is_delegate_to_agent_defaults("bạn tự chọn hợp lý giúp mình"));
+        assert!(builtin::is_delegate_to_agent_defaults("tùy bạn"));
+        assert!(builtin::is_delegate_to_agent_defaults("use defaults"));
+        assert!(!builtin::is_delegate_to_agent_defaults("cao 3.6m, mái thái"));
+
+        // 3. Pause into AwaitingInput without rollback, resolve with defaults, and enforce round-2 cap.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let sentinel = ws.join("keep_me.txt");
+        std::fs::write(&sentinel, b"do not rollback").unwrap();
+
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let kb = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(
+            BTreeMap::new(),
+            Duration::from_secs(5),
+            10,
+        ));
+        let clarify_call = |id: &str, qid: &str, prompt: &str| ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: Some(id.to_string()),
+                name: builtin::ASK_USER_CLARIFICATION_TOOL.to_string(),
+                arguments: json!({
+                    "domain": "cad.draft",
+                    "reason": "Need clarification",
+                    "can_proceed_with_defaults": true,
+                    "questions": [{
+                        "id": qid,
+                        "prompt": prompt,
+                        "input_type": "number",
+                        "required": true,
+                        "default": 3300
+                    }]
+                }),
+            }],
+            usage: TokenUsage::default(),
+        };
+        let llm = Arc::new(ScriptedProvider::new(vec![
+            clarify_call("cl_1", "floor_h", "Chiều cao tầng?"),
+            clarify_call("cl_2", "setback_front", "Lùi trước?"),
+            clarify_call("cl_3", "roof_type", "Kiểu mái?"),
+            ChatResponse {
+                content: "Proceeded with stated defaults.".into(),
+                tool_calls: vec![],
+                usage: TokenUsage::default(),
+            },
+        ]));
+        let cfg = AppConfig::default();
+        let harness = Harness::new(storage.clone(), kb, mcp, llm, paths, &cfg);
+        let job = harness
+            .create_job(CreateJobRequest {
+                title: "Clarify test".into(),
+                source: "test".into(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: vec![],
+                user_prompt: "Vẽ nhà giúp tôi".into(),
+            })
+            .unwrap();
+
+        let paused = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(paused.status, JobStatus::AwaitingInput);
+        assert!(sentinel.is_file(), "AwaitingInput must NOT roll back workspace files");
+        assert!(storage.get_pending_clarification(&job.id).unwrap().is_some());
+
+        // Resolve round 1 via free-text delegation phrase -> resumes into round 2
+        let paused2 = harness
+            .submit_clarification(&job.id, None, false, Some("bạn tự chọn hợp lý"), None)
+            .await
+            .unwrap();
+        assert_eq!(paused2.status, JobStatus::AwaitingInput);
+        assert_eq!(storage.count_clarification_rounds(&job.id).unwrap(), 2);
+
+        // Resolve round 2 -> round 3 hits anti-nag cap (`cap_reached`) and finishes cleanly!
+        let done = harness
+            .submit_clarification(&job.id, None, true, None, None)
+            .await
+            .unwrap();
+        assert_eq!(done.status, JobStatus::Completed);
+        assert_eq!(storage.count_clarification_rounds(&job.id).unwrap(), 2);
+        let msgs: Vec<Message> = serde_json::from_str(&done.messages_json).unwrap();
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == MessageRole::Tool && m.content.contains("cap_reached")),
+            "expected cap_reached tool result on round 3"
+        );
+    }
+
+    #[test]
+    fn pillar2_qto_prioritizes_dxf_qto_and_skips_pdf_extract_in_cad_cap14() {
+        let qto_prompt = "đọc bản vẽ này, đếm số lượng cửa đi và cửa sổ, tính diện tích bề mặt tường trừ lỗ mở (cao 3.3m) và diện tích trần từng phòng theo tầng 1 và tầng 2";
+        assert!(is_cad_qto_task(qto_prompt, Some("house.dxf")));
+        assert!(is_cad_qto_task("analyze this", Some("plan.dwg")));
+        assert!(!is_cad_qto_task("vẽ 1 ngôi nhà 2 tầng 8x24m", None));
+
+        // Simulate Turn 1 of Pillar #2 with `servers=["cad"]`, `cap=14` and 10 preloaded MCP+meta tools.
+        let mut selected: Vec<ToolSpec> = vec![
+            ToolSpec { name: "search_available_tools".into(), description: "".into(), input_schema: json!({}) },
+            ToolSpec { name: "activate_app_domain".into(), description: "".into(), input_schema: json!({}) },
+            ToolSpec { name: "list_active_tools".into(), description: "".into(), input_schema: json!({}) },
+        ];
+        for cad_t in [
+            "cad__execute",
+            "cad__save",
+            "cad__render",
+            "cad__inspect_drawing",
+            "cad__open",
+            "cad__query_entities",
+            "cad__find_text",
+        ] {
+            selected.push(ToolSpec {
+                name: cad_t.into(),
+                description: "".into(),
+                input_schema: json!({}),
+            });
+        }
+        let job = Job {
+            id: "j-qto".into(),
+            title: "QTO".into(),
+            source: "test".into(),
+            flow_id: None,
+            workspace: ".".into(),
+            input_path: Some("house.dxf".into()),
+            tainted: false,
+            status: JobStatus::Executing,
+            messages_json: "[]".into(),
+            step_count: 0,
+            verify_attempts: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            active_servers_json: "[]".into(),
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let policy = PolicyEngine::new(BTreeMap::new(), BTreeMap::new());
+        let servers = vec!["cad".to_string()];
+        inject_dynamic_builtins(
+            &mut selected,
+            &policy,
+            &servers,
+            &servers,
+            &BTreeSet::new(),
+            false,
+            false,
+            false,
+            qto_prompt,
+            &job,
+            &CheckpointState::default(),
+            16_384,
+            14,
+            10,
+            3,
+        );
+        let names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            names.contains(&"doc__dxf_qto"),
+            "doc__dxf_qto must be guaranteed inside cap=14: {names:?}"
+        );
+        assert!(
+            !names.contains(&"doc__pdf_extract"),
+            "doc__pdf_extract must not consume a CAD QTO slot: {names:?}"
+        );
+        assert!(names.len() <= 14, "must respect cap=14: {}", names.len());
     }
 }
