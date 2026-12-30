@@ -43,7 +43,83 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "drafting",
             "blueprint",
             "floor plan",
+            "floorplan",
+            "room layout",
+            "stair",
             "quantity takeoff",
+            "takeoff",
+            "boq",
+            "ngôi nhà",
+            "ngoi nha",
+            "nhà phố",
+            "nha pho",
+            "nhà ống",
+            "nha ong",
+            "biệt thự",
+            "biet thu",
+            "nhà cấp 4",
+            "nha cap 4",
+            "phòng khách",
+            "phong khach",
+            "phòng bếp",
+            "phong bep",
+            "phòng ngủ",
+            "phong ngu",
+            "phòng tắm",
+            "phong tam",
+            "nhà vệ sinh",
+            "nha ve sinh",
+            "wc",
+            "cầu thang",
+            "cau thang",
+            "hành lang",
+            "hanh lang",
+            "ban công",
+            "ban cong",
+            "sân thượng",
+            "san thuong",
+            "mảnh đất",
+            "manh dat",
+            "khu đất",
+            "khu dat",
+            "lô đất",
+            "lo dat",
+            "mặt tiền",
+            "mat tien",
+            "chiều rộng",
+            "chieu rong",
+            "chiều dài",
+            "chieu dai",
+            "quy hoạch",
+            "quy hoach",
+            "thiết kế nhà",
+            "thiet ke nha",
+            "vẽ nhà",
+            "ve nha",
+            "cửa đi",
+            "cua di",
+            "cửa sổ",
+            "cua so",
+            "đếm cửa",
+            "dem cua",
+            "diện tích tường",
+            "dien tich tuong",
+            "diện tích trần",
+            "dien tich tran",
+            "diện tích sàn",
+            "dien tich san",
+            "tầng 1",
+            "tang 1",
+            "tầng 2",
+            "tang 2",
+            "tầng 3",
+            "tang 3",
+            "tầng trệt",
+            "tang tret",
+            "lầu 1",
+            "lau 1",
+            "lầu 2",
+            "lau 2",
         ],
     ),
     (
@@ -55,7 +131,14 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "step",
             "stp",
             "stl",
+            "3mf",
+            "obj",
+            "glb",
+            "gltf",
+            "usdz",
+            "3dm",
             "iges",
+            "extrude",
             "lắp ráp",
             "lap rap",
             "assembly",
@@ -67,6 +150,19 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "co khi",
             "mô hình 3d",
             "mo hinh 3d",
+            "dựng 3d",
+            "dung 3d",
+            "phối cảnh",
+            "phoi canh",
+            "phối cảnh 3d",
+            "phoi canh 3d",
+            "nhà 3d",
+            "nha 3d",
+            "tường 3d",
+            "tuong 3d",
+            "khối 3d",
+            "khoi 3d",
+            "render 3d",
             "mass properties",
             "interference",
             "section view",
@@ -128,6 +224,16 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "outline text",
             "infographic",
             "poster",
+            "bản vẽ svg",
+            "ban ve svg",
+            "sơ đồ svg",
+            "so do svg",
+            "mặt bằng svg",
+            "mat bang svg",
+            "vẽ vector",
+            "ve vector",
+            "illustration",
+            "diagram",
         ],
     ),
     (
@@ -514,6 +620,275 @@ fn contains_keyword(haystack: &str, kw: &str) -> bool {
     }
 }
 
+/// Detects `<num>x<num>[m|mm|cm]` (supporting ASCII `x`/`X` and Unicode `×`).
+fn has_dimension_pair(lower: &str) -> bool {
+    let chars: Vec<char> = lower.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    while i < len {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start_num1 = i;
+        while i < len && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i + 1 < len && (chars[i] == '.' || chars[i] == ',') && chars[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < len && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let left_ok = start_num1 == 0 || !chars[start_num1 - 1].is_alphanumeric();
+        if !left_ok {
+            continue;
+        }
+        let mut sep = i;
+        while sep < len && chars[sep].is_whitespace() {
+            sep += 1;
+        }
+        if sep >= len || !matches!(chars[sep], 'x' | '×') {
+            continue;
+        }
+        let mut num2 = sep + 1;
+        while num2 < len && chars[num2].is_whitespace() {
+            num2 += 1;
+        }
+        let start_num2 = num2;
+        while num2 < len && chars[num2].is_ascii_digit() {
+            num2 += 1;
+        }
+        if num2 == start_num2 {
+            i = sep + 1;
+            continue;
+        }
+        if num2 + 1 < len
+            && (chars[num2] == '.' || chars[num2] == ',')
+            && chars[num2 + 1].is_ascii_digit()
+        {
+            num2 += 1;
+            while num2 < len && chars[num2].is_ascii_digit() {
+                num2 += 1;
+            }
+        }
+        // Optional unit suffix (m, mm, cm) must end at a non-alphanumeric boundary.
+        let mut end = num2;
+        while end < len && chars[end].is_whitespace() {
+            end += 1;
+        }
+        let unit_end = if end + 1 < len
+            && ((chars[end] == 'm' && chars[end + 1] == 'm')
+                || (chars[end] == 'c' && chars[end + 1] == 'm'))
+        {
+            end + 2
+        } else if end < len && chars[end] == 'm' {
+            end + 1
+        } else {
+            num2
+        };
+        let right_ok = unit_end >= len || !chars[unit_end].is_alphanumeric();
+        if right_ok {
+            return true;
+        }
+        i = num2;
+    }
+    false
+}
+
+fn has_floor_count_phrase(folded: &str) -> bool {
+    let tokens: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for win in tokens.windows(2) {
+        let is_num_0 = win[0].bytes().all(|b| b.is_ascii_digit());
+        let is_num_1 = win[1].bytes().all(|b| b.is_ascii_digit());
+        if (is_num_0 && matches!(win[1], "tang" | "lau"))
+            || (matches!(win[0], "tang" | "lau") && is_num_1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_arch_noun(folded: &str) -> bool {
+    const ARCH_NOUNS: &[&str] = &[
+        "nha",
+        "ngoi nha",
+        "nha pho",
+        "nha ong",
+        "biet thu",
+        "dat",
+        "manh dat",
+        "khu dat",
+        "lo dat",
+        "phong",
+        "phong khach",
+        "phong bep",
+        "phong ngu",
+        "phong tam",
+        "cau thang",
+        "mat bang",
+        "ban ve",
+        "kien truc",
+        "floorplan",
+        "floor plan",
+        "blueprint",
+        "house",
+        "villa",
+        "apartment",
+        "room",
+    ];
+    ARCH_NOUNS
+        .iter()
+        .any(|n| contains_whole_word(folded, n))
+}
+
+fn has_arch_floorplan_signal(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    if !has_arch_noun(&folded) {
+        return false;
+    }
+    if has_dimension_pair(lower) {
+        return true;
+    }
+    let has_verb = [
+        "ve", "thiet ke", "chia", "dung", "lap", "tao", "draw", "design", "draft", "layout",
+        "plan",
+    ]
+    .iter()
+    .any(|v| contains_whole_word(&folded, v));
+    has_verb
+        && (has_floor_count_phrase(&folded)
+            || contains_whole_word(&folded, "ngoi nha")
+            || contains_whole_word(&folded, "nha pho")
+            || contains_whole_word(&folded, "nha ong")
+            || contains_whole_word(&folded, "biet thu")
+            || contains_whole_word(&folded, "cau thang")
+            || contains_whole_word(&folded, "mat bang")
+            || contains_whole_word(&folded, "floor plan")
+            || contains_whole_word(&folded, "floorplan"))
+}
+
+fn has_cad_qto_signal(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    const QTO_SIGNALS: &[&str] = &[
+        "boc tach",
+        "khoi luong",
+        "qto",
+        "takeoff",
+        "quantity takeoff",
+        "boq",
+        "dem cua",
+        "dien tich tuong",
+        "dien tich tran",
+        "dien tich san",
+        "thong ke cua",
+        "count door",
+        "count window",
+        "wall area",
+        "ceiling area",
+    ];
+    QTO_SIGNALS
+        .iter()
+        .any(|s| contains_whole_word(&folded, s))
+}
+
+fn has_unmapped_creation_verb(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    const CREATION_VERBS: &[&str] = &[
+        "ve",
+        "dung",
+        "thiet ke",
+        "draw",
+        "sketch",
+        "design",
+        "model",
+        "render",
+    ];
+    CREATION_VERBS
+        .iter()
+        .any(|v| contains_whole_word(&folded, v))
+}
+
+/// Refined CAD/3D intent scope for domain-aware step budgets and tool caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadIntentScope {
+    None,
+    Draft,
+    Qto,
+    Model3d,
+    CrossDomain2d3d,
+}
+
+pub fn classify_cad_intent_scope(
+    prompt: &str,
+    input_path: Option<&Path>,
+    servers: &[String],
+) -> CadIntentScope {
+    let lower = prompt.to_lowercase();
+    let has_cad_srv = servers.iter().any(|s| s == "cad");
+    let has_solid_srv = servers.iter().any(|s| s == "solid");
+    let input_is_cad_or_pdf = input_path.is_some_and(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "dxf" | "dwg" | "dwt" | "pdf"
+                )
+            })
+    });
+
+    if has_cad_srv && has_solid_srv {
+        return CadIntentScope::CrossDomain2d3d;
+    }
+    if has_solid_srv {
+        return CadIntentScope::Model3d;
+    }
+    if (has_cad_srv || input_is_cad_or_pdf) && has_cad_qto_signal(&lower) {
+        return CadIntentScope::Qto;
+    }
+    if has_cad_srv || has_arch_floorplan_signal(&lower) {
+        return CadIntentScope::Draft;
+    }
+    CadIntentScope::None
+}
+
+/// Computes domain-aware effective `max_steps` keeping `base_max_steps` as the floor.
+pub fn effective_max_steps_for_intent(
+    base_max_steps: usize,
+    prompt: &str,
+    input_path: Option<&Path>,
+    servers: &[String],
+) -> usize {
+    let min_steps = match classify_cad_intent_scope(prompt, input_path, servers) {
+        CadIntentScope::Draft => 45,
+        CadIntentScope::Qto => 35,
+        CadIntentScope::Model3d => 50,
+        CadIntentScope::CrossDomain2d3d => 60,
+        CadIntentScope::None => return base_max_steps,
+    };
+    base_max_steps.max(min_steps)
+}
+
+/// Computes domain-aware dynamic tool cap (`16` for CAD/QTO/3D, `20` for cross-domain 2D+3D).
+pub fn effective_tool_cap_for_intent(
+    base_cap: usize,
+    prompt: &str,
+    input_path: Option<&Path>,
+    servers: &[String],
+) -> usize {
+    let min_cap = match classify_cad_intent_scope(prompt, input_path, servers) {
+        CadIntentScope::Draft | CadIntentScope::Qto | CadIntentScope::Model3d => 16,
+        CadIntentScope::CrossDomain2d3d => 20,
+        CadIntentScope::None => return base_cap,
+    };
+    base_cap.max(min_cap)
+}
+
 fn is_knowledge_qa_query(lower: &str) -> bool {
     const QA_HINTS: &[&str] = &[
         "tra cứu",
@@ -839,6 +1214,13 @@ pub fn route_chat_servers_with_input(
         selected.push("word".to_string());
     }
 
+    if has_arch_floorplan_signal(&lower)
+        && configured.get("cad").is_some_and(|s| s.enabled)
+        && seen.insert("cad".to_string())
+    {
+        selected.push("cad".to_string());
+    }
+
     if is_web_research_query(&lower) && seen.insert("research".to_string()) {
         selected.push("research".to_string());
     }
@@ -851,7 +1233,8 @@ pub fn route_chat_servers_with_input(
         }
     }
 
-    if selected.is_empty() && !is_knowledge_qa_query(&lower) {
+    let skip_default_office = is_knowledge_qa_query(&lower) || has_unmapped_creation_verb(&lower);
+    if selected.is_empty() && !skip_default_office {
         let packs = role_packs();
         for role in roles {
             if let Some(pack) = packs.iter().find(|p| p.role == *role) {
@@ -864,7 +1247,7 @@ pub fn route_chat_servers_with_input(
         }
     }
 
-    if selected.is_empty() && !is_knowledge_qa_query(&lower) {
+    if selected.is_empty() && !skip_default_office {
         for app in ["pdf", "grid", "word", "mail"] {
             if configured.get(app).is_some_and(|s| s.enabled) && seen.insert(app.to_string()) {
                 selected.push(app.to_string());
@@ -1193,6 +1576,9 @@ const ACTION_VERBS_FOR_APP: &[&str] = &[
 ];
 
 fn has_explicit_file_or_app_output_intent(lower: &str) -> bool {
+    if has_arch_floorplan_signal(lower) {
+        return true;
+    }
     let folded = fold_vietnamese_ascii(lower);
     FILE_OUTPUT_INTENT_KEYWORDS.iter().any(|kw| {
         // Keep diacritic-sensitive keywords ("doc" vs "đọc", "ảnh" vs "anh") on raw lowercase.
@@ -1584,6 +1970,16 @@ fn clause_matches_server(lower: &str, server: &str) -> bool {
                 "stabilize",
             ];
             EFFECT_STRONG.iter().any(|kw| contains_keyword(&folded, kw))
+        }
+        "cad" => {
+            if has_arch_floorplan_signal(lower) {
+                return true;
+            }
+            if let Some((_, keywords)) = KEYWORD_RULES.iter().find(|(srv, _)| *srv == "cad") {
+                keywords.iter().any(|kw| contains_keyword(lower, kw))
+            } else {
+                false
+            }
         }
         _ => {
             if let Some((_, keywords)) = KEYWORD_RULES.iter().find(|(srv, _)| *srv == server) {
@@ -2660,6 +3056,89 @@ mod tests {
             !photo_fx.required_servers.contains(&"effect".to_string()),
             "photo effect must NOT activate EffectCraft: {:?}",
             photo_fx.required_servers
+        );
+    }
+
+    #[test]
+    fn architectural_vi_house_prompt_routes_to_cad_and_budgets() {
+        let cfg = configured_all();
+        let prompt = "vẽ 1 ngôi nhà 2 tầng trên mảnh đất 8x24m, sau đó chia các phòng khách, phòng bếp, 2 phòng ngủ ở tầng 2, có cầu thang lên tầng";
+        let servers = route_chat_servers(prompt, &[Role::Office], &cfg);
+        assert!(
+            servers.contains(&"cad".to_string()),
+            "expected `cad` for Vietnamese house prompt, got {servers:?}"
+        );
+        assert!(
+            !servers.contains(&"effect".to_string()) && !servers.contains(&"fig".to_string()),
+            "unexpected misroute servers: {servers:?}"
+        );
+
+        let plan = decompose_user_request(prompt, None, &cfg);
+        assert_ne!(plan.mode, RequestMode::DirectText);
+        assert!(plan.required_servers.contains(&"cad".to_string()));
+        assert_eq!(
+            classify_cad_intent_scope(prompt, None, &plan.required_servers),
+            CadIntentScope::Draft
+        );
+        assert_eq!(
+            effective_max_steps_for_intent(25, prompt, None, &plan.required_servers),
+            45
+        );
+        assert_eq!(
+            effective_tool_cap_for_intent(12, prompt, None, &plan.required_servers),
+            16
+        );
+    }
+
+    #[test]
+    fn cad_qto_3d_cross_domain_and_unmapped_creation_verb_guards() {
+        let cfg = configured_all();
+
+        let qto_prompt = "đếm cửa và tính diện tích tường trần từ file mat_bang.dxf";
+        let qto_plan = decompose_user_request(qto_prompt, Some(Path::new("mat_bang.dxf")), &cfg);
+        assert!(qto_plan.required_servers.contains(&"cad".to_string()));
+        assert_eq!(
+            classify_cad_intent_scope(
+                qto_prompt,
+                Some(Path::new("mat_bang.dxf")),
+                &qto_plan.required_servers
+            ),
+            CadIntentScope::Qto
+        );
+        assert_eq!(
+            effective_max_steps_for_intent(
+                25,
+                qto_prompt,
+                Some(Path::new("mat_bang.dxf")),
+                &qto_plan.required_servers
+            ),
+            35
+        );
+
+        let p3d = "dựng mô hình 3D ngôi nhà 2 tầng 8x24m xuất STL";
+        let plan3d = decompose_user_request(p3d, None, &cfg);
+        assert!(plan3d.required_servers.contains(&"solid".to_string()));
+        assert!(plan3d.required_servers.contains(&"cad".to_string()));
+        assert_eq!(
+            classify_cad_intent_scope(p3d, None, &plan3d.required_servers),
+            CadIntentScope::CrossDomain2d3d
+        );
+        assert_eq!(
+            effective_max_steps_for_intent(25, p3d, None, &plan3d.required_servers),
+            60
+        );
+        assert_eq!(
+            effective_tool_cap_for_intent(12, p3d, None, &plan3d.required_servers),
+            20
+        );
+
+        // Vague creation verb without domain keywords must NOT silently load the office pack.
+        let vague = route_chat_servers("thiết kế giúp tôi thứ gì đó đẹp", &[Role::Office], &cfg);
+        assert!(
+            !vague.contains(&"word".to_string())
+                && !vague.contains(&"grid".to_string())
+                && !vague.contains(&"mail".to_string()),
+            "vague creation prompt must not silently fall back to office pack: {vague:?}"
         );
     }
 }

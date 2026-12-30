@@ -36,14 +36,16 @@ use agent_mcp::{
 };
 use agent_mcp::auth::SecretResolver;
 use agent_storage::{
-    ModelAttribution, RoutingProposal, RoutingProposalStatus, Storage, normalize_absolute_path,
-    secrets,
+    ModelAttribution, NewDesignProject, NewDesignRevision, RoutingProposal,
+    RoutingProposalStatus, Storage, normalize_absolute_path, secrets,
 };
 use agent_types::{
-    AgentRule, AgentTokenUsage, AppConfig, Approval, DataPaths, FlowDefinition, FlowGraph, Job,
-    JobStatus, McpAuthKind, McpServerConfig, McpTransportKind, Message, MessageRole, OAuthConfig,
-    PermissionTier, RerunSwarmInput, Role, SaveSkillInput, SkillDocument, SkillImprovementProposal,
-    SnapshotRecord, StartSwarmInput, Step, SwarmDetailDto, SwarmMessageKind, SwarmRun, TaskRecord,
+    AgentRule, AgentTokenUsage, AppConfig, Approval, ClarificationQuestion, ClarificationRecord,
+    DataPaths, DesignArtifactRef, DesignProjectPhase, DesignProjectRecord, DesignRevisionDiff,
+    DesignRevisionRecord, FlowDefinition, FlowGraph, Job, JobStatus, McpAuthKind, McpServerConfig,
+    McpTransportKind, Message, MessageRole, OAuthConfig, PermissionTier, RerunSwarmInput, Role,
+    SaveSkillInput, SkillDocument, SkillImprovementProposal, SnapshotRecord, StartSwarmInput,
+    Step, SwarmDetailDto, SwarmMessageKind, SwarmRun, TaskRecord,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -80,8 +82,9 @@ use crate::config::{
 use crate::flows::get_flow;
 use crate::hierarchical_router::HierarchicalRouter;
 use crate::intent::{
-    BUILTIN_WORKSPACE_SERVER, RequestMode, RequestPlan, contains_whole_word,
-    decompose_user_request, route_chat_servers_with_input,
+    BUILTIN_WORKSPACE_SERVER, DecomposedStep, RequestMode, RequestPlan, contains_whole_word,
+    decompose_user_request, effective_max_steps_for_intent, effective_tool_cap_for_intent,
+    route_chat_servers_with_input,
 };
 use crate::introspection::IntrospectionEngine;
 use crate::knowledge_service::{
@@ -407,6 +410,10 @@ pub struct RuntimeOpenOptions {
     /// Whether to eagerly open `eaa_knowledge.db` on disk (when `false`, uses a lightweight
     /// in-memory `KnowledgeStore` to avoid SQLite I/O & legacy migration for admin CLI commands).
     pub open_knowledge: bool,
+    /// Whether to mark orphaned active jobs/swarms as `failed` on startup.
+    /// Set to `false` for CLI/short-lived invocations so concurrent reads/runs never clobber
+    /// an active job owned by another process.
+    pub recover_orphaned_active_jobs: bool,
 }
 
 impl Default for RuntimeOpenOptions {
@@ -415,6 +422,7 @@ impl Default for RuntimeOpenOptions {
             background_warmup: true,
             load_tool_indices: true,
             open_knowledge: true,
+            recover_orphaned_active_jobs: true,
         }
     }
 }
@@ -426,6 +434,7 @@ impl RuntimeOpenOptions {
             background_warmup: false,
             load_tool_indices: false,
             open_knowledge: false,
+            recover_orphaned_active_jobs: false,
         }
     }
 }
@@ -487,18 +496,20 @@ impl AgentRuntime {
             tracing::warn!(error = %err, "failed to register research.web app in eaa_system.db");
         }
         let fast_tool_resolver = Arc::new(FastToolResolver::from_storage(&storage)?);
-        if let Ok(recovered) = storage.recover_orphaned_jobs()
-            && recovered > 0
-        {
-            tracing::warn!(recovered, "recovered orphaned active jobs on startup");
-        }
-        if let Ok(recovered_swarms) = storage.recover_orphaned_swarms()
-            && recovered_swarms > 0
-        {
-            tracing::warn!(
-                recovered = recovered_swarms,
-                "recovered orphaned active swarms on startup"
-            );
+        if opts.recover_orphaned_active_jobs {
+            if let Ok(recovered) = storage.recover_orphaned_jobs()
+                && recovered > 0
+            {
+                tracing::warn!(recovered, "recovered orphaned active jobs on startup");
+            }
+            if let Ok(recovered_swarms) = storage.recover_orphaned_swarms()
+                && recovered_swarms > 0
+            {
+                tracing::warn!(
+                    recovered = recovered_swarms,
+                    "recovered orphaned active swarms on startup"
+                );
+            }
         }
         let secret_resolver = Arc::new(KeychainSecretResolver::default());
         let cache_path = paths.root.join("cache").join("mcp_capabilities.json");
@@ -2216,6 +2227,42 @@ impl AgentRuntime {
             "chi tiet",
             "nguồn",
             "nguon",
+            // Architectural / spatial incremental edit verbs (Pillar #5)
+            "mở rộng",
+            "mo rong",
+            "thu hẹp",
+            "thu hep",
+            "di chuyển",
+            "di chuyen",
+            "dịch",
+            "dich",
+            "lùi",
+            "lui",
+            "kéo dài",
+            "keo dai",
+            "xoay",
+            "tăng",
+            "tang kich thuoc",
+            "tang dien tich",
+            "tang chieu",
+            "giảm",
+            "giam",
+            "chia lại",
+            "chia lai",
+            "tách phòng",
+            "tach phong",
+            "gộp phòng",
+            "gop phong",
+            "lật",
+            "lat",
+            "đảo",
+            "dao",
+            "đổi vị trí",
+            "doi vi tri",
+            "bên trái",
+            "ben trai",
+            "bên phải",
+            "ben phai",
             "continue",
             "update",
             "edit",
@@ -2227,6 +2274,18 @@ impl AgentRuntime {
             "rewrite",
             "format",
             "more",
+            "move",
+            "shift",
+            "rotate",
+            "resize",
+            "expand",
+            "shrink",
+            "widen",
+            "narrow",
+            "mirror",
+            "flip",
+            "split room",
+            "merge room",
         ];
         CONTINUATION_SIGNALS
             .iter()
@@ -3210,6 +3269,461 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// Detects Vietnamese/English phrases delegating clarification choices to safe defaults.
+    pub fn is_delegate_to_agent_defaults(text: &str) -> bool {
+        let lower = text.trim().to_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        let folded = fold_vietnamese_ascii(&lower);
+        const DEFAULT_PHRASES: &[&str] = &[
+            "ban tu chon",
+            "tu chon hop ly",
+            "tu chon di",
+            "tu chon giup",
+            "tuy ban",
+            "mac dinh",
+            "dung mac dinh",
+            "ok luon",
+            "cung duoc",
+            "sao cung duoc",
+            "use defaults",
+            "use default",
+            "smart defaults",
+            "auto default",
+            "pick for me",
+            "you decide",
+            "up to you",
+        ];
+        DEFAULT_PHRASES
+            .iter()
+            .any(|p| folded.contains(p))
+            || matches!(folded.as_str(), "auto" | "default" | "defaults" | "ok")
+    }
+
+    /// Returns the most recent pending clarification prompt for `job_id`, if any.
+    pub fn get_pending_clarification(&self, job_id: &str) -> Result<Option<ClarificationRecord>> {
+        Ok(self.storage.get_pending_clarification(job_id)?)
+    }
+
+    /// Resolves a pending clarification for `job_id` (optionally filling safe defaults),
+    /// injects `<clarification_resolved>` into job history, and marks the job `Queued` for resume.
+    pub fn submit_clarification(
+        &self,
+        job_id: &str,
+        answers: Option<Value>,
+        use_defaults: bool,
+        free_text: Option<&str>,
+    ) -> Result<Job> {
+        let mut job = self.storage.get_job(job_id)?;
+        let pending = self
+            .storage
+            .get_pending_clarification(job_id)?
+            .ok_or_else(|| anyhow::anyhow!("Không có câu hỏi làm rõ nào đang chờ cho job `{job_id}`"))?;
+
+        let delegate = use_defaults
+            || free_text.is_some_and(Self::is_delegate_to_agent_defaults);
+        let questions: Vec<ClarificationQuestion> = pending.parse_questions().unwrap_or_default();
+        let mut answer_map = serde_json::Map::new();
+        if let Some(Value::Object(obj)) = answers {
+            for (k, v) in obj {
+                answer_map.insert(k, v);
+            }
+        }
+        if delegate {
+            for q in &questions {
+                if !answer_map.contains_key(&q.id)
+                    && let Some(ref def) = q.default
+                {
+                    answer_map.insert(q.id.clone(), def.clone());
+                }
+            }
+        }
+        if let Some(ft) = free_text.map(str::trim).filter(|s| !s.is_empty()) {
+            answer_map.insert("_free_text".to_string(), Value::String(ft.to_string()));
+        }
+        let resolved_json = serde_json::to_string(&Value::Object(answer_map.clone()))?;
+        self.storage
+            .resolve_clarification(&pending.id, &resolved_json, delegate)?;
+
+        let mode_attr = if delegate { "defaults" } else { "user" };
+        let mut summary_lines = vec![format!(
+            "<clarification_resolved round=\"{}\" mode=\"{mode_attr}\">",
+            pending.round_no
+        )];
+        for q in &questions {
+            if let Some(val) = answer_map.get(&q.id) {
+                summary_lines.push(format!("- {} ({}): {}", q.id, q.prompt, val));
+            }
+        }
+        if let Some(ft) = free_text.map(str::trim).filter(|s| !s.is_empty()) {
+            summary_lines.push(format!("- User note: {ft}"));
+        }
+        if delegate {
+            summary_lines.push(
+                "Proceed immediately using these default values and explicitly disclose assumed parameters in your final response.".to_string(),
+            );
+        }
+        summary_lines.push("</clarification_resolved>".to_string());
+
+        let mut messages: Vec<Message> =
+            serde_json::from_str(&job.messages_json).unwrap_or_default();
+        messages.push(Message::user(summary_lines.join("\n")));
+        job.messages_json = serde_json::to_string(&messages)?;
+        job.status = JobStatus::Queued;
+        job.last_error = None;
+        self.storage.update_job(&job)?;
+        Ok(job)
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Multi-Session Design Projects (Pillar #5)
+    // -------------------------------------------------------------------------
+
+    fn projects_root_dir(&self) -> PathBuf {
+        self.effective_workspaces_dir().join("projects")
+    }
+
+    fn project_slugify(input: &str) -> String {
+        let folded = fold_vietnamese_ascii(input.trim());
+        let mut out = String::new();
+        let mut last_dash = false;
+        for ch in folded.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash && !out.is_empty() {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        let trimmed = out.trim_matches('-').to_string();
+        let limited: String = trimmed.chars().take(36).collect();
+        if limited.is_empty() {
+            "design-project".to_string()
+        } else {
+            limited.trim_matches('-').to_string()
+        }
+    }
+
+    fn ensure_project_dirs(root: &Path) -> Result<()> {
+        for sub in ["current", "revisions", "_checkpoints", "inputs"] {
+            fs::create_dir_all(root.join(sub))?;
+        }
+        Ok(())
+    }
+
+    fn write_project_metadata_file(project: &DesignProjectRecord, active_rev_no: i64) -> Result<()> {
+        let root = Path::new(&project.root_path);
+        fs::create_dir_all(root)?;
+        let meta = json!({
+            "id": project.id,
+            "slug": project.slug,
+            "name": project.name,
+            "domain": project.domain,
+            "phase": project.phase.as_str(),
+            "active_revision_id": project.active_revision_id,
+            "active_rev_no": active_rev_no,
+            "updated_at": project.updated_at.to_rfc3339(),
+        });
+        fs::write(root.join("project.json"), serde_json::to_string_pretty(&meta)?)?;
+        Ok(())
+    }
+
+    fn domain_default_servers(
+        domain: &str,
+        configured: &BTreeMap<String, McpServerConfig>,
+    ) -> Vec<String> {
+        let candidates: &[&str] = match domain.trim().to_ascii_lowercase().as_str() {
+            "cad.3d" | "solid" => &["solid", "cad"],
+            "cad.qto" => &["cad", "grid", "word"],
+            "cad.house" | "cad.draft" | "cad" => &["cad", "vector"],
+            "vector" | "design" => &["vector", "fig"],
+            "deck" => &["deck"],
+            "sheet" | "grid" => &["grid"],
+            "doc" | "word" => &["word"],
+            _ => &["cad", "vector"],
+        };
+        let mut out = Vec::new();
+        for c in candidates {
+            if configured.get(*c).is_some_and(|s| s.enabled) {
+                out.push((*c).to_string());
+            }
+        }
+        if !out.contains(&"board".to_string()) {
+            out.push("board".to_string());
+        }
+        out
+    }
+
+    fn format_active_project_context(project: &DesignProjectRecord, rev_no: i64) -> String {
+        let root = Path::new(&project.root_path);
+        let manifest_text = fs::read_to_string(root.join("manifest.json"))
+            .ok()
+            .or_else(|| project.latest_manifest_json.clone())
+            .unwrap_or_else(|| "{}".to_string());
+        let compact_manifest: String = manifest_text.chars().take(8000).collect();
+        let current_files: Vec<String> = fs::read_dir(root.join("current"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        format!(
+            "<active_design_project>\n\
+             project_id: {}\n\
+             slug: {}\n\
+             name: {}\n\
+             domain: {}\n\
+             phase: {}\n\
+             active_rev: v{rev_no}\n\
+             root: {}\n\
+             current_files: [{}]\n\
+             manifest_preview: {compact_manifest}\n\
+             INSTRUCTION: Perform targeted incremental edits by updating manifest.json directly (for layout/stair moves, shift both stairs[] and any stair/hallway rooms cleanly without overlap), then re-run doc__floorplan_to_dxf (and doc__floorplan_to_solid if 3D outputs exist) into the active project workspace. NEVER wipe existing geometry with cad__new_drawing unless explicitly instructed.\n\
+             </active_design_project>",
+            project.id,
+            project.slug,
+            project.name,
+            project.domain,
+            project.phase.as_str(),
+            project.root_path,
+            current_files.join(", ")
+        )
+    }
+
+    /// Creates a new persistent project under `<workspaces_dir>/projects/<slug>-<short_id>/`
+    /// or returns the existing one matching `id_or_slug`.
+    pub fn create_or_attach_design_project(
+        &self,
+        id_or_slug: Option<&str>,
+        name: &str,
+        domain: &str,
+        initial_brief: Option<&str>,
+        manifest_json: Option<&str>,
+    ) -> Result<DesignProjectRecord> {
+        if let Some(key) = id_or_slug
+            && let Some(existing) = self.storage.get_design_project(key)?
+        {
+            Self::ensure_project_dirs(Path::new(&existing.root_path))?;
+            return Ok(existing);
+        }
+        let base_slug = Self::project_slugify(id_or_slug.unwrap_or(name));
+        let short_id = &Uuid::new_v4().to_string()[..6];
+        let slug = match id_or_slug {
+            Some(_) => base_slug.clone(),
+            None => format!("{base_slug}-{short_id}"),
+        };
+        let dir_name = format!("{base_slug}-{short_id}");
+        let root = self.projects_root_dir().join(&dir_name);
+        Self::ensure_project_dirs(&root)?;
+        let root_norm = normalize_absolute_path(&root).unwrap_or(root);
+        let root_str = root_norm.to_string_lossy().to_string();
+
+        if let Some(brief) = initial_brief.filter(|b| !b.trim().is_empty()) {
+            fs::write(root_norm.join("brief.md"), brief)?;
+        }
+        if let Some(manifest) = manifest_json.filter(|m| !m.trim().is_empty()) {
+            fs::write(root_norm.join("manifest.json"), manifest)?;
+        }
+
+        let mut input = NewDesignProject::new(&slug, name.trim(), domain.trim(), &root_str);
+        input.latest_manifest_json = manifest_json.map(str::to_string);
+        let project = self.storage.create_design_project(&input)?;
+        Self::write_project_metadata_file(&project, 0)?;
+        Ok(project)
+    }
+
+    pub fn list_design_projects(&self) -> Result<Vec<DesignProjectRecord>> {
+        Ok(self.storage.list_design_projects()?)
+    }
+
+    pub fn get_design_project(&self, id_or_slug: &str) -> Result<Option<DesignProjectRecord>> {
+        Ok(self.storage.get_design_project(id_or_slug)?)
+    }
+
+    pub fn list_project_revisions(
+        &self,
+        project_id_or_slug: &str,
+    ) -> Result<Vec<DesignRevisionRecord>> {
+        let project = self
+            .storage
+            .get_design_project(project_id_or_slug)?
+            .ok_or_else(|| anyhow::anyhow!("Design project not found: `{project_id_or_slug}`"))?;
+        Ok(self.storage.list_project_revisions(&project.id)?)
+    }
+
+    pub fn diff_project_revisions(
+        &self,
+        project_id_or_slug: &str,
+        rev_a: i64,
+        rev_b: i64,
+    ) -> Result<DesignRevisionDiff> {
+        let project = self
+            .storage
+            .get_design_project(project_id_or_slug)?
+            .ok_or_else(|| anyhow::anyhow!("Design project not found: `{project_id_or_slug}`"))?;
+        Ok(self
+            .storage
+            .diff_project_revisions(&project.id, rev_a, rev_b)?)
+    }
+
+    /// Writes an immutable revision directory (`revisions/v<N>-<slug>/`), copies artifacts into
+    /// both the revision directory and `current/`, updates `manifest.json`/`project.json`, and
+    /// persists the revision row in SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snapshot_project_revision(
+        &self,
+        project_id_or_slug: &str,
+        label: &str,
+        phase: DesignProjectPhase,
+        instruction: &str,
+        manifest_json: &str,
+        artifact_paths: &[PathBuf],
+        job_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<DesignRevisionRecord> {
+        let project = self
+            .storage
+            .get_design_project(project_id_or_slug)?
+            .ok_or_else(|| anyhow::anyhow!("Design project not found: `{project_id_or_slug}`"))?;
+        let root = PathBuf::from(&project.root_path);
+        Self::ensure_project_dirs(&root)?;
+
+        let existing_revs = self.storage.list_project_revisions(&project.id)?;
+        let next_rev_no = existing_revs.last().map(|r| r.rev_no + 1).unwrap_or(1);
+        let safe_label = Self::project_slugify(label);
+        let rev_dir_name = format!("v{next_rev_no:03}-{safe_label}");
+        let rev_dir = root.join("revisions").join(&rev_dir_name);
+        fs::create_dir_all(&rev_dir)?;
+        fs::write(rev_dir.join("manifest.json"), manifest_json)?;
+
+        let mut artifact_refs = Vec::new();
+        let current_dir = root.join("current");
+        for src in artifact_paths {
+            if !src.is_file() {
+                continue;
+            }
+            let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let bytes_vec = fs::read(src)?;
+            let hash = blake3::hash(&bytes_vec).to_hex().to_string();
+            let rev_dest = rev_dir.join(file_name);
+            fs::write(&rev_dest, &bytes_vec)?;
+            let cur_dest = current_dir.join(file_name);
+            fs::write(&cur_dest, &bytes_vec)?;
+            let kind = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "file".to_string());
+            artifact_refs.push(DesignArtifactRef {
+                kind,
+                rel_path: format!("current/{file_name}"),
+                blake3: Some(hash),
+                bytes: bytes_vec.len() as u64,
+            });
+        }
+
+        fs::write(root.join("manifest.json"), manifest_json)?;
+        let artifacts_json = serde_json::to_string(&artifact_refs)?;
+        let mut new_rev = NewDesignRevision::new(
+            &project.id,
+            &safe_label,
+            phase,
+            instruction,
+            manifest_json,
+            &artifacts_json,
+        );
+        new_rev.job_id = job_id.map(str::to_string);
+        new_rev.session_id = session_id.map(str::to_string);
+        let stored = self.storage.append_design_revision(&new_rev)?;
+
+        if let Some(prev_rev) = existing_revs.last()
+            && let Ok(diff) = self
+                .storage
+                .diff_project_revisions(&project.id, prev_rev.rev_no, stored.rev_no)
+        {
+            let _ = fs::write(
+                rev_dir.join("diff.json"),
+                serde_json::to_string_pretty(&diff).unwrap_or_default(),
+            );
+        }
+
+        if let Some(updated_proj) = self.storage.get_design_project(&project.id)? {
+            Self::write_project_metadata_file(&updated_proj, stored.rev_no)?;
+        }
+        Ok(stored)
+    }
+
+    /// Non-destructive forward-revert: creates `v<N+1>-revert-to-v<target>`, copies the target
+    /// revision's `manifest.json` and files into `current/`, and keeps the project active/editable.
+    pub fn rollback_project_revision(
+        &self,
+        project_id_or_slug: &str,
+        target_rev_no: i64,
+        job_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<DesignRevisionRecord> {
+        let project = self
+            .storage
+            .get_design_project(project_id_or_slug)?
+            .ok_or_else(|| anyhow::anyhow!("Design project not found: `{project_id_or_slug}`"))?;
+
+        let reverted = self
+            .storage
+            .record_revert_revision(&project.id, target_rev_no, job_id, session_id)?;
+        let root = PathBuf::from(&project.root_path);
+        Self::ensure_project_dirs(&root)?;
+        let rev_dir_name = format!("v{:03}-{}", reverted.rev_no, reverted.label);
+        let new_rev_dir = root.join("revisions").join(&rev_dir_name);
+        fs::create_dir_all(&new_rev_dir)?;
+        fs::write(new_rev_dir.join("manifest.json"), &reverted.manifest_json)?;
+        fs::write(root.join("manifest.json"), &reverted.manifest_json)?;
+
+        let target_prefix = format!("v{target_rev_no:03}-");
+        if let Ok(entries) = fs::read_dir(root.join("revisions")) {
+            let target_dir = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| name.starts_with(&target_prefix))
+                });
+            if let Some(tdir) = target_dir {
+                for entry in fs::read_dir(&tdir)?.filter_map(|e| e.ok()) {
+                    let src = entry.path();
+                    if !src.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if fname == "diff.json" {
+                        continue;
+                    }
+                    let data = fs::read(&src)?;
+                    fs::write(new_rev_dir.join(fname), &data)?;
+                    if fname != "manifest.json" {
+                        fs::write(root.join("current").join(fname), &data)?;
+                    }
+                }
+            }
+        }
+        if let Some(ref diff_json) = reverted.diff_summary_json {
+            let _ = fs::write(new_rev_dir.join("diff.json"), diff_json);
+        }
+        if let Some(updated_proj) = self.storage.get_design_project(&project.id)? {
+            Self::write_project_metadata_file(&updated_proj, reverted.rev_no)?;
+        }
+        Ok(reverted)
+    }
+
     pub fn chat_send(
         &self,
         text: &str,
@@ -3229,6 +3743,17 @@ impl AgentRuntime {
         input_path: Option<&Path>,
         llm_override: Option<&str>,
     ) -> Result<(String, JobRunGuard)> {
+        self.chat_send_with_project(text, conversation_id, None, input_path, llm_override)
+    }
+
+    pub fn chat_send_with_project(
+        &self,
+        text: &str,
+        conversation_id: Option<&str>,
+        project_id_or_slug: Option<&str>,
+        input_path: Option<&Path>,
+        llm_override: Option<&str>,
+    ) -> Result<(String, JobRunGuard)> {
         if text.trim().is_empty() && input_path.is_none() {
             anyhow::bail!("Nội dung tin nhắn không được để trống.");
         }
@@ -3239,6 +3764,26 @@ impl AgentRuntime {
             let guard = self.try_acquire_job_guard(conv_id)?;
             let mut job = self.storage.get_job(conv_id)?;
             Self::ensure_chat_turn_mutable(&job)?;
+            // If the job is awaiting clarification input, treat the user's message directly
+            // as the clarification answer (supporting natural-language smart defaults).
+            if job.status == JobStatus::AwaitingInput
+                && self.storage.get_pending_clarification(conv_id)?.is_some()
+            {
+                let use_defaults = Self::is_delegate_to_agent_defaults(text);
+                let _ = self.submit_clarification(conv_id, None, use_defaults, Some(text))?;
+                let provider = self.build_runtime_provider(
+                    &cfg,
+                    ProviderPurpose::Chat {
+                        prompt: text.to_string(),
+                    },
+                    llm_override,
+                )?;
+                self.providers
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("providers lock poisoned"))?
+                    .insert(conv_id.to_string(), provider);
+                return Ok((conv_id.to_string(), guard));
+            }
             let linked_swarm = self.storage.get_swarm_run_by_job(conv_id)?;
             if let Some(ref sw) = linked_swarm
                 && is_swarm_status_active(sw.status)
@@ -3280,7 +3825,7 @@ impl AgentRuntime {
                 }
             }
 
-            let (plan, turn_servers) = Self::resolve_chat_turn_plan(
+            let (mut plan, turn_servers) = Self::resolve_chat_turn_plan(
                 text,
                 input_canon.as_deref(),
                 &cfg.setup.roles,
@@ -3306,7 +3851,7 @@ impl AgentRuntime {
             let mut servers = turn_servers;
             let workspace_hint = format_workspace_files_hint(Path::new(&job.workspace));
             if Self::is_continuation_followup(text) {
-                let carry_cap = if servers.is_empty() { 2 } else { servers.len().max(2) };
+                let carry_cap = if servers.is_empty() { 4 } else { servers.len().max(4) };
                 for s in prev_servers {
                     if servers.len() >= carry_cap {
                         break;
@@ -3317,6 +3862,28 @@ impl AgentRuntime {
                 }
                 if servers.is_empty() && workspace_hint.is_some() {
                     servers.push(BUILTIN_WORKSPACE_SERVER.to_string());
+                }
+                // Promote DirectText follow-ups when active domain servers were carried forward
+                // so iterative edits (e.g., "đổi cầu thang sang bên trái") always keep tools loaded.
+                if plan.mode == RequestMode::DirectText && !servers.is_empty() {
+                    let has_external_mcp = servers
+                        .iter()
+                        .any(|s| s != BUILTIN_WORKSPACE_SERVER && s != "board");
+                    plan.mode = if has_external_mcp {
+                        RequestMode::SingleStep
+                    } else {
+                        RequestMode::WorkspaceBuiltin
+                    };
+                    plan.required_servers = servers.clone();
+                    if plan.steps.is_empty() {
+                        plan.steps.push(DecomposedStep {
+                            index: 1,
+                            title: "Tiếp tục chỉnh sửa".to_string(),
+                            objective: text.trim().to_string(),
+                            servers: servers.clone(),
+                            depends_on_prev: false,
+                        });
+                    }
                 }
             }
 
@@ -3404,7 +3971,57 @@ impl AgentRuntime {
             },
             llm_override,
         )?;
-        let ws_canon = self.new_job_workspace("chat")?;
+        let attached_project = match project_id_or_slug {
+            Some(key) => {
+                if let Some(existing) = self.storage.get_design_project(key)? {
+                    Self::ensure_project_dirs(Path::new(&existing.root_path))?;
+                    Some(existing)
+                } else {
+                    let (_, inferred_servers) = Self::resolve_chat_turn_plan(
+                        text,
+                        input_path,
+                        &cfg.setup.roles,
+                        &cfg.mcp.servers,
+                    );
+                    let inferred_domain = match crate::intent::classify_cad_intent_scope(
+                        text,
+                        input_path,
+                        &inferred_servers,
+                    ) {
+                        crate::intent::CadIntentScope::Model3d
+                        | crate::intent::CadIntentScope::CrossDomain2d3d => "cad.3d",
+                        crate::intent::CadIntentScope::Qto => "cad.qto",
+                        _ => "cad.draft",
+                    };
+                    let proj = self.create_or_attach_design_project(
+                        Some(key),
+                        key,
+                        inferred_domain,
+                        Some(text),
+                        Some("{}"),
+                    )?;
+                    let _ = self.snapshot_project_revision(
+                        &proj.id,
+                        "brief",
+                        DesignProjectPhase::Brief,
+                        text,
+                        "{}",
+                        &[],
+                        None,
+                        None,
+                    );
+                    Some(proj)
+                }
+            }
+            None => None,
+        };
+        let ws_canon = match attached_project.as_ref() {
+            Some(proj) => {
+                let p = PathBuf::from(&proj.root_path);
+                normalize_absolute_path(&p).unwrap_or(p)
+            }
+            None => self.new_job_workspace("chat")?,
+        };
         let ws_str = ws_canon.to_string_lossy().to_string();
         let (input_canon, staged) =
             self.prepare_staged_input(&cfg, input_path, text, &ws_canon)?;
@@ -3424,12 +4041,32 @@ impl AgentRuntime {
             short_title
         };
 
-        let (plan, servers) = Self::resolve_chat_turn_plan(
+        let (mut plan, mut servers) = Self::resolve_chat_turn_plan(
             text,
             input_canon.as_deref(),
             &cfg.setup.roles,
             &cfg.mcp.servers,
         );
+        if let Some(ref proj) = attached_project {
+            if servers.is_empty()
+                || (servers.len() == 1 && servers[0] == BUILTIN_WORKSPACE_SERVER)
+            {
+                servers = Self::domain_default_servers(&proj.domain, &cfg.mcp.servers);
+            }
+            if plan.mode == RequestMode::DirectText && !servers.is_empty() {
+                plan.mode = RequestMode::SingleStep;
+                plan.required_servers = servers.clone();
+                if plan.steps.is_empty() {
+                    plan.steps.push(DecomposedStep {
+                        index: 1,
+                        title: "Chỉnh sửa dự án thiết kế".to_string(),
+                        objective: text.trim().to_string(),
+                        servers: servers.clone(),
+                        depends_on_prev: false,
+                    });
+                }
+            }
+        }
         let mut user_prompt = if let Some(ref inp) = input_str {
             if staged {
                 format!("{text}\n\n[Tệp đính kèm (đã chép vào workspace): {inp}]")
@@ -3439,6 +4076,16 @@ impl AgentRuntime {
         } else {
             text.to_string()
         };
+        if let Some(ref proj) = attached_project {
+            let rev_no = self
+                .storage
+                .list_project_revisions(&proj.id)
+                .ok()
+                .and_then(|revs| revs.last().map(|r| r.rev_no))
+                .unwrap_or(0);
+            user_prompt.push_str("\n\n");
+            user_prompt.push_str(&Self::format_active_project_context(proj, rev_no));
+        }
         if let Some(plan_block) = format_request_plan_context(&plan) {
             user_prompt.push_str("\n\n");
             user_prompt.push_str(&plan_block);
@@ -3455,6 +4102,9 @@ impl AgentRuntime {
             servers: servers.clone(),
             user_prompt: user_prompt.clone(),
         })?;
+        if let Some(ref proj) = attached_project {
+            let _ = self.storage.link_job_to_project(&job.id, &proj.id);
+        }
         self.trim_persisted_job_system_prompt(&mut job, &servers, &[user_prompt])?;
         self.sync_job_citation_hits_after_trim(&job);
 
@@ -3788,6 +4438,7 @@ impl AgentRuntime {
                 | JobStatus::Executing
                 | JobStatus::Verifying
                 | JobStatus::WaitingApproval
+                | JobStatus::AwaitingInput
         ) {
             anyhow::bail!(
                 "Phiên làm việc `{job_id}` đang ở trạng thái `{}` nên không thể khởi chạy song song.",
@@ -3815,8 +4466,53 @@ impl AgentRuntime {
                 }
             },
         };
+        let mut run_cfg = cfg.clone();
+        {
+            let real_prompts = Self::extract_real_user_prompts(&job);
+            let latest_prompt = real_prompts.last().map(String::as_str).unwrap_or(&job.title);
+            let active_servers: Vec<String> =
+                serde_json::from_str(&job.active_servers_json).unwrap_or_default();
+            let inp_path = job.input_path.as_deref().map(Path::new);
+            run_cfg.harness.max_steps = effective_max_steps_for_intent(
+                run_cfg.harness.max_steps,
+                latest_prompt,
+                inp_path,
+                &active_servers,
+            );
+            run_cfg.harness.max_active_tools = effective_tool_cap_for_intent(
+                run_cfg.harness.max_active_tools,
+                latest_prompt,
+                inp_path,
+                &active_servers,
+            );
+        }
+        let storage_for_attr = self.storage.clone();
+        let cfg_for_attr = cfg.clone();
+        let wt_for_attr = self.web_transport();
+        let cb_for_attr = self.fallback_callback.clone();
+        let jid_for_attr = job_id.to_string();
+        let attr_provider = Arc::new(AttributingLlmProvider::new(
+            provider,
+            self.storage.clone(),
+            job_id.to_string(),
+            Arc::new(move || {
+                latest_served_route_for_job(
+                    &cfg_for_attr,
+                    &jid_for_attr,
+                    None,
+                    wt_for_attr.as_ref(),
+                    Some(&cb_for_attr),
+                )
+                .map(|info| Self::model_attribution_from_served_route(&info))
+            }),
+        ));
+        let _ = storage_for_attr;
         let active_skills = self.match_skills_for_job(&job, flow.as_ref());
-        let harness = match self.harness_for_with_skills(&cfg, provider, active_skills) {
+        let harness = match self.harness_for_with_skills(
+            &run_cfg,
+            Arc::clone(&attr_provider) as Arc<dyn LlmProvider>,
+            active_skills,
+        ) {
             Ok(h) => h,
             Err(e) => {
                 self.remove_provider(job_id);
@@ -3828,7 +4524,94 @@ impl AgentRuntime {
             .await
         {
             Ok(j) => {
-                self.persist_job_model_attribution(&j.id);
+                if !attr_provider.flush_pending() {
+                    self.persist_job_model_attribution(&j.id);
+                }
+                if j.status == JobStatus::Completed {
+                    let linked_project_id: Option<String> = self
+                        .storage
+                        .with_conn(|conn| {
+                            Ok(conn
+                                .query_row(
+                                    "SELECT project_id FROM jobs WHERE id = ?1",
+                                    [j.id.as_str()],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(None))
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(proj_id) = linked_project_id
+                        && let Ok(Some(proj)) = self.storage.get_design_project(&proj_id)
+                    {
+                        let ws = Path::new(&proj.root_path);
+                        let mut artifacts = Vec::new();
+                        if let Ok(entries) = fs::read_dir(ws) {
+                            for entry in entries.filter_map(|e| e.ok()) {
+                                let p = entry.path();
+                                if !p.is_file() {
+                                    continue;
+                                }
+                                let is_design_file = p
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|ext| {
+                                        matches!(
+                                            ext.to_ascii_lowercase().as_str(),
+                                            "dxf"
+                                                | "dwg"
+                                                | "svg"
+                                                | "pdf"
+                                                | "png"
+                                                | "sc"
+                                                | "step"
+                                                | "stp"
+                                                | "stl"
+                                                | "glb"
+                                                | "obj"
+                                                | "3mf"
+                                        )
+                                    });
+                                if is_design_file {
+                                    artifacts.push(p);
+                                }
+                            }
+                        }
+                        if !artifacts.is_empty() || ws.join("manifest.json").is_file() {
+                            let manifest_json = fs::read_to_string(ws.join("manifest.json"))
+                                .ok()
+                                .or_else(|| proj.latest_manifest_json.clone())
+                                .unwrap_or_else(|| "{}".to_string());
+                            let real_prompts = Self::extract_real_user_prompts(&j);
+                            let last_instr = real_prompts
+                                .last()
+                                .map(String::as_str)
+                                .unwrap_or(&j.title);
+                            let next_phase = match proj.domain.as_str() {
+                                "cad.3d" => DesignProjectPhase::Detail3d,
+                                _ if self
+                                    .storage
+                                    .list_project_revisions(&proj.id)
+                                    .map(|r| r.len() >= 2)
+                                    .unwrap_or(false) =>
+                                {
+                                    DesignProjectPhase::Iterating
+                                }
+                                _ => DesignProjectPhase::Detail2d,
+                            };
+                            let _ = self.snapshot_project_revision(
+                                &proj.id,
+                                &j.title,
+                                next_phase,
+                                last_instr,
+                                &manifest_json,
+                                &artifacts,
+                                Some(&j.id),
+                                Some(&j.id),
+                            );
+                        }
+                    }
+                }
                 if j.source == "swarm"
                     && let Ok(Some(sw)) = self.storage.get_swarm_run_by_job(&j.id)
                 {
@@ -7734,6 +8517,120 @@ fn resolve_tool_overrides_path(
     }
 }
 
+/// Wraps an `LlmProvider` to flush each LLM call's exact `ServedRouteInfo` attribution
+/// onto NULL `job_steps` / `chat_logs` rows BEFORE the next LLM call starts, preventing a
+/// later primary-route turn from overwriting an earlier fallback-route step (e.g. Run 1).
+struct AttributingLlmProvider {
+    inner: Arc<dyn LlmProvider>,
+    storage: Storage,
+    job_id: String,
+    fetch_attr: Arc<dyn Fn() -> Option<ModelAttribution> + Send + Sync>,
+    pending: Mutex<Option<ModelAttribution>>,
+}
+
+impl AttributingLlmProvider {
+    fn new(
+        inner: Arc<dyn LlmProvider>,
+        storage: Storage,
+        job_id: String,
+        fetch_attr: Arc<dyn Fn() -> Option<ModelAttribution> + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner,
+            storage,
+            job_id,
+            fetch_attr,
+            pending: Mutex::new(None),
+        }
+    }
+
+    fn flush_pending(&self) -> bool {
+        let attr_opt = self.pending.lock().ok().and_then(|mut g| g.take());
+        let Some(attr) = attr_opt else {
+            return false;
+        };
+        if !attr.has_any() {
+            return false;
+        }
+        let _ = self
+            .storage
+            .backfill_job_steps_attribution(&self.job_id, &attr);
+        let mut target_session_ids = std::collections::BTreeSet::new();
+        target_session_ids.insert(self.job_id.clone());
+        if let Some(session) = self
+            .storage
+            .get_chat_session_by_job(&self.job_id)
+            .ok()
+            .flatten()
+        {
+            target_session_ids.insert(session.id);
+        }
+        for tid in target_session_ids {
+            let _ = self.storage.backfill_chat_logs_attribution(&tid, &attr);
+        }
+        true
+    }
+
+    fn capture_after_call(&self) {
+        if let Some(attr) = (self.fetch_attr)()
+            && attr.has_any()
+            && let Ok(mut g) = self.pending.lock()
+        {
+            *g = Some(attr);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for AttributingLlmProvider {
+    async fn chat(&self, req: agent_llm::ChatRequest) -> agent_llm::Result<agent_llm::ChatResponse> {
+        self.flush_pending();
+        let res = self.inner.chat(req).await;
+        self.capture_after_call();
+        res
+    }
+
+    async fn chat_with_meta(
+        &self,
+        req: agent_llm::ChatRequest,
+    ) -> agent_llm::Result<(agent_llm::ChatResponse, Option<String>)> {
+        self.flush_pending();
+        let res = self.inner.chat_with_meta(req).await;
+        self.capture_after_call();
+        res
+    }
+
+    async fn chat_stream(
+        &self,
+        req: agent_llm::ChatRequest,
+        on_chunk: Option<agent_llm::StreamChunkCallback>,
+    ) -> agent_llm::Result<agent_llm::ChatResponse> {
+        self.flush_pending();
+        let res = self.inner.chat_stream(req, on_chunk).await;
+        self.capture_after_call();
+        res
+    }
+
+    async fn chat_stream_with_meta(
+        &self,
+        req: agent_llm::ChatRequest,
+        on_chunk: Option<agent_llm::StreamChunkCallback>,
+    ) -> agent_llm::Result<(agent_llm::ChatResponse, Option<String>)> {
+        self.flush_pending();
+        let res = self.inner.chat_stream_with_meta(req, on_chunk).await;
+        self.capture_after_call();
+        res
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+
+    fn max_output_tokens(&self) -> Option<u64> {
+        self.inner.max_output_tokens()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10140,6 +11037,80 @@ done
         );
     }
 
+    #[test]
+    fn open_with_options_cli_fast_preserves_active_job() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+        let rt = AgentRuntime::open_with_options(
+            Some(data_dir.clone()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .expect("open cli_fast");
+
+        let now = chrono::Utc::now();
+        let job_id = "job-active-cli-fast";
+        rt.storage()
+            .create_job(&Job {
+                id: job_id.to_string(),
+                title: "Active chat job".to_string(),
+                source: "chat".to_string(),
+                flow_id: None,
+                workspace: tmp.path().to_string_lossy().to_string(),
+                input_path: None,
+                status: JobStatus::Executing,
+                tainted: false,
+                messages_json: "[]".to_string(),
+                active_servers_json: "[]".to_string(),
+                step_count: 1,
+                verify_attempts: 0,
+                token_in: 0,
+                token_out: 0,
+                cost_usd: 0.0,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("create active job");
+        drop(rt);
+
+        let rt_cli = AgentRuntime::open_with_options(
+            Some(data_dir.clone()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .expect("reopen cli_fast");
+        let preserved = rt_cli.storage().get_job(job_id).expect("get job");
+        assert_eq!(
+            preserved.status,
+            JobStatus::Executing,
+            "cli_fast() must not mark active Executing job as Failed"
+        );
+        assert!(preserved.last_error.is_none());
+        drop(rt_cli);
+
+        assert!(
+            RuntimeOpenOptions::default().recover_orphaned_active_jobs,
+            "default() should enable orphan recovery"
+        );
+        assert!(
+            !RuntimeOpenOptions::cli_fast().recover_orphaned_active_jobs,
+            "cli_fast() should disable orphan recovery"
+        );
+        let rt_recover = AgentRuntime::open_with_options(
+            Some(data_dir),
+            RuntimeOpenOptions {
+                recover_orphaned_active_jobs: true,
+                ..RuntimeOpenOptions::cli_fast()
+            },
+        )
+        .expect("reopen with recover_orphaned_active_jobs=true");
+        let recovered = rt_recover.storage().get_job(job_id).expect("get job");
+        assert_eq!(
+            recovered.status,
+            JobStatus::Failed,
+            "recover_orphaned_active_jobs=true should recover orphaned Executing job as Failed"
+        );
+    }
+
     #[tokio::test]
     async fn fallback_turn_persists_model_attribution_in_chat_logs_and_job_steps() {
         use agent_storage::NewChatLogEntry;
@@ -10898,5 +11869,383 @@ done
         );
         assert_eq!(err.to_string(), expected);
         drop(held_guard);
+    }
+
+    #[test]
+    fn continuation_followup_matches_spatial_arch_verbs_and_carries_four_servers() {
+        for msg in [
+            "đổi cầu thang sang bên trái",
+            "mở rộng phòng khách thêm 1m",
+            "thu hẹp hành lang 200mm",
+            "di chuyển cửa chính về giữa",
+            "tách phòng ngủ lớn thành 2 phòng",
+            "xoay khối nhà 90 độ",
+        ] {
+            assert!(
+                AgentRuntime::is_continuation_followup(msg),
+                "expected continuation match for `{msg}`"
+            );
+        }
+        assert!(
+            !AgentRuntime::is_continuation_followup("báo cáo quý 3 năm nay"),
+            "unrelated prompt must not trigger continuation"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.insert(
+                "cad".into(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "cad".into()]),
+            );
+            cfg.mcp.servers.insert(
+                "solid".into(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "solid".into()]),
+            );
+            cfg.mcp.servers.insert(
+                "vector".into(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "vector".into()]),
+            );
+        })
+        .unwrap();
+
+        let job_id = rt
+            .chat_send(
+                "vẽ 1 ngôi nhà 2 tầng 8x24m",
+                None,
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let mut job = rt.storage().get_job(&job_id).unwrap();
+        job.active_servers_json = serde_json::json!(["cad", "solid", "vector", "board"]).to_string();
+        job.status = JobStatus::Completed;
+        rt.storage().update_job(&job).unwrap();
+
+        let followup_id = rt
+            .chat_send(
+                "đổi cầu thang sang bên trái",
+                Some(&job_id),
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let updated = rt.storage().get_job(&followup_id).unwrap();
+        let servers: Vec<String> = serde_json::from_str(&updated.active_servers_json).unwrap();
+        assert!(servers.contains(&"cad".to_string()), "got {servers:?}");
+        assert!(servers.contains(&"solid".to_string()), "got {servers:?}");
+        assert!(servers.contains(&"vector".to_string()), "got {servers:?}");
+        assert!(servers.contains(&"board".to_string()), "got {servers:?}");
+        let msgs: Vec<Message> = serde_json::from_str(&updated.messages_json).unwrap();
+        let sys_msg = msgs.iter().find(|m| m.role == MessageRole::System).unwrap();
+        assert!(
+            !sys_msg.content.contains("Direct text mode:"),
+            "promoted continuation follow-up must NOT stay in direct-text mode: {}",
+            sys_msg.content
+        );
+        assert!(
+            sys_msg.content.contains("cad") || servers.contains(&"cad".to_string()),
+            "expected active cad context in follow-up system prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn attributing_llm_provider_preserves_per_turn_fallback_attribution() {
+        let tmp = TempDir::new().unwrap();
+        let storage = Storage::open(
+            &tmp.path().join("sys.db"),
+            &tmp.path().join("snaps"),
+        )
+        .unwrap();
+        let job_id = "job-fallback-per-turn".to_string();
+        let now = Utc::now();
+        storage
+            .create_job(&Job {
+                id: job_id.clone(),
+                title: "per turn attr".to_string(),
+                source: "chat".to_string(),
+                flow_id: None,
+                workspace: tmp.path().to_string_lossy().to_string(),
+                input_path: None,
+                status: JobStatus::Executing,
+                tainted: false,
+                messages_json: "[]".to_string(),
+                active_servers_json: "[]".to_string(),
+                step_count: 1,
+                verify_attempts: 0,
+                token_in: 0,
+                token_out: 0,
+                cost_usd: 0.0,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let turn_cb = Arc::clone(&turn);
+        let inner = Arc::new(agent_llm::ScriptedProvider::new(vec![
+            agent_llm::ChatResponse {
+                content: "call 1".to_string(),
+                tool_calls: Vec::new(),
+                usage: agent_llm::TokenUsage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                },
+            },
+            agent_llm::ChatResponse {
+                content: "call 2".to_string(),
+                tool_calls: Vec::new(),
+                usage: agent_llm::TokenUsage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                },
+            },
+        ]));
+        let wrapper = AttributingLlmProvider::new(
+            inner,
+            storage.clone(),
+            job_id.clone(),
+            Arc::new(move || {
+                let n = turn_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Some(ModelAttribution {
+                        effective_provider: Some("ollama-fallback".to_string()),
+                        effective_model: Some("gpt-oss:120b".to_string()),
+                        requested_route: Some("ollama-primary".to_string()),
+                        fallback_reason: Some("empty assistant reply".to_string()),
+                    })
+                } else {
+                    Some(ModelAttribution {
+                        effective_provider: Some("ollama-primary".to_string()),
+                        effective_model: Some("deepseek-v4.1-flash".to_string()),
+                        requested_route: Some("ollama-primary".to_string()),
+                        fallback_reason: None,
+                    })
+                }
+            }),
+        );
+
+        let req = agent_llm::ChatRequest {
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+        };
+        let _ = wrapper.chat(req.clone()).await.unwrap();
+        // Harness records step #1 after call 1 returns.
+        storage
+            .insert_step(&Step {
+                id: "step-1".to_string(),
+                job_id: job_id.clone(),
+                step_no: 1,
+                phase: "executing".to_string(),
+                tool_name: Some("search_available_tools".to_string()),
+                args_json: None,
+                result_ref: None,
+                status: "policy_denied".to_string(),
+                latency_ms: 0,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+
+        // Call 2 runs on primary; BEFORE call 2 executes, wrapper flushes call 1's fallback attr onto step-1.
+        let _ = wrapper.chat(req).await.unwrap();
+        storage
+            .insert_step(&Step {
+                id: "step-2".to_string(),
+                job_id: job_id.clone(),
+                step_no: 2,
+                phase: "executing".to_string(),
+                tool_name: Some("cad__save".to_string()),
+                args_json: None,
+                result_ref: None,
+                status: "ok".to_string(),
+                latency_ms: 0,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        assert!(wrapper.flush_pending());
+
+        let attrs = storage.list_step_attributions(&job_id).unwrap();
+        let by_id: HashMap<String, ModelAttribution> = attrs.into_iter().collect();
+        assert_eq!(
+            by_id["step-1"].effective_provider.as_deref(),
+            Some("ollama-fallback")
+        );
+        assert_eq!(
+            by_id["step-1"].effective_model.as_deref(),
+            Some("gpt-oss:120b")
+        );
+        assert_eq!(
+            by_id["step-1"].fallback_reason.as_deref(),
+            Some("empty assistant reply")
+        );
+        assert_eq!(
+            by_id["step-2"].effective_provider.as_deref(),
+            Some("ollama-primary")
+        );
+        assert_eq!(
+            by_id["step-2"].effective_model.as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
+    }
+
+    #[test]
+    fn clarification_submit_auto_defaults_and_chat_reply_unblocks_awaiting_input() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+        })
+        .unwrap();
+
+        assert!(AgentRuntime::is_delegate_to_agent_defaults("bạn tự chọn hợp lý giúp tôi"));
+        assert!(AgentRuntime::is_delegate_to_agent_defaults("use defaults"));
+        assert!(!AgentRuntime::is_delegate_to_agent_defaults("chiều cao tầng 3600mm"));
+
+        let job_id = rt.chat_send("vẽ nhà 8x24m", None, None, Some("scripted")).unwrap();
+        let mut job = rt.storage().get_job(&job_id).unwrap();
+        job.status = JobStatus::AwaitingInput;
+        rt.storage().update_job(&job).unwrap();
+
+        let q_json = serde_json::to_string(&vec![ClarificationQuestion {
+            id: "floor_height_mm".to_string(),
+            prompt: "Chiều cao mỗi tầng?".to_string(),
+            input_type: agent_types::ClarificationInputType::Select,
+            required: true,
+            options: vec![agent_types::ClarificationOption {
+                value: "3300".to_string(),
+                label: "3.3m".to_string(),
+            }],
+            default: Some(json!("3300")),
+            validation: None,
+        }])
+        .unwrap();
+        rt.storage()
+            .create_clarification(&agent_storage::NewClarification::new(
+                &job_id,
+                1,
+                "cad.draft",
+                "Thiếu chiều cao tầng",
+                &q_json,
+            ))
+            .unwrap();
+
+        // Replying in chat directly while AwaitingInput resolves pending clarification with defaults.
+        let _ = rt
+            .chat_send("bạn tự chọn hợp lý", Some(&job_id), None, Some("scripted"))
+            .unwrap();
+        let updated = rt.storage().get_job(&job_id).unwrap();
+        assert_eq!(updated.status, JobStatus::Queued);
+        assert!(rt.get_pending_clarification(&job_id).unwrap().is_none());
+        let msgs: Vec<Message> = serde_json::from_str(&updated.messages_json).unwrap();
+        assert!(
+            msgs.last().unwrap().content.contains(r#"mode="defaults""#)
+                && msgs.last().unwrap().content.contains("3300")
+        );
+    }
+
+    #[test]
+    fn design_project_layout_snapshot_diff_forward_revert_and_fresh_session_reload() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().to_path_buf())).unwrap();
+        rt.update_config(|cfg| {
+            cfg.llm.provider = "scripted".to_string();
+            cfg.mcp.servers.insert(
+                "cad".into(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "cad".into()]),
+            );
+            cfg.mcp.servers.insert(
+                "vector".into(),
+                McpServerConfig::stdio("mock", vec!["--app".into(), "vector".into()]),
+            );
+        })
+        .unwrap();
+
+        let proj = rt
+            .create_or_attach_design_project(
+                Some("nha-8x24"),
+                "Nhà 2 tầng 8x24m",
+                "cad.house",
+                Some("Brief ban đầu"),
+                None,
+            )
+            .unwrap();
+        let root = PathBuf::from(&proj.root_path);
+        assert!(root.join("project.json").is_file());
+        assert!(root.join("brief.md").is_file());
+        assert!(root.join("current").is_dir());
+        assert!(root.join("revisions").is_dir());
+        assert!(root.join("_checkpoints").is_dir());
+        assert!(root.join("inputs").is_dir());
+
+        let scratch_dxf = tmp.path().join("floorplan.dxf");
+        fs::write(&scratch_dxf, "DXF-V1").unwrap();
+        let v1_manifest = json!({"stairs":[{"id":"main","side":"right"}]}).to_string();
+        let v1 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "detail-2d",
+                DesignProjectPhase::Detail2d,
+                "vẽ tầng 1 và tầng 2",
+                &v1_manifest,
+                &[scratch_dxf.clone()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v1.rev_no, 1);
+        assert_eq!(
+            fs::read_to_string(root.join("current/floorplan.dxf")).unwrap(),
+            "DXF-V1"
+        );
+
+        fs::write(&scratch_dxf, "DXF-V2").unwrap();
+        let v2_manifest = json!({"stairs":[{"id":"main","side":"left"}]}).to_string();
+        let v2 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "move-stair-left",
+                DesignProjectPhase::Iterating,
+                "đổi cầu thang sang bên trái",
+                &v2_manifest,
+                &[scratch_dxf],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v2.rev_no, 2);
+
+        let diff = rt.diff_project_revisions(&proj.slug, 1, 2).unwrap();
+        assert_eq!(diff.changed_fields[0].path, "stairs[0].side");
+
+        // Fresh session attached to project injects <active_design_project> and domain servers.
+        let (job_id, _guard) = rt
+            .chat_send_with_project(
+                "đổi cầu thang sang bên trái",
+                None,
+                Some(&proj.slug),
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        let job = rt.storage().get_job(&job_id).unwrap();
+        let servers: Vec<String> = serde_json::from_str(&job.active_servers_json).unwrap();
+        assert!(servers.contains(&"cad".to_string()));
+        let msgs: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap();
+        let user_msg = msgs.iter().rev().find(|m| m.role == MessageRole::User).unwrap();
+        assert!(user_msg.content.contains("<active_design_project>"));
+        assert!(user_msg.content.contains("active_rev: v2"));
+
+        // Non-destructive forward-revert restores current/floorplan.dxf to V1 as v3.
+        let v3 = rt
+            .rollback_project_revision(&proj.slug, 1, Some(&job_id), None)
+            .unwrap();
+        assert_eq!(v3.rev_no, 3);
+        assert_eq!(v3.label, "revert-to-v1");
+        assert_eq!(
+            fs::read_to_string(root.join("current/floorplan.dxf")).unwrap(),
+            "DXF-V1"
+        );
     }
 }

@@ -64,8 +64,10 @@ pub use config::{
 };
 pub use flows::{builtin_flows, get_flow};
 pub use intent::{
-    BUILTIN_WORKSPACE_SERVER, DecomposedStep, RequestMode, RequestPlan, decompose_user_request,
-    route_chat_servers, route_chat_servers_with_input, should_suggest_swarm,
+    BUILTIN_WORKSPACE_SERVER, CadIntentScope, DecomposedStep, RequestMode, RequestPlan,
+    classify_cad_intent_scope, decompose_user_request, effective_max_steps_for_intent,
+    effective_tool_cap_for_intent, route_chat_servers, route_chat_servers_with_input,
+    should_suggest_swarm,
 };
 pub use llm::{
     ProviderPurpose, VisionStatusDto, build_gateway, build_gateway_with_options,

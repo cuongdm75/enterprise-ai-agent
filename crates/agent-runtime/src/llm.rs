@@ -873,6 +873,16 @@ fn build_gateway_uncached(
     }
 
     if web_transport.is_none() {
+        let explicit_web_override = provider_override.is_some_and(|raw| {
+            let ov = raw.trim();
+            ov.eq_ignore_ascii_case("web")
+                || ov.eq_ignore_ascii_case("web_account")
+                || WebProviderKind::parse(ov).is_some()
+                || is_web_model_alias(ov)
+                || route_configs.iter().any(|c| {
+                    c.kind == ProviderKind::WebAccount && c.id.eq_ignore_ascii_case(ov)
+                })
+        });
         let has_enabled_non_web = route_configs
             .iter()
             .any(|c| c.enabled && c.kind != ProviderKind::WebAccount);
@@ -883,7 +893,7 @@ fn build_gateway_uncached(
                     && c.id.eq_ignore_ascii_case(pid)
             })
         });
-        if has_enabled_non_web && !primary_is_web {
+        if has_enabled_non_web && !explicit_web_override {
             let mut skipped_web_ids = Vec::new();
             route_configs.retain(|c| {
                 if c.kind == ProviderKind::WebAccount {
@@ -894,15 +904,43 @@ fn build_gateway_uncached(
                 }
             });
             if !skipped_web_ids.is_empty() {
-                tracing::debug!(
-                    skipped_routes = ?skipped_web_ids,
-                    "skipping desktop-only web LLM route(s) because no WebView session transport is attached"
-                );
                 fallback_routes.retain(|fid| {
                     !skipped_web_ids
                         .iter()
                         .any(|sid| sid.eq_ignore_ascii_case(fid))
                 });
+                if primary_is_web || primary_route.is_none() {
+                    let old_primary = primary_route.clone();
+                    let promoted = fallback_routes
+                        .iter()
+                        .find(|fid| {
+                            route_configs
+                                .iter()
+                                .any(|c| c.enabled && c.id.eq_ignore_ascii_case(fid))
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            route_configs
+                                .iter()
+                                .find(|c| c.enabled)
+                                .map(|c| c.id.clone())
+                        });
+                    if let Some(new_primary) = promoted {
+                        fallback_routes.retain(|fid| !fid.eq_ignore_ascii_case(&new_primary));
+                        tracing::warn!(
+                            old_primary = ?old_primary,
+                            promoted_primary = %new_primary,
+                            skipped_routes = ?skipped_web_ids,
+                            "no WebView transport attached; auto-skipping desktop-only web LLM route(s) and promoting non-web route"
+                        );
+                        primary_route = Some(new_primary);
+                    }
+                } else {
+                    tracing::debug!(
+                        skipped_routes = ?skipped_web_ids,
+                        "skipping desktop-only web LLM route(s) because no WebView session transport is attached"
+                    );
+                }
             }
         }
     }
@@ -1000,8 +1038,12 @@ pub fn build_provider_with_options(
         || is_web_model_alias(&cfg.llm.model)
         || gateway_flags_active(cfg)
     {
+        let headless_can_auto_promote =
+            web_transport.is_none() && has_enabled_non_web_gateway_route(cfg);
         let effective_override = if provider_override.is_none() {
-            if is_web_model_alias(&cfg.llm.model) {
+            if headless_can_auto_promote {
+                None
+            } else if is_web_model_alias(&cfg.llm.model) {
                 Some(cfg.llm.model.as_str())
             } else if WebProviderKind::parse(&cfg.llm.provider).is_some() {
                 Some(cfg.llm.provider.as_str())
@@ -1029,6 +1071,13 @@ pub fn build_provider_with_options(
     cached_direct_provider(&effective_cfg, api_key, false)
 }
 
+fn has_enabled_non_web_gateway_route(cfg: &AppConfig) -> bool {
+    cfg.gateway.routes.iter().any(|r| {
+        r.enabled
+            && ProviderKind::parse(&r.provider).is_some_and(|k| k != ProviderKind::WebAccount)
+    })
+}
+
 pub async fn ping_llm(cfg: &AppConfig) -> Result<ProviderPingResult> {
     ping_llm_with_web_transport(cfg, None).await
 }
@@ -1043,14 +1092,21 @@ pub async fn ping_llm_with_web_transport(
             reply: "pong (offline scripted)".to_string(),
         });
     }
-    let provider = build_provider_with_web_transport(
-        cfg,
-        ProviderPurpose::Chat {
-            prompt: "ping".to_string(),
-        },
-        None,
-        web_transport,
-    )?;
+    let provider: Arc<dyn LlmProvider> = if web_transport.is_none()
+        && (gateway_flags_active(cfg) || is_web_model_alias(&cfg.llm.model))
+        && has_enabled_non_web_gateway_route(cfg)
+    {
+        build_gateway_with_options(cfg, None, None, None)? as Arc<dyn LlmProvider>
+    } else {
+        build_provider_with_web_transport(
+            cfg,
+            ProviderPurpose::Chat {
+                prompt: "ping".to_string(),
+            },
+            None,
+            web_transport,
+        )?
+    };
     let resp = provider
         .chat(ChatRequest {
             messages: vec![Message::user("Reply with: pong")],
@@ -2803,6 +2859,126 @@ mod tests {
             err.to_string().contains("web session transport not configured"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn headless_cli_auto_promotes_non_web_route_when_primary_is_web() {
+        let mut cfg = AppConfig::default();
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+        cfg.gateway.fallback_routes = vec!["ollama-primary".to_string(), "ollama-fallback".to_string()];
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "web/gemini-default".to_string(),
+                provider: "gemini_web".to_string(),
+                base_url: None,
+                model: "web/gemini/4-hydrogen".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(120),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+            GatewayRouteConfig {
+                id: "ollama-primary".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "deepseek-v4.1-flash".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(60),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+            GatewayRouteConfig {
+                id: "ollama-fallback".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some("https://ollama.com".to_string()),
+                model: "gpt-oss:120b".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(60),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+        ];
+
+        let gw = build_gateway_uncached(&cfg, None, None, None)
+            .expect("headless mode should auto-promote non-web primary route");
+        assert_eq!(gw.route_order(), vec!["ollama-primary", "ollama-fallback"]);
+    }
+
+    #[tokio::test]
+    async fn ping_llm_and_build_provider_auto_skip_web_primary_headlessly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"message":{"role":"assistant","content":"pong"},"prompt_eval_count":4,"eval_count":1,"done":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.llm.provider = "gemini_web".to_string();
+        cfg.llm.model = "web/gemini-default".to_string();
+        cfg.gateway.enabled = true;
+        cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+        cfg.gateway.fallback_routes = vec!["ollama-local-test".to_string()];
+        cfg.gateway.routes = vec![
+            GatewayRouteConfig {
+                id: "web/gemini-default".to_string(),
+                provider: "gemini_web".to_string(),
+                base_url: None,
+                model: "web/gemini-default".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(30),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+            GatewayRouteConfig {
+                id: "ollama-local-test".to_string(),
+                provider: "ollama".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                model: "test-non-web-model".to_string(),
+                api_key_env: None,
+                timeout_secs: Some(10),
+                max_output_tokens: None,
+                extra_headers: Default::default(),
+                enabled: true,
+            },
+        ];
+
+        // Both build_provider_with_options(None) and ping_llm() must auto-skip web/gemini-default
+        // even when cfg.llm.provider/model still hold the desktop web route.
+        let prov = build_provider_with_options(
+            &cfg,
+            ProviderPurpose::Chat {
+                prompt: "ping".to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("build_provider_with_options should auto-promote non-web route headlessly");
+        assert_eq!(prov.model_name(), "test-non-web-model");
+
+        let ping = ping_llm(&cfg)
+            .await
+            .expect("ping_llm should auto-promote non-web route and return pong");
+        assert_eq!(ping.model, "test-non-web-model");
+        assert_eq!(ping.reply, "pong");
+        let _ = server.await;
     }
 
     #[test]

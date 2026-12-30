@@ -43,6 +43,10 @@ pub struct RouteSummary {
 
 pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
 pub const DEFAULT_CIRCUIT_COOLDOWN_SECS: u64 = 90;
+/// When a route returns an empty reply with `finish_reason == "length"` at or above
+/// this token count (e.g., Run 1's 32,768-token reasoning burn on `deepseek-v4.1-flash`),
+/// open its circuit breaker on strike 1 so subsequent turns skip the stalled model immediately.
+pub const EMPTY_LENGTH_CIRCUIT_OPEN_TOKENS: u64 = 16_384;
 const MAX_TRACKED_JOB_SERVED_ROUTES: usize = 64;
 
 pub const RUNTIME_MODEL_IDENTITY_MARKER: &str = "[Runtime Model Identity]";
@@ -312,6 +316,7 @@ pub struct LlmGatewayBuilder {
     ledger: Option<UsageLedger>,
     circuit_failure_threshold: u32,
     circuit_cooldown: Duration,
+    max_completion_tokens: Option<u64>,
     on_fallback: Option<FallbackEventCallback>,
 }
 
@@ -329,6 +334,7 @@ impl Default for LlmGatewayBuilder {
             ledger: None,
             circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
             circuit_cooldown: Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
+            max_completion_tokens: None,
             on_fallback: None,
         }
     }
@@ -424,6 +430,12 @@ impl LlmGatewayBuilder {
         self
     }
 
+    /// Optional per-call completion token cap applied across all routes (when unset or higher).
+    pub fn max_completion_tokens(mut self, cap: Option<u64>) -> Self {
+        self.max_completion_tokens = cap;
+        self
+    }
+
     pub fn on_fallback(mut self, callback: FallbackEventCallback) -> Self {
         self.on_fallback = Some(callback);
         self
@@ -441,7 +453,7 @@ impl LlmGatewayBuilder {
             entries.push(RouteEntry::new(backend, pricing_override, enabled, true));
         }
 
-        assemble_gateway(
+        let mut gw = assemble_gateway(
             entries,
             self.primary_route.as_deref(),
             &self.fallback_routes,
@@ -452,7 +464,9 @@ impl LlmGatewayBuilder {
             self.circuit_failure_threshold,
             self.circuit_cooldown,
             self.on_fallback,
-        )
+        )?;
+        gw.max_completion_tokens = self.max_completion_tokens;
+        Ok(gw)
     }
 }
 
@@ -464,6 +478,7 @@ pub struct LlmGateway {
     ledger: UsageLedger,
     circuit_failure_threshold: u32,
     circuit_cooldown: Duration,
+    max_completion_tokens: Option<u64>,
     last_served_max_output_tokens: AtomicU64,
     on_fallback: Option<FallbackEventCallback>,
     last_served_route: Mutex<Option<ServedRouteInfo>>,
@@ -504,6 +519,10 @@ impl LlmGateway {
             Duration::from_secs(DEFAULT_CIRCUIT_COOLDOWN_SECS),
             None,
         )
+    }
+
+    pub fn max_completion_tokens(&self) -> Option<u64> {
+        self.max_completion_tokens
     }
 
     pub fn last_served_max_output_tokens(&self) -> Option<u64> {
@@ -966,6 +985,14 @@ impl LlmGateway {
                     (None, None)
                 };
 
+            let mut attempt_opts = opts.clone();
+            if let Some(cap) = self.max_completion_tokens {
+                attempt_opts.max_output_tokens = Some(
+                    attempt_opts
+                        .max_output_tokens
+                        .map_or(cap, |existing| existing.min(cap)),
+                );
+            }
             let result = scope_healthy_fallback(has_more, async {
                 match (&on_event, &deferred_terminal_events, &emitted_content_or_tool) {
                     (Some(cb), Some(deferred), Some(emitted)) => {
@@ -993,16 +1020,21 @@ impl LlmGateway {
                         });
                         route
                             .backend
-                            .chat_stream_normalized(attempt_req, &opts, Some(wrapped))
+                            .chat_stream_normalized(attempt_req, &attempt_opts, Some(wrapped))
                             .await
                     }
                     (Some(cb), _, _) => {
                         route
                             .backend
-                            .chat_stream_normalized(attempt_req, &opts, Some(Arc::clone(cb)))
+                            .chat_stream_normalized(attempt_req, &attempt_opts, Some(Arc::clone(cb)))
                             .await
                     }
-                    (None, _, _) => route.backend.chat_normalized(attempt_req, &opts).await,
+                    (None, _, _) => {
+                        route
+                            .backend
+                            .chat_normalized(attempt_req, &attempt_opts)
+                            .await
+                    }
                 }
             })
             .await;
@@ -1032,13 +1064,30 @@ impl LlmGateway {
                     };
                     let is_empty_reply =
                         norm.content.trim().is_empty() && norm.tool_calls.is_empty();
+                    let is_empty_length_exhaustion = is_empty_reply
+                        && norm
+                            .finish_reason
+                            .as_deref()
+                            .is_some_and(|fr| fr.eq_ignore_ascii_case("length"));
 
                     if is_empty_reply && has_more && !already_streamed {
-                        let circuit_opened = route
-                            .record_failure(self.circuit_failure_threshold, self.circuit_cooldown);
+                        let threshold = if is_empty_length_exhaustion
+                            && norm.usage.completion_tokens >= EMPTY_LENGTH_CIRCUIT_OPEN_TOKENS
+                        {
+                            1
+                        } else {
+                            self.circuit_failure_threshold
+                        };
+                        let circuit_opened = route.record_failure(threshold, self.circuit_cooldown);
                         probe_guard.disarm();
-                        let empty_err =
-                            "empty assistant reply (no content and no tool calls)".to_string();
+                        let empty_err = if is_empty_length_exhaustion {
+                            format!(
+                                "empty assistant reply after length/reasoning exhaustion (finish_reason=length, completion_tokens={})",
+                                norm.usage.completion_tokens
+                            )
+                        } else {
+                            "empty assistant reply (no content and no tool calls)".to_string()
+                        };
                         self.ledger.record(CallRecord {
                             timestamp: Utc::now(),
                             provider_id: route.backend.id().to_string(),
@@ -1069,13 +1118,26 @@ impl LlmGateway {
                         tracing::warn!(
                             provider = %route.backend.id(),
                             model = %norm.model,
+                            finish_reason = ?norm.finish_reason,
                             completion_tokens = norm.usage.completion_tokens,
+                            latency_ms,
+                            circuit_opened,
                             "gateway route returned empty assistant reply; falling back to next route"
                         );
                         continue;
                     }
 
                     if is_empty_reply && !already_streamed {
+                        if is_empty_length_exhaustion {
+                            tracing::warn!(
+                                provider = %route.backend.id(),
+                                model = %norm.model,
+                                finish_reason = "length",
+                                completion_tokens = norm.usage.completion_tokens,
+                                latency_ms,
+                                "gateway route returned empty assistant reply after length exhaustion with no fallback route left"
+                            );
+                        }
                         route.release_half_open();
                     } else {
                         route.record_success();
@@ -1677,6 +1739,7 @@ fn assemble_gateway(
         circuit_failure_threshold,
         circuit_cooldown,
         last_served_max_output_tokens: AtomicU64::new(0),
+        max_completion_tokens: None,
         on_fallback,
         last_served_route: Mutex::new(None),
         last_served_by_job: Mutex::new(HashMap::new()),
@@ -3741,5 +3804,101 @@ mod tests {
             assert!(!guard.probe_allowed);
             assert!(!guard.half_open_in_flight);
         }
+    }
+
+    #[tokio::test]
+    async fn empty_length_runaway_thinking_falls_back_and_opens_circuit_on_attempt_one() {
+        let primary = FakeBackend::new(
+            "ollama-primary",
+            ProviderKind::Ollama,
+            "deepseek-v4.1-flash",
+            vec![Ok(NormalizedChatResponse {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                usage: crate::types::UsageStats {
+                    prompt_tokens: 1_000,
+                    completion_tokens: 32_768,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                finish_reason: Some("length".to_string()),
+                model: "deepseek-v4.1-flash".to_string(),
+            })],
+        );
+        let fallback = FakeBackend::new(
+            "ollama-fallback",
+            ProviderKind::Ollama,
+            "gpt-oss:120b",
+            vec![
+                Ok(NormalizedChatResponse {
+                    content: "Recovered turn 1".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: crate::types::UsageStats {
+                        prompt_tokens: 1_000,
+                        completion_tokens: 50,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                    model: "gpt-oss:120b".to_string(),
+                }),
+                Ok(NormalizedChatResponse {
+                    content: "Turn 2 skipped stalled primary".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: crate::types::UsageStats {
+                        prompt_tokens: 1_000,
+                        completion_tokens: 40,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                    model: "gpt-oss:120b".to_string(),
+                }),
+            ],
+        );
+
+        let gw = LlmGateway::builder()
+            .add_backend(primary, None)
+            .add_backend(fallback, None)
+            .primary_route("ollama-primary")
+            .fallback_routes(vec!["ollama-fallback".to_string()])
+            .max_completion_tokens(Some(8_192))
+            .build()
+            .unwrap();
+
+        let make_req = || ChatRequest {
+            messages: vec![Message::user("draw 8x24m house")],
+            tools: Vec::new(),
+        };
+
+        assert_eq!(gw.max_completion_tokens(), Some(8_192));
+
+        // Call 1: empty finish_reason=length with 32,768 completion tokens falls back immediately
+        // AND opens the circuit breaker on strike 1.
+        let r1 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.provider_id, "ollama-fallback");
+        assert!(r1.fallback_used);
+        assert_eq!(r1.attempts, 2);
+        assert!(gw.is_route_circuit_open("ollama-primary"));
+        let served = gw.last_served_route().unwrap();
+        assert!(
+            served
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("finish_reason=length") && r.contains("32768")),
+            "unexpected fallback_reason: {:?}",
+            served.fallback_reason
+        );
+
+        // Call 2: skips stalled primary in 0ms (attempts == 1).
+        let r2 = gw
+            .chat_gateway(make_req(), GatewayRequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.provider_id, "ollama-fallback");
+        assert_eq!(r2.attempts, 1);
     }
 }

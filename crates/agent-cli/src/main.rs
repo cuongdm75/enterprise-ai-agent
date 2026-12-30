@@ -140,13 +140,48 @@ enum Commands {
         #[command(subcommand)]
         sub: SwarmCmd,
     },
-    /// Send a single-turn Copilot Chat request (auto-routes minimal Craft apps & skills)
+    /// Send a Copilot Chat request (supports multi-session --session / --project and --auto-defaults)
     Chat {
         prompt: String,
         #[arg(long)]
         input: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "ollama")]
         llm: LlmMode,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Exit 0 instead of 2 when job stops waiting for approval/input"
+        )]
+        allow_pending: bool,
+        #[arg(long, help = "Continue an existing design project by ID or slug")]
+        project: Option<String>,
+        #[arg(long, help = "Continue an existing conversation/job session ID")]
+        session: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Auto-resolve clarification prompts using smart safe defaults"
+        )]
+        auto_defaults: bool,
+    },
+    /// Answer a pending structured clarification prompt and resume the job
+    Reply {
+        job_id: String,
+        #[arg(long, default_value_t = false, help = "Use safe defaults for unanswered questions")]
+        defaults: bool,
+        #[arg(long, help = "JSON object mapping question id -> answer")]
+        answers: Option<String>,
+        #[arg(long, help = "Free-text reply or note")]
+        text: Option<String>,
+        #[arg(long, value_enum, default_value = "ollama")]
+        llm: LlmMode,
+        #[arg(long, default_value_t = false)]
+        allow_pending: bool,
+    },
+    /// Inspect, diff, and roll back persistent design projects
+    Project {
+        #[command(subcommand)]
+        sub: ProjectCmd,
     },
     /// Discover MCP tools from configured servers and build tools_index.bin
     SyncTools {
@@ -330,6 +365,28 @@ enum AppsCmd {
         #[arg(required = true)]
         roles: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectCmd {
+    /// Create a new persistent design project
+    Create {
+        slug: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "cad.draft")]
+        domain: String,
+    },
+    /// List persistent design projects
+    List,
+    /// Show project metadata and active revision
+    Show { id: String },
+    /// List revisions for a project
+    Revisions { id: String },
+    /// Diff two revisions of a project
+    Diff { id: String, rev_a: i64, rev_b: i64 },
+    /// Non-destructively revert a project to an earlier revision (creates forward-revert rev)
+    Rollback { id: String, rev: i64 },
 }
 
 #[derive(Debug, Subcommand)]
@@ -661,9 +718,64 @@ async fn main() -> Result<()> {
             SwarmCmd::List => cmd_swarm_list(&paths),
             SwarmCmd::Show { swarm_id } => cmd_swarm_show(&paths, &swarm_id),
         },
-        Commands::Chat { prompt, input, llm } => {
-            cmd_chat(&paths, &prompt, input.as_deref(), llm).await
+        Commands::Chat {
+            prompt,
+            input,
+            llm,
+            allow_pending,
+            project,
+            session,
+            auto_defaults,
+        } => {
+            let code = cmd_chat(
+                &paths,
+                &prompt,
+                input.as_deref(),
+                llm,
+                allow_pending,
+                project.as_deref(),
+                session.as_deref(),
+                auto_defaults,
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
+        Commands::Reply {
+            job_id,
+            defaults,
+            answers,
+            text,
+            llm,
+            allow_pending,
+        } => {
+            let code = cmd_reply(
+                &paths,
+                &job_id,
+                defaults,
+                answers.as_deref(),
+                text.as_deref(),
+                llm,
+                allow_pending,
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Commands::Project { sub } => match sub {
+            ProjectCmd::Create { slug, name, domain } => {
+                cmd_project_create(&paths, &slug, name.as_deref(), &domain)
+            }
+            ProjectCmd::List => cmd_project_list(&paths),
+            ProjectCmd::Show { id } => cmd_project_show(&paths, &id),
+            ProjectCmd::Revisions { id } => cmd_project_revisions(&paths, &id),
+            ProjectCmd::Diff { id, rev_a, rev_b } => cmd_project_diff(&paths, &id, rev_a, rev_b),
+            ProjectCmd::Rollback { id, rev } => cmd_project_rollback(&paths, &id, rev),
+        },
         Commands::SyncTools {
             servers,
             config,
@@ -858,6 +970,7 @@ fn open_kb_runtime(paths: &DataPaths) -> Result<std::sync::Arc<AgentRuntime>> {
             background_warmup: false,
             load_tool_indices: false,
             open_knowledge: true,
+            recover_orphaned_active_jobs: false,
         },
     )
 }
@@ -1184,6 +1297,7 @@ async fn cmd_mail_check(paths: &DataPaths, llm_mode: LlmMode) -> Result<()> {
             background_warmup: false,
             load_tool_indices: true,
             open_knowledge: true,
+            recover_orphaned_active_jobs: false,
         },
     )?;
     let job_ids = rt.check_inbox_with_llm(Some(llm_mode.as_str())).await?;
@@ -1815,6 +1929,7 @@ async fn cmd_apps_install_role(paths: &DataPaths, raw_roles: &[String]) -> Resul
             background_warmup: false,
             load_tool_indices: false,
             open_knowledge: true,
+            recover_orphaned_active_jobs: false,
         },
     )?;
     let apps = rt.install_role_apps(&parsed_roles).await?;
@@ -1931,6 +2046,7 @@ async fn cmd_flows_run(
                 background_warmup: false,
                 load_tool_indices: true,
                 open_knowledge: true,
+                recover_orphaned_active_jobs: false,
             },
         )?;
         let job_id = rt.start_custom_flow(flow_id, input, prompt, Some(llm_mode.as_str()))?;
@@ -1950,22 +2066,70 @@ async fn cmd_flows_run(
     Ok(())
 }
 
+fn chat_exit_code_for_status(status: JobStatus, allow_pending: bool) -> i32 {
+    match status {
+        JobStatus::Completed => 0,
+        JobStatus::Failed => 1,
+        JobStatus::WaitingApproval | JobStatus::AwaitingInput => {
+            if allow_pending {
+                0
+            } else {
+                2
+            }
+        }
+        JobStatus::Cancelled | JobStatus::RolledBack => 3,
+        _ => 1,
+    }
+}
+
+fn print_pending_clarification(rt: &AgentRuntime, job_id: &str) {
+    if let Ok(Some(clar)) = rt.get_pending_clarification(job_id) {
+        println!("\nClarification required (round {}): {}", clar.round_no, clar.reason);
+        if let Ok(questions) = clar.parse_questions() {
+            for (idx, q) in questions.iter().enumerate() {
+                let def_str = q
+                    .default
+                    .as_ref()
+                    .map(|d| format!(" [default: {d}]"))
+                    .unwrap_or_default();
+                println!("  {}. [{}] {}{def_str}", idx + 1, q.id, q.prompt);
+                for opt in &q.options {
+                    println!("     - {} ({})", opt.value, opt.label);
+                }
+            }
+        }
+    }
+    println!("\nReply: eaa reply {job_id} --defaults | --answers '<json>'");
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_chat(
     paths: &DataPaths,
     prompt: &str,
     input: Option<&Path>,
     llm_mode: LlmMode,
-) -> Result<()> {
+    allow_pending: bool,
+    project: Option<&str>,
+    session: Option<&str>,
+    auto_defaults: bool,
+) -> Result<i32> {
     let rt = AgentRuntime::open_with_options(
         Some(paths.root.clone()),
         RuntimeOpenOptions {
             background_warmup: false,
             load_tool_indices: true,
             open_knowledge: true,
+            recover_orphaned_active_jobs: false,
         },
     )?;
-    let job_id = rt.chat_send(prompt, None, input, Some(llm_mode.as_str()))?;
-    let res = rt.run(&job_id).await?;
+    let (job_id, _guard) =
+        rt.chat_send_with_project(prompt, session, project, input, Some(llm_mode.as_str()))?;
+    drop(_guard);
+    let mut res = rt.run(&job_id).await?;
+    if auto_defaults && res.status == JobStatus::AwaitingInput {
+        let _ = rt.submit_clarification(&res.id, None, true, None)?;
+        res = rt.run(&res.id).await?;
+    }
     rt.mcp_arc().shutdown_all().await;
     let detail = rt.job_detail(&res.id)?;
     println!("Job ID:    {}", res.id);
@@ -1986,7 +2150,126 @@ async fn cmd_chat(
     }
     if res.status == JobStatus::WaitingApproval {
         println!("\nPending approval — run: eaa approve {}", res.id);
+    } else if res.status == JobStatus::AwaitingInput {
+        print_pending_clarification(&rt, &res.id);
     }
+    Ok(chat_exit_code_for_status(res.status, allow_pending))
+}
+
+async fn cmd_reply(
+    paths: &DataPaths,
+    job_id: &str,
+    defaults: bool,
+    answers_raw: Option<&str>,
+    text: Option<&str>,
+    _llm_mode: LlmMode,
+    allow_pending: bool,
+) -> Result<i32> {
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions {
+            background_warmup: false,
+            load_tool_indices: true,
+            open_knowledge: true,
+            recover_orphaned_active_jobs: false,
+        },
+    )?;
+    let parsed_answers: Option<serde_json::Value> = match answers_raw {
+        Some(raw) => Some(serde_json::from_str(raw)?),
+        None => None,
+    };
+    let _ = rt.submit_clarification(job_id, parsed_answers, defaults, text)?;
+    let res = rt.run(job_id).await?;
+    rt.mcp_arc().shutdown_all().await;
+    println!("Job ID:    {}", res.id);
+    println!("Status:    {}", res.status.as_str());
+    println!("Workspace: {}", res.workspace);
+    if res.status == JobStatus::AwaitingInput {
+        print_pending_clarification(&rt, &res.id);
+    }
+    Ok(chat_exit_code_for_status(res.status, allow_pending))
+}
+
+fn cmd_project_create(
+    paths: &DataPaths,
+    slug: &str,
+    name: Option<&str>,
+    domain: &str,
+) -> Result<()> {
+    let rt = AgentRuntime::open_with_options(Some(paths.root.clone()), RuntimeOpenOptions::cli_fast())?;
+    let p = rt.create_or_attach_design_project(
+        Some(slug),
+        name.unwrap_or(slug),
+        domain,
+        None,
+        Some("{}"),
+    )?;
+    println!("Created project: {} (slug={}, domain={}, root={})", p.id, p.slug, p.domain, p.root_path);
+    Ok(())
+}
+
+fn cmd_project_list(paths: &DataPaths) -> Result<()> {
+    let rt = AgentRuntime::open_with_options(Some(paths.root.clone()), RuntimeOpenOptions::cli_fast())?;
+    let projects = rt.list_design_projects()?;
+    if projects.is_empty() {
+        println!("No design projects.");
+        return Ok(());
+    }
+    for p in projects {
+        println!(
+            "{} | {} | {} | phase={} | root={}",
+            p.id,
+            p.slug,
+            p.domain,
+            p.phase.as_str(),
+            p.root_path
+        );
+    }
+    Ok(())
+}
+
+fn cmd_project_show(paths: &DataPaths, id: &str) -> Result<()> {
+    let rt = AgentRuntime::open_with_options(Some(paths.root.clone()), RuntimeOpenOptions::cli_fast())?;
+    let p = rt
+        .get_design_project(id)?
+        .ok_or_else(|| anyhow::anyhow!("Design project not found: `{id}`"))?;
+    println!("{}", serde_json::to_string_pretty(&p)?);
+    Ok(())
+}
+
+fn cmd_project_revisions(paths: &DataPaths, id: &str) -> Result<()> {
+    let rt = AgentRuntime::open_with_options(Some(paths.root.clone()), RuntimeOpenOptions::cli_fast())?;
+    let revs = rt.list_project_revisions(id)?;
+    if revs.is_empty() {
+        println!("No revisions for project `{id}`.");
+        return Ok(());
+    }
+    for r in revs {
+        println!(
+            "v{:03} | {} | phase={} | {}",
+            r.rev_no,
+            r.label,
+            r.phase.as_str(),
+            r.instruction
+        );
+    }
+    Ok(())
+}
+
+fn cmd_project_diff(paths: &DataPaths, id: &str, rev_a: i64, rev_b: i64) -> Result<()> {
+    let rt = AgentRuntime::open_with_options(Some(paths.root.clone()), RuntimeOpenOptions::cli_fast())?;
+    let diff = rt.diff_project_revisions(id, rev_a, rev_b)?;
+    println!("{}", serde_json::to_string_pretty(&diff)?);
+    Ok(())
+}
+
+fn cmd_project_rollback(paths: &DataPaths, id: &str, rev: i64) -> Result<()> {
+    let rt = AgentRuntime::open_with_options(Some(paths.root.clone()), RuntimeOpenOptions::cli_fast())?;
+    let reverted = rt.rollback_project_revision(id, rev, None, None)?;
+    println!(
+        "Reverted project `{id}` to v{rev} -> created forward revision v{:03} ({})",
+        reverted.rev_no, reverted.label
+    );
     Ok(())
 }
 
@@ -2377,6 +2660,7 @@ async fn cmd_resume(paths: &DataPaths, job_id: &str) -> Result<()> {
             background_warmup: false,
             load_tool_indices: true,
             open_knowledge: true,
+            recover_orphaned_active_jobs: false,
         },
     )?;
     let job = rt.resume(job_id).await?;
@@ -2473,6 +2757,7 @@ async fn cmd_swarm_run(
             background_warmup: false,
             load_tool_indices: true,
             open_knowledge: true,
+            recover_orphaned_active_jobs: false,
         },
     )?;
     let (run, orchestrator) = rt.create_swarm_run(
@@ -2800,6 +3085,99 @@ mod tests {
                 Commands::Chat { llm, .. } => assert_eq!(llm.as_str(), expected),
                 other => panic!("unexpected command: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn chat_exit_code_standardization() {
+        assert_eq!(chat_exit_code_for_status(JobStatus::Completed, false), 0);
+        assert_eq!(chat_exit_code_for_status(JobStatus::Failed, false), 1);
+        assert_eq!(chat_exit_code_for_status(JobStatus::WaitingApproval, false), 2);
+        assert_eq!(chat_exit_code_for_status(JobStatus::WaitingApproval, true), 0);
+        assert_eq!(chat_exit_code_for_status(JobStatus::AwaitingInput, false), 2);
+        assert_eq!(chat_exit_code_for_status(JobStatus::AwaitingInput, true), 0);
+        assert_eq!(chat_exit_code_for_status(JobStatus::Cancelled, false), 3);
+        assert_eq!(chat_exit_code_for_status(JobStatus::RolledBack, false), 3);
+
+        let parsed = Cli::try_parse_from([
+            "eaa",
+            "chat",
+            "hi",
+            "--allow-pending",
+            "--project",
+            "nha-8x24",
+            "--session",
+            "conv-1",
+            "--auto-defaults",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Chat {
+                allow_pending,
+                project,
+                session,
+                auto_defaults,
+                ..
+            } => {
+                assert!(allow_pending);
+                assert_eq!(project.as_deref(), Some("nha-8x24"));
+                assert_eq!(session.as_deref(), Some("conv-1"));
+                assert!(auto_defaults);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match Cli::try_parse_from(["eaa", "reply", "job-1", "--defaults", "--answers", "{}"])
+            .unwrap()
+            .command
+        {
+            Commands::Reply {
+                job_id,
+                defaults,
+                answers,
+                ..
+            } => {
+                assert_eq!(job_id, "job-1");
+                assert!(defaults);
+                assert_eq!(answers.as_deref(), Some("{}"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match Cli::try_parse_from(["eaa", "project", "rollback", "nha-8x24", "2"])
+            .unwrap()
+            .command
+        {
+            Commands::Project {
+                sub: ProjectCmd::Rollback { id, rev },
+            } => {
+                assert_eq!(id, "nha-8x24");
+                assert_eq!(rev, 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match Cli::try_parse_from([
+            "eaa",
+            "project",
+            "create",
+            "verify-8x24",
+            "--name",
+            "Nhà 8x24",
+            "--domain",
+            "cad.draft",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Project {
+                sub: ProjectCmd::Create { slug, name, domain },
+            } => {
+                assert_eq!(slug, "verify-8x24");
+                assert_eq!(name.as_deref(), Some("Nhà 8x24"));
+                assert_eq!(domain, "cad.draft");
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 
