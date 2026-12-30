@@ -32,11 +32,13 @@ use commands::{
 };
 use desktop_v2::{
     approve_destructive_action, approve_improvement_proposal, diagnose_tool_routing,
-    export_optimization_pack, get_llm_gateway_status, get_session_history,
-    import_optimization_pack, inspect_mcp_processes, list_improvement_proposals, list_synced_tools,
-    list_task_checkpoints, preview_optimization_pack, probe_local_readiness,
-    reject_improvement_proposal, resume_task_checkpoint, revert_last_improvement, rollback_snapshot,
-    send_message, switch_llm_route, sync_mcp_tools,
+    diff_project_revisions, export_optimization_pack, get_design_project, get_llm_gateway_status,
+    get_pending_clarification, get_session_history, import_optimization_pack,
+    inspect_mcp_processes, list_design_projects, list_improvement_proposals,
+    list_project_revisions, list_synced_tools, list_task_checkpoints, preview_optimization_pack,
+    probe_local_readiness, reject_improvement_proposal, resume_task_checkpoint,
+    revert_last_improvement, rollback_project_revision, rollback_snapshot, send_message,
+    submit_clarification, switch_llm_route, sync_mcp_tools,
 };
 use hidden_browser::{
     TauriHiddenBrowserBackend, on_research_browser_snapshot, research_bridge_plugin,
@@ -556,6 +558,13 @@ pub fn run() {
             get_session_history,
             approve_destructive_action,
             rollback_snapshot,
+            get_pending_clarification,
+            submit_clarification,
+            list_design_projects,
+            get_design_project,
+            list_project_revisions,
+            diff_project_revisions,
+            rollback_project_revision,
             list_synced_tools,
             diagnose_tool_routing,
             inspect_mcp_processes,

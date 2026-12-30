@@ -15,8 +15,10 @@ use agent_runtime::{
 };
 use agent_storage::{ChatLogEntry, ExecutionPlan, normalize_absolute_path, secrets};
 use agent_types::{
-    AppConfig, Approval, ApprovalKind, GatewayRouteConfig, HitlLevel, Job, JobStatus,
-    McpServerConfig, McpTransportKind, Message, MessageRole, PermissionTier, SnapshotRecord,
+    AppConfig, Approval, ApprovalKind, ClarificationQuestion, ClarificationRecord,
+    DesignProjectPhase, DesignProjectRecord, DesignRevisionDiff, DesignRevisionRecord,
+    GatewayRouteConfig, HitlLevel, Job, JobStatus, McpServerConfig, McpTransportKind, Message,
+    MessageRole, PermissionTier, SnapshotRecord,
 };
 use chrono::{DateTime, Utc};
 use llm_gateway::{CallRecord, ProviderKind, UsageLedger, WebProviderKind, WebProviderStatus};
@@ -1158,7 +1160,13 @@ fn poll_job_stream_once(
     }
     let is_terminal_or_wait = matches!(
         status_str.as_str(),
-        "completed" | "failed" | "waiting_approval" | "paused" | "cancelled" | "rolled_back"
+        "completed"
+            | "failed"
+            | "waiting_approval"
+            | "awaiting_input"
+            | "paused"
+            | "cancelled"
+            | "rolled_back"
     );
     if cursor.last_status.as_deref() != Some(status_str.as_str())
         && (force_messages_check || !is_terminal_or_wait)
@@ -3742,6 +3750,331 @@ pub async fn import_optimization_pack(
     })
     .await
     .map_err(|e| format!("import_optimization_pack join error: {e}"))?
+}
+
+// ---- Phase 3: Global Clarification Protocol & Multi-Session Design Projects ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClarificationRecordDto {
+    pub id: String,
+    pub job_id: String,
+    pub session_id: Option<String>,
+    pub round_no: i64,
+    pub status: String,
+    pub domain: String,
+    pub reason: String,
+    pub questions: Vec<ClarificationQuestion>,
+    pub answers: Option<serde_json::Value>,
+    pub used_defaults: bool,
+    pub created_at: String,
+    pub answered_at: Option<String>,
+}
+
+impl ClarificationRecordDto {
+    fn from_record(r: ClarificationRecord) -> Self {
+        let questions = r.parse_questions().unwrap_or_default();
+        let answers = r.parse_answers().ok().flatten();
+        Self {
+            id: r.id,
+            job_id: r.job_id,
+            session_id: r.session_id,
+            round_no: r.round_no,
+            status: r.status.as_str().to_string(),
+            domain: r.domain,
+            reason: r.reason,
+            questions,
+            answers,
+            used_defaults: r.used_defaults,
+            created_at: r.created_at.to_rfc3339(),
+            answered_at: r.answered_at.map(|d| d.to_rfc3339()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesignProjectDto {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub domain: String,
+    pub root_dir: String,
+    pub phase: DesignProjectPhase,
+    pub active_revision_id: Option<String>,
+    pub latest_manifest_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl DesignProjectDto {
+    fn from_record(p: DesignProjectRecord) -> Self {
+        Self {
+            id: p.id,
+            slug: p.slug,
+            title: p.name,
+            domain: p.domain,
+            root_dir: p.root_path,
+            phase: p.phase,
+            active_revision_id: p.active_revision_id,
+            latest_manifest_json: p.latest_manifest_json,
+            created_at: p.created_at.to_rfc3339(),
+            updated_at: p.updated_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesignRevisionDto {
+    pub id: String,
+    pub project_id: String,
+    pub rev_no: i64,
+    pub parent_rev_id: Option<String>,
+    pub slug: String,
+    pub summary: String,
+    pub dir_path: String,
+    pub manifest_json: String,
+    pub files_json: String,
+    pub created_by_job_id: Option<String>,
+    pub created_at: String,
+}
+
+impl DesignRevisionDto {
+    fn from_record(r: DesignRevisionRecord, project_root: Option<&str>) -> Self {
+        let dir_path = project_root
+            .map(|root| {
+                std::path::Path::new(root)
+                    .join("revisions")
+                    .join(&r.label)
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        Self {
+            id: r.id,
+            project_id: r.project_id,
+            rev_no: r.rev_no,
+            parent_rev_id: r.parent_rev_id,
+            slug: r.label,
+            summary: r.instruction,
+            dir_path,
+            manifest_json: r.manifest_json,
+            files_json: r.artifacts_json,
+            created_by_job_id: r.job_id,
+            created_at: r.created_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesignRevisionDiffDto {
+    pub project_id: String,
+    pub rev_a: i64,
+    pub rev_b: i64,
+    pub manifest_changes: Vec<serde_json::Value>,
+    pub added_files: Vec<String>,
+    pub removed_files: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub summary: String,
+}
+
+impl DesignRevisionDiffDto {
+    fn from_diff(d: DesignRevisionDiff) -> Self {
+        let manifest_changes = d
+            .changed_fields
+            .into_iter()
+            .filter_map(|c| serde_json::to_value(c).ok())
+            .collect();
+        let mut added_files = Vec::new();
+        let mut removed_files = Vec::new();
+        let mut changed_files = Vec::new();
+        for delta in d.artifact_deltas {
+            match delta.status.as_str() {
+                "added" => added_files.push(delta.rel_path),
+                "removed" => removed_files.push(delta.rel_path),
+                "modified" | "changed" => changed_files.push(delta.rel_path),
+                _ if delta.blake3_changed => changed_files.push(delta.rel_path),
+                _ => {}
+            }
+        }
+        Self {
+            project_id: d.project_id,
+            rev_a: d.from_rev_no,
+            rev_b: d.to_rev_no,
+            manifest_changes,
+            added_files,
+            removed_files,
+            changed_files,
+            summary: d.summary,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_pending_clarification(
+    state: State<'_, SharedAppState>,
+    job_id: String,
+) -> Result<Option<ClarificationRecordDto>, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let rec = state_arc
+            .runtime
+            .get_pending_clarification(&job_id)
+            .map_err(err_str)?;
+        Ok(rec.map(ClarificationRecordDto::from_record))
+    })
+    .await
+    .map_err(|e| format!("get_pending_clarification join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn submit_clarification(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    job_id: String,
+    answers: serde_json::Value,
+    use_defaults: bool,
+    free_text: Option<String>,
+) -> Result<Job, String> {
+    let rt = Arc::clone(&state.runtime);
+    let mut job = rt
+        .submit_clarification(
+            &job_id,
+            Some(answers),
+            use_defaults,
+            free_text.as_deref(),
+        )
+        .map_err(err_str)?;
+
+    let slot = state.try_reserve_job_slot(&job_id)?;
+    let guard = rt.try_acquire_job_guard(&job_id).map_err(err_str)?;
+    let emitter = StreamEmitter::from_state(state.inner().as_ref(), Some(&app));
+    let cursor = WatchCursor::snapshot_existing(&rt, &job_id, Some("executing"));
+    let route_id = state.active_route_id();
+
+    emitter.emit_stream(AgentStreamEvent::StatusChanged {
+        job_id: job_id.clone(),
+        status: "executing".to_string(),
+        error: None,
+        timestamp: now_iso(),
+    });
+    emitter.emit_job_status(&job_id, "executing", None);
+
+    let bg_rt = Arc::clone(&rt);
+    let bg_job_id = job_id.clone();
+    spawn_watched_background_job(
+        emitter,
+        job_id,
+        route_id,
+        cursor,
+        slot,
+        "submit_clarification",
+        async move { bg_rt.run_with_guard(&bg_job_id, guard).await },
+    );
+
+    job.status = JobStatus::Executing;
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn list_design_projects(
+    state: State<'_, SharedAppState>,
+) -> Result<Vec<DesignProjectDto>, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let list = state_arc
+            .runtime
+            .list_design_projects()
+            .map_err(err_str)?;
+        Ok(list.into_iter().map(DesignProjectDto::from_record).collect())
+    })
+    .await
+    .map_err(|e| format!("list_design_projects join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_design_project(
+    state: State<'_, SharedAppState>,
+    id_or_slug: String,
+) -> Result<Option<DesignProjectDto>, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let proj = state_arc
+            .runtime
+            .get_design_project(&id_or_slug)
+            .map_err(err_str)?;
+        Ok(proj.map(DesignProjectDto::from_record))
+    })
+    .await
+    .map_err(|e| format!("get_design_project join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_project_revisions(
+    state: State<'_, SharedAppState>,
+    project_id: String,
+) -> Result<Vec<DesignRevisionDto>, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let proj = state_arc
+            .runtime
+            .get_design_project(&project_id)
+            .map_err(err_str)?;
+        let root_ref = proj.as_ref().map(|p| p.root_path.as_str());
+        let revs = state_arc
+            .runtime
+            .list_project_revisions(&project_id)
+            .map_err(err_str)?;
+        Ok(revs
+            .into_iter()
+            .map(|r| DesignRevisionDto::from_record(r, root_ref))
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("list_project_revisions join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn diff_project_revisions(
+    state: State<'_, SharedAppState>,
+    project_id: String,
+    rev_a: i64,
+    rev_b: i64,
+) -> Result<DesignRevisionDiffDto, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let diff = state_arc
+            .runtime
+            .diff_project_revisions(&project_id, rev_a, rev_b)
+            .map_err(err_str)?;
+        Ok(DesignRevisionDiffDto::from_diff(diff))
+    })
+    .await
+    .map_err(|e| format!("diff_project_revisions join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rollback_project_revision(
+    state: State<'_, SharedAppState>,
+    project_id: String,
+    target_rev_no: i64,
+) -> Result<DesignRevisionDto, String> {
+    let state_arc = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let project = state_arc
+            .runtime
+            .get_design_project(&project_id)
+            .map_err(err_str)?
+            .ok_or_else(|| format!("Không tìm thấy dự án thiết kế `{project_id}`."))?;
+        let new_rev = state_arc
+            .runtime
+            .rollback_project_revision(&project.id, target_rev_no, None, None)
+            .map_err(err_str)?;
+        Ok(DesignRevisionDto::from_record(
+            new_rev,
+            Some(&project.root_path),
+        ))
+    })
+    .await
+    .map_err(|e| format!("rollback_project_revision join error: {e}"))?
 }
 
 #[cfg(test)]

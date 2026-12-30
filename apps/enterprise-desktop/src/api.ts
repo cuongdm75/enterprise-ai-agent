@@ -8,6 +8,7 @@ export type JobStatus =
   | "executing"
   | "paused"
   | "waiting_approval"
+  | "awaiting_input"
   | "verifying"
   | "completed"
   | "failed"
@@ -73,6 +74,107 @@ export interface Approval {
   reviewer_note: string | null;
   created_at: string;
   decided_at: string | null;
+}
+
+// ---- Phase 3: Global Clarification Protocol & Multi-Session Design Projects ----
+
+export type ClarificationInputType =
+  | "select"
+  | "multi_select"
+  | "number"
+  | "text"
+  | "boolean"
+  | "file_path";
+
+export type ClarificationStatus =
+  | "pending"
+  | "answered"
+  | "skipped_defaults"
+  | "superseded";
+
+export interface ClarificationOption {
+  value: string;
+  label: string;
+  description?: string | null;
+}
+
+export interface ClarificationValidation {
+  min?: number | null;
+  max?: number | null;
+  unit?: string | null;
+  pattern?: string | null;
+}
+
+export interface ClarificationQuestion {
+  id: string;
+  prompt: string;
+  input_type: ClarificationInputType;
+  options?: ClarificationOption[];
+  default?: unknown;
+  required: boolean;
+  rationale?: string | null;
+  validation?: ClarificationValidation | null;
+}
+
+export interface ClarificationRecord {
+  id: string;
+  job_id: string;
+  session_id: string | null;
+  round_no: number;
+  status: ClarificationStatus;
+  domain: string;
+  reason: string;
+  questions: ClarificationQuestion[];
+  answers: Record<string, unknown> | null;
+  used_defaults: boolean;
+  created_at: string;
+  answered_at: string | null;
+}
+
+export type DesignProjectPhase =
+  | "brief"
+  | "clarifying"
+  | "detail_2d"
+  | "detail_3d"
+  | "iterating"
+  | "finalized";
+
+export interface DesignProjectRecord {
+  id: string;
+  slug: string;
+  title: string;
+  domain: string;
+  root_dir: string;
+  phase: DesignProjectPhase;
+  active_revision_id: string | null;
+  latest_manifest_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DesignRevisionRecord {
+  id: string;
+  project_id: string;
+  rev_no: number;
+  parent_rev_id: string | null;
+  slug: string;
+  summary: string;
+  dir_path: string;
+  manifest_json: string;
+  files_json: string;
+  created_by_job_id: string | null;
+  created_at: string;
+}
+
+export interface DesignRevisionDiff {
+  project_id: string;
+  rev_a: number;
+  rev_b: number;
+  manifest_changes: Record<string, unknown>[];
+  added_files: string[];
+  removed_files: string[];
+  changed_files: string[];
+  summary: string;
 }
 
 export interface TaskRecord {
@@ -2110,4 +2212,37 @@ export const api = {
     invoke<EaaUpdateSettingsDto>("eaa_get_update_settings"),
   eaaSaveUpdateSettings: (input: SaveEaaUpdateSettingsInput) =>
     invoke<EaaUpdateSettingsDto>("eaa_save_update_settings", { input }),
+
+  // ---- Phase 3: Global Clarification Protocol & Multi-Session Design Projects ----
+  getPendingClarification: (jobId: string) =>
+    invoke<ClarificationRecord | null>("get_pending_clarification", { jobId }),
+  submitClarification: (
+    jobId: string,
+    answers: Record<string, unknown>,
+    useDefaults: boolean,
+    freeText?: string,
+  ) =>
+    invoke<Job>("submit_clarification", {
+      jobId,
+      answers,
+      useDefaults,
+      freeText: freeText ?? null,
+    }),
+  listDesignProjects: () =>
+    invoke<DesignProjectRecord[]>("list_design_projects"),
+  getDesignProject: (idOrSlug: string) =>
+    invoke<DesignProjectRecord | null>("get_design_project", { idOrSlug }),
+  listProjectRevisions: (projectId: string) =>
+    invoke<DesignRevisionRecord[]>("list_project_revisions", { projectId }),
+  diffProjectRevisions: (projectId: string, revA: number, revB: number) =>
+    invoke<DesignRevisionDiff>("diff_project_revisions", {
+      projectId,
+      revA,
+      revB,
+    }),
+  rollbackProjectRevision: (projectId: string, targetRevNo: number) =>
+    invoke<DesignRevisionRecord>("rollback_project_revision", {
+      projectId,
+      targetRevNo,
+    }),
 };

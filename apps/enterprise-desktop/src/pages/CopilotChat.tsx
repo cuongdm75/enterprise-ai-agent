@@ -8,6 +8,7 @@ import {
   ArtifactDto,
   ChatLogEntry,
   ChatMessageItem,
+  ClarificationRecord,
   ConversationSummaryDto,
   ExecutionPlan,
   formatCostUsd,
@@ -56,6 +57,7 @@ import CitationChips, {
   hybridHitToCitationChip,
   parseCitationString,
 } from "../components/CitationChips";
+import ClarificationCard from "../components/ClarificationCard";
 import ExecutionPlanTracker, { LiveToolCallItem } from "../components/ExecutionPlanTracker";
 import HitlApprovalModal from "../components/HitlApprovalModal";
 import ResearchSourceCards, { ResearchProgressBanner } from "../components/ResearchSourceCards";
@@ -514,6 +516,10 @@ export default function CopilotChat({
   const [liveToolCalls, setLiveToolCalls] = useState<LiveToolCallItem[]>([]);
   const [liveApproval, setLiveApproval] = useState<PendingApprovalDto | null>(null);
   const [hitlModalOpen, setHitlModalOpen] = useState(false);
+  const [pendingClarification, setPendingClarification] = useState<ClarificationRecord | null>(
+    null,
+  );
+  const [dismissedClarificationId, setDismissedClarificationId] = useState<string | null>(null);
 
   const [liveTokens, setLiveTokens] = useState<{
     tokenIn: number;
@@ -1504,6 +1510,31 @@ export default function CopilotChat({
   };
 
   const isWaitingApproval = detail?.job.status === "waiting_approval";
+  const isAwaitingInput = detail?.job.status === "awaiting_input";
+
+  useEffect(() => {
+    const jobId = detail?.job.id ?? null;
+    if (!jobId || !isAwaitingInput) {
+      setPendingClarification(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getPendingClarification(jobId)
+      .then((rec) => {
+        if (!cancelled) {
+          setPendingClarification(rec);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPendingClarification(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detail?.job.id, isAwaitingInput]);
 
   const handleSend = async () => {
     const text = input.trim();
@@ -2531,7 +2562,9 @@ export default function CopilotChat({
           <div className="toolbar chat-header-toolbar">
             {detail && (
               <>
-                <span className={`badge ${isWaitingApproval ? "warn" : "primary"}`}>
+                <span
+                  className={`badge ${isWaitingApproval || isAwaitingInput ? "warn" : "primary"}`}
+                >
                   {detail.job.status}
                 </span>
                 {(() => {
@@ -2975,6 +3008,51 @@ export default function CopilotChat({
           )}
           <div ref={messagesEndRef} />
         </div>
+
+        {isAwaitingInput && pendingClarification && (
+          pendingClarification.id !== dismissedClarificationId ? (
+            <div style={{ padding: "0 14px 8px" }}>
+              <ClarificationCard
+                record={pendingClarification}
+                onDismiss={() => setDismissedClarificationId(pendingClarification.id)}
+                onSubmitted={(updatedJob, usedDefaults) => {
+                  setPendingClarification(null);
+                  setDismissedClarificationId(null);
+                  setDetail((prev) =>
+                    prev && prev.job.id === updatedJob.id
+                      ? { ...prev, job: updatedJob }
+                      : prev,
+                  );
+                  setInfoMsg(
+                    usedDefaults
+                      ? "Đã áp dụng mặc định hợp lý — Agent đang tiếp tục..."
+                      : "Đã gửi câu trả lời — Agent đang tiếp tục...",
+                  );
+                  if (updatedJob.id && activeConversationId) {
+                    void loadConversations();
+                  }
+                }}
+              />
+            </div>
+          ) : (
+            <div
+              style={{
+                padding: "0 14px 8px",
+                display: "flex",
+                justifyContent: "flex-end",
+              }}
+            >
+              <button
+                type="button"
+                className="badge warn"
+                style={{ cursor: "pointer", padding: "5px 10px", fontSize: 12 }}
+                onClick={() => setDismissedClarificationId(null)}
+              >
+                Hiện câu hỏi làm rõ (Vòng {pendingClarification.round_no})
+              </button>
+            </div>
+          )
+        )}
 
         {isWaitingApproval && (() => {
           const gateKind =

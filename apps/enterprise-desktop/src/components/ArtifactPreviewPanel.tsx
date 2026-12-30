@@ -1,5 +1,12 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ArtifactDto, ArtifactPreviewDto } from "../api";
+import {
+  api,
+  ArtifactDto,
+  ArtifactPreviewDto,
+  DesignProjectRecord,
+  DesignRevisionDiff,
+  DesignRevisionRecord,
+} from "../api";
 import { useDialogA11y } from "../hooks/useDialogA11y";
 import { badgeClassForKind, openArtifactExternal } from "../utils/artifacts";
 
@@ -251,6 +258,11 @@ function ArtifactPreviewPanel({
   const [submittingEdit, setSubmittingEdit] = useState(false);
   const [exportingDocx, setExportingDocx] = useState(false);
   const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
+  const [matchedProject, setMatchedProject] = useState<DesignProjectRecord | null>(null);
+  const [revisions, setRevisions] = useState<DesignRevisionRecord[]>([]);
+  const [selectedRevNo, setSelectedRevNo] = useState<number | null>(null);
+  const [revisionDiff, setRevisionDiff] = useState<DesignRevisionDiff | null>(null);
+  const [rollingBackRev, setRollingBackRev] = useState(false);
   const closeZoom = useCallback(() => setZoomImageUrl(null), []);
   const zoomDialogRef = useDialogA11y<HTMLDivElement>({
     open: Boolean(zoomImageUrl),
@@ -284,6 +296,82 @@ function ArtifactPreviewPanel({
     return artifacts[0];
   }, [artifacts, selectedPath]);
 
+  useEffect(() => {
+    const filePath = selectedArtifact?.filePath;
+    if (!filePath) {
+      setMatchedProject(null);
+      setRevisions([]);
+      setSelectedRevNo(null);
+      setRevisionDiff(null);
+      return;
+    }
+    const normFile = filePath.replace(/\//g, "\\").toLowerCase();
+    let cancelled = false;
+    api
+      .listDesignProjects()
+      .then(async (projects) => {
+        if (cancelled) return;
+        const hit =
+          projects.find((p) => {
+            const normRoot = p.root_dir.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+            return (
+              normRoot.length > 0 &&
+              (normFile === normRoot || normFile.startsWith(`${normRoot}\\`))
+            );
+          }) ?? null;
+        setMatchedProject(hit);
+        if (!hit) {
+          setRevisions([]);
+          setSelectedRevNo(null);
+          setRevisionDiff(null);
+          return;
+        }
+        const revs = await api.listProjectRevisions(hit.id);
+        if (cancelled) return;
+        setRevisions(revs);
+        const activeRev =
+          revs.find((r) => r.id === hit.active_revision_id)?.rev_no ??
+          (revs.length > 0 ? revs[revs.length - 1].rev_no : null);
+        setSelectedRevNo(activeRev);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMatchedProject(null);
+          setRevisions([]);
+          setSelectedRevNo(null);
+          setRevisionDiff(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedArtifact?.filePath, refreshToken]);
+
+  useEffect(() => {
+    if (!matchedProject || selectedRevNo === null || revisions.length < 2) {
+      setRevisionDiff(null);
+      return;
+    }
+    const idx = revisions.findIndex((r) => r.rev_no === selectedRevNo);
+    const prevRev = idx > 0 ? revisions[idx - 1] : null;
+    if (!prevRev) {
+      setRevisionDiff(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .diffProjectRevisions(matchedProject.id, prevRev.rev_no, selectedRevNo)
+      .then((diff) => {
+        if (!cancelled) setRevisionDiff(diff);
+      })
+      .catch(() => {
+        if (!cancelled) setRevisionDiff(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [matchedProject, revisions, selectedRevNo]);
+
   const loadPreview = useCallback(async (filePath: string) => {
     const reqId = ++reqIdRef.current;
     setLoading(true);
@@ -302,6 +390,36 @@ function ArtifactPreviewPanel({
       }
     }
   }, []);
+
+  const handleRollbackRevision = useCallback(async () => {
+    if (!matchedProject || selectedRevNo === null || rollingBackRev) return;
+    setRollingBackRev(true);
+    setError(null);
+    setInfoMsg(null);
+    try {
+      const created = await api.rollbackProjectRevision(
+        matchedProject.id,
+        selectedRevNo,
+      );
+      const updatedRevs = await api.listProjectRevisions(matchedProject.id);
+      if (!mountedRef.current) return;
+      setRevisions(updatedRevs);
+      setMatchedProject((prev) =>
+        prev ? { ...prev, active_revision_id: created.id } : prev,
+      );
+      setSelectedRevNo(created.rev_no);
+      setInfoMsg(
+        `Đã khôi phục phiên bản v${selectedRevNo} thành bản mới v${created.rev_no} (không mất lịch sử).`,
+      );
+      if (selectedArtifact?.filePath) {
+        void loadPreview(selectedArtifact.filePath);
+      }
+    } catch (e) {
+      if (mountedRef.current) setError(String(e));
+    } finally {
+      if (mountedRef.current) setRollingBackRev(false);
+    }
+  }, [matchedProject, selectedRevNo, rollingBackRev, selectedArtifact?.filePath, loadPreview]);
 
   useEffect(() => {
     if (selectedArtifact?.filePath) {
@@ -505,6 +623,85 @@ function ArtifactPreviewPanel({
           </div>
         </div>
       </div>
+
+      {matchedProject && revisions.length > 0 && (
+        <div
+          className="artifact-revision-bar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            padding: "7px 10px",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--surface-alt)",
+            fontSize: 12,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className="badge primary" style={{ fontSize: 11 }}>
+              {matchedProject.title}
+            </span>
+            <label htmlFor="design-rev-select" style={{ color: "var(--muted)" }}>
+              Phiên bản:
+            </label>
+            <select
+              id="design-rev-select"
+              value={selectedRevNo ?? ""}
+              disabled={rollingBackRev}
+              onChange={(e) => setSelectedRevNo(Number(e.target.value))}
+              style={{
+                padding: "3px 8px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-strong)",
+                background: "var(--surface)",
+                color: "var(--text)",
+                fontSize: 12,
+              }}
+            >
+              {revisions.map((rev) => (
+                <option key={rev.id} value={rev.rev_no}>
+                  v{rev.rev_no} — {rev.summary || rev.slug}
+                  {rev.id === matchedProject.active_revision_id ? " (hiện tại)" : ""}
+                </option>
+              ))}
+            </select>
+            {revisionDiff?.summary && (
+              <span
+                className="badge"
+                title={revisionDiff.summary}
+                style={{
+                  maxWidth: 260,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontSize: 11,
+                  background: "var(--primary-soft)",
+                  color: "var(--primary)",
+                }}
+              >
+                Δ v{revisionDiff.rev_a}→v{revisionDiff.rev_b}: {revisionDiff.summary}
+              </span>
+            )}
+          </div>
+          {selectedRevNo !== null &&
+            revisions.find((r) => r.rev_no === selectedRevNo)?.id !==
+              matchedProject.active_revision_id && (
+              <button
+                type="button"
+                className="artifact-action-btn"
+                disabled={rollingBackRev}
+                onClick={() => void handleRollbackRevision()}
+                title="Tạo phiên bản mới từ bản cũ này mà không xóa lịch sử"
+                style={{ fontSize: 11.5, padding: "4px 10px" }}
+              >
+                {rollingBackRev ? "Đang khôi phục..." : "Khôi phục phiên bản này"}
+              </button>
+            )}
+        </div>
+      )}
 
       {infoMsg && (
         <div className="warn-box" style={{ fontSize: 12, padding: "7px 10px", flexShrink: 0 }}>
