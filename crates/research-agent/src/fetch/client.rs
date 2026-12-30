@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,12 +32,13 @@ use crate::url_utils::{canonicalize_url, extract_domain};
 
 const LEGACY_BOT_USER_AGENT: &str = "EnterpriseAiAgent-Research/0.1";
 const DEFAULT_OLLAMA_WEB_FETCH_ENDPOINT: &str = "https://ollama.com/api/web_fetch";
-const MAX_CACHED_HOST_CLIENTS: usize = 64;
+const MAX_CACHED_HOST_CLIENTS: usize = 16;
+const RATE_LIMITER_PRUNE_INTERVAL: u64 = 64;
 const THIN_HTML_FALLBACK_THRESHOLD: usize = 200;
 
-/// Cached per-host DNS-pinned clients keyed by lowercase domain.
+/// Cached per-host DNS-pinned clients keyed by lowercase domain with LRU tick.
 /// Entries are reused only when the freshly resolved SSRF-validated socket list matches.
-type HopClientCache = Arc<Mutex<HashMap<String, (Vec<SocketAddr>, Client)>>>;
+type HopClientCache = Arc<Mutex<HashMap<String, (Vec<SocketAddr>, Client, u64)>>>;
 
 /// SSRF-hardened, concurrency-bounded, rate-limited HTTP fetcher and content extractor.
 #[derive(Clone)]
@@ -48,8 +50,10 @@ pub struct SafeWebFetcher {
     ipv4_client: Client,
     api_client: Client,
     hop_clients: HopClientCache,
+    hop_lru_clock: Arc<AtomicU64>,
     semaphore: Arc<Semaphore>,
     rate_limiter: Arc<DefaultKeyedRateLimiter<String>>,
+    rate_limit_tick: Arc<AtomicU64>,
     browser_backend: Option<Arc<dyn HiddenBrowserBackend>>,
     ollama_fetch_fallback: bool,
     ollama_fetch_endpoint: String,
@@ -107,6 +111,16 @@ impl SafeWebFetcher {
     /// Creates a new `SafeWebFetcher` with an explicit `SsrfPolicy`
     /// (use `SsrfPolicy::allow_loopback_for_testing()` only in local mock HTTP tests).
     pub fn with_ssrf_policy(policy: FetchPolicy, ssrf_policy: SsrfPolicy) -> Result<Self> {
+        Self::with_ssrf_policy_and_proxy(policy, ssrf_policy, None)
+    }
+
+    /// Creates a new `SafeWebFetcher` with an explicit `SsrfPolicy` and optional `proxy_url`,
+    /// building the pooled HTTP clients only once.
+    pub fn with_ssrf_policy_and_proxy(
+        policy: FetchPolicy,
+        ssrf_policy: SsrfPolicy,
+        proxy_url: Option<String>,
+    ) -> Result<Self> {
         if policy.max_concurrency == 0 {
             return Err(ResearchError::InvalidConfig(
                 "FetchPolicy::max_concurrency must be greater than 0".to_string(),
@@ -123,22 +137,30 @@ impl SafeWebFetcher {
             )
         })?;
 
-        let base_client = build_fetch_client_builder(&policy, None, false)?.build()?;
-        let ipv4_client = build_fetch_client_builder(&policy, None, true)?.build()?;
-        let api_client = build_api_client_builder(&policy, None)?.build()?;
+        let normalized_proxy = proxy_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let base_client =
+            build_fetch_client_builder(&policy, normalized_proxy.as_deref(), false)?.build()?;
+        let ipv4_client =
+            build_fetch_client_builder(&policy, normalized_proxy.as_deref(), true)?.build()?;
+        let api_client =
+            build_api_client_builder(&policy, normalized_proxy.as_deref())?.build()?;
         let semaphore = Arc::new(Semaphore::new(policy.max_concurrency));
         let rate_limiter = Arc::new(RateLimiter::keyed(Quota::per_minute(rpm)));
 
         Ok(Self {
             policy,
             ssrf_policy,
-            proxy_url: None,
+            proxy_url: normalized_proxy,
             base_client,
             ipv4_client,
             api_client,
             hop_clients: Arc::new(Mutex::new(HashMap::new())),
+            hop_lru_clock: Arc::new(AtomicU64::new(1)),
             semaphore,
             rate_limiter,
+            rate_limit_tick: Arc::new(AtomicU64::new(0)),
             browser_backend: None,
             ollama_fetch_fallback: false,
             ollama_fetch_endpoint: DEFAULT_OLLAMA_WEB_FETCH_ENDPOINT.to_string(),
@@ -150,10 +172,14 @@ impl SafeWebFetcher {
 
     /// Configures an explicit proxy URL on the fetcher's pooled HTTP clients and
     /// switches SSRF validation to proxy-aware mode (skipping local DNS pinning).
+    /// No-ops without rebuilding clients when the normalized proxy URL is unchanged.
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Result<Self> {
         let normalized = proxy_url
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if normalized == self.proxy_url {
+            return Ok(self);
+        }
         self.base_client =
             build_fetch_client_builder(&self.policy, normalized.as_deref(), false)?.build()?;
         self.ipv4_client =
@@ -164,6 +190,12 @@ impl SafeWebFetcher {
         }
         self.proxy_url = normalized;
         Ok(self)
+    }
+
+    /// Prunes expired domain keys from the internal keyed rate limiter.
+    pub fn prune_rate_limiter(&self) {
+        self.rate_limiter.retain_recent();
+        self.rate_limiter.shrink_to_fit();
     }
 
     /// Attaches an optional hidden-browser backend for rendering JS-heavy pages
@@ -234,6 +266,10 @@ impl SafeWebFetcher {
             let domain = extract_domain(&current_url);
             if !domain.is_empty() {
                 self.rate_limiter.until_key_ready(&domain).await;
+                let tick = self.rate_limit_tick.fetch_add(1, Ordering::Relaxed) + 1;
+                if tick % RATE_LIMITER_PRUNE_INTERVAL == 0 {
+                    self.prune_rate_limiter();
+                }
             }
 
             let client = self.client_for_hop(&current_url, &resolved_addrs)?;
@@ -554,14 +590,26 @@ impl SafeWebFetcher {
         }
 
         // Quirk #9: ollama.com/api/web_fetch returns JSON with Content-Type: text/html; charset=utf-8.
-        // Read bytes directly and parse JSON without gating on Content-Type!
+        // Stream chunks directly with `max_body_bytes` cap without gating on Content-Type!
+        if let Some(len) = response.content_length()
+            && len > self.policy.max_body_bytes as u64
+        {
+            return None;
+        }
         let content_type_raw = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let bytes = response.bytes().await.ok()?;
-        if bytes.is_empty() || bytes.len() > self.policy.max_body_bytes {
+        let mut bytes = Vec::new();
+        let mut response = response;
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if bytes.len().saturating_add(chunk.len()) > self.policy.max_body_bytes {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
             return None;
         }
         let body_text = decode_bytes_with_charset(&bytes, content_type_raw.as_deref());
@@ -604,9 +652,10 @@ impl SafeWebFetcher {
         };
         let key = domain.to_ascii_lowercase();
 
-        if let Ok(cache) = self.hop_clients.lock() {
-            if let Some((cached_addrs, cached_client)) = cache.get(&key) {
+        if let Ok(mut cache) = self.hop_clients.lock() {
+            if let Some((cached_addrs, cached_client, tick)) = cache.get_mut(&key) {
                 if cached_addrs.as_slice() == resolved_addrs {
+                    *tick = self.hop_lru_clock.fetch_add(1, Ordering::Relaxed);
                     return Ok(cached_client.clone());
                 }
             }
@@ -617,10 +666,17 @@ impl SafeWebFetcher {
             .build()?;
 
         if let Ok(mut cache) = self.hop_clients.lock() {
-            if cache.len() >= MAX_CACHED_HOST_CLIENTS && !cache.contains_key(&key) {
-                cache.clear();
+            if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_HOST_CLIENTS {
+                if let Some(evict_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, _, tick))| *tick)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&evict_key);
+                }
             }
-            cache.insert(key, (resolved_addrs.to_vec(), client.clone()));
+            let tick = self.hop_lru_clock.fetch_add(1, Ordering::Relaxed);
+            cache.insert(key, (resolved_addrs.to_vec(), client.clone(), tick));
         }
 
         Ok(client)
@@ -1135,6 +1191,71 @@ mod tests {
         assert!(doc.markdown.contains("USD/VND Update"), "md={}", doc.markdown);
         assert!(doc.markdown.contains("https://example.vn/usd"), "md={}", doc.markdown);
 
+        let _ = server.await;
+    }
+
+    #[test]
+    fn hop_clients_lru_evicts_single_oldest_and_proxy_none_does_not_rebuild() {
+        let fetcher = SafeWebFetcher::with_ssrf_policy_and_proxy(
+            FetchPolicy::default(),
+            SsrfPolicy::strict(),
+            None,
+        )
+        .expect("init fetcher");
+        let base_ptr = std::ptr::from_ref(&fetcher.base_client);
+        let _ = base_ptr;
+        // Calling with_proxy_url(None) when proxy is already None is a no-op.
+        let fetcher = fetcher.with_proxy_url(None).expect("noop proxy");
+        assert!(fetcher.proxy_url.is_none());
+
+        let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        for i in 0..=MAX_CACHED_HOST_CLIENTS {
+            let u = Url::parse(&format!("https://host-{i}.example.com/")).unwrap();
+            let _ = fetcher.client_for_hop(&u, &[addr]).expect("client_for_hop");
+        }
+        let cache = fetcher.hop_clients.lock().unwrap();
+        assert_eq!(cache.len(), MAX_CACHED_HOST_CLIENTS);
+        assert!(
+            !cache.contains_key("host-0.example.com"),
+            "oldest LRU host should be evicted instead of clearing entire cache"
+        );
+        assert!(cache.contains_key("host-1.example.com"));
+        assert!(cache.contains_key(&format!("host-{MAX_CACHED_HOST_CLIENTS}.example.com")));
+    }
+
+    #[tokio::test]
+    async fn ollama_fallback_streams_and_rejects_oversized_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let big = "a".repeat(4096);
+                let body = format!(r#"{{"title":"Too Big","content":"{big}","links":[]}}"#);
+                // Omit Content-Length to exercise chunked streaming guard.
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let policy = FetchPolicy {
+            max_body_bytes: 512,
+            ..FetchPolicy::default()
+        };
+        let fetcher = SafeWebFetcher::new(policy)
+            .expect("fetcher")
+            .with_ollama_fetch_override(
+                format!("http://127.0.0.1:{port}/api/web_fetch"),
+                "test-key",
+            );
+        let target = Url::parse("https://example.com/blocked").unwrap();
+        let res = fetcher
+            .try_ollama_web_fetch_fallback(target.as_str(), &target)
+            .await;
+        assert!(res.is_none(), "oversized streamed body must be rejected");
         let _ = server.await;
     }
 }

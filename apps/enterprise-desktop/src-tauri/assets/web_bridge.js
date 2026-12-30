@@ -120,6 +120,9 @@
         document.addEventListener(
           "visibilitychange",
           (ev) => {
+            if (typeof syncDomWatcherVisibility === "function") {
+              syncDomWatcherVisibility();
+            }
             if (isNativeDocumentHidden()) {
               ev.stopImmediatePropagation();
             }
@@ -278,6 +281,11 @@
         xhrToAbort.abort();
       } catch (_) {}
     }
+    // Break any stalled promise chain so uncollected payloads cannot stay pinned across turns.
+    state.ipcChain = Promise.resolve();
+    if (typeof syncDomWatcherVisibility === "function") {
+      syncDomWatcherVisibility();
+    }
     return true;
   }
 
@@ -337,6 +345,9 @@
       if (wasActive) {
         state.streamCompletedForRequest = true;
         state.activeRequestId = null;
+        if (typeof syncDomWatcherVisibility === "function") {
+          syncDomWatcherVisibility();
+        }
       }
       if (state.streamBoundRequestId === reqId) {
         state.streamBoundRequestId = null;
@@ -2941,6 +2952,9 @@
     state.recentUnmatchedPostPaths = [];
     state.recentUnmatchedGetPaths = [];
     state.lastSubmitDiag = null;
+    if (typeof syncDomWatcherVisibility === "function") {
+      syncDomWatcherVisibility();
+    }
 
     try {
       if (isNewChat && (state.hasSentMessageInTab || !isFreshChatUrl())) {
@@ -3254,15 +3268,47 @@
     return null;
   }
 
+  let domWatcherObserver = null;
+  let domWatcherInterval = null;
+  let domWatcherDebounceTimer = null;
+
+  function stopDomWatcher() {
+    if (domWatcherDebounceTimer) {
+      clearTimeout(domWatcherDebounceTimer);
+      domWatcherDebounceTimer = null;
+    }
+    if (domWatcherObserver) {
+      try {
+        domWatcherObserver.disconnect();
+      } catch (_) {}
+      domWatcherObserver = null;
+    }
+    if (domWatcherInterval) {
+      clearInterval(domWatcherInterval);
+      domWatcherInterval = null;
+    }
+  }
+
   function startDomWatcher() {
-    let debounceTimer = null;
+    if (domWatcherObserver || domWatcherInterval) return;
+    if (isNativeDocumentHidden() && state.activeRequestId === null) {
+      return;
+    }
     const scheduleDetect = () => {
       // Pause DOM layout checks (getComputedStyle/getBoundingClientRect) while streaming
       if (state.activeRequestId !== null) return;
-      if (debounceTimer) return;
-      debounceTimer = setTimeout(() => {
-        debounceTimer = null;
+      if (isNativeDocumentHidden()) {
+        stopDomWatcher();
+        return;
+      }
+      if (domWatcherDebounceTimer) return;
+      domWatcherDebounceTimer = setTimeout(() => {
+        domWatcherDebounceTimer = null;
         if (state.activeRequestId !== null) return;
+        if (isNativeDocumentHidden()) {
+          stopDomWatcher();
+          return;
+        }
         try {
           detectPageState();
         } catch (_) {}
@@ -3280,14 +3326,27 @@
           childList: true,
           subtree: true,
         });
+        domWatcherObserver = observer;
       }
     } catch (_) {}
-    setInterval(() => {
+    domWatcherInterval = setInterval(() => {
       if (state.activeRequestId !== null) return;
+      if (isNativeDocumentHidden()) {
+        stopDomWatcher();
+        return;
+      }
       try {
         detectPageState();
       } catch (_) {}
     }, 5000);
+  }
+
+  function syncDomWatcherVisibility() {
+    if (isNativeDocumentHidden() && state.activeRequestId === null) {
+      stopDomWatcher();
+    } else if (document.readyState !== "loading") {
+      startDomWatcher();
+    }
   }
 
   if (document.readyState === "loading") {

@@ -284,6 +284,10 @@ impl PolicyEngine {
                 | "doc__xlsx_patch"
                 | "doc__pptx_patch"
                 | "doc__pdf_transform"
+                | "doc__pid_to_dxf"
+                | "doc__electrical_to_dxf"
+                | "doc__mechanical_to_dxf"
+                | "doc__mechanical_to_solid"
                 | "orchestrator__spawn_subagents"
                 | "commit_execution_plan"
         ) {

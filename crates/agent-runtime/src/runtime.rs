@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -320,6 +320,123 @@ pub struct SyncToolsReport {
 
 const MCP_WARMUP_PER_SERVER_TIMEOUT_SECS: u64 = 6;
 const MIN_REAL_WARMUP_BINARY_BYTES: u64 = 4096;
+const MAX_TRACE_PREVIEW_REFS: usize = 12;
+const MAX_SEEN_TRIGGER_FILES: usize = 4_096;
+const TRACE_SUMMARY_CACHE_CAP: usize = 64;
+const CONV_SUMMARY_CACHE_CAP: usize = 256;
+const RAG_CITATION_CACHE_CAP: usize = 64;
+const JOB_CITATION_HITS_CAP: usize = 128;
+
+#[derive(Debug)]
+struct BoundedLru<K, V> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLru<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn touch(&mut self, key: &K) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        self.touch(key);
+        self.map.get(key)
+    }
+
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key.clone(), value);
+            self.touch(&key);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.map.remove(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+}
+
+#[derive(Debug)]
+struct BoundedSet<K> {
+    cap: usize,
+    set: HashSet<K>,
+    order: VecDeque<K>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedSet<K> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: K) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeStreamDelta {
@@ -333,7 +450,8 @@ pub struct RuntimeStreamDelta {
 struct TraceSummary {
     citations: Vec<String>,
     citation_hits: Vec<HybridCitationHit>,
-    previews: Vec<PreviewImageDto>,
+    preview_refs: Vec<(String, String)>,
+    has_persisted_kb_event: bool,
     compaction_count: usize,
 }
 
@@ -375,15 +493,16 @@ pub struct AgentRuntime {
     #[allow(dead_code)]
     demo_processes: Mutex<Vec<DemoChild>>,
     cron_last_fired: Mutex<HashMap<String, Instant>>,
-    seen_trigger_files: Mutex<HashSet<String>>,
+    seen_trigger_files: Mutex<BoundedSet<String>>,
     latest_releases: RwLock<HashMap<String, ResolvedRelease>>,
-    job_citation_hits: RwLock<HashMap<String, Vec<HybridCitationHit>>>,
-    rag_citation_cache: Mutex<HashMap<String, (String, Vec<HybridCitationHit>)>>,
-    trace_summary_cache: Mutex<HashMap<String, (Option<SystemTime>, u64, TraceSummary)>>,
-    conv_summary_cache: Mutex<HashMap<String, (String, i64, usize, String)>>,
+    job_citation_hits: RwLock<BoundedLru<String, Vec<HybridCitationHit>>>,
+    rag_citation_cache: Mutex<BoundedLru<String, (String, Vec<HybridCitationHit>)>>,
+    trace_summary_cache: Mutex<BoundedLru<String, (Option<SystemTime>, u64, TraceSummary)>>,
+    conv_summary_cache: Mutex<BoundedLru<String, (String, i64, usize, String)>>,
     rules_cache: RwLock<Option<(Option<SystemTime>, u64, Vec<AgentRule>)>>,
     skills_cache: RwLock<Option<(u64, Vec<SkillDocument>)>>,
     dirs_ensured: AtomicBool,
+    swarm_sessions_backfilled: AtomicBool,
     startup_warmup_abort: Mutex<Option<tokio::task::AbortHandle>>,
     startup_warmup_cancel: Mutex<Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     stream_delta_tx: tokio::sync::broadcast::Sender<RuntimeStreamDelta>,
@@ -397,6 +516,14 @@ use std::collections::HashSet;
 impl Drop for AgentRuntime {
     fn drop(&mut self) {
         self.cancel_background_warmup();
+        if let Ok(mut slot) = self.app_discovery_bridge.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut slot) = self.idle_reaper.lock() {
+            *slot = None;
+        }
     }
 }
 
@@ -626,15 +753,16 @@ impl AgentRuntime {
             job_locks: Mutex::new(HashMap::new()),
             demo_processes: Mutex::new(Vec::new()),
             cron_last_fired: Mutex::new(HashMap::new()),
-            seen_trigger_files: Mutex::new(HashSet::new()),
+            seen_trigger_files: Mutex::new(BoundedSet::new(MAX_SEEN_TRIGGER_FILES)),
             latest_releases: RwLock::new(HashMap::new()),
-            job_citation_hits: RwLock::new(HashMap::new()),
-            rag_citation_cache: Mutex::new(HashMap::new()),
-            trace_summary_cache: Mutex::new(HashMap::new()),
-            conv_summary_cache: Mutex::new(HashMap::new()),
+            job_citation_hits: RwLock::new(BoundedLru::new(JOB_CITATION_HITS_CAP)),
+            rag_citation_cache: Mutex::new(BoundedLru::new(RAG_CITATION_CACHE_CAP)),
+            trace_summary_cache: Mutex::new(BoundedLru::new(TRACE_SUMMARY_CACHE_CAP)),
+            conv_summary_cache: Mutex::new(BoundedLru::new(CONV_SUMMARY_CACHE_CAP)),
             rules_cache: RwLock::new(None),
             skills_cache: RwLock::new(None),
             dirs_ensured: AtomicBool::new(true),
+            swarm_sessions_backfilled: AtomicBool::new(false),
             startup_warmup_abort: Mutex::new(None),
             startup_warmup_cancel: Mutex::new(None),
             stream_delta_tx,
@@ -744,17 +872,12 @@ impl AgentRuntime {
         }
         let mut target_session_ids = std::collections::BTreeSet::new();
         target_session_ids.insert(job_id.to_string());
-        if let Some(session) = self.storage.get_chat_session_by_job(job_id).ok().flatten() {
-            target_session_ids.insert(session.id);
-        }
         // `append_chat_log(job_id, ...)` auto-creates a `chat_sessions(id = job_id)` row, which
         // can shadow a distinct `chat_sessions(id != job_id, job_id = job_id)` row under
         // `get_chat_session_by_job`'s `WHERE id = ?1 OR job_id = ?1 LIMIT 1` lookup.
-        if let Ok(sessions) = self.storage.list_chat_sessions(None) {
-            for s in sessions {
-                if s.job_id.as_deref() == Some(job_id) {
-                    target_session_ids.insert(s.id);
-                }
+        if let Ok(session_ids) = self.storage.list_chat_session_ids_by_job(job_id) {
+            for sid in session_ids {
+                target_session_ids.insert(sid);
             }
         }
         for target_id in target_session_ids {
@@ -3437,7 +3560,9 @@ impl AgentRuntime {
         let candidates: &[&str] = match domain.trim().to_ascii_lowercase().as_str() {
             "cad.3d" | "solid" => &["solid", "cad"],
             "cad.qto" => &["cad", "grid", "word"],
-            "cad.house" | "cad.draft" | "cad" => &["cad", "vector"],
+            "cad.pid" | "cad.electrical" | "cad.mechanical" | "cad.house" | "cad.draft" | "cad" => {
+                &["cad", "vector"]
+            }
             "vector" | "design" => &["vector", "fig"],
             "deck" => &["deck"],
             "sheet" | "grid" => &["grid"],
@@ -3634,8 +3759,8 @@ impl AgentRuntime {
         let root = PathBuf::from(&project.root_path);
         Self::ensure_project_dirs(&root)?;
 
-        let existing_revs = self.storage.list_project_revisions(&project.id)?;
-        let next_rev_no = existing_revs.last().map(|r| r.rev_no + 1).unwrap_or(1);
+        let prev_rev = self.storage.get_latest_project_revision(&project.id)?;
+        let next_rev_no = prev_rev.as_ref().map(|r| r.rev_no + 1).unwrap_or(1);
         let safe_label = Self::project_slugify(label);
         let rev_dir_name = format!("v{next_rev_no:03}-{safe_label}");
         let rev_dir = root.join("revisions").join(&rev_dir_name);
@@ -3651,12 +3776,9 @@ impl AgentRuntime {
             let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let bytes_vec = fs::read(src)?;
-            let hash = blake3::hash(&bytes_vec).to_hex().to_string();
             let rev_dest = rev_dir.join(file_name);
-            fs::write(&rev_dest, &bytes_vec)?;
             let cur_dest = current_dir.join(file_name);
-            fs::write(&cur_dest, &bytes_vec)?;
+            let (hash, bytes_len) = stream_hash_and_copy_file(src, &rev_dest, &cur_dest)?;
             let kind = src
                 .extension()
                 .and_then(|e| e.to_str())
@@ -3666,7 +3788,7 @@ impl AgentRuntime {
                 kind,
                 rel_path: format!("current/{file_name}"),
                 blake3: Some(hash),
-                bytes: bytes_vec.len() as u64,
+                bytes: bytes_len,
             });
         }
 
@@ -3685,7 +3807,7 @@ impl AgentRuntime {
         new_rev.session_id = session_id.map(str::to_string);
         let stored = self.storage.append_design_revision(&new_rev)?;
 
-        if let Some(prev_rev) = existing_revs.last()
+        if let Some(prev_rev) = prev_rev.as_ref()
             && let Ok(diff) = self
                 .storage
                 .diff_project_revisions(&project.id, prev_rev.rev_no, stored.rev_no)
@@ -3750,10 +3872,9 @@ impl AgentRuntime {
                     if fname == "diff.json" {
                         continue;
                     }
-                    let data = fs::read(&src)?;
-                    fs::write(new_rev_dir.join(fname), &data)?;
+                    fs::copy(&src, new_rev_dir.join(fname))?;
                     if fname != "manifest.json" {
-                        fs::write(root.join("current").join(fname), &data)?;
+                        fs::copy(&src, root.join("current").join(fname))?;
                     }
                 }
             }
@@ -4026,15 +4147,31 @@ impl AgentRuntime {
                         &cfg.setup.roles,
                         &cfg.mcp.servers,
                     );
-                    let inferred_domain = match crate::intent::classify_cad_intent_scope(
+                    let scope = crate::intent::classify_cad_intent_scope(
                         text,
                         input_path,
                         &inferred_servers,
-                    ) {
-                        crate::intent::CadIntentScope::Model3d
-                        | crate::intent::CadIntentScope::CrossDomain2d3d => "cad.3d",
-                        crate::intent::CadIntentScope::Qto => "cad.qto",
-                        _ => "cad.draft",
+                    );
+                    let lower_text = text.to_lowercase();
+                    let inferred_domain = if crate::intent::has_pid_signal(&lower_text) {
+                        "cad.pid"
+                    } else if crate::intent::has_electrical_signal(&lower_text) {
+                        "cad.electrical"
+                    } else if crate::intent::has_mechanical_2d_signal(&lower_text)
+                        && !matches!(
+                            scope,
+                            crate::intent::CadIntentScope::Model3d
+                                | crate::intent::CadIntentScope::CrossDomain2d3d
+                        )
+                    {
+                        "cad.mechanical"
+                    } else {
+                        match scope {
+                            crate::intent::CadIntentScope::Model3d
+                            | crate::intent::CadIntentScope::CrossDomain2d3d => "cad.3d",
+                            crate::intent::CadIntentScope::Qto => "cad.qto",
+                            _ => "cad.draft",
+                        }
                     };
                     let proj = self.create_or_attach_design_project(
                         Some(key),
@@ -4122,9 +4259,10 @@ impl AgentRuntime {
         if let Some(ref proj) = attached_project {
             let rev_no = self
                 .storage
-                .list_project_revisions(&proj.id)
+                .get_latest_project_revision(&proj.id)
                 .ok()
-                .and_then(|revs| revs.last().map(|r| r.rev_no))
+                .flatten()
+                .map(|r| r.rev_no)
                 .unwrap_or(0);
             user_prompt.push_str("\n\n");
             user_prompt.push_str(&Self::format_active_project_context(proj, rev_no));
@@ -4160,7 +4298,13 @@ impl AgentRuntime {
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationSummaryDto>> {
-        let _ = self.storage.backfill_swarm_chat_sessions();
+        if self
+            .swarm_sessions_backfilled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = self.storage.backfill_swarm_chat_sessions();
+        }
         struct MetaRow {
             id: String,
             title: String,
@@ -4207,7 +4351,7 @@ impl AgentRuntime {
         let mut miss_ids: Vec<String> = Vec::new();
         let mut cached_hits: HashMap<String, (usize, String)> = HashMap::new();
         {
-            let cache = self
+            let mut cache = self
                 .conv_summary_cache
                 .lock()
                 .map_err(|_| anyhow::anyhow!("conv_summary_cache lock poisoned"))?;
@@ -4257,9 +4401,6 @@ impl AgentRuntime {
             }
 
             if let Ok(mut cache) = self.conv_summary_cache.lock() {
-                if cache.len() > 256 {
-                    cache.clear();
-                }
                 for r in &rows {
                     if let Some((cnt, last_msg)) = parsed_misses.get(&r.id) {
                         cache.insert(
@@ -4322,13 +4463,16 @@ impl AgentRuntime {
             locks.remove(job_id);
         }
         if let Ok(mut cache) = self.trace_summary_cache.lock() {
-            cache.remove(job_id);
+            cache.remove(&job_id.to_string());
         }
         if let Ok(mut cache) = self.conv_summary_cache.lock() {
-            cache.remove(job_id);
+            cache.remove(&job_id.to_string());
         }
         if let Ok(mut cache) = self.rag_citation_cache.lock() {
-            cache.remove(job_id);
+            cache.remove(&job_id.to_string());
+        }
+        if let Ok(mut cache) = self.job_citation_hits.write() {
+            cache.remove(&job_id.to_string());
         }
         Ok(())
     }
@@ -4615,8 +4759,8 @@ impl AgentRuntime {
                                 "cad.3d" => DesignProjectPhase::Detail3d,
                                 _ if self
                                     .storage
-                                    .list_project_revisions(&proj.id)
-                                    .map(|r| r.len() >= 2)
+                                    .count_project_revisions(&proj.id)
+                                    .map(|n| n >= 2)
                                     .unwrap_or(false) =>
                                 {
                                     DesignProjectPhase::Iterating
@@ -5027,8 +5171,8 @@ impl AgentRuntime {
         };
         let mtime = meta.modified().ok();
         let len = meta.len();
-        if let Ok(guard) = self.trace_summary_cache.lock()
-            && let Some((c_mtime, c_len, cached)) = guard.get(job_id)
+        if let Ok(mut guard) = self.trace_summary_cache.lock()
+            && let Some((c_mtime, c_len, cached)) = guard.get(&job_id.to_string())
             && *c_mtime == mtime
             && *c_len == len
         {
@@ -5036,9 +5180,6 @@ impl AgentRuntime {
         }
         let summary = read_trace_summary(&path);
         if let Ok(mut guard) = self.trace_summary_cache.lock() {
-            if guard.len() >= 64 {
-                guard.clear();
-            }
             guard.insert(job_id.to_string(), (mtime, len, summary.clone()));
         }
         summary
@@ -5058,9 +5199,10 @@ impl AgentRuntime {
             &job,
             &citations,
             &trace_summary.citation_hits,
+            trace_summary.has_persisted_kb_event,
         );
-        let previews = trace_summary.previews;
-        let artifacts = collect_job_artifacts(&job, &snapshots, &previews, &swarm_agents);
+        let previews = hydrate_preview_images(&trace_summary.preview_refs);
+        let artifacts = collect_job_artifacts(&job, &snapshots, &[], &swarm_agents);
         let total_tokens = job.token_in + job.token_out;
         let agent_tokens = if !swarm_agents.is_empty() {
             swarm_agents
@@ -5104,7 +5246,6 @@ impl AgentRuntime {
     pub fn list_job_artifacts(&self, job_id: &str) -> Result<Vec<ArtifactDto>> {
         let job = self.storage.get_job(job_id)?;
         let snapshots = self.storage.list_snapshots(job_id)?;
-        let previews = self.read_trace_summary_cached(job_id).previews;
         let swarm_agents = self
             .storage
             .get_swarm_run_by_job(job_id)
@@ -5112,7 +5253,7 @@ impl AgentRuntime {
             .flatten()
             .and_then(|run| self.storage.list_swarm_agents(&run.id).ok())
             .unwrap_or_default();
-        Ok(collect_job_artifacts(&job, &snapshots, &previews, &swarm_agents))
+        Ok(collect_job_artifacts(&job, &snapshots, &[], &swarm_agents))
     }
 
     pub fn read_artifact_preview(&self, file_path: &Path) -> Result<ArtifactPreviewDto> {
@@ -5395,9 +5536,6 @@ impl AgentRuntime {
 
     fn record_job_citation_hits(&self, job_id: &str, hits: Vec<HybridCitationHit>) {
         if let Ok(mut guard) = self.job_citation_hits.write() {
-            if guard.len() >= 128 && !guard.contains_key(job_id) {
-                guard.clear();
-            }
             guard.insert(job_id.to_string(), hits);
         }
     }
@@ -5514,9 +5652,10 @@ impl AgentRuntime {
         job: &Job,
         trace_citations: &[String],
         trace_hits: &[HybridCitationHit],
+        has_persisted_kb_event: bool,
     ) -> Vec<HybridCitationHit> {
         if let Ok(guard) = self.job_citation_hits.read()
-            && let Some(hits) = guard.get(&job.id)
+            && let Some(hits) = guard.peek(&job.id)
         {
             return hits.clone();
         }
@@ -5536,17 +5675,8 @@ impl AgentRuntime {
             return Vec::new();
         }
         // If trace explicitly recorded empty citations after a knowledge refresh, trust it.
-        if trace_citations.is_empty()
-            && self.paths.traces_dir.join(format!("{}.jsonl", job.id)).is_file()
-        {
-            let has_persisted_kb_event = fs::read_to_string(
-                self.paths.traces_dir.join(format!("{}.jsonl", job.id)),
-            )
-            .map(|raw| raw.contains("\"knowledge_citation_hits\""))
-            .unwrap_or(false);
-            if has_persisted_kb_event {
-                return Vec::new();
-            }
+        if trace_citations.is_empty() && has_persisted_kb_event {
+            return Vec::new();
         }
         // Check cache before deserializing multi-MB `job.messages_json`.
         let cache_sig = format!(
@@ -5556,7 +5686,7 @@ impl AgentRuntime {
             job.title.len(),
             trace_citations.join("\x1f")
         );
-        if let Ok(guard) = self.rag_citation_cache.lock()
+        if let Ok(mut guard) = self.rag_citation_cache.lock()
             && let Some((sig, cached)) = guard.get(&job.id)
             && *sig == cache_sig
         {
@@ -5600,9 +5730,6 @@ impl AgentRuntime {
         };
 
         if let Ok(mut guard) = self.rag_citation_cache.lock() {
-            if guard.len() >= 64 {
-                guard.clear();
-            }
             guard.insert(job.id.clone(), (cache_sig, result.clone()));
         }
         result
@@ -6012,7 +6139,12 @@ impl AgentRuntime {
     }
 
     pub fn delete_flow(&self, id: &str) -> Result<()> {
-        Ok(self.flow_store().delete_flow(id)?)
+        self.flow_store().delete_flow(id)?;
+        let prefix = format!("{id}::");
+        if let Ok(mut map) = self.cron_last_fired.lock() {
+            map.retain(|k, _| !k.starts_with(&prefix));
+        }
+        Ok(())
     }
 
     pub fn export_flow(&self, id: &str, format: FlowFormat) -> Result<String> {
@@ -7332,6 +7464,9 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
         let has_created = line.contains("job_created");
         let has_kb_refreshed = line.contains("knowledge_refreshed");
         let has_preview = line.contains("visual_preview_rendered");
+        if line.contains("\"knowledge_citation_hits\"") {
+            summary.has_persisted_kb_event = true;
+        }
         if !has_compacted && !has_created && !has_kb_refreshed && !has_preview {
             continue;
         }
@@ -7402,24 +7537,48 @@ fn read_trace_summary(path: &Path) -> TraceSummary {
             _ => {}
         }
     }
-    for batch_refs in preview_batches.into_iter().rev() {
-        let mut batch = Vec::with_capacity(batch_refs.len());
-        for (src, png_p) in batch_refs {
-            if let Some(bytes) = read_bounded_preview_png(Path::new(&png_p)) {
-                let b64 = BASE64.encode(bytes);
-                batch.push(PreviewImageDto {
-                    file_path: src,
-                    png_path: png_p,
-                    data_url: format!("data:image/png;base64,{b64}"),
-                });
-            }
-        }
-        if !batch.is_empty() {
-            summary.previews = batch;
-            break;
-        }
+    if let Some(batch_refs) = preview_batches.into_iter().rev().next() {
+        summary.preview_refs = batch_refs
+            .into_iter()
+            .take(MAX_TRACE_PREVIEW_REFS)
+            .collect();
     }
     summary
+}
+
+fn hydrate_preview_images(preview_refs: &[(String, String)]) -> Vec<PreviewImageDto> {
+    let mut batch = Vec::with_capacity(preview_refs.len());
+    for (src, png_p) in preview_refs {
+        if let Some(bytes) = read_bounded_preview_png(Path::new(png_p)) {
+            let b64 = BASE64.encode(bytes);
+            batch.push(PreviewImageDto {
+                file_path: src.clone(),
+                png_path: png_p.clone(),
+                data_url: format!("data:image/png;base64,{b64}"),
+            });
+        }
+    }
+    batch
+}
+
+fn stream_hash_and_copy_file(src: &Path, rev_dest: &Path, cur_dest: &Path) -> Result<(String, u64)> {
+    let file = fs::File::open(src)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let hash = hasher.finalize().to_hex().to_string();
+    fs::copy(src, rev_dest)?;
+    fs::copy(src, cur_dest)?;
+    Ok((hash, total))
 }
 
 fn extract_xml_section<'a>(content: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
@@ -7800,7 +7959,7 @@ fn read_bounded_preview_png(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 fn read_previews_from_trace(traces_dir: &Path, job_id: &str) -> Vec<PreviewImageDto> {
-    read_trace_summary(&traces_dir.join(format!("{job_id}.jsonl"))).previews
+    hydrate_preview_images(&read_trace_summary(&traces_dir.join(format!("{job_id}.jsonl"))).preview_refs)
 }
 
 fn is_mcp_server_runnable(srv: &McpServerConfig) -> bool {
@@ -8690,7 +8849,7 @@ fn collect_project_workspace_outputs(ws: &Path) -> (Vec<PathBuf>, Option<String>
     fn walk(
         dir: &Path,
         artifacts_by_name: &mut BTreeMap<String, (SystemTime, PathBuf)>,
-        best_manifest: &mut Option<(bool, SystemTime, usize, PathBuf, String)>,
+        best_manifest: &mut Option<(u8, SystemTime, usize, PathBuf, String)>,
     ) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -8719,18 +8878,26 @@ fn collect_project_workspace_outputs(ws: &Path) -> (Vec<PathBuf>, Option<String>
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
 
-            if file_name.eq_ignore_ascii_case("manifest.json") {
+            let is_manifest = file_name.eq_ignore_ascii_case("manifest.json");
+            let is_eng_spec = file_name.eq_ignore_ascii_case("pid_spec.json")
+                || file_name.eq_ignore_ascii_case("electrical_spec.json")
+                || file_name.eq_ignore_ascii_case("mechanical_spec.json");
+            if is_manifest || is_eng_spec {
                 if let Ok(text) = fs::read_to_string(&path)
                     && let Ok(val) = serde_json::from_str::<Value>(&text)
                     && val.as_object().is_some_and(|o| !o.is_empty())
                 {
-                    let has_floors = val.get("floors").is_some();
-                    let candidate = (has_floors, mtime, text.len(), path.clone(), text);
+                    let priority: u8 = if is_manifest {
+                        if val.get("floors").is_some() { 3 } else { 2 }
+                    } else {
+                        1
+                    };
+                    let candidate = (priority, mtime, text.len(), path.clone(), text);
                     let replace = match best_manifest {
                         None => true,
-                        Some((best_floors, best_mtime, best_len, best_path, _)) => {
+                        Some((best_priority, best_mtime, best_len, best_path, _)) => {
                             (candidate.0, candidate.1, candidate.2, &candidate.3)
-                                > (*best_floors, *best_mtime, *best_len, best_path)
+                                > (*best_priority, *best_mtime, *best_len, best_path)
                         }
                     };
                     if replace {
@@ -12561,5 +12728,130 @@ done
             )
             .unwrap();
         assert_eq!(v3.instruction, xml_only);
+    }
+
+    #[test]
+    fn trace_summary_cache_stores_refs_without_base64_and_flags_kb_event() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open_with_options(
+            Some(data_dir.path().to_path_buf()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .unwrap();
+        let job_id = "j-trace-lite";
+        let png = data_dir.path().join("preview.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\nhello").unwrap();
+        let mut refs = Vec::new();
+        for i in 0..(MAX_TRACE_PREVIEW_REFS + 5) {
+            refs.push(json!({
+                "sourcePath": format!("doc_{i}.docx"),
+                "pngPath": png.to_string_lossy()
+            }));
+        }
+        let trace_path = rt.paths.traces_dir.join(format!("{job_id}.jsonl"));
+        let ev1 = json!({
+            "event": "knowledge_refreshed",
+            "data": { "knowledge_citations": [], "knowledge_citation_hits": [] }
+        });
+        let ev2 = json!({
+            "event": "visual_preview_rendered",
+            "data": { "previews": refs }
+        });
+        fs::write(&trace_path, format!("{ev1}\n{ev2}\n")).unwrap();
+
+        let summary = rt.read_trace_summary_cached(job_id);
+        assert!(summary.has_persisted_kb_event);
+        assert_eq!(summary.preview_refs.len(), MAX_TRACE_PREVIEW_REFS);
+        let hydrated = hydrate_preview_images(&summary.preview_refs);
+        assert_eq!(hydrated.len(), MAX_TRACE_PREVIEW_REFS);
+        assert!(hydrated[0].data_url.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn bounded_lru_set_and_delete_conversation_evict_citation_hits() {
+        let mut lru: BoundedLru<String, usize> = BoundedLru::new(2);
+        lru.insert("a".into(), 1);
+        lru.insert("b".into(), 2);
+        assert_eq!(lru.get(&"a".into()), Some(&1)); // promote "a"
+        lru.insert("c".into(), 3); // evicts "b"
+        assert!(lru.contains_key(&"a".into()));
+        assert!(!lru.contains_key(&"b".into()));
+        assert!(lru.contains_key(&"c".into()));
+
+        let mut set: BoundedSet<String> = BoundedSet::new(2);
+        assert!(set.insert("x".into()));
+        assert!(set.insert("y".into()));
+        assert!(!set.insert("x".into()));
+        assert!(set.insert("z".into()));
+        assert_eq!(set.len(), 2);
+        assert!(!set.contains(&"x".into()));
+
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open_with_options(
+            Some(data_dir.path().to_path_buf()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .unwrap();
+        let now = Utc::now();
+        let job_id = "j-del-cit";
+        rt.storage()
+            .create_job(&Job {
+                id: job_id.to_string(),
+                title: "cit".to_string(),
+                source: "chat".to_string(),
+                flow_id: None,
+                workspace: data_dir.path().to_string_lossy().to_string(),
+                input_path: None,
+                status: JobStatus::Completed,
+                tainted: false,
+                messages_json: "[]".to_string(),
+                active_servers_json: "[]".to_string(),
+                step_count: 0,
+                verify_attempts: 0,
+                token_in: 0,
+                token_out: 0,
+                cost_usd: 0.0,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        rt.record_job_citation_hits(job_id, Vec::new());
+        assert!(
+            rt.job_citation_hits
+                .read()
+                .unwrap()
+                .contains_key(&job_id.to_string())
+        );
+        rt.delete_conversation(job_id).unwrap();
+        assert!(
+            !rt.job_citation_hits
+                .read()
+                .unwrap()
+                .contains_key(&job_id.to_string())
+        );
+    }
+
+    #[test]
+    fn delete_flow_prunes_cron_last_fired() {
+        let data_dir = TempDir::new().unwrap();
+        let rt = AgentRuntime::open_with_options(
+            Some(data_dir.path().to_path_buf()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .unwrap();
+        fs::create_dir_all(&rt.paths.flows_dir).unwrap();
+        let flow_file = rt.paths.flows_dir.join("flow-prune.json");
+        fs::write(&flow_file, "{}").unwrap();
+        {
+            let mut map = rt.cron_last_fired.lock().unwrap();
+            map.insert("flow-prune::n1".to_string(), Instant::now());
+            map.insert("flow-other::n1".to_string(), Instant::now());
+        }
+        rt.delete_flow("flow-prune").unwrap();
+        assert!(!flow_file.exists());
+        let map = rt.cron_last_fired.lock().unwrap();
+        assert!(!map.contains_key("flow-prune::n1"));
+        assert!(map.contains_key("flow-other::n1"));
     }
 }

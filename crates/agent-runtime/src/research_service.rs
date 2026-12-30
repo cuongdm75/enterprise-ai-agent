@@ -43,7 +43,7 @@ const QUICK_ORCHESTRATOR_DEADLINE_SECS: u64 = 90;
 const DEEP_ORCHESTRATOR_DEADLINE_SECS: u64 = 180;
 const OUTER_TIMEOUT_BUFFER_SECS: u64 = 10;
 const DIAGNOSTIC_PROBE_TIMEOUT_SECS: u64 = 5;
-const MAX_CACHED_FETCHERS: usize = 4;
+const MAX_CACHED_FETCHERS: usize = 2;
 
 /// Secret key names in OS Keychain for search providers (never stored in SQLite).
 pub fn secret_key_for_provider(provider_id: &str) -> Option<&'static str> {
@@ -1142,19 +1142,16 @@ impl ResearchService {
             ..FetchPolicy::default()
         };
         let fetcher = Arc::new(
-            SafeWebFetcher::new(policy)
-                .map_err(|e| {
-                    anyhow::anyhow!("failed to initialize SafeWebFetcher: {}", e.detailed_message())
-                })?
-                .with_proxy_url(proxy_url)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to configure SafeWebFetcher proxy: {}",
-                        e.detailed_message()
-                    )
-                })?
-                .with_ollama_fetch_fallback(true)
-                .with_browser_backend(backend),
+            SafeWebFetcher::with_ssrf_policy_and_proxy(
+                policy,
+                research_agent::SsrfPolicy::strict(),
+                proxy_url,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!("failed to initialize SafeWebFetcher: {}", e.detailed_message())
+            })?
+            .with_ollama_fetch_fallback(true)
+            .with_browser_backend(backend),
         );
 
         if let Ok(mut guard) = self.cached_fetchers.write() {

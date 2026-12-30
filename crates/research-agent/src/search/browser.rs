@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use scraper::{Html, Selector};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
@@ -19,6 +20,31 @@ use crate::search::ddg::{detect_ddg_challenge, parse_ddg_lite_html};
 use crate::search::{SearchProvider, build_search_item, is_vietnamese_query};
 use crate::types::{SearchProviderConfig, SearchProviderKind, SearchQuery, SearchResultItem};
 use crate::url_utils::dedupe_search_results;
+
+/// Maximum bytes buffered from headless browser `--dump-dom` stdout (8 MiB).
+pub const MAX_HEADLESS_DOM_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum bytes buffered from headless browser stderr (64 KiB).
+const MAX_HEADLESS_STDERR_BYTES: usize = 64 * 1024;
+
+async fn read_pipe_bounded<R: AsyncRead + Unpin>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..n.min(remaining)]);
+        }
+        // Keep draining excess bytes without allocating so the child never deadlocks on a full pipe.
+    }
+    Ok(out)
+}
 
 /// Global concurrency gate for headless Chromium/Edge CLI launches to prevent
 /// Windows cold-start thrashing and temp-profile storms.
@@ -190,22 +216,61 @@ impl HeadlessBrowserBackend {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = tokio::time::timeout(
-            Duration::from_secs(timeout_secs.max(3)),
-            cmd.output(),
-        )
-        .await
-        .map_err(|_| ResearchError::Timeout {
-            url: url.to_string(),
-        })?
-        .map_err(|err| ResearchError::ProviderFailed {
+        let mut child = cmd.spawn().map_err(|err| ResearchError::ProviderFailed {
             provider: "hidden-browser-cli".to_string(),
             message: format!("failed to launch headless browser `{}`: {err}", bin.display()),
         })?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
-        let html = String::from_utf8_lossy(&output.stdout).into_owned();
+        let wait_fut = async {
+            let stdout_fut = async {
+                match stdout_pipe {
+                    Some(p) => read_pipe_bounded(p, MAX_HEADLESS_DOM_BYTES)
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let stderr_fut = async {
+                match stderr_pipe {
+                    Some(p) => read_pipe_bounded(p, MAX_HEADLESS_STDERR_BYTES)
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let (status_res, stdout, stderr) = tokio::join!(child.wait(), stdout_fut, stderr_fut);
+            let status = status_res?;
+            Ok::<_, std::io::Error>((status, stdout, stderr))
+        };
+
+        let (status, stdout, stderr) = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs.max(3)),
+            wait_fut,
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                return Err(ResearchError::ProviderFailed {
+                    provider: "hidden-browser-cli".to_string(),
+                    message: format!("failed reading headless browser `{}`: {err}", bin.display()),
+                });
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ResearchError::Timeout {
+                    url: url.to_string(),
+                });
+            }
+        };
+
+        let html = String::from_utf8(stdout)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         if html.trim().is_empty() {
-            let stderr_preview: String = String::from_utf8_lossy(&output.stderr)
+            let stderr_preview: String = String::from_utf8_lossy(&stderr)
                 .chars()
                 .take(240)
                 .collect();
@@ -213,7 +278,7 @@ impl HeadlessBrowserBackend {
                 provider: "hidden-browser-cli".to_string(),
                 message: format!(
                     "headless browser returned empty DOM (exit={:?}): {stderr_preview}",
-                    output.status.code()
+                    status.code()
                 ),
             });
         }
@@ -1174,5 +1239,14 @@ mod tests {
         let explicit_vi = BrowserSearchEngine::Google
             .build_search_url(&SearchQuery::new("VN-Index today").with_language("vi"));
         assert!(explicit_vi.contains("hl=vi"));
+    }
+
+    #[tokio::test]
+    async fn bounded_pipe_reader_caps_allocation_and_drains_stream() {
+        let payload = vec![b'x'; 25_000];
+        let mut cursor = std::io::Cursor::new(payload);
+        let read = read_pipe_bounded(&mut cursor, 4_096).await.expect("read");
+        assert_eq!(read.len(), 4_096);
+        assert_eq!(cursor.position(), 25_000, "full stream must be drained");
     }
 }

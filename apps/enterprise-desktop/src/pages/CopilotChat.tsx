@@ -111,6 +111,35 @@ function formatConfidencePercent(confidence: number): string {
 
 const CHAT_LEFT_COLLAPSED_STORAGE_KEY = "eaa_chat_left_collapsed_v1";
 const COMPACT_INSPECTOR_MEDIA_QUERY = "(max-width: 1180px)";
+export const MAX_LIVE_TOOL_CALLS = 100;
+export const MAX_TOOL_RESULT_SUMMARY_CHARS = 500;
+
+export function truncateToolResultSummary(
+  raw: string | null | undefined,
+): string | null | undefined {
+  if (typeof raw !== "string" || raw.length <= MAX_TOOL_RESULT_SUMMARY_CHARS) {
+    return raw;
+  }
+  return `${raw.slice(0, MAX_TOOL_RESULT_SUMMARY_CHARS)}…`;
+}
+
+export function appendCappedLiveToolCall(
+  prev: LiveToolCallItem[],
+  item: LiveToolCallItem,
+): LiveToolCallItem[] {
+  const cappedItem: LiveToolCallItem = {
+    ...item,
+    resultSummary: truncateToolResultSummary(item.resultSummary),
+  };
+  const idx = prev.findIndex((x) => x.id === cappedItem.id);
+  const next = idx >= 0 ? [...prev] : [...prev, cappedItem];
+  if (idx >= 0) {
+    next[idx] = cappedItem;
+  }
+  return next.length > MAX_LIVE_TOOL_CALLS
+    ? next.slice(next.length - MAX_LIVE_TOOL_CALLS)
+    : next;
+}
 
 function formatDisplayTitle(raw: string): string {
   return raw.replace(/`+/g, "").replace(/\s+/g, " ").trim();
@@ -744,17 +773,21 @@ export default function CopilotChat({
 
   // Register listeners for agent://stream, job-updated, swarm-updated, and tools-synced once on mount
   useEffect(() => {
+    let active = true;
     void loadConversations();
     void loadCheckpoints();
     api
       .kbListWorkspaces()
-      .then((ws) => setKbWorkspaces(ws))
+      .then((ws) => {
+        if (active) setKbWorkspaces(ws);
+      })
       .catch((err) => {
         reportNonFatalError("CopilotChat.kbListWorkspaces", err);
       });
     api
       .getLlmGatewayStatus()
       .then((gw) => {
+        if (!active) return;
         setGatewayStatus(gw);
         setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
       })
@@ -763,7 +796,9 @@ export default function CopilotChat({
       });
     api
       .getAllWebProvidersStatus()
-      .then((list) => setWebAccounts(mergeWebAccounts(list)))
+      .then((list) => {
+        if (active) setWebAccounts(mergeWebAccounts(list));
+      })
       .catch((err) => {
         reportNonFatalError("CopilotChat.getAllWebProvidersStatus", err);
       });
@@ -771,6 +806,7 @@ export default function CopilotChat({
     const unlistenWebStatusPromise = listen<WebAccountInfo>(
       "web-provider-status-changed",
       (ev) => {
+        if (!active) return;
         const payload = ev.payload;
         if (!payload?.provider) return;
         setWebAccounts((prev) => upsertWebAccount(prev, payload));
@@ -783,6 +819,7 @@ export default function CopilotChat({
         api
           .getLlmGatewayStatus()
           .then((gw) => {
+            if (!active) return;
             setGatewayStatus(gw);
             setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
           })
@@ -795,6 +832,7 @@ export default function CopilotChat({
     const unlistenWebAttentionPromise = listen<WebProviderAttentionEvent>(
       "web-provider-attention-needed",
       (ev) => {
+        if (!active) return;
         const payload = ev.payload;
         if (!payload?.provider) return;
         setWebAttentionAlerts((prev) => {
@@ -814,6 +852,7 @@ export default function CopilotChat({
     const unlistenRouteFallbackPromise = listen<LlmRouteFallbackEvent>(
       "llm-route-fallback",
       (ev) => {
+        if (!active) return;
         const payload = ev.payload;
         if (!payload?.toModel) return;
         const curId = activeConvRef.current;
@@ -825,9 +864,12 @@ export default function CopilotChat({
     );
 
     const unlistenKbUpdatedPromise = listen("kb-indexing-updated", () => {
+      if (!active) return;
       api
         .kbListWorkspaces()
-        .then((ws) => setKbWorkspaces(ws))
+        .then((ws) => {
+          if (active) setKbWorkspaces(ws);
+        })
         .catch((err) => {
           reportNonFatalError("CopilotChat.refreshKbWorkspaces", err);
         });
@@ -836,6 +878,7 @@ export default function CopilotChat({
     const unlistenResearchProgressPromise = listen<ResearchProgressEvent>(
       "research-progress",
       (ev) => {
+        if (!active) return;
         const payload = ev.payload;
         if (!payload) return;
         const curId = activeConvRef.current;
@@ -850,10 +893,12 @@ export default function CopilotChat({
     );
 
     const unlistenJobPromise = listen<JobUpdatedEvent>("job-updated", (ev) => {
+      if (!active) return;
       refreshAfterJobUpdate(ev.payload?.jobId, ev.payload?.status, true);
     });
 
     const unlistenSwarmPromise = listen<SwarmUpdatedEvent>("swarm-updated", (ev) => {
+      if (!active) return;
       const payload = ev.payload;
       if (!payload) return;
       const isTerminal =
@@ -881,7 +926,7 @@ export default function CopilotChat({
           const targetSwarmId = payload.swarmId;
           swarmRefreshTimerRef.current = setTimeout(() => {
             swarmRefreshTimerRef.current = null;
-            void loadSwarmById(targetSwarmId);
+            if (active) void loadSwarmById(targetSwarmId);
           }, 250);
         }
       } else if (isTerminal || payload.status === "analyzing") {
@@ -890,6 +935,7 @@ export default function CopilotChat({
     });
 
     const unlistenSkillProposalsPromise = listen<string>("skill-proposals-updated", () => {
+      if (!active) return;
       const curSwarmId = activeSwarmIdRef.current;
       if (curSwarmId) {
         void loadSwarmById(curSwarmId);
@@ -897,6 +943,7 @@ export default function CopilotChat({
     });
 
     const unlistenToolsPromise = listen<SyncToolsReport>("tools-synced", (ev) => {
+      if (!active) return;
       setToolsSyncVersion((v) => v + 1);
       if (ev.payload?.totalTools !== undefined && Array.isArray(ev.payload?.serversSynced)) {
         setInfoMsg(
@@ -906,11 +953,13 @@ export default function CopilotChat({
     });
 
     const unlistenToolsIndexPromise = listen<ToolsIndexUpdatedEvent>("tools-index-updated", () => {
+      if (!active) return;
       setToolsSyncVersion((v) => v + 1);
       setOptimizationsVersion((v) => v + 1);
     });
 
     const unlistenSettingsPromise = listen<SetupStateDto>("settings-updated", (ev) => {
+      if (!active) return;
       if (ev.payload) {
         setSettings(ev.payload);
       }
@@ -918,6 +967,7 @@ export default function CopilotChat({
       api
         .getLlmGatewayStatus()
         .then((gw) => {
+          if (!active) return;
           setGatewayStatus(gw);
           setActiveRouteId(gw.activeRouteId ?? gw.activeProvider);
         })
@@ -927,6 +977,7 @@ export default function CopilotChat({
     });
 
     const unlistenStreamPromise = listen<AgentStreamEvent>("agent://stream", (ev) => {
+      if (!active) return;
       const payload = ev.payload;
       if (!payload) return;
 
@@ -1037,10 +1088,9 @@ export default function CopilotChat({
           break;
         }
         case "toolCall": {
-          setLiveToolCalls((prev) => {
-            const id = `${payload.stepNo}:${payload.toolName}:${payload.phase}`;
-            const item: LiveToolCallItem = {
-              id,
+          setLiveToolCalls((prev) =>
+            appendCappedLiveToolCall(prev, {
+              id: `${payload.stepNo}:${payload.toolName}:${payload.phase}`,
               stepNo: payload.stepNo,
               toolName: payload.toolName,
               phase: payload.phase,
@@ -1048,15 +1098,8 @@ export default function CopilotChat({
               latencyMs: payload.latencyMs,
               resultSummary: payload.resultSummary,
               timestamp: payload.timestamp,
-            };
-            const idx = prev.findIndex((x) => x.id === id);
-            if (idx >= 0) {
-              const copy = [...prev];
-              copy[idx] = item;
-              return copy;
-            }
-            return [...prev, item];
-          });
+            }),
+          );
           setStreamActiveTools((prev) =>
             prev.includes(payload.toolName) ? prev : [...prev, payload.toolName],
           );
@@ -1160,6 +1203,7 @@ export default function CopilotChat({
     });
 
     return () => {
+      active = false;
       clearPendingThoughtDeltas();
       if (swarmRefreshTimerRef.current) {
         clearTimeout(swarmRefreshTimerRef.current);
@@ -1215,6 +1259,14 @@ export default function CopilotChat({
     setStreamHasHandoff(false);
     setLiveApproval(null);
     setHitlModalOpen(false);
+    setPendingClarification(null);
+    setDismissedClarificationId(null);
+    setLastTokenEvent(null);
+    setSavedResearchDocIds({});
+    setManuallyClosedSig(null);
+    setLastAutoOpenedSig(null);
+    setSelectedArtifactPath(null);
+    setBubbleOpen(false);
     setResearchProgress(null);
     setLiveResearchSources([]);
     dismissedApprovalIdRef.current = null;
@@ -1941,6 +1993,12 @@ export default function CopilotChat({
     setError(null);
     try {
       await api.deleteConversation(jobId);
+      setChatLogCounts((prev) => {
+        if (!(jobId in prev)) return prev;
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
       if (activeConversationId === jobId) {
         onSelectConversation(null);
         setSessionHistory(null);

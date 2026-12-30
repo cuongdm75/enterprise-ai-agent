@@ -524,18 +524,35 @@ pub async fn update_all_apps(
     rt.auto_update_installed_apps().await.map_err(err_str)
 }
 
+const LIST_JOBS_ARTIFACT_SCAN_LIMIT: usize = 30;
+
+fn should_scan_job_artifacts(idx: usize, status: agent_types::JobStatus) -> bool {
+    idx < LIST_JOBS_ARTIFACT_SCAN_LIMIT
+        || !matches!(
+            status,
+            agent_types::JobStatus::Completed
+                | agent_types::JobStatus::Failed
+                | agent_types::JobStatus::Cancelled
+                | agent_types::JobStatus::RolledBack
+        )
+}
+
 #[tauri::command]
 pub async fn list_jobs(rt: State<'_, AppRuntime>) -> Result<Vec<JobCardDto>, String> {
     let runtime = Arc::clone(rt.inner());
     tokio::task::spawn_blocking(move || {
         let summaries = runtime.storage().list_job_summaries().map_err(err_str)?;
         let mut out = Vec::with_capacity(summaries.len());
-        for mut summary in summaries {
+        for (idx, mut summary) in summaries.into_iter().enumerate() {
             let task_count = summary.task_count;
             let assigned_task_count = summary.assigned_task_count;
             let pending_approval_summary = summary.pending_approval_summary.take();
             let job = summary.into_job_shell();
-            let artifacts = runtime.list_job_artifacts(&job.id).unwrap_or_default();
+            let artifacts = if should_scan_job_artifacts(idx, job.status) {
+                runtime.list_job_artifacts(&job.id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let total_tokens = job.token_in + job.token_out;
             let agent_tokens = runtime.job_agent_tokens(&job.id, &job);
             out.push(JobCardDto {
@@ -1640,5 +1657,30 @@ mod tests {
             .await
             .expect("save_settings_impl strict");
         assert_eq!(saved_strict.hitl_level, HitlLevel::Strict);
+    }
+
+    #[test]
+    fn should_scan_job_artifacts_limits_old_terminal_jobs_but_keeps_active() {
+        assert!(should_scan_job_artifacts(0, agent_types::JobStatus::Completed));
+        assert!(should_scan_job_artifacts(
+            LIST_JOBS_ARTIFACT_SCAN_LIMIT - 1,
+            agent_types::JobStatus::Completed
+        ));
+        assert!(!should_scan_job_artifacts(
+            LIST_JOBS_ARTIFACT_SCAN_LIMIT,
+            agent_types::JobStatus::Completed
+        ));
+        assert!(!should_scan_job_artifacts(
+            LIST_JOBS_ARTIFACT_SCAN_LIMIT + 10,
+            agent_types::JobStatus::Failed
+        ));
+        assert!(should_scan_job_artifacts(
+            LIST_JOBS_ARTIFACT_SCAN_LIMIT + 10,
+            agent_types::JobStatus::Executing
+        ));
+        assert!(should_scan_job_artifacts(
+            LIST_JOBS_ARTIFACT_SCAN_LIMIT + 10,
+            agent_types::JobStatus::WaitingApproval
+        ));
     }
 }

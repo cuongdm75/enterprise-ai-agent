@@ -120,6 +120,73 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "lau 1",
             "lầu 2",
             "lau 2",
+            // P&ID (ISA-5.1)
+            "p&id",
+            "pid",
+            "piping",
+            "lưu đồ công nghệ",
+            "luu do cong nghe",
+            "sơ đồ công nghệ",
+            "so do cong nghe",
+            "đường ống công nghệ",
+            "duong ong cong nghe",
+            "fic",
+            "fcv",
+            "psv",
+            "isa-5.1",
+            // Electrical (IEC 60617 SLD & Control)
+            "sơ đồ điện",
+            "so do dien",
+            "đơn tuyến",
+            "don tuyen",
+            "một sợi",
+            "mot soi",
+            "single line",
+            "sld",
+            "tủ điện",
+            "tu dien",
+            "tủ phân phối",
+            "tu phan phoi",
+            "msb",
+            "mdb",
+            "mạch điều khiển",
+            "mach dieu khien",
+            "mạch động lực",
+            "mach dong luc",
+            "khởi động từ",
+            "khoi dong tu",
+            "mccb",
+            "mcb",
+            "rcbo",
+            "rccb",
+            "spd",
+            "electrical schematic",
+            "wiring diagram",
+            "iec 60617",
+            // Mechanical 2D (ISO 128)
+            "bản vẽ cơ khí",
+            "ban ve co khi",
+            "chi tiết cơ khí",
+            "chi tiet co khi",
+            "mặt bích",
+            "mat bich",
+            "flange",
+            "trục bậc",
+            "truc bac",
+            "stepped shaft",
+            "giá đỡ",
+            "gia do",
+            "bracket",
+            "bánh răng",
+            "banh rang",
+            "spur gear",
+            "mặt cắt a-a",
+            "mat cat a-a",
+            "hình chiếu",
+            "hinh chieu",
+            "mechanical drawing",
+            "pcd",
+            "iso 128",
         ],
     ),
     (
@@ -796,6 +863,137 @@ fn has_cad_qto_signal(lower: &str) -> bool {
         .any(|s| contains_whole_word(&folded, s))
 }
 
+pub fn has_pid_signal(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    const PID_SIGNALS: &[&str] = &[
+        "p&id",
+        "pid",
+        "piping",
+        "luu do cong nghe",
+        "so do cong nghe",
+        "duong ong cong nghe",
+        "fic",
+        "fcv",
+        "psv",
+        "isa-5.1",
+    ];
+    PID_SIGNALS
+        .iter()
+        .any(|s| contains_whole_word(&folded, s))
+}
+
+pub fn has_electrical_signal(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    // Distinguish Vietnamese "tủ điện" (electrical panel) from "từ điển" (dictionary),
+    // both of which fold to "tu dien".
+    if contains_whole_word(lower, "tủ điện")
+        || (contains_whole_word(&folded, "tu dien") && !contains_whole_word(lower, "từ điển"))
+    {
+        return true;
+    }
+    const ELEC_SIGNALS: &[&str] = &[
+        "so do dien",
+        "don tuyen",
+        "mot soi",
+        "single line",
+        "sld",
+        "tu phan phoi",
+        "msb",
+        "mdb",
+        "mach dieu khien",
+        "mach dong luc",
+        "khoi dong tu",
+        "mccb",
+        "mcb",
+        "rcbo",
+        "rccb",
+        "spd",
+        "electrical schematic",
+        "wiring diagram",
+        "iec 60617",
+    ];
+    ELEC_SIGNALS
+        .iter()
+        .any(|s| contains_whole_word(&folded, s))
+}
+
+pub fn has_mechanical_2d_signal(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    const MECH_SIGNALS: &[&str] = &[
+        "ban ve co khi",
+        "chi tiet co khi",
+        "mat bich",
+        "flange",
+        "truc bac",
+        "stepped shaft",
+        "gia do",
+        "bracket",
+        "banh rang",
+        "spur gear",
+        "mat cat a-a",
+        "hinh chieu",
+        "mechanical drawing",
+        "pcd",
+        "iso 128",
+    ];
+    MECH_SIGNALS
+        .iter()
+        .any(|s| contains_whole_word(&folded, s))
+}
+
+fn has_engineering_drawing_signal(lower: &str) -> bool {
+    has_pid_signal(lower) || has_electrical_signal(lower) || has_mechanical_2d_signal(lower)
+}
+
+fn has_explicit_3d_signal(lower: &str) -> bool {
+    let folded = fold_vietnamese_ascii(lower);
+    const SIGNALS_3D: &[&str] = &[
+        "3d",
+        "solid",
+        "solidcraft",
+        "step",
+        "stp",
+        "stl",
+        "3mf",
+        "obj",
+        "glb",
+        "gltf",
+        "usdz",
+        "3dm",
+        "iges",
+        "extrude",
+        "isometric",
+        "truc do",
+        "lap rap",
+        "assembly",
+        "mo hinh 3d",
+        "dung 3d",
+        "phoi canh",
+        "phoi canh 3d",
+        "nha 3d",
+        "tuong 3d",
+        "khoi 3d",
+        "render 3d",
+        "mass properties",
+        "interference",
+        "section view",
+    ];
+    SIGNALS_3D
+        .iter()
+        .any(|kw| contains_whole_word(&folded, kw))
+}
+
+fn is_explicit_2d_only_request(lower: &str) -> bool {
+    if has_explicit_3d_signal(lower) {
+        return false;
+    }
+    let folded = fold_vietnamese_ascii(lower);
+    has_mechanical_2d_signal(lower)
+        || contains_whole_word(&folded, "2d")
+        || contains_whole_word(&folded, "dxf")
+        || contains_whole_word(&folded, "dwg")
+}
+
 fn has_unmapped_creation_verb(lower: &str) -> bool {
     let folded = fold_vietnamese_ascii(lower);
     const CREATION_VERBS: &[&str] = &[
@@ -851,7 +1049,7 @@ pub fn classify_cad_intent_scope(
     if (has_cad_srv || input_is_cad_or_pdf) && has_cad_qto_signal(&lower) {
         return CadIntentScope::Qto;
     }
-    if has_cad_srv || has_arch_floorplan_signal(&lower) {
+    if has_cad_srv || has_arch_floorplan_signal(&lower) || has_engineering_drawing_signal(&lower) {
         return CadIntentScope::Draft;
     }
     CadIntentScope::None
@@ -1192,8 +1390,9 @@ pub fn route_chat_servers_with_input(
     }
 
     for (server, keywords) in KEYWORD_RULES {
-        let matched = keywords.iter().any(|kw| contains_keyword(&lower, kw))
-            || (*server == "mail" && contains_mail_thu_word(&lower));
+        let matched = (*server != "solid" || !is_explicit_2d_only_request(&lower))
+            && (keywords.iter().any(|kw| contains_keyword(&lower, kw))
+                || (*server == "mail" && contains_mail_thu_word(&lower)));
         if configured.get(*server).is_some_and(|s| s.enabled)
             && matched
             && seen.insert((*server).to_string())
@@ -1214,7 +1413,7 @@ pub fn route_chat_servers_with_input(
         selected.push("word".to_string());
     }
 
-    if has_arch_floorplan_signal(&lower)
+    if (has_arch_floorplan_signal(&lower) || has_engineering_drawing_signal(&lower))
         && configured.get("cad").is_some_and(|s| s.enabled)
         && seen.insert("cad".to_string())
     {
@@ -1576,7 +1775,7 @@ const ACTION_VERBS_FOR_APP: &[&str] = &[
 ];
 
 fn has_explicit_file_or_app_output_intent(lower: &str) -> bool {
-    if has_arch_floorplan_signal(lower) {
+    if has_arch_floorplan_signal(lower) || has_engineering_drawing_signal(lower) {
         return true;
     }
     let folded = fold_vietnamese_ascii(lower);
@@ -1972,10 +2171,20 @@ fn clause_matches_server(lower: &str, server: &str) -> bool {
             EFFECT_STRONG.iter().any(|kw| contains_keyword(&folded, kw))
         }
         "cad" => {
-            if has_arch_floorplan_signal(lower) {
+            if has_arch_floorplan_signal(lower) || has_engineering_drawing_signal(lower) {
                 return true;
             }
             if let Some((_, keywords)) = KEYWORD_RULES.iter().find(|(srv, _)| *srv == "cad") {
+                keywords.iter().any(|kw| contains_keyword(lower, kw))
+            } else {
+                false
+            }
+        }
+        "solid" => {
+            if is_explicit_2d_only_request(lower) {
+                return false;
+            }
+            if let Some((_, keywords)) = KEYWORD_RULES.iter().find(|(srv, _)| *srv == "solid") {
                 keywords.iter().any(|kw| contains_keyword(lower, kw))
             } else {
                 false
@@ -3140,5 +3349,134 @@ mod tests {
                 && !vague.contains(&"mail".to_string()),
             "vague creation prompt must not silently fall back to office pack: {vague:?}"
         );
+    }
+
+    #[test]
+    fn pid_prompts_vi_and_en_route_to_cad_draft() {
+        let cfg = configured_all();
+        for prompt in [
+            "Vẽ P&ID hệ thống bơm hóa chất có FIC, FCV và van an toàn PSV",
+            "Lap luu do cong nghe duong ong cong nghe chuan ISA-5.1",
+            "Thiết kế sơ đồ công nghệ piping cho bồn chứa",
+            "Create a piping PID diagram for cooling water loop",
+        ] {
+            let servers = route_chat_servers(prompt, &[Role::Office], &cfg);
+            assert!(
+                servers.contains(&"cad".to_string()),
+                "expected `cad` for P&ID prompt `{prompt}`, got {servers:?}"
+            );
+            assert!(
+                !servers.contains(&"solid".to_string()),
+                "did not expect `solid` for 2D P&ID prompt `{prompt}`, got {servers:?}"
+            );
+            assert_eq!(
+                classify_cad_intent_scope(prompt, None, &servers),
+                CadIntentScope::Draft,
+                "expected Draft scope for `{prompt}`"
+            );
+            let plan = decompose_user_request(prompt, None, &cfg);
+            assert_ne!(plan.mode, RequestMode::DirectText);
+            assert!(plan.required_servers.contains(&"cad".to_string()));
+        }
+    }
+
+    #[test]
+    fn electrical_sld_and_control_prompts_route_to_cad_draft() {
+        let cfg = configured_all();
+        for prompt in [
+            "Vẽ sơ đồ điện đơn tuyến tủ phân phối MSB 400A gồm MCCB, RCBO và SPD",
+            "Thiet ke tu dien MDB so do mot soi co MCB va RCCB",
+            "Vẽ mạch động lực và mạch điều khiển khởi động từ chuẩn IEC 60617",
+            "Draft a single line diagram (SLD) electrical schematic for MDB",
+            "Create a motor starter wiring diagram",
+        ] {
+            let servers = route_chat_servers(prompt, &[Role::Office], &cfg);
+            assert!(
+                servers.contains(&"cad".to_string()),
+                "expected `cad` for electrical prompt `{prompt}`, got {servers:?}"
+            );
+            assert!(
+                !servers.contains(&"solid".to_string()),
+                "did not expect `solid` for electrical prompt `{prompt}`, got {servers:?}"
+            );
+            assert_eq!(
+                classify_cad_intent_scope(prompt, None, &servers),
+                CadIntentScope::Draft,
+                "expected Draft scope for `{prompt}`"
+            );
+            let plan = decompose_user_request(prompt, None, &cfg);
+            assert_ne!(plan.mode, RequestMode::DirectText);
+            assert!(plan.required_servers.contains(&"cad".to_string()));
+        }
+
+        // Diacritic trap: "từ điển" (dictionary) must NOT trigger CAD electrical.
+        let dict_prompt = "Tra cứu từ điển tiếng Anh chuyên ngành là gì?";
+        assert!(!has_electrical_signal(&dict_prompt.to_lowercase()));
+        let dict_servers = route_chat_servers(dict_prompt, &[Role::Office], &cfg);
+        assert!(
+            !dict_servers.contains(&"cad".to_string()),
+            "`từ điển` must not route to `cad`: {dict_servers:?}"
+        );
+    }
+
+    #[test]
+    fn mechanical_2d_routes_to_cad_only_and_2d_plus_3d_routes_to_both() {
+        let cfg = configured_all();
+
+        for pure_2d in [
+            "vẽ bản vẽ cơ khí 2D mặt bích DN100 PCD 180",
+            "Ve ban ve co khi truc bac va mat cat A-A",
+            "Vẽ hình chiếu giá đỡ chữ L chuẩn ISO 128",
+            "Vẽ bản vẽ chi tiết cơ khí bánh răng trụ spur gear",
+            "Create a 2D mechanical drawing of a flange and bracket",
+            "Draft a stepped shaft drawing with section A-A",
+        ] {
+            let servers = route_chat_servers(pure_2d, &[Role::Office], &cfg);
+            assert!(
+                servers.contains(&"cad".to_string()),
+                "expected `cad` for `{pure_2d}`, got {servers:?}"
+            );
+            assert!(
+                !servers.contains(&"solid".to_string()),
+                "pure 2D prompt `{pure_2d}` must NOT spawn `solid`, got {servers:?}"
+            );
+            assert_eq!(
+                classify_cad_intent_scope(pure_2d, None, &servers),
+                CadIntentScope::Draft,
+                "expected Draft scope for pure 2D `{pure_2d}`"
+            );
+            let plan = decompose_user_request(pure_2d, None, &cfg);
+            assert!(plan.required_servers.contains(&"cad".to_string()));
+            assert!(
+                !plan.required_servers.contains(&"solid".to_string()),
+                "decompose must NOT spawn `solid` for pure 2D `{pure_2d}`: {:?}",
+                plan.required_servers
+            );
+        }
+
+        for dual_2d_3d in [
+            "vẽ bản vẽ cơ khí 2D mặt bích DN100 kèm mô hình 3D STEP",
+            "Vẽ bản vẽ cơ khí 2D trục bậc và xuất STL 3D",
+            "Vẽ chi tiết cơ khí giá đỡ kèm file GLB",
+            "Create a 2D mechanical flange drawing with an isometric 3D model",
+        ] {
+            let servers = route_chat_servers(dual_2d_3d, &[Role::Office], &cfg);
+            assert!(
+                servers.contains(&"cad".to_string()) && servers.contains(&"solid".to_string()),
+                "expected BOTH `cad` and `solid` for `{dual_2d_3d}`, got {servers:?}"
+            );
+            assert_eq!(
+                classify_cad_intent_scope(dual_2d_3d, None, &servers),
+                CadIntentScope::CrossDomain2d3d,
+                "expected CrossDomain2d3d scope for `{dual_2d_3d}`"
+            );
+            let plan = decompose_user_request(dual_2d_3d, None, &cfg);
+            assert!(
+                plan.required_servers.contains(&"cad".to_string())
+                    && plan.required_servers.contains(&"solid".to_string()),
+                "expected BOTH `cad` and `solid` in plan for `{dual_2d_3d}`: {:?}",
+                plan.required_servers
+            );
+        }
     }
 }

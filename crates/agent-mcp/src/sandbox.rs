@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -324,15 +324,37 @@ pub struct McpProcessAuditEvent {
     pub reason: Option<String>,
 }
 
-/// Thread-safe append-only audit log for MCP subprocess sandbox lifecycle events.
-#[derive(Debug, Clone, Default)]
+pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 1_000;
+
+/// Thread-safe bounded ring-buffer audit log for MCP subprocess sandbox lifecycle events.
+#[derive(Debug, Clone)]
 pub struct McpSandboxAuditLog {
-    events: Arc<Mutex<Vec<McpProcessAuditEvent>>>,
+    events: Arc<Mutex<VecDeque<McpProcessAuditEvent>>>,
+    max_events: usize,
+}
+
+impl Default for McpSandboxAuditLog {
+    fn default() -> Self {
+        Self::with_max_events(DEFAULT_MAX_AUDIT_EVENTS)
+    }
 }
 
 impl McpSandboxAuditLog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_events(max_events: usize) -> Self {
+        Self {
+            events: Arc::new(Mutex::new(VecDeque::with_capacity(
+                max_events.min(DEFAULT_MAX_AUDIT_EVENTS),
+            ))),
+            max_events,
+        }
+    }
+
+    pub fn max_events(&self) -> usize {
+        self.max_events
     }
 
     pub fn record(&self, event: McpProcessAuditEvent) {
@@ -350,15 +372,23 @@ impl McpSandboxAuditLog {
             reason = ?event.reason,
             "mcp sandbox process lifecycle event"
         );
+        if self.max_events == 0 {
+            return;
+        }
         let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(event);
+        while guard.len() >= self.max_events {
+            guard.pop_front();
+        }
+        guard.push_back(event);
     }
 
     pub fn snapshot(&self) -> Vec<McpProcessAuditEvent> {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -1252,5 +1282,46 @@ mod tests {
                 .expect("null handle must fail");
             assert_eq!(null_err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn sandbox_audit_log_ring_buffer_caps_and_keeps_newest() {
+        let log = McpSandboxAuditLog::with_max_events(3);
+        assert_eq!(log.max_events(), 3);
+        for i in 0..5 {
+            log.record(McpProcessAuditEvent {
+                timestamp_ms: i,
+                kind: McpProcessAuditKind::Spawned,
+                server_name: format!("srv-{i}"),
+                command: "cmd".to_string(),
+                pid: Some(i as u32),
+                working_dir: None,
+                windows_job_attached: false,
+                max_memory_bytes: None,
+                max_active_processes: None,
+                scrubbed_env_count: 0,
+                reason: None,
+            });
+        }
+        let snap = log.snapshot();
+        assert_eq!(snap.len(), 3);
+        let names: Vec<&str> = snap.iter().map(|e| e.server_name.as_str()).collect();
+        assert_eq!(names, vec!["srv-2", "srv-3", "srv-4"]);
+
+        let zero_log = McpSandboxAuditLog::with_max_events(0);
+        zero_log.record(McpProcessAuditEvent {
+            timestamp_ms: 99,
+            kind: McpProcessAuditKind::Terminated,
+            server_name: "srv-zero".to_string(),
+            command: "cmd".to_string(),
+            pid: None,
+            working_dir: None,
+            windows_job_attached: false,
+            max_memory_bytes: None,
+            max_active_processes: None,
+            scrubbed_env_count: 0,
+            reason: None,
+        });
+        assert!(zero_log.is_empty());
     }
 }

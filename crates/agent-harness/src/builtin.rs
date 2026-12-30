@@ -911,6 +911,22 @@ pub fn doc_floorplan_to_solid_tool_spec() -> ToolSpec {
     crate::floorplan_solid::floorplan_to_solid_tool_spec()
 }
 
+pub fn doc_pid_to_dxf_tool_spec() -> ToolSpec {
+    crate::pid_dxf::pid_to_dxf_tool_spec()
+}
+
+pub fn doc_electrical_to_dxf_tool_spec() -> ToolSpec {
+    crate::electrical_dxf::electrical_to_dxf_tool_spec()
+}
+
+pub fn doc_mechanical_to_dxf_tool_spec() -> ToolSpec {
+    crate::mechanical_dxf::mechanical_to_dxf_tool_spec()
+}
+
+pub fn doc_mechanical_to_solid_tool_spec() -> ToolSpec {
+    crate::mechanical_solid::mechanical_to_solid_tool_spec()
+}
+
 pub fn all_doc_tool_specs() -> Vec<ToolSpec> {
     crate::doc_tools::all_doc_tool_specs()
 }

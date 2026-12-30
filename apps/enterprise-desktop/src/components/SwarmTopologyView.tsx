@@ -411,6 +411,8 @@ export function SwarmTopologyView({
   }, [initialSwarmId]);
 
   useEffect(() => {
+    setExpandedProposals({});
+    setPreviewArtifactPath(null);
     if (selectedSwarmId) {
       loadDetail(selectedSwarmId);
     } else {

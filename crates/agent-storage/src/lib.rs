@@ -115,6 +115,9 @@ const LEGACY_KNOWLEDGE_TABLES: [&str; 4] = [
 ];
 
 fn apply_system_pragmas(conn: &Connection) -> Result<()> {
+    // `auto_vacuum` must be set before any page is written (including journal_mode=WAL init)
+    // so brand-new databases actually adopt INCREMENTAL mode.
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -16000)?;
@@ -309,6 +312,60 @@ impl Storage {
         };
         let _: (i64, i64, i64) = conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(())
+    }
+
+    /// Reclaims free pages when `auto_vacuum = INCREMENTAL` is active on the database.
+    pub fn incremental_vacuum(&self, max_pages: Option<i64>) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let sql = match max_pages {
+            Some(pages) if pages > 0 => format!("PRAGMA incremental_vacuum({pages})"),
+            _ => "PRAGMA incremental_vacuum".to_string(),
+        };
+        conn.execute_batch(&sql)?;
+        Ok(())
+    }
+
+    /// Deletes unreferenced `<blake3>.zst` blobs from `snapshots_dir` and returns the removed count.
+    pub fn gc_orphan_snapshots(&self) -> Result<usize> {
+        let referenced: HashSet<String> = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT blake3_hash FROM snapshots WHERE blake3_hash IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for row in rows {
+                let h = row?;
+                if !h.is_empty() {
+                    set.insert(h);
+                }
+            }
+            set
+        };
+
+        let mut removed = 0usize;
+        let Ok(entries) = fs::read_dir(&self.snapshots_dir) else {
+            return Ok(0);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.ends_with(".tmp") {
+                continue;
+            }
+            if let Some(stem) = file_name.strip_suffix(".zst")
+                && !referenced.contains(stem)
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn migrate(&self) -> Result<()> {
@@ -1087,13 +1144,56 @@ impl Storage {
         Ok(())
     }
 
-    pub fn delete_job(&self, job_id: &str) -> Result<()> {
+    /// Fetches completed jobs without errors in chunks for streaming export, pushing
+    /// status filtering and optional `LIMIT`/`OFFSET` into SQLite.
+    pub fn list_completed_jobs_page(&self, offset: usize, limit: usize) -> Result<Vec<Job>> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
-        if affected == 0 {
-            return Err(StorageError::JobNotFound(job_id.to_string()));
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT id, title, source, flow_id, workspace, input_path, status, tainted,
+                   messages_json, active_servers_json, step_count, verify_attempts,
+                   token_in, token_out, cost_usd, last_error, created_at, updated_at
+            FROM jobs
+            WHERE status = 'completed' AND last_error IS NULL
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?1 OFFSET ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit_i64, offset_i64], row_to_job)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            jobs.push(row?);
         }
-        Ok(())
+        Ok(jobs)
+    }
+
+    /// Counts jobs that are not completed or have `last_error` set (optionally excluding swarm job IDs).
+    pub fn count_failed_or_incomplete_jobs(&self, exclude_swarm_jobs: bool) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = if exclude_swarm_jobs {
+            conn.query_row(
+                r#"
+                SELECT COUNT(*) FROM jobs j
+                WHERE (j.status != 'completed' OR j.last_error IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM swarm_runs sr WHERE sr.job_id = j.id)
+                "#,
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE status != 'completed' OR last_error IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn delete_job(&self, job_id: &str) -> Result<()> {
+        self.delete_conversation_records(job_id)
     }
 
     /// Atomically deletes a conversation job along with its linked `swarm_runs`
@@ -2940,5 +3040,142 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn targeted_helpers_delete_job_and_gc_orphan_snapshots_work() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("eaa_system.db");
+        let snaps_dir = tmp.path().join("snaps");
+        let storage = Storage::open(&db_path, &snaps_dir).unwrap();
+
+        // auto_vacuum=INCREMENTAL is enabled on newly created DBs and callable.
+        let auto_vac: i64 = storage
+            .with_conn(|c| {
+                c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(auto_vac, 2, "expected INCREMENTAL auto_vacuum (2)");
+        storage.incremental_vacuum(Some(10)).unwrap();
+
+        // Create two jobs: one completed, one failed.
+        let now = Utc::now();
+        let make_job = |id: &str, status: JobStatus, err: Option<&str>| Job {
+            id: id.to_string(),
+            title: format!("Job {id}"),
+            source: "chat".to_string(),
+            flow_id: None,
+            workspace: tmp.path().to_string_lossy().to_string(),
+            input_path: None,
+            status,
+            tainted: false,
+            messages_json: "[]".to_string(),
+            active_servers_json: "[]".to_string(),
+            step_count: 1,
+            verify_attempts: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            last_error: err.map(str::to_string),
+            created_at: now,
+            updated_at: now,
+        };
+        storage
+            .create_job(&make_job("j-ok", JobStatus::Completed, None))
+            .unwrap();
+        storage
+            .create_job(&make_job("j-fail", JobStatus::Failed, Some("boom")))
+            .unwrap();
+
+        assert_eq!(storage.list_completed_jobs_page(0, 10).unwrap().len(), 1);
+        assert_eq!(storage.count_failed_or_incomplete_jobs(false).unwrap(), 1);
+
+        // Chat session ID lookup by job_id returns linked session IDs without full scan.
+        storage
+            .upsert_chat_session(&NewChatSession::new("sess-alt", "Alt").with_job_id("j-ok"))
+            .unwrap();
+        let sids = storage.list_chat_session_ids_by_job("j-ok").unwrap();
+        assert_eq!(sids, vec!["sess-alt".to_string()]);
+
+        // Design project revision targeted helpers.
+        let proj = storage
+            .create_design_project(&NewDesignProject::new(
+                "proj-wave2",
+                "Wave 2",
+                "cad.draft",
+                tmp.path().to_string_lossy(),
+            ))
+            .unwrap();
+        assert_eq!(storage.count_project_revisions(&proj.id).unwrap(), 0);
+        assert!(storage.get_latest_project_revision(&proj.id).unwrap().is_none());
+        storage
+            .append_design_revision(&NewDesignRevision::new(
+                &proj.id,
+                "v1",
+                agent_types::DesignProjectPhase::Detail2d,
+                "first",
+                "{}",
+                "[]",
+            ))
+            .unwrap();
+        let rev2 = storage
+            .append_design_revision(&NewDesignRevision::new(
+                &proj.id,
+                "v2",
+                agent_types::DesignProjectPhase::Detail3d,
+                "second",
+                r#"{"v":2}"#,
+                "[]",
+            ))
+            .unwrap();
+        assert_eq!(storage.count_project_revisions(&proj.id).unwrap(), 2);
+        assert_eq!(
+            storage
+                .get_latest_project_revision(&proj.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            rev2.id
+        );
+
+        // Snapshot + orphan GC.
+        let target = tmp.path().join("doc.txt");
+        fs::write(&target, b"snapshot payload").unwrap();
+        let snap = storage.snapshot_file("j-ok", &target).unwrap();
+        let kept_hash = snap.blake3_hash.unwrap();
+        let orphan_path = snaps_dir.join("deadbeefdeadbeef.zst");
+        let tmp_path = snaps_dir.join(".inflight.tmp");
+        fs::write(&orphan_path, b"orphan").unwrap();
+        fs::write(&tmp_path, b"inflight").unwrap();
+
+        assert_eq!(storage.gc_orphan_snapshots().unwrap(), 1);
+        assert!(snaps_dir.join(format!("{kept_hash}.zst")).exists());
+        assert!(!orphan_path.exists());
+        assert!(tmp_path.exists());
+
+        // Add linked chat_logs, checkpoint, and routing proposal to j-ok, then delete_job.
+        storage
+            .append_chat_log(&NewChatLogEntry::message("j-ok", 1, "user", "hi"))
+            .unwrap();
+        storage
+            .save_task_checkpoint(&NewTaskCheckpoint::new("j-ok", 1, "active"))
+            .unwrap();
+        storage
+            .insert_routing_proposal(&NewRoutingProposal::new(
+                FrictionSignalKind::RetrievalMiss,
+                "sample",
+                "word__open",
+                "sum",
+            ))
+            .unwrap();
+        storage.delete_job("j-ok").unwrap();
+        assert!(storage.list_chat_logs("j-ok").unwrap().is_empty());
+        assert!(storage.list_task_checkpoints("j-ok").unwrap().is_empty());
+        assert!(storage.list_chat_session_ids_by_job("j-ok").unwrap().is_empty());
+
+        // Now the referenced snapshot blob is orphaned and GC removes it.
+        assert_eq!(storage.gc_orphan_snapshots().unwrap(), 1);
+        assert!(!snaps_dir.join(format!("{kept_hash}.zst")).exists());
     }
 }

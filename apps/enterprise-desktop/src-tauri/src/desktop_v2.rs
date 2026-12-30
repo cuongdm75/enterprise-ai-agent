@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use agent_mcp::ServerHealth;
 use agent_runtime::{
@@ -2399,13 +2401,74 @@ fn route_has_api_key(route: &GatewayRouteConfig) -> bool {
     resolve_provider_api_key(&route.provider).is_some()
 }
 
+const GATEWAY_CACHE_TTL_SECS: u64 = 15;
+
+struct CachedGatewayHandle {
+    runtime_ptr: usize,
+    cfg_hash: u64,
+    built_at: Instant,
+    gateway: Arc<llm_gateway::LlmGateway>,
+}
+
+static GATEWAY_HANDLE_CACHE: OnceLock<StdMutex<Option<CachedGatewayHandle>>> = OnceLock::new();
+
+fn gateway_config_quick_hash(cfg: &AppConfig) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    cfg.llm.provider.hash(&mut hasher);
+    cfg.llm.model.hash(&mut hasher);
+    cfg.llm.base_url.hash(&mut hasher);
+    cfg.llm.timeout_secs.hash(&mut hasher);
+    cfg.gateway.enabled.hash(&mut hasher);
+    cfg.gateway.primary_route.hash(&mut hasher);
+    cfg.gateway.fallback_routes.hash(&mut hasher);
+    cfg.gateway.routes.len().hash(&mut hasher);
+    for route in &cfg.gateway.routes {
+        route.id.hash(&mut hasher);
+        route.provider.hash(&mut hasher);
+        route.model.hash(&mut hasher);
+        route.base_url.hash(&mut hasher);
+        route.api_key_env.hash(&mut hasher);
+        route.enabled.hash(&mut hasher);
+        route.timeout_secs.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn get_or_build_cached_gateway(
+    rt: &AgentRuntime,
+    cfg: &AppConfig,
+) -> Option<Arc<llm_gateway::LlmGateway>> {
+    let runtime_ptr = rt as *const AgentRuntime as usize;
+    let cfg_hash = gateway_config_quick_hash(cfg);
+    let cache = GATEWAY_HANDLE_CACHE.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(ref entry) = *guard
+        && entry.runtime_ptr == runtime_ptr
+        && entry.cfg_hash == cfg_hash
+        && entry.built_at.elapsed() < Duration::from_secs(GATEWAY_CACHE_TTL_SECS)
+    {
+        return Some(Arc::clone(&entry.gateway));
+    }
+
+    let built = build_gateway_with_web_transport(cfg, None, rt.web_transport()).ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedGatewayHandle {
+            runtime_ptr,
+            cfg_hash,
+            built_at: Instant::now(),
+            gateway: Arc::clone(&built),
+        });
+    }
+    Some(built)
+}
+
 pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusDto, String> {
     let rt = &state.runtime;
     let cfg = rt.config_snapshot();
     let state_active_route = state.active_route_id();
     let fallback_routes = cfg.gateway.fallback_routes.clone();
 
-    let built_gateway = build_gateway_with_web_transport(&cfg, None, rt.web_transport()).ok();
+    let built_gateway = get_or_build_cached_gateway(rt, &cfg);
     let mut routes: Vec<GatewayRouteInfoDto> = match built_gateway.as_ref() {
         Some(gw) => gw
             .describe_routes()
@@ -2634,7 +2697,7 @@ pub fn get_llm_gateway_status_impl(state: &AppState) -> Result<LlmGatewayStatusD
             .map_err(Into::into)
         })
         .map_err(err_str)?;
-    let ledger = state.usage_ledger.snapshot();
+    let ledger = state.usage_ledger.totals();
     let last_served = rt.last_served_route(active_route_id.as_deref());
     let (
         effective_provider,
@@ -4374,5 +4437,15 @@ mod tests {
             ..Default::default()
         };
         assert!(should_include_mcp_process(&valid_http, false, 0, 0));
+    }
+
+    #[test]
+    fn gateway_config_quick_hash_tracks_route_changes() {
+        let mut cfg = AppConfig::default();
+        let h1 = gateway_config_quick_hash(&cfg);
+        assert_eq!(h1, gateway_config_quick_hash(&cfg));
+        cfg.llm.model = "different-model".to_string();
+        let h2 = gateway_config_quick_hash(&cfg);
+        assert_ne!(h1, h2);
     }
 }

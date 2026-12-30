@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use agent_harness::skills::fold_vietnamese_ascii;
 use agent_storage::Storage;
-use agent_types::{JobStatus, Step, SwarmMessageKind, SwarmStatus};
+use agent_types::{Step, SwarmMessageKind};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -316,183 +316,217 @@ pub fn export_training_data_from_storage(
 
     let limit_reached = |count: usize| opts.limit.is_some_and(|max| count >= max);
 
-    let swarm_runs = if opts.include_swarms || opts.include_jobs {
-        storage.list_swarm_runs()?
-    } else {
-        Vec::new()
-    };
-
     let swarm_job_ids: HashSet<String> = if opts.include_swarms {
-        swarm_runs.iter().map(|r| r.job_id.clone()).collect()
+        storage.list_swarm_job_ids()?
     } else {
         HashSet::new()
     };
 
     let mut records: Vec<TrainingRecord> = Vec::new();
+    const EXPORT_PAGE_SIZE: usize = 32;
 
     if opts.include_jobs && !limit_reached(records.len()) {
-        let jobs = storage.list_jobs()?;
-        for job in jobs {
+        if opts.limit.is_none() {
+            report.skipped_failed_qa +=
+                storage.count_failed_or_incomplete_jobs(opts.include_swarms)?;
+        }
+        let mut offset = 0usize;
+        loop {
             if limit_reached(records.len()) {
                 break;
             }
-            if opts.include_swarms && swarm_job_ids.contains(&job.id) {
-                continue;
+            let page_limit = opts
+                .limit
+                .map(|max| max.saturating_sub(records.len()).clamp(1, EXPORT_PAGE_SIZE))
+                .unwrap_or(EXPORT_PAGE_SIZE);
+            let jobs = storage.list_completed_jobs_page(offset, page_limit)?;
+            if jobs.is_empty() {
+                break;
             }
-            if job.status != JobStatus::Completed || job.last_error.is_some() {
-                report.skipped_failed_qa += 1;
-                continue;
+            let fetched = jobs.len();
+            offset += fetched;
+            for job in jobs {
+                if limit_reached(records.len()) {
+                    break;
+                }
+                if opts.include_swarms && swarm_job_ids.contains(&job.id) {
+                    continue;
+                }
+
+                let steps = storage.list_steps(&job.id)?;
+                if has_failed_step(&steps) {
+                    report.skipped_failed_qa += 1;
+                    continue;
+                }
+
+                let mut messages = parse_messages_json(&job.messages_json);
+                let tool_calls_count = count_tool_calls(&steps, &messages);
+                if tool_calls_count < 1 {
+                    report.skipped_no_tool_calls += 1;
+                    continue;
+                }
+
+                if messages_have_placeholder_leak(&messages) || steps_have_placeholder_leak(&steps)
+                {
+                    report.skipped_placeholder_leak += 1;
+                    continue;
+                }
+
+                ensure_tool_trace_in_messages(&mut messages, &steps);
+                let tools = collect_tool_specs(&steps, &messages);
+                let effective_model = extract_effective_model(storage, &job.id)?;
+
+                let mut anon = Anonymizer::new();
+                let redacted_messages: Vec<Value> =
+                    messages.iter().map(|m| anon.redact_value(m)).collect();
+                let redacted_tools: Vec<Value> =
+                    tools.iter().map(|t| anon.redact_value(t)).collect();
+                let metadata = TrainingRecordMetadata {
+                    source: anon.redact_text("job"),
+                    record_id: anon.redact_text(&job.id),
+                    effective_model: effective_model.map(|m| anon.redact_text(&m)),
+                    evaluation_score: None,
+                    tool_calls_count,
+                };
+                report.redactions_applied += anon.redactions_applied();
+                records.push(TrainingRecord {
+                    messages: redacted_messages,
+                    tools: redacted_tools,
+                    metadata,
+                });
             }
-
-            let steps = storage.list_steps(&job.id)?;
-            if has_failed_step(&steps) {
-                report.skipped_failed_qa += 1;
-                continue;
+            if fetched < page_limit {
+                break;
             }
-
-            let mut messages = parse_messages_json(&job.messages_json);
-            let tool_calls_count = count_tool_calls(&steps, &messages);
-            if tool_calls_count < 1 {
-                report.skipped_no_tool_calls += 1;
-                continue;
-            }
-
-            if messages_have_placeholder_leak(&messages) || steps_have_placeholder_leak(&steps) {
-                report.skipped_placeholder_leak += 1;
-                continue;
-            }
-
-            ensure_tool_trace_in_messages(&mut messages, &steps);
-            let tools = collect_tool_specs(&steps, &messages);
-            let effective_model = extract_effective_model(storage, &job.id)?;
-
-            let mut anon = Anonymizer::new();
-            let redacted_messages: Vec<Value> = messages.iter().map(|m| anon.redact_value(m)).collect();
-            let redacted_tools: Vec<Value> = tools.iter().map(|t| anon.redact_value(t)).collect();
-            let metadata = TrainingRecordMetadata {
-                source: anon.redact_text("job"),
-                record_id: anon.redact_text(&job.id),
-                effective_model: effective_model.map(|m| anon.redact_text(&m)),
-                evaluation_score: None,
-                tool_calls_count,
-            };
-            report.redactions_applied += anon.redactions_applied();
-            records.push(TrainingRecord {
-                messages: redacted_messages,
-                tools: redacted_tools,
-                metadata,
-            });
         }
     }
 
     if opts.include_swarms && !limit_reached(records.len()) {
-        for run in swarm_runs {
+        let min_score = i64::from(opts.min_score);
+        if opts.limit.is_none() {
+            report.skipped_failed_qa += storage.count_failed_or_low_swarm_runs(min_score)?;
+        }
+        let mut offset = 0usize;
+        loop {
             if limit_reached(records.len()) {
                 break;
             }
-            let score_ok = run
-                .evaluation_score
-                .is_some_and(|s| s >= i64::from(opts.min_score));
-            if run.status != SwarmStatus::Completed || !score_ok {
-                report.skipped_failed_qa += 1;
-                continue;
+            let page_limit = opts
+                .limit
+                .map(|max| max.saturating_sub(records.len()).clamp(1, EXPORT_PAGE_SIZE))
+                .unwrap_or(EXPORT_PAGE_SIZE);
+            let swarm_runs = storage.list_completed_swarm_runs_page(min_score, offset, page_limit)?;
+            if swarm_runs.is_empty() {
+                break;
             }
-
-            let steps = storage.list_steps(&run.job_id)?;
-            if has_failed_step(&steps) {
-                report.skipped_failed_qa += 1;
-                continue;
-            }
-
-            let linked_job = storage.get_job(&run.job_id).ok();
-            let mut messages = linked_job
-                .as_ref()
-                .map(|j| parse_messages_json(&j.messages_json))
-                .unwrap_or_default();
-
-            let tool_calls_count = count_tool_calls(&steps, &messages);
-            if tool_calls_count < 1 {
-                report.skipped_no_tool_calls += 1;
-                continue;
-            }
-
-            let swarm_messages = storage.list_swarm_messages(&run.id)?;
-            let leak_in_swarm = run
-                .final_output
-                .as_deref()
-                .is_some_and(contains_placeholder_leak)
-                || swarm_messages.iter().any(|sm| {
-                    contains_placeholder_leak(&sm.content)
-                        || sm.metadata.as_ref().is_some_and(value_has_placeholder_leak)
-                });
-            if leak_in_swarm
-                || messages_have_placeholder_leak(&messages)
-                || steps_have_placeholder_leak(&steps)
-            {
-                report.skipped_placeholder_leak += 1;
-                continue;
-            }
-
-            if messages.is_empty() {
-                if !run.user_prompt.trim().is_empty() {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": run.user_prompt,
-                    }));
+            let fetched = swarm_runs.len();
+            offset += fetched;
+            for run in swarm_runs {
+                if limit_reached(records.len()) {
+                    break;
                 }
-                for sm in &swarm_messages {
-                    if sm.content.trim().is_empty() {
-                        continue;
-                    }
-                    let role = match sm.kind {
-                        SwarmMessageKind::ToolCall => "tool",
-                        _ => "assistant",
-                    };
-                    messages.push(json!({
-                        "role": role,
-                        "content": sm.content,
-                    }));
+
+                let steps = storage.list_steps(&run.job_id)?;
+                if has_failed_step(&steps) {
+                    report.skipped_failed_qa += 1;
+                    continue;
                 }
-            }
 
-            ensure_tool_trace_in_messages(&mut messages, &steps);
+                let linked_job = storage.get_job(&run.job_id).ok();
+                let mut messages = linked_job
+                    .as_ref()
+                    .map(|j| parse_messages_json(&j.messages_json))
+                    .unwrap_or_default();
 
-            if let Some(final_out) = run.final_output.as_deref() {
-                let trimmed = final_out.trim();
-                if !trimmed.is_empty() {
-                    let already_present = messages.iter().any(|m| {
-                        m.get("content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|c| c.trim() == trimmed)
+                let tool_calls_count = count_tool_calls(&steps, &messages);
+                if tool_calls_count < 1 {
+                    report.skipped_no_tool_calls += 1;
+                    continue;
+                }
+
+                let swarm_messages = storage.list_swarm_messages(&run.id)?;
+                let leak_in_swarm = run
+                    .final_output
+                    .as_deref()
+                    .is_some_and(contains_placeholder_leak)
+                    || swarm_messages.iter().any(|sm| {
+                        contains_placeholder_leak(&sm.content)
+                            || sm.metadata.as_ref().is_some_and(value_has_placeholder_leak)
                     });
-                    if !already_present {
+                if leak_in_swarm
+                    || messages_have_placeholder_leak(&messages)
+                    || steps_have_placeholder_leak(&steps)
+                {
+                    report.skipped_placeholder_leak += 1;
+                    continue;
+                }
+
+                if messages.is_empty() {
+                    if !run.user_prompt.trim().is_empty() {
                         messages.push(json!({
-                            "role": "assistant",
-                            "content": final_out,
+                            "role": "user",
+                            "content": run.user_prompt,
+                        }));
+                    }
+                    for sm in &swarm_messages {
+                        if sm.content.trim().is_empty() {
+                            continue;
+                        }
+                        let role = match sm.kind {
+                            SwarmMessageKind::ToolCall => "tool",
+                            _ => "assistant",
+                        };
+                        messages.push(json!({
+                            "role": role,
+                            "content": sm.content,
                         }));
                     }
                 }
+
+                ensure_tool_trace_in_messages(&mut messages, &steps);
+
+                if let Some(final_out) = run.final_output.as_deref() {
+                    let trimmed = final_out.trim();
+                    if !trimmed.is_empty() {
+                        let already_present = messages.iter().any(|m| {
+                            m.get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| c.trim() == trimmed)
+                        });
+                        if !already_present {
+                            messages.push(json!({
+                                "role": "assistant",
+                                "content": final_out,
+                            }));
+                        }
+                    }
+                }
+
+                let tools = collect_tool_specs(&steps, &messages);
+                let effective_model = extract_effective_model(storage, &run.job_id)?;
+
+                let mut anon = Anonymizer::new();
+                let redacted_messages: Vec<Value> =
+                    messages.iter().map(|m| anon.redact_value(m)).collect();
+                let redacted_tools: Vec<Value> =
+                    tools.iter().map(|t| anon.redact_value(t)).collect();
+                let metadata = TrainingRecordMetadata {
+                    source: anon.redact_text("swarm"),
+                    record_id: anon.redact_text(&run.id),
+                    effective_model: effective_model.map(|m| anon.redact_text(&m)),
+                    evaluation_score: run.evaluation_score,
+                    tool_calls_count,
+                };
+                report.redactions_applied += anon.redactions_applied();
+                records.push(TrainingRecord {
+                    messages: redacted_messages,
+                    tools: redacted_tools,
+                    metadata,
+                });
             }
-
-            let tools = collect_tool_specs(&steps, &messages);
-            let effective_model = extract_effective_model(storage, &run.job_id)?;
-
-            let mut anon = Anonymizer::new();
-            let redacted_messages: Vec<Value> = messages.iter().map(|m| anon.redact_value(m)).collect();
-            let redacted_tools: Vec<Value> = tools.iter().map(|t| anon.redact_value(t)).collect();
-            let metadata = TrainingRecordMetadata {
-                source: anon.redact_text("swarm"),
-                record_id: anon.redact_text(&run.id),
-                effective_model: effective_model.map(|m| anon.redact_text(&m)),
-                evaluation_score: run.evaluation_score,
-                tool_calls_count,
-            };
-            report.redactions_applied += anon.redactions_applied();
-            records.push(TrainingRecord {
-                messages: redacted_messages,
-                tools: redacted_tools,
-                metadata,
-            });
+            if fetched < page_limit {
+                break;
+            }
         }
     }
 
@@ -1382,7 +1416,7 @@ fn looks_like_date_prefix(slice: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_types::{Job, SwarmRun};
+    use agent_types::{Job, JobStatus, SwarmRun, SwarmStatus};
     use chrono::Utc;
     use tempfile::TempDir;
 

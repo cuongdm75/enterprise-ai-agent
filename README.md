@@ -265,6 +265,11 @@ Trong `config.toml` mục `[craft]`, `auto_update_on_startup` mặc định là 
 14. **Context Engineering tối ưu chi phí & bộ nhớ:** Đóng băng tiền tố prompt phục vụ **KV-cache**, auto-compaction sớm tại ngưỡng **68%** (`compact_trigger_ratio = 0.68`) và cơ chế **Save-Early checkpoint** bảo toàn trạng thái dài hạn.
 15. **Trace-to-LoRA & Benchmark tự đánh giá (ACEF v2.0):** Xuất dữ liệu huấn luyện JSONL đã ẩn danh lọc theo điểm QA (`eaa export-training-data`), chạy benchmark offline chuẩn BFCL/StableToolBench (`eaa eval-local`), và bảo vệ chất lượng trên CI qua cổng kiểm định **ACEF v2.0** 2 giai đoạn.
 16. **Bộ 5 trụ cột CAD 2D/3D, QTO, Làm rõ yêu cầu & Dự án đa phiên:** Sinh bản vẽ mặt bằng DXF tham số (`doc__floorplan_to_dxf`) và mô hình khối 3D Solid (`doc__floorplan_to_solid`); bóc tách khối lượng DXF (`doc__dxf_qto` chuẩn hóa `wall_surface_basis` và `estimated_wall_centerline_m`); luồng hỏi đáp làm rõ có cấu trúc (`awaiting_input` qua `ClarificationCard` hoặc `eaa reply`); và quản lý dự án thiết kế đa phiên bền vững (theo dõi `revisions`, `diff`, `rollback` kiểu forward-revert) cùng skill/flow chuyên dụng (`cad-floorplan-drafting`, `arch-qto` / `cad-qto`).
+17. **Bộ công cụ bản vẽ kỹ thuật xác định (Deterministic Engineering Drawing Suite):**
+    - **P&ID (ISA-5.1 / ISO 10628):** `doc__pid_to_dxf` + kỹ năng `pid-drafting` ([`skills/pid-drafting/SKILL.md`](skills/pid-drafting/SKILL.md)).
+    - **Sơ đồ điện / SLD & mạch điều khiển (IEC 60617):** `doc__electrical_to_dxf` + kỹ năng `electrical-schematic` ([`skills/electrical-schematic/SKILL.md`](skills/electrical-schematic/SKILL.md)).
+    - **Cơ khí 2D hình chiếu vuông góc + 3D SolidCraft (ISO 128):** `doc__mechanical_to_dxf` & `doc__mechanical_to_solid` + kỹ năng `mechanical-drafting` ([`skills/mechanical-drafting/SKILL.md`](skills/mechanical-drafting/SKILL.md)).
+    - Các thành phần dùng chung — khung bản vẽ theo tỷ lệ khổ giấy (`A4`/`A3`/`A2`), khung tên ISO, ký hiệu phép chiếu, typography tiếng Việt (`VN`), ghi kích thước và bảng thống kê/schedule — được tập trung trong `crates/agent-harness/src/dxf_common.rs`.
 
 ---
 
@@ -345,7 +350,7 @@ Tất cả lệnh đều hỗ trợ cờ toàn cục `--data-dir <PATH>`. Các l
 | `eaa approve <job_id>` / `reject <job_id>` / `rollback <job_id>` | Phê duyệt Tier 3, từ chối kèm rollback hoặc khôi phục snapshot. |
 | `eaa pause <job_id>` / `resume <job_id>` / `cancel <job_id>` | Tạm dừng, tiếp tục hoặc hủy Job. |
 | `eaa mcp list` / `test <server>` / `sync-tools` | Liệt kê, kiểm tra kết nối MCP server hoặc đồng bộ `tools_index.bin`. |
-| `eaa skills list` / `show <id>` / `add <file>` / `delete <id>` | Quản lý kỹ năng chuẩn `SKILL.md` (vd `cad-floorplan-drafting`, `arch-qto`). |
+| `eaa skills list` / `show <id>` / `add <file>` / `delete <id>` | Quản lý kỹ năng chuẩn `SKILL.md` (vd `cad-floorplan-drafting`, `arch-qto`, `pid-drafting`, `electrical-schematic`, `mechanical-drafting`; tương ứng các tool `doc__pid_to_dxf`, `doc__electrical_to_dxf`, `doc__mechanical_to_dxf`, `doc__mechanical_to_solid` dùng chung nền `dxf_common.rs`). |
 | `eaa swarm run "<prompt>" [--input <file>] [--max-rework N] [--skill <id>] [--auto-apply-skills] [--llm <mode>]` | Chạy Multi-Agent Swarm (`list` / `show <swarm_id>` để xem lại). |
 | `eaa eval <dir> [--llm <mode>] [--jobs N]` | Chạy bộ regression eval từ thư mục (vd `evals/`). |
 | `eaa eval-local [--mode offline\|gateway] [--suite <name>] [--provider <p>] [--json] [--output <path>] [--acef-out <dir>] [--artifacts-out <dir>]` | Chạy benchmark tool-calling offline chuẩn BFCL/StableToolBench & xuất submission/artifacts cho ACEF v2.0. |

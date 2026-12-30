@@ -87,14 +87,30 @@ pub fn compute_conversation_hash(messages: &[Message]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+fn is_ephemeral_turn_context_msg(msg: &Message) -> bool {
+    msg.role == MessageRole::User && msg.content.trim_start().starts_with("[Turn Context]")
+}
+
+fn non_ephemeral_indices(messages: &[Message]) -> Vec<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (!is_ephemeral_turn_context_msg(m)).then_some(i))
+        .collect()
+}
+
 /// Computes separate BLAKE3 hashes for leading system messages vs non-system conversation
-/// messages so dynamic per-turn system prompt updates do not force a full new web chat.
+/// messages so dynamic per-turn system prompt updates and ephemeral `[Turn Context]` notes
+/// do not force a full new web chat.
 fn compute_split_hashes(messages: &[Message]) -> (String, String) {
     let mut sys_hasher = blake3::Hasher::new();
     let mut conv_hasher = blake3::Hasher::new();
     let mut sys_count = 0u64;
     let mut conv_count = 0u64;
     for msg in messages {
+        if is_ephemeral_turn_context_msg(msg) {
+            continue;
+        }
         if msg.role == MessageRole::System {
             sys_count += 1;
             hash_message(&mut sys_hasher, msg);
@@ -454,18 +470,24 @@ impl WebAccountProvider {
         req: &ChatRequest,
         model_variant: Option<&str>,
     ) -> (bool, String, Vec<(String, String)>) {
+        let non_ephemeral = non_ephemeral_indices(&req.messages);
         // Inspect sync_state under lock without cloning ConversationSyncState/known_tool_hashes.
         let incremental_plan = {
             let guard = self.sync_state.lock().ok();
             guard.as_deref().and_then(|state_opt| {
                 let state = state_opt.as_ref()?;
                 if state.last_model_variant.as_deref() != model_variant
-                    || req.messages.len() <= state.last_input_len
+                    || non_ephemeral.len() <= state.last_input_len
                 {
                     return None;
                 }
+                let prefix_end = if state.last_input_len == 0 {
+                    0
+                } else {
+                    non_ephemeral[state.last_input_len - 1] + 1
+                };
                 let (prefix_sys_hash, prefix_conv_hash) =
-                    compute_split_hashes(&req.messages[..state.last_input_len]);
+                    compute_split_hashes(&req.messages[..prefix_end]);
                 if prefix_conv_hash != state.last_conversation_hash {
                     return None;
                 }
@@ -475,19 +497,20 @@ impl WebAccountProvider {
                         "system prompt drifted but conversation prefix matched; keeping incremental web session"
                     );
                 }
-                let next_msg = &req.messages[state.last_input_len];
+                let next_idx = non_ephemeral[state.last_input_len];
+                let next_msg = &req.messages[next_idx];
                 let start_idx = if next_msg.role == MessageRole::Assistant {
                     let next_hash =
                         hash_assistant_reply(&next_msg.content, &next_msg.tool_calls);
                     if next_hash == state.last_assistant_hash
-                        && req.messages.len() > state.last_input_len + 1
+                        && non_ephemeral.len() > state.last_input_len + 1
                     {
-                        state.last_input_len + 1
+                        non_ephemeral[state.last_input_len + 1]
                     } else {
                         return None;
                     }
                 } else {
-                    state.last_input_len
+                    next_idx
                 };
                 let (delta_tools, tool_hashes) =
                     compute_tool_hashes_and_diff(&req.tools, Some(&state.known_tool_hashes));
@@ -887,6 +910,7 @@ impl WebAccountProvider {
 
             // Persist stateful conversation sync snapshot in-place (single lock, zero HashMap clones).
             let (last_system_hash, last_conversation_hash) = compute_split_hashes(&req.messages);
+            let last_input_len = non_ephemeral_indices(&req.messages).len();
             let last_assistant_hash = hash_assistant_reply(&full_content, &tool_calls);
             let has_tools = !req.tools.is_empty();
             if let Ok(mut guard) = self.sync_state.lock() {
@@ -901,7 +925,7 @@ impl WebAccountProvider {
                 *guard = Some(ConversationSyncState {
                     last_system_hash,
                     last_conversation_hash,
-                    last_input_len: req.messages.len(),
+                    last_input_len,
                     last_assistant_hash,
                     known_tool_hashes,
                     has_sent_tool_protocol: prev_has_sent_protocol || has_tools,
@@ -1989,5 +2013,89 @@ mod tests {
             resp.content,
             "Theo [VTC News](https://vtcnews.vn/gia-dau-28-12.html) hôm nay."
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_turn_context_preserves_incremental_web_session() {
+        let transport = Arc::new(RecordingMockTransport::new(vec![
+            vec![WebStreamEvent::Delta("step 1".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Delta("step 2".into()), WebStreamEvent::Done],
+            vec![WebStreamEvent::Delta("step 3".into()), WebStreamEvent::Done],
+        ]));
+        let provider = WebAccountProvider::new(WebProviderKind::ChatGptWeb, transport.clone());
+
+        // Turn 1 includes trailing ephemeral [Turn Context]
+        let m1 = vec![
+            Message::system("sys"),
+            Message::user("draw wall"),
+            Message::user("[Turn Context]\n<relevant_subtools>cad.line</relevant_subtools>"),
+        ];
+        let r1 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m1,
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // Turn 2: Turn 1's [Turn Context] was removed, assistant+tool appended, new [Turn Context] added
+        let m2 = vec![
+            Message::system("sys"),
+            Message::user("draw wall"),
+            Message::assistant(r1.content, r1.tool_calls),
+            Message::tool_result("cad__execute", Some("c1".into()), "ok_r1"),
+            Message::user("[Turn Context]\n<relevant_subtools>cad.save</relevant_subtools>"),
+        ];
+        let r2 = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m2,
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // Turn 3: Turn 2's [Turn Context] was removed, no new [Turn Context]
+        let m3 = vec![
+            Message::system("sys"),
+            Message::user("draw wall"),
+            Message::assistant("step 1", vec![]),
+            Message::tool_result("cad__execute", Some("c1".into()), "ok_r1"),
+            Message::assistant(r2.content, r2.tool_calls),
+            Message::tool_result("cad__save", Some("c2".into()), "saved_r2"),
+        ];
+        provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: m3,
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let calls = transport.recorded_calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].2, "turn 1 must be new chat");
+        assert!(
+            !calls[1].2,
+            "turn 2 must stay incremental after dropping Turn 1 [Turn Context]"
+        );
+        assert!(calls[1].1.contains("ok_r1"));
+        assert!(calls[1].1.contains("cad.save"));
+        assert!(!calls[1].1.contains("[System]"));
+        assert!(!calls[1].1.contains("cad.line"));
+        assert!(
+            !calls[2].2,
+            "turn 3 must stay incremental after dropping Turn 2 [Turn Context]"
+        );
+        assert!(calls[2].1.contains("saved_r2"));
+        assert!(!calls[2].1.contains("[System]"));
     }
 }

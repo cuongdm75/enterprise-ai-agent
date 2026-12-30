@@ -14,6 +14,8 @@ pub mod deliverable_gate;
 pub mod doc_tools;
 pub mod docx_template;
 pub mod domain_verifier;
+pub mod dxf_common;
+pub mod electrical_dxf;
 pub mod evaluator;
 pub mod floorplan_dxf;
 pub mod floorplan_solid;
@@ -25,7 +27,11 @@ pub mod hybrid_dispatch;
 pub mod image_tools;
 pub mod loop_detector;
 pub mod md_to_docx;
+pub mod mechanical_dxf;
+pub mod mechanical_solid;
+pub mod mechanical_spec;
 pub mod parallel_dag;
+pub mod pid_dxf;
 pub mod policy;
 pub mod pptx_builder;
 pub mod research_tools;
@@ -1071,13 +1077,17 @@ impl Harness {
                 matches!(s.trim().to_ascii_lowercase().as_str(), "cad" | "solid" | "vector")
             });
             if has_cad_or_solid_server {
-                let fp_dxf = builtin::doc_floorplan_to_dxf_tool_spec();
-                if !doc_specs.iter().any(|s| s.name == fp_dxf.name) {
-                    doc_specs.push(fp_dxf);
-                }
-                let fp_solid = builtin::doc_floorplan_to_solid_tool_spec();
-                if !doc_specs.iter().any(|s| s.name == fp_solid.name) {
-                    doc_specs.push(fp_solid);
+                for spec in [
+                    builtin::doc_floorplan_to_dxf_tool_spec(),
+                    builtin::doc_floorplan_to_solid_tool_spec(),
+                    builtin::doc_pid_to_dxf_tool_spec(),
+                    builtin::doc_electrical_to_dxf_tool_spec(),
+                    builtin::doc_mechanical_to_dxf_tool_spec(),
+                    builtin::doc_mechanical_to_solid_tool_spec(),
+                ] {
+                    if !doc_specs.iter().any(|s| s.name == spec.name) {
+                        doc_specs.push(spec);
+                    }
                 }
             }
             for spec in deliverable_gate::priority_doc_tools_for_intent(
@@ -5374,14 +5384,42 @@ fn inject_dynamic_builtins(
         try_add(cad_qto::dxf_qto_tool_spec(), Some(meta_tool_count));
     }
     if is_design_context && !is_qto_context {
-        if mcp_servers
-            .iter()
-            .chain(servers.iter())
-            .any(|s| s.trim().eq_ignore_ascii_case("solid"))
-        {
-            try_add(builtin::doc_floorplan_to_solid_tool_spec(), Some(meta_tool_count));
+        if is_pid_task(query) {
+            try_add(builtin::doc_pid_to_dxf_tool_spec(), Some(meta_tool_count));
+        } else if is_electrical_task(query) {
+            try_add(
+                builtin::doc_electrical_to_dxf_tool_spec(),
+                Some(meta_tool_count),
+            );
+        } else if is_mechanical_task(query) {
+            let wants_3d = mcp_servers
+                .iter()
+                .chain(servers.iter())
+                .any(|s| s.trim().eq_ignore_ascii_case("solid"))
+                || is_mechanical_3d_requested(query);
+            if wants_3d {
+                try_add(
+                    builtin::doc_mechanical_to_solid_tool_spec(),
+                    Some(meta_tool_count),
+                );
+            }
+            try_add(
+                builtin::doc_mechanical_to_dxf_tool_spec(),
+                Some(meta_tool_count),
+            );
+        } else {
+            if mcp_servers
+                .iter()
+                .chain(servers.iter())
+                .any(|s| s.trim().eq_ignore_ascii_case("solid"))
+            {
+                try_add(
+                    builtin::doc_floorplan_to_solid_tool_spec(),
+                    Some(meta_tool_count),
+                );
+            }
+            try_add(builtin::doc_floorplan_to_dxf_tool_spec(), Some(meta_tool_count));
         }
-        try_add(builtin::doc_floorplan_to_dxf_tool_spec(), Some(meta_tool_count));
     } else if is_design_context && is_qto_context {
         // Still make drafting builders available only if spare slots remain after QTO tool.
         try_add(builtin::doc_floorplan_to_dxf_tool_spec(), None);
@@ -5950,7 +5988,12 @@ pub(crate) async fn dispatch_tool_call_with_read_dirs(
         })
     } else if matches!(
         tool_name,
-        "doc__floorplan_to_dxf" | "doc__floorplan_to_solid"
+        "doc__floorplan_to_dxf"
+            | "doc__floorplan_to_solid"
+            | "doc__pid_to_dxf"
+            | "doc__electrical_to_dxf"
+            | "doc__mechanical_to_dxf"
+            | "doc__mechanical_to_solid"
     ) {
         let ws_bg = workspace.map(Path::to_path_buf);
         let tool_bg = tool_name.to_string();
@@ -5962,10 +6005,20 @@ pub(crate) async fn dispatch_tool_call_with_read_dirs(
             "doc__floorplan_to_solid" => {
                 floorplan_solid::execute_floorplan_to_solid_tool(ws_bg.as_deref(), &args_bg)
             }
-            _ => unreachable!(),
+            "doc__pid_to_dxf" => pid_dxf::execute_pid_to_dxf_tool(ws_bg.as_deref(), &args_bg),
+            "doc__electrical_to_dxf" => {
+                electrical_dxf::execute_electrical_to_dxf_tool(ws_bg.as_deref(), &args_bg)
+            }
+            "doc__mechanical_to_dxf" => {
+                mechanical_dxf::execute_mechanical_to_dxf_tool(ws_bg.as_deref(), &args_bg)
+            }
+            "doc__mechanical_to_solid" => {
+                mechanical_solid::execute_mechanical_to_solid_tool(ws_bg.as_deref(), &args_bg)
+            }
+            other => Err(format!("unknown CAD/3D builder tool: {other}")),
         })
         .await
-        .unwrap_or_else(|e| Err(format!("floorplan builder task failed: {e}")));
+        .unwrap_or_else(|e| Err(format!("CAD/3D builder task failed: {e}")));
         Ok(match res {
             Ok(text) => McpCallResult {
                 text,
@@ -6111,6 +6164,124 @@ pub(crate) fn clamped_dynamic_tool_limit_for_servers(
     }
 }
 
+/// Returns `true` when `needle` appears in `haystack` bounded by non-ASCII-alphanumeric chars.
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let end = pos + nlen;
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Returns `true` when the task asks for a piping & instrumentation diagram (P&ID).
+pub(crate) fn is_pid_task(query: &str) -> bool {
+    let f = skills::fold_vietnamese_ascii(query);
+    let strong_standalone = f.contains("p&id")
+        || f.contains("p & id")
+        || f.contains("piping")
+        || f.contains("luu do cong nghe")
+        || f.contains("so do cong nghe")
+        || f.contains("duong ong cong nghe")
+        || contains_ascii_word(&f, "pid");
+    if strong_standalone {
+        return true;
+    }
+    let has_pid_equipment = f.contains("bom van")
+        || f.contains("trao doi nhiet")
+        || contains_ascii_word(&f, "fcv")
+        || contains_ascii_word(&f, "fic")
+        || contains_ascii_word(&f, "psv");
+    let has_drawing_word = f.contains("ban ve")
+        || f.contains("so do")
+        || f.contains("luu do")
+        || f.contains("drawing")
+        || f.contains("diagram")
+        || f.contains("schematic")
+        || f.contains("isa-5.1")
+        || f.contains("isa 5.1")
+        || contains_ascii_word(&f, "ve")
+        || contains_ascii_word(&f, "dxf")
+        || contains_ascii_word(&f, "dwg")
+        || contains_ascii_word(&f, "cad");
+    has_pid_equipment && has_drawing_word
+}
+
+/// Returns `true` when the task asks for an electrical single-line diagram or control schematic.
+pub(crate) fn is_electrical_task(query: &str) -> bool {
+    let lc = query.to_lowercase();
+    let f = skills::fold_vietnamese_ascii(query);
+    let has_tu_dien = lc.contains("tủ điện") || (f.contains("tu dien") && !lc.contains("từ điển"));
+    has_tu_dien
+        || [
+            "so do dien",
+            "don tuyen",
+            "mot soi",
+            "single line",
+            "tu phan phoi",
+            "mach dieu khien",
+            "mach dong luc",
+            "khoi dong tu",
+            "electrical schematic",
+            "wiring diagram",
+            "iec 60617",
+        ]
+        .iter()
+        .any(|kw| f.contains(kw))
+        || ["sld", "msb", "mdb", "mccb", "mcb", "rcbo", "spd"]
+            .iter()
+            .any(|kw| contains_ascii_word(&f, kw))
+}
+
+/// Returns `true` when the task asks for a 2D/3D mechanical part or assembly drawing.
+pub(crate) fn is_mechanical_task(query: &str) -> bool {
+    let f = skills::fold_vietnamese_ascii(query);
+    [
+        "ban ve co khi",
+        "chi tiet co khi",
+        "chi tiet may",
+        "mat bich",
+        "flange",
+        "truc bac",
+        "stepped shaft",
+        "gia do",
+        "bracket",
+        "banh rang",
+        "spur gear",
+        "tam ga",
+        "hinh chieu",
+        "mat cat a-a",
+        "mechanical drawing",
+        "iso 128",
+        "sus304",
+        "s45c",
+    ]
+    .iter()
+    .any(|kw| f.contains(kw))
+        || contains_ascii_word(&f, "pcd")
+}
+
+/// Returns `true` when a mechanical prompt explicitly requests a 3D model/export.
+fn is_mechanical_3d_requested(query: &str) -> bool {
+    let f = skills::fold_vietnamese_ascii(query);
+    f.contains("isometric")
+        || f.contains("solidcraft")
+        || ["3d", "step", "stl", "glb", "solid"]
+            .iter()
+            .any(|kw| contains_ascii_word(&f, kw))
+}
+
 /// Returns `true` when the task reads/analyzes/takes off quantities from CAD drawings.
 pub(crate) fn is_cad_qto_task(query: &str, input_path: Option<&str>) -> bool {
     if input_path.is_some_and(|p| {
@@ -6120,10 +6291,7 @@ pub(crate) fn is_cad_qto_task(query: &str, input_path: Option<&str>) -> bool {
         return true;
     }
     let lc = query.to_lowercase();
-    if lc.contains(".dxf") || lc.contains(".dwg") {
-        return true;
-    }
-    [
+    let has_qto_kw = [
         "đếm",
         "dem cua",
         "diện tích",
@@ -6146,7 +6314,38 @@ pub(crate) fn is_cad_qto_task(query: &str, input_path: Option<&str>) -> bool {
         "ceiling area",
     ]
     .iter()
-    .any(|kw| lc.contains(kw))
+    .any(|kw| lc.contains(kw));
+    if has_qto_kw {
+        return true;
+    }
+    if lc.contains(".dxf") || lc.contains(".dwg") {
+        if is_pid_task(query) || is_electrical_task(query) || is_mechanical_task(query) {
+            return false;
+        }
+        let folded = skills::fold_vietnamese_ascii(query);
+        let has_creation_verb = [
+            "vẽ", "xuất", "xuat", "dựng", "draw", "create", "export",
+        ]
+        .iter()
+        .any(|kw| lc.contains(kw))
+            || contains_ascii_word(&folded, "ve")
+            || contains_ascii_word(&folded, "dung");
+        let has_read_verb = [
+            "đọc",
+            "phân tích",
+            "phan tich",
+            "kiểm tra",
+            "kiem tra",
+            "analyze",
+            "inspect",
+            "extract",
+        ]
+        .iter()
+        .any(|kw| lc.contains(kw))
+            || contains_ascii_word(&folded, "doc");
+        return !has_creation_verb || has_read_verb;
+    }
+    false
 }
 
 /// Essential CAD/3D/Vector lifecycle tools exempt from TTL eviction during active design runs.
@@ -11483,5 +11682,232 @@ mod tests {
             "doc__pdf_extract must not consume a CAD QTO slot: {names:?}"
         );
         assert!(names.len() <= 14, "must respect cap=14: {}", names.len());
+    }
+
+    #[test]
+    fn discipline_intent_helpers_and_dynamic_builtin_routing() {
+        // P&ID detection (Vietnamese + English + standalone + contextual with drawing word)
+        assert!(is_pid_task("Vẽ P&ID cụm bơm nước cấp"));
+        assert!(is_pid_task("Lập lưu đồ công nghệ đường ống tuần hoàn"));
+        assert!(is_pid_task("Sơ đồ công nghệ trạm xử lý nước"));
+        assert!(is_pid_task("Draw piping diagram with heat exchanger"));
+        assert!(is_pid_task("Vẽ sơ đồ bơm van có FCV và PSV"));
+        assert!(!is_pid_task("Rapid prototype floorplan 2 phòng ngủ"));
+        assert!(!is_pid_task("Tính công suất trao đổi nhiệt"));
+
+        // Electrical detection
+        assert!(is_electrical_task("Vẽ sơ đồ điện đơn tuyến tủ phân phối MSB"));
+        assert!(is_electrical_task("Single line diagram MDB with MCCB and SPD"));
+        assert!(is_electrical_task("Mạch điều khiển khởi động từ bơm 3 pha"));
+        assert!(is_electrical_task("Thiết kế mạch động lực có MCB và RCBO"));
+        assert!(is_electrical_task("Draw electrical schematic per IEC 60617"));
+        assert!(!is_electrical_task("Tra cứu từ điển kỹ thuật CAD"));
+        assert!(!is_electrical_task("Vẽ mặt bằng nhà phố 5x20m"));
+
+        // Mechanical detection + 3D detection (no false positive on "stepped shaft" for "step")
+        assert!(is_mechanical_task("Vẽ bản vẽ cơ khí mặt bích DN100 SUS304"));
+        assert!(is_mechanical_task("Chi tiết máy trục bậc S45C có mặt cắt A-A"));
+        assert!(is_mechanical_task("Create flange drawing with PCD 180"));
+        assert!(is_mechanical_task("Draw stepped shaft per ISO 128"));
+        assert!(is_mechanical_task("Thiết kế giá đỡ và bánh răng spur gear"));
+        assert!(!is_mechanical_task("Vẽ mặt bằng căn hộ 70m2"));
+        assert!(!is_mechanical_3d_requested("Draw stepped shaft 2D DXF"));
+        assert!(is_mechanical_3d_requested("Xuất STEP và mô hình 3D mặt bích"));
+
+        // QTO vs creation-output `.dxf`/`.dwg` disambiguation
+        assert!(!is_cad_qto_task(
+            "vẽ sơ đồ P&ID ... xuất file .dxf và ảnh .png",
+            None
+        ));
+        assert!(!is_cad_qto_task(
+            "vẽ sơ đồ điện đơn tuyến MSB ... xuất file .dxf và ảnh .png",
+            None
+        ));
+        assert!(!is_cad_qto_task(
+            "vẽ bản vẽ cơ khí 2D ... mặt bích ... xuất .dxf, .png, .sc",
+            None
+        ));
+        assert!(is_cad_qto_task(
+            "bóc tách khối lượng kiến trúc file D:\\EAA\\house.dxf",
+            None
+        ));
+        assert!(is_cad_qto_task("analyze house.dxf", None));
+        assert!(is_cad_qto_task("analyze this", Some("plan.dwg")));
+        assert!(!is_cad_qto_task(
+            "vẽ mặt bằng nhà phố 5x20m xuất file .dxf",
+            None
+        ));
+        assert!(is_cad_qto_task(
+            "inspect house.dxf and export summary",
+            None
+        ));
+
+        let make_job = |id: &str| Job {
+            id: id.into(),
+            title: "CAD".into(),
+            source: "test".into(),
+            flow_id: None,
+            workspace: ".".into(),
+            input_path: None,
+            tainted: false,
+            status: JobStatus::Executing,
+            messages_json: "[]".into(),
+            step_count: 0,
+            verify_attempts: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            active_servers_json: "[]".into(),
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let make_cad_tools = || -> Vec<ToolSpec> {
+            [
+                "mcp__list_servers",
+                "mcp__search_tools",
+                "mcp__activate_server",
+                "cad__new_drawing",
+                "cad__execute",
+                "cad__save",
+                "cad__render",
+                "cad__inspect_drawing",
+                "cad__open",
+                "cad__query_entities",
+                "cad__find_text",
+            ]
+            .into_iter()
+            .map(|n| ToolSpec {
+                name: n.into(),
+                description: String::new(),
+                input_schema: json!({}),
+            })
+            .collect()
+        };
+        let policy = PolicyEngine::new(BTreeMap::new(), BTreeMap::new());
+        let cad_servers = vec!["cad".to_string()];
+
+        // 1. P&ID task injects doc__pid_to_dxf instead of doc__floorplan_to_dxf
+        let mut pid_tools = make_cad_tools();
+        inject_dynamic_builtins(
+            &mut pid_tools,
+            &policy,
+            &cad_servers,
+            &cad_servers,
+            &BTreeSet::new(),
+            false,
+            false,
+            false,
+            "Vẽ lưu đồ công nghệ P&ID cụm bơm và van FCV",
+            &make_job("j-pid"),
+            &CheckpointState::default(),
+            16_384,
+            14,
+            10,
+            3,
+        );
+        let pid_names: Vec<&str> = pid_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(pid_names.contains(&"doc__pid_to_dxf"), "missing doc__pid_to_dxf: {pid_names:?}");
+        assert!(!pid_names.contains(&"doc__floorplan_to_dxf"), "should not crowd with floorplan: {pid_names:?}");
+        assert!(pid_names.len() <= 14);
+
+        // 2. Electrical task injects doc__electrical_to_dxf
+        let mut elec_tools = make_cad_tools();
+        inject_dynamic_builtins(
+            &mut elec_tools,
+            &policy,
+            &cad_servers,
+            &cad_servers,
+            &BTreeSet::new(),
+            false,
+            false,
+            false,
+            "Vẽ sơ đồ đơn tuyến tủ điện MSB 3 pha",
+            &make_job("j-elec"),
+            &CheckpointState::default(),
+            16_384,
+            14,
+            10,
+            3,
+        );
+        let elec_names: Vec<&str> = elec_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(elec_names.contains(&"doc__electrical_to_dxf"), "missing doc__electrical_to_dxf: {elec_names:?}");
+        assert!(!elec_names.contains(&"doc__floorplan_to_dxf"), "should not crowd with floorplan: {elec_names:?}");
+        assert!(elec_names.len() <= 14);
+
+        // 3. Mechanical 2D-only task injects doc__mechanical_to_dxf (not solid)
+        let mut mech_2d_tools = make_cad_tools();
+        inject_dynamic_builtins(
+            &mut mech_2d_tools,
+            &policy,
+            &cad_servers,
+            &cad_servers,
+            &BTreeSet::new(),
+            false,
+            false,
+            false,
+            "Vẽ bản vẽ cơ khí mặt bích DN100 SUS304",
+            &make_job("j-mech2d"),
+            &CheckpointState::default(),
+            16_384,
+            14,
+            10,
+            3,
+        );
+        let mech_2d_names: Vec<&str> = mech_2d_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(mech_2d_names.contains(&"doc__mechanical_to_dxf"), "missing doc__mechanical_to_dxf: {mech_2d_names:?}");
+        assert!(!mech_2d_names.contains(&"doc__mechanical_to_solid"), "unexpected solid tool on 2D-only prompt: {mech_2d_names:?}");
+        assert!(!mech_2d_names.contains(&"doc__floorplan_to_dxf"));
+        assert!(mech_2d_names.len() <= 14);
+
+        // 4. Mechanical 3D task injects both doc__mechanical_to_dxf and doc__mechanical_to_solid
+        let mut mech_3d_tools = make_cad_tools();
+        let cad_solid_servers = vec!["cad".to_string(), "solid".to_string()];
+        inject_dynamic_builtins(
+            &mut mech_3d_tools,
+            &policy,
+            &cad_solid_servers,
+            &cad_solid_servers,
+            &BTreeSet::new(),
+            false,
+            false,
+            false,
+            "Thiết kế trục bậc S45C 2D DXF và mô hình 3D STEP",
+            &make_job("j-mech3d"),
+            &CheckpointState::default(),
+            16_384,
+            20,
+            10,
+            3,
+        );
+        let mech_3d_names: Vec<&str> = mech_3d_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(mech_3d_names.contains(&"doc__mechanical_to_dxf"), "missing doc__mechanical_to_dxf: {mech_3d_names:?}");
+        assert!(mech_3d_names.contains(&"doc__mechanical_to_solid"), "missing doc__mechanical_to_solid: {mech_3d_names:?}");
+        assert!(!mech_3d_names.contains(&"doc__floorplan_to_dxf"));
+        assert!(!mech_3d_names.contains(&"doc__floorplan_to_solid"));
+        assert!(mech_3d_names.len() <= 20);
+
+        // 5. Generic architectural floorplan task keeps existing doc__floorplan_to_dxf injection
+        let mut fp_tools = make_cad_tools();
+        inject_dynamic_builtins(
+            &mut fp_tools,
+            &policy,
+            &cad_servers,
+            &cad_servers,
+            &BTreeSet::new(),
+            false,
+            false,
+            false,
+            "Vẽ mặt bằng căn hộ 2 phòng ngủ 65m2",
+            &make_job("j-fp"),
+            &CheckpointState::default(),
+            16_384,
+            14,
+            10,
+            3,
+        );
+        let fp_names: Vec<&str> = fp_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(fp_names.contains(&"doc__floorplan_to_dxf"), "missing doc__floorplan_to_dxf: {fp_names:?}");
+        assert!(fp_names.len() <= 14);
     }
 }

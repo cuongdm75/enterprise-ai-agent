@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -26,6 +26,15 @@ const RESEARCH_SNAPSHOT_PLUGIN_CMD: &str = "plugin:research-bridge|on_research_b
 const BUILD_WEBVIEW_TIMEOUT_SECS: u64 = 6;
 const MAX_WEBVIEW_FETCH_TIMEOUT_SECS: u64 = 12;
 const CAPTURE_NUDGE_DELAY_SECS: u64 = 2;
+const RESEARCH_IDLE_DESTROY_SECS: u64 = 45;
+
+fn should_destroy_idle_webview(
+    current_gen: u64,
+    scheduled_gen: u64,
+    has_active_request: bool,
+) -> bool {
+    current_gen == scheduled_gen && !has_active_request
+}
 
 /// Inlined Tauri v2 plugin exposing ONLY `on_research_browser_snapshot` to remote
 /// origins rendered inside the isolated `research-hidden-browser` window via
@@ -466,6 +475,7 @@ pub struct TauriHiddenBrowserBackend {
     serial_lock: Arc<Mutex<()>>,
     pending: Arc<StdMutex<HashMap<String, PendingSnapshot>>>,
     active_request: Arc<StdMutex<Option<ActiveRequestMeta>>>,
+    idle_generation: Arc<AtomicU64>,
     fallback: Option<HeadlessBrowserBackend>,
 }
 
@@ -481,6 +491,7 @@ impl TauriHiddenBrowserBackend {
             serial_lock: Arc::new(Mutex::new(())),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             active_request: Arc::new(StdMutex::new(None)),
+            idle_generation: Arc::new(AtomicU64::new(0)),
             fallback,
         }
     }
@@ -498,6 +509,37 @@ impl TauriHiddenBrowserBackend {
         {
             *slot = None;
         }
+    }
+
+    /// Releases per-request state, immediately parks the hidden WebView on `about:blank`
+    /// to drop heavy page DOM/JS heap, and schedules destruction after `RESEARCH_IDLE_DESTROY_SECS`.
+    fn release_after_fetch(&self, request_id: &str) {
+        self.clear_request_state(request_id);
+        if let Some(win) = self.app.get_webview_window(RESEARCH_HIDDEN_WINDOW_LABEL)
+            && let Ok(blank) = Url::parse("about:blank")
+        {
+            let _ = win.navigate(blank);
+        }
+        let scheduled_gen = self.idle_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let app = self.app.clone();
+        let active_req = Arc::clone(&self.active_request);
+        let idle_gen = Arc::clone(&self.idle_generation);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(RESEARCH_IDLE_DESTROY_SECS)).await;
+            let has_active = active_req.lock().ok().is_some_and(|slot| slot.is_some());
+            if should_destroy_idle_webview(
+                idle_gen.load(Ordering::Acquire),
+                scheduled_gen,
+                has_active,
+            ) && let Some(win) = app.get_webview_window(RESEARCH_HIDDEN_WINDOW_LABEL)
+            {
+                tracing::debug!(
+                    idle_secs = RESEARCH_IDLE_DESTROY_SECS,
+                    "destroying idle hidden research WebView"
+                );
+                let _ = win.destroy();
+            }
+        });
     }
 
     async fn fetch_via_hidden_webview(
@@ -545,6 +587,8 @@ impl TauriHiddenBrowserBackend {
                 capture_eval_sent: Arc::clone(&capture_eval_sent),
             });
         }
+        // Cancel any pending idle destruction timer from a previous fetch.
+        self.idle_generation.fetch_add(1, Ordering::AcqRel);
 
         let app = self.app.clone();
         let profile_dir = self.profile_dir.clone();
@@ -743,7 +787,7 @@ impl TauriHiddenBrowserBackend {
             }
         };
 
-        self.clear_request_state(&request_id);
+        self.release_after_fetch(&request_id);
         result
     }
 }
@@ -826,7 +870,7 @@ const SNAPSHOT_INIT_SCRIPT: &str = r#"
 (function () {
   "use strict";
   const CMD_RESEARCH_SNAPSHOT = "plugin:research-bridge|on_research_browser_snapshot";
-  const MAX_HTML_CHARS = 4000000;
+  const MAX_HTML_CHARS = 1500000;
   let completedReqId = null;
   let activeReqId = null;
   let activeIsSerp = false;
@@ -862,7 +906,17 @@ const SNAPSHOT_INIT_SCRIPT: &str = r#"
 
     let html = "";
     try {
-      html = document.documentElement ? document.documentElement.outerHTML : "";
+      if (document.documentElement) {
+        const cloned = document.documentElement.cloneNode(true);
+        if (cloned && typeof cloned.querySelectorAll === "function") {
+          const dropNodes = cloned.querySelectorAll("script, style, noscript, template");
+          for (let i = 0; i < dropNodes.length; i++) {
+            const node = dropNodes[i];
+            if (node && node.parentNode) node.parentNode.removeChild(node);
+          }
+        }
+        html = cloned && cloned.outerHTML ? cloned.outerHTML : document.documentElement.outerHTML;
+      }
       if (html.length > MAX_HTML_CHARS) {
         console.warn("[EAA Research Bridge] truncating oversized HTML snapshot:", html.length);
         html = html.slice(0, MAX_HTML_CHARS);
@@ -1212,5 +1266,14 @@ mod tests {
         );
         assert!(rx3.try_recv().is_err());
         assert!(pending.lock().unwrap().contains_key("req-3"));
+    }
+
+    #[test]
+    fn idle_webview_teardown_and_snapshot_script_bounds() {
+        assert!(should_destroy_idle_webview(5, 5, false));
+        assert!(!should_destroy_idle_webview(6, 5, false));
+        assert!(!should_destroy_idle_webview(5, 5, true));
+        assert!(SNAPSHOT_INIT_SCRIPT.contains("const MAX_HTML_CHARS = 1500000;"));
+        assert!(SNAPSHOT_INIT_SCRIPT.contains("script, style, noscript, template"));
     }
 }

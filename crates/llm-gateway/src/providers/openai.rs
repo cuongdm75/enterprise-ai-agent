@@ -467,14 +467,46 @@ pub(crate) fn supports_stream_options(base_url: &str) -> bool {
     ) || h.ends_with(".openai.com")
 }
 
+const STATIC_DYNAMIC_BOUNDARY_MARKERS: &[&str] = &[
+    "\n<knowledge>\n",
+    "<knowledge>",
+    "\n<externalized_state>\n",
+    "<externalized_state>",
+    "\n<context_handoff>\n",
+    "<context_handoff>",
+    "\n<compacted_context>\n",
+    "<compacted_context>",
+    "\n<scratchpad>\n",
+    "<scratchpad>",
+    "\n<relevant_subtools>",
+    "<relevant_subtools>",
+    "\n\n[Runtime Model Identity]",
+    "[Runtime Model Identity]",
+    "\n[Turn Context]",
+    "[Turn Context]",
+    "\n\n[Save-Early",
+];
+
+fn extract_static_prompt_prefix(system_content: &str) -> &str {
+    let earliest = STATIC_DYNAMIC_BOUNDARY_MARKERS
+        .iter()
+        .filter_map(|marker| system_content.find(marker))
+        .min();
+    let slice = match earliest {
+        Some(idx) => &system_content[..idx],
+        None => system_content,
+    };
+    slice.trim_end()
+}
+
 fn compute_openai_prompt_cache_key(
     model: &str,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Option<String> {
-    let has_system = messages
-        .iter()
-        .any(|m| m.role == MessageRole::System && !m.content.trim().is_empty());
+    let has_system = messages.iter().any(|m| {
+        m.role == MessageRole::System && !extract_static_prompt_prefix(&m.content).is_empty()
+    });
     if !has_system && tools.is_empty() {
         return None;
     }
@@ -482,9 +514,12 @@ fn compute_openai_prompt_cache_key(
     hasher.update(model.trim().as_bytes());
     hasher.update(b"\x1f");
     for m in messages {
-        if m.role == MessageRole::System && !m.content.trim().is_empty() {
-            hasher.update(m.content.as_bytes());
-            hasher.update(b"\x1e");
+        if m.role == MessageRole::System {
+            let static_prefix = extract_static_prompt_prefix(&m.content);
+            if !static_prefix.is_empty() {
+                hasher.update(static_prefix.as_bytes());
+                hasher.update(b"\x1e");
+            }
         }
     }
     hasher.update(b"\x1d");
@@ -1415,5 +1450,42 @@ mod tests {
         for (i, emb) in resp.embeddings.iter().enumerate() {
             assert!((emb[0] - 1.0).abs() < 1e-5, "idx {i} normalized={emb:?}");
         }
+    }
+
+    #[test]
+    fn openai_prompt_cache_key_ignores_dynamic_system_suffixes() {
+        let base_sys = "You are Enterprise AI Agent.\n<active_tools>\n- `word__save`\n</active_tools>";
+        let k_base = compute_openai_prompt_cache_key(
+            "gpt-4o",
+            &[Message::system(base_sys)],
+            &[],
+        )
+        .expect("cache key");
+        let k_kb = compute_openai_prompt_cache_key(
+            "gpt-4o",
+            &[Message::system(format!(
+                "{base_sys}\n<knowledge>\nDynamic chunk 123\n</knowledge>"
+            ))],
+            &[],
+        )
+        .expect("cache key");
+        let k_state = compute_openai_prompt_cache_key(
+            "gpt-4o",
+            &[Message::system(format!(
+                "{base_sys}\n<externalized_state>\nSaved: a.docx\n</externalized_state>\n\n[Runtime Model Identity] gpt-4o"
+            ))],
+            &[],
+        )
+        .expect("cache key");
+        let k_changed = compute_openai_prompt_cache_key(
+            "gpt-4o",
+            &[Message::system("Different static prefix.")],
+            &[],
+        )
+        .expect("cache key");
+
+        assert_eq!(k_base, k_kb);
+        assert_eq!(k_base, k_state);
+        assert_ne!(k_base, k_changed);
     }
 }

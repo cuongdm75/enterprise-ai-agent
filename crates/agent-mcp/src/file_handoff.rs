@@ -16,6 +16,9 @@ pub enum FileExecutionOwner {
     Cli(String),
 }
 
+/// Maximum number of idle file-ownership records retained in [`FileLockHandoff`].
+pub const MAX_TRACKED_HANDOFF_RECORDS: usize = 1_024;
+
 /// Ownership and handoff telemetry for a canonical file path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOwnershipRecord {
@@ -37,6 +40,7 @@ pub struct FileHandoffGuard {
     handoff_triggered: bool,
     shutdown_mcp_server: Option<String>,
     records: Arc<std::sync::Mutex<HashMap<String, FileOwnershipRecord>>>,
+    max_records: usize,
     _path_lock: OwnedMutexGuard<()>,
 }
 
@@ -68,7 +72,34 @@ impl Drop for FileHandoffGuard {
         {
             rec.current_owner = None;
         }
+        prune_idle_records_locked(&mut guard, self.max_records);
     }
+}
+
+fn prune_idle_records_locked(
+    records: &mut HashMap<String, FileOwnershipRecord>,
+    max_records: usize,
+) -> usize {
+    if records.len() <= max_records {
+        return 0;
+    }
+    let excess = records.len() - max_records;
+    let mut idle_keys: Vec<(u64, String)> = records
+        .iter()
+        .filter(|(_, rec)| rec.current_owner.is_none())
+        .map(|(k, rec)| (rec.last_handoff_at_ms.unwrap_or(0), k.clone()))
+        .collect();
+    if idle_keys.is_empty() {
+        return 0;
+    }
+    idle_keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut removed = 0usize;
+    for (_, k) in idle_keys.into_iter().take(excess) {
+        if records.remove(&k).is_some() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Windows-safe coordinator that serializes CLI <-> MCP access per canonical file path.
@@ -80,6 +111,7 @@ impl Drop for FileHandoffGuard {
 pub struct FileLockHandoff {
     locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     records: Arc<std::sync::Mutex<HashMap<String, FileOwnershipRecord>>>,
+    max_records: usize,
     drain_timeout: Duration,
     path_jail: Option<PathJail>,
 }
@@ -95,9 +127,39 @@ impl FileLockHandoff {
         Self {
             locks: std::sync::Mutex::new(HashMap::new()),
             records: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            max_records: MAX_TRACKED_HANDOFF_RECORDS,
             drain_timeout: DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
             path_jail: None,
         }
+    }
+
+    pub fn with_max_records(mut self, max_records: usize) -> Self {
+        self.max_records = max_records.max(1);
+        self
+    }
+
+    pub fn lock_count(&self) -> usize {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Prunes unheld per-path mutexes (`Arc::strong_count == 1`) and evicts oldest idle
+    /// ownership records above `max_records`. Returns `(locks_removed, records_removed)`.
+    pub fn prune_idle(&self) -> (usize, usize) {
+        let locks_removed = {
+            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            let before = locks.len();
+            locks.retain(|_, arc| Arc::strong_count(arc) > 1);
+            before.saturating_sub(locks.len())
+        };
+        let records_removed = {
+            let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            prune_idle_records_locked(&mut records, self.max_records)
+        };
+        (locks_removed, records_removed)
     }
 
     pub fn with_path_jail(mut self, path_jail: PathJail) -> Self {
@@ -128,6 +190,11 @@ impl FileLockHandoff {
 
     fn path_mutex(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() > self.max_records {
+            locks.retain(|existing_key, arc| {
+                existing_key == key || Arc::strong_count(arc) > 1
+            });
+        }
         Arc::clone(
             locks
                 .entry(key.to_string())
@@ -189,6 +256,7 @@ impl FileLockHandoff {
             handoff_triggered: false,
             shutdown_mcp_server: None,
             records: Arc::clone(&self.records),
+            max_records: self.max_records,
             _path_lock: path_lock,
         })
     }
@@ -272,6 +340,7 @@ impl FileLockHandoff {
             handoff_triggered,
             shutdown_mcp_server,
             records: Arc::clone(&self.records),
+            max_records: self.max_records,
             _path_lock: path_lock,
         })
     }
@@ -325,6 +394,7 @@ impl FileLockHandoff {
             handoff_triggered,
             shutdown_mcp_server: None,
             records: Arc::clone(&self.records),
+            max_records: self.max_records,
             _path_lock: path_lock,
         })
     }
@@ -395,6 +465,7 @@ impl FileLockHandoff {
             handoff_triggered,
             shutdown_mcp_server,
             records: Arc::clone(&self.records),
+            max_records: self.max_records,
             _path_lock: path_lock,
         })
     }
@@ -558,5 +629,29 @@ mod tests {
         assert!(rw_guard.handoff_triggered());
         assert_eq!(rw_guard.shutdown_mcp_server(), Some("word"));
         assert!(!sup.is_server_running("word").await);
+    }
+
+    #[tokio::test]
+    async fn file_lock_handoff_prunes_unheld_locks_and_caps_idle_records() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let handoff = FileLockHandoff::new().with_max_records(4);
+
+        // Hold one active guard throughout to verify active locks are never evicted.
+        let held_path = tmp.path().join("held.docx");
+        std::fs::write(&held_path, b"held").expect("write held");
+        let _held_guard = handoff.acquire_for_mcp(&held_path, "word").await.expect("held");
+
+        for i in 0..10 {
+            let p = tmp.path().join(format!("doc_{i}.docx"));
+            std::fs::write(&p, b"data").expect("write doc");
+            let g = handoff.acquire_for_mcp(&p, "word").await.expect("acquire");
+            drop(g);
+        }
+
+        let (locks_removed, _) = handoff.prune_idle();
+        assert!(locks_removed >= 1);
+        assert!(handoff.lock_count() <= 1, "only held lock should remain, got {}", handoff.lock_count());
+        assert!(handoff.record_count() <= 4, "records must be capped at 4, got {}", handoff.record_count());
+        assert!(handoff.ownership(&held_path).is_some(), "held record must be preserved");
     }
 }

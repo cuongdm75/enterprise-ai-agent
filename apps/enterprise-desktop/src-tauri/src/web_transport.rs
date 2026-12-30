@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_runtime::AgentRuntime;
 use async_trait::async_trait;
@@ -31,6 +31,48 @@ pub const WEB_READY_TIMEOUT_MIN_SECS: u64 = 5;
 pub const WEB_READY_TIMEOUT_MAX_SECS: u64 = 20;
 /// Default Chromium/WebView2 args that keep hidden provider tabs awake and unthrottled.
 pub const DEFAULT_ANTI_THROTTLE_BROWSER_ARGS: &str = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling";
+/// Destroy hidden, idle, non-streaming web-provider WebViews after this duration
+/// while preserving cookies and sessions in `data_directory`.
+pub const WEB_IDLE_TEARDOWN_SECS: u64 = 10 * 60;
+const WEB_IDLE_REAPER_TICK_SECS: u64 = 60;
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn select_prewarm_provider(cfg: &agent_types::AppConfig) -> Option<WebProviderKind> {
+    if let Some(ref primary) = cfg.gateway.primary_route {
+        if let Some(wk) = WebProviderKind::parse(primary)
+            .or_else(|| WebProviderKind::from_model_alias(primary))
+        {
+            return Some(wk);
+        }
+        if let Some(route) = cfg
+            .gateway
+            .routes
+            .iter()
+            .find(|r| r.id.eq_ignore_ascii_case(primary))
+        {
+            return WebProviderKind::parse(&route.provider)
+                .or_else(|| WebProviderKind::from_model_alias(&route.model));
+        }
+        return None;
+    }
+    WebProviderKind::parse(&cfg.llm.provider)
+        .or_else(|| WebProviderKind::from_model_alias(&cfg.llm.model))
+}
+
+fn should_reap_idle_web_provider(
+    is_visible: bool,
+    has_active_request: bool,
+    idle_secs: u64,
+    ttl_secs: u64,
+) -> bool {
+    !is_visible && !has_active_request && idle_secs >= ttl_secs
+}
 
 pub type SharedWebTransport = Arc<TauriWebSessionTransport>;
 
@@ -519,6 +561,7 @@ struct ProviderSync {
     notify: Notify,
     models_notify: Notify,
     last_unready_error: StdMutex<Option<String>>,
+    last_activity_epoch_secs: AtomicU64,
     tab_sem: Arc<Semaphore>,
 }
 
@@ -529,8 +572,18 @@ impl ProviderSync {
             notify: Notify::new(),
             models_notify: Notify::new(),
             last_unready_error: StdMutex::new(None),
+            last_activity_epoch_secs: AtomicU64::new(now_epoch_secs()),
             tab_sem: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_epoch_secs
+            .store(now_epoch_secs(), Ordering::Release);
+    }
+
+    fn idle_secs(&self) -> u64 {
+        now_epoch_secs().saturating_sub(self.last_activity_epoch_secs.load(Ordering::Acquire))
     }
 }
 
@@ -606,15 +659,63 @@ impl TauriWebSessionTransport {
             ]),
         };
 
-        // Pre-warm hidden WebView windows in background for already-connected providers so the
-        // first user turn avoids cold-starting WebView2 and SPA hydration.
+        // Pre-warm ONLY the active primary web provider (if configured default is a web route)
+        // so unused provider WebView2 subtrees stay cold until first use.
         let prewarm = transport.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             prewarm.prewarm_connected_providers().await;
         });
 
+        // Reap hidden, idle, non-streaming WebView2 windows after WEB_IDLE_TEARDOWN_SECS
+        // while preserving cookies and sessions on disk in `data_directory`.
+        let reaper = transport.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(WEB_IDLE_REAPER_TICK_SECS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if reaper.is_app_quitting() {
+                    break;
+                }
+                reaper.reap_idle_webviews();
+            }
+        });
+
         transport
+    }
+
+    fn reap_idle_webviews(&self) {
+        for kind in WebProviderKind::ALL {
+            let label = window_label_for_provider(kind);
+            let Some(win) = self.app.get_webview_window(label) else {
+                continue;
+            };
+            let is_visible = win.is_visible().unwrap_or(true);
+            let sync = self.provider_sync(kind);
+            let has_active_request = sync.tab_sem.available_permits() == 0
+                || self
+                    .active_requests_by_provider
+                    .lock()
+                    .ok()
+                    .is_some_and(|active| active.contains_key(&kind));
+            let idle_secs = sync.idle_secs();
+            if should_reap_idle_web_provider(
+                is_visible,
+                has_active_request,
+                idle_secs,
+                WEB_IDLE_TEARDOWN_SECS,
+            ) {
+                tracing::info!(
+                    provider = kind.as_str(),
+                    idle_secs,
+                    "destroying idle hidden web provider WebView to reclaim RAM (session preserved)"
+                );
+                self.set_provider_ready(kind, false);
+                let _ = win.destroy();
+            }
+        }
     }
 
     fn is_app_quitting(&self) -> bool {
@@ -624,34 +725,33 @@ impl TauriWebSessionTransport {
     }
 
     async fn prewarm_connected_providers(&self) {
-        let mut handles = Vec::new();
-        for kind in WebProviderKind::ALL {
-            if self.is_app_quitting() {
-                break;
-            }
-            if self.read_account_info_async(kind).await.status == WebProviderStatus::Connected
-                && self
-                    .app
-                    .get_webview_window(window_label_for_provider(kind))
-                    .is_none()
-            {
-                let transport_clone = self.clone();
-                handles.push(tokio::task::spawn_blocking(move || {
-                    if transport_clone.is_app_quitting() {
-                        return;
-                    }
-                    if let Err(err) = transport_clone.ensure_webview_window(kind, false, false) {
-                        tracing::debug!(
-                            provider = kind.as_str(),
-                            error = %err,
-                            "background WebView pre-warm failed"
-                        );
-                    }
-                }));
-            }
+        if self.is_app_quitting() {
+            return;
         }
-        for handle in handles {
-            let _ = handle.await;
+        let cfg = self.runtime.config_snapshot();
+        let Some(kind) = select_prewarm_provider(&cfg) else {
+            return;
+        };
+        if self.read_account_info_async(kind).await.status == WebProviderStatus::Connected
+            && self
+                .app
+                .get_webview_window(window_label_for_provider(kind))
+                .is_none()
+        {
+            let transport_clone = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if transport_clone.is_app_quitting() {
+                    return;
+                }
+                if let Err(err) = transport_clone.ensure_webview_window(kind, false, false) {
+                    tracing::debug!(
+                        provider = kind.as_str(),
+                        error = %err,
+                        "background primary web provider pre-warm failed"
+                    );
+                }
+            })
+            .await;
         }
     }
 
@@ -1150,6 +1250,7 @@ impl TauriWebSessionTransport {
         if self.is_app_quitting() {
             return Err("Ứng dụng đang đóng.".to_string());
         }
+        self.provider_sync(provider).touch_activity();
         let label = window_label_for_provider(provider);
         if let Some(existing) = self.app.get_webview_window(label) {
             if show_window {
@@ -1581,7 +1682,12 @@ impl TauriWebSessionTransport {
     ) -> Result<WebAccountInfoDto, String> {
         // Cancel any active stream
         self.fail_active_request_auth_required(provider).await;
-        self.set_provider_ready(provider, false);
+        let sync = self.provider_sync(provider);
+        sync.ready.store(false, Ordering::Release);
+        if let Ok(mut guard) = sync.last_unready_error.lock() {
+            *guard = None;
+        }
+        sync.notify.notify_waiters();
 
         // Destroy both main provider WebView and any OAuth popup
         if let Some(popup) = self
@@ -1747,6 +1853,11 @@ impl TauriWebSessionTransport {
             replace,
         )
         .await;
+        if let Ok(active) = self.active_requests_by_provider.lock() {
+            for &provider in active.keys() {
+                self.provider_sync(provider).touch_activity();
+            }
+        }
     }
 
     pub async fn handle_bridge_event(
@@ -1946,6 +2057,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
         })?;
 
         let label = window_label_for_provider(provider);
+        self.provider_sync(provider).touch_activity();
         let mut win = if let Some(existing) = self.app.get_webview_window(label) {
             existing
         } else {
@@ -2769,5 +2881,32 @@ mod tests {
         assert!(state.begin_quit());
         assert!(state.is_quitting());
         assert!(!state.begin_quit());
+    }
+
+    #[test]
+    fn prewarm_selects_only_active_web_provider_and_reaper_respects_idle_and_busy() {
+        let mut cfg = agent_types::AppConfig::default();
+        cfg.llm.provider = "openai".to_string();
+        cfg.llm.model = "gpt-4o".to_string();
+        cfg.gateway.primary_route = None;
+        assert_eq!(select_prewarm_provider(&cfg), None);
+
+        cfg.gateway.primary_route = Some("web/gemini-default".to_string());
+        assert_eq!(select_prewarm_provider(&cfg), Some(WebProviderKind::GeminiWeb));
+
+        assert!(!should_reap_idle_web_provider(true, false, 9999, WEB_IDLE_TEARDOWN_SECS));
+        assert!(!should_reap_idle_web_provider(false, true, 9999, WEB_IDLE_TEARDOWN_SECS));
+        assert!(!should_reap_idle_web_provider(
+            false,
+            false,
+            WEB_IDLE_TEARDOWN_SECS - 1,
+            WEB_IDLE_TEARDOWN_SECS
+        ));
+        assert!(should_reap_idle_web_provider(
+            false,
+            false,
+            WEB_IDLE_TEARDOWN_SECS,
+            WEB_IDLE_TEARDOWN_SECS
+        ));
     }
 }

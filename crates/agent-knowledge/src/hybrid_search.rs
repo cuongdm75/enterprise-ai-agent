@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use llm_gateway::{EmbeddingMode, EmbeddingService, LocalFallbackEmbedder};
 use rusqlite::{Connection, params, types::Value as SqlValue};
@@ -37,6 +38,10 @@ pub const DEFAULT_MMR_LAMBDA: f32 = 0.7;
 pub const MAX_HYBRID_FTS_TERMS: usize = 10;
 /// Maximum number of workspaces held in RAM by `HybridSearchEngine::vec_cache`.
 pub const MAX_CACHED_WORKSPACES: usize = 16;
+/// Default byte budget for `HybridSearchEngine::vec_cache` (48 MiB).
+pub const DEFAULT_VEC_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Default idle TTL before cached workspace vector snapshots are evicted (15 minutes).
+pub const DEFAULT_VEC_CACHE_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Top-K hybrid search result with full document & structural citation metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +212,7 @@ struct CachedWorkspaceVec {
     fingerprint: WorkspaceVecFingerprint,
     snapshot: Arc<WorkspaceVecSnapshot>,
     last_used: AtomicU64,
+    last_used_ms: AtomicU64,
 }
 
 struct WorkspaceVecSnapshot {
@@ -219,6 +225,43 @@ struct WorkspaceVecSnapshot {
     chunk_pos_by_id: HashMap<i64, usize>,
     /// Contiguous row-major L2-normalized embeddings (`chunk_ids.len() * dim`) loaded from `chunks_vec`.
     flat_embeddings: Vec<f32>,
+    /// Approximate heap footprint in bytes (embeddings + metadata strings/vectors + index map).
+    estimated_bytes: usize,
+}
+
+fn estimate_snapshot_bytes(
+    chunk_ids: &[i64],
+    doc_ids: &[String],
+    tags: &[String],
+    source_types: &[String],
+    expires_at: &[Option<String>],
+    chunk_pos_by_id: &HashMap<i64, usize>,
+    flat_embeddings: &[f32],
+) -> usize {
+    use std::mem::size_of;
+    let emb_bytes = flat_embeddings.len().saturating_mul(size_of::<f32>());
+    let ids_bytes = chunk_ids.len().saturating_mul(size_of::<i64>());
+    let str_vec_bytes = |items: &[String]| -> usize {
+        items
+            .iter()
+            .fold(items.len().saturating_mul(size_of::<String>()), |acc, s| {
+                acc.saturating_add(s.capacity())
+            })
+    };
+    let opt_str_bytes = expires_at.iter().fold(
+        expires_at.len().saturating_mul(size_of::<Option<String>>()),
+        |acc, opt| acc.saturating_add(opt.as_ref().map_or(0, String::capacity)),
+    );
+    let map_bytes = chunk_pos_by_id
+        .capacity()
+        .saturating_mul(size_of::<i64>() + size_of::<usize>() + 1);
+    emb_bytes
+        .saturating_add(ids_bytes)
+        .saturating_add(str_vec_bytes(doc_ids))
+        .saturating_add(str_vec_bytes(tags))
+        .saturating_add(str_vec_bytes(source_types))
+        .saturating_add(opt_str_bytes)
+        .saturating_add(map_bytes)
 }
 
 /// Hybrid FTS5 BM25 + `sqlite-vec` Cosine KNN search engine fused with Reciprocal Rank Fusion (RRF),
@@ -226,10 +269,13 @@ struct WorkspaceVecSnapshot {
 #[derive(Clone)]
 pub struct HybridSearchEngine {
     store: KnowledgeStore,
-    /// Bounded-LRU, coherency-checked per-workspace vector cache hydrated directly from `chunks_vec`
+    /// Byte-weighted, idle-TTL LRU, coherency-checked per-workspace vector cache hydrated from `chunks_vec`
     /// (invalidated automatically via SQLite `data_version`, chunk count/max-id, and doc timestamp).
     vec_cache: Arc<RwLock<HashMap<String, CachedWorkspaceVec>>>,
     lru_clock: Arc<AtomicU64>,
+    cache_origin: Instant,
+    max_cache_bytes: usize,
+    cache_idle_ttl: Duration,
 }
 
 impl HybridSearchEngine {
@@ -238,7 +284,60 @@ impl HybridSearchEngine {
             store,
             vec_cache: Arc::new(RwLock::new(HashMap::new())),
             lru_clock: Arc::new(AtomicU64::new(1)),
+            cache_origin: Instant::now(),
+            max_cache_bytes: DEFAULT_VEC_CACHE_MAX_BYTES,
+            cache_idle_ttl: DEFAULT_VEC_CACHE_IDLE_TTL,
         }
+    }
+
+    /// Configures the byte budget and idle TTL for the per-workspace vector cache.
+    pub fn with_cache_limits(mut self, max_bytes: usize, idle_ttl: Duration) -> Self {
+        self.max_cache_bytes = max_bytes;
+        self.cache_idle_ttl = idle_ttl;
+        self
+    }
+
+    /// Returns the total estimated heap bytes currently retained by `vec_cache`.
+    pub fn cached_vec_bytes(&self) -> usize {
+        self.vec_cache
+            .read()
+            .map(|guard| {
+                guard
+                    .values()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.snapshot.estimated_bytes))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of workspaces currently held in `vec_cache`.
+    pub fn cached_workspace_count(&self) -> usize {
+        self.vec_cache.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Drops all cached workspace vector snapshots immediately.
+    pub fn evict_vec_cache(&self) {
+        if let Ok(mut guard) = self.vec_cache.write() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+
+    /// Evicts any cached workspace vector snapshot idle for at least `cache_idle_ttl`.
+    pub fn evict_idle_vec_cache(&self) -> usize {
+        if self.cache_idle_ttl.is_zero() {
+            return 0;
+        }
+        let now_ms = self.now_monotonic_ms();
+        let ttl_ms = self.cache_idle_ttl.as_millis() as u64;
+        if let Ok(mut guard) = self.vec_cache.write() {
+            let before = guard.len();
+            guard.retain(|_, v| {
+                let last = v.last_used_ms.load(Ordering::Relaxed);
+                now_ms.saturating_sub(last) < ttl_ms
+            });
+            return before.saturating_sub(guard.len());
+        }
+        0
     }
 
     pub fn store(&self) -> &KnowledgeStore {
@@ -247,6 +346,10 @@ impl HybridSearchEngine {
 
     fn next_lru_tick(&self) -> u64 {
         self.lru_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn now_monotonic_ms(&self) -> u64 {
+        self.cache_origin.elapsed().as_millis() as u64
     }
 
     /// Executes Hybrid RRF search using `llm_gateway::EmbeddingService` to embed the query.
@@ -473,54 +576,45 @@ impl HybridSearchEngine {
         let now = chrono::Utc::now().to_rfc3339();
         let dim = self.store.embedder_dim();
 
-        // Phase 1 (short DB lock): fetch FTS5 candidates and cached/hydrated workspace vector snapshots.
-        let (fts_ranks, snapshots) = self.store.with_conn(|conn| {
-            let mut fts_ranks: HashMap<i64, usize> = HashMap::with_capacity(candidate_k);
-            if !fts_query.is_empty() {
-                run_fts_candidates(
-                    conn,
-                    &fts_query,
-                    ws_opt,
-                    tag_opt,
-                    source_type_opt,
-                    doc_id_opt,
-                    &excluded_ws,
-                    &now,
-                    candidate_k,
-                    &mut fts_ranks,
-                )?;
-            }
-
-            let target_workspaces: Vec<String> = if let Some(ws) = ws_opt {
-                vec![ws.to_string()]
-            } else {
-                let mut ws_stmt = conn.prepare_cached("SELECT id FROM workspaces")?;
-                ws_stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .filter_map(|r| r.ok())
-                    .filter(|ws| !excluded_ws.contains(ws))
-                    .collect()
-            };
-
-            let mutation_epoch = self.store.mutation_epoch();
-            let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            let mut snapshots = Vec::with_capacity(target_workspaces.len());
-            for ws in &target_workspaces {
-                let snapshot = self.get_or_load_workspace_vectors(
-                    conn,
-                    ws,
-                    dim,
-                    mutation_epoch,
-                    data_version,
-                )?;
-                if !snapshot.chunk_ids.is_empty() {
-                    snapshots.push((ws.clone(), snapshot));
+        // Phase 1 (short DB lock): fetch FTS5 candidates, target workspaces, and coherency stamps.
+        let (fts_ranks, target_workspaces, mutation_epoch, data_version) =
+            self.store.with_conn(|conn| {
+                let mut fts_ranks: HashMap<i64, usize> = HashMap::with_capacity(candidate_k);
+                if !fts_query.is_empty() {
+                    run_fts_candidates(
+                        conn,
+                        &fts_query,
+                        ws_opt,
+                        tag_opt,
+                        source_type_opt,
+                        doc_id_opt,
+                        &excluded_ws,
+                        &now,
+                        candidate_k,
+                        &mut fts_ranks,
+                    )?;
                 }
-            }
-            Ok((fts_ranks, snapshots))
-        })?;
 
-        // Phase 2 (DB lock released): brute-force cosine top-K scan + RRF fusion + relevance cutoffs.
+                let target_workspaces: Vec<String> = if let Some(ws) = ws_opt {
+                    vec![ws.to_string()]
+                } else {
+                    let mut ws_stmt = conn.prepare_cached("SELECT id FROM workspaces")?;
+                    ws_stmt
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .filter_map(|r| r.ok())
+                        .filter(|ws| !excluded_ws.contains(ws))
+                        .collect()
+                };
+
+                let mutation_epoch = self.store.mutation_epoch();
+                let data_version: i64 =
+                    conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+                Ok((fts_ranks, target_workspaces, mutation_epoch, data_version))
+            })?;
+
+        // Phase 2: score one workspace at a time (releasing DB lock before cosine scan and dropping
+        // each Arc<WorkspaceVecSnapshot> immediately afterward) so cross-workspace search never
+        // pins multiple oversized uncached workspaces simultaneously.
         // When FTS5 returns zero lexical hits for a non-empty lexical query (e.g., querying a
         // deleted unique marker), enforce a stricter vector similarity floor unless the caller
         // explicitly provided `options.min_vec_sim`.
@@ -534,10 +628,20 @@ impl HybridSearchEngine {
         };
 
         let mut all_scored: Vec<(i64, f32)> =
-            Vec::with_capacity(candidate_k * snapshots.len().max(1));
-        for (_, snapshot) in &snapshots {
+            Vec::with_capacity(candidate_k * target_workspaces.len().max(1));
+        let mut candidate_vecs: HashMap<i64, Vec<f32>> = HashMap::new();
+        let mut ws_scored: Vec<(i64, f32)> = Vec::with_capacity(candidate_k);
+
+        for ws in &target_workspaces {
+            let snapshot = self.store.with_conn(|conn| {
+                self.get_or_load_workspace_vectors(conn, ws, dim, mutation_epoch, data_version)
+            })?;
+            if snapshot.chunk_ids.is_empty() {
+                continue;
+            }
+            ws_scored.clear();
             score_workspace_topk(
-                snapshot,
+                &snapshot,
                 &normalized_q,
                 tag_opt,
                 source_type_opt,
@@ -545,8 +649,30 @@ impl HybridSearchEngine {
                 &now,
                 candidate_k,
                 effective_min_vec_sim,
-                &mut all_scored,
+                &mut ws_scored,
             );
+            for &(chunk_id, _) in &ws_scored {
+                if let Some(&pos) = snapshot.chunk_pos_by_id.get(&chunk_id) {
+                    let start = pos * snapshot.dim;
+                    if let Some(slice) = snapshot.flat_embeddings.get(start..start + snapshot.dim) {
+                        candidate_vecs
+                            .entry(chunk_id)
+                            .or_insert_with(|| slice.to_vec());
+                    }
+                }
+            }
+            for &fts_id in fts_ranks.keys() {
+                if !candidate_vecs.contains_key(&fts_id)
+                    && let Some(&pos) = snapshot.chunk_pos_by_id.get(&fts_id)
+                {
+                    let start = pos * snapshot.dim;
+                    if let Some(slice) = snapshot.flat_embeddings.get(start..start + snapshot.dim) {
+                        candidate_vecs.insert(fts_id, slice.to_vec());
+                    }
+                }
+            }
+            all_scored.extend_from_slice(&ws_scored);
+            drop(snapshot);
         }
 
         all_scored.sort_by(|a, b| {
@@ -702,10 +828,6 @@ impl HybridSearchEngine {
         let reranked = rerank_candidates(query, candidates);
 
         // Stage 3: post-rerank MMR deduplication with optional per-document cap.
-        let snapshot_by_ws: HashMap<&str, &Arc<WorkspaceVecSnapshot>> = snapshots
-            .iter()
-            .map(|(ws, snap)| (ws.as_str(), snap))
-            .collect();
         let lambda = options
             .mmr_lambda
             .filter(|v| v.is_finite())
@@ -718,7 +840,7 @@ impl HybridSearchEngine {
             options.top_k,
             lambda,
             max_per_doc,
-            &snapshot_by_ws,
+            &candidate_vecs,
         );
 
         Ok(selected)
@@ -922,25 +1044,15 @@ fn jaccard_sim(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
     }
 }
 
-fn lookup_cached_vec<'a>(
-    hit: &HybridCitationHit,
-    snapshot_by_ws: &'a HashMap<&str, &Arc<WorkspaceVecSnapshot>>,
-) -> Option<&'a [f32]> {
-    let snap = snapshot_by_ws.get(hit.workspace_id.as_str())?;
-    let &pos = snap.chunk_pos_by_id.get(&hit.chunk_id)?;
-    let start = pos * snap.dim;
-    snap.flat_embeddings.get(start..start + snap.dim)
-}
-
 /// Stage 3 post-rerank Maximal Marginal Relevance (MMR) selector.
-/// Uses cached L2-normalized embedding cosine similarity when available, falling back to
+/// Uses extracted L2-normalized embedding cosine similarity when available, falling back to
 /// folded-token Jaccard similarity.
 fn mmr_select(
     reranked: Vec<(HybridCitationHit, f64)>,
     top_k: usize,
     lambda: f32,
     max_per_doc: Option<usize>,
-    snapshot_by_ws: &HashMap<&str, &Arc<WorkspaceVecSnapshot>>,
+    candidate_vecs: &HashMap<i64, Vec<f32>>,
 ) -> Vec<HybridCitationHit> {
     if top_k == 0 || reranked.is_empty() {
         return Vec::new();
@@ -983,7 +1095,7 @@ fn mmr_select(
 
     let vec_refs: Vec<Option<&[f32]>> = reranked
         .iter()
-        .map(|(h, _)| lookup_cached_vec(h, snapshot_by_ws))
+        .map(|(h, _)| candidate_vecs.get(&h.chunk_id).map(Vec::as_slice))
         .collect();
     let token_sets: Vec<Option<HashSet<String>>> = reranked
         .iter()
@@ -1263,16 +1375,20 @@ impl HybridSearchEngine {
         data_version: i64,
     ) -> Result<Arc<WorkspaceVecSnapshot>> {
         // O(1) fast-path: if neither in-process mutations nor external DB writes occurred
-        // since this workspace snapshot was cached, skip all SQLite aggregate scans.
+        // since this workspace snapshot was cached (and it has not expired), skip SQLite scans.
+        let now_ms = self.now_monotonic_ms();
+        let ttl_ms = self.cache_idle_ttl.as_millis() as u64;
         if let Ok(guard) = self.vec_cache.read()
             && let Some(cached) = guard.get(workspace_id)
             && cached.fingerprint.mutation_epoch == mutation_epoch
             && cached.fingerprint.data_version == data_version
             && cached.snapshot.dim == dim
+            && (ttl_ms == 0 || now_ms.saturating_sub(cached.last_used_ms.load(Ordering::Relaxed)) < ttl_ms)
         {
             cached
                 .last_used
                 .store(self.next_lru_tick(), Ordering::Relaxed);
+            cached.last_used_ms.store(now_ms, Ordering::Relaxed);
             return Ok(Arc::clone(&cached.snapshot));
         }
 
@@ -1351,6 +1467,15 @@ impl HybridSearchEngine {
             expires_at.push(exp);
         }
 
+        let estimated_bytes = estimate_snapshot_bytes(
+            &chunk_ids,
+            &doc_ids,
+            &tags,
+            &source_types,
+            &expires_at,
+            &chunk_pos_by_id,
+            &flat_embeddings,
+        );
         let snapshot = Arc::new(WorkspaceVecSnapshot {
             dim,
             chunk_ids,
@@ -1360,6 +1485,7 @@ impl HybridSearchEngine {
             expires_at,
             chunk_pos_by_id,
             flat_embeddings,
+            estimated_bytes,
         });
 
         self.insert_cached_workspace(workspace_id.to_string(), fp, Arc::clone(&snapshot));
@@ -1372,22 +1498,52 @@ impl HybridSearchEngine {
         fingerprint: WorkspaceVecFingerprint,
         snapshot: Arc<WorkspaceVecSnapshot>,
     ) {
+        let now_ms = self.now_monotonic_ms();
+        let ttl_ms = self.cache_idle_ttl.as_millis() as u64;
+        let incoming_bytes = snapshot.estimated_bytes;
+
         if let Ok(mut guard) = self.vec_cache.write() {
-            if !guard.contains_key(&workspace_id) && guard.len() >= MAX_CACHED_WORKSPACES {
-                if let Some(evict_key) = guard
+            if ttl_ms > 0 {
+                guard.retain(|_, v| {
+                    let last = v.last_used_ms.load(Ordering::Relaxed);
+                    now_ms.saturating_sub(last) < ttl_ms
+                });
+            }
+
+            // Never cache a single workspace snapshot that alone exceeds the byte budget.
+            if self.max_cache_bytes == 0 || incoming_bytes > self.max_cache_bytes {
+                guard.remove(&workspace_id);
+                return;
+            }
+
+            guard.remove(&workspace_id);
+            let mut total_bytes: usize = guard
+                .values()
+                .fold(0usize, |acc, c| acc.saturating_add(c.snapshot.estimated_bytes));
+
+            while !guard.is_empty()
+                && (guard.len() >= MAX_CACHED_WORKSPACES
+                    || total_bytes.saturating_add(incoming_bytes) > self.max_cache_bytes)
+            {
+                if let Some((evict_key, evicted_bytes)) = guard
                     .iter()
                     .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
-                    .map(|(k, _)| k.clone())
+                    .map(|(k, v)| (k.clone(), v.snapshot.estimated_bytes))
                 {
                     guard.remove(&evict_key);
+                    total_bytes = total_bytes.saturating_sub(evicted_bytes);
+                } else {
+                    break;
                 }
             }
+
             guard.insert(
                 workspace_id,
                 CachedWorkspaceVec {
                     fingerprint,
                     snapshot,
                     last_used: AtomicU64::new(self.next_lru_tick()),
+                    last_used_ms: AtomicU64::new(now_ms),
                 },
             );
         }
@@ -1662,4 +1818,102 @@ pub fn build_hybrid_fts_query(raw: &str) -> String {
     diacritic_extras.truncate(4);
     primary_terms.extend(diacritic_extras);
     primary_terms.join(" OR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crud::ManualKnowledgeInput;
+
+    #[test]
+    fn vec_cache_enforces_byte_budget_ttl_and_preserves_cross_workspace_recall() {
+        let store = KnowledgeStore::open_in_memory().expect("open in-memory store");
+        for ws in ["ws_alpha", "ws_beta", "ws_gamma"] {
+            store.ensure_workspace(ws, ws, None).expect("ensure ws");
+        }
+        store
+            .add_manual_knowledge(&ManualKnowledgeInput {
+                workspace_id: "ws_alpha".to_string(),
+                title: "Alpha SOP".to_string(),
+                content: "Alpha turbine maintenance checklist ZENITH-701.".to_string(),
+                tag: "SOP".to_string(),
+                source_kind: "note".to_string(),
+            })
+            .expect("add alpha");
+        store
+            .add_manual_knowledge(&ManualKnowledgeInput {
+                workspace_id: "ws_beta".to_string(),
+                title: "Beta Policy".to_string(),
+                content: "Beta procurement limit approval ORION-802.".to_string(),
+                tag: "SOP".to_string(),
+                source_kind: "note".to_string(),
+            })
+            .expect("add beta");
+        store
+            .add_manual_knowledge(&ManualKnowledgeInput {
+                workspace_id: "ws_gamma".to_string(),
+                title: "Gamma Spec".to_string(),
+                content: "Gamma hydraulic pressure specification NOVA-903.".to_string(),
+                tag: "SOP".to_string(),
+                source_kind: "note".to_string(),
+            })
+            .expect("add gamma");
+
+        // Measure a single workspace snapshot footprint first.
+        let unbounded = HybridSearchEngine::new(store.clone());
+        let _ = unbounded
+            .search("ZENITH-701", &HybridSearchOptions::new(3).with_workspace("ws_alpha"))
+            .expect("seed alpha");
+        let single_ws_bytes = unbounded.cached_vec_bytes();
+        assert!(single_ws_bytes > 0);
+        unbounded.evict_vec_cache();
+        assert_eq!(unbounded.cached_vec_bytes(), 0);
+        assert_eq!(unbounded.cached_workspace_count(), 0);
+
+        // Set cap just large enough for ~1 workspace so cross-workspace search MUST evict
+        // while still returning exact hits from ALL 3 workspaces.
+        let cap_bytes = single_ws_bytes.saturating_add(128);
+        let engine = HybridSearchEngine::new(store.clone())
+            .with_cache_limits(cap_bytes, Duration::from_millis(60));
+
+        let hits_alpha = engine
+            .search("ZENITH-701", &HybridSearchOptions::new(5))
+            .expect("cross-ws alpha");
+        assert!(
+            hits_alpha.iter().any(|h| h.workspace_id == "ws_alpha" && h.content.contains("ZENITH-701")),
+            "alpha hit must be recalled across workspaces under tight cache cap"
+        );
+        assert!(
+            engine.cached_vec_bytes() <= cap_bytes,
+            "cached_vec_bytes ({}) exceeded cap ({cap_bytes})",
+            engine.cached_vec_bytes()
+        );
+
+        let hits_gamma = engine
+            .search("NOVA-903", &HybridSearchOptions::new(5))
+            .expect("cross-ws gamma");
+        assert!(
+            hits_gamma.iter().any(|h| h.workspace_id == "ws_gamma" && h.content.contains("NOVA-903")),
+            "gamma hit must be recalled across workspaces under tight cache cap"
+        );
+        assert!(engine.cached_vec_bytes() <= cap_bytes);
+
+        // Zero-byte cap keeps cache completely empty while recall remains intact.
+        let no_cache = HybridSearchEngine::new(store)
+            .with_cache_limits(0, Duration::from_secs(60));
+        let hits_beta = no_cache
+            .search("ORION-802", &HybridSearchOptions::new(5))
+            .expect("no-cache beta");
+        assert!(
+            hits_beta.iter().any(|h| h.workspace_id == "ws_beta" && h.content.contains("ORION-802"))
+        );
+        assert_eq!(no_cache.cached_vec_bytes(), 0);
+        assert_eq!(no_cache.cached_workspace_count(), 0);
+
+        // Idle TTL eviction clears stale snapshots.
+        std::thread::sleep(Duration::from_millis(90));
+        let evicted = engine.evict_idle_vec_cache();
+        assert!(evicted >= 1, "idle TTL must evict stale workspace snapshot");
+        assert_eq!(engine.cached_vec_bytes(), 0);
+    }
 }

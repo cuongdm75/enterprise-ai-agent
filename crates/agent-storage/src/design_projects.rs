@@ -317,6 +317,33 @@ impl Storage {
         Ok(out)
     }
 
+    /// Returns only the newest revision (`ORDER BY rev_no DESC LIMIT 1`) for `project_id`.
+    pub fn get_latest_project_revision(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<DesignRevisionRecord>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {REVISION_COLS} FROM design_revisions \
+             WHERE project_id = ?1 ORDER BY rev_no DESC LIMIT 1"
+        );
+        let row = conn
+            .query_row(&sql, params![project_id], row_to_design_revision)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Returns the total number of revisions stored for `project_id` without loading manifests.
+    pub fn count_project_revisions(&self, project_id: &str) -> Result<i64> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM design_revisions WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
     /// Fetches a specific revision by `(project_id, rev_no)`.
     pub fn get_project_revision(
         &self,

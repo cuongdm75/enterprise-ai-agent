@@ -20,6 +20,7 @@ use crate::verifier::{
 };
 
 const MAX_PNG_READ_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_VISION_CHECKS: usize = 2;
 const MAX_SVG_READ_BYTES: u64 = 16 * 1024 * 1024;
 const SVG_MIN_DIM: u32 = 32;
 const SVG_MAX_DIM: u32 = 2400;
@@ -526,18 +527,28 @@ async fn verify_visual_inner(
         }
     }
 
-    // Run Vision LLM checks concurrently across all rendered previews.
+    // Run Vision LLM checks with bounded concurrency, dropping each b64_png promptly after send.
     if !vision_jobs.is_empty()
         && let Some(llm) = vision_llm
     {
-        let futs = vision_jobs.into_iter().map(|job| async move {
-            let res = llm
-                .chat(ChatRequest {
-                    messages: vec![Message::user_with_images(job.prompt, vec![job.b64_png])],
-                    tools: Vec::new(),
-                })
-                .await;
-            (job.raw_path, res)
+        let sem = tokio::sync::Semaphore::new(MAX_CONCURRENT_VISION_CHECKS);
+        let futs = vision_jobs.into_iter().map(|job| {
+            let sem_ref = &sem;
+            async move {
+                let _permit = sem_ref.acquire().await.ok();
+                let VisionJob {
+                    raw_path,
+                    prompt,
+                    b64_png,
+                } = job;
+                let res = llm
+                    .chat(ChatRequest {
+                        messages: vec![Message::user_with_images(prompt, vec![b64_png])],
+                        tools: Vec::new(),
+                    })
+                    .await;
+                (raw_path, res)
+            }
         });
         for (raw, res) in futures::future::join_all(futs).await {
             match res {
@@ -1139,9 +1150,8 @@ fn validate_png_file(path: &Path) -> Result<(u32, u32), String> {
     }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file.take(MAX_PNG_READ_BYTES)));
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
-    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let info = reader.info();
     if info.width == 0 || info.height == 0 {
         return Err("PNG dimensions are zero".to_string());
     }
@@ -1785,6 +1795,81 @@ mod tests {
             out.warnings[0].contains("vision endpoint unavailable"),
             "expected warning to include vision error text, got {:?}",
             out.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn vision_checks_are_bounded_by_semaphore_and_png_validation_uses_header_only() {
+        struct CountingVisionLlm {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl LlmProvider for CountingVisionLlm {
+            async fn chat(&self, _req: ChatRequest) -> agent_llm::Result<ChatResponse> {
+                let cur = self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.max_in_flight
+                    .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ChatResponse {
+                    content: r#"{"pass": true, "issues": []}"#.to_string(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                })
+            }
+            fn model_name(&self) -> &str {
+                "counting-vision"
+            }
+        }
+
+        use std::sync::atomic::AtomicUsize;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let p = tmp.path().join(format!("img_{i}.png"));
+            write_tiny_png(&p, 32, 24);
+            files.push(p.to_string_lossy().to_string());
+        }
+
+        // Metadata-only validation reads dimensions from header without decoding IDAT pixel payload.
+        let header_only = tmp.path().join("header_only.png");
+        write_tiny_png(&header_only, 64, 48);
+        let mut raw_png = fs::read(&header_only).unwrap();
+        // Find IDAT chunk and corrupt its compressed payload bytes (after 4-byte length + "IDAT").
+        if let Some(idat_pos) = raw_png.windows(4).position(|w| w == b"IDAT") {
+            let data_start = idat_pos + 4;
+            for b in raw_png.iter_mut().skip(data_start).take(16) {
+                *b ^= 0xFF;
+            }
+        }
+        let corrupt_idat_path = tmp.path().join("corrupt_idat.png");
+        fs::write(&corrupt_idat_path, &raw_png).unwrap();
+        assert_eq!(validate_png_file(&corrupt_idat_path), Ok((64, 48)));
+
+        let llm = CountingVisionLlm {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        };
+        let out = verify_visual_inner(
+            tmp.path(),
+            None,
+            &files,
+            Some(&llm),
+            true,
+            CliLookup::Disabled,
+        )
+        .await;
+        assert_eq!(out.previews.len(), 8);
+        assert_eq!(llm.calls.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert!(
+            llm.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
+                <= MAX_CONCURRENT_VISION_CHECKS,
+            "expected peak concurrency <= {MAX_CONCURRENT_VISION_CHECKS}, got {}",
+            llm.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
         );
     }
 }

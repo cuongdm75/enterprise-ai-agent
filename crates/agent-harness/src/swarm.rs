@@ -55,6 +55,22 @@ impl SwarmEventSink for NoopEventSink {
 
 pub const DEFAULT_MAX_REWORK_ROUNDS: u32 = 10;
 pub const MAX_ALLOWED_REWORK_ROUNDS: u32 = 10;
+const MAX_JOB_MESSAGES_WINDOW: usize = 20;
+
+fn cap_job_messages_window(messages: &mut Vec<Message>, max_len: usize) {
+    if messages.len() <= max_len {
+        return;
+    }
+    let has_sys = messages
+        .first()
+        .is_some_and(|m| m.role == MessageRole::System);
+    let sys_keep = usize::from(has_sys);
+    let tail_keep = max_len.saturating_sub(sys_keep);
+    let drop_end = messages.len().saturating_sub(tail_keep);
+    if drop_end > sys_keep {
+        messages.drain(sys_keep..drop_end);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateSwarmRequest {
@@ -434,6 +450,7 @@ impl SwarmOrchestrator {
             .count() as i64)
             + 1;
         messages.push(Message::user(&req.prompt));
+        cap_job_messages_window(&mut messages, MAX_JOB_MESSAGES_WINDOW);
         job.messages_json = serde_json::to_string(&messages)?;
         if let Some(inp) = input_canon {
             job.input_path = Some(inp);
@@ -1806,6 +1823,7 @@ impl SwarmOrchestrator {
             m.role == agent_types::MessageRole::Assistant && m.content == final_output
         }) {
             job_messages.push(Message::assistant(&final_output, Vec::new()));
+            cap_job_messages_window(&mut job_messages, MAX_JOB_MESSAGES_WINDOW);
             if let Ok(serialized) = serde_json::to_string(&job_messages) {
                 job.messages_json = serialized;
             }
@@ -2041,7 +2059,7 @@ impl SwarmOrchestrator {
         self.check_run_token_budget(&run.id)?;
         let mut messages = vec![Message::system(sys), Message::user(user_msg)];
         self.compact_system_messages(&run.job_id, "orchestrator", &mut messages);
-        let (req, resp) = chat_toolless_with_overflow_recovery(
+        let (tok_in, tok_out, resp) = chat_toolless_with_overflow_recovery(
             planner_llm.as_ref(),
             &self.app_config.harness,
             &self.paths.scratch_dir,
@@ -2052,7 +2070,6 @@ impl SwarmOrchestrator {
         )
         .await?;
 
-        let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "orchestrator", tok_in, tok_out)?;
 
         let parsed = extract_json_object(&resp.content)
@@ -2211,7 +2228,7 @@ impl SwarmOrchestrator {
         self.check_run_token_budget(&run.id)?;
         let mut messages = vec![Message::system(sys), Message::user(user_msg)];
         self.compact_system_messages(&run.job_id, "evaluator", &mut messages);
-        let (req, resp) = chat_toolless_with_overflow_recovery(
+        let (tok_in, tok_out, resp) = chat_toolless_with_overflow_recovery(
             eval_llm.as_ref(),
             &self.app_config.harness,
             &self.paths.scratch_dir,
@@ -2222,7 +2239,6 @@ impl SwarmOrchestrator {
         )
         .await?;
 
-        let (tok_in, tok_out) = context::resolve_token_usage(&req, &resp);
         self.persist_system_tokens(&run.id, "evaluator", tok_in, tok_out)?;
 
         let mut outcome = match evaluator::parse_evaluation_response(&resp.content) {
@@ -2395,7 +2411,7 @@ impl SwarmOrchestrator {
             self.check_run_token_budget(&run.id)?;
             let mut llm_messages = vec![Message::system(sys), Message::user(user_msg)];
             self.compact_system_messages(&run.job_id, "skill-improver", &mut llm_messages);
-            let (req, resp) = chat_toolless_with_overflow_recovery(
+            let (in_toks, out_toks, resp) = chat_toolless_with_overflow_recovery(
                 improver_llm.as_ref(),
                 &self.app_config.harness,
                 &self.paths.scratch_dir,
@@ -2405,7 +2421,6 @@ impl SwarmOrchestrator {
                 &mut llm_messages,
             )
             .await?;
-            let (in_toks, out_toks) = context::resolve_token_usage(&req, &resp);
             self.persist_system_tokens(&run.id, "skill-improver", in_toks, out_toks)?;
 
             let parsed = extract_json_object(&resp.content)
@@ -2507,7 +2522,7 @@ impl SwarmOrchestrator {
                             "skill-improver",
                             &mut repair_msgs,
                         );
-                        if let Ok((r_req, r_resp)) = chat_toolless_with_overflow_recovery(
+                        if let Ok((r_in, r_out, r_resp)) = chat_toolless_with_overflow_recovery(
                             improver_llm.as_ref(),
                             &self.app_config.harness,
                             &self.paths.scratch_dir,
@@ -2518,7 +2533,6 @@ impl SwarmOrchestrator {
                         )
                         .await
                         {
-                            let (r_in, r_out) = context::resolve_token_usage(&r_req, &r_resp);
                             let _ = self.persist_system_tokens(&run.id, "skill-improver", r_in, r_out);
                             tok_in += r_in;
                             tok_out += r_out;
@@ -3229,10 +3243,23 @@ async fn execute_worker_body(
             .and_then(|lock| lock.read().ok().and_then(|g| g.as_ref().cloned()))
             .filter(|r| r.registry().len() == reg.len())
             .unwrap_or_else(|| {
-                Arc::new(mcp_router::HybridRetriever::new(
+                let built = Arc::new(mcp_router::HybridRetriever::new(
                     Arc::clone(&reg),
                     embedder,
-                ))
+                ));
+                if let Some(ref lock) = ctx.cached_retriever
+                    && let Ok(mut guard) = lock.write()
+                {
+                    let needs_store = guard
+                        .as_ref()
+                        .is_none_or(|existing| existing.registry().len() != reg.len());
+                    if needs_store {
+                        *guard = Some(Arc::clone(&built));
+                    } else if let Some(existing) = guard.as_ref() {
+                        return Arc::clone(existing);
+                    }
+                }
+                built
             });
         let sticky =
             mcp_router::StickyToolTracker::new(ctx.app_config.harness.sticky_turn_window.max(1));
@@ -3603,8 +3630,9 @@ async fn execute_worker_body(
             let est_before = context::estimate_messages_tokens(&messages)
                 + context::estimate_tools_tokens(&tools);
             let compact_budget = ((ctx.app_config.harness.context_window_tokens.max(1) as f64)
-                * ctx.app_config.harness.compact_trigger_ratio.clamp(0.4, 0.92))
-                as usize;
+                * context::effective_compact_trigger_ratio(
+                    ctx.app_config.harness.compact_trigger_ratio,
+                )) as usize;
             if est_before >= compact_budget {
                 let flushed = crate::flush_dirty_craft_handles(
                     &mut craft_tracker,
@@ -4611,7 +4639,7 @@ async fn execute_worker_body(
             "Tool turn limit reached. Do NOT call any more tools. Based strictly on the tool results above (including any errors or failed saves), summarize what succeeded, exact file paths written, and any failures.",
         ));
         prepare_worker_llm_turn(ctx, &worker.agent_key, &mut messages, &mut tools, false)?;
-        let (synth_req, synth_resp) = match await_unless_cancelled(
+        let (d_in, d_out, synth_resp) = match await_unless_cancelled(
             &ctx.storage,
             &ctx.swarm_id,
             &ctx.job_id,
@@ -4630,7 +4658,7 @@ async fn execute_worker_body(
             Ok(res) => res?,
             Err(()) => return Err(swarm_cancelled_error("worker final synthesis LLM call")),
         };
-        let (d_in, d_out) = record_worker_tokens(ctx, &worker.agent_key, &synth_req, &synth_resp)?;
+        record_worker_token_counts(ctx, &worker.agent_key, d_in, d_out)?;
         tok_in += d_in;
         tok_out += d_out;
         final_text = synth_resp.content;
@@ -4872,7 +4900,7 @@ async fn chat_toolless_with_overflow_recovery(
     job_id: &str,
     scope_label: &str,
     messages: &mut Vec<Message>,
-) -> Result<(ChatRequest, ChatResponse)> {
+) -> Result<(i64, i64, ChatResponse)> {
     const MAX_OVERFLOW_RETRIES: u8 = 2;
     let mut attempt: u8 = 0;
     loop {
@@ -4880,8 +4908,11 @@ async fn chat_toolless_with_overflow_recovery(
             messages: messages.clone(),
             tools: Vec::new(),
         };
-        match llm.chat(req.clone()).await {
-            Ok(resp) => return Ok((req, resp)),
+        match llm.chat(req).await {
+            Ok(resp) => {
+                let (tok_in, tok_out) = context::resolve_token_usage_slices(messages, &[], &resp);
+                return Ok((tok_in, tok_out, resp));
+            }
             Err(err)
                 if agent_llm::is_context_length_error(&err) && attempt < MAX_OVERFLOW_RETRIES =>
             {
@@ -4932,19 +4963,17 @@ fn prepare_worker_llm_turn(
     )
     .map_err(|msg| HarnessError::Io(std::io::Error::other(msg)))?;
 
-    let empty_tools: &[ToolSpec] = &[];
-    let tools_for_ctx = if include_tools {
-        tools.as_slice()
-    } else {
-        empty_tools
-    };
-    let report = ContextManager::new(
+    let mgr = ContextManager::new(
         &ctx.app_config.harness,
         &ctx.paths.scratch_dir,
         &ctx.job_id,
         agent_key,
-    )
-    .prepare_messages(messages, tools_for_ctx);
+    );
+    let report = if include_tools {
+        mgr.prepare_messages_with_tools(messages, tools)
+    } else {
+        mgr.prepare_messages(messages, &[])
+    };
 
     if report.compacted {
         ensure_scratch_tool_present(tools);
@@ -4974,13 +5003,19 @@ fn prepare_worker_llm_turn(
     Ok(())
 }
 
-fn record_worker_tokens(
+fn record_worker_token_counts(
     ctx: &WorkerExecContext,
     agent_key: &str,
-    req: &ChatRequest,
-    resp: &agent_llm::ChatResponse,
-) -> Result<(i64, i64)> {
-    record_worker_tokens_slices(ctx, agent_key, &req.messages, &req.tools, resp)
+    d_in: i64,
+    d_out: i64,
+) -> Result<()> {
+    ctx.storage
+        .add_swarm_agent_tokens(&ctx.swarm_id, agent_key, d_in, d_out)?;
+    ctx.storage
+        .add_swarm_run_tokens(&ctx.swarm_id, d_in, d_out)?;
+    ctx.event_sink
+        .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
+    Ok(())
 }
 
 fn record_worker_tokens_slices(
@@ -4991,12 +5026,7 @@ fn record_worker_tokens_slices(
     resp: &agent_llm::ChatResponse,
 ) -> Result<(i64, i64)> {
     let (d_in, d_out) = context::resolve_token_usage_slices(messages, tools, resp);
-    ctx.storage
-        .add_swarm_agent_tokens(&ctx.swarm_id, agent_key, d_in, d_out)?;
-    ctx.storage
-        .add_swarm_run_tokens(&ctx.swarm_id, d_in, d_out)?;
-    ctx.event_sink
-        .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
+    record_worker_token_counts(ctx, agent_key, d_in, d_out)?;
     Ok((d_in, d_out))
 }
 
@@ -10421,5 +10451,17 @@ mod tests {
             .unwrap();
         assert_eq!(worker.status, SwarmAgentStatus::Skipped);
         assert!(worker.finished_at.is_some());
+    }
+
+    #[test]
+    fn cap_job_messages_window_preserves_system_and_bounds_history() {
+        let mut msgs = vec![Message::system("sys")];
+        for i in 0..30 {
+            msgs.push(Message::user(format!("msg {i}")));
+        }
+        cap_job_messages_window(&mut msgs, MAX_JOB_MESSAGES_WINDOW);
+        assert_eq!(msgs.len(), MAX_JOB_MESSAGES_WINDOW);
+        assert_eq!(msgs[0].role, MessageRole::System);
+        assert_eq!(msgs.last().unwrap().content, "msg 29");
     }
 }

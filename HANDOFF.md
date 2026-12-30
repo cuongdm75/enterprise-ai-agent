@@ -501,6 +501,38 @@ Sessions 1–10 have been implemented across the EAA Rust workspace (`llm-gatewa
     eaa skills add skills\arch-qto\SKILL.md
     ```
 
+## [Deterministic Engineering Drawing Suite — P&ID, Electrical & Mechanical]
+
+- **New Modules (`crates/agent-harness/src/`, re-exported in `lib.rs`)**:
+  - `dxf_common.rs`: Shared DXF AC1015 foundation — sheet-scale (`A4`/`A3`/`A2`) frames, ISO title blocks, projection symbols, Vietnamese `VN` typography style, linetypes, hatching, dimensions, schedule tables, and output path helpers.
+  - `pid_dxf.rs` (`doc__pid_to_dxf`): ISA-5.1 / ISO 10628 P&ID generator featuring cycle-safe DFS left-to-right auto-layout (stacking parallel pumps, de-overlapping instrument bubbles, routing chained pipes and dashed signal lines) and verbose ISA function normalization.
+  - `electrical_dxf.rs` (`doc__electrical_to_dxf`): IEC 60617 single-line diagram (SLD) and control schematic generator with transformer/breaker/CT/SPD/PE/busbar/feeder layout and schedule tables bounded cleanly outside the title block.
+  - `mechanical_spec.rs`, `mechanical_dxf.rs` (`doc__mechanical_to_dxf`), `mechanical_solid.rs` (`doc__mechanical_to_solid`): ISO 128 mechanical specification (with generous alias deserialization & validation), 2D orthographic DXF generator (front view, hatched section, standard scale picker, ISO dims), and 3D SolidCraft script builder (flange, shaft, bracket, plate, gear).
+- **Skills (`skills/`)**:
+  - `skills/pid-drafting/SKILL.md` (`pid-drafting`, `v1.0.0`)
+  - `skills/electrical-schematic/SKILL.md` (`electrical-schematic`, `v1.0.0`)
+  - `skills/mechanical-drafting/SKILL.md` (`mechanical-drafting`, `v1.0.0`)
+- **Intent Routing & Toolset Updates**:
+  - `crates/agent-runtime/src/intent.rs`: Routes Vietnamese/English P&ID and electrical prompts to CAD draft, mechanical 2D to CAD only, and mechanical 2D+3D to both CAD and Solid.
+  - `crates/agent-harness/src/lib.rs`: Dynamically injects the 4 new `doc__*` engineering drawing tools and updates `is_cad_qto_task` to check explicit QTO keywords first and exclude P&ID/electrical/mechanical creation prompts mentioning `.dxf`/`.dwg` output so they do not hijack QTO routing.
+  - `crates/agent-harness/tests/m4_e2e.rs`: Updated lazy toolset `available` assertion from `57` to `61` (active cap remains `40`).
+- **Verification Metrics (`eval-runs/eng-drawings-verify/`)**:
+  - `workspace_test.log`: **1240/1240 passed** (`91` suites, `0` failed, `0` ignored).
+  - `eval_suite_gate.log`: **31/31 passed** (`acef_contract_gate` 7/7, `atomic_facade_evals` 12/12, `golden_evals` 7/7, `offline_tool_calling_benchmark` 4/4, `sqlite_isolation` 1/1; `EXIT=0`).
+  - `runtime_intent_test.log`: **17/17 passed** (`agent-runtime --lib intent`; `EXIT=0`).
+  - `final_pid_lib_tests.log`: `agent-harness --lib pid_dxf` **9/9 passed**, `agent-harness --lib` **297/297 passed** (`EXIT=0`).
+  - `build_release_cli.log`: `cargo build --release -p agent-cli` **`EXIT=0`** (3m 08s, `0` `pid_dxf`/`dead_code` warnings).
+  - **Live 3-discipline release smokes (`target\release\eaa.exe`, no `--llm`) — all `EXIT=0`, `completed`**:
+    - **Smoke #1 — P&ID (ISA-5.1)**: `103.69s`, `24` steps, `342,504` tokens (`job_id=1a3647fd-0e4f-4556-bd12-3f1c554583ed`; `smoke_pid.png` 139,249 B, `smoke_pid.dxf` 36,618 B). Minor note: 1 `FIC-101` string remained from `FT-101`'s `loop_id: "FIC-101"`.
+    - **Smoke #2 — Electrical SLD (IEC 60617)**: `47.21s`, `18` steps, `214,487` tokens (`job_id=86aa073b-3a8e-48c2-9ffd-50dccb16cd90`; `smoke_electrical.png` 160,423 B, `smoke_electrical.dxf` 31,663 B).
+    - **Smoke #3 — Mechanical 2D + 3D (ISO 128 + SolidCraft)**: `57.14s`, `14` steps, `174,214` tokens (`job_id=7eb84d14-3bb7-4a74-abc7-7c67ff9edcc4`; `smoke_mechanical_2d.png` 146,534 B, `smoke_mechanical_3d.png` 815,421 B, `smoke_mechanical.dxf` 26,182 B, `smoke_mechanical.sc` 112,848 B).
+- **Operational note**: On existing local installations, re-import the 3 new engineering drawing skills into `%LOCALAPPDATA%\EnterpriseAIAgent\data\skills\` using (`skill_import.log`, all `EXIT=0`):
+  ```powershell
+  eaa skills add skills\pid-drafting\SKILL.md
+  eaa skills add skills\electrical-schematic\SKILL.md
+  eaa skills add skills\mechanical-drafting\SKILL.md
+  ```
+
 ## [Next Session Prompt — Phase 5]
 
 ```text

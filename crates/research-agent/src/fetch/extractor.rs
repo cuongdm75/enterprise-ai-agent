@@ -68,11 +68,20 @@ fn strip_noise_elements(doc: &Document, strip_headers: bool) {
                 return;
             }
         }
-        let cloned = Document::from(doc.html().to_string());
-        cloned.select(HEADER_TAG_SELECTOR).remove();
-        let body = cloned.select("body");
-        if body.exists() && !body.text().trim().is_empty() {
-            doc.select(HEADER_TAG_SELECTOR).remove();
+        // Compare non-whitespace text length without cloning/re-parsing the full DOM.
+        let body = doc.select("body");
+        if body.exists() {
+            let body_non_ws = body.text().chars().filter(|c| !c.is_whitespace()).count();
+            if body_non_ws > 0 {
+                let header_non_ws: usize = doc
+                    .select("header:not(header header)")
+                    .iter()
+                    .map(|h| h.text().chars().filter(|c| !c.is_whitespace()).count())
+                    .sum();
+                if body_non_ws > header_non_ws {
+                    doc.select(HEADER_TAG_SELECTOR).remove();
+                }
+            }
         }
     }
 }

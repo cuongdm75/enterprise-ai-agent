@@ -422,11 +422,11 @@ function ArtifactPreviewPanel({
   }, [matchedProject, selectedRevNo, rollingBackRev, selectedArtifact?.filePath, loadPreview]);
 
   useEffect(() => {
+    setZoomImageUrl(null);
+    setPreview(null);
     if (selectedArtifact?.filePath) {
       setShowRawSource(false);
       void loadPreview(selectedArtifact.filePath);
-    } else {
-      setPreview(null);
     }
   }, [
     selectedArtifact?.filePath,

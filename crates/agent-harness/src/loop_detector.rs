@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::Value;
 
 const CYCLE_HISTORY_LIMIT: usize = 16;
+const MAX_ERROR_MAP_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopAction {
@@ -107,8 +108,7 @@ impl LoopDetector {
         is_error: bool,
         is_read_only: bool,
     ) -> LoopAction {
-        let canon = canonicalize_json(args);
-        let sig = format!("{tool_name}::{canon}");
+        let sig = signature_key(tool_name, args);
 
         if self.recent_signatures.len() >= CYCLE_HISTORY_LIMIT {
             self.recent_signatures.pop_front();
@@ -117,21 +117,20 @@ impl LoopDetector {
 
         if is_error {
             self.consecutive_any_tool_errors = self.consecutive_any_tool_errors.saturating_add(1);
-            let count = self.error_counts.entry(sig.clone()).or_insert(0);
-            *count += 1;
-            if *count >= self.threshold {
+            let count = increment_bounded(&mut self.error_counts, sig.clone(), MAX_ERROR_MAP_ENTRIES);
+            if count >= self.threshold {
                 return LoopAction::Fail(format!(
                     "LoopDetector: tool `{tool_name}` failed {} times with identical arguments",
-                    *count
+                    count
                 ));
             }
-            let tool_errs = self.tool_error_counts.entry(tool_name.to_string()).or_insert(0);
-            *tool_errs += 1;
+            let tool_errs =
+                increment_bounded(&mut self.tool_error_counts, tool_name.to_string(), MAX_ERROR_MAP_ENTRIES);
             let varying_cap = self.threshold.saturating_mul(2).max(self.threshold + 2);
-            if *tool_errs >= varying_cap {
+            if tool_errs >= varying_cap {
                 return LoopAction::Fail(format!(
                     "LoopDetector: tool `{tool_name}` failed {} times across varying arguments",
-                    *tool_errs
+                    tool_errs
                 ));
             }
             if self.consecutive_any_tool_errors >= varying_cap {
@@ -141,7 +140,7 @@ impl LoopDetector {
                 ));
             }
             if self.consecutive_any_tool_errors >= self.threshold
-                && *tool_errs < self.consecutive_any_tool_errors
+                && tool_errs < self.consecutive_any_tool_errors
             {
                 self.last_signature = Some(sig);
                 self.consecutive_repeats = 1;
@@ -251,6 +250,27 @@ fn detect_trailing_cycle(history: &VecDeque<String>) -> Option<usize> {
         }
     }
     None
+}
+
+fn signature_key(tool_name: &str, args: &Value) -> String {
+    let canon = canonicalize_json(args);
+    let hash = blake3::hash(canon.as_bytes()).to_hex();
+    format!("{tool_name}::{}", hash.as_str())
+}
+
+fn increment_bounded(map: &mut HashMap<String, usize>, key: String, max_entries: usize) -> usize {
+    if !map.contains_key(&key)
+        && map.len() >= max_entries
+        && let Some(evict_key) = map
+            .iter()
+            .min_by_key(|(_, count)| **count)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&evict_key);
+    }
+    let count = map.entry(key).or_insert(0);
+    *count += 1;
+    *count
 }
 
 fn canonicalize_json(v: &Value) -> String {
@@ -424,5 +444,32 @@ mod tests {
             ld_sem.record_semantic_noop("pdf__tool_search", "Use doc_export_dxf -> cad__save."),
             LoopAction::Warn(ref msg) if msg.contains("doc_export_dxf")
         ));
+    }
+
+    #[test]
+    fn hashes_large_args_and_caps_error_maps() {
+        let mut ld = LoopDetector::new(3);
+        let huge = json!({ "content": "X".repeat(50_000) });
+        let _ = ld.record_with_tier("file__write_text", &huge, true, false);
+        assert!(
+            ld.recent_signatures
+                .iter()
+                .all(|s| s.len() < 128),
+            "signature must hash canonical JSON instead of storing raw payload"
+        );
+        assert!(ld.error_counts.keys().all(|k| k.len() < 128));
+
+        for i in 0..(MAX_ERROR_MAP_ENTRIES + 50) {
+            let _ = ld.record_with_tier(
+                &format!("srv__tool_{i}"),
+                &json!({ "i": i }),
+                true,
+                false,
+            );
+            // Reset consecutive counter so loop doesn't stop early on global error cap
+            ld.consecutive_any_tool_errors = 0;
+        }
+        assert!(ld.error_counts.len() <= MAX_ERROR_MAP_ENTRIES);
+        assert!(ld.tool_error_counts.len() <= MAX_ERROR_MAP_ENTRIES);
     }
 }

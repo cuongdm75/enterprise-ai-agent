@@ -168,6 +168,57 @@ impl Storage {
         })
     }
 
+    /// Returns distinct `job_id`s that have at least one row in `swarm_runs`.
+    pub fn list_swarm_job_ids(&self) -> Result<std::collections::HashSet<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT DISTINCT job_id FROM swarm_runs")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = std::collections::HashSet::new();
+            for row in rows {
+                out.insert(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Fetches completed swarm runs meeting `min_score` in bounded pages.
+    pub fn list_completed_swarm_runs_page(
+        &self,
+        min_score: i64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<SwarmRun>> {
+        self.with_conn(|conn| {
+            let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+            let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+            let sql = format!(
+                "SELECT {SWARM_RUN_COLS} FROM swarm_runs \
+                 WHERE status = 'completed' AND evaluation_score IS NOT NULL AND evaluation_score >= ?1 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?2 OFFSET ?3"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params![min_score, limit_i64, offset_i64], row_to_swarm_run)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Counts swarm runs that are not completed or score below `min_score`.
+    pub fn count_failed_or_low_swarm_runs(&self, min_score: i64) -> Result<usize> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM swarm_runs \
+                 WHERE status != 'completed' OR evaluation_score IS NULL OR evaluation_score < ?1",
+                params![min_score],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+    }
+
     pub fn upsert_swarm_agent(&self, agent: &SwarmAgentNode) -> Result<()> {
         let assigned_skills_json = serde_json::to_string(&agent.assigned_skills)?;
         let servers_json = serde_json::to_string(&agent.servers)?;

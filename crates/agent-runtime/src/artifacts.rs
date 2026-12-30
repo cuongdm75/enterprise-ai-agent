@@ -22,6 +22,8 @@ const MAX_TABLE_ROWS: usize = 120;
 const MAX_TABLE_COLS: usize = 24;
 const MAX_ZIP_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BINARY_PREVIEW_BYTES: u64 = (MAX_ZIP_ENTRY_BYTES * 2) as u64;
+/// Maximum number of workspace files scanned when assembling artifact lists.
+pub const MAX_WORKSPACE_SCAN_FILES: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,13 +123,16 @@ fn is_hidden_or_internal(path: &Path) -> bool {
 }
 
 fn scan_workspace_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 4 || !dir.is_dir() {
+    if depth > 4 || !dir.is_dir() || out.len() >= MAX_WORKSPACE_SCAN_FILES {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_WORKSPACE_SCAN_FILES {
+            break;
+        }
         let p = entry.path();
         if is_hidden_or_internal(&p) {
             continue;
@@ -198,10 +203,8 @@ fn build_artifact_dto(
     path: &Path,
     job_id: Option<&str>,
     producer: Option<String>,
-    preview_map: &HashMap<String, String>,
 ) -> ArtifactDto {
     let norm = normalize_absolute_path(path).unwrap_or_else(|_| path.to_path_buf());
-    let key = canonical_dedup_key(&norm);
     let file_path = norm.to_string_lossy().to_string();
     let name = norm
         .file_name()
@@ -218,12 +221,6 @@ fn build_artifact_dto(
         .map(DateTime::<Utc>::from)
         .unwrap_or_else(Utc::now);
 
-    let preview_image_url = preview_map
-        .get(&key)
-        .cloned()
-        .or_else(|| encode_image_data_url(&norm, &extension))
-        .or_else(|| find_sibling_preview_png(&norm).and_then(|p| encode_png_data_url(&p)));
-
     let id = stable_artifact_id(&file_path);
 
     ArtifactDto {
@@ -236,7 +233,7 @@ fn build_artifact_dto(
         size_bytes,
         modified_at,
         exists,
-        preview_image_url,
+        preview_image_url: None,
         job_id: job_id.map(str::to_string),
         producer,
     }
@@ -246,15 +243,9 @@ fn build_artifact_dto(
 pub fn collect_job_artifacts(
     job: &Job,
     snapshots: &[SnapshotRecord],
-    previews: &[PreviewImageDto],
+    _previews: &[PreviewImageDto],
     swarm_agents: &[SwarmAgentNode],
 ) -> Vec<ArtifactDto> {
-    let mut preview_map: HashMap<String, String> = HashMap::new();
-    for p in previews {
-        let key = canonical_dedup_key(Path::new(&p.file_path));
-        preview_map.insert(key, p.data_url.clone());
-    }
-
     let mut ordered_paths: Vec<(String, PathBuf, Option<String>)> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
 
@@ -294,7 +285,7 @@ pub fn collect_job_artifacts(
 
     let mut out: Vec<ArtifactDto> = ordered_paths
         .into_iter()
-        .map(|(_, p, prod)| build_artifact_dto(&p, Some(&job.id), prod, &preview_map))
+        .map(|(_, p, prod)| build_artifact_dto(&p, Some(&job.id), prod))
         .collect();
 
     out.sort_by(|a, b| {
@@ -1016,12 +1007,7 @@ pub fn read_artifact_preview(file_path: &Path) -> Result<ArtifactPreviewDto> {
     }
 
     let sibling_png = find_sibling_preview_png(&norm).and_then(|p| encode_png_data_url(&p));
-    let mut preview_map = HashMap::new();
-    if let Some(ref url) = sibling_png {
-        preview_map.insert(canonical_dedup_key(&norm), url.clone());
-    }
-
-    let artifact = build_artifact_dto(&norm, None, None, &preview_map);
+    let artifact = build_artifact_dto(&norm, None, None);
     let total_size = fs::metadata(&norm)
         .with_context(|| format!("Không thể đọc metadata artifact {}", norm.display()))?
         .len();
@@ -1254,8 +1240,7 @@ pub fn export_markdown_to_docx(
     agent_harness::md_to_docx::convert_markdown_file_to_docx(&norm_md, &target, &opts)
         .map_err(|msg| anyhow::anyhow!("Không thể xuất Markdown sang DOCX: {msg}"))?;
 
-    let preview_map = HashMap::new();
-    Ok(build_artifact_dto(&target, None, None, &preview_map))
+    Ok(build_artifact_dto(&target, None, None))
 }
 
 /// Reveal an artifact in the OS file manager (Explorer / Finder / xdg-open).
@@ -1485,8 +1470,11 @@ mod tests {
         assert_eq!(artifacts.len(), 2);
         let md_art = artifacts.iter().find(|a| a.name == "bao_cao.md").unwrap();
         assert_eq!(md_art.producer.as_deref(), Some("Deliverable Drafter"));
-        assert!(md_art
-            .preview_image_url
+        // Eager base64 encoding is disabled in artifact listings; previews are served on demand.
+        assert!(md_art.preview_image_url.is_none());
+        let prev = read_artifact_preview(&report).unwrap();
+        assert!(prev
+            .image_data_url
             .as_deref()
             .is_some_and(|u| u.starts_with("data:image/png;base64,")));
     }
@@ -1636,32 +1624,77 @@ mod tests {
         };
 
         let arts = collect_job_artifacts(&job, &[], &[], &[]);
-        let png_art = arts.iter().find(|a| a.name == "poem_card.png").unwrap();
+        for art in &arts {
+            assert!(
+                art.preview_image_url.is_none(),
+                "expected no eager base64 preview_image_url on {}",
+                art.name
+            );
+        }
+        // On-demand preview endpoint still serves image data URLs.
         assert!(
-            png_art
-                .preview_image_url
+            read_artifact_preview(&png_path)
+                .unwrap()
+                .image_data_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("data:image/png;base64,"))
         );
-
-        let jpg_art = arts.iter().find(|a| a.name == "banner.jpg").unwrap();
         assert!(
-            jpg_art
-                .preview_image_url
+            read_artifact_preview(&jpg_path)
+                .unwrap()
+                .image_data_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("data:image/jpeg;base64,"))
         );
-
-        let svg_art = arts.iter().find(|a| a.name == "chart.svg").unwrap();
         assert!(
-            svg_art
-                .preview_image_url
+            read_artifact_preview(&svg_path)
+                .unwrap()
+                .image_data_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
         );
+    }
 
-        let big_art = arts.iter().find(|a| a.name == "huge.png").unwrap();
-        assert!(big_art.preview_image_url.is_none());
+    #[test]
+    fn collect_job_artifacts_caps_workspace_scan_and_skips_preview_cloning() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_many");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..(MAX_WORKSPACE_SCAN_FILES + 25) {
+            fs::write(ws.join(format!("file_{i:04}.txt")), b"x").unwrap();
+        }
+        let img = ws.join("sample.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\npng").unwrap();
+
+        let job = Job {
+            id: "j-cap".to_string(),
+            title: "Cap".to_string(),
+            source: "chat".to_string(),
+            flow_id: None,
+            workspace: ws.to_string_lossy().to_string(),
+            input_path: None,
+            status: JobStatus::Completed,
+            tainted: false,
+            messages_json: "[]".to_string(),
+            active_servers_json: "[]".to_string(),
+            step_count: 1,
+            verify_attempts: 0,
+            token_in: 0,
+            token_out: 0,
+            cost_usd: 0.0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let fake_previews = vec![PreviewImageDto {
+            file_path: img.to_string_lossy().to_string(),
+            png_path: img.to_string_lossy().to_string(),
+            data_url: "data:image/png;base64,AAA=".to_string(),
+        }];
+
+        let arts = collect_job_artifacts(&job, &[], &fake_previews, &[]);
+        assert_eq!(arts.len(), MAX_WORKSPACE_SCAN_FILES);
+        assert!(arts.iter().all(|a| a.preview_image_url.is_none()));
     }
 
     #[test]

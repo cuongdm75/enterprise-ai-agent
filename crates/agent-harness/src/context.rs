@@ -1083,22 +1083,39 @@ impl<'a> ContextManager<'a> {
         messages: &mut Vec<Message>,
         tools: &[ToolSpec],
     ) -> CompactionReport {
-        self.prepare_messages_inner(messages, tools, true)
+        self.prepare_messages_inner(messages, tools, None, true)
+    }
+
+    /// Compacts messages and, if `tools` still dominate `hard_budget` in Stage 3,
+    /// invokes `shrink_tools_for_budget` to keep referenced + essential tools only.
+    pub fn prepare_messages_with_tools(
+        &self,
+        messages: &mut Vec<Message>,
+        tools: &mut Vec<ToolSpec>,
+    ) -> CompactionReport {
+        self.prepare_messages_inner(messages, &[], Some(tools), true)
     }
 
     /// Compacts messages for tool-less LLM calls (Planner, Evaluator, Skill-Improver):
     /// trims oversized messages in-place instead of offloading to `scratch__read_chunk`,
     /// which tool-less agents cannot invoke.
     pub fn prepare_toolless_messages(&self, messages: &mut Vec<Message>) -> CompactionReport {
-        self.prepare_messages_inner(messages, &[], false)
+        self.prepare_messages_inner(messages, &[], None, false)
     }
 
     fn prepare_messages_inner(
         &self,
         messages: &mut Vec<Message>,
-        tools: &[ToolSpec],
+        tools_ref: &[ToolSpec],
+        mut tools_mut: Option<&mut Vec<ToolSpec>>,
         allow_scratch_offload: bool,
     ) -> CompactionReport {
+        let current_tools_tokens = |tm: &Option<&mut Vec<ToolSpec>>| -> usize {
+            match tm {
+                Some(t) => estimate_tools_tokens(t.as_slice()),
+                None => estimate_tools_tokens(tools_ref),
+            }
+        };
         let trigger_ratio = effective_compact_trigger_ratio(self.config.compact_trigger_ratio);
         let trigger_budget = (self.config.context_window_tokens as f64 * trigger_ratio) as usize;
         // Hysteresis target: once compaction triggers (e.g. 68%), compact down to <= 51-55%
@@ -1106,7 +1123,8 @@ impl<'a> ContextManager<'a> {
         let target_ratio = (trigger_ratio - 0.17).clamp(0.35, 0.55);
         let target_budget = (self.config.context_window_tokens as f64 * target_ratio) as usize;
         let hard_budget = (self.config.context_window_tokens as f64 * 0.90) as usize;
-        let before_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+        let before_tokens =
+            estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
         let state_summary_block =
             crate::handoff::ExternalizedStateArtifact::load_from_scratch(
                 self.scratch_dir,
@@ -1130,7 +1148,7 @@ impl<'a> ContextManager<'a> {
             &scope_clean,
             allow_scratch_offload,
         );
-        let after_stale = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+        let after_stale = estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
         if stale_pruned > 0 {
             report.pruned_tool_messages += stale_pruned;
             let saved = before_tokens.saturating_sub(after_stale);
@@ -1149,9 +1167,27 @@ impl<'a> ContextManager<'a> {
 
         let keep_recent = self.config.compact_keep_recent_messages;
 
-        // Stage 1: prune old Tool messages outside trailing keep_recent
+        // Stage 1: prune old Tool messages and stale User images outside trailing keep_recent
         let protect_from = messages.len().saturating_sub(keep_recent);
         for (idx, msg) in messages.iter_mut().take(protect_from).enumerate() {
+            if msg.role == MessageRole::User {
+                if !msg.images.is_empty() {
+                    let count = msg.images.len();
+                    msg.images.clear();
+                    let note = format!("[{count} attached image(s) cleared during context compaction]");
+                    if !msg.content.contains("attached image(s) cleared during context compaction") {
+                        if msg.content.is_empty() {
+                            msg.content = note;
+                        } else {
+                            msg.content.push('\n');
+                            msg.content.push_str(&note);
+                        }
+                    }
+                    report.compacted = true;
+                    report.stage_reached = report.stage_reached.max(1);
+                }
+                continue;
+            }
             if msg.role != MessageRole::Tool {
                 continue;
             }
@@ -1193,7 +1229,7 @@ impl<'a> ContextManager<'a> {
             }
         }
 
-        let after_stage1 = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+        let after_stage1 = estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
         if after_stage1 <= target_budget {
             report.after_tokens = after_stage1;
             return report;
@@ -1222,7 +1258,8 @@ impl<'a> ContextManager<'a> {
         }
 
         for tier_keep in keep_tiers {
-            let current_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+            let current_tokens =
+                estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
             if current_tokens <= target_budget {
                 break;
             }
@@ -1301,7 +1338,7 @@ impl<'a> ContextManager<'a> {
             }
         }
 
-        let after_stage2 = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+        let after_stage2 = estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
         if after_stage2 <= hard_budget {
             let sys_limit = hard_budget / 2;
             if after_stage2 > trigger_budget
@@ -1313,7 +1350,7 @@ impl<'a> ContextManager<'a> {
                 report.compacted = true;
                 report.stage_reached = report.stage_reached.max(3);
                 report.after_tokens =
-                    estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+                    estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
                 return report;
             }
             report.after_tokens = after_stage2;
@@ -1380,7 +1417,8 @@ impl<'a> ContextManager<'a> {
                 report.trimmed_messages += 1;
                 report.compacted = true;
                 report.stage_reached = report.stage_reached.max(3);
-                current_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+                current_tokens =
+                    estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
             }
         }
 
@@ -1394,7 +1432,23 @@ impl<'a> ContextManager<'a> {
             report.stage_reached = report.stage_reached.max(3);
         }
 
-        report.after_tokens = estimate_messages_tokens(messages) + estimate_tools_tokens(tools);
+        current_tokens = estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
+        if current_tokens > hard_budget
+            && let Some(ref mut tools) = tools_mut
+        {
+            let tool_tokens = estimate_tools_tokens(tools.as_slice());
+            if tools.len() > 8 && tool_tokens > hard_budget / 3 {
+                let target_cap = (tools.len() / 2).clamp(8, 16);
+                let prev_len = tools.len();
+                shrink_tools_for_budget(messages, tools, target_cap);
+                if tools.len() < prev_len {
+                    report.compacted = true;
+                    report.stage_reached = report.stage_reached.max(3);
+                }
+            }
+        }
+
+        report.after_tokens = estimate_messages_tokens(messages) + current_tools_tokens(&tools_mut);
         report
     }
 
@@ -2937,5 +2991,59 @@ mod tests {
         assert!(digest.content.contains("tables=2"));
         assert!(digest.content.contains("forecast.xlsx"));
         assert!(digest.content.contains("grid doc: 1"));
+    }
+
+    #[test]
+    fn stage1_clears_stale_user_images_and_stage3_shrinks_dominant_tools() {
+        let tmp = TempDir::new().unwrap();
+        // window=1500, trigger=0.68 -> 1020, hard_budget=1350
+        let cfg = test_config(1500, 0.68, 2);
+        let mgr = ContextManager::new(&cfg, tmp.path(), "j_user_img", "job");
+
+        let mut messages = vec![
+            Message::system("Sys"),
+            Message::user_with_images(
+                "Initial request with 2 huge images",
+                vec!["b64_img_1".into(), "b64_img_2".into()],
+            ),
+            Message::assistant("Noted", vec![]),
+            Message::user("Followup"),
+        ];
+        let report = mgr.prepare_messages(&mut messages, &[]);
+        assert!(report.compacted);
+        assert!(messages[1].images.is_empty());
+        assert!(messages[1].content.contains("2 attached image(s) cleared"));
+
+        // Stage 3 tool shrinking when tools dominate hard_budget
+        let mut tool_msgs = vec![
+            Message::system("Sys"),
+            Message::user("Use word__new_document"),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: Some("c1".into()),
+                    name: "word__new_document".into(),
+                    arguments: json!({}),
+                }],
+            ),
+            Message::tool_result("word__new_document", Some("c1".into()), "ok"),
+        ];
+        let mut tools: Vec<ToolSpec> = (0..30)
+            .map(|i| ToolSpec {
+                name: if i == 0 {
+                    "word__new_document".into()
+                } else {
+                    format!("word__extra_{i}")
+                },
+                description: "Verbose tool schema description ".repeat(6),
+                input_schema: json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            })
+            .collect();
+        let before_tools = tools.len();
+        let rep = mgr.prepare_messages_with_tools(&mut tool_msgs, &mut tools);
+        assert!(rep.compacted);
+        assert_eq!(rep.stage_reached, 3);
+        assert!(tools.len() < before_tools);
+        assert!(tools.iter().any(|t| t.name == "word__new_document"));
     }
 }

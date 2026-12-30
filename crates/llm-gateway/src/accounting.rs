@@ -439,6 +439,13 @@ impl UsageLedger {
         snap.recent_records = guard.records.iter().cloned().collect();
         snap
     }
+
+    pub fn totals(&self) -> UsageLedgerSnapshot {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut snap = guard.totals.clone();
+        snap.recent_records.clear();
+        snap
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +549,14 @@ mod tests {
         assert_eq!(snap.recent_records.len(), 2);
         assert_eq!(snap.recent_records[0].latency_ms, 3);
         assert_eq!(snap.recent_records[1].latency_ms, 4);
+
+        let totals = ledger.totals();
+        assert_eq!(totals.total_calls, 5);
+        assert_eq!(totals.total_prompt_tokens, 50);
+        assert_eq!(totals.total_completion_tokens, 25);
+        assert!((totals.total_cost_usd - 0.05).abs() < 1e-9);
+        assert!(totals.recent_records.is_empty());
+        assert_eq!(totals.by_provider["p1"].calls, 5);
     }
 
     #[test]

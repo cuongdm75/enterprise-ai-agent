@@ -132,7 +132,10 @@ export default function ControlBoard({
   const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
-  const closeDrawer = useCallback(() => setSelectedId(null), []);
+  const closeDrawer = useCallback(() => {
+    setSelectedId(null);
+    setLightboxUrl(null);
+  }, []);
   const closeLightbox = useCallback(() => setLightboxUrl(null), []);
   const drawerRef = useDialogA11y<HTMLDivElement>({
     open: Boolean(detail) && !lightboxUrl && !previewArtifactPath,
@@ -168,6 +171,10 @@ export default function ControlBoard({
   const switchViewMode = useCallback(
     (next: "kanban" | "swarm") => {
       setViewMode(next);
+      setPreviewArtifactPath(null);
+      setPreviewArtifacts([]);
+      setPreviewJobId(null);
+      setLightboxUrl(null);
       onViewModeChange?.(next);
     },
     [onViewModeChange],
@@ -219,8 +226,10 @@ export default function ControlBoard({
 
   // Register event listeners once on mount; rely on `job-updated` / `swarm-updated` when idle
   useEffect(() => {
+    let active = true;
     refresh();
     const unlistenJobPromise = listen<JobUpdatedEvent>("job-updated", (ev) => {
+      if (!active) return;
       refresh();
       const curSelected = selectedIdRef.current;
       if (curSelected && (!ev.payload?.jobId || ev.payload.jobId === curSelected)) {
@@ -228,11 +237,13 @@ export default function ControlBoard({
       }
     });
     const unlistenSwarmPromise = listen("swarm-updated", () => {
+      if (!active) return;
       refresh();
     });
     return () => {
-      unlistenJobPromise.then((u) => u());
-      unlistenSwarmPromise.then((u) => u());
+      active = false;
+      void unlistenJobPromise.then((u) => u());
+      void unlistenSwarmPromise.then((u) => u());
     };
   }, [refresh, loadDetail]);
 

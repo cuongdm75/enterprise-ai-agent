@@ -269,6 +269,21 @@ impl Storage {
         Ok(row)
     }
 
+    /// Fetches all `chat_sessions.id` rows linked to `job_id` (`id = ?1 OR job_id = ?1`)
+    /// without scanning unrelated sessions or running swarm backfill.
+    pub fn list_chat_session_ids_by_job(&self, job_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM chat_sessions WHERE id = ?1 OR job_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Fetches a chat session linked to `job_id` (matching either `id` or `job_id`).
     pub fn get_chat_session_by_job(&self, job_id: &str) -> Result<Option<ChatSession>> {
         let conn = self.lock_conn()?;
