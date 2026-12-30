@@ -3703,4 +3703,100 @@ server = "word"
         assert_eq!(after.total_vec_rows, after.total_chunks);
         assert_eq!(after.total_vec_rows, 1);
     }
+
+    #[test]
+    fn read_only_cli_commands_never_recover_active_executing_job() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+
+        let rt = AgentRuntime::open_with_options(
+            Some(paths.root.clone()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .unwrap();
+
+        let job_id = "job-executing-readonly-check";
+        let job: agent_types::Job = serde_json::from_value(serde_json::json!({
+            "id": job_id,
+            "title": "Active Executing Job",
+            "source": "chat",
+            "flow_id": null,
+            "workspace": tmp.path().to_string_lossy().to_string(),
+            "input_path": null,
+            "status": "executing",
+            "tainted": false,
+            "messages_json": "[]",
+            "active_servers_json": "[]",
+            "step_count": 1,
+            "verify_attempts": 0,
+            "token_in": 0,
+            "token_out": 0,
+            "cost_usd": 0.0,
+            "last_error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(job.status, JobStatus::Executing);
+        rt.storage().create_job(&job).unwrap();
+
+        let proj = rt
+            .create_or_attach_design_project(
+                Some("readonly-proj"),
+                "Readonly Project",
+                "cad.house",
+                Some("Initial brief"),
+                Some(r#"{"floors":[]}"#),
+            )
+            .unwrap();
+
+        let scratch_dxf = tmp.path().join("plan.dxf");
+        fs::write(&scratch_dxf, "DXF-V1").unwrap();
+        let v1 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "v1-init",
+                agent_types::DesignProjectPhase::Detail2d,
+                "draw floor 1 and 2",
+                r#"{"floors":[{"name":"Floor 1"}],"stairs":[{"id":"main","side":"right"}]}"#,
+                &[scratch_dxf.clone()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v1.rev_no, 1);
+
+        fs::write(&scratch_dxf, "DXF-V2").unwrap();
+        let v2 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "v2-move-stair",
+                agent_types::DesignProjectPhase::Iterating,
+                "move stair left",
+                r#"{"floors":[{"name":"Floor 1"}],"stairs":[{"id":"main","side":"left"}]}"#,
+                &[scratch_dxf],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v2.rev_no, 2);
+        drop(rt);
+
+        cmd_jobs(&paths).unwrap();
+        cmd_show(&paths, job_id).unwrap();
+        cmd_project_list(&paths).unwrap();
+        cmd_project_show(&paths, &proj.slug).unwrap();
+        cmd_project_revisions(&paths, &proj.slug).unwrap();
+        cmd_project_diff(&paths, &proj.slug, 1, 2).unwrap();
+
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let preserved = storage.get_job(job_id).unwrap();
+        assert_eq!(
+            preserved.status,
+            JobStatus::Executing,
+            "read-only CLI commands must never mark an Executing job as Failed"
+        );
+        assert!(preserved.last_error.is_none());
+    }
 }

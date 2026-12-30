@@ -3457,12 +3457,21 @@ impl AgentRuntime {
     }
 
     fn format_active_project_context(project: &DesignProjectRecord, rev_no: i64) -> String {
+        const MANIFEST_CONTEXT_CHAR_CAP: usize = 24_000;
         let root = Path::new(&project.root_path);
         let manifest_text = fs::read_to_string(root.join("manifest.json"))
             .ok()
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "{}"
+            })
             .or_else(|| project.latest_manifest_json.clone())
             .unwrap_or_else(|| "{}".to_string());
-        let compact_manifest: String = manifest_text.chars().take(8000).collect();
+        let compacted = match serde_json::from_str::<Value>(&manifest_text) {
+            Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| manifest_text.clone()),
+            Err(_) => manifest_text,
+        };
+        let compact_manifest: String = compacted.chars().take(MANIFEST_CONTEXT_CHAR_CAP).collect();
         let current_files: Vec<String> = fs::read_dir(root.join("current"))
             .ok()
             .into_iter()
@@ -3482,7 +3491,7 @@ impl AgentRuntime {
              root: {}\n\
              current_files: [{}]\n\
              manifest_preview: {compact_manifest}\n\
-             INSTRUCTION: Perform targeted incremental edits by updating manifest.json directly (for layout/stair moves, shift both stairs[] and any stair/hallway rooms cleanly without overlap), then re-run doc__floorplan_to_dxf (and doc__floorplan_to_solid if 3D outputs exist) into the active project workspace. NEVER wipe existing geometry with cad__new_drawing unless explicitly instructed.\n\
+             INSTRUCTION: Read and edit the existing manifest.json directly (preserving all existing rooms, dimensions, openings, and Floor 2+ offset_x_mm so floors stay non-overlapping in 2D Model space while keeping all bounds in floor-local [0..plot.width] coordinates). For stair moves (e.g. right -> left), move stairs[] and swap/shift only the stair and adjacent hallway/service rooms cleanly without overlapping or redesigning unrelated rooms. Save outputs directly inside the project root workspace (not nested subdirs) and re-run doc__floorplan_to_dxf (and doc__floorplan_to_solid if 3D outputs exist). NEVER wipe existing geometry with cad__new_drawing unless explicitly instructed.\n\
              </active_design_project>",
             project.id,
             project.slug,
@@ -3570,6 +3579,39 @@ impl AgentRuntime {
             .diff_project_revisions(&project.id, rev_a, rev_b)?)
     }
 
+    /// Removes injected `<active_design_project>...</active_design_project>` XML context blocks
+    /// so persisted revision instructions show only the real user prompt.
+    fn strip_active_design_project_xml(instruction: &str) -> String {
+        const OPEN_TAG: &str = "<active_design_project>";
+        const CLOSE_TAG: &str = "</active_design_project>";
+        let mut remaining = instruction;
+        let mut out = String::with_capacity(instruction.len());
+        while let Some(start) = remaining.find(OPEN_TAG) {
+            if let Some(prefix) = remaining.get(..start) {
+                out.push_str(prefix);
+            }
+            let Some(after_open) = remaining.get(start + OPEN_TAG.len()..) else {
+                break;
+            };
+            if let Some(end_rel) = after_open.find(CLOSE_TAG) {
+                remaining = after_open.get(end_rel + CLOSE_TAG.len()..).unwrap_or("");
+            } else {
+                if let Some(tail) = remaining.get(start..) {
+                    out.push_str(tail);
+                }
+                remaining = "";
+                break;
+            }
+        }
+        out.push_str(remaining);
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            instruction.trim().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     /// Writes an immutable revision directory (`revisions/v<N>-<slug>/`), copies artifacts into
     /// both the revision directory and `current/`, updates `manifest.json`/`project.json`, and
     /// persists the revision row in SQLite.
@@ -3630,11 +3672,12 @@ impl AgentRuntime {
 
         fs::write(root.join("manifest.json"), manifest_json)?;
         let artifacts_json = serde_json::to_string(&artifact_refs)?;
+        let clean_instruction = Self::strip_active_design_project_xml(instruction);
         let mut new_rev = NewDesignRevision::new(
             &project.id,
             &safe_label,
             phase,
-            instruction,
+            &clean_instruction,
             manifest_json,
             &artifacts_json,
         );
@@ -4545,43 +4588,24 @@ impl AgentRuntime {
                         && let Ok(Some(proj)) = self.storage.get_design_project(&proj_id)
                     {
                         let ws = Path::new(&proj.root_path);
-                        let mut artifacts = Vec::new();
-                        if let Ok(entries) = fs::read_dir(ws) {
-                            for entry in entries.filter_map(|e| e.ok()) {
-                                let p = entry.path();
-                                if !p.is_file() {
-                                    continue;
-                                }
-                                let is_design_file = p
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|ext| {
-                                        matches!(
-                                            ext.to_ascii_lowercase().as_str(),
-                                            "dxf"
-                                                | "dwg"
-                                                | "svg"
-                                                | "pdf"
-                                                | "png"
-                                                | "sc"
-                                                | "step"
-                                                | "stp"
-                                                | "stl"
-                                                | "glb"
-                                                | "obj"
-                                                | "3mf"
-                                        )
-                                    });
-                                if is_design_file {
-                                    artifacts.push(p);
-                                }
-                            }
-                        }
-                        if !artifacts.is_empty() || ws.join("manifest.json").is_file() {
-                            let manifest_json = fs::read_to_string(ws.join("manifest.json"))
-                                .ok()
-                                .or_else(|| proj.latest_manifest_json.clone())
-                                .unwrap_or_else(|| "{}".to_string());
+                        let (artifacts, discovered_manifest) = collect_project_workspace_outputs(ws);
+                        if !artifacts.is_empty()
+                            || discovered_manifest.is_some()
+                            || ws.join("manifest.json").is_file()
+                        {
+                            let manifest_json = if let Some(m) = discovered_manifest {
+                                let _ = fs::write(ws.join("manifest.json"), &m);
+                                m
+                            } else {
+                                fs::read_to_string(ws.join("manifest.json"))
+                                    .ok()
+                                    .filter(|s| {
+                                        let t = s.trim();
+                                        !t.is_empty() && t != "{}"
+                                    })
+                                    .or_else(|| proj.latest_manifest_json.clone())
+                                    .unwrap_or_else(|| "{}".to_string())
+                            };
                             let real_prompts = Self::extract_real_user_prompts(&j);
                             let last_instr = real_prompts
                                 .last()
@@ -8631,6 +8655,112 @@ impl LlmProvider for AttributingLlmProvider {
     }
 }
 
+/// Recursively collects design artifacts and the best valid non-empty `manifest.json`
+/// inside a project workspace while skipping reserved internal/dependency directories.
+fn collect_project_workspace_outputs(ws: &Path) -> (Vec<PathBuf>, Option<String>) {
+    fn is_reserved_dir(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "revisions" | "current" | ".git" | "tmp" | "node_modules" | "_checkpoints"
+        )
+    }
+
+    fn is_design_extension(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "dxf"
+                        | "dwg"
+                        | "svg"
+                        | "pdf"
+                        | "png"
+                        | "sc"
+                        | "step"
+                        | "stp"
+                        | "stl"
+                        | "glb"
+                        | "obj"
+                        | "3mf"
+                )
+            })
+    }
+
+    fn walk(
+        dir: &Path,
+        artifacts_by_name: &mut BTreeMap<String, (SystemTime, PathBuf)>,
+        best_manifest: &mut Option<(bool, SystemTime, usize, PathBuf, String)>,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                if let Some(name) = entry.file_name().to_str()
+                    && !is_reserved_dir(name)
+                {
+                    walk(&path, artifacts_by_name, best_manifest);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+
+            if file_name.eq_ignore_ascii_case("manifest.json") {
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(val) = serde_json::from_str::<Value>(&text)
+                    && val.as_object().is_some_and(|o| !o.is_empty())
+                {
+                    let has_floors = val.get("floors").is_some();
+                    let candidate = (has_floors, mtime, text.len(), path.clone(), text);
+                    let replace = match best_manifest {
+                        None => true,
+                        Some((best_floors, best_mtime, best_len, best_path, _)) => {
+                            (candidate.0, candidate.1, candidate.2, &candidate.3)
+                                > (*best_floors, *best_mtime, *best_len, best_path)
+                        }
+                    };
+                    if replace {
+                        *best_manifest = Some(candidate);
+                    }
+                }
+                continue;
+            }
+
+            if is_design_extension(&path) {
+                let key = file_name.to_ascii_lowercase();
+                let replace = match artifacts_by_name.get(&key) {
+                    None => true,
+                    Some((prev_mtime, prev_path)) => (mtime, &path) >= (*prev_mtime, prev_path),
+                };
+                if replace {
+                    artifacts_by_name.insert(key, (mtime, path));
+                }
+            }
+        }
+    }
+
+    let mut artifacts_by_name = BTreeMap::new();
+    let mut best_manifest = None;
+    walk(ws, &mut artifacts_by_name, &mut best_manifest);
+    let mut artifacts: Vec<PathBuf> = artifacts_by_name.into_values().map(|(_, p)| p).collect();
+    artifacts.sort();
+    (artifacts, best_manifest.map(|(_, _, _, _, text)| text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12247,5 +12377,189 @@ done
             fs::read_to_string(root.join("current/floorplan.dxf")).unwrap(),
             "DXF-V1"
         );
+    }
+
+    #[test]
+    fn design_project_collect_workspace_outputs_discovers_subdir_manifest_and_ignores_reserved() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // Root has empty placeholder manifest.
+        fs::write(ws.join("manifest.json"), "{}").unwrap();
+
+        // Subdir outputs (e.g., LLM wrote into dxf/ and dxf/nested/).
+        fs::create_dir_all(ws.join("dxf/nested")).unwrap();
+        let real_manifest = json!({
+            "plot": { "width": 8000, "depth": 24000 },
+            "floors": [{ "name": "Floor 1", "rooms": [] }],
+            "stairs": [{ "id": "main", "side": "right" }]
+        })
+        .to_string();
+        fs::write(ws.join("dxf/manifest.json"), &real_manifest).unwrap();
+        fs::write(ws.join("dxf/house.dxf"), "DXF").unwrap();
+        fs::write(ws.join("dxf/house.png"), "PNG").unwrap();
+        fs::write(ws.join("dxf/nested/detail.svg"), "SVG").unwrap();
+        fs::write(ws.join("dxf/notes.txt"), "ignore non-design").unwrap();
+
+        // Reserved directories must be ignored completely (even if they hold a floors manifest).
+        for (dir, file) in [
+            ("revisions/v001-old", "old.dxf"),
+            ("current", "stale.dxf"),
+            ("tmp", "scratch.dxf"),
+            (".git", "blob.png"),
+            ("node_modules/pkg", "icon.svg"),
+        ] {
+            let p = ws.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join(file), "STALE").unwrap();
+        }
+        fs::write(
+            ws.join("revisions/v001-old/manifest.json"),
+            r#"{"floors":[{"name":"OLD_REVISION_DECOY"}],"extra":"zzzzzzzzzzzzzzzzzzzzzzzz"}"#,
+        )
+        .unwrap();
+
+        let (artifacts, discovered_manifest) = collect_project_workspace_outputs(ws);
+        let names: Vec<String> = artifacts
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["house.dxf", "house.png", "detail.svg"]);
+        assert_eq!(discovered_manifest.as_deref(), Some(real_manifest.as_str()));
+    }
+
+    #[test]
+    fn design_project_format_active_context_compacts_large_manifest_preserving_floor2_and_stairs() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("proj");
+        fs::create_dir_all(&ws).unwrap();
+
+        let f1_rooms: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({
+                    "id": format!("f1_room_{i:02}"),
+                    "name": format!("Phong Chuc Nang {i:02}"),
+                    "kind": "living",
+                    "bounds": [0, i * 1000, 4000, (i + 1) * 1000],
+                    "notes": "Ghi chu chi tiet kich thuoc cua va vat lieu hoan thien noi that tang 1"
+                })
+            })
+            .collect();
+
+        let manifest_val = json!({
+            "plot": { "width": 8000, "depth": 24000 },
+            "floors": [
+                { "name": "Floor 1", "offset_x_mm": 0, "rooms": f1_rooms },
+                {
+                    "name": "Floor 2",
+                    "offset_x_mm": 12000,
+                    "rooms": [
+                        { "id": "f2_master", "name": "Phong Ngu Master", "bounds": [0, 0, 8000, 6000] }
+                    ]
+                }
+            ],
+            "stairs": [
+                { "id": "main_stair", "side": "right", "bounds": [5200, 9000, 7800, 13000] }
+            ]
+        });
+        let pretty = serde_json::to_string_pretty(&manifest_val).unwrap();
+        assert!(
+            pretty.len() > 10_000,
+            "expected pretty manifest > 10 KB, got {} bytes",
+            pretty.len()
+        );
+        fs::write(ws.join("manifest.json"), &pretty).unwrap();
+
+        let proj = DesignProjectRecord {
+            id: "proj-test-8x24".to_string(),
+            slug: "nha-8x24".to_string(),
+            name: "Nha 8x24".to_string(),
+            domain: "cad.house".to_string(),
+            phase: DesignProjectPhase::Detail2d,
+            root_path: ws.to_string_lossy().to_string(),
+            latest_manifest_json: None,
+            active_revision_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let ctx = AgentRuntime::format_active_project_context(&proj, 1);
+        assert!(
+            ctx.contains("\"offset_x_mm\":12000"),
+            "compact manifest must preserve Floor 2 offset_x_mm"
+        );
+        assert!(
+            ctx.contains("\"stairs\":[{\"") && ctx.contains("main_stair"),
+            "compact manifest must preserve stairs[]"
+        );
+        assert!(
+            ctx.contains("f2_master"),
+            "compact manifest must preserve Floor 2 rooms"
+        );
+        assert!(ctx.contains("offset_x_mm"));
+        assert!(ctx.contains("project root workspace"));
+        assert!(ctx.contains("doc__floorplan_to_dxf"));
+        assert!(ctx.contains("doc__floorplan_to_solid"));
+    }
+
+    #[test]
+    fn design_project_snapshot_revision_strips_active_project_xml() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().to_path_buf())).unwrap();
+        let proj = rt
+            .create_or_attach_design_project(
+                Some("nha-strip-xml"),
+                "Nhà test strip XML",
+                "cad.house",
+                None,
+                None,
+            )
+            .unwrap();
+        let manifest = json!({"stairs":[{"id":"main","side":"left"}]}).to_string();
+
+        let wrapped = "<active_design_project>\nslug: nha-strip-xml\nactive_rev: v1\n</active_design_project>\n\nđổi cầu thang sang bên trái";
+        let v1 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "move-left",
+                DesignProjectPhase::Iterating,
+                wrapped,
+                &manifest,
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v1.instruction, "đổi cầu thang sang bên trái");
+
+        let plain = "thêm cửa sổ phòng khách";
+        let v2 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "add-window",
+                DesignProjectPhase::Iterating,
+                plain,
+                &manifest,
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v2.instruction, plain);
+
+        let xml_only = "<active_design_project>\nslug: nha-strip-xml\n</active_design_project>";
+        let v3 = rt
+            .snapshot_project_revision(
+                &proj.slug,
+                "xml-only",
+                DesignProjectPhase::Iterating,
+                xml_only,
+                &manifest,
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v3.instruction, xml_only);
     }
 }
