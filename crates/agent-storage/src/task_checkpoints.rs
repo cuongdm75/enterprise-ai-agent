@@ -227,6 +227,21 @@ impl Storage {
         })
     }
 
+    /// Persists a swarm handoff checkpoint for `job_id` wrapping [`Self::save_task_checkpoint`].
+    pub fn save_swarm_handoff_checkpoint(
+        &self,
+        job_id: &str,
+        step_index: i64,
+        status: &str,
+        artifacts: &[String],
+        handoff_json: &serde_json::Value,
+    ) -> Result<TaskCheckpoint> {
+        let entry = NewTaskCheckpoint::new(job_id, step_index, status)
+            .with_temp_files(artifacts)?
+            .with_handoff_state(handoff_json)?;
+        self.save_task_checkpoint(&entry)
+    }
+
     /// Returns the latest checkpoint for `task_id` ordered by `(step_index DESC, id DESC)`.
     pub fn get_latest_task_checkpoint(&self, task_id: &str) -> Result<Option<TaskCheckpoint>> {
         let conn = self.lock_conn()?;
@@ -556,5 +571,53 @@ mod tests {
         assert_eq!(by_task["task-b"].id, t2_s1b.id);
         assert_eq!(by_task["task-b"].status, "failed");
         assert_eq!(by_task["task-c"].id, t3_s1.id);
+    }
+
+    #[test]
+    fn save_swarm_handoff_checkpoint_roundtrips_with_get_latest() {
+        let tmp = TempDir::new().unwrap();
+        let storage = Storage::open(
+            &tmp.path().join("swarm_handoff_cp.db"),
+            &tmp.path().join("snaps"),
+        )
+        .unwrap();
+
+        let artifacts = vec![
+            "outputs/draft.docx".to_string(),
+            "outputs/summary.xlsx".to_string(),
+        ];
+        let handoff = serde_json::json!({
+            "jobId": "job-sw-1",
+            "swarmId": "sw-1",
+            "sessionTurn": 2,
+            "round": 1,
+            "waveIndex": 1,
+            "goal": "Finalize audit report",
+            "completedSubtasks": ["collect", "analyze"],
+            "pendingSubtasks": ["review"],
+            "verifiedArtifacts": artifacts,
+            "unresolvedFindings": [],
+            "evaluationScore": 91,
+            "summary": "Ready for final review"
+        });
+
+        let saved = storage
+            .save_swarm_handoff_checkpoint("job-sw-1", 3, "handoff", &artifacts, &handoff)
+            .unwrap();
+        assert!(saved.id > 0);
+        assert_eq!(saved.task_id, "job-sw-1");
+        assert_eq!(saved.step_index, 3);
+        assert_eq!(saved.status, "handoff");
+
+        let latest = storage
+            .get_latest_task_checkpoint("job-sw-1")
+            .unwrap()
+            .expect("expected saved checkpoint");
+        assert_eq!(latest.id, saved.id);
+        assert_eq!(latest.task_id, "job-sw-1");
+        assert_eq!(latest.step_index, 3);
+        assert_eq!(latest.status, "handoff");
+        assert_eq!(latest.parse_temp_files().unwrap(), artifacts);
+        assert_eq!(latest.parse_handoff_state().unwrap(), Some(handoff));
     }
 }

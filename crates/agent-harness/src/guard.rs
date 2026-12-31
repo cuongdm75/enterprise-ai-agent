@@ -12,6 +12,7 @@ pub const TAINT_SOURCE_TOOLS: &[&str] = &[
     "mail__search_messages",
     "mail__read_message",
     "zalo__zalo_list_threads",
+    "zalo__zalo_list_unread",
     "zalo__zalo_get_messages",
     "zalo__zalo_search_messages",
     "research__web_search",
@@ -79,6 +80,8 @@ pub fn is_taint_source(tool_name: &str) -> bool {
         return true;
     }
     if server == "zalo"
+        && raw != "zalo_list_scheduled"
+        && raw != "zalo_mark_read"
         && (raw.contains("list")
             || raw.contains("get")
             || raw.contains("read")
@@ -384,8 +387,12 @@ mod tests {
         assert!(is_taint_source("mail__list_messages"));
         assert!(is_taint_source("mail__search"));
         assert!(is_taint_source("zalo__zalo_list_threads"));
+        assert!(is_taint_source("zalo__zalo_list_unread"));
         assert!(is_taint_source("zalo__zalo_get_messages"));
         assert!(is_taint_source("zalo__zalo_search_messages"));
+        assert!(!is_taint_source("zalo__zalo_list_scheduled"));
+        assert!(!is_taint_source("zalo__zalo_mark_read"));
+        assert!(!is_taint_source("zalo__zalo_privacy"));
         assert!(!is_taint_source("zalo__zalo_status"));
         assert!(is_taint_source("jira__get_issue"));
         assert!(is_taint_source("erp__search_orders"));

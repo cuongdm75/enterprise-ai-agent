@@ -26,6 +26,12 @@ pub const STATIC_DYNAMIC_BOUNDARY_MARKERS: &[&str] = &[
     "<externalized_state>",
     "\n<context_handoff>\n",
     "<context_handoff>",
+    "\n<session_handoff>\n",
+    "<session_handoff>",
+    "\n<round_digest>\n",
+    "<round_digest>",
+    "\n<board_context>\n",
+    "<board_context>",
     "\n<compacted_context>\n",
     "<compacted_context>",
     "\n<scratchpad>\n",
@@ -60,6 +66,121 @@ pub fn static_prompt_prefix_hash(system_content: &str) -> String {
     blake3::hash(extract_static_prompt_prefix(system_content).as_bytes())
         .to_hex()
         .to_string()
+}
+
+/// Compresses `(round, score, approved, findings)` evaluation history into a compact
+/// `<round_digest>...</round_digest>` block keeping the latest round details intact and
+/// deduplicating repeated findings from older rounds.
+///
+/// Returns an empty string when `prior_rounds` is empty or `max_chars == 0`.
+pub fn compact_round_digest(
+    prior_rounds: &[(i64, i64, bool, Vec<String>)],
+    max_chars: usize,
+) -> String {
+    if prior_rounds.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+
+    let open_tag = "<round_digest>\n";
+    let close_tag = "\n</round_digest>";
+    if max_chars <= open_tag.len() + close_tag.len() {
+        return "<round_digest></round_digest>"
+            .chars()
+            .take(max_chars)
+            .collect();
+    }
+    let body_budget = max_chars - open_tag.len() - close_tag.len();
+
+    let latest_idx = prior_rounds.len() - 1;
+    let (latest_round, latest_score, latest_approved, ref latest_findings) =
+        prior_rounds[latest_idx];
+    let latest_status = if latest_approved {
+        "approved"
+    } else {
+        "rejected"
+    };
+    let mut latest_block = format!("Latest Round {latest_round}: {latest_score}/100 ({latest_status})");
+    if !latest_findings.is_empty() {
+        latest_block.push_str("\nFindings:");
+        for f in latest_findings {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() {
+                latest_block.push_str(&format!("\n- {trimmed}"));
+            }
+        }
+    }
+
+    let mut older_lines: Vec<String> = Vec::new();
+    if latest_idx > 0 {
+        let mut seen_findings: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for f in latest_findings {
+            let key = f.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                seen_findings.insert(key);
+            }
+        }
+
+        let mut deduped_older_findings: Vec<(String, usize)> = Vec::new();
+        let mut finding_pos: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (round, score, approved, findings) in &prior_rounds[..latest_idx] {
+            let st = if *approved { "approved" } else { "rejected" };
+            let mut new_count = 0usize;
+            for f in findings {
+                let trimmed = f.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = trimmed.to_ascii_lowercase();
+                if seen_findings.contains(&key) {
+                    if let Some(&pos) = finding_pos.get(&key) {
+                        deduped_older_findings[pos].1 += 1;
+                    }
+                    continue;
+                }
+                seen_findings.insert(key.clone());
+                let pos = deduped_older_findings.len();
+                finding_pos.insert(key, pos);
+                deduped_older_findings.push((truncate_single_line(trimmed, 140), 1));
+                new_count += 1;
+            }
+            older_lines.push(format!(
+                "- Round {round}: {score}/100 ({st}, {new_count} unique prior finding(s))"
+            ));
+        }
+
+        if !deduped_older_findings.is_empty() {
+            older_lines.push("Earlier Unique Findings:".to_string());
+            for (text, count) in deduped_older_findings {
+                if count > 1 {
+                    older_lines.push(format!("- {text} (x{count})"));
+                } else {
+                    older_lines.push(format!("- {text}"));
+                }
+            }
+        }
+    }
+
+    let mut body = latest_block.clone();
+    if !older_lines.is_empty() {
+        let older_block = format!("\nPrior Rounds:\n{}", older_lines.join("\n"));
+        if body.chars().count() + older_block.chars().count() <= body_budget {
+            body.push_str(&older_block);
+        } else {
+            let remaining = body_budget.saturating_sub(body.chars().count());
+            if remaining > 24 {
+                let clipped_older = truncate_for_prompt(&older_block, remaining);
+                body.push_str(&clipped_older);
+            }
+        }
+    }
+
+    if body.chars().count() > body_budget {
+        body = truncate_for_prompt(&body, body_budget);
+    }
+
+    format!("{open_tag}{body}{close_tag}")
 }
 
 /// Computes [`static_prompt_prefix_hash`] for `messages[0]` when it is a `System` message.
@@ -2922,7 +3043,78 @@ mod tests {
         assert_eq!(static_prompt_prefix_hash(&with_handoff), hash_base);
 
         let msgs = vec![Message::system(with_identity), Message::user("hi")];
-        assert_eq!(messages_static_prefix_hash(&msgs), Some(hash_base));
+        assert_eq!(messages_static_prefix_hash(&msgs), Some(hash_base.clone()));
+
+        let with_session_handoff = format!(
+            "{static_base}\n<session_handoff>\nSession Turn: 2\n</session_handoff>"
+        );
+        let with_round_digest = format!(
+            "{static_base}\n<round_digest>\nLatest Round 1: 80/100\n</round_digest>"
+        );
+        let with_board_context = format!(
+            "{static_base}\n<board_context>\nLayer: wave\n</board_context>"
+        );
+        assert_eq!(static_prompt_prefix_hash(&with_session_handoff), hash_base);
+        assert_eq!(static_prompt_prefix_hash(&with_round_digest), hash_base);
+        assert_eq!(static_prompt_prefix_hash(&with_board_context), hash_base);
+    }
+
+    #[test]
+    fn compact_round_digest_deduplicates_older_findings_and_bounds_length() {
+        assert_eq!(compact_round_digest(&[], 500), "");
+        assert_eq!(compact_round_digest(&[(0, 50, false, vec!["err".into()])], 0), "");
+
+        let rounds = vec![
+            (
+                0,
+                45,
+                false,
+                vec![
+                    "Missing summary table".to_string(),
+                    "Broken markdown header".to_string(),
+                ],
+            ),
+            (
+                1,
+                62,
+                false,
+                vec![
+                    "missing summary table".to_string(),
+                    "Old minor typo".to_string(),
+                ],
+            ),
+            (
+                2,
+                84,
+                false,
+                vec![
+                    "Missing summary table".to_string(),
+                    "Need updated chart caption".to_string(),
+                ],
+            ),
+        ];
+
+        let digest = compact_round_digest(&rounds, 1200);
+        assert!(digest.starts_with("<round_digest>\n"));
+        assert!(digest.ends_with("\n</round_digest>"));
+        assert!(digest.contains("Latest Round 2: 84/100 (rejected)"));
+        assert!(digest.contains("Need updated chart caption"));
+        assert!(digest.contains("Broken markdown header"));
+        assert!(digest.contains("Old minor typo"));
+        // "Missing summary table" appears in latest round and should not be duplicated in earlier unique findings.
+        assert_eq!(
+            digest
+                .to_ascii_lowercase()
+                .matches("missing summary table")
+                .count(),
+            1
+        );
+
+        let tight = compact_round_digest(&rounds, 160);
+        assert!(tight.chars().count() <= 160);
+        assert!(tight.starts_with("<round_digest>\n"));
+        assert!(tight.ends_with("\n</round_digest>"));
+        assert!(tight.contains("Latest Round 2: 84/100"));
     }
 
     #[test]

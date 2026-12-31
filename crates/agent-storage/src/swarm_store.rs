@@ -1,6 +1,7 @@
 use agent_types::{
-    SkillImprovementProposal, SwarmAgentNode, SwarmAgentRole, SwarmAgentStatus, SwarmDetailDto,
-    SwarmMessage, SwarmMessageKind, SwarmPlan, SwarmRun, SwarmStatus,
+    SkillImprovementProposal, SwarmAgentNode, SwarmAgentRole, SwarmAgentStatus, SwarmBoardFilter,
+    SwarmBoardLayer, SwarmDetailDto, SwarmMessage, SwarmMessageKind, SwarmPlan, SwarmRun,
+    SwarmStatus,
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -394,6 +395,134 @@ impl Storage {
         self.with_conn(|conn| query_swarm_messages(conn, swarm_id))
     }
 
+    pub fn list_swarm_messages_filtered(
+        &self,
+        swarm_id: &str,
+        filter: &SwarmBoardFilter,
+    ) -> Result<Vec<SwarmMessage>> {
+        let mut messages = self.with_conn(|conn| match filter.kind {
+            Some(kind) => {
+                let sql = format!(
+                    "SELECT {SWARM_MESSAGE_COLS} FROM swarm_messages \
+                     WHERE swarm_id = ?1 AND kind = ?2 \
+                     ORDER BY id ASC"
+                );
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let rows = stmt.query_map(params![swarm_id, kind.as_str()], row_to_swarm_message)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            }
+            None => query_swarm_messages(conn, swarm_id),
+        })?;
+
+        let target_layer = filter
+            .layer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        if target_layer.is_some() || filter.round.is_some() {
+            messages.retain(|msg| {
+                if let Some(ref layer) = target_layer
+                    && !matches_swarm_message_layer(msg, layer)
+                {
+                    return false;
+                }
+                if let Some(round) = filter.round {
+                    let msg_round = msg
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("round"))
+                        .and_then(Value::as_i64);
+                    if msg_round != Some(round) {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+
+        if let Some(n) = filter.limit
+            && n > 0
+            && messages.len() > n
+        {
+            let drain_count = messages.len() - n;
+            messages.drain(..drain_count);
+        }
+
+        Ok(messages)
+    }
+
+    pub fn list_swarm_messages_by_kinds(
+        &self,
+        swarm_id: &str,
+        kinds: &[SwarmMessageKind],
+    ) -> Result<Vec<SwarmMessage>> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let placeholders = (0..kinds.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {SWARM_MESSAGE_COLS} FROM swarm_messages \
+                 WHERE swarm_id = ?1 AND kind IN ({placeholders}) \
+                 ORDER BY id ASC"
+            );
+            let mut param_values: Vec<String> = Vec::with_capacity(kinds.len() + 1);
+            param_values.push(swarm_id.to_string());
+            for kind in kinds {
+                param_values.push(kind.as_str().to_string());
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(param_values.iter()),
+                row_to_swarm_message,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_latest_handoffs_for_job(
+        &self,
+        job_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SwarmMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT swarm_messages.id, swarm_messages.swarm_id, swarm_messages.from_agent, \
+                 swarm_messages.to_agent, swarm_messages.kind, swarm_messages.content, \
+                 swarm_messages.metadata_json, swarm_messages.created_at \
+                 FROM swarm_messages \
+                 INNER JOIN swarm_runs ON swarm_messages.swarm_id = swarm_runs.id \
+                 WHERE swarm_runs.job_id = ?1 \
+                   AND swarm_messages.kind IN ('handoff', 'checkpoint') \
+                 ORDER BY swarm_messages.created_at DESC, swarm_messages.id DESC \
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![job_id, limit_i64], row_to_swarm_message)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn create_skill_proposal(&self, p: &SkillImprovementProposal) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(
@@ -589,6 +718,79 @@ fn query_swarm_messages(conn: &Connection, swarm_id: &str) -> Result<Vec<SwarmMe
         out.push(row?);
     }
     Ok(out)
+}
+
+fn infer_swarm_message_layer(msg: &SwarmMessage) -> &'static str {
+    if let Some(explicit) = msg
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("layer"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(parsed) = SwarmBoardLayer::parse(&explicit.to_ascii_lowercase())
+    {
+        return parsed.as_str();
+    }
+
+    let from_lower = msg.from_agent.to_ascii_lowercase();
+    let to_lower = msg.to_agent.to_ascii_lowercase();
+    let meta = msg.metadata.as_ref();
+    let has_session_turn = meta
+        .and_then(|m| m.get("sessionTurn"))
+        .and_then(Value::as_i64)
+        .is_some();
+    let has_wave_index = meta
+        .and_then(|m| m.get("waveIndex"))
+        .and_then(Value::as_i64)
+        .is_some();
+
+    if from_lower.contains("session") || to_lower.contains("session") || has_session_turn {
+        return SwarmBoardLayer::Session.as_str();
+    }
+    if from_lower.contains("evaluator")
+        || matches!(
+            msg.kind,
+            SwarmMessageKind::Evaluation | SwarmMessageKind::Review | SwarmMessageKind::Rework
+        )
+    {
+        return SwarmBoardLayer::Evaluator.as_str();
+    }
+    if from_lower.contains("wave") || to_lower.contains("wave") || has_wave_index {
+        return SwarmBoardLayer::Wave.as_str();
+    }
+    if from_lower.contains("orchestrator")
+        || from_lower == "system"
+        || matches!(
+            msg.kind,
+            SwarmMessageKind::Plan
+                | SwarmMessageKind::SkillSelected
+                | SwarmMessageKind::Dispatch
+                | SwarmMessageKind::Done
+        )
+    {
+        return SwarmBoardLayer::Orchestrator.as_str();
+    }
+    if matches!(
+        msg.kind,
+        SwarmMessageKind::ToolCall | SwarmMessageKind::Progress | SwarmMessageKind::Result
+    ) {
+        return SwarmBoardLayer::Worker.as_str();
+    }
+    SwarmBoardLayer::Orchestrator.as_str()
+}
+
+fn matches_swarm_message_layer(msg: &SwarmMessage, target_layer_lower: &str) -> bool {
+    let actual_lower = msg
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("layer"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| infer_swarm_message_layer(msg).to_string());
+    actual_lower == target_layer_lower
 }
 
 fn query_skill_proposals(
@@ -1022,5 +1224,433 @@ mod tests {
         let reloaded = storage.get_skill_proposal("prop-1").unwrap();
         assert_eq!(reloaded.proposed_content, "# Edited\nBetter content");
         assert_eq!(reloaded.title, "Updated title");
+    }
+
+    #[test]
+    fn swarm_handoff_compact_checkpoint_messages_filter_and_latest_for_job() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("handoffs.db"), &tmp.path().join("snaps")).unwrap();
+
+        storage
+            .create_swarm_run(&test_swarm_run("sw-j1-a", "job-1"))
+            .unwrap();
+        storage
+            .create_swarm_run(&test_swarm_run("sw-j1-b", "job-1"))
+            .unwrap();
+        storage
+            .create_swarm_run(&test_swarm_run("sw-j2-a", "job-2"))
+            .unwrap();
+
+        let meta = serde_json::json!({
+            "layer": "wave",
+            "waveIndex": 0,
+            "beforeTokens": 900,
+            "afterTokens": 300
+        });
+
+        let m_plan = storage
+            .append_swarm_message(
+                "sw-j1-a",
+                "orchestrator",
+                "all",
+                SwarmMessageKind::Plan,
+                "plan body",
+                None,
+            )
+            .unwrap();
+        let m_compact = storage
+            .append_swarm_message(
+                "sw-j1-a",
+                "orchestrator",
+                "orchestrator",
+                SwarmMessageKind::Compact,
+                "compacted summary",
+                Some(&meta),
+            )
+            .unwrap();
+        let m_handoff_1 = storage
+            .append_swarm_message(
+                "sw-j1-a",
+                "worker-1",
+                "orchestrator",
+                SwarmMessageKind::Handoff,
+                "handoff 1",
+                Some(&meta),
+            )
+            .unwrap();
+        let m_checkpoint_1 = storage
+            .append_swarm_message(
+                "sw-j1-b",
+                "orchestrator",
+                "session",
+                SwarmMessageKind::Checkpoint,
+                "checkpoint 1",
+                Some(&meta),
+            )
+            .unwrap();
+        let _m_other_job = storage
+            .append_swarm_message(
+                "sw-j2-a",
+                "orchestrator",
+                "session",
+                SwarmMessageKind::Handoff,
+                "other job handoff",
+                None,
+            )
+            .unwrap();
+        let m_handoff_2 = storage
+            .append_swarm_message(
+                "sw-j1-b",
+                "evaluator",
+                "session",
+                SwarmMessageKind::Handoff,
+                "handoff 2",
+                None,
+            )
+            .unwrap();
+
+        // Verify persistence of new kinds and metadata.
+        let all_a = storage.list_swarm_messages("sw-j1-a").unwrap();
+        assert_eq!(all_a.len(), 3);
+        assert_eq!(all_a[0].id, m_plan.id);
+        assert_eq!(all_a[1].kind, SwarmMessageKind::Compact);
+        assert_eq!(all_a[1].metadata, Some(meta.clone()));
+        assert_eq!(all_a[2].kind, SwarmMessageKind::Handoff);
+
+        // Empty kinds filter returns empty vec.
+        assert!(
+            storage
+                .list_swarm_messages_by_kinds("sw-j1-a", &[])
+                .unwrap()
+                .is_empty()
+        );
+
+        let filtered = storage
+            .list_swarm_messages_by_kinds(
+                "sw-j1-a",
+                &[SwarmMessageKind::Compact, SwarmMessageKind::Handoff],
+            )
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_compact.id, m_handoff_1.id]
+        );
+
+        let cp_only = storage
+            .list_swarm_messages_by_kinds("sw-j1-b", &[SwarmMessageKind::Checkpoint])
+            .unwrap();
+        assert_eq!(cp_only.len(), 1);
+        assert_eq!(cp_only[0].id, m_checkpoint_1.id);
+        assert_eq!(cp_only[0].kind, SwarmMessageKind::Checkpoint);
+
+        // Latest handoffs/checkpoints across job-1 swarms only, newest first.
+        let latest_2 = storage.list_latest_handoffs_for_job("job-1", 2).unwrap();
+        assert_eq!(
+            latest_2.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_handoff_2.id, m_checkpoint_1.id]
+        );
+
+        let latest_all = storage.list_latest_handoffs_for_job("job-1", 10).unwrap();
+        assert_eq!(
+            latest_all.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_handoff_2.id, m_checkpoint_1.id, m_handoff_1.id]
+        );
+
+        assert!(
+            storage
+                .list_latest_handoffs_for_job("job-1", 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn list_swarm_messages_filtered_supports_kind_layer_round_limit_and_legacy_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("filtered.db"), &tmp.path().join("snaps")).unwrap();
+
+        storage
+            .create_swarm_run(&test_swarm_run("sw-f1", "job-f1"))
+            .unwrap();
+        storage
+            .create_swarm_run(&test_swarm_run("sw-other", "job-other"))
+            .unwrap();
+
+        // Explicit layers + rounds
+        let m_session = storage
+            .append_swarm_message(
+                "sw-f1",
+                "user",
+                "coordinator",
+                SwarmMessageKind::Handoff,
+                "session handoff",
+                Some(&serde_json::json!({ "layer": "Session", "round": 0, "sessionTurn": 2 })),
+            )
+            .unwrap();
+        let m_orch = storage
+            .append_swarm_message(
+                "sw-f1",
+                "orchestrator",
+                "all",
+                SwarmMessageKind::Plan,
+                "plan r0",
+                Some(&serde_json::json!({ "layer": "ORCHESTRATOR", "round": 0 })),
+            )
+            .unwrap();
+        let m_wave_r1 = storage
+            .append_swarm_message(
+                "sw-f1",
+                "orchestrator",
+                "wave-0",
+                SwarmMessageKind::Compact,
+                "wave compact r1",
+                Some(&serde_json::json!({ "layer": "wave", "round": 1, "waveIndex": 0 })),
+            )
+            .unwrap();
+        let m_worker_r1 = storage
+            .append_swarm_message(
+                "sw-f1",
+                "worker-a",
+                "orchestrator",
+                SwarmMessageKind::Result,
+                "worker result r1",
+                Some(&serde_json::json!({ "layer": "Worker", "round": 1 })),
+            )
+            .unwrap();
+        let m_eval_r2 = storage
+            .append_swarm_message(
+                "sw-f1",
+                "evaluator",
+                "orchestrator",
+                SwarmMessageKind::Rework,
+                "rework r2",
+                Some(&serde_json::json!({ "layer": "evaluator", "round": 2 })),
+            )
+            .unwrap();
+
+        // Legacy messages without metadata.layer
+        let m_legacy_session = storage
+            .append_swarm_message(
+                "sw-f1",
+                "system",
+                "session",
+                SwarmMessageKind::Checkpoint,
+                "legacy session cp",
+                None,
+            )
+            .unwrap();
+        let m_legacy_wave = storage
+            .append_swarm_message(
+                "sw-f1",
+                "coord",
+                "coord",
+                SwarmMessageKind::Progress,
+                "legacy wave progress",
+                Some(&serde_json::json!({ "waveIndex": 1, "round": 1 })),
+            )
+            .unwrap();
+        let m_legacy_worker = storage
+            .append_swarm_message(
+                "sw-f1",
+                "writer",
+                "coord",
+                SwarmMessageKind::ToolCall,
+                "legacy worker tool call",
+                None,
+            )
+            .unwrap();
+        let m_legacy_eval = storage
+            .append_swarm_message(
+                "sw-f1",
+                "qa",
+                "coord",
+                SwarmMessageKind::Evaluation,
+                "legacy eval",
+                None,
+            )
+            .unwrap();
+        let m_legacy_orch = storage
+            .append_swarm_message(
+                "sw-f1",
+                "system",
+                "all",
+                SwarmMessageKind::Dispatch,
+                "legacy orch dispatch",
+                None,
+            )
+            .unwrap();
+
+        // Other swarm should never leak in.
+        let _ = storage
+            .append_swarm_message(
+                "sw-other",
+                "worker-x",
+                "orchestrator",
+                SwarmMessageKind::Result,
+                "other swarm",
+                Some(&serde_json::json!({ "layer": "worker", "round": 1 })),
+            )
+            .unwrap();
+
+        // Filter by kind
+        let by_kind = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    kind: Some(SwarmMessageKind::Compact),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(by_kind.iter().map(|m| m.id).collect::<Vec<_>>(), vec![m_wave_r1.id]);
+
+        // Filter by layer (case-insensitive + legacy inference)
+        let sessions = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("sEsSiOn".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            sessions.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_session.id, m_legacy_session.id]
+        );
+
+        let orchestrators = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("orchestrator".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            orchestrators.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_orch.id, m_legacy_orch.id]
+        );
+
+        let waves = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("wave".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            waves.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_wave_r1.id, m_legacy_wave.id]
+        );
+
+        let workers = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("worker".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            workers.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_worker_r1.id, m_legacy_worker.id]
+        );
+
+        let evaluators = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("evaluator".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            evaluators.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_eval_r2.id, m_legacy_eval.id]
+        );
+
+        // Filter by round
+        let round_1 = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    round: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            round_1.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_wave_r1.id, m_worker_r1.id, m_legacy_wave.id]
+        );
+
+        // Combined kind + layer + round
+        let combined = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("worker".to_string()),
+                    kind: Some(SwarmMessageKind::Result),
+                    round: Some(1),
+                    limit: Some(5),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            combined.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_worker_r1.id]
+        );
+
+        // Limit returns most recent N matching messages in ascending id order
+        let limited = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    limit: Some(3),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            limited.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_legacy_worker.id, m_legacy_eval.id, m_legacy_orch.id]
+        );
+
+        // Limit after round filter
+        let round_1_last_2 = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    round: Some(1),
+                    limit: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            round_1_last_2.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m_worker_r1.id, m_legacy_wave.id]
+        );
+
+        // Blank layer is ignored, default filter returns all 10 in ascending id order
+        let all = storage
+            .list_swarm_messages_filtered(
+                "sw-f1",
+                &SwarmBoardFilter {
+                    layer: Some("   ".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(all.len(), 10);
+        assert!(all.windows(2).all(|w| w[0].id < w[1].id));
     }
 }

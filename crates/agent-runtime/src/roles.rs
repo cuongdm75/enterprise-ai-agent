@@ -46,9 +46,14 @@ pub fn role_packs() -> Vec<RolePack> {
                 "deck".to_string(),
                 "pdf".to_string(),
                 "mail".to_string(),
+                "zalo".to_string(),
                 "note".to_string(),
             ],
-            flows: vec!["pdf-grid-word".to_string(), "mail-triage".to_string()],
+            flows: vec![
+                "pdf-grid-word".to_string(),
+                "mail-triage".to_string(),
+                "zalo-task-triage".to_string(),
+            ],
             knowledge_templates: vec![
                 "sop_quote.md".to_string(),
                 "quy_trinh_xu_ly_email.md".to_string(),
@@ -104,11 +109,16 @@ pub fn role_packs() -> Vec<RolePack> {
                     .to_string(),
             apps: vec![
                 "mail".to_string(),
+                "zalo".to_string(),
                 "word".to_string(),
                 "grid".to_string(),
                 "pdf".to_string(),
             ],
-            flows: vec!["mail-triage".to_string(), "pdf-grid-word".to_string()],
+            flows: vec![
+                "mail-triage".to_string(),
+                "zalo-task-triage".to_string(),
+                "pdf-grid-word".to_string(),
+            ],
             knowledge_templates: vec![
                 "ma_tran_phan_cong.md".to_string(),
                 "quy_trinh_xu_ly_email.md".to_string(),

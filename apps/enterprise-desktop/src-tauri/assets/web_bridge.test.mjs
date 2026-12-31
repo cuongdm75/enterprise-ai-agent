@@ -1217,8 +1217,8 @@ test("AUTH_REQUIRED on HTTP 401/403, login redirect, CAPTCHA, and RATE_LIMITED o
   const adapter = loadProviderAdapterFromToml("chatgpt_web");
 
   for (const [status, prefix] of [
-    [401, "AUTH_REQUIRED: HTTP 401"],
-    [403, "AUTH_REQUIRED: HTTP 403"],
+    [401, "AUTH_REQUIRED: HTTP 401 [auth_reason=fetch_http_401]"],
+    [403, "AUTH_REQUIRED: HTTP 403 [auth_reason=fetch_http_403]"],
     [429, "RATE_LIMITED: HTTP 429"],
   ]) {
     const env = createBridgeEnv(adapter, {

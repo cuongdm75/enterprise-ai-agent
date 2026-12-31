@@ -1,0 +1,72 @@
+id = "mep-qto"
+name = "Bóc tách khối lượng MEP & Lập BOQ 5 sheet"
+description = "Phân loại bản vẽ MEP `.dxf`/`.dwg`/`.pdf` (vector hoặc scan), làm rõ tiêu chuẩn (`TCVN/QCVN` vs `IEC/NFPA/SBC`), chiều cao tầng/trục đứng và quy cách gói qua `ask_user_clarification`, bóc tách 2D xác định bằng `doc__dxf_qto` (kết hợp diện tích sàn/phòng từ `arch-qto`), suy dẫn phụ kiện 3D (cấp thoát nước, PCCC, HVAC/SMACNA, điện/ELV), và xuất BOQ 5 sheet `.xlsx` động (`doc__spec_to_xlsx` + `doc__xlsx_audit` + `doc__ooxml_validate`) kèm báo cáo TAB/bàn giao."
+tainted_input = false
+servers = ["cad", "pdf", "grid", "word"]
+
+[tool_tiers]
+# Clarification (Phase 3)
+"ask_user_clarification" = "ReadOnly"
+# CADCraft 0.22.1
+"cad__open" = "DraftWrite"
+"cad__agent_folders" = "ReadOnly"
+"cad__inspect_drawing" = "ReadOnly"
+"cad__query_entities" = "ReadOnly"
+"cad__find_text" = "ReadOnly"
+"cad__list_commands" = "ReadOnly"
+"cad__execute" = "DraftWrite"
+"cad__render" = "DraftWrite"
+"cad__save" = "DraftWrite"
+# PdfCraft 0.23.1-vector.1 (PDF vector/scan triage)
+"pdf__doc_open" = "DraftWrite"
+"pdf__doc_info" = "ReadOnly"
+"pdf__text_extract" = "ReadOnly"
+"pdf__page_render" = "ReadOnly"
+"pdf__tool_search" = "ReadOnly"
+"pdf__tool_call" = "DraftWrite"
+"pdf__doc_close" = "DraftWrite"
+# GridCraft (interactive spreadsheet export)
+"grid__new_workbook" = "DraftWrite"
+"grid__write_range" = "DraftWrite"
+"grid__set_cell" = "DraftWrite"
+"grid__format_range" = "DraftWrite"
+"grid__read_range" = "ReadOnly"
+"grid__evaluate_formula" = "ReadOnly"
+"grid__save_workbook" = "DraftWrite"
+# WordCraft (optional report polish)
+"word__new_document" = "DraftWrite"
+"word__open_document" = "DraftWrite"
+"word__batch" = "DraftWrite"
+"word__save_document" = "DraftWrite"
+# Deterministic builders & verification tools
+"doc__dxf_qto" = "ReadOnly"
+"doc__spec_to_xlsx" = "DraftWrite"
+"doc__markdown_to_docx" = "DraftWrite"
+"doc__extract_text" = "ReadOnly"
+"doc__xlsx_audit" = "ReadOnly"
+"doc__ooxml_validate" = "ReadOnly"
+"file__inspect" = "ReadOnly"
+"file__list_dir" = "ReadOnly"
+"file__read_chunk" = "ReadOnly"
+"file__write_text" = "DraftWrite"
+
+[[steps]]
+id = "inspect_input"
+description = "Xác định tệp đầu vào (`.dxf`/`.dwg`/`.pdf`) bằng `file__list_dir`/`file__inspect` (tối đa 1 lần). Nếu là `.pdf`: mở bằng `pdf__doc_open`, gọi `pdf__tool_search` + `pdf__tool_call` chạy `doc_extract_vectors {summary_only:true}`; PDF vector (`polylines > 0`) xuất `doc_export_dxf {preserve_layers:true, include_text:true}` và hiệu chuẩn tỷ lệ 2 điểm; PDF scan tiếng Việt (`polylines == 0`, `skipped_images > 0`) kết xuất `pdf__page_render` + Vision LLM + HITL (KHÔNG dùng `ocrs` EN-only để tính BOQ). Nếu là `.dxf`/`.dwg`, mở bằng `cad__open {path}` và kiểm tra `getvar INSUNITS` (cảnh báo nếu `0`). Gọi `ask_user_clarification` cho tham số thiếu: chiều cao tầng/trục đứng, phạm vi hệ MEP, tiêu chuẩn (`TCVN/QCVN` vs `IEC/NFPA/SBC`), tỷ lệ hao hụt riêng, tiền tệ/chỉ KL hay đơn giá, và quy cách gói vật tư (`Pkg_Qty`)."
+server = "cad"
+
+[[steps]]
+id = "mep_qto"
+description = "Chạy bóc tách 2D xác định bằng **`doc__dxf_qto`** (`space:\"model\"`) để lấy chiều dài đường ống/cáp/ống gió theo layer, đếm block thiết bị và đọc diện tích phòng/tầng từ `arch_qto` đưa vào `Space_Breakdown` (cấm nhân mù tầng điển hình). Tổng hợp 3D theo từng hệ: tách riêng `Ngang | Vertical Risers | Nhánh rơi tường`, hệ sinh thái thiết bị (WC/lavabo/bình nóng lạnh), suy dẫn phụ kiện/hộp âm/quang treo/keo (PPR, PVC, PCCC/NFPA 13, HVAC/SMACNA, điện/ELV/FA/LPS) và phân tách `Net | Waste% | Procurement` (`=ROUND(Net*(1+Waste%),0)`)."
+server = "cad"
+
+[[steps]]
+id = "verify_derivations"
+description = "Kiểm tra chéo kết quả `doc__dxf_qto` và bảng suy dẫn: (1) khử trùng `blocks.top_level` vs `blocks.nested`; (2) đối chiếu sơ đồ trục đứng/ghi chú bản vẽ qua `cad__find_text` (`limit<=50`) và `cad__query_entities` (lọc `layer`/`type`/`limit<=50`); (3) kiểm tra quy đổi đơn giá gói `=Pkg_Price/Pkg_Qty` không tự giả định chuẩn khu vực (không mặc định SAR/BS 1363/cuộn 91.44m); (4) kiểm tra đủ CPC dây điện, nhánh rơi, vật tư treo đỡ và cảnh báo polyline hở nếu có; (5) kết xuất ảnh kiểm tra `cad__render {background:\"white\", plot_style:\"monochrome.ctb\", width:1600}` (1 lần nếu cần)."
+server = "cad"
+
+[[steps]]
+id = "boq_report"
+description = "Xuất BOQ 5 sheet động ra `<workspace>/mep_boq.xlsx` bằng **`doc__spec_to_xlsx`** (`Executive_Summary`, `Space_Breakdown`, `Fixtures_Specs_Rates`, `Networks_3D_Risers`, `Fittings_Supports_Consumables` với công thức `=`, cột `Net | Waste% | Procurement`, mã chính thức `E-MAT-01`/`M-MAT-01`, không emoji/chuỗi nội bộ) và kiểm toán bằng `doc__xlsx_audit` + `doc__ooxml_validate`. Ghi báo cáo đối chiếu kèm checklist TAB/bàn giao ra `<workspace>/mep_boq_report.md` (nêu rõ đơn vị `INSUNITS`, tiêu chuẩn áp dụng, giả định chiều cao tầng/hao hụt, nguồn truy vết layer/block); xuất `.docx` qua **`doc__markdown_to_docx`** khi được yêu cầu. Xác nhận tệp tồn tại bằng `file__inspect`."
+server = "grid"
+expected_output = "mep_boq_report.md"

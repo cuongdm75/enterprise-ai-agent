@@ -124,6 +124,12 @@ pub const KNOWN_CRAFT_CLI_APPS: &[CraftAppDescriptor] = &[
         domain_scope: "re.craft_anything",
         default_batch_transport: "none",
     },
+    CraftAppDescriptor {
+        app_name: "zalo",
+        binary_stem: "ctdozlite",
+        domain_scope: "comm.zalo",
+        default_batch_transport: "none",
+    },
 ];
 
 /// Looks up the [`CraftAppDescriptor`] for an `app_name` (case-insensitive).
@@ -134,12 +140,23 @@ pub fn craft_app_descriptor(app_name: &str) -> Option<&'static CraftAppDescripto
         .find(|d| d.app_name == norm || d.binary_stem == norm)
 }
 
-/// Identifies a known Craft app from a binary file name (e.g. `wordcraft-cli.exe` -> `word`).
+/// Identifies a known Craft app from a binary file name (e.g. `wordcraft-cli.exe` -> `word`,
+/// or portable `ctdozlite-0.1.8-portable-windows-x86_64.exe` -> `zalo`).
 pub fn app_descriptor_from_binary_path(path: &Path) -> Option<&'static CraftAppDescriptor> {
     let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-    KNOWN_CRAFT_CLI_APPS
-        .iter()
-        .find(|d| d.binary_stem == stem)
+    KNOWN_CRAFT_CLI_APPS.iter().find(|d| {
+        if d.binary_stem == stem {
+            return true;
+        }
+        if d.app_name == "zalo"
+            && (stem.starts_with("ctdozlite-") || stem.starts_with("ctdozlite_"))
+            && !stem.contains("setup")
+            && !stem.contains("unins")
+        {
+            return true;
+        }
+        false
+    })
 }
 
 /// Event emitted on [`AppDiscoveryWatcher::subscribe`] whenever discovered apps change.
@@ -297,7 +314,8 @@ impl AppDiscoveryWatcher {
         let probed: Vec<(String, CraftAppDescriptor, PathBuf, String)> =
             futures::stream::iter(probe_inputs)
                 .map(|(app_name, desc, bin_path)| async move {
-                    let version_hash = compute_binary_version_hash(&bin_path, probe_flag)
+                    let should_probe = probe_flag && app_name != "zalo";
+                    let version_hash = compute_binary_version_hash(&bin_path, should_probe)
                         .await
                         .unwrap_or_else(|_| fallback_metadata_hash(&bin_path));
                     (app_name, desc, bin_path, version_hash)
@@ -601,12 +619,13 @@ pub fn default_system_search_dirs() -> Vec<PathBuf> {
             dirs.push(pf.join("Craft Anything"));
         }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(
-                PathBuf::from(local_app_data)
-                    .join("Programs")
-                    .join("ArtCraft")
-                    .join("Launcher"),
-            );
+            let base = PathBuf::from(local_app_data);
+            dirs.push(base.join("Programs").join("ArtCraft").join("Launcher"));
+            dirs.push(base.join("Programs").join("ctdozlite"));
+            dirs.push(base.join("ctdozlite"));
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(app_data).join("ctdozlite"));
         }
     }
     dirs
@@ -678,7 +697,12 @@ fn scan_apps_dir(
         }
         let app_root = apps_dir.join(desc.app_name);
         if app_root.is_dir() {
-            if let Some(best) = find_best_binary_in_app_dir(&app_root, desc.binary_stem) {
+            if desc.app_name == "zalo" {
+                if let Some(best_zalo) = find_best_zalo_binary_in_app_dir(&app_root) {
+                    found.insert(desc.app_name.to_string(), (desc, best_zalo));
+                    continue;
+                }
+            } else if let Some(best) = find_best_binary_in_app_dir(&app_root, desc.binary_stem) {
                 found.insert(desc.app_name.to_string(), (desc, best));
                 continue;
             }
@@ -691,6 +715,85 @@ fn scan_apps_dir(
 
 fn find_best_binary_in_app_dir(app_root: &Path, binary_stem: &str) -> Option<PathBuf> {
     discover_highest_semver_cli(app_root, binary_stem)
+}
+
+fn parse_dir_semver(name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = trimmed.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    Some((maj, min, patch))
+}
+
+fn compare_version_dirs_desc(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let a_name = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let b_name = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match (parse_dir_semver(a_name), parse_dir_semver(b_name)) {
+        (Some(av), Some(bv)) => bv.cmp(&av).then_with(|| b_name.cmp(a_name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
+fn find_best_zalo_binary_in_app_dir(app_root: &Path) -> Option<PathBuf> {
+    let pick_bin = |dir: &Path| -> Option<PathBuf> {
+        let exact = matching_binary_in_dir(dir, "ctdozlite");
+        if exact.is_some() {
+            return exact;
+        }
+        let Ok(files) = fs::read_dir(dir) else {
+            return None;
+        };
+        files
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && is_executable_candidate(p)
+                    && app_descriptor_from_binary_path(p)
+                        .is_some_and(|d| d.app_name == "zalo")
+            })
+    };
+
+    if let Some(apps_dir) = app_root.parent()
+        && let Some(preferred_dir) = craft_installer::find_preferred_zalo_data_dir(apps_dir, None)
+        && preferred_dir.starts_with(app_root)
+        && let Some(bin) = pick_bin(&preferred_dir)
+    {
+        return Some(bin);
+    }
+
+    let entries = fs::read_dir(app_root).ok()?;
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    subdirs.sort_by(|a, b| compare_version_dirs_desc(a, b));
+
+    let mut fallback: Option<PathBuf> = None;
+    for dir in subdirs {
+        if let Some(bin) = pick_bin(&dir) {
+            if craft_installer::has_zalo_session_data(&dir) {
+                return Some(bin);
+            }
+            if fallback.is_none() {
+                fallback = Some(bin);
+            }
+        }
+    }
+    fallback
 }
 
 fn scan_dir_shallow(
@@ -978,7 +1081,7 @@ mod tests {
         research.status = InstalledAppStatus::Active;
         storage.upsert_installed_app(&research).unwrap();
 
-        let mut zalo = InstalledApp::new("zalo", "chat.zalo", "mcp-1.0");
+        let mut zalo = InstalledApp::new("zalo", "comm.zalo", "mcp-1.0");
         zalo.status = InstalledAppStatus::Active;
         storage.upsert_installed_app(&zalo).unwrap();
 
@@ -1045,5 +1148,37 @@ mod tests {
         let watcher = AppDiscoveryWatcher::with_config(paths, storage, cfg);
         let discovered = watcher.discover_binaries();
         assert!(!discovered.contains_key("cad"));
+    }
+
+    #[test]
+    fn zalo_descriptor_matches_app_domain_scope() {
+        let desc = craft_app_descriptor("zalo").expect("zalo descriptor");
+        assert_eq!(desc.domain_scope, AppDomain::Zalo.domain_scope());
+        assert_eq!(AppDomain::from_domain_scope(desc.domain_scope), Some(AppDomain::Zalo));
+    }
+
+    #[test]
+    fn find_best_zalo_prefers_session_and_semver_desc() {
+        let (_dir, paths, storage) = test_paths_and_storage();
+        let zalo_root = paths.apps_dir.join("zalo");
+        let v0_1_8 = zalo_root.join("0.1.8");
+        let v0_2_1 = zalo_root.join("0.2.1");
+        let v0_10_0 = zalo_root.join("0.10.0");
+        for d in [&v0_1_8, &v0_2_1, &v0_10_0] {
+            fs::create_dir_all(d).expect("mkdir");
+            fs::write(d.join("ctdozlite.exe"), b"bin").expect("write bin");
+        }
+
+        // Without session data, highest semver (0.10.0) wins over lex-higher 0.2.1.
+        let watcher = AppDiscoveryWatcher::with_config(paths.clone(), storage.clone(), isolated_config());
+        let (_, chosen) = watcher.discover_binaries().remove("zalo").expect("zalo");
+        assert_eq!(chosen, v0_10_0.join("ctdozlite.exe"));
+
+        // Older session in 0.1.8 vs newer session in 0.2.1 -> newest session (0.2.1) wins.
+        fs::write(v0_1_8.join("session.json"), b"{\"old\":true}").expect("write old session");
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(v0_2_1.join("session.json"), b"{\"new\":true}").expect("write new session");
+        let (_, chosen_session) = watcher.discover_binaries().remove("zalo").expect("zalo");
+        assert_eq!(chosen_session, v0_2_1.join("ctdozlite.exe"));
     }
 }

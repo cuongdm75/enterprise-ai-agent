@@ -132,6 +132,16 @@ const APP_LABELS: Record<string, string> = {
   zalo: "Zalo Lite",
 };
 
+function hasLocalBinary(app: AppStatusDto): boolean {
+  return (
+    app.status === "Ready" ||
+    app.status === "Running" ||
+    app.source === "local" ||
+    app.source === "installed" ||
+    app.releaseSource === "local"
+  );
+}
+
 interface Props {
   onComplete: () => void;
 }
@@ -183,7 +193,7 @@ export default function SetupWizard({ onComplete }: Props) {
       const errs: Record<string, string> = {};
       for (const appName of derivedAppNames) {
         const found = current.find((a) => a.name === appName);
-        if (found && found.status === "NotInstalled") {
+        if (found && found.status === "NotInstalled" && !hasLocalBinary(found)) {
           try {
             await api.installApp(appName);
           } catch (e) {
@@ -377,6 +387,9 @@ export default function SetupWizard({ onComplete }: Props) {
                 {derivedAppNames.map((name) => {
                   const info = apps.find((a) => a.name === name);
                   const st = info?.status ?? "NotInstalled";
+                  const isLocalDetected = info
+                    ? info.source === "local" || info.releaseSource === "local"
+                    : false;
                   const appErr = appErrors[name];
                   return (
                     <tr key={name}>
@@ -391,14 +404,18 @@ export default function SetupWizard({ onComplete }: Props) {
                           </div>
                         )}
                       </td>
-                      <td>{info?.source ?? "none"}</td>
+                      <td>{isLocalDetected ? "Đã cài trên máy" : (info?.source ?? "none")}</td>
                       <td>
                         <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                           {st === "Ready" || st === "Running" ? (
-                            <span className="badge ok">Sẵn sàng ({st})</span>
+                            <span className="badge ok">
+                              {isLocalDetected ? `Dùng bản trên máy (${st})` : `Sẵn sàng (${st})`}
+                            </span>
                           ) : (
                             <>
-                              <span className="badge warn">{st}</span>
+                              <span className="badge warn">
+                                {isLocalDetected ? "Phát hiện bản cục bộ" : st}
+                              </span>
                               <button
                                 type="button"
                                 style={{ padding: "2px 8px", fontSize: 11 }}

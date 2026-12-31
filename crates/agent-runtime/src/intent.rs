@@ -187,6 +187,56 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "mechanical drawing",
             "pcd",
             "iso 128",
+            // MEP / HVAC / Plumbing / Lighting / Cable sizing / Earthing / LPS / FA / ICT
+            "mep",
+            "cơ điện",
+            "co dien",
+            "hvac",
+            "ống gió",
+            "ong gio",
+            "ahu",
+            "chiller",
+            "smacna",
+            "plumbing",
+            "cấp thoát nước",
+            "cap thoat nuoc",
+            "ppr",
+            "pvc",
+            "drainage",
+            "sprinkler",
+            "nfpa",
+            "pccc",
+            "chữa cháy",
+            "chua chay",
+            "chiếu sáng",
+            "chieu sang",
+            "lighting",
+            "lumen",
+            "lux",
+            "cable sizing",
+            "chọn cáp",
+            "chon cap",
+            "voltage drop",
+            "sụt áp",
+            "sut ap",
+            "panel balancing",
+            "cân bằng pha",
+            "can bang pha",
+            "tiếp địa",
+            "tiep dia",
+            "earthing",
+            "chống sét",
+            "chong set",
+            "lightning protection",
+            "lps",
+            "báo cháy",
+            "bao chay",
+            "fire alarm",
+            "điện nhẹ",
+            "dien nhe",
+            "ict",
+            "cat6a",
+            "public address",
         ],
     ),
     (
@@ -629,6 +679,37 @@ const KEYWORD_RULES: &[(&str, &[&str])] = &[
             "gửi zalo",
             "gui zalo",
             "chat zalo",
+            "đọc zalo",
+            "doc zalo",
+            "tin zalo chưa đọc",
+            "tin zalo chua doc",
+            "tin nhắn zalo chưa đọc",
+            "tin nhan zalo chua doc",
+            "zalo chưa đọc",
+            "zalo chua doc",
+            "kiểm tra zalo",
+            "kiem tra zalo",
+            "xem zalo",
+            "tổng hợp zalo",
+            "tong hop zalo",
+            "tổng hợp việc zalo",
+            "tong hop viec zalo",
+            "giao việc zalo",
+            "giao viec zalo",
+            "phân công zalo",
+            "phan cong zalo",
+            "nhiệm vụ zalo",
+            "nhiem vu zalo",
+            "tạo task zalo",
+            "tao task zalo",
+            "lịch hẹn zalo",
+            "lich hen zalo",
+            "assign task zalo",
+            "zalo triage",
+            "zalo task",
+            "zalo tasks",
+            "check zalo",
+            "unread zalo",
         ],
     ),
 ];
@@ -2947,6 +3028,45 @@ mod tests {
         let quote = route_chat_servers("Lập bảng báo giá chi tiết", &[], &cfg);
         assert_eq!(quote, vec!["grid".to_string(), "board".to_string()]);
 
+        let mut cfg_with_zalo = cfg.clone();
+        cfg_with_zalo.insert(
+            "zalo".to_string(),
+            McpServerConfig::stdio("ctdozlite", vec!["--mcp".into()]),
+        );
+        for prompt in [
+            "Đọc zalo và tổng hợp việc zalo hôm nay",
+            "Kiểm tra tin zalo chưa đọc giúp tôi",
+            "Xem zalo chưa đọc",
+            "Phân công zalo cho nhóm dự án",
+            "Assign task zalo from unread chats",
+            "Run zalo triage and list action items",
+        ] {
+            let routed = route_chat_servers(prompt, &[], &cfg_with_zalo);
+            assert!(
+                routed.contains(&"zalo".to_string()),
+                "expected `zalo` for `{prompt}`, got {routed:?}"
+            );
+            assert!(
+                routed.contains(&"board".to_string()),
+                "expected `board` for `{prompt}`, got {routed:?}"
+            );
+        }
+
+        for mail_prompt in [
+            "Kiểm tra tin chưa đọc trong hộp thư email",
+            "Kiểm tra tin nhắn chưa đọc trên gmail",
+        ] {
+            let routed = route_chat_servers(mail_prompt, &[], &cfg_with_zalo);
+            assert!(
+                routed.contains(&"mail".to_string()),
+                "expected `mail` for `{mail_prompt}`, got {routed:?}"
+            );
+            assert!(
+                !routed.contains(&"zalo".to_string()),
+                "unread email prompt `{mail_prompt}` must not co-route to `zalo`, got {routed:?}"
+            );
+        }
+
         let meeting = route_chat_servers("Ghi chú họp sprint và action items", &[], &cfg);
         assert!(meeting.contains(&"note".to_string()));
 
@@ -3417,6 +3537,24 @@ mod tests {
             !dict_servers.contains(&"cad".to_string()),
             "`từ điển` must not route to `cad`: {dict_servers:?}"
         );
+    }
+
+    #[test]
+    fn mep_hvac_plumbing_lighting_and_elv_prompts_route_to_cad() {
+        let cfg = configured_all();
+        for prompt in [
+            "Bóc tách khối lượng MEP ống gió HVAC SMACNA và AHU chiller",
+            "Tính cấp thoát nước PPR PVC và hệ sprinkler NFPA 13 PCCC",
+            "Calculate lighting lumen lux grid and cable sizing voltage drop",
+            "Kiểm tra cân bằng pha, tiếp địa earthing, chống sét LPS và báo cháy fire alarm",
+            "Bóc tách điện nhẹ ICT Cat6A và public address",
+        ] {
+            let servers = route_chat_servers(prompt, &[], &cfg);
+            assert!(
+                servers.contains(&"cad".to_string()),
+                "expected `cad` for MEP prompt `{prompt}`, got {servers:?}"
+            );
+        }
     }
 
     #[test]

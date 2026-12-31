@@ -1291,7 +1291,25 @@ impl Harness {
             } else if !checkpoint_state.temp_files.is_empty() {
                 ensure_scratch_tool_present(&mut tools);
             }
-            if let Some(ref hs_json) = cp.handoff_state_json {
+            let mut handoff_cp_json = cp.handoff_state_json.clone();
+            if let Some(ref hs_json) = handoff_cp_json {
+                checkpoint_state.handoff_state_json = Some(hs_json.clone());
+                if serde_json::from_str::<handoff::HandoffCheckpoint>(hs_json).is_err() {
+                    handoff_cp_json = self
+                        .storage
+                        .list_task_checkpoints(&job.id)
+                        .ok()
+                        .and_then(|all| {
+                            all.into_iter().rev().find_map(|row| {
+                                let raw = row.handoff_state_json?;
+                                serde_json::from_str::<handoff::HandoffCheckpoint>(&raw)
+                                    .ok()
+                                    .map(|_| raw)
+                            })
+                        });
+                }
+            }
+            if let Some(ref hs_json) = handoff_cp_json {
                 checkpoint_state.handoff_state_json = Some(hs_json.clone());
                 if let Ok(mut h_cp) = serde_json::from_str::<handoff::HandoffCheckpoint>(hs_json) {
                     if h_cp.externalized_state.is_none() {
@@ -1436,13 +1454,31 @@ impl Harness {
                     "cancelled"
                 };
                 let active_tools = active_tools_from_router(&dynamic_router);
-                persist_task_checkpoint(
-                    &self.storage,
+                persist_externalized_state_artifact(
+                    &self.paths.scratch_dir,
                     &job.id,
-                    job.step_count,
+                    Path::new(&job.workspace),
+                    &job_promised_files,
+                    &craft_tracker,
+                    &self.storage,
+                );
+                let next_action = if job.status == JobStatus::Paused {
+                    "resume_from_pause"
+                } else {
+                    "cancelled"
+                };
+                persist_single_agent_session_handoff_checkpoint(
+                    &self.storage,
+                    &self.paths.scratch_dir,
+                    &job,
+                    &messages,
+                    &job_promised_files,
                     &checkpoint_state,
                     &active_tools,
                     cp_status,
+                    next_action,
+                    &[],
+                    Some(job.step_count),
                 )?;
                 if routing_cache_dirty
                     && let Some(ref cache) = routing_cache
@@ -1827,6 +1863,20 @@ impl Harness {
                         &craft_tracker,
                         &self.storage,
                     );
+                    let active_tools = active_tools_from_router(&dynamic_router);
+                    let _ = persist_single_agent_session_handoff_checkpoint(
+                        &self.storage,
+                        &self.paths.scratch_dir,
+                        &job,
+                        &messages,
+                        &job_promised_files,
+                        &checkpoint_state,
+                        &active_tools,
+                        "executing",
+                        "continue_after_compaction",
+                        &[],
+                        Some(job.step_count),
+                    );
                     if dynamic_router.is_none() {
                         let before_len = tools.len();
                         ensure_scratch_tool_present(&mut tools);
@@ -1912,6 +1962,19 @@ impl Harness {
                             &active_tools,
                             "executing",
                         )?;
+                        let _ = persist_single_agent_session_handoff_checkpoint(
+                            &self.storage,
+                            &self.paths.scratch_dir,
+                            &job,
+                            &messages,
+                            &job_promised_files,
+                            &checkpoint_state,
+                            &active_tools,
+                            "executing",
+                            "continue_after_handoff",
+                            &cp.failed_approaches,
+                            Some(job.step_count),
+                        );
                         let after_tokens = context::estimate_messages_tokens(&messages)
                             + context::estimate_tools_tokens(&tools);
                         append_trace(
@@ -2396,13 +2459,26 @@ impl Harness {
                         job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                         self.storage.update_job(&job)?;
                         let active_tools = active_tools_from_router(&dynamic_router);
-                        persist_task_checkpoint(
-                            &self.storage,
+                        persist_externalized_state_artifact(
+                            &self.paths.scratch_dir,
                             &job.id,
-                            job.step_count,
+                            Path::new(&job.workspace),
+                            &job_promised_files,
+                            &craft_tracker,
+                            &self.storage,
+                        );
+                        persist_single_agent_session_handoff_checkpoint(
+                            &self.storage,
+                            &self.paths.scratch_dir,
+                            &job,
+                            &messages,
+                            &job_promised_files,
                             &checkpoint_state,
                             &active_tools,
                             "completed",
+                            "ready_for_followup",
+                            &[],
+                            Some(job.step_count),
                         )?;
                         if routing_cache_dirty
                             && let Some(ref cache) = routing_cache
@@ -2729,13 +2805,31 @@ impl Harness {
                         "cancelled"
                     };
                     let active_tools = active_tools_from_router(&dynamic_router);
-                    persist_task_checkpoint(
-                        &self.storage,
+                    persist_externalized_state_artifact(
+                        &self.paths.scratch_dir,
                         &job.id,
-                        job.step_count,
+                        Path::new(&job.workspace),
+                        &job_promised_files,
+                        &craft_tracker,
+                        &self.storage,
+                    );
+                    let next_action = if job.status == JobStatus::Paused {
+                        "resume_from_pause"
+                    } else {
+                        "cancelled"
+                    };
+                    persist_single_agent_session_handoff_checkpoint(
+                        &self.storage,
+                        &self.paths.scratch_dir,
+                        &job,
+                        &messages,
+                        &job_promised_files,
                         &checkpoint_state,
                         &active_tools,
                         cp_status,
+                        next_action,
+                        &[],
+                        Some(job.step_count),
                     )?;
                     if routing_cache_dirty
                         && let Some(ref cache) = routing_cache
@@ -3540,13 +3634,26 @@ impl Harness {
                         job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                         self.storage.update_job(&job)?;
                         let active_tools = active_tools_from_router(&dynamic_router);
-                        persist_task_checkpoint(
-                            &self.storage,
+                        persist_externalized_state_artifact(
+                            &self.paths.scratch_dir,
                             &job.id,
-                            step_no,
+                            Path::new(&job.workspace),
+                            &job_promised_files,
+                            &craft_tracker,
+                            &self.storage,
+                        );
+                        persist_single_agent_session_handoff_checkpoint(
+                            &self.storage,
+                            &self.paths.scratch_dir,
+                            &job,
+                            &messages,
+                            &job_promised_files,
                             &checkpoint_state,
                             &active_tools,
                             "waiting_approval",
+                            "awaiting_user_approval",
+                            &[],
+                            Some(step_no),
                         )?;
                         if routing_cache_dirty
                             && let Some(ref cache) = routing_cache
@@ -3838,13 +3945,26 @@ impl Harness {
                     job.messages_json = serde_json::to_string(&strip_ephemeral_nudges(&messages))?;
                     self.storage.update_job(&job)?;
                     let active_tools = active_tools_from_router(&dynamic_router);
-                    persist_task_checkpoint(
-                        &self.storage,
+                    persist_externalized_state_artifact(
+                        &self.paths.scratch_dir,
                         &job.id,
-                        step_no,
+                        Path::new(&job.workspace),
+                        &job_promised_files,
+                        &craft_tracker,
+                        &self.storage,
+                    );
+                    persist_single_agent_session_handoff_checkpoint(
+                        &self.storage,
+                        &self.paths.scratch_dir,
+                        &job,
+                        &messages,
+                        &job_promised_files,
                         &checkpoint_state,
                         &active_tools,
                         "awaiting_input",
+                        "awaiting_user_clarification",
+                        &[],
+                        Some(step_no),
                     )?;
                     if routing_cache_dirty
                         && let Some(ref cache) = routing_cache
@@ -5280,6 +5400,271 @@ fn persist_task_checkpoint(
     }
     storage.save_task_checkpoint(&entry)?;
     Ok(())
+}
+
+/// Collects verified non-empty file paths across explicit candidate paths and the job workspace.
+pub fn collect_verified_session_artifacts(
+    workspace: &Path,
+    extra_candidates: &[String],
+    max_items: usize,
+) -> Vec<String> {
+    fn push_if_valid(
+        workspace: &Path,
+        raw: &str,
+        max_items: usize,
+        seen: &mut BTreeSet<String>,
+        verified: &mut Vec<String>,
+    ) {
+        if verified.len() >= max_items {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = Path::new(trimmed);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace.join(p)
+        };
+        if fs::metadata(&resolved).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let norm = resolved
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if seen.insert(norm) {
+                verified.push(resolved.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let mut verified: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for cand in extra_candidates {
+        push_if_valid(workspace, cand, max_items, &mut seen, &mut verified);
+    }
+
+    if verified.len() < max_items && workspace.is_dir() {
+        let mut stack = vec![(workspace.to_path_buf(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if verified.len() >= max_items {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            children.sort();
+            for p in children {
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if p.is_file() {
+                    push_if_valid(
+                        workspace,
+                        &p.to_string_lossy(),
+                        max_items,
+                        &mut seen,
+                        &mut verified,
+                    );
+                } else if p.is_dir() && depth < 2 {
+                    stack.push((p, depth + 1));
+                }
+                if verified.len() >= max_items {
+                    break;
+                }
+            }
+        }
+    }
+
+    verified
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_agent_session_handoff_packet(
+    storage: &Storage,
+    scratch_dir: &Path,
+    job: &Job,
+    messages: &[Message],
+    promised_files: &[String],
+    state: &CheckpointState,
+    status: &str,
+    next_action: &str,
+    extra_findings: &[String],
+) -> agent_types::SessionHandoffPacket {
+    let ext_state = handoff::ExternalizedStateArtifact::load_from_scratch(scratch_dir, &job.id);
+    let mut candidate_paths: Vec<String> = Vec::new();
+    if let Some(ref ext) = ext_state {
+        for sf in &ext.saved_files {
+            if sf.size_bytes > 0 {
+                candidate_paths.push(sf.path.clone());
+            }
+        }
+    }
+    if let Ok(snaps) = storage.list_snapshots(&job.id) {
+        for s in snaps {
+            candidate_paths.push(s.file_path);
+        }
+    }
+    for f in promised_files {
+        candidate_paths.push(f.clone());
+    }
+    for f in &state.temp_files {
+        candidate_paths.push(f.clone());
+    }
+    let verified_artifacts =
+        collect_verified_session_artifacts(Path::new(&job.workspace), &candidate_paths, 24);
+
+    let session_turn = messages
+        .iter()
+        .filter(|m| m.role == MessageRole::User && !is_synthetic_user_message(&m.content))
+        .count()
+        .max(1) as i64;
+
+    let goal = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User && !is_synthetic_user_message(&m.content))
+        .map(|m| context::truncate_for_prompt(m.content.trim(), 240))
+        .unwrap_or_default();
+
+    let mut completed_subtasks: Vec<String> = Vec::new();
+    let mut pending_subtasks: Vec<String> = Vec::new();
+    if let Some(ref ext) = ext_state {
+        for item in &ext.checklist.completed {
+            if !item.trim().is_empty() && !completed_subtasks.contains(item) {
+                completed_subtasks.push(item.clone());
+            }
+        }
+        for item in &ext.checklist.pending {
+            if !item.trim().is_empty() && !pending_subtasks.contains(item) {
+                pending_subtasks.push(item.clone());
+            }
+        }
+    }
+    if let Ok(steps) = storage.list_steps(&job.id) {
+        for st in steps.iter().rev().take(20).rev() {
+            if matches!(st.status.as_str(), "ok" | "completed")
+                && let Some(ref tname) = st.tool_name
+                && !completed_subtasks.contains(tname)
+                && completed_subtasks.len() < 12
+            {
+                completed_subtasks.push(tname.clone());
+            }
+        }
+    }
+    let trimmed_next = next_action.trim();
+    if !trimmed_next.is_empty() && !pending_subtasks.iter().any(|p| p == trimmed_next) {
+        pending_subtasks.push(format!("next_action:{trimmed_next}"));
+    }
+
+    let mut unresolved_findings: Vec<String> = Vec::new();
+    if let Some(ref err) = job.last_error
+        && !err.trim().is_empty()
+    {
+        unresolved_findings.push(context::truncate_for_prompt(err.trim(), 200));
+    }
+    for f in extra_findings {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() && unresolved_findings.len() < 8 {
+            let clipped = context::truncate_for_prompt(trimmed, 200);
+            if !unresolved_findings.contains(&clipped) {
+                unresolved_findings.push(clipped);
+            }
+        }
+    }
+    if let Ok(steps) = storage.list_steps(&job.id) {
+        for st in steps.iter().rev().take(12) {
+            if unresolved_findings.len() >= 8 {
+                break;
+            }
+            if matches!(
+                st.status.as_str(),
+                "tool_error" | "mcp_error" | "validation_error" | "policy_denied" | "sandbox_denied" | "error" | "failed"
+            ) && let Some(ref r) = st.result_ref
+                && !r.trim().is_empty()
+            {
+                let label = st.tool_name.as_deref().unwrap_or("tool");
+                let clipped = context::truncate_for_prompt(&format!("{label}: {}", r.trim()), 180);
+                if !unresolved_findings.contains(&clipped) {
+                    unresolved_findings.push(clipped);
+                }
+            }
+        }
+    }
+
+    let last_assistant = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
+        .map(|m| context::truncate_for_prompt(m.content.trim(), 220))
+        .unwrap_or_default();
+    let mut summary = format!(
+        "status={status} | step={} | turn={session_turn} | next_action={trimmed_next}",
+        job.step_count
+    );
+    if !last_assistant.is_empty() {
+        summary.push_str(" | ");
+        summary.push_str(&last_assistant);
+    }
+
+    agent_types::SessionHandoffPacket {
+        job_id: job.id.clone(),
+        swarm_id: String::new(),
+        session_turn,
+        round: job.verify_attempts as i64,
+        wave_index: None,
+        goal,
+        completed_subtasks,
+        pending_subtasks,
+        verified_artifacts,
+        unresolved_findings,
+        evaluation_score: None,
+        summary,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_single_agent_session_handoff_checkpoint(
+    storage: &Storage,
+    scratch_dir: &Path,
+    job: &Job,
+    messages: &[Message],
+    promised_files: &[String],
+    state: &CheckpointState,
+    active_session_tools: &[String],
+    status: &str,
+    next_action: &str,
+    extra_findings: &[String],
+    step_index_override: Option<i64>,
+) -> Result<agent_types::SessionHandoffPacket> {
+    let packet = build_single_agent_session_handoff_packet(
+        storage,
+        scratch_dir,
+        job,
+        messages,
+        promised_files,
+        state,
+        status,
+        next_action,
+        extra_findings,
+    );
+    let packet_json = serde_json::to_string(&packet)?;
+    let step_index = step_index_override.unwrap_or(job.step_count);
+    let mut entry = NewTaskCheckpoint::new(&job.id, step_index, status)
+        .with_active_session_tools(active_session_tools)?
+        .with_temp_files(&state.temp_files)?
+        .with_handoff_state_json(packet_json);
+    if let Some(ref plan) = state.committed_plan {
+        entry = entry.with_plan(plan)?;
+    }
+    storage.save_task_checkpoint(&entry)?;
+    Ok(packet)
 }
 
 pub(crate) fn ensure_tool_within_cap(
@@ -11909,5 +12294,200 @@ mod tests {
         let fp_names: Vec<&str> = fp_tools.iter().map(|t| t.name.as_str()).collect();
         assert!(fp_names.contains(&"doc__floorplan_to_dxf"), "missing doc__floorplan_to_dxf: {fp_names:?}");
         assert!(fp_names.len() <= 14);
+    }
+
+    #[tokio::test]
+    async fn single_agent_persists_session_handoff_packet_on_completion_and_preserves_handoff_cp_restore() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_sa_handoff");
+        fs::create_dir_all(&ws).unwrap();
+        let report_path = ws.join("summary.md");
+        fs::write(&report_path, "# Summary\n\nVerified single-agent artifact.\n").unwrap();
+
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(BTreeMap::new(), Duration::from_secs(5), 10));
+        let llm = Arc::new(ScriptedProvider::new(vec![ChatResponse {
+            content: "Đã hoàn tất tóm tắt summary.md.".to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 40,
+                completion_tokens: 20,
+            },
+        }]));
+        let cfg = AppConfig::default();
+        let harness = Harness::new(
+            storage.clone(),
+            knowledge,
+            mcp,
+            llm,
+            paths.clone(),
+            &cfg,
+        );
+        let mut job = harness
+            .create_job(CreateJobRequest {
+                title: "SA handoff completion".to_string(),
+                source: "chat".to_string(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: Vec::new(),
+                user_prompt: "Tóm tắt nội dung tệp summary.md".to_string(),
+            })
+            .unwrap();
+        job.step_count = 1;
+        storage.update_job(&job).unwrap();
+
+        // Seed an earlier HandoffCheckpoint to ensure coexistence with SessionHandoffPacket.
+        let h_cp = handoff::HandoffCheckpoint {
+            handoff_no: 1,
+            turn_step_at_handoff: 1,
+            original_goal: "Seed goal".to_string(),
+            completed_actions: vec!["file__write_text".to_string()],
+            active_handles: vec![],
+            artifacts_written: vec![report_path.to_string_lossy().to_string()],
+            failed_approaches: vec![],
+            remaining_guidance: "Finish summary".to_string(),
+            ..Default::default()
+        };
+        storage
+            .save_task_checkpoint(
+                &NewTaskCheckpoint::new(&job.id, 1, "executing")
+                    .with_handoff_state(&serde_json::to_value(&h_cp).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let completed = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(completed.status, JobStatus::Completed);
+
+        let latest_cp = storage.get_latest_task_checkpoint(&job.id).unwrap().unwrap();
+        assert_eq!(latest_cp.status, "completed");
+        let pkt_val = latest_cp.parse_handoff_state().unwrap().unwrap();
+        let pkt: agent_types::SessionHandoffPacket = serde_json::from_value(pkt_val).unwrap();
+        assert_eq!(pkt.job_id, job.id);
+        assert_eq!(pkt.session_turn, 1);
+        assert!(
+            pkt.verified_artifacts
+                .iter()
+                .any(|p| p.ends_with("summary.md")),
+            "expected summary.md in verified_artifacts: {:?}",
+            pkt.verified_artifacts
+        );
+        assert!(
+            pkt.pending_subtasks
+                .iter()
+                .any(|s| s.contains("ready_for_followup")),
+            "expected ready_for_followup next action in pending_subtasks: {:?}",
+            pkt.pending_subtasks
+        );
+        assert!(pkt.summary.contains("next_action=ready_for_followup"));
+        let formatted = handoff::format_session_handoff_prompt(&pkt, 2_400);
+        assert!(formatted.contains("<session_handoff>"));
+        assert!(formatted.chars().count() <= 2_400);
+
+        // Verify earlier HandoffCheckpoint is still preserved in history.
+        let all_cps = storage.list_task_checkpoints(&job.id).unwrap();
+        assert!(
+            all_cps.iter().any(|c| {
+                c.handoff_state_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<handoff::HandoffCheckpoint>(s).ok())
+                    .is_some()
+            }),
+            "expected prior HandoffCheckpoint to remain in task_checkpoints history"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_agent_persists_session_handoff_packet_on_compaction() {
+        use agent_llm::{ChatResponse, ScriptedProvider, TokenUsage};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_sa_compact");
+        fs::create_dir_all(&ws).unwrap();
+        let note_path = ws.join("notes.md");
+        fs::write(&note_path, "# Notes\n\nLong working note.\n").unwrap();
+
+        let paths = DataPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let storage = Storage::open(&paths.db_path, &paths.snapshots_dir).unwrap();
+        let knowledge = KnowledgeStore::new(storage.clone()).unwrap();
+        let mcp = Arc::new(McpSupervisor::new(BTreeMap::new(), Duration::from_secs(5), 10));
+        let mut cfg = AppConfig::default();
+        cfg.harness.context_window_tokens = 1_200;
+        cfg.harness.compact_trigger_ratio = 0.55;
+        cfg.harness.compact_keep_recent_messages = 2;
+
+        let llm = Arc::new(ScriptedProvider::new(vec![ChatResponse {
+            content: "Hoàn tất sau khi nén ngữ cảnh.".to_string(),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 40,
+                completion_tokens: 15,
+            },
+        }]));
+        let harness = Harness::new(
+            storage.clone(),
+            knowledge,
+            mcp,
+            llm,
+            paths.clone(),
+            &cfg,
+        );
+        let mut job = harness
+            .create_job(CreateJobRequest {
+                title: "SA handoff compaction".to_string(),
+                source: "chat".to_string(),
+                flow: None,
+                workspace: ws.to_string_lossy().to_string(),
+                input_path: None,
+                tainted: false,
+                servers: Vec::new(),
+                user_prompt: "Tổng hợp tài liệu notes.md".to_string(),
+            })
+            .unwrap();
+        // Pre-seed bulky earlier turn messages so compaction triggers immediately.
+        let mut msgs: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap();
+        let big_payload = "alpha beta gamma delta epsilon zeta ".repeat(140);
+        msgs.insert(
+            1,
+            Message::assistant("Phân tích sơ bộ.", vec![ToolCall {
+                id: Some("t1".into()),
+                name: "file__read_text".into(),
+                arguments: json!({"path": note_path.to_string_lossy()}),
+            }]),
+        );
+        msgs.insert(2, Message::tool_result("file__read_text", Some("t1".into()), big_payload));
+        job.messages_json = serde_json::to_string(&msgs).unwrap();
+        storage.update_job(&job).unwrap();
+
+        let completed = harness.run_job(&job.id, None).await.unwrap();
+        assert_eq!(completed.status, JobStatus::Completed);
+
+        let all_cps = storage.list_task_checkpoints(&job.id).unwrap();
+        let pkts: Vec<agent_types::SessionHandoffPacket> = all_cps
+            .iter()
+            .filter_map(|c| {
+                c.handoff_state_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<agent_types::SessionHandoffPacket>(s).ok())
+            })
+            .collect();
+        assert!(
+            pkts.iter()
+                .any(|p| p.summary.contains("continue_after_compaction")
+                    || p.summary.contains("continue_after_handoff")),
+            "expected compaction/handoff SessionHandoffPacket, got {:?}",
+            pkts
+        );
+        assert!(
+            pkts.iter().any(|p| p.summary.contains("ready_for_followup")),
+            "expected final completion SessionHandoffPacket, got {:?}",
+            pkts
+        );
     }
 }

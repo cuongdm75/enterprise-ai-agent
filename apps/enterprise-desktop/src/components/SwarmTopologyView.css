@@ -238,3 +238,435 @@
 .swarm-shell.swarm-horizontal .swarm-edge-label-pill {
   filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.08));
 }
+
+/* Multi-Session Chain Bar */
+.swarm-session-chain-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.swarm-session-chain-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.swarm-session-chain-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.swarm-session-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.swarm-session-pill:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.swarm-session-pill.active {
+  background: #eef2ff;
+  border-color: #6366f1;
+  color: #312e81;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.15);
+}
+
+.swarm-session-pill-status {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.swarm-session-pill-score {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+/* Multi-Layer Agent Board Filter Bar */
+.swarm-board-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.swarm-board-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.swarm-board-filter-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  min-width: 58px;
+}
+
+.swarm-filter-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #ffffff;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+  cursor: pointer;
+  line-height: 1.45;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.swarm-filter-pill:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+
+.swarm-filter-pill.active {
+  background: #1e293b;
+  color: #ffffff;
+  border-color: #1e293b;
+}
+
+.swarm-filter-pill.proto-handoff.active {
+  background: #4338ca;
+  border-color: #4338ca;
+  color: #ffffff;
+}
+
+.swarm-filter-pill.proto-compact.active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+
+.swarm-filter-pill.proto-checkpoint.active {
+  background: #047857;
+  border-color: #047857;
+  color: #ffffff;
+}
+
+.swarm-filter-pill.proto-rework.active {
+  background: #c2410c;
+  border-color: #c2410c;
+  color: #ffffff;
+}
+
+.swarm-filter-pill.proto-error.active {
+  background: #b91c1c;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+
+.swarm-round-select {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  width: auto;
+}
+
+.swarm-board-filter-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.swarm-filter-reset-btn {
+  padding: 2px 8px;
+  font-size: 10.5px;
+  border-radius: 6px;
+}
+
+/* Message Card Protocol Accents & Metadata Pills */
+.swarm-msg-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-alt);
+}
+
+.swarm-msg-card.kind-handoff {
+  border-left: 3px solid #6366f1;
+  background: #f5f7ff;
+}
+
+.swarm-msg-card.kind-compact {
+  border-left: 3px solid #14b8a6;
+  background: #f0fdfa;
+}
+
+.swarm-msg-card.kind-checkpoint {
+  border-left: 3px solid #10b981;
+  background: #ecfdf5;
+}
+
+.swarm-msg-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 5px;
+}
+
+.swarm-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #e2e8f0;
+}
+
+.swarm-meta-pill.indigo {
+  background: #eef2ff;
+  color: #4338ca;
+  border-color: #c7d2fe;
+}
+
+.swarm-meta-pill.teal {
+  background: #ccfbf1;
+  color: #0f766e;
+  border-color: #99f6e4;
+}
+
+.swarm-meta-pill.emerald {
+  background: #d1fae5;
+  color: #047857;
+  border-color: #a7f3d0;
+}
+
+.swarm-meta-pill.amber {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.swarm-meta-pill.layer {
+  background: #ffffff;
+  color: #475569;
+  border-color: #cbd5e1;
+  text-transform: capitalize;
+}
+
+/* Multi-Layer Progress Hierarchy (Session → Round → Wave → Worker) */
+.swarm-hierarchy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: linear-gradient(90deg, #f8fafc 0%, #f1f5f9 100%);
+  border: 1px solid #e2e8f0;
+}
+
+.swarm-hierarchy-chain {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.swarm-hierarchy-arrow {
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 700;
+  user-select: none;
+}
+
+.swarm-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  cursor: pointer;
+  line-height: 1.4;
+  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.swarm-tier-pill:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+
+.swarm-tier-pill-name {
+  text-transform: uppercase;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.swarm-tier-pill-stat {
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.swarm-tier-pill.tier-session.active {
+  background: #eef2ff;
+  border-color: #6366f1;
+  color: #312e81;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.15);
+}
+
+.swarm-tier-pill.tier-round.active {
+  background: #fffbeb;
+  border-color: #f59e0b;
+  color: #92400e;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
+}
+
+.swarm-tier-pill.tier-wave.active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.15);
+}
+
+.swarm-tier-pill.tier-worker.active {
+  background: #ecfeff;
+  border-color: #0891b2;
+  color: #155e75;
+  box-shadow: 0 0 0 2px rgba(8, 145, 178, 0.15);
+}
+
+.swarm-tier-pill.active .swarm-tier-pill-stat {
+  color: inherit;
+}
+
+.swarm-hierarchy-events {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.swarm-event-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.swarm-event-chip:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+
+.swarm-event-chip.chip-checkpoint {
+  color: #047857;
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+}
+
+.swarm-event-chip.chip-checkpoint.active {
+  background: #047857;
+  border-color: #047857;
+  color: #ffffff;
+}
+
+.swarm-event-chip.chip-rework {
+  color: #c2410c;
+  border-color: #fed7aa;
+  background: #fff7ed;
+}
+
+.swarm-event-chip.chip-rework.active {
+  background: #c2410c;
+  border-color: #c2410c;
+  color: #ffffff;
+}
+
+.swarm-event-chip.chip-compact {
+  color: #0f766e;
+  border-color: #99f6e4;
+  background: #f0fdfa;
+}
+
+.swarm-event-chip.chip-compact.active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+
+.swarm-event-chip.chip-handoff {
+  color: #4338ca;
+  border-color: #c7d2fe;
+  background: #eef2ff;
+}
+
+.swarm-event-chip.chip-handoff.active {
+  background: #4338ca;
+  border-color: #4338ca;
+  color: #ffffff;
+}
+
+.swarm-board-loading {
+  font-size: 10.5px;
+  color: #1d4ed8;
+  font-weight: 600;
+}

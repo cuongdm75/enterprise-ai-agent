@@ -1136,7 +1136,7 @@ mod tests {
         }
         let craft_domain_count = AppDomain::all()
             .iter()
-            .filter(|d| **d != AppDomain::WebResearch)
+            .filter(|d| !matches!(**d, AppDomain::WebResearch | AppDomain::Zalo))
             .count();
         assert_eq!(domains.len(), craft_domain_count);
     }

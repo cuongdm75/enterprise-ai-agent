@@ -125,6 +125,12 @@ function messageKindBadge(kind: SwarmMessageKind): { label: string; bg: string; 
       return { label: "Lỗi", bg: "#fee2e2", color: "#b91c1c" };
     case "skill_proposal":
       return { label: "Đề xuất", bg: "#f5f3ff", color: "#7c3aed" };
+    case "handoff":
+      return { label: "Bàn giao", bg: "#eef2ff", color: "#4338ca" };
+    case "compact":
+      return { label: "Nén ngữ cảnh", bg: "#ccfbf1", color: "#0f766e" };
+    case "checkpoint":
+      return { label: "Điểm lưu", bg: "#d1fae5", color: "#047857" };
   }
 }
 

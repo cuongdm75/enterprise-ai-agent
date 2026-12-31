@@ -18,8 +18,9 @@ use agent_harness::skills::{
     SkillStore, filter_skills_for_servers, fold_vietnamese_ascii, match_skills_for_prompt,
 };
 use agent_harness::swarm::{
-    CreateSwarmRequest, SwarmEventSink, SwarmOrchestrator, build_swarm_coordinator_system_prompt,
-    is_swarm_status_active, seed_chat_logs_from_job_messages,
+    CreateSwarmRequest, SwarmEventSink, SwarmOrchestrator, build_cross_session_handoff_context,
+    build_swarm_coordinator_system_prompt_with_handoff, is_swarm_status_active,
+    seed_chat_logs_from_job_messages,
 };
 use agent_harness::{CreateJobRequest, Harness};
 use agent_knowledge::{
@@ -45,7 +46,7 @@ use agent_types::{
     DesignRevisionRecord, FlowDefinition, FlowGraph, Job, JobStatus, McpAuthKind, McpServerConfig,
     McpTransportKind, Message, MessageRole, OAuthConfig, PermissionTier, RerunSwarmInput, Role,
     SaveSkillInput, SkillDocument, SkillImprovementProposal, SnapshotRecord, StartSwarmInput,
-    Step, SwarmDetailDto, SwarmMessageKind, SwarmRun, TaskRecord,
+    Step, SwarmBoardFilter, SwarmDetailDto, SwarmMessage, SwarmMessageKind, SwarmRun, TaskRecord,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -579,7 +580,10 @@ impl AgentRuntime {
         let paths = DataPaths::from_root(root);
         paths.ensure_dirs()?;
 
-        let cfg = load_config(&paths)?;
+        let mut cfg = load_config(&paths)?;
+        if let Some(zalo_cfg) = cfg.mcp.servers.get_mut("zalo") {
+            crate::paths::configure_zalo_mcp_server(&paths.apps_dir, None, zalo_cfg);
+        }
         let storage = Storage::open(&paths.system_db_path, &paths.snapshots_dir)?;
         let knowledge_store = if opts.open_knowledge {
             let ks = KnowledgeStore::open(&paths.knowledge_db_path)?;
@@ -1956,6 +1960,9 @@ impl AgentRuntime {
                 &allowed_dirs,
                 &mut guard.mcp.servers,
             );
+            if let Some(zalo_cfg) = guard.mcp.servers.get_mut("zalo") {
+                crate::paths::configure_zalo_mcp_server(&self.paths.apps_dir, None, zalo_cfg);
+            }
             let next_llm = (
                 guard.llm.provider.clone(),
                 guard.llm.base_url.clone(),
@@ -3123,6 +3130,14 @@ impl AgentRuntime {
         Ok(self.storage.get_swarm_detail(swarm_id)?)
     }
 
+    pub fn list_swarm_messages_filtered(
+        &self,
+        swarm_id: &str,
+        filter: &SwarmBoardFilter,
+    ) -> Result<Vec<SwarmMessage>> {
+        Ok(self.storage.list_swarm_messages_filtered(swarm_id, filter)?)
+    }
+
     pub fn get_swarm_by_job(&self, job_id: &str) -> Result<Option<SwarmDetailDto>> {
         match self.storage.get_swarm_run_by_job(job_id)? {
             Some(run) => Ok(Some(self.storage.get_swarm_detail(&run.id)?)),
@@ -4058,13 +4073,21 @@ impl AgentRuntime {
                     .iter()
                     .map(PathBuf::from)
                     .collect();
-                let coord_prompt = build_swarm_coordinator_system_prompt(
+                let session_handoff = build_cross_session_handoff_context(
+                    &self.storage,
+                    &self.paths.scratch_dir,
+                    &job,
+                    linked_swarm.as_ref().map(|s| s.id.as_str()).unwrap_or(""),
+                    text,
+                );
+                let coord_prompt = build_swarm_coordinator_system_prompt_with_handoff(
                     &job.workspace,
                     cfg.policy.allow_external_read,
                     &allowed_dirs,
                     &servers,
                     linked_swarm.as_ref(),
                     &linked_swarm_agents,
+                    session_handoff.as_deref(),
                 );
                 messages.insert(0, Message::system(coord_prompt));
             }
@@ -4085,6 +4108,13 @@ impl AgentRuntime {
             if let Some(ws_hint) = workspace_hint {
                 user_text.push('\n');
                 user_text.push_str(&ws_hint);
+            }
+            if job.source != "swarm"
+                && let Some(handoff_block) =
+                    build_single_agent_followup_handoff_block(&self.storage, &self.paths, &job, text)
+            {
+                user_text.push_str("\n\n");
+                user_text.push_str(&handoff_block);
             }
             messages.push(Message::user(user_text));
 
@@ -5375,13 +5405,21 @@ impl AgentRuntime {
                         .iter()
                         .map(PathBuf::from)
                         .collect();
-                    let coord_prompt = build_swarm_coordinator_system_prompt(
+                    let session_handoff = build_cross_session_handoff_context(
+                        &self.storage,
+                        &self.paths.scratch_dir,
+                        &job,
+                        linked_swarm.as_ref().map(|s| s.id.as_str()).unwrap_or(""),
+                        trimmed_instr,
+                    );
+                    let coord_prompt = build_swarm_coordinator_system_prompt_with_handoff(
                         &job.workspace,
                         cfg.policy.allow_external_read,
                         &allowed_dirs,
                         &servers,
                         linked_swarm.as_ref(),
                         &swarm_agents,
+                        session_handoff.as_deref(),
                     );
                     messages.insert(0, Message::system(coord_prompt));
                 }
@@ -6489,7 +6527,9 @@ impl AgentRuntime {
                         upstream_repo,
                         release_source,
                     });
-                } else if allow_host_discovery && installer.discover_local_binary(&name).is_some() {
+                } else if (allow_host_discovery || name == "zalo")
+                    && installer.discover_local_binary(&name).is_some()
+                {
                     let status = if running.contains(&name) {
                         "Running"
                     } else {
@@ -6585,6 +6625,30 @@ impl AgentRuntime {
         }
 
         if let Some(mut mcp_cfg) = installer.resolve_mcp_command(app)? {
+            if app == "zalo" {
+                if let Some(prev) = cfg_snapshot.mcp.servers.get("zalo") {
+                    for (k, v) in &prev.env {
+                        mcp_cfg.env.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    if mcp_cfg.url.is_none() {
+                        mcp_cfg.url = prev.url.clone();
+                    }
+                    if mcp_cfg.auth_kind == McpAuthKind::None {
+                        mcp_cfg.auth_kind = prev.auth_kind;
+                    }
+                    if mcp_cfg.auth_header.is_none() {
+                        mcp_cfg.auth_header = prev.auth_header.clone();
+                    }
+                    if mcp_cfg.secret_key.is_none() {
+                        mcp_cfg.secret_key = prev.secret_key.clone();
+                    }
+                }
+                crate::paths::configure_zalo_mcp_server(
+                    &self.paths.apps_dir,
+                    Some(&installed.binary_path),
+                    &mut mcp_cfg,
+                );
+            }
             if let Some(secs) = app_call_timeout_secs(app)
                 && mcp_cfg.call_timeout_secs.is_none()
             {
@@ -6668,16 +6732,57 @@ impl AgentRuntime {
                     let resolved = craft_installer::resolve_cli_sibling(p);
                     let ws_dir = self.effective_workspaces_dir();
                     fs::create_dir_all(&ws_dir)?;
-                    let mcp_args = craft_installer::default_artcraft_mcp_args(
-                        app,
-                        &resolved,
-                        &ws_dir,
-                        &ws_dir,
-                    );
+                    let mcp_args = if app == "zalo" {
+                        craft_installer::zalo_mcp_args_for_binary(&resolved, &self.paths.apps_dir)
+                    } else {
+                        craft_installer::default_artcraft_mcp_args(
+                            app,
+                            &resolved,
+                            &ws_dir,
+                            &ws_dir,
+                        )
+                    };
                     installer.register_local_binary(app, &resolved, mcp_args, None)?
                 }
             };
             let entry = loaded_manifest.as_ref().and_then(|m| m.find_entry(app));
+            return self
+                .finalize_app_install(&installer, app, &installed, None, entry)
+                .await;
+        }
+
+        // Local-first detection: when no explicit custom manifest_url is configured, prefer
+        // registering an existing pre-installed binary instead of downloading a duplicate copy.
+        let cfg_snapshot = self.config_snapshot();
+        let has_custom_manifest_url = cfg_snapshot
+            .craft
+            .manifest_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        if !has_custom_manifest_url
+            && let Some(local_bin) = installer.discover_local_binary(app)
+        {
+            let resolved_bin = craft_installer::resolve_cli_sibling(&local_bin);
+            let ws_dir = self.effective_workspaces_dir();
+            fs::create_dir_all(&ws_dir)?;
+            let mcp_args = if app == "zalo" {
+                craft_installer::zalo_mcp_args_for_binary(&resolved_bin, &self.paths.apps_dir)
+            } else {
+                craft_installer::default_artcraft_mcp_args(
+                    app,
+                    &resolved_bin,
+                    &ws_dir,
+                    &ws_dir,
+                )
+            };
+            let installed = installer.register_local_binary(app, &resolved_bin, mcp_args, None)?;
+            let manifest = AppManifest::bundled().ok();
+            let entry = manifest.as_ref().and_then(|m| m.find_entry(app));
+            tracing::info!(
+                app = %app,
+                binary = %resolved_bin.display(),
+                "registered pre-installed local binary instead of downloading duplicate"
+            );
             return self
                 .finalize_app_install(&installer, app, &installed, None, entry)
                 .await;
@@ -6703,12 +6808,19 @@ impl AgentRuntime {
                     let resolved_bin = craft_installer::resolve_cli_sibling(&local_bin);
                     let ws_dir = self.effective_workspaces_dir();
                     fs::create_dir_all(&ws_dir)?;
-                    let mcp_args = craft_installer::default_artcraft_mcp_args(
-                        app,
-                        &resolved_bin,
-                        &ws_dir,
-                        &ws_dir,
-                    );
+                    let mcp_args = if app == "zalo" {
+                        craft_installer::zalo_mcp_args_for_binary(
+                            &resolved_bin,
+                            &self.paths.apps_dir,
+                        )
+                    } else {
+                        craft_installer::default_artcraft_mcp_args(
+                            app,
+                            &resolved_bin,
+                            &ws_dir,
+                            &ws_dir,
+                        )
+                    };
                     let installed =
                         installer.register_local_binary(app, &resolved_bin, mcp_args, None)?;
                     self.finalize_app_install(&installer, app, &installed, None, entry)
@@ -7048,17 +7160,46 @@ impl AgentRuntime {
         let explicit_gui = reg_entry
             .and_then(|a| a.gui_binary_path.clone())
             .filter(|p| p.is_file());
-        let candidate_bin: Option<PathBuf> = reg_entry
-            .map(|a| a.binary_path.clone())
-            .or_else(|| {
-                cfg.mcp
+        let candidate_bin: Option<PathBuf> = if normalized == "zalo" {
+            let preferred = installer.discover_local_binary("zalo");
+            let reg_bin = reg_entry.map(|a| a.binary_path.clone());
+            match (preferred, reg_bin) {
+                (Some(pref), Some(reg_p)) => {
+                    let reg_has_session = reg_p
+                        .parent()
+                        .is_some_and(craft_installer::has_zalo_session_data);
+                    let pref_has_session = pref
+                        .parent()
+                        .is_some_and(craft_installer::has_zalo_session_data);
+                    if pref_has_session && !reg_has_session {
+                        Some(pref)
+                    } else {
+                        Some(reg_p)
+                    }
+                }
+                (Some(pref), None) => Some(pref),
+                (None, Some(reg_p)) => Some(reg_p),
+                (None, None) => cfg
+                    .mcp
                     .servers
                     .get(&normalized)
                     .filter(|s| !s.is_business && is_valid_non_mock_server(s))
                     .map(|s| PathBuf::from(&s.command))
-                    .filter(|p| p.exists())
-            })
-            .or_else(|| installer.discover_local_binary(&normalized));
+                    .filter(|p| p.exists()),
+            }
+        } else {
+            reg_entry
+                .map(|a| a.binary_path.clone())
+                .or_else(|| {
+                    cfg.mcp
+                        .servers
+                        .get(&normalized)
+                        .filter(|s| !s.is_business && is_valid_non_mock_server(s))
+                        .map(|s| PathBuf::from(&s.command))
+                        .filter(|p| p.exists())
+                })
+                .or_else(|| installer.discover_local_binary(&normalized))
+        };
 
         let Some(bin) = candidate_bin else {
             anyhow::bail!(
@@ -7066,8 +7207,11 @@ impl AgentRuntime {
             );
         };
 
-        let Some(gui_bin) = explicit_gui.or_else(|| craft_installer::resolve_gui_sibling(&bin))
-        else {
+        let Some(gui_bin) = (if normalized == "zalo" {
+            craft_installer::resolve_gui_sibling(&bin)
+        } else {
+            explicit_gui.or_else(|| craft_installer::resolve_gui_sibling(&bin))
+        }) else {
             anyhow::bail!(
                 "Ứng dụng {display_name} hiện chỉ có bản CLI (chưa có giao diện desktop để mở trực tiếp)."
             );
@@ -7642,6 +7786,114 @@ impl AgentRuntime {
             self.storage.update_job(job)?;
         }
         Ok(())
+    }
+}
+
+fn build_single_agent_followup_handoff_block(
+    storage: &Storage,
+    paths: &DataPaths,
+    job: &Job,
+    current_prompt: &str,
+) -> Option<String> {
+    let latest_pkt: Option<agent_types::SessionHandoffPacket> = storage
+        .list_task_checkpoints(&job.id)
+        .ok()
+        .and_then(|all| {
+            all.into_iter().rev().find_map(|cp| {
+                let raw = cp.handoff_state_json?;
+                serde_json::from_str::<agent_types::SessionHandoffPacket>(&raw).ok()
+            })
+        });
+    let ext_state =
+        agent_harness::handoff::ExternalizedStateArtifact::load_from_scratch(&paths.scratch_dir, &job.id);
+    let compaction_count = read_compaction_count_from_trace(&paths.traces_dir, &job.id);
+    let prior_messages: Vec<Message> = serde_json::from_str(&job.messages_json).unwrap_or_default();
+    let prior_assistant_turns = prior_messages
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .count() as i64;
+    let has_prior_turn = job.step_count > 0 || prior_assistant_turns > 0;
+
+    if latest_pkt.is_none() && ext_state.is_none() && compaction_count == 0 && !has_prior_turn {
+        return None;
+    }
+
+    let mut packet = latest_pkt.unwrap_or_else(|| agent_types::SessionHandoffPacket {
+        job_id: job.id.clone(),
+        swarm_id: String::new(),
+        session_turn: prior_assistant_turns.max(1),
+        round: job.verify_attempts as i64,
+        wave_index: None,
+        goal: current_prompt.trim().to_string(),
+        completed_subtasks: Vec::new(),
+        pending_subtasks: Vec::new(),
+        verified_artifacts: Vec::new(),
+        unresolved_findings: Vec::new(),
+        evaluation_score: None,
+        summary: String::new(),
+    });
+    if packet.goal.trim().is_empty() {
+        packet.goal = current_prompt.trim().to_string();
+    }
+    packet.session_turn = packet.session_turn.max(prior_assistant_turns).max(1);
+
+    let mut candidate_paths = packet.verified_artifacts.clone();
+    if let Some(ref ext) = ext_state {
+        for sf in &ext.saved_files {
+            if sf.size_bytes > 0 {
+                candidate_paths.push(sf.path.clone());
+            }
+        }
+        for item in &ext.checklist.completed {
+            if !item.trim().is_empty() && !packet.completed_subtasks.contains(item) {
+                packet.completed_subtasks.push(item.clone());
+            }
+        }
+        for item in &ext.checklist.pending {
+            if !item.trim().is_empty() && !packet.pending_subtasks.contains(item) {
+                packet.pending_subtasks.push(item.clone());
+            }
+        }
+    }
+    if let Ok(snaps) = storage.list_snapshots(&job.id) {
+        for snap in snaps {
+            candidate_paths.push(snap.file_path);
+        }
+    }
+    packet.verified_artifacts = agent_harness::collect_verified_session_artifacts(
+        Path::new(&job.workspace),
+        &candidate_paths,
+        24,
+    );
+
+    if let Some(ref err) = job.last_error
+        && !err.trim().is_empty()
+    {
+        let err_str = err.trim().to_string();
+        if !packet.unresolved_findings.contains(&err_str) {
+            packet.unresolved_findings.push(err_str);
+        }
+    }
+    if compaction_count > 0 && !packet.summary.contains("compactions=") {
+        if !packet.summary.is_empty() {
+            packet.summary.push_str(" | ");
+        }
+        packet.summary.push_str(&format!("compactions={compaction_count}"));
+    }
+    if packet.summary.trim().is_empty() {
+        packet.summary = format!(
+            "status={} | step={} | turn={}",
+            job.status.as_str(),
+            job.step_count,
+            packet.session_turn
+        );
+    }
+
+    let formatted = agent_harness::handoff::format_session_handoff_prompt(&packet, 2_400);
+    if formatted.is_empty() {
+        None
+    } else {
+        Some(formatted)
     }
 }
 
@@ -12853,5 +13105,266 @@ done
         let map = rt.cron_last_fired.lock().unwrap();
         assert!(!map.contains_key("flow-prune::n1"));
         assert!(map.contains_key("flow-other::n1"));
+    }
+
+    #[tokio::test]
+    async fn install_app_zalo_uses_local_session_binary_before_downloading() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let rt = AgentRuntime::open_with_options(
+            Some(data_dir.clone()),
+            RuntimeOpenOptions::cli_fast(),
+        )
+        .unwrap();
+
+        let v018 = data_dir.join("apps").join("zalo").join("0.1.8");
+        let v021 = data_dir.join("apps").join("zalo").join("0.2.1");
+        fs::create_dir_all(v018.join("accounts")).unwrap();
+        fs::create_dir_all(&v021).unwrap();
+
+        let bin_018 = v018.join("ctdozlite-0.1.8-portable-windows-x86_64.exe");
+        let bin_021 = v021.join("ctdozlite-0.2.1-portable-windows-x86_64.exe");
+        fs::write(&bin_018, b"zalo-018-real").unwrap();
+        fs::write(&bin_021, b"zalo-021-empty").unwrap();
+        fs::write(v018.join("session.json"), br#"{"uid":"42"}"#).unwrap();
+        fs::write(v018.join("accounts").join("42_history.db"), b"history-bytes").unwrap();
+        fs::write(v021.join("zalo_history.db"), b"").unwrap();
+
+        rt.update_config(|cfg| {
+            cfg.mcp.servers.clear();
+            cfg.craft.manifest_url = None;
+        })
+        .unwrap();
+
+        let dto = rt.install_app("zalo", None).await.unwrap();
+        assert_eq!(dto.status, "Ready");
+        assert_eq!(dto.release_source.as_deref(), Some("local"));
+
+        let cfg = rt.config_snapshot();
+        let zalo_srv = cfg.mcp.servers.get("zalo").expect("zalo MCP config");
+        assert_eq!(PathBuf::from(&zalo_srv.command), bin_018);
+        assert_eq!(
+            zalo_srv.args,
+            vec![
+                "--mcp".to_string(),
+                "--data-dir".to_string(),
+                v018.to_string_lossy().to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn configure_zalo_mcp_server_populates_attach_first_url_from_env() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let v018 = apps_dir.join("zalo").join("0.1.8");
+        fs::create_dir_all(&v018).unwrap();
+        let bin_018 = v018.join("ctdozlite-0.1.8-portable-windows-x86_64.exe");
+        fs::write(&bin_018, b"bin").unwrap();
+        fs::write(v018.join("session.json"), br#"{"uid":"99"}"#).unwrap();
+
+        let mut cfg = McpServerConfig::stdio(
+            bin_018.to_string_lossy().to_string(),
+            vec!["--mcp".to_string()],
+        );
+        cfg.env.insert("CTDOZLITE_API_PORT".to_string(), "18999".to_string());
+        cfg.env.insert("CTDOZLITE_API_TOKEN".to_string(), "secret-tok".to_string());
+
+        crate::paths::configure_zalo_mcp_server(&apps_dir, Some(&bin_018), &mut cfg);
+        assert_eq!(
+            cfg.url.as_deref(),
+            Some("http://127.0.0.1:18999/api/v1/mcp")
+        );
+        assert_eq!(cfg.auth_kind, McpAuthKind::Bearer);
+        assert_eq!(
+            cfg.args,
+            vec![
+                "--mcp".to_string(),
+                "--data-dir".to_string(),
+                v018.to_string_lossy().to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn swarm_followup_wires_session_handoff_and_filtered_board_passthrough() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).unwrap();
+
+        let (run, orch) = rt
+            .create_swarm_run(
+                StartSwarmInput {
+                    prompt: "Lập báo cáo tổng hợp chi phí quý 3 và đề xuất tối ưu".to_string(),
+                    conversation_id: None,
+                    input_path: None,
+                    max_rework_rounds: Some(1),
+                    skill_hints: Some(Vec::new()),
+                    auto_apply_skill_improvements: Some(false),
+                },
+                Arc::new(agent_harness::swarm::NoopEventSink),
+                Some("scripted"),
+            )
+            .unwrap();
+        let detail = orch.execute_run(&run.id, &[], false).await.unwrap();
+        assert_eq!(detail.run.status, agent_types::SwarmStatus::Completed);
+
+        let verified_art = detail
+            .agents
+            .iter()
+            .filter(|a| a.role == agent_types::SwarmAgentRole::Subagent)
+            .flat_map(|a| a.artifacts.iter())
+            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+            .cloned()
+            .expect("swarm run must produce a verified artifact");
+
+        // Exercise AppRuntime::list_swarm_messages_filtered pass-through
+        let session_handoffs = rt
+            .list_swarm_messages_filtered(
+                &run.id,
+                &SwarmBoardFilter {
+                    layer: Some("session".to_string()),
+                    kind: Some(SwarmMessageKind::Handoff),
+                    round: None,
+                    limit: Some(5),
+                },
+            )
+            .unwrap();
+        assert!(
+            !session_handoffs.is_empty(),
+            "expected filtered session handoff messages via AppRuntime"
+        );
+
+        let (followup_id, _guard) = rt
+            .chat_send_for_run(
+                "Tóm tắt các điểm chính từ báo cáo trên",
+                Some(&run.job_id),
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        assert_eq!(followup_id, run.job_id);
+
+        let job_after = rt.storage().get_job(&followup_id).unwrap();
+        let msgs: Vec<Message> = serde_json::from_str(&job_after.messages_json).unwrap();
+        let sys_content = msgs
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .expect("expected Swarm Coordinator system message");
+        assert!(sys_content.contains("<swarm_coordinator_context>"));
+        assert!(
+            sys_content.contains("<session_handoff>")
+                && sys_content.contains("</session_handoff>"),
+            "expected <session_handoff> block in Swarm coordinator prompt:\n{sys_content}"
+        );
+        assert!(
+            sys_content.contains(&verified_art),
+            "expected verified artifact `{verified_art}` inside Swarm coordinator handoff:\n{sys_content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_agent_followup_injects_session_handoff_without_mutating_static_prefix_hash() {
+        let tmp = TempDir::new().unwrap();
+        let rt = AgentRuntime::open(Some(tmp.path().join("data"))).unwrap();
+
+        // Seed a workspace artifact so both Turn 1 and Turn 2 run in the same `builtin` tool mode
+        // (matching real multi-turn file workflows where Turn 1 produces or edits a workspace file).
+        let seed_dir = tmp.path().join("seed_in");
+        fs::create_dir_all(&seed_dir).unwrap();
+        let seed_file = seed_dir.join("plan_v1.md");
+        fs::write(&seed_file, "# Plan v1\n\nVerified milestone plan.\n").unwrap();
+
+        let (job_id, guard) = rt
+            .chat_send_for_run(
+                "Giải thích ngắn gọn khái niệm ROI trong quản trị dự án",
+                None,
+                Some(&seed_file),
+                Some("scripted"),
+            )
+            .unwrap();
+        let first_done = rt.run_with_guard(&job_id, guard).await.unwrap();
+        assert_eq!(first_done.status, JobStatus::Completed);
+
+        // Confirm Turn 1 automatically persisted a SessionHandoffPacket checkpoint with plan_v1.md.
+        let cp1 = rt
+            .storage()
+            .get_latest_task_checkpoint(&job_id)
+            .unwrap()
+            .expect("expected Turn 1 task checkpoint");
+        let pkt1: agent_types::SessionHandoffPacket =
+            serde_json::from_value(cp1.parse_handoff_state().unwrap().unwrap()).unwrap();
+        assert_eq!(pkt1.job_id, job_id);
+        assert!(pkt1.summary.contains("ready_for_followup"));
+        assert!(
+            pkt1.verified_artifacts.iter().any(|p| p.ends_with("plan_v1.md")),
+            "expected plan_v1.md in Turn 1 checkpoint verified_artifacts: {:?}",
+            pkt1.verified_artifacts
+        );
+
+        let pre_msgs: Vec<Message> = serde_json::from_str(&first_done.messages_json).unwrap();
+        let pre_sys_content = pre_msgs
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .expect("expected system prompt from turn 1");
+        let pre_sys_hash = agent_harness::static_prompt_prefix_hash(pre_sys_content);
+
+        // Ensure follow-up on the same job_id loads SessionHandoffPacket + workspace artifact
+        // without mutating the static system prompt prefix hash.
+        let (followup_id, _guard2) = rt
+            .chat_send_for_run(
+                "Giải thích thêm về công thức tính ROI và ví dụ thực tế",
+                Some(&job_id),
+                None,
+                Some("scripted"),
+            )
+            .unwrap();
+        assert_eq!(followup_id, job_id);
+
+        let after_job = rt.storage().get_job(&job_id).unwrap();
+        let after_msgs: Vec<Message> = serde_json::from_str(&after_job.messages_json).unwrap();
+        let after_sys_content = after_msgs
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .map(|m| m.content.as_str())
+            .expect("expected system prompt on follow-up");
+        let after_sys_hash = agent_harness::static_prompt_prefix_hash(after_sys_content);
+        assert_eq!(
+            pre_sys_hash,
+            after_sys_hash,
+            "static_prompt_prefix_hash drifted\npre_servers={}\nafter_servers={}\npre_prefix={}\nafter_prefix={}",
+            first_done.active_servers_json,
+            after_job.active_servers_json,
+            agent_harness::extract_static_prompt_prefix(pre_sys_content),
+            agent_harness::extract_static_prompt_prefix(after_sys_content),
+        );
+
+        let last_user = after_msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User)
+            .map(|m| m.content.as_str())
+            .expect("expected follow-up user message");
+        assert!(
+            last_user.contains("<session_handoff>") && last_user.contains("</session_handoff>"),
+            "expected <session_handoff> injected into follow-up turn context:\n{last_user}"
+        );
+        let hs_start = last_user.find("<session_handoff>").unwrap();
+        let hs_end = last_user.find("</session_handoff>").unwrap() + "</session_handoff>".len();
+        let hs_block = &last_user[hs_start..hs_end];
+        assert!(
+            hs_block.chars().count() <= 2_400,
+            "handoff block must be <= 2400 chars, got {}",
+            hs_block.chars().count()
+        );
+        assert!(
+            hs_block.contains("plan_v1.md"),
+            "expected verified workspace artifact plan_v1.md inside handoff:\n{hs_block}"
+        );
+        assert!(
+            !after_msgs[0].content.contains("<session_handoff>"),
+            "single-agent follow-up must not mutate static system prompt with <session_handoff>"
+        );
     }
 }

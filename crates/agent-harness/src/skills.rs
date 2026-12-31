@@ -1767,7 +1767,7 @@ const GENERIC_DESCRIPTION_TOKENS: &[&str] = &[
 ];
 
 const GENERIC_NAME_TOKENS: &[&str] = &[
-    "design", "report", "doc", "guide", "tool", "skill", "app", "file", "creator",
+    "design", "report", "doc", "guide", "tool", "skill", "app", "file", "creator", "audit",
 ];
 
 fn tool_server_prefixes(allowed_tools: &[String]) -> BTreeSet<String> {
@@ -1880,6 +1880,63 @@ fn expand_bilingual_artcraft_tokens(folded_prompt: &str, tokens: &mut BTreeSet<S
                 "green screen",
             ],
             &["vfx", "motion", "compositing", "keyframe", "video"],
+        ),
+        (
+            &[
+                "mep",
+                "co dien",
+                "hvac",
+                "ong gio",
+                "smacna",
+                "ahu",
+                "chiller",
+                "cap thoat nuoc",
+                "plumbing",
+                "ppr",
+                "pvc",
+                "pccc",
+                "chua chay",
+                "sprinkler",
+                "nfpa",
+                "dien nhe",
+                "bao chay",
+                "chong set",
+                "tiep dia",
+                "phu kien",
+                "hao hut",
+            ],
+            &["mep", "qto", "boq", "hvac", "plumbing", "electrical"],
+        ),
+        (
+            &[
+                "chieu sang",
+                "lighting",
+                "lumen",
+                "lux",
+                "cable sizing",
+                "chon cap",
+                "sut ap",
+                "voltage drop",
+                "can bang pha",
+                "panel balancing",
+                "khu am uot",
+                "wet area",
+                "thiet ke dien",
+            ],
+            &["mep", "electrical", "lighting", "cable", "panel"],
+        ),
+        (
+            &[
+                "kiem tra ban ve",
+                "audit ban ve",
+                "doi soat cad",
+                "danh so mach",
+                "circuit numbering",
+                "insunits",
+                "homerun",
+                "cad audit",
+            ],
+            &["cad", "audit", "layer", "block", "ifc"],
         ),
     ];
 
@@ -2174,12 +2231,16 @@ pub fn format_active_skills_prompt(skills: &[SkillDocument]) -> String {
     }
 }
 
-fn default_enterprise_skills() -> [(&'static str, &'static str); 11] {
+fn default_enterprise_skills() -> [(&'static str, &'static str); 15] {
     [
         ("docx", include_str!("../../../skills/document-skills/docx/SKILL.md")),
         ("pdf", include_str!("../../../skills/document-skills/pdf/SKILL.md")),
         ("pptx", include_str!("../../../skills/document-skills/pptx/SKILL.md")),
         ("xlsx", include_str!("../../../skills/document-skills/xlsx/SKILL.md")),
+        ("zalo-task-triage", include_str!("../../../skills/zalo-task-triage/SKILL.md")),
+        ("cad-audit-discipline", include_str!("../../../skills/cad-audit-discipline/SKILL.md")),
+        ("mep-electrical-design", include_str!("../../../skills/mep-electrical-design/SKILL.md")),
+        ("mep-qto", include_str!("../../../skills/mep-qto/SKILL.md")),
         (
             "visual-card-and-chart",
             r#"---
@@ -2517,22 +2578,26 @@ mod tests {
         let store = SkillStore::new(dir.path().to_path_buf());
 
         let defaults = store.list_skills().unwrap();
-        assert_eq!(defaults.len(), 11);
+        assert_eq!(defaults.len(), 15);
         let ids: Vec<&str> = defaults.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
+                "cad-audit-discipline",
                 "cad-quantity-takeoff",
                 "docx",
                 "executive-word-report",
                 "mail-triage-coordination",
                 "media-campaign-production",
+                "mep-electrical-design",
+                "mep-qto",
                 "pdf",
                 "pptx",
                 "quote-budget-report",
                 "vfx-motion-compositing",
                 "visual-card-and-chart",
                 "xlsx",
+                "zalo-task-triage",
             ]
         );
         assert!(defaults.iter().all(|s| s.source == "directory"));
@@ -2546,7 +2611,7 @@ mod tests {
         .unwrap();
 
         let all = store.list_skills().unwrap();
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 16);
         let flat = all.iter().find(|s| s.id == "custom-flat-note").unwrap();
         assert_eq!(flat.source, "flat");
         assert_eq!(flat.frontmatter.allowed_tools, vec!["note__*"]);
@@ -2588,9 +2653,9 @@ mod tests {
         store.delete_skill("bao-cao-tuan").unwrap();
         assert!(store.get_skill("bao-cao-tuan").is_err());
 
-        // Reset defaults restores all 11 defaults
+        // Reset defaults restores all 15 defaults
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 11);
+        assert_eq!(reset.len(), 15);
 
         // Import from path (directory SKILL.md without explicit name uses parent dir slug)
         let import_src_dir = dir.path().join("_import_tmp").join("custom-imported-flow");
@@ -2978,10 +3043,26 @@ mod tests {
         let listed_ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(listed_ids, vec!["docx", "my-custom", "pdf", "pptx", "xlsx"]);
 
-        // Manifest written with all 11 built-in slugs
+        // Manifest written with all 15 built-in slugs
         let manifest_raw = fs::read_to_string(root.join(".seeded_versions.json")).unwrap();
         let manifest: BTreeMap<String, String> = serde_json::from_str(&manifest_raw).unwrap();
-        assert_eq!(manifest.len(), 11);
+        assert_eq!(manifest.len(), 15);
+        assert_eq!(
+            manifest.get("cad-audit-discipline").map(String::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            manifest.get("mep-electrical-design").map(String::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            manifest.get("mep-qto").map(String::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            manifest.get("zalo-task-triage").map(String::as_str),
+            Some("1.0.0")
+        );
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
         assert_eq!(manifest.get("pdf").map(String::as_str), Some("2.2.0"));
         assert_eq!(manifest.get("pptx").map(String::as_str), Some("2.3.0"));
@@ -3104,16 +3185,53 @@ mod tests {
         // No backups should have been created since nothing was overwritten
         assert!(!root.join(".backups").exists());
 
-        // reset_defaults() restores all 11 built-in skills and refreshes .seeded_versions.json
+        // reset_defaults() restores all 15 built-in skills and refreshes .seeded_versions.json
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 11);
+        assert_eq!(reset.len(), 15);
         assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.3.0");
         assert_eq!(store.get_skill("pdf").unwrap().frontmatter.version, "2.2.0");
         assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.3.0");
         let manifest: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(root.join(".seeded_versions.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest.len(), 11);
+        assert_eq!(manifest.len(), 15);
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
+    }
+
+    #[test]
+    fn bundled_zalo_task_triage_skill_passes_proposal_guard() {
+        let raw = include_str!("../../../skills/zalo-task-triage/SKILL.md");
+        let ctx = SkillProposalValidationContext {
+            existing_skill: None,
+            pending_proposals: &[],
+            known_tools: None,
+            known_server_prefixes: None,
+        };
+        SkillProposalGuard::validate_skill_proposal("zalo-task-triage", raw, &ctx)
+            .expect("bundled zalo-task-triage SKILL.md should pass SkillProposalGuard");
+    }
+
+    #[test]
+    fn bundled_mep_and_cad_audit_skills_pass_proposal_guard() {
+        let ctx = SkillProposalValidationContext {
+            existing_skill: None,
+            pending_proposals: &[],
+            known_tools: None,
+            known_server_prefixes: None,
+        };
+        for (slug, raw) in [
+            (
+                "cad-audit-discipline",
+                include_str!("../../../skills/cad-audit-discipline/SKILL.md"),
+            ),
+            (
+                "mep-electrical-design",
+                include_str!("../../../skills/mep-electrical-design/SKILL.md"),
+            ),
+            ("mep-qto", include_str!("../../../skills/mep-qto/SKILL.md")),
+        ] {
+            SkillProposalGuard::validate_skill_proposal(slug, raw, &ctx)
+                .unwrap_or_else(|e| panic!("bundled {slug} SKILL.md failed SkillProposalGuard: {e:?}"));
+        }
     }
 }

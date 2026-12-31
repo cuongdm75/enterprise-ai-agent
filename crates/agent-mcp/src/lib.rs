@@ -1113,6 +1113,20 @@ pub struct McpSupervisor {
     mock_factories: Mutex<HashMap<String, MockTransportFactory>>,
 }
 
+struct EnvBearerFallbackResolver {
+    primary: Arc<dyn SecretResolver>,
+    fallback_key: String,
+    fallback_token: String,
+}
+
+impl SecretResolver for EnvBearerFallbackResolver {
+    fn resolve(&self, secret_key: &str) -> Option<String> {
+        self.primary.resolve(secret_key).or_else(|| {
+            (secret_key == self.fallback_key).then(|| self.fallback_token.clone())
+        })
+    }
+}
+
 impl McpSupervisor {
     pub fn new(
         configs: BTreeMap<String, McpServerConfig>,
@@ -1541,6 +1555,74 @@ impl McpSupervisor {
             }
         }
 
+        let has_url = cfg
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let has_cmd = !cfg.command.trim().is_empty();
+
+        // Attach-first: when both `url` and `command` are configured, try connecting to the
+        // existing HTTP/SSE MCP endpoint before spawning a stdio subprocess.
+        if has_url && has_cmd {
+            let mut http_cfg = cfg.clone();
+            if http_cfg.transport == McpTransportKind::Stdio {
+                http_cfg.transport = McpTransportKind::StreamableHttp;
+            }
+            let resolver: Arc<dyn SecretResolver> = if let Some(tok) = cfg
+                .env
+                .get("CTDOZLITE_API_TOKEN")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+            {
+                let key = http_cfg
+                    .secret_key
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "__env_ctdozlite_api_token__".to_string());
+                http_cfg.secret_key = Some(key.clone());
+                if http_cfg.auth_kind == agent_types::McpAuthKind::None {
+                    http_cfg.auth_kind = agent_types::McpAuthKind::Bearer;
+                }
+                Arc::new(EnvBearerFallbackResolver {
+                    primary: Arc::clone(&self.secret_resolver),
+                    fallback_key: key,
+                    fallback_token: tok.to_string(),
+                })
+            } else {
+                Arc::clone(&self.secret_resolver)
+            };
+
+            let probe_timeout = self.call_timeout.min(Duration::from_secs(5));
+            match HttpMcpClient::connect(server, &http_cfg, resolver, probe_timeout).await {
+                Ok(client) => {
+                    tracing::info!(
+                        server = %server,
+                        url = %http_cfg.url.as_deref().unwrap_or(""),
+                        "attached to existing HTTP/SSE MCP endpoint; skipping stdio spawn"
+                    );
+                    return Ok(Arc::new(client));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server = %server,
+                        url = %http_cfg.url.as_deref().unwrap_or(""),
+                        error = %err,
+                        "HTTP/SSE MCP endpoint unreachable; falling back to stdio subprocess"
+                    );
+                }
+            }
+            let timeout = effective_init_timeout(
+                server,
+                cfg.call_timeout_secs
+                    .map(Duration::from_secs)
+                    .unwrap_or(self.call_timeout),
+            );
+            return Ok(Arc::new(
+                StdioMcpClient::spawn_with_sandbox(server, cfg, timeout, &self.sandbox_runner)
+                    .await?,
+            ));
+        }
+
         match cfg.transport {
             McpTransportKind::Stdio => {
                 let timeout = effective_init_timeout(
@@ -1640,6 +1722,50 @@ impl McpSupervisor {
             .clone();
         if !cfg.enabled {
             return Err(McpError::ServerDisabled(server.to_string()));
+        }
+        // Avoid dropping and respawning a healthy `zalo` transport during tool rediscovery.
+        if server.eq_ignore_ascii_case("zalo") {
+            let existing = {
+                let guard = self.clients.lock().await;
+                guard.get(server).map(|c| Arc::clone(&c.transport))
+            };
+            if let Some(client) = existing
+                && client.is_alive().await
+            {
+                match tokio::time::timeout(self.call_timeout, client.list_tools()).await {
+                    Ok(Ok(tools)) => {
+                        self.verify_tools_if_pinned(server, &tools)?;
+                        if let Some(entry) = self.clients.lock().await.get_mut(server) {
+                            entry.tools_cache = Some(tools.clone());
+                            entry.last_used = Instant::now();
+                            entry.last_used_at_ms = now_epoch_ms();
+                        }
+                        if let Some(cache) = &self.capability_cache {
+                            let instructions = client.server_instructions().await;
+                            cache.upsert_tools(
+                                server,
+                                server_fingerprint(&cfg),
+                                tools.clone(),
+                                instructions,
+                            );
+                        }
+                        return Ok(tools);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            server = %server,
+                            error = %err,
+                            "existing zalo MCP client failed list_tools; reconnecting"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            server = %server,
+                            "existing zalo MCP client timed out on list_tools; reconnecting"
+                        );
+                    }
+                }
+            }
         }
         self.clear_pending_crash(server).await;
         self.drop_client(server).await;
@@ -4173,5 +4299,136 @@ mod tests {
         assert!(!allows_help_probe("ZALO"));
         assert!(allows_help_probe("word"));
         assert!(allows_help_probe("effect"));
+    }
+
+    #[tokio::test]
+    async fn attach_first_connects_http_before_stdio_and_falls_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Live HTTP endpoint: attaches over HTTP with CTDOZLITE_API_TOKEN Bearer header
+        //    and never spawns the non-existent stdio `command`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth = Arc::new(Mutex::new(None::<String>));
+        let seen_auth_srv = Arc::clone(&seen_auth);
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            for line in req.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("authorization")
+                {
+                    *seen_auth_srv.lock().await = Some(v.trim().to_string());
+                }
+            }
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"ctdozlite-mcp","version":"0.2.1"}}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            // Drain optional initialized notification
+            if let Ok(Ok((mut s2, _))) =
+                tokio::time::timeout(Duration::from_millis(300), listener.accept()).await
+            {
+                let mut b2 = vec![0u8; 2048];
+                let _ = s2.read(&mut b2).await;
+                let _ = s2
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let mut cfg = McpServerConfig::stdio(
+            "nonexistent-ctdozlite-should-not-spawn.exe",
+            vec!["--mcp".to_string()],
+        );
+        cfg.url = Some(format!("http://{addr}/api/v1/mcp"));
+        cfg.env
+            .insert("CTDOZLITE_API_TOKEN".to_string(), "tok-secret-123".to_string());
+
+        let mut servers = BTreeMap::new();
+        servers.insert("zalo".to_string(), cfg);
+        let sup = McpSupervisor::new(servers, Duration::from_secs(3), 16);
+        let client = sup
+            .connect_transport("zalo", sup.configs.get("zalo").unwrap())
+            .await;
+        assert!(
+            client.is_ok(),
+            "attach-first must succeed over HTTP: {}",
+            client.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+        let _ = client.unwrap().shutdown().await;
+        let _ = server_task.await;
+        assert_eq!(
+            seen_auth.lock().await.as_deref(),
+            Some("Bearer tok-secret-123")
+        );
+
+        // 2. Unreachable HTTP endpoint: falls back to stdio spawn (fails with Spawn, not Http).
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let mut fallback_cfg = McpServerConfig::stdio(
+            "nonexistent-ctdozlite-fallback-bin.exe",
+            vec!["--mcp".to_string()],
+        );
+        fallback_cfg.url = Some(format!("http://{dead_addr}/api/v1/mcp"));
+        let err = sup
+            .connect_transport("zalo", &fallback_cfg)
+            .await
+            .err()
+            .expect("should fail when both HTTP and dummy stdio binary are unavailable");
+        assert!(
+            matches!(err, McpError::Spawn { .. }),
+            "expected fallback to stdio Spawn error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_server_tools_reuses_healthy_zalo_client() {
+        let spawns = Arc::new(AtomicU64::new(0));
+        let spawns_clone = Arc::clone(&spawns);
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "zalo".to_string(),
+            McpServerConfig::stdio("ctdozlite.exe", vec!["--mcp".to_string()]),
+        );
+        let sup = McpSupervisor::new(servers, Duration::from_secs(3), 16);
+        sup.register_mock_transport_factory("zalo", move || {
+            spawns_clone.fetch_add(1, Ordering::SeqCst);
+            Arc::new(MockTransport {
+                tools: vec![McpToolInfo {
+                    name: "zalo_status".to_string(),
+                    description: "status".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    annotations: None,
+                }],
+                instructions: None,
+                command_response: Ok(McpCallResult::default()),
+                alive: AtomicBool::new(true),
+                list_calls: Arc::new(AtomicU64::new(0)),
+                tool_calls: Arc::new(Mutex::new(Vec::new())),
+                shutdown_calls: Arc::new(AtomicU64::new(0)),
+            })
+        })
+        .await;
+
+        let t1 = sup.discover_server_tools("zalo").await.unwrap();
+        let t2 = sup.discover_server_tools("zalo").await.unwrap();
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t2.len(), 1);
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "healthy zalo transport must not be dropped and respawned on rediscovery"
+        );
     }
 }

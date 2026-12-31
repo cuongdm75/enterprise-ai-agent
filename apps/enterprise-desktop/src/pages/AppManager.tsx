@@ -117,6 +117,8 @@ export default function AppManager({
   }, [load, onAppsChanged]);
 
   const handleDirectInstall = async (appName: string) => {
+    const existing = apps.find((a) => a.name === appName);
+    const isLocal = existing?.source === "local" || existing?.releaseSource === "local";
     setBusy(appName);
     setError(null);
     setStatusMsg(null);
@@ -124,7 +126,11 @@ export default function AppManager({
       const dto = await api.installApp(appName);
       await load();
       onAppsChanged?.();
-      setStatusMsg(`Đã cài đặt và kích hoạt ${dto.displayName} (${dto.version ?? "local"}).`);
+      setStatusMsg(
+        isLocal
+          ? `Đã gắn bản trên máy cho ${dto.displayName} (${dto.version ?? "local"}).`
+          : `Đã cài đặt và kích hoạt ${dto.displayName} (${dto.version ?? "local"}).`,
+      );
     } catch (e) {
       setError(String(e));
     } finally {
@@ -477,6 +483,7 @@ export default function AppManager({
           <tbody>
             {apps.map((a) => {
               const isInstalled = a.status === "Ready" || a.status === "Running";
+              const isLocalSource = a.source === "local" || a.releaseSource === "local";
               const meta = ARTCRAFT_APPS.find((item) => item.id === a.name);
               return (
                 <tr key={a.name}>
@@ -517,7 +524,7 @@ export default function AppManager({
                         className={`badge ${
                           a.releaseSource === "fork"
                             ? "primary"
-                            : a.source === "installed"
+                            : a.source === "installed" || isLocalSource
                               ? "ok"
                               : ""
                         }`}
@@ -549,12 +556,34 @@ export default function AppManager({
                   <td className="app-manager-actions-cell">
                     <div className="app-manager-actions">
                       {isInstalled && a.updateAvailable ? (
+                        <>
+                          <button
+                            className="primary"
+                            disabled={busy === a.name || bulkBusy || checkingUpdates}
+                            onClick={() => void handleUpdateApp(a.name)}
+                          >
+                            {busy === a.name ? "Đang cập nhật..." : "Cập nhật"}
+                          </button>
+                          {isLocalSource && (
+                            <button
+                              disabled={busy === a.name || bulkBusy || checkingUpdates}
+                              onClick={() => void handleDirectInstall(a.name)}
+                            >
+                              {busy === a.name ? "Đang gắn..." : "Dùng bản trên máy"}
+                            </button>
+                          )}
+                        </>
+                      ) : isLocalSource ? (
                         <button
-                          className="primary"
+                          className={isInstalled ? "" : "primary"}
                           disabled={busy === a.name || bulkBusy || checkingUpdates}
-                          onClick={() => void handleUpdateApp(a.name)}
+                          onClick={() => void handleDirectInstall(a.name)}
                         >
-                          {busy === a.name ? "Đang cập nhật..." : "Cập nhật"}
+                          {busy === a.name
+                            ? "Đang gắn..."
+                            : isInstalled
+                              ? "Dùng bản trên máy"
+                              : "Gắn bản đã cài"}
                         </button>
                       ) : (
                         <button

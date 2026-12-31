@@ -383,6 +383,204 @@ fn url_matches_any_pattern(url_str: &str, patterns: &[String]) -> bool {
         .any(|p| !p.trim().is_empty() && lower.contains(&p.trim().to_ascii_lowercase()))
 }
 
+const MAX_AUTH_REASON_CHARS: usize = 160;
+
+fn collapse_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn sanitize_auth_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        let mut out = String::new();
+        if let Some(host) = parsed.host_str() {
+            out.push_str(host);
+        }
+        let path = parsed.path();
+        if !path.is_empty() && path != "/" {
+            out.push_str(path);
+        } else if out.is_empty() {
+            out.push('/');
+        }
+        return truncate_chars(&out, MAX_AUTH_REASON_CHARS);
+    }
+    let stripped = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let cleaned = collapse_control_chars(stripped);
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        truncate_chars(&cleaned, MAX_AUTH_REASON_CHARS)
+    }
+}
+
+fn find_next_http_scheme(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        let slice = &bytes[i..];
+        if (slice.len() >= 8 && slice[..8].eq_ignore_ascii_case(b"https://"))
+            || (slice.len() >= 7 && slice[..7].eq_ignore_ascii_case(b"http://"))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn sanitize_embedded_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = find_next_http_scheme(rest) {
+        out.push_str(&rest[..pos]);
+        let after_scheme = &rest[pos..];
+        let url_end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ')' | ']' | '}' | '>' | '"' | '\'' | ',' | ';')
+            })
+            .unwrap_or(after_scheme.len());
+        let candidate = &after_scheme[..url_end];
+        let trimmed_core = candidate.trim_end_matches('.');
+        let trailing_dots = &candidate[trimmed_core.len()..];
+        out.push_str(&sanitize_auth_url(trimmed_core));
+        out.push_str(trailing_dots);
+        rest = &after_scheme[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn should_skip_auto_recovery(
+    last_recovery: Option<std::time::Instant>,
+    now: std::time::Instant,
+    cooldown: Duration,
+) -> bool {
+    last_recovery.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown)
+}
+
+fn extract_embedded_auth_reason_tag(text: &str) -> Option<&str> {
+    let start = text.find("[auth_reason=")? + "[auth_reason=".len();
+    let rest = &text[start..];
+    let end = rest.find(']')?;
+    let tag = rest[..end].trim();
+    if !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+fn extract_stream_auth_reason_tag(err_msg: &str) -> &str {
+    if let Some(tag) = extract_embedded_auth_reason_tag(err_msg) {
+        return tag;
+    }
+    let upper = err_msg.to_ascii_uppercase();
+    if upper.contains("HTTP 401") {
+        "http_401"
+    } else if upper.contains("HTTP 403") {
+        "http_403"
+    } else if upper.contains("CODE 7") || upper.contains("PERMISSION_DENIED") {
+        "rpc_code_7"
+    } else if upper.contains("CODE 16") || upper.contains("UNAUTHENTICATED") {
+        "rpc_code_16"
+    } else if upper.contains("INPUT") && upper.contains("NOT FOUND") {
+        "input_not_found"
+    } else if upper.contains("CAPTCHA")
+        || upper.contains("TURNSTILE")
+        || upper.contains("CLOUDFLARE")
+    {
+        "captcha_or_challenge"
+    } else {
+        "bridge_auth_required"
+    }
+}
+
+fn format_sanitized_auth_reason(tag: &str, detail: Option<&str>) -> String {
+    let clean_tag = collapse_control_chars(tag);
+    let tag_part = if clean_tag.is_empty() {
+        "bridge_auth_required"
+    } else {
+        clean_tag.as_str()
+    };
+    let Some(raw) = detail.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format!("auth_reason={tag_part}");
+    };
+    let sanitized_detail = if raw.starts_with("http://") || raw.starts_with("https://") {
+        sanitize_auth_url(raw)
+    } else {
+        truncate_chars(
+            &sanitize_embedded_urls(&collapse_control_chars(raw)),
+            MAX_AUTH_REASON_CHARS,
+        )
+    };
+    if sanitized_detail.is_empty() {
+        format!("auth_reason={tag_part}")
+    } else {
+        format!("auth_reason={tag_part} ({sanitized_detail})")
+    }
+}
+
+fn format_not_connected_auth_message(
+    provider: WebProviderKind,
+    status: WebProviderStatus,
+    reason: Option<&str>,
+) -> String {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => format!(
+            "Tài khoản {} chưa kết nối hoặc cần xác minh lại (trạng thái: {}; {}).",
+            provider.display_label(),
+            status.as_str(),
+            r
+        ),
+        None => format!(
+            "Tài khoản {} chưa kết nối hoặc cần xác minh lại (trạng thái: {}).",
+            provider.display_label(),
+            status.as_str()
+        ),
+    }
+}
+
+fn ready_recovery_exhausted_error(provider: WebProviderKind, timeout_secs: u64) -> GatewayError {
+    GatewayError::TimeoutDetail {
+        provider: provider.as_str().to_string(),
+        timeout_secs,
+        phase: format!(
+            "waiting for WebView readiness ({})",
+            llm_gateway::web_provider::WEB_RECOVERY_ALREADY_ATTEMPTED_MARKER
+        ),
+    }
+}
+
 fn is_auth_gate_url(url_str: &str, login_patterns: &[String]) -> bool {
     let lower = url_str.to_ascii_lowercase();
     url_matches_any_pattern(url_str, login_patterns)
@@ -561,6 +759,8 @@ struct ProviderSync {
     notify: Notify,
     models_notify: Notify,
     last_unready_error: StdMutex<Option<String>>,
+    last_auth_reason: StdMutex<Option<String>>,
+    last_auto_recovery_at: StdMutex<Option<std::time::Instant>>,
     last_activity_epoch_secs: AtomicU64,
     tab_sem: Arc<Semaphore>,
 }
@@ -572,9 +772,38 @@ impl ProviderSync {
             notify: Notify::new(),
             models_notify: Notify::new(),
             last_unready_error: StdMutex::new(None),
+            last_auth_reason: StdMutex::new(None),
+            last_auto_recovery_at: StdMutex::new(None),
             last_activity_epoch_secs: AtomicU64::new(now_epoch_secs()),
             tab_sem: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    fn clear_auth_and_unready_state(&self) {
+        if let Ok(mut guard) = self.last_unready_error.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.last_auth_reason.lock() {
+            *guard = None;
+        }
+    }
+
+    fn record_auto_recovery(&self) {
+        if let Ok(mut guard) = self.last_auto_recovery_at.lock() {
+            *guard = Some(std::time::Instant::now());
+        }
+    }
+
+    fn clear_auto_recovery(&self) {
+        if let Ok(mut guard) = self.last_auto_recovery_at.lock() {
+            *guard = None;
+        }
+    }
+
+    fn is_in_auto_recovery_cooldown(&self) -> bool {
+        let cooldown = Duration::from_secs(llm_gateway::web_provider::WEB_AUTO_RECOVERY_COOLDOWN_SECS);
+        let last = self.last_auto_recovery_at.lock().ok().and_then(|g| *g);
+        should_skip_auto_recovery(last, std::time::Instant::now(), cooldown)
     }
 
     fn touch_activity(&self) {
@@ -791,10 +1020,17 @@ impl TauriWebSessionTransport {
     fn set_provider_ready(&self, provider: WebProviderKind, is_ready: bool) {
         let sync = self.provider_sync(provider);
         sync.ready.store(is_ready, Ordering::Release);
-        if is_ready && let Ok(mut guard) = sync.last_unready_error.lock() {
-            *guard = None;
+        if is_ready {
+            sync.clear_auth_and_unready_state();
         }
         sync.notify.notify_waiters();
+    }
+
+    fn set_provider_auth_reason(&self, provider: WebProviderKind, reason: String) {
+        let sync = self.provider_sync(provider);
+        if let Ok(mut guard) = sync.last_auth_reason.lock() {
+            *guard = Some(reason);
+        }
     }
 
     fn set_provider_unready_error(&self, provider: WebProviderKind, reason: String) {
@@ -1355,9 +1591,13 @@ impl TauriWebSessionTransport {
                     let looks_like_auth_gate = is_auth_gate_url(url_str, &login_patterns);
 
                     if is_hidden && looks_like_auth_gate {
+                        let sanitized_url = sanitize_auth_url(url_str);
+                        let auth_reason =
+                            format_sanitized_auth_reason("nav_auth_gate", Some(&sanitized_url));
                         tracing::warn!(
                             provider = provider.as_str(),
-                            url = url_str,
+                            url = %sanitized_url,
+                            auth_reason = %auth_reason,
                             "hidden web provider redirected to login/consent/CAPTCHA; surfacing window"
                         );
                         let (preserved_name, preserved_url) = if let Ok(mut guard) =
@@ -1383,9 +1623,12 @@ impl TauriWebSessionTransport {
                         };
                         let sync = &syncs_for_nav[provider_index(provider)];
                         sync.ready.store(false, Ordering::Release);
+                        if let Ok(mut reason_guard) = sync.last_auth_reason.lock() {
+                            *reason_guard = Some(auth_reason.clone());
+                        }
                         if let Ok(mut err_guard) = sync.last_unready_error.lock() {
                             *err_guard = Some(format!(
-                                "Phiên {} chuyển hướng tới trang xác minh/đăng nhập ({url_str}).",
+                                "Phiên {} chuyển hướng tới trang xác minh/đăng nhập ({sanitized_url}; {auth_reason}).",
                                 provider.display_label()
                             ));
                         }
@@ -1411,7 +1654,7 @@ impl TauriWebSessionTransport {
                                 provider: provider.as_str().to_string(),
                                 reason: "session_expired_or_captcha".to_string(),
                                 message: format!(
-                                    "Phiên {} cần xác minh lại (đăng nhập hoặc CAPTCHA).",
+                                    "Phiên {} cần xác minh lại (đăng nhập hoặc CAPTCHA; {auth_reason}).",
                                     provider.display_label()
                                 ),
                             },
@@ -1684,9 +1927,8 @@ impl TauriWebSessionTransport {
         self.fail_active_request_auth_required(provider).await;
         let sync = self.provider_sync(provider);
         sync.ready.store(false, Ordering::Release);
-        if let Ok(mut guard) = sync.last_unready_error.lock() {
-            *guard = None;
-        }
+        sync.clear_auth_and_unready_state();
+        sync.clear_auto_recovery();
         sync.notify.notify_waiters();
 
         // Destroy both main provider WebView and any OAuth popup
@@ -1797,9 +2039,7 @@ impl TauriWebSessionTransport {
 
         let sync = self.provider_sync(provider);
         sync.ready.store(false, Ordering::Release);
-        if let Ok(mut guard) = sync.last_unready_error.lock() {
-            *guard = None;
-        }
+        sync.clear_auth_and_unready_state();
         sync.notify.notify_waiters();
 
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1842,6 +2082,45 @@ impl TauriWebSessionTransport {
         heartbeat: Option<bool>,
         replace: Option<bool>,
     ) {
+        if let Some(err_msg) = error.as_deref().filter(|s| !s.trim().is_empty())
+            && matches!(classify_stream_error_event(err_msg), WebStreamEvent::AuthRequired)
+        {
+            let provider_opt = self
+                .active_requests_by_provider
+                .lock()
+                .ok()
+                .and_then(|active| {
+                    active
+                        .iter()
+                        .find_map(|(&p, rid)| (rid == &request_id).then_some(p))
+                });
+            let auth_reason = format_sanitized_auth_reason(
+                extract_stream_auth_reason_tag(err_msg),
+                Some(err_msg),
+            );
+            tracing::warn!(
+                provider = provider_opt.map(|p| p.as_str()).unwrap_or("unknown"),
+                request_id = %request_id,
+                auth_reason = %auth_reason,
+                "web provider stream returned auth-required error"
+            );
+            if let Some(provider) = provider_opt {
+                self.set_provider_auth_reason(provider, auth_reason);
+            }
+        } else if !delta.is_empty() && error.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            let provider_opt = self
+                .active_requests_by_provider
+                .lock()
+                .ok()
+                .and_then(|active| {
+                    active
+                        .iter()
+                        .find_map(|(&p, rid)| (rid == &request_id).then_some(p))
+                });
+            if let Some(provider) = provider_opt {
+                self.provider_sync(provider).clear_auto_recovery();
+            }
+        }
         process_stream_chunk(
             &self.streams,
             &self.active_requests_by_provider,
@@ -1909,12 +2188,21 @@ impl TauriWebSessionTransport {
                 }
             }
             "attention_needed" | "login_required" => {
-                let err_detail = detail.clone().unwrap_or_else(|| {
-                    format!(
-                        "Phiên {} cần xác minh lại để tiếp tục.",
-                        provider.display_label()
-                    )
-                });
+                let fallback_reason = if event.eq_ignore_ascii_case("attention_needed") {
+                    "captcha_or_cloudflare"
+                } else {
+                    "session_expired"
+                };
+                let reason = detail
+                    .as_deref()
+                    .and_then(extract_embedded_auth_reason_tag)
+                    .unwrap_or(fallback_reason);
+                let auth_reason = format_sanitized_auth_reason(reason, detail.as_deref());
+                let err_detail = format!(
+                    "Phiên {} cần xác minh lại để tiếp tục ({auth_reason}).",
+                    provider.display_label()
+                );
+                self.set_provider_auth_reason(provider, auth_reason.clone());
                 self.set_provider_unready_error(provider, err_detail.clone());
                 let current = self.read_account_info_async(provider).await;
                 let has_active_request = self
@@ -1922,6 +2210,14 @@ impl TauriWebSessionTransport {
                     .lock()
                     .ok()
                     .is_some_and(|active| active.contains_key(&provider));
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    event = %event,
+                    status = current.status.as_str(),
+                    has_active_request,
+                    auth_reason = %auth_reason,
+                    "web bridge reported attention/login required event"
+                );
                 if current.status == WebProviderStatus::Connected || has_active_request {
                     let _ = self
                         .persist_status_async(provider, WebProviderStatus::RequiresAttention, None)
@@ -1934,11 +2230,6 @@ impl TauriWebSessionTransport {
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
-                    let reason = if event.eq_ignore_ascii_case("attention_needed") {
-                        "captcha_or_cloudflare"
-                    } else {
-                        "session_expired"
-                    };
                     self.emit_attention_needed(provider, reason, &err_detail);
                     self.fail_active_request_auth_required(provider).await;
                 }
@@ -2027,12 +2318,25 @@ impl WebSessionTransport for TauriWebSessionTransport {
     ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
         let account = self.read_account_info_async(provider).await;
         if account.status != WebProviderStatus::Connected {
+            let reason = self
+                .provider_sync(provider)
+                .last_auth_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| {
+                    self.provider_sync(provider)
+                        .last_unready_error
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                });
             return Err(GatewayError::AuthenticationRequired {
                 provider: provider.as_str().to_string(),
-                message: format!(
-                    "Tài khoản {} chưa kết nối hoặc cần xác minh lại (trạng thái: {}).",
-                    provider.display_label(),
-                    account.status.as_str()
+                message: format_not_connected_auth_message(
+                    provider,
+                    account.status,
+                    reason.as_deref(),
                 ),
             });
         }
@@ -2100,6 +2404,7 @@ impl WebSessionTransport for TauriWebSessionTransport {
                 reason = %msg,
                 "initial wait_until_ready timed out while connected; attempting one-shot WebView recovery"
             );
+            self.provider_sync(provider).record_auto_recovery();
             match self.recover_provider_webview(provider, &msg).await {
                 Ok(true) => {
                     win = self
@@ -2114,11 +2419,22 @@ impl WebSessionTransport for TauriWebSessionTransport {
                             ),
                         })?;
                 }
-                Ok(false) | Err(_) => {
-                    return Err(GatewayError::Timeout {
-                        provider: provider.as_str().to_string(),
-                        timeout_secs: ready_timeout.as_secs(),
-                    });
+                Ok(false) => {
+                    return Err(ready_recovery_exhausted_error(
+                        provider,
+                        ready_timeout.as_secs(),
+                    ));
+                }
+                Err(recover_err) => {
+                    tracing::warn!(
+                        provider = provider.as_str(),
+                        error = %recover_err,
+                        "one-shot WebView recovery errored after wait_until_ready timeout"
+                    );
+                    return Err(ready_recovery_exhausted_error(
+                        provider,
+                        ready_timeout.as_secs(),
+                    ));
                 }
             }
         }
@@ -2205,7 +2521,16 @@ impl WebSessionTransport for TauriWebSessionTransport {
     }
 
     async fn recover_session(&self, provider: WebProviderKind, reason: &str) -> bool {
-        let sem = Arc::clone(&self.provider_sync(provider).tab_sem);
+        let sync = self.provider_sync(provider);
+        if sync.is_in_auto_recovery_cooldown() {
+            tracing::warn!(
+                provider = provider.as_str(),
+                reason,
+                "recover_session skipped: transport already attempted auto-recovery within cooldown without receiving a real token"
+            );
+            return false;
+        }
+        let sem = Arc::clone(&sync.tab_sem);
         let _permit = match tokio::time::timeout(Duration::from_secs(5), sem.acquire_owned()).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => {
@@ -2908,5 +3233,159 @@ mod tests {
             WEB_IDLE_TEARDOWN_SECS,
             WEB_IDLE_TEARDOWN_SECS
         ));
+    }
+
+    #[test]
+    fn auth_reason_sanitization_strips_secrets_and_preserves_non_secret_context() {
+        let sanitized = sanitize_auth_url(
+            "https://user:pass@accounts.google.com/v3/signin/identifier?token=SUPER_SECRET&continue=https://gemini.google.com/app#frag",
+        );
+        assert_eq!(sanitized, "accounts.google.com/v3/signin/identifier");
+        assert!(!sanitized.contains("SUPER_SECRET"));
+        assert!(!sanitized.contains("user:pass"));
+        assert!(!sanitized.contains("frag"));
+
+        assert_eq!(
+            sanitize_auth_url("https://gemini.google.com/?state=secret"),
+            "gemini.google.com"
+        );
+        assert_eq!(
+            sanitize_auth_url("not-a-url/path?token=xyz#hash"),
+            "not-a-url/path"
+        );
+
+        let nav_reason = format_sanitized_auth_reason(
+            "nav_auth_gate",
+            Some("https://accounts.google.com/ServiceLogin?sacu=1&authuser=secret"),
+        );
+        assert_eq!(
+            nav_reason,
+            "auth_reason=nav_auth_gate (accounts.google.com/ServiceLogin)"
+        );
+
+        let embedded = format_sanitized_auth_reason(
+            "captcha_or_cloudflare",
+            Some("Challenge at (https://challenges.cloudflare.com/turnstile/v0?sitekey=secret)\nline2"),
+        );
+        assert_eq!(
+            embedded,
+            "auth_reason=captcha_or_cloudflare (Challenge at (challenges.cloudflare.com/turnstile/v0) line2)"
+        );
+        assert!(!embedded.contains("sitekey=secret"));
+        assert!(!embedded.contains('\n'));
+
+        assert_eq!(extract_stream_auth_reason_tag("AUTH_REQUIRED: HTTP 401"), "http_401");
+        assert_eq!(extract_stream_auth_reason_tag("HTTP 403 forbidden"), "http_403");
+        assert_eq!(
+            extract_stream_auth_reason_tag("AUTH_REQUIRED: Gemini RPC error code 7 (PERMISSION_DENIED)"),
+            "rpc_code_7"
+        );
+        assert_eq!(
+            extract_stream_auth_reason_tag("AUTH_REQUIRED: Gemini RPC error code 16"),
+            "rpc_code_16"
+        );
+        assert_eq!(
+            extract_stream_auth_reason_tag("AUTH_REQUIRED: Chat input box not found"),
+            "input_not_found"
+        );
+        assert_eq!(
+            extract_stream_auth_reason_tag("AUTH_REQUIRED: Turnstile captcha visible"),
+            "captcha_or_challenge"
+        );
+        assert_eq!(
+            extract_stream_auth_reason_tag("AUTH_REQUIRED: unknown reason"),
+            "bridge_auth_required"
+        );
+        assert_eq!(
+            extract_stream_auth_reason_tag(
+                "AUTH_REQUIRED: Gemini RPC error code 16 (UNAUTHENTICATED) [auth_reason=rpc_unauthenticated]"
+            ),
+            "rpc_unauthenticated"
+        );
+        assert_eq!(
+            extract_embedded_auth_reason_tag(
+                "Login page detected [auth_reason=detect_url_login_or_consent]"
+            ),
+            Some("detect_url_login_or_consent")
+        );
+        assert_eq!(
+            extract_embedded_auth_reason_tag("bad [auth_reason=not valid; drop]"),
+            None
+        );
+
+        let key_eq_url = format_sanitized_auth_reason(
+            "claude_auth_error",
+            Some("upstream failed url=https://accounts.google.com/ServiceLogin?token=SECRET_XYZ, retrying"),
+        );
+        assert_eq!(
+            key_eq_url,
+            "auth_reason=claude_auth_error (upstream failed url=accounts.google.com/ServiceLogin, retrying)"
+        );
+        assert!(!key_eq_url.contains("SECRET_XYZ"));
+
+        let upper_scheme = sanitize_embedded_urls("redirect=HTTPS://accounts.google.com/signin?code=ABC.");
+        assert_eq!(upper_scheme, "redirect=accounts.google.com/signin.");
+        assert!(!upper_scheme.contains("ABC"));
+
+        let msg = format_not_connected_auth_message(
+            WebProviderKind::GeminiWeb,
+            WebProviderStatus::RequiresAttention,
+            Some(&nav_reason),
+        );
+        assert!(msg.contains("requires_attention"));
+        assert!(msg.contains("auth_reason=nav_auth_gate (accounts.google.com/ServiceLogin)"));
+    }
+
+    #[test]
+    fn ready_recovery_exhausted_error_marks_phase_to_prevent_double_recovery() {
+        let err = ready_recovery_exhausted_error(WebProviderKind::GeminiWeb, 20);
+        match err {
+            GatewayError::TimeoutDetail {
+                provider,
+                timeout_secs,
+                phase,
+            } => {
+                assert_eq!(provider, "gemini_web");
+                assert_eq!(timeout_secs, 20);
+                assert!(
+                    phase.contains(llm_gateway::web_provider::WEB_RECOVERY_ALREADY_ATTEMPTED_MARKER),
+                    "unexpected phase: {phase}"
+                );
+            }
+            other => panic!("expected TimeoutDetail, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transport_auto_recovery_cooldown_and_disconnect_clear_stale_auth_state() {
+        let now = std::time::Instant::now();
+        let cooldown = Duration::from_secs(90);
+        assert!(!should_skip_auto_recovery(None, now, cooldown));
+        assert!(should_skip_auto_recovery(
+            Some(now - Duration::from_secs(20)),
+            now,
+            cooldown
+        ));
+        assert!(!should_skip_auto_recovery(
+            Some(now - Duration::from_secs(90)),
+            now,
+            cooldown
+        ));
+
+        let sync = ProviderSync::new();
+        if let Ok(mut g) = sync.last_unready_error.lock() {
+            *g = Some("stale unready".to_string());
+        }
+        if let Ok(mut g) = sync.last_auth_reason.lock() {
+            *g = Some("auth_reason=nav_auth_gate (accounts.google.com/ServiceLogin)".to_string());
+        }
+        sync.record_auto_recovery();
+        assert!(sync.is_in_auto_recovery_cooldown());
+
+        sync.clear_auth_and_unready_state();
+        sync.clear_auto_recovery();
+        assert!(sync.last_unready_error.lock().unwrap().is_none());
+        assert!(sync.last_auth_reason.lock().unwrap().is_none());
+        assert!(!sync.is_in_auto_recovery_cooldown());
     }
 }

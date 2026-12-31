@@ -15,7 +15,10 @@ use agent_runtime::{
     resolve_data_dir, resolve_mock_craft_mcp, save_config,
 };
 use agent_storage::{Storage, normalize_absolute_path};
-use agent_types::{AppConfig, DataPaths, FlowDefinition, JobStatus, Role, StartSwarmInput};
+use agent_types::{
+    AppConfig, DataPaths, FlowDefinition, JobStatus, Role, StartSwarmInput, SwarmBoardFilter,
+    SwarmBoardLayer, SwarmMessage, SwarmMessageKind,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
@@ -459,7 +462,29 @@ enum SwarmCmd {
     /// List recorded Swarm runs
     List,
     /// Show detailed status, agents, messages, and skill proposals for a Swarm run
-    Show { swarm_id: String },
+    Show {
+        swarm_id: String,
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        round: Option<i64>,
+    },
+    /// Inspect multi-layer Swarm board summary (Session → Round → Wave → Worker) and filtered messages
+    Board {
+        swarm_id: String,
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        round: Option<i64>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -716,7 +741,34 @@ async fn main() -> Result<()> {
                 .await
             }
             SwarmCmd::List => cmd_swarm_list(&paths),
-            SwarmCmd::Show { swarm_id } => cmd_swarm_show(&paths, &swarm_id),
+            SwarmCmd::Show {
+                swarm_id,
+                layer,
+                kind,
+                round,
+            } => cmd_swarm_show(
+                &paths,
+                &swarm_id,
+                layer.as_deref(),
+                kind.as_deref(),
+                round,
+            ),
+            SwarmCmd::Board {
+                swarm_id,
+                layer,
+                kind,
+                round,
+                limit,
+                json,
+            } => cmd_swarm_board(
+                &paths,
+                &swarm_id,
+                layer.as_deref(),
+                kind.as_deref(),
+                round,
+                limit,
+                json,
+            ),
         },
         Commands::Chat {
             prompt,
@@ -2854,12 +2906,191 @@ fn cmd_swarm_list(paths: &DataPaths) -> Result<()> {
     Ok(())
 }
 
-fn cmd_swarm_show(paths: &DataPaths, swarm_id: &str) -> Result<()> {
+fn parse_swarm_message_kind(raw: Option<&str>) -> Result<Option<SwarmMessageKind>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    SwarmMessageKind::parse(&trimmed.to_ascii_lowercase())
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unknown swarm message kind '{trimmed}'. Expected one of: plan, skill_selected, \
+                 dispatch, progress, tool_call, result, review, evaluation, rework, \
+                 skill_proposal, handoff, compact, checkpoint, done, error."
+            )
+        })
+}
+
+fn swarm_msg_layer(msg: &SwarmMessage) -> String {
+    if let Some(explicit) = msg
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("layer"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_ascii_lowercase();
+    }
+    let from_lower = msg.from_agent.to_ascii_lowercase();
+    let to_lower = msg.to_agent.to_ascii_lowercase();
+    let meta = msg.metadata.as_ref();
+    if from_lower.contains("session")
+        || to_lower.contains("session")
+        || meta
+            .and_then(|m| m.get("sessionTurn"))
+            .and_then(serde_json::Value::as_i64)
+            .is_some()
+    {
+        return SwarmBoardLayer::Session.as_str().to_string();
+    }
+    if from_lower.contains("evaluator")
+        || matches!(
+            msg.kind,
+            SwarmMessageKind::Evaluation | SwarmMessageKind::Review | SwarmMessageKind::Rework
+        )
+    {
+        return SwarmBoardLayer::Evaluator.as_str().to_string();
+    }
+    if from_lower.contains("wave")
+        || to_lower.contains("wave")
+        || meta
+            .and_then(|m| m.get("waveIndex"))
+            .and_then(serde_json::Value::as_i64)
+            .is_some()
+    {
+        return SwarmBoardLayer::Wave.as_str().to_string();
+    }
+    if from_lower.contains("orchestrator")
+        || from_lower == "system"
+        || matches!(
+            msg.kind,
+            SwarmMessageKind::Plan
+                | SwarmMessageKind::SkillSelected
+                | SwarmMessageKind::Dispatch
+                | SwarmMessageKind::Done
+        )
+    {
+        return SwarmBoardLayer::Orchestrator.as_str().to_string();
+    }
+    if matches!(
+        msg.kind,
+        SwarmMessageKind::ToolCall | SwarmMessageKind::Progress | SwarmMessageKind::Result
+    ) {
+        return SwarmBoardLayer::Worker.as_str().to_string();
+    }
+    SwarmBoardLayer::Orchestrator.as_str().to_string()
+}
+
+fn format_swarm_msg_line(m: &SwarmMessage) -> String {
+    let layer = swarm_msg_layer(m);
+    let mut tags = vec![layer, m.kind.as_str().to_string()];
+    if let Some(meta) = m.metadata.as_ref() {
+        if let Some(t) = meta.get("sessionTurn").and_then(serde_json::Value::as_i64) {
+            tags.push(format!("t={t}"));
+        }
+        if let Some(r) = meta.get("round").and_then(serde_json::Value::as_i64) {
+            tags.push(format!("r={r}"));
+        }
+        if let Some(w) = meta.get("waveIndex").and_then(serde_json::Value::as_i64) {
+            tags.push(format!("w={w}"));
+        }
+    }
+    let first_line = m.content.lines().next().unwrap_or("");
+    format!(
+        "  #{} [{}] {} -> {}: {}",
+        m.id,
+        tags.join(" | "),
+        m.from_agent,
+        m.to_agent,
+        first_line
+    )
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwarmBoardSummary {
+    total_messages: usize,
+    layers: std::collections::BTreeMap<String, usize>,
+    rounds: Vec<i64>,
+    waves: Vec<i64>,
+    session_turns: Vec<i64>,
+    handoffs: usize,
+    compacts: usize,
+    checkpoints: usize,
+    reworks: usize,
+    errors: usize,
+}
+
+fn compute_swarm_board_summary(messages: &[SwarmMessage]) -> SwarmBoardSummary {
+    let mut summary = SwarmBoardSummary {
+        total_messages: messages.len(),
+        ..Default::default()
+    };
+    let mut rounds = std::collections::BTreeSet::new();
+    let mut waves = std::collections::BTreeSet::new();
+    let mut turns = std::collections::BTreeSet::new();
+
+    for m in messages {
+        let layer = swarm_msg_layer(m);
+        *summary.layers.entry(layer).or_insert(0) += 1;
+        if let Some(meta) = m.metadata.as_ref() {
+            if let Some(r) = meta.get("round").and_then(serde_json::Value::as_i64) {
+                rounds.insert(r);
+            }
+            if let Some(w) = meta.get("waveIndex").and_then(serde_json::Value::as_i64) {
+                waves.insert(w);
+            }
+            if let Some(t) = meta.get("sessionTurn").and_then(serde_json::Value::as_i64) {
+                turns.insert(t);
+            }
+        }
+        match m.kind {
+            SwarmMessageKind::Handoff => summary.handoffs += 1,
+            SwarmMessageKind::Compact => summary.compacts += 1,
+            SwarmMessageKind::Checkpoint => summary.checkpoints += 1,
+            SwarmMessageKind::Rework => summary.reworks += 1,
+            SwarmMessageKind::Error => summary.errors += 1,
+            _ => {}
+        }
+    }
+
+    summary.rounds = rounds.into_iter().collect();
+    summary.waves = waves.into_iter().collect();
+    summary.session_turns = turns.into_iter().collect();
+    summary
+}
+
+fn cmd_swarm_show(
+    paths: &DataPaths,
+    swarm_id: &str,
+    layer: Option<&str>,
+    kind: Option<&str>,
+    round: Option<i64>,
+) -> Result<()> {
+    let parsed_kind = parse_swarm_message_kind(kind)?;
+    let has_filter = layer.is_some_and(|s| !s.trim().is_empty())
+        || parsed_kind.is_some()
+        || round.is_some();
     let rt = AgentRuntime::open_with_options(
         Some(paths.root.clone()),
         RuntimeOpenOptions::cli_fast(),
     )?;
     let d = rt.get_swarm_detail(swarm_id)?;
+    let messages = if has_filter {
+        rt.storage().list_swarm_messages_filtered(
+            swarm_id,
+            &SwarmBoardFilter {
+                layer: layer.map(str::to_string),
+                kind: parsed_kind,
+                round,
+                limit: None,
+            },
+        )?
+    } else {
+        d.messages.clone()
+    };
+
     println!("Swarm ID:        {}", d.run.id);
     println!("Job ID:          {}", d.run.job_id);
     println!("Status:          {}", d.run.status.as_str());
@@ -2900,16 +3131,17 @@ fn cmd_swarm_show(paths: &DataPaths, swarm_id: &str) -> Result<()> {
         }
     }
 
-    println!("\nMessages ({}):", d.messages.len());
-    for m in &d.messages {
+    if has_filter {
         println!(
-            "  #{} [{}] {} -> {}: {}",
-            m.id,
-            m.kind.as_str(),
-            m.from_agent,
-            m.to_agent,
-            m.content.lines().next().unwrap_or("")
+            "\nMessages ({} matching / {} total):",
+            messages.len(),
+            d.messages.len()
         );
+    } else {
+        println!("\nMessages ({}):", messages.len());
+    }
+    for m in &messages {
+        println!("{}", format_swarm_msg_line(m));
     }
 
     if !d.proposals.is_empty() {
@@ -2917,6 +3149,98 @@ fn cmd_swarm_show(paths: &DataPaths, swarm_id: &str) -> Result<()> {
         for p in &d.proposals {
             println!("  - {} [{} | {}]: {}", p.id, p.skill_name, p.status, p.title);
         }
+    }
+    Ok(())
+}
+
+fn cmd_swarm_board(
+    paths: &DataPaths,
+    swarm_id: &str,
+    layer: Option<&str>,
+    kind: Option<&str>,
+    round: Option<i64>,
+    limit: Option<usize>,
+    json: bool,
+) -> Result<()> {
+    let parsed_kind = parse_swarm_message_kind(kind)?;
+    let filter = SwarmBoardFilter {
+        layer: layer.map(str::to_string),
+        kind: parsed_kind,
+        round,
+        limit,
+    };
+    let rt = AgentRuntime::open_with_options(
+        Some(paths.root.clone()),
+        RuntimeOpenOptions::cli_fast(),
+    )?;
+    let run = rt.storage().get_swarm_run(swarm_id)?;
+    let all_messages = rt.storage().list_swarm_messages(swarm_id)?;
+    let summary = compute_swarm_board_summary(&all_messages);
+    let filtered = rt
+        .storage()
+        .list_swarm_messages_filtered(swarm_id, &filter)?;
+
+    if json {
+        let payload = serde_json::json!({
+            "swarmId": run.id,
+            "jobId": run.job_id,
+            "status": run.status.as_str(),
+            "reworkRound": run.rework_round,
+            "maxReworkRounds": run.max_rework_rounds,
+            "evaluationScore": run.evaluation_score,
+            "summary": summary,
+            "filter": filter,
+            "messages": filtered,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    let session_count = summary.layers.get("session").copied().unwrap_or(0);
+    let orch_count = summary.layers.get("orchestrator").copied().unwrap_or(0);
+    let wave_count = summary.layers.get("wave").copied().unwrap_or(0);
+    let worker_count = summary.layers.get("worker").copied().unwrap_or(0);
+    let eval_count = summary.layers.get("evaluator").copied().unwrap_or(0);
+    let latest_round = summary
+        .rounds
+        .last()
+        .map(|r| r.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let latest_wave = summary
+        .waves
+        .last()
+        .map(|w| w.to_string())
+        .unwrap_or_else(|| "-".to_string());
+
+    println!("Swarm Board:     {}", run.id);
+    println!("Job ID:          {}", run.job_id);
+    println!("Status:          {}", run.status.as_str());
+    println!(
+        "Rework Rounds:   {}/{}",
+        run.rework_round, run.max_rework_rounds
+    );
+    if let Some(score) = run.evaluation_score {
+        println!("Eval Score:      {score}/100");
+    }
+    println!(
+        "Hierarchy:       Session ({session_count}) -> Round ({} | latest={latest_round}) -> Wave ({} | latest={latest_wave}) -> Worker ({worker_count})",
+        summary.rounds.len(),
+        summary.waves.len()
+    );
+    println!(
+        "Layers:          session={session_count} orchestrator={orch_count} wave={wave_count} worker={worker_count} evaluator={eval_count}"
+    );
+    println!(
+        "Signals:         handoff={} compact={} checkpoint={} rework={} error={}",
+        summary.handoffs, summary.compacts, summary.checkpoints, summary.reworks, summary.errors
+    );
+    println!(
+        "\nMessages ({} matching / {} total):",
+        filtered.len(),
+        all_messages.len()
+    );
+    for m in &filtered {
+        println!("{}", format_swarm_msg_line(m));
     }
     Ok(())
 }
@@ -3287,6 +3611,65 @@ mod tests {
         assert_eq!(
             fallback_parsed["subtools"]["rows"][0]["server_id"],
             "word"
+        );
+    }
+
+    #[test]
+    fn cli_parses_swarm_board_and_filtered_show() {
+        let board = Cli::try_parse_from([
+            "eaa", "swarm", "board", "sw-123", "--layer", "worker", "--kind", "handoff",
+            "--round", "2", "--limit", "10", "--json",
+        ])
+        .unwrap();
+        match board.command {
+            Commands::Swarm {
+                sub:
+                    SwarmCmd::Board {
+                        swarm_id,
+                        layer,
+                        kind,
+                        round,
+                        limit,
+                        json,
+                    },
+            } => {
+                assert_eq!(swarm_id, "sw-123");
+                assert_eq!(layer.as_deref(), Some("worker"));
+                assert_eq!(kind.as_deref(), Some("handoff"));
+                assert_eq!(round, Some(2));
+                assert_eq!(limit, Some(10));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let show = Cli::try_parse_from([
+            "eaa", "swarm", "show", "sw-123", "--layer", "wave", "--kind", "compact", "--round",
+            "1",
+        ])
+        .unwrap();
+        match show.command {
+            Commands::Swarm {
+                sub:
+                    SwarmCmd::Show {
+                        swarm_id,
+                        layer,
+                        kind,
+                        round,
+                    },
+            } => {
+                assert_eq!(swarm_id, "sw-123");
+                assert_eq!(layer.as_deref(), Some("wave"));
+                assert_eq!(kind.as_deref(), Some("compact"));
+                assert_eq!(round, Some(1));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(parse_swarm_message_kind(Some("invalid_kind")).is_err());
+        assert_eq!(
+            parse_swarm_message_kind(Some("CHECKPOINT")).unwrap(),
+            Some(SwarmMessageKind::Checkpoint)
         );
     }
 

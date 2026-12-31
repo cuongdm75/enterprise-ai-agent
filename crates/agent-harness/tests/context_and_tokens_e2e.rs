@@ -598,7 +598,7 @@ async fn swarm_worker_offload_compaction_and_exact_agent_tokens_e2e() {
             "expected scratch__read_chunk in worker tools on turn 1"
         );
 
-        // Context compaction recorded in both trace and SwarmMessageKind::Progress
+        // Context compaction recorded in both trace and SwarmMessageKind::Compact
         let trace_path = paths.traces_dir.join(format!("{}.jsonl", detail.run.job_id));
         let trace_text = fs::read_to_string(&trace_path).unwrap();
         assert!(
@@ -609,8 +609,8 @@ async fn swarm_worker_offload_compaction_and_exact_agent_tokens_e2e() {
             detail
                 .messages
                 .iter()
-                .any(|m| m.kind == SwarmMessageKind::Progress && m.content.contains("->")),
-            "expected SwarmMessageKind::Progress compaction message"
+                .any(|m| m.kind == SwarmMessageKind::Compact && m.content.contains("->")),
+            "expected SwarmMessageKind::Compact compaction message"
         );
 
         // Exact token conservation: sum(agent) == run == job (ZERO double counting)

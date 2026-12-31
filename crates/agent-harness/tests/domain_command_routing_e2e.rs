@@ -63,13 +63,21 @@ fn bundled_310_tools_and_9638_subtools_100pct_domain_and_subdomain_coverage() {
     let tier1 = bundled_craft_tools().expect("bundled_craft_tools");
     assert_eq!(tier1.len(), 310);
     let mut tier1_servers = HashSet::new();
+    let mut zalo_tools = 0usize;
     for (server_id, _info) in &tier1 {
         let dom = AppDomain::from_server_id(server_id);
-        if matches!(server_id.as_str(), "zalo" | "craft-anything") {
+        if server_id == "craft-anything" {
             assert!(
                 dom.is_none(),
                 "non-AppDomain Tier-1 server `{server_id}` unexpectedly mapped to {dom:?}"
             );
+        } else if server_id == "zalo" {
+            assert_eq!(
+                dom,
+                Some(AppDomain::Zalo),
+                "Tier-1 server `zalo` must map to Some(AppDomain::Zalo)"
+            );
+            zalo_tools += 1;
         } else {
             assert!(
                 dom.is_some(),
@@ -78,6 +86,7 @@ fn bundled_310_tools_and_9638_subtools_100pct_domain_and_subdomain_coverage() {
         }
         tier1_servers.insert(server_id.clone());
     }
+    assert_eq!(zalo_tools, 13, "expected all 13 bundled `zalo` Tier-1 tools");
     assert_eq!(tier1_servers.len(), 15);
 
     let subtools = bundled_craft_subtools().expect("bundled_craft_subtools");

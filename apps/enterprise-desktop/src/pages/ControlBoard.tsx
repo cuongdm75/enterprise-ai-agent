@@ -50,6 +50,40 @@ const ACTIVE_SWARM_STATUSES = new Set<SwarmStatus>([
   "improving_skills",
 ]);
 
+function countSwarmPlanWaves(run: SwarmRun): number {
+  const tasks = run.plan?.tasks ?? [];
+  if (tasks.length === 0) return 0;
+  const byKey = new Map(tasks.map((t) => [t.agentKey, t]));
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  const depth = (key: string): number => {
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+    if (visiting.has(key)) return 0;
+    visiting.add(key);
+    const task = byKey.get(key);
+    let maxDep = -1;
+    if (task) {
+      for (const dep of task.dependsOn ?? []) {
+        if (dep !== key && byKey.has(dep)) {
+          maxDep = Math.max(maxDep, depth(dep));
+        }
+      }
+    }
+    visiting.delete(key);
+    const d = maxDep + 1;
+    memo.set(key, d);
+    return d;
+  };
+
+  let maxWave = 0;
+  for (const t of tasks) {
+    maxWave = Math.max(maxWave, depth(t.agentKey) + 1);
+  }
+  return maxWave;
+}
+
 type ColumnKey = "queued" | "running" | "waiting_approval" | "assigned" | "done";
 
 const COLUMNS: { key: ColumnKey; title: string }[] = [
@@ -482,6 +516,66 @@ export default function ControlBoard({
     [swarmRuns],
   );
 
+  const swarmHierarchyStats = useMemo(() => {
+    const jobCounts = new Map<string, number>();
+    let activeSessions = 0;
+    let reworkingRuns = 0;
+    let activeRoundSum = 0;
+    let maxRound = 0;
+    let maxRoundLimit = 0;
+    let totalWaves = 0;
+    let maxWaves = 0;
+    let totalWorkers = 0;
+    let activeWorkers = 0;
+    let focusSwarmId: string | null = null;
+
+    for (const run of swarmRuns) {
+      jobCounts.set(run.jobId, (jobCounts.get(run.jobId) ?? 0) + 1);
+      const isActive = ACTIVE_SWARM_STATUSES.has(run.status);
+      if (isActive) {
+        activeSessions += 1;
+        activeRoundSum += run.reworkRound;
+        if (!focusSwarmId) focusSwarmId = run.id;
+      }
+      if (run.status === "reworking") reworkingRuns += 1;
+      maxRound = Math.max(maxRound, run.reworkRound);
+      maxRoundLimit = Math.max(maxRoundLimit, run.maxReworkRounds);
+
+      const waveCount = countSwarmPlanWaves(run);
+      totalWaves += waveCount;
+      maxWaves = Math.max(maxWaves, waveCount);
+
+      const workerCount = run.plan?.tasks.length ?? 0;
+      totalWorkers += workerCount;
+      if (isActive) activeWorkers += workerCount;
+    }
+
+    let multiSessionJobs = 0;
+    for (const count of jobCounts.values()) {
+      if (count >= 2) multiSessionJobs += 1;
+    }
+
+    if (!focusSwarmId && swarmRuns.length > 0) {
+      focusSwarmId = swarmRuns[0].id;
+    }
+
+    return {
+      totalSessions: swarmRuns.length,
+      activeSessions,
+      uniqueJobs: jobCounts.size,
+      multiSessionJobs,
+      reworkingRuns,
+      activeRoundSum,
+      maxRound,
+      maxRoundLimit,
+      totalWaves,
+      maxWaves,
+      totalWorkers,
+      activeWorkers,
+      focusSwarmId,
+    };
+  }, [swarmRuns]);
+
   const boardTokenStats = useMemo(() => {
     let activeJobs = 0;
     let totalIn = 0;
@@ -692,6 +786,115 @@ export default function ControlBoard({
               )}
             </div>
           </div>
+
+          {swarmRuns.length > 0 && (
+            <div
+              className="token-summary-bar"
+              role="region"
+              aria-label="Tổng quan tiến độ Swarm đa tầng"
+              style={{
+                background: "linear-gradient(90deg, #f8fafc 0%, #eef2ff 100%)",
+                borderColor: "#c7d2fe",
+                padding: "7px 12px",
+              }}
+            >
+              <div className="token-summary-group" style={{ gap: 8 }}>
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.03em",
+                    color: "#4338ca",
+                  }}
+                >
+                  Swarm
+                </span>
+                <div className="token-summary-metric">
+                  <span>Session:</span>
+                  <strong>
+                    {swarmHierarchyStats.totalSessions}
+                    {swarmHierarchyStats.activeSessions > 0
+                      ? ` (${swarmHierarchyStats.activeSessions} chạy)`
+                      : ""}
+                  </strong>
+                </div>
+                <span style={{ color: "#94a3b8", fontSize: 12 }} aria-hidden="true">
+                  →
+                </span>
+                <div className="token-summary-metric">
+                  <span>Round:</span>
+                  <strong>
+                    R{swarmHierarchyStats.maxRound}/{swarmHierarchyStats.maxRoundLimit}
+                  </strong>
+                </div>
+                <span style={{ color: "#94a3b8", fontSize: 12 }} aria-hidden="true">
+                  →
+                </span>
+                <div className="token-summary-metric">
+                  <span>Wave:</span>
+                  <strong>
+                    {swarmHierarchyStats.maxWaves > 0
+                      ? `${swarmHierarchyStats.totalWaves} (max ${swarmHierarchyStats.maxWaves})`
+                      : swarmHierarchyStats.totalWaves}
+                  </strong>
+                </div>
+                <span style={{ color: "#94a3b8", fontSize: 12 }} aria-hidden="true">
+                  →
+                </span>
+                <div className="token-summary-metric">
+                  <span>Worker:</span>
+                  <strong>
+                    {swarmHierarchyStats.totalWorkers}
+                    {swarmHierarchyStats.activeWorkers > 0
+                      ? ` (${swarmHierarchyStats.activeWorkers} chạy)`
+                      : ""}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="token-summary-group" style={{ gap: 8 }}>
+                {swarmHierarchyStats.multiSessionJobs > 0 && (
+                  <span
+                    className="badge"
+                    style={{
+                      background: "#eef2ff",
+                      color: "#4338ca",
+                      border: "1px solid #c7d2fe",
+                      fontSize: 11,
+                    }}
+                  >
+                    {swarmHierarchyStats.multiSessionJobs} chuỗi đa phiên
+                  </span>
+                )}
+                {swarmHierarchyStats.reworkingRuns > 0 && (
+                  <span
+                    className="badge"
+                    style={{
+                      background: "#fffbeb",
+                      color: "#b45309",
+                      border: "1px solid #fcd34d",
+                      fontSize: 11,
+                    }}
+                  >
+                    {swarmHierarchyStats.reworkingRuns} đang sửa lại
+                  </span>
+                )}
+                {swarmHierarchyStats.focusSwarmId && (
+                  <button
+                    type="button"
+                    style={{ padding: "3px 9px", fontSize: 11.5 }}
+                    onClick={() => {
+                      setFocusedSwarmId(swarmHierarchyStats.focusSwarmId);
+                      switchViewMode("swarm");
+                    }}
+                  >
+                    Xem sơ đồ Swarm →
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="kanban-grid-wrap">
             <div className="kanban-grid">

@@ -36,6 +36,13 @@ pub const DEFAULT_WEB_CHUNK_IDLE_TIMEOUT_SECS: u64 = 45;
 /// Per-provider cooldown window limiting automatic WebView session recoveries when no real
 /// token has been received. Cleared only once a stream delivers its first non-empty chunk.
 pub const WEB_AUTO_RECOVERY_COOLDOWN_SECS: u64 = 90;
+/// Phase marker placed on `GatewayError::TimeoutDetail` when the transport layer already
+/// performed its one-shot WebView recovery inside the current turn, preventing a redundant
+/// second `recover_session` call in `WebAccountProvider`.
+pub const WEB_RECOVERY_ALREADY_ATTEMPTED_MARKER: &str = "recovery already attempted";
+/// Queue-wait threshold (ms) above which timeout diagnostics append the per-tab queue wait
+/// duration so multi-worker swarm contention is immediately visible in error messages.
+const QUEUE_WAIT_REPORT_THRESHOLD_MS: u64 = 5_000;
 const MIN_PRE_FIRST_TOKEN_RECOVERY_BUDGET: Duration = Duration::from_secs(20);
 const RECOVERABLE_BRIDGE_ERROR_CODES: &[&str] = &[
     "STREAM_START_TIMEOUT",
@@ -48,11 +55,24 @@ const RECOVERABLE_BRIDGE_ERROR_CODES: &[&str] = &[
     "EMPTY_STREAM_RESPONSE",
 ];
 
+fn format_timeout_phase_with_queue_wait(base_phase: &str, lock_wait_ms: u64) -> String {
+    if lock_wait_ms > QUEUE_WAIT_REPORT_THRESHOLD_MS {
+        let wait_secs = lock_wait_ms as f64 / 1000.0;
+        format!("{base_phase}; queued {wait_secs:.1}s in per-tab queue")
+    } else {
+        base_phase.to_string()
+    }
+}
+
 fn is_recoverable_pre_first_token_error(err: &GatewayError) -> bool {
     match err {
         GatewayError::Timeout { .. } => true,
         GatewayError::TimeoutDetail { phase, .. } => {
-            !phase.to_ascii_lowercase().contains("queue")
+            let lower = phase.to_ascii_lowercase();
+            // Inspect only the primary phase before any `; queued ...` suffix so TTFT
+            // timeouts after a queue wait keep their existing recovery contract.
+            let base_phase = lower.split("; ").next().unwrap_or(&lower);
+            !base_phase.contains("queue") && !lower.contains(WEB_RECOVERY_ALREADY_ATTEMPTED_MARKER)
         }
         GatewayError::Api {
             status: 500..=599,
@@ -561,6 +581,13 @@ impl WebAccountProvider {
                 phase: "waiting in per-tab queue behind another active turn".to_string(),
             })?;
         let lock_wait_ms = request_started.elapsed().as_millis() as u64;
+        if lock_wait_ms > QUEUE_WAIT_REPORT_THRESHOLD_MS {
+            tracing::info!(
+                provider = %self.id,
+                lock_wait_ms,
+                "acquired per-tab WebView lock after non-trivial queue wait"
+            );
+        }
         // Start the per-turn execution deadline only after acquiring the per-tab lock.
         let turn_started = Instant::now();
         let overall_deadline = turn_started + timeout_dur;
@@ -587,7 +614,10 @@ impl WebAccountProvider {
                 .ok_or_else(|| GatewayError::TimeoutDetail {
                     provider: self.id.clone(),
                     timeout_secs: self.timeout_secs,
-                    phase: "turn deadline expired before sending prompt to WebView".to_string(),
+                    phase: format_timeout_phase_with_queue_wait(
+                        "turn deadline expired before sending prompt to WebView",
+                        lock_wait_ms,
+                    ),
                 })?;
 
             let send_started = Instant::now();
@@ -605,7 +635,10 @@ impl WebAccountProvider {
             .map_err(|_| GatewayError::TimeoutDetail {
                 provider: self.id.clone(),
                 timeout_secs: self.timeout_secs,
-                phase: "sending prompt to WebView bridge".to_string(),
+                phase: format_timeout_phase_with_queue_wait(
+                    "sending prompt to WebView bridge",
+                    lock_wait_ms,
+                ),
             });
             let send_ms = send_started.elapsed().as_millis() as u64;
             let mut rx = match send_res.and_then(|r| r) {
@@ -668,7 +701,10 @@ impl WebAccountProvider {
                         .ok_or_else(|| GatewayError::TimeoutDetail {
                             provider: self.id.clone(),
                             timeout_secs: self.timeout_secs,
-                            phase: "overall turn deadline expired".to_string(),
+                            phase: format_timeout_phase_with_queue_wait(
+                                "overall turn deadline expired",
+                                lock_wait_ms,
+                            ),
                         })?;
                     let per_step_cap = if saw_first_chunk {
                         idle_timeout_dur
@@ -686,6 +722,13 @@ impl WebAccountProvider {
                                 .max(1);
                             let overall_expired_mid_stream =
                                 saw_first_chunk && remaining <= per_step_cap;
+                            let base_phase = if overall_expired_mid_stream {
+                                "overall turn deadline expired mid-stream"
+                            } else if saw_first_chunk {
+                                "mid-stream chunk idle timeout"
+                            } else {
+                                "waiting for first token (TTFT) from WebView tab"
+                            };
                             GatewayError::TimeoutDetail {
                                 provider: self.id.clone(),
                                 timeout_secs: if !saw_first_chunk || overall_expired_mid_stream {
@@ -693,13 +736,10 @@ impl WebAccountProvider {
                                 } else {
                                     step_timeout.as_secs().max(1)
                                 },
-                                phase: if overall_expired_mid_stream {
-                                    "overall turn deadline expired mid-stream".to_string()
-                                } else if saw_first_chunk {
-                                    "mid-stream chunk idle timeout".to_string()
-                                } else {
-                                    "waiting for first token (TTFT) from WebView tab".to_string()
-                                },
+                                phase: format_timeout_phase_with_queue_wait(
+                                    base_phase,
+                                    lock_wait_ms,
+                                ),
                             }
                         })?;
 
@@ -797,11 +837,30 @@ impl WebAccountProvider {
                             });
                         }
                         WebStreamEvent::AuthRequired => {
+                            let status = self.transport.check_status(self.web_kind).await.status;
+                            let auth_reason = if status == crate::web_transport::WebProviderStatus::RequiresAttention {
+                                "auth_reason=session_requires_attention"
+                            } else {
+                                "auth_reason=bridge_auth_required"
+                            };
+                            tracing::warn!(
+                                provider = %self.id,
+                                model = %effective_model,
+                                request_id = %request_id,
+                                attempt,
+                                lock_wait_ms,
+                                send_ms,
+                                elapsed_ms = send_started.elapsed().as_millis() as u64,
+                                account_status = %status.as_str(),
+                                auth_reason,
+                                "web account stream received AuthRequired event"
+                            );
                             return Err(GatewayError::AuthenticationRequired {
                                 provider: self.id.clone(),
                                 message: format!(
-                                    "{} web session requires re-authentication or CAPTCHA verification",
-                                    self.web_kind.display_label()
+                                    "{} web session requires re-authentication or CAPTCHA verification (status={}; {auth_reason})",
+                                    self.web_kind.display_label(),
+                                    status.as_str()
                                 ),
                             });
                         }
@@ -1907,6 +1966,25 @@ mod tests {
                 phase: "waiting in per-tab queue behind another active turn".into(),
             }
         ));
+        assert!(!is_recoverable_pre_first_token_error(
+            &GatewayError::TimeoutDetail {
+                provider: "web".into(),
+                timeout_secs: 20,
+                phase: format!(
+                    "waiting for WebView readiness ({WEB_RECOVERY_ALREADY_ATTEMPTED_MARKER})"
+                ),
+            }
+        ));
+        assert!(is_recoverable_pre_first_token_error(
+            &GatewayError::TimeoutDetail {
+                provider: "web".into(),
+                timeout_secs: 120,
+                phase: format_timeout_phase_with_queue_wait(
+                    "waiting for first token (TTFT) from WebView tab",
+                    114_500,
+                ),
+            }
+        ));
         for code in RECOVERABLE_BRIDGE_ERROR_CODES {
             assert!(is_recoverable_pre_first_token_error(&GatewayError::Api {
                 provider: "web".into(),
@@ -2097,5 +2175,164 @@ mod tests {
         );
         assert!(calls[2].1.contains("saved_r2"));
         assert!(!calls[2].1.contains("[System]"));
+    }
+
+    #[tokio::test]
+    async fn transport_recovery_already_attempted_prevents_second_recover_session() {
+        struct AlreadyRecoveredTransport {
+            send_calls: AtomicUsize,
+            recover_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for AlreadyRecoveredTransport {
+            async fn send_prompt(
+                &self,
+                provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                self.send_calls.fetch_add(1, Ordering::SeqCst);
+                Err(GatewayError::TimeoutDetail {
+                    provider: provider.as_str().to_string(),
+                    timeout_secs: 20,
+                    phase: format!(
+                        "waiting for WebView readiness ({WEB_RECOVERY_ALREADY_ATTEMPTED_MARKER})"
+                    ),
+                })
+            }
+
+            async fn recover_session(&self, _provider: WebProviderKind, _reason: &str) -> bool {
+                self.recover_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: WebProviderStatus::Connected,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: Some(1_700_000_000),
+                }
+            }
+        }
+
+        let transport = Arc::new(AlreadyRecoveredTransport {
+            send_calls: AtomicUsize::new(0),
+            recover_calls: AtomicUsize::new(0),
+        });
+        let provider = WebAccountProvider::new(WebProviderKind::GeminiWeb, transport.clone())
+            .with_timeout_secs(120);
+
+        let err = provider
+            .chat_normalized(
+                ChatRequest {
+                    messages: vec![Message::user("hello")],
+                    tools: vec![],
+                },
+                &GatewayRequestOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::TimeoutDetail { .. }));
+        assert_eq!(transport.send_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            transport.recover_calls.load(Ordering::SeqCst),
+            0,
+            "must not trigger a second recover_session after transport already recovered"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_required_stream_event_preserves_status_and_auth_reason() {
+        struct StatusAwareAuthTransport {
+            status: WebProviderStatus,
+        }
+
+        #[async_trait]
+        impl WebSessionTransport for StatusAwareAuthTransport {
+            async fn send_prompt(
+                &self,
+                _provider: WebProviderKind,
+                _request_id: &str,
+                _prompt: &str,
+                _is_new_chat: bool,
+            ) -> GatewayResult<mpsc::Receiver<WebStreamEvent>> {
+                let (tx, rx) = mpsc::channel(4);
+                let _ = tx.send(WebStreamEvent::AuthRequired).await;
+                Ok(rx)
+            }
+
+            async fn check_status(&self, provider: WebProviderKind) -> WebAccountInfo {
+                WebAccountInfo {
+                    provider,
+                    status: self.status,
+                    display_name: Some("Gemini".into()),
+                    last_verified_at: None,
+                }
+            }
+        }
+
+        for (status, expected_reason) in [
+            (
+                WebProviderStatus::RequiresAttention,
+                "auth_reason=session_requires_attention",
+            ),
+            (
+                WebProviderStatus::Connected,
+                "auth_reason=bridge_auth_required",
+            ),
+        ] {
+            let provider = WebAccountProvider::new(
+                WebProviderKind::GeminiWeb,
+                Arc::new(StatusAwareAuthTransport { status }),
+            );
+            let err = provider
+                .chat_normalized(
+                    ChatRequest {
+                        messages: vec![Message::user("hi")],
+                        tools: vec![],
+                    },
+                    &GatewayRequestOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            match err {
+                GatewayError::AuthenticationRequired { message, .. } => {
+                    assert!(
+                        message.contains(&format!("status={}", status.as_str())),
+                        "missing status in message: {message}"
+                    );
+                    assert!(
+                        message.contains(expected_reason),
+                        "missing auth_reason in message: {message}"
+                    );
+                }
+                other => panic!("expected AuthenticationRequired, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn queue_wait_phase_formatting_reports_only_above_threshold() {
+        assert_eq!(
+            format_timeout_phase_with_queue_wait("waiting for first token (TTFT)", 0),
+            "waiting for first token (TTFT)"
+        );
+        assert_eq!(
+            format_timeout_phase_with_queue_wait(
+                "waiting for first token (TTFT)",
+                QUEUE_WAIT_REPORT_THRESHOLD_MS,
+            ),
+            "waiting for first token (TTFT)"
+        );
+        assert_eq!(
+            format_timeout_phase_with_queue_wait(
+                "waiting for first token (TTFT) from WebView tab",
+                114_500,
+            ),
+            "waiting for first token (TTFT) from WebView tab; queued 114.5s in per-tab queue"
+        );
     }
 }

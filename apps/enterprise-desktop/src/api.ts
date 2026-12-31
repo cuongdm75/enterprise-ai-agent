@@ -738,6 +738,48 @@ export type SwarmAgentStatus =
   | "failed"
   | "skipped";
 
+export type SwarmBoardLayer =
+  | "session"
+  | "orchestrator"
+  | "wave"
+  | "worker"
+  | "evaluator";
+
+export interface SwarmBoardMeta {
+  layer?: SwarmBoardLayer;
+  sessionTurn?: number;
+  round?: number;
+  waveIndex?: number;
+  parentSwarmId?: string;
+  subtaskKey?: string;
+  artifactCount?: number;
+  beforeTokens?: number;
+  afterTokens?: number;
+  stageReached?: number | string;
+  checkpointRef?: string;
+  savedTokens?: number;
+  nextAction?: string;
+  artifacts?: string[];
+  completedSubtasks?: string[];
+  verifiedArtifacts?: string[];
+  unresolvedFindings?: string[];
+}
+
+export interface SessionHandoffPacket {
+  jobId: string;
+  swarmId: string;
+  sessionTurn: number;
+  round: number;
+  waveIndex?: number | null;
+  goal: string;
+  completedSubtasks: string[];
+  pendingSubtasks: string[];
+  verifiedArtifacts: string[];
+  unresolvedFindings: string[];
+  evaluationScore?: number | null;
+  summary: string;
+}
+
 export type SwarmMessageKind =
   | "plan"
   | "skill_selected"
@@ -749,6 +791,9 @@ export type SwarmMessageKind =
   | "evaluation"
   | "rework"
   | "skill_proposal"
+  | "handoff"
+  | "compact"
+  | "checkpoint"
   | "done"
   | "error";
 
@@ -827,6 +872,13 @@ export interface SwarmDetailDto {
   agents: SwarmAgentNode[];
   messages: SwarmMessage[];
   proposals: SkillImprovementProposal[];
+}
+
+export interface SwarmBoardFilter {
+  layer?: string;
+  kind?: SwarmMessageKind;
+  round?: number;
+  limit?: number;
 }
 
 export interface StartSwarmInput {
@@ -1912,6 +1964,14 @@ export const api = {
   listSwarmRuns: () => invoke<SwarmRun[]>("list_swarm_runs"),
   getSwarmDetail: (swarmId: string) =>
     invoke<SwarmDetailDto>("get_swarm_detail", { swarmId }),
+  listSwarmBoardMessages: (swarmId: string, filter?: SwarmBoardFilter) =>
+    invoke<SwarmMessage[]>("list_swarm_board_messages", {
+      swarmId,
+      layer: filter?.layer,
+      kind: filter?.kind,
+      round: filter?.round,
+      limit: filter?.limit,
+    }),
   getSwarmByJob: (jobId: string) => invoke<SwarmRun | null>("get_swarm_by_job", { jobId }),
   cancelSwarm: (swarmId: string) => invoke<SwarmRun>("cancel_swarm", { swarmId }),
   listJobArtifacts: (jobId: string) => invoke<ArtifactDto[]>("list_job_artifacts", { jobId }),

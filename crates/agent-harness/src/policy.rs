@@ -316,11 +316,25 @@ impl PolicyEngine {
             };
         }
 
-        // Mail / Zalo outbound external verbs: ExternalSideEffect under Strict/Balanced,
+        // Zalo outbound/mutating external actions: always ExternalSideEffect across ALL
+        // HitlLevels (including SystemOnly) unless explicitly overridden via flow/global tiers.
+        // `zalo_privacy` is arg-aware: `action == "status"` -> ReadOnly; on/off/missing/unknown -> ExternalSideEffect.
+        if server == "zalo" {
+            if raw_tool == "zalo_privacy" {
+                return if is_zalo_privacy_readonly(args) {
+                    PermissionTier::ReadOnly
+                } else {
+                    PermissionTier::ExternalSideEffect
+                };
+            }
+            if is_zalo_external_verb(&raw_tool) {
+                return PermissionTier::ExternalSideEffect;
+            }
+        }
+
+        // Mail outbound external verbs: ExternalSideEffect under Strict/Balanced,
         // DraftWrite under SystemOnly (tainted guard still enforced in `evaluate`).
-        if (server == "mail" && is_mail_external_verb(&raw_tool))
-            || (server == "zalo" && is_zalo_external_verb(&raw_tool))
-        {
+        if server == "mail" && is_mail_external_verb(&raw_tool) {
             return match self.hitl_level {
                 HitlLevel::Strict | HitlLevel::Balanced => PermissionTier::ExternalSideEffect,
                 HitlLevel::SystemOnly => PermissionTier::DraftWrite,
@@ -620,7 +634,7 @@ impl PolicyEngine {
             .unwrap_or(("", tool_name.to_ascii_lowercase()));
 
         if (server == "mail" && is_mail_external_verb(&raw_tool))
-            || (server == "zalo" && is_zalo_external_verb(&raw_tool))
+            || (server == "zalo" && is_zalo_external_call(&raw_tool, args))
         {
             return true;
         }
@@ -811,6 +825,22 @@ impl PolicyEngine {
         if lower_server == "mail" && matches!(lower_tool.as_str(), "save_draft" | "save_mailbox") {
             return false;
         }
+        // Local read-only Zalo inspection tools remain allowed during tainted Zalo triage;
+        // outbound/mutating Zalo actions remain caught by `is_non_system_external_action`
+        // and `ExternalSideEffect`.
+        if lower_server == "zalo"
+            && (matches!(
+                lower_tool.as_str(),
+                "zalo_status"
+                    | "zalo_list_threads"
+                    | "zalo_list_unread"
+                    | "zalo_list_scheduled"
+                    | "zalo_get_messages"
+                    | "zalo_search_messages"
+            ) || (lower_tool == "zalo_privacy" && is_zalo_privacy_readonly(Some(args))))
+        {
+            return false;
+        }
         !is_builtin_policy_server(&lower_server) && !is_craft_app_server(&lower_server)
     }
 
@@ -962,6 +992,7 @@ const SENSITIVE_URL_KEYS: &[&str] = &[
 const SENSITIVE_CMD_KEYS: &[&str] = &["command", "cmd", "script", "shell", "code", "exec"];
 const SENSITIVE_DEST_KEYS: &[&str] = &[
     "to",
+    "to_id",
     "cc",
     "bcc",
     "recipient",
@@ -969,6 +1000,7 @@ const SENSITIVE_DEST_KEYS: &[&str] = &[
     "channel",
     "chat_id",
     "thread_id",
+    "thread_name",
     "phone",
     "email",
 ];
@@ -2591,12 +2623,40 @@ fn is_mail_external_verb(raw_tool: &str) -> bool {
         || raw_tool.starts_with("forward_")
 }
 
+fn is_zalo_privacy_readonly(args: Option<&Value>) -> bool {
+    args.and_then(|a| a.get("action"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("status"))
+}
+
 fn is_zalo_external_verb(raw_tool: &str) -> bool {
-    raw_tool.contains("send")
+    if raw_tool == "zalo_list_scheduled" {
+        return false;
+    }
+    matches!(
+        raw_tool,
+        "zalo_send_message"
+            | "zalo_send_file"
+            | "zalo_schedule_message"
+            | "zalo_cancel_scheduled"
+            | "zalo_mark_read"
+            | "zalo_privacy"
+            | "zalo_configure_autoreply"
+    ) || raw_tool.contains("send")
         || raw_tool.contains("schedule")
+        || raw_tool.contains("cancel")
+        || raw_tool.contains("mark_read")
         || raw_tool.contains("configure")
         || raw_tool.contains("reply")
         || raw_tool.contains("delete")
+        || raw_tool.contains("privacy")
+}
+
+fn is_zalo_external_call(raw_tool: &str, args: Option<&Value>) -> bool {
+    if raw_tool == "zalo_privacy" {
+        return !is_zalo_privacy_readonly(args);
+    }
+    is_zalo_external_verb(raw_tool)
 }
 
 fn is_non_readonly_trap(tool_name: &str, raw_tool: &str) -> bool {
@@ -2702,6 +2762,8 @@ fn is_true_readonly_tool(
             | "list_functions"
             | "zalo_status"
             | "zalo_list_threads"
+            | "zalo_list_unread"
+            | "zalo_list_scheduled"
             | "zalo_get_messages"
             | "zalo_search_messages"
     );
@@ -4274,10 +4336,22 @@ mod tests {
 
     #[test]
     fn zalo_tools_enforce_readonly_vs_external_side_effect() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
         let engine = PolicyEngine::new(BTreeMap::new(), BTreeMap::new());
         assert_eq!(engine.classify("zalo__zalo_status"), PermissionTier::ReadOnly);
         assert_eq!(
             engine.classify("zalo__zalo_list_threads"),
+            PermissionTier::ReadOnly
+        );
+        assert_eq!(
+            engine.classify("zalo__zalo_list_unread"),
+            PermissionTier::ReadOnly
+        );
+        assert_eq!(
+            engine.classify("zalo__zalo_list_scheduled"),
             PermissionTier::ReadOnly
         );
         assert_eq!(
@@ -4293,12 +4367,129 @@ mod tests {
             PermissionTier::ExternalSideEffect
         );
         assert_eq!(
+            engine.classify("zalo__zalo_send_file"),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
             engine.classify("zalo__zalo_schedule_message"),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
+            engine.classify("zalo__zalo_cancel_scheduled"),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
+            engine.classify("zalo__zalo_mark_read"),
             PermissionTier::ExternalSideEffect
         );
         assert_eq!(
             engine.classify("zalo__zalo_configure_autoreply"),
             PermissionTier::ExternalSideEffect
+        );
+
+        // Arg-aware zalo_privacy: status -> ReadOnly; on/off/missing/unknown -> ExternalSideEffect
+        assert_eq!(
+            engine.classify("zalo__zalo_privacy"),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
+            engine.classify_with_args(
+                "zalo__zalo_privacy",
+                &json!({ "action": "status", "thread_id": "123" })
+            ),
+            PermissionTier::ReadOnly
+        );
+        assert_eq!(
+            engine.classify_with_args(
+                "zalo__zalo_privacy",
+                &json!({ "action": "on", "thread_id": "123" })
+            ),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
+            engine.classify_with_args(
+                "zalo__zalo_privacy",
+                &json!({ "action": "off", "thread_id": "123" })
+            ),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
+            engine.classify_with_args("zalo__zalo_privacy", &json!({ "thread_id": "123" })),
+            PermissionTier::ExternalSideEffect
+        );
+        assert_eq!(
+            engine.classify_with_args(
+                "zalo__zalo_privacy",
+                &json!({ "action": "unknown", "thread_id": "123" })
+            ),
+            PermissionTier::ExternalSideEffect
+        );
+
+        // Under SystemOnly, zalo_privacy(status) stays allowed even when tainted,
+        // while outbound Zalo writes stay ExternalSideEffect (fail-closed) unless overridden.
+        let system_only = PolicyEngine::new(BTreeMap::new(), BTreeMap::new())
+            .with_hitl_level(HitlLevel::SystemOnly);
+        for (ro_tool, ro_args) in [
+            ("zalo__zalo_status", json!({})),
+            ("zalo__zalo_list_threads", json!({})),
+            ("zalo__zalo_list_unread", json!({})),
+            ("zalo__zalo_list_scheduled", json!({})),
+            ("zalo__zalo_get_messages", json!({ "thread_id": "123" })),
+            ("zalo__zalo_search_messages", json!({ "query": "giao việc" })),
+            ("zalo__zalo_privacy", json!({ "action": "status", "thread_id": "123" })),
+        ] {
+            assert!(
+                matches!(
+                    system_only
+                        .evaluate(ro_tool, &ro_args, &ws, None, true)
+                        .unwrap()
+                        .0,
+                    PolicyDecision::Allow
+                ),
+                "expected read-only {ro_tool} to stay Allow when tainted"
+            );
+        }
+        for (tool, args) in [
+            ("zalo__zalo_send_file", json!({ "to_id": "u1", "file_path": "a.pdf" })),
+            ("zalo__zalo_schedule_message", json!({ "to_id": "u1", "thread_name": "Team A", "text": "hi", "when": "+15m" })),
+            ("zalo__zalo_cancel_scheduled", json!({ "id": 7 })),
+            ("zalo__zalo_mark_read", json!({ "thread_id": "t1" })),
+            ("zalo__zalo_privacy", json!({ "action": "on", "thread_id": "t1" })),
+            ("zalo__zalo_configure_autoreply", json!({ "action": "add", "keyword": "hi", "reply_text": "yo" })),
+        ] {
+            assert!(
+                matches!(
+                    system_only
+                        .evaluate(tool, &args, &ws, None, false)
+                        .unwrap()
+                        .0,
+                    PolicyDecision::RequireApproval {
+                        kind: ApprovalKind::ExternalAction,
+                        ..
+                    }
+                ),
+                "expected {tool} to require approval under SystemOnly"
+            );
+        }
+
+        // Sensitive destination warnings surface to_id and thread_name.
+        let warnings = extract_sensitive_param_warnings(
+            "zalo__zalo_schedule_message",
+            &json!({
+                "to_id": "99887766",
+                "thread_name": "Nhóm Kỹ thuật",
+                "text": "Nhắc họp",
+                "when": "+1h"
+            }),
+            &ws,
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("to_id") && w.contains("99887766")),
+            "missing to_id warning in {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("thread_name") && w.contains("Nhóm Kỹ thuật")),
+            "missing thread_name warning in {warnings:?}"
         );
     }
 
@@ -4484,7 +4675,8 @@ mod tests {
             }
         ));
 
-        // 2. SystemOnly: untainted mail/zalo/biz/collab -> SnapshotThenAllow; tainted -> RequireApproval;
+        // 2. SystemOnly: untainted mail/biz/collab -> SnapshotThenAllow; tainted -> RequireApproval;
+        // outbound Zalo remains fail-closed ExternalSideEffect even when untainted;
         // explicit override still wins.
         let system_only =
             PolicyEngine::with_business_servers(BTreeMap::new(), BTreeMap::new(), biz.clone())
@@ -4512,7 +4704,11 @@ mod tests {
                 .evaluate("zalo__zalo_send_message", &json!({ "text": "hi" }), &ws, None, false)
                 .unwrap()
                 .0,
-            PolicyDecision::SnapshotThenAllow { .. }
+            PolicyDecision::RequireApproval {
+                tainted_guard: false,
+                kind: ApprovalKind::ExternalAction,
+                ..
+            }
         ));
         assert!(matches!(
             system_only
@@ -4574,9 +4770,11 @@ mod tests {
             }
         ));
 
-        // Explicit override_tier still triggers RequireApproval under SystemOnly when untainted
+        // Explicit override_tier still triggers RequireApproval under SystemOnly when untainted,
+        // and explicit user downgrade overrides outbound Zalo fail-closed default.
         let mut explicit = BTreeMap::new();
         explicit.insert("mail__send".to_string(), PermissionTier::ExternalSideEffect);
+        explicit.insert("zalo__zalo_send_message".to_string(), PermissionTier::DraftWrite);
         let system_only_override = PolicyEngine::with_business_servers(explicit, BTreeMap::new(), biz)
             .with_hitl_level(HitlLevel::SystemOnly);
         assert!(matches!(
@@ -4588,6 +4786,13 @@ mod tests {
                 kind: ApprovalKind::ExternalAction,
                 ..
             }
+        ));
+        assert!(matches!(
+            system_only_override
+                .evaluate("zalo__zalo_send_message", &json!({ "text": "hi" }), &ws, None, false)
+                .unwrap()
+                .0,
+            PolicyDecision::SnapshotThenAllow { .. }
         ));
 
         // 3. Strict: Craft delete/print/internal delete require approval with DestructiveTool

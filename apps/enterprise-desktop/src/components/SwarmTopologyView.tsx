@@ -10,6 +10,9 @@ import {
   StartSwarmInput,
   SwarmAgentNode,
   SwarmAgentStatus,
+  SwarmBoardFilter,
+  SwarmBoardLayer,
+  SwarmBoardMeta,
   SwarmDetailDto,
   SwarmMessage,
   SwarmRun,
@@ -36,6 +39,205 @@ export interface SwarmTopologyViewProps {
 }
 
 type InspectorTab = "messages" | "results" | "evaluation" | "skills" | "tokens";
+type LayerFilter = "all" | SwarmBoardLayer;
+type ProtocolFilter = "all" | "handoff" | "compact" | "checkpoint" | "rework" | "error";
+
+const BOARD_LAYER_OPTIONS: { key: LayerFilter; label: string }[] = [
+  { key: "all", label: "Tất cả tầng" },
+  { key: "session", label: "Session" },
+  { key: "orchestrator", label: "Orchestrator" },
+  { key: "wave", label: "Wave" },
+  { key: "worker", label: "Worker" },
+  { key: "evaluator", label: "Evaluator" },
+];
+
+const PROTOCOL_FILTER_OPTIONS: { key: ProtocolFilter; label: string }[] = [
+  { key: "all", label: "Tất cả" },
+  { key: "handoff", label: "Handoff" },
+  { key: "compact", label: "Compact" },
+  { key: "checkpoint", label: "Checkpoint" },
+  { key: "rework", label: "Rework" },
+  { key: "error", label: "Error" },
+];
+
+const VALID_BOARD_LAYERS = new Set<SwarmBoardLayer>([
+  "session",
+  "orchestrator",
+  "wave",
+  "worker",
+  "evaluator",
+]);
+
+function boardLayerLabel(layer: SwarmBoardLayer): string {
+  switch (layer) {
+    case "session":
+      return "Session";
+    case "orchestrator":
+      return "Orchestrator";
+    case "wave":
+      return "Wave";
+    case "worker":
+      return "Worker";
+    case "evaluator":
+      return "Evaluator";
+  }
+}
+
+function parseSwarmBoardMeta(raw: unknown): SwarmBoardMeta | null {
+  if (!raw) return null;
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  return obj as SwarmBoardMeta;
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function inferMessageLayer(
+  msg: SwarmMessage,
+  meta: SwarmBoardMeta | null,
+  agentRoleByKey: Map<string, SwarmAgentNode["role"]>,
+): SwarmBoardLayer {
+  if (meta?.layer && VALID_BOARD_LAYERS.has(meta.layer)) {
+    return meta.layer;
+  }
+  const fromLower = (msg.fromAgent || "").toLowerCase();
+  const toLower = (msg.toAgent || "").toLowerCase();
+
+  if (
+    fromLower.includes("session") ||
+    toLower.includes("session") ||
+    isFiniteNumber(meta?.sessionTurn)
+  ) {
+    return "session";
+  }
+  if (
+    fromLower.includes("evaluator") ||
+    agentRoleByKey.get(msg.fromAgent) === "evaluator" ||
+    msg.kind === "evaluation" ||
+    msg.kind === "review" ||
+    msg.kind === "rework"
+  ) {
+    return "evaluator";
+  }
+  if (
+    fromLower.includes("wave") ||
+    toLower.includes("wave") ||
+    isFiniteNumber(meta?.waveIndex)
+  ) {
+    return "wave";
+  }
+  if (
+    fromLower.includes("orchestrator") ||
+    fromLower === "system" ||
+    agentRoleByKey.get(msg.fromAgent) === "orchestrator" ||
+    msg.kind === "plan" ||
+    msg.kind === "skill_selected" ||
+    msg.kind === "dispatch" ||
+    msg.kind === "done"
+  ) {
+    return "orchestrator";
+  }
+  if (
+    agentRoleByKey.get(msg.fromAgent) === "subagent" ||
+    msg.kind === "tool_call" ||
+    msg.kind === "progress" ||
+    msg.kind === "result"
+  ) {
+    return "worker";
+  }
+  return "orchestrator";
+}
+
+function extractMessageRound(meta: SwarmBoardMeta | null): number | null {
+  if (!meta) return null;
+  if (isFiniteNumber(meta.round)) return meta.round;
+  const legacyRound = (meta as Record<string, unknown>).reworkRound;
+  if (isFiniteNumber(legacyRound)) return legacyRound;
+  return null;
+}
+
+function buildMetadataPills(
+  msg: SwarmMessage,
+  meta: SwarmBoardMeta | null,
+): Array<{ text: string; tone: "indigo" | "teal" | "emerald" | "amber" | "default" }> {
+  if (!meta) return [];
+  const pills: Array<{ text: string; tone: "indigo" | "teal" | "emerald" | "amber" | "default" }> =
+    [];
+
+  if (isFiniteNumber(meta.sessionTurn)) {
+    pills.push({ text: `Phiên ${meta.sessionTurn}`, tone: "indigo" });
+  }
+  const roundVal = extractMessageRound(meta);
+  if (roundVal !== null) {
+    pills.push({
+      text: `Round ${roundVal}`,
+      tone: msg.kind === "handoff" ? "indigo" : msg.kind === "checkpoint" ? "emerald" : "default",
+    });
+  }
+  if (isFiniteNumber(meta.waveIndex)) {
+    pills.push({
+      text: `Wave ${meta.waveIndex}`,
+      tone: msg.kind === "checkpoint" ? "emerald" : "default",
+    });
+  }
+  if (typeof meta.subtaskKey === "string" && meta.subtaskKey.trim()) {
+    pills.push({ text: `Task: ${meta.subtaskKey.trim()}`, tone: "default" });
+  }
+  if (isFiniteNumber(meta.beforeTokens) && isFiniteNumber(meta.afterTokens)) {
+    const stageSuffix =
+      meta.stageReached !== undefined && meta.stageReached !== null && `${meta.stageReached}` !== ""
+        ? ` (Stage ${meta.stageReached})`
+        : "";
+    pills.push({
+      text: `${formatTokens(meta.beforeTokens)} → ${formatTokens(meta.afterTokens)} tokens${stageSuffix}`,
+      tone: "teal",
+    });
+  } else if (
+    meta.stageReached !== undefined &&
+    meta.stageReached !== null &&
+    `${meta.stageReached}` !== ""
+  ) {
+    pills.push({ text: `Stage ${meta.stageReached}`, tone: "teal" });
+  }
+  if (isFiniteNumber(meta.savedTokens) && meta.savedTokens > 0) {
+    pills.push({ text: `Tiết kiệm ${formatTokens(meta.savedTokens)} tokens`, tone: "teal" });
+  }
+  const artifactTotal = isFiniteNumber(meta.artifactCount)
+    ? meta.artifactCount
+    : Array.isArray(meta.verifiedArtifacts) && meta.verifiedArtifacts.length > 0
+      ? meta.verifiedArtifacts.length
+      : Array.isArray(meta.artifacts) && meta.artifacts.length > 0
+        ? meta.artifacts.length
+        : null;
+  if (artifactTotal !== null && artifactTotal >= 0) {
+    pills.push({
+      text: `${artifactTotal} artifacts`,
+      tone: msg.kind === "checkpoint" ? "emerald" : "indigo",
+    });
+  }
+  if (typeof meta.checkpointRef === "string" && meta.checkpointRef.trim()) {
+    pills.push({ text: `Ref: ${meta.checkpointRef.trim()}`, tone: "emerald" });
+  }
+  if (Array.isArray(meta.completedSubtasks) && meta.completedSubtasks.length > 0) {
+    pills.push({ text: `${meta.completedSubtasks.length} đã xong`, tone: "emerald" });
+  }
+  if (Array.isArray(meta.unresolvedFindings) && meta.unresolvedFindings.length > 0) {
+    pills.push({ text: `${meta.unresolvedFindings.length} cần xử lý`, tone: "amber" });
+  }
+  if (typeof meta.nextAction === "string" && meta.nextAction.trim()) {
+    pills.push({ text: `Tiếp: ${meta.nextAction.trim()}`, tone: "indigo" });
+  }
+  return pills;
+}
 
 interface SvgEdge {
   id: string;
@@ -189,6 +391,12 @@ function messageKindBadge(kind: SwarmMessage["kind"]): {
       return { label: "REWORK", bg: "#ffedd5", color: "#c2410c" };
     case "skill_proposal":
       return { label: "PROPOSAL", bg: "#f5f3ff", color: "#7c3aed" };
+    case "handoff":
+      return { label: "HANDOFF", bg: "#eef2ff", color: "#4338ca" };
+    case "compact":
+      return { label: "COMPACT", bg: "#ccfbf1", color: "#0f766e" };
+    case "checkpoint":
+      return { label: "CHECKPOINT", bg: "#d1fae5", color: "#047857" };
     case "done":
       return { label: "DONE", bg: "#bbf7d0", color: "#14532d" };
     case "error":
@@ -293,6 +501,13 @@ export function SwarmTopologyView({
   const [skills, setSkills] = useState<SkillDocument[]>([]);
   const [selectedAgentKey, setSelectedAgentKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("messages");
+  const [layerFilter, setLayerFilter] = useState<LayerFilter>("all");
+  const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>("all");
+  const [roundFilter, setRoundFilter] = useState<"all" | number>("all");
+  const [serverFilteredMessages, setServerFilteredMessages] = useState<SwarmMessage[] | null>(
+    null,
+  );
+  const [serverFilterLoading, setServerFilterLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null);
@@ -323,6 +538,7 @@ export function SwarmTopologyView({
   const nodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const selectedSwarmIdRef = useRef<string | null>(selectedSwarmId);
   const detailReqIdRef = useRef(0);
+  const boardFilterReqIdRef = useRef(0);
   const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const swarmRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSwarmEventAtRef = useRef<number>(0);
@@ -413,6 +629,11 @@ export function SwarmTopologyView({
   useEffect(() => {
     setExpandedProposals({});
     setPreviewArtifactPath(null);
+    setLayerFilter("all");
+    setProtocolFilter("all");
+    setRoundFilter("all");
+    setServerFilteredMessages(null);
+    setServerFilterLoading(false);
     if (selectedSwarmId) {
       loadDetail(selectedSwarmId);
     } else {
@@ -916,6 +1137,225 @@ export function SwarmTopologyView({
   }, [detail, subagents]);
 
   const currentRun = detail?.run ?? runs.find((r) => r.id === selectedSwarmId) ?? null;
+
+  const sessionChainRuns = useMemo(() => {
+    if (!currentRun?.jobId) return [];
+    return runs
+      .filter((r) => r.jobId === currentRun.jobId)
+      .sort((a, b) => {
+        const ta = new Date(a.createdAt).getTime();
+        const tb = new Date(b.createdAt).getTime();
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+          return ta - tb;
+        }
+        return a.id.localeCompare(b.id);
+      });
+  }, [runs, currentRun?.jobId]);
+
+  const agentRoleByKey = useMemo(() => {
+    const map = new Map<string, SwarmAgentNode["role"]>();
+    for (const a of detail?.agents ?? []) {
+      map.set(a.agentKey, a.role);
+    }
+    return map;
+  }, [detail?.agents]);
+
+  const hasActiveBoardFilter =
+    layerFilter !== "all" || protocolFilter !== "all" || roundFilter !== "all";
+
+  useEffect(() => {
+    const reqId = ++boardFilterReqIdRef.current;
+    if (!selectedSwarmId || !hasActiveBoardFilter) {
+      setServerFilteredMessages((prev) => (prev === null ? prev : null));
+      setServerFilterLoading(false);
+      return;
+    }
+    const listFn = api.listSwarmBoardMessages;
+    if (typeof listFn !== "function") {
+      setServerFilteredMessages((prev) => (prev === null ? prev : null));
+      setServerFilterLoading(false);
+      return;
+    }
+
+    const filter: SwarmBoardFilter = {};
+    if (layerFilter !== "all") filter.layer = layerFilter;
+    if (protocolFilter !== "all") filter.kind = protocolFilter;
+    if (roundFilter !== "all") filter.round = roundFilter;
+
+    let cancelled = false;
+    setServerFilterLoading(true);
+    Promise.resolve()
+      .then(() => listFn(selectedSwarmId, filter))
+      .then((res) => {
+        if (cancelled || !mountedRef.current || reqId !== boardFilterReqIdRef.current) return;
+        if (Array.isArray(res)) {
+          setServerFilteredMessages(res);
+        } else {
+          setServerFilteredMessages((prev) => (prev === null ? prev : null));
+        }
+      })
+      .catch(() => {
+        if (cancelled || !mountedRef.current || reqId !== boardFilterReqIdRef.current) return;
+        setServerFilteredMessages((prev) => (prev === null ? prev : null));
+      })
+      .finally(() => {
+        if (!cancelled && mountedRef.current && reqId === boardFilterReqIdRef.current) {
+          setServerFilterLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedSwarmId,
+    hasActiveBoardFilter,
+    layerFilter,
+    protocolFilter,
+    roundFilter,
+    detail?.messages.length,
+    detail?.run.updatedAt,
+  ]);
+
+  const enrichedMessages = useMemo(() => {
+    return (detail?.messages ?? []).map((msg) => {
+      const meta = parseSwarmBoardMeta(msg.metadata);
+      const layer = inferMessageLayer(msg, meta, agentRoleByKey);
+      const round = extractMessageRound(meta);
+      const pills = buildMetadataPills(msg, meta);
+      return { msg, meta, layer, round, pills };
+    });
+  }, [detail?.messages, agentRoleByKey]);
+
+  const availableRounds = useMemo(() => {
+    const rounds = new Set<number>();
+    for (const item of enrichedMessages) {
+      if (item.round !== null) {
+        rounds.add(item.round);
+      }
+    }
+    return Array.from(rounds).sort((a, b) => a - b);
+  }, [enrichedMessages]);
+
+  const hierarchyStats = useMemo(() => {
+    let sessionMsgCount = 0;
+    let orchestratorMsgCount = 0;
+    let waveMsgCount = 0;
+    let workerMsgCount = 0;
+    let evaluatorMsgCount = 0;
+    let checkpointCount = 0;
+    let reworkCount = 0;
+    let compactCount = 0;
+    let handoffCount = 0;
+    let maxWaveIndex: number | null = null;
+    let maxRoundMsg: number | null = null;
+
+    for (const item of enrichedMessages) {
+      if (item.layer === "session") sessionMsgCount += 1;
+      else if (item.layer === "orchestrator") orchestratorMsgCount += 1;
+      else if (item.layer === "wave") waveMsgCount += 1;
+      else if (item.layer === "worker") workerMsgCount += 1;
+      else if (item.layer === "evaluator") evaluatorMsgCount += 1;
+
+      if (item.msg.kind === "checkpoint") checkpointCount += 1;
+      else if (item.msg.kind === "rework") reworkCount += 1;
+      else if (item.msg.kind === "compact") compactCount += 1;
+      else if (item.msg.kind === "handoff") handoffCount += 1;
+
+      if (isFiniteNumber(item.meta?.waveIndex)) {
+        maxWaveIndex =
+          maxWaveIndex === null ? item.meta.waveIndex : Math.max(maxWaveIndex, item.meta.waveIndex);
+      }
+      if (item.round !== null) {
+        maxRoundMsg = maxRoundMsg === null ? item.round : Math.max(maxRoundMsg, item.round);
+      }
+    }
+
+    const latestRound = Math.max(currentRun?.reworkRound ?? 0, maxRoundMsg ?? 0);
+    const latestWave = maxWaveIndex !== null ? maxWaveIndex : waves.length;
+    return {
+      sessionCount: Math.max(1, sessionChainRuns.length),
+      sessionMsgCount,
+      orchestratorMsgCount,
+      waveMsgCount,
+      workerMsgCount,
+      evaluatorMsgCount,
+      workerCount: subagents.length,
+      checkpointCount,
+      reworkCount,
+      compactCount,
+      handoffCount,
+      latestRound,
+      maxRoundMsg,
+      roundCount: availableRounds.length,
+      latestWave,
+      waveTotal: waves.length,
+    };
+  }, [
+    enrichedMessages,
+    currentRun?.reworkRound,
+    sessionChainRuns.length,
+    subagents.length,
+    waves.length,
+    availableRounds.length,
+  ]);
+
+  const filteredMessages = useMemo(() => {
+    if (!hasActiveBoardFilter) {
+      return enrichedMessages;
+    }
+    if (serverFilteredMessages !== null) {
+      return serverFilteredMessages.map((msg) => {
+        const meta = parseSwarmBoardMeta(msg.metadata);
+        const layer = inferMessageLayer(msg, meta, agentRoleByKey);
+        const round = extractMessageRound(meta);
+        const pills = buildMetadataPills(msg, meta);
+        return { msg, meta, layer, round, pills };
+      });
+    }
+    return enrichedMessages.filter((item) => {
+      if (layerFilter !== "all" && item.layer !== layerFilter) return false;
+      if (protocolFilter !== "all" && item.msg.kind !== protocolFilter) return false;
+      if (roundFilter !== "all" && item.round !== roundFilter) return false;
+      return true;
+    });
+  }, [
+    hasActiveBoardFilter,
+    serverFilteredMessages,
+    enrichedMessages,
+    agentRoleByKey,
+    layerFilter,
+    protocolFilter,
+    roundFilter,
+  ]);
+
+  const roundSelectOptions = useMemo(() => {
+    if (roundFilter === "all" || availableRounds.includes(roundFilter)) {
+      return availableRounds;
+    }
+    return [...availableRounds, roundFilter].sort((a, b) => a - b);
+  }, [availableRounds, roundFilter]);
+
+  const toggleHierarchyLayer = (layer: SwarmBoardLayer) => {
+    setActiveTab("messages");
+    setLayerFilter((prev) => (prev === layer ? "all" : layer));
+  };
+
+  const toggleHierarchyProtocol = (proto: Exclude<ProtocolFilter, "all">) => {
+    setActiveTab("messages");
+    setProtocolFilter((prev) => (prev === proto ? "all" : proto));
+  };
+
+  const toggleHierarchyLatestRound = () => {
+    setActiveTab("messages");
+    if (availableRounds.length > 0) {
+      const targetRound = availableRounds[availableRounds.length - 1];
+      setRoundFilter((prev) => (prev === targetRound ? "all" : targetRound));
+    } else {
+      setProtocolFilter((prev) => (prev === "rework" ? "all" : "rework"));
+    }
+  };
+
   const activePhaseIdx = currentRun ? phaseIndexForStatus(currentRun.status) : -1;
   const agentsTokenSum = useMemo(
     () => (detail?.agents ?? []).reduce((sum, a) => sum + a.tokenIn + a.tokenOut, 0),
@@ -1416,6 +1856,54 @@ export function SwarmTopologyView({
             <>
               {/* 3. TOP PHASE STEPPER & SUMMARY BAR */}
               <div className="card" style={{ padding: "8px 12px" }}>
+                {sessionChainRuns.length >= 2 && (
+                  <nav
+                    className="swarm-session-chain-bar"
+                    aria-label="Chuỗi phiên Swarm"
+                  >
+                    <span className="swarm-session-chain-label">
+                      Chuỗi phiên ({sessionChainRuns.length})
+                    </span>
+                    <div className="swarm-session-chain-list">
+                      {sessionChainRuns.map((sRun, idx) => {
+                        const sMeta = swarmStatusMeta(sRun.status);
+                        const isCurrentSession = sRun.id === currentRun.id;
+                        return (
+                          <button
+                            key={sRun.id}
+                            type="button"
+                            className={`swarm-session-pill ${isCurrentSession ? "active" : ""}`}
+                            aria-current={isCurrentSession ? "true" : undefined}
+                            onClick={() => setSelectedSwarmId(sRun.id)}
+                          >
+                            <span>Phiên {idx + 1}</span>
+                            <span
+                              className="swarm-session-pill-status"
+                              style={{
+                                background: sMeta.bg,
+                                color: sMeta.color,
+                                borderColor: sMeta.border,
+                              }}
+                            >
+                              {sMeta.label}
+                            </span>
+                            {sRun.evaluationScore !== null && (
+                              <span
+                                className="swarm-session-pill-score"
+                                style={{
+                                  color: scoreColor(sRun.evaluationScore),
+                                  borderColor: scoreColor(sRun.evaluationScore),
+                                }}
+                              >
+                                ★ {sRun.evaluationScore}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </nav>
+                )}
                 <div
                   style={{
                     display: "flex",
@@ -1588,6 +2076,113 @@ export function SwarmTopologyView({
                       {currentRun.status === "failed" ? "✕ Thất bại" : "■ Đã hủy"}
                     </span>
                   )}
+                </div>
+
+                {/* Multi-Layer Progress Hierarchy: Session → Round → Wave → Worker */}
+                <div
+                  className="swarm-hierarchy-bar"
+                  role="region"
+                  aria-label="Tiến độ đa tầng Swarm"
+                >
+                  <div className="swarm-hierarchy-chain">
+                    <button
+                      type="button"
+                      className={`swarm-tier-pill tier-session ${layerFilter === "session" ? "active" : ""}`}
+                      aria-pressed={layerFilter === "session"}
+                      title="Lọc bảng tin theo tầng Session"
+                      onClick={() => toggleHierarchyLayer("session")}
+                    >
+                      <span className="swarm-tier-pill-name">Session</span>
+                      <span className="swarm-tier-pill-stat">
+                        {hierarchyStats.sessionCount} phiên • {hierarchyStats.sessionMsgCount} tin
+                      </span>
+                    </button>
+                    <span className="swarm-hierarchy-arrow" aria-hidden="true">→</span>
+                    <button
+                      type="button"
+                      className={`swarm-tier-pill tier-round ${
+                        (availableRounds.length > 0
+                          ? roundFilter === availableRounds[availableRounds.length - 1]
+                          : protocolFilter === "rework")
+                          ? "active"
+                          : ""
+                      }`}
+                      aria-pressed={
+                        availableRounds.length > 0
+                          ? roundFilter === availableRounds[availableRounds.length - 1]
+                          : protocolFilter === "rework"
+                      }
+                      title="Lọc bảng tin theo vòng mới nhất"
+                      onClick={toggleHierarchyLatestRound}
+                    >
+                      <span className="swarm-tier-pill-name">Round</span>
+                      <span className="swarm-tier-pill-stat">
+                        R{hierarchyStats.latestRound}/{currentRun.maxReworkRounds}
+                        {hierarchyStats.roundCount > 0 ? ` (${hierarchyStats.roundCount} vòng)` : ""}
+                      </span>
+                    </button>
+                    <span className="swarm-hierarchy-arrow" aria-hidden="true">→</span>
+                    <button
+                      type="button"
+                      className={`swarm-tier-pill tier-wave ${layerFilter === "wave" ? "active" : ""}`}
+                      aria-pressed={layerFilter === "wave"}
+                      title="Lọc bảng tin theo tầng Wave"
+                      onClick={() => toggleHierarchyLayer("wave")}
+                    >
+                      <span className="swarm-tier-pill-name">Wave</span>
+                      <span className="swarm-tier-pill-stat">
+                        W{hierarchyStats.latestWave} • {hierarchyStats.waveMsgCount} tin
+                      </span>
+                    </button>
+                    <span className="swarm-hierarchy-arrow" aria-hidden="true">→</span>
+                    <button
+                      type="button"
+                      className={`swarm-tier-pill tier-worker ${layerFilter === "worker" ? "active" : ""}`}
+                      aria-pressed={layerFilter === "worker"}
+                      title="Lọc bảng tin theo tầng Worker"
+                      onClick={() => toggleHierarchyLayer("worker")}
+                    >
+                      <span className="swarm-tier-pill-name">Worker</span>
+                      <span className="swarm-tier-pill-stat">
+                        {hierarchyStats.workerCount} worker • {hierarchyStats.workerMsgCount} tin
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="swarm-hierarchy-events">
+                    <button
+                      type="button"
+                      className={`swarm-event-chip chip-checkpoint ${protocolFilter === "checkpoint" ? "active" : ""}`}
+                      aria-pressed={protocolFilter === "checkpoint"}
+                      onClick={() => toggleHierarchyProtocol("checkpoint")}
+                    >
+                      Checkpoint: {hierarchyStats.checkpointCount}
+                    </button>
+                    <button
+                      type="button"
+                      className={`swarm-event-chip chip-rework ${protocolFilter === "rework" ? "active" : ""}`}
+                      aria-pressed={protocolFilter === "rework"}
+                      onClick={() => toggleHierarchyProtocol("rework")}
+                    >
+                      Rework: {hierarchyStats.reworkCount}
+                    </button>
+                    <button
+                      type="button"
+                      className={`swarm-event-chip chip-compact ${protocolFilter === "compact" ? "active" : ""}`}
+                      aria-pressed={protocolFilter === "compact"}
+                      onClick={() => toggleHierarchyProtocol("compact")}
+                    >
+                      Compact: {hierarchyStats.compactCount}
+                    </button>
+                    <button
+                      type="button"
+                      className={`swarm-event-chip chip-handoff ${protocolFilter === "handoff" ? "active" : ""}`}
+                      aria-pressed={protocolFilter === "handoff"}
+                      onClick={() => toggleHierarchyProtocol("handoff")}
+                    >
+                      Handoff: {hierarchyStats.handoffCount}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1829,22 +2424,89 @@ export function SwarmTopologyView({
                   {/* Tab 1: Bảng tin Swarm */}
                   {activeTab === "messages" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      {(detail?.messages ?? []).length === 0 ? (
+                      <div className="swarm-board-filters" role="region" aria-label="Bộ lọc bảng tin Swarm">
+                        <div className="swarm-board-filter-row">
+                          <span className="swarm-board-filter-label">Tầng</span>
+                          {BOARD_LAYER_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              className={`swarm-filter-pill ${layerFilter === opt.key ? "active" : ""}`}
+                              aria-pressed={layerFilter === opt.key}
+                              onClick={() => setLayerFilter(opt.key)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="swarm-board-filter-row">
+                          <span className="swarm-board-filter-label">Giao thức</span>
+                          {PROTOCOL_FILTER_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              className={`swarm-filter-pill proto-${opt.key} ${protocolFilter === opt.key ? "active" : ""}`}
+                              aria-pressed={protocolFilter === opt.key}
+                              onClick={() => setProtocolFilter(opt.key)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                          <select
+                            className="swarm-round-select"
+                            aria-label="Lọc theo vòng"
+                            value={roundFilter === "all" ? "all" : String(roundFilter)}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setRoundFilter(val === "all" ? "all" : Number(val));
+                            }}
+                          >
+                            <option value="all">Tất cả vòng</option>
+                            {roundSelectOptions.map((r) => (
+                              <option key={r} value={String(r)}>
+                                Vòng {r}
+                              </option>
+                            ))}
+                          </select>
+                          <span className="swarm-board-filter-meta">
+                            {serverFilterLoading && (
+                              <span className="swarm-board-loading">Đang lọc...</span>
+                            )}
+                            <span>
+                              {filteredMessages.length}/{enrichedMessages.length}
+                            </span>
+                            {hasActiveBoardFilter && (
+                              <button
+                                type="button"
+                                className="swarm-filter-reset-btn"
+                                onClick={() => {
+                                  setLayerFilter("all");
+                                  setProtocolFilter("all");
+                                  setRoundFilter("all");
+                                }}
+                              >
+                                Xóa lọc
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
+                      {enrichedMessages.length === 0 ? (
                         <div style={{ color: "var(--muted)", fontSize: 13 }}>
                           Chưa có thông điệp nào trên bảng tin Swarm.
                         </div>
+                      ) : filteredMessages.length === 0 ? (
+                        <div style={{ color: "var(--muted)", fontSize: 13 }}>
+                          Không có thông điệp nào khớp bộ lọc hiện tại.
+                        </div>
                       ) : (
-                        detail!.messages.map((msg) => {
+                        filteredMessages.map(({ msg, layer, pills }) => {
                           const kb = messageKindBadge(msg.kind);
                           return (
                             <div
                               key={msg.id}
-                              style={{
-                                border: "1px solid var(--border)",
-                                borderRadius: 8,
-                                padding: "8px 10px",
-                                background: "var(--surface-alt)",
-                              }}
+                              className={`swarm-msg-card kind-${msg.kind}`}
                             >
                               <div
                                 style={{
@@ -1856,7 +2518,7 @@ export function SwarmTopologyView({
                                   flexWrap: "wrap",
                                 }}
                               >
-                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                   <span
                                     className="badge"
                                     style={{
@@ -1866,6 +2528,9 @@ export function SwarmTopologyView({
                                     }}
                                   >
                                     {kb.label}
+                                  </span>
+                                  <span className="swarm-meta-pill layer">
+                                    {boardLayerLabel(layer)}
                                   </span>
                                   <code style={{ fontSize: 12, fontWeight: 700 }}>
                                     @{msg.fromAgent}
@@ -1879,6 +2544,18 @@ export function SwarmTopologyView({
                                   {formatTimeShort(msg.createdAt)}
                                 </span>
                               </div>
+                              {pills.length > 0 && (
+                                <div className="swarm-msg-meta-pills">
+                                  {pills.map((pill, idx) => (
+                                    <span
+                                      key={`${msg.id}-pill-${idx}`}
+                                      className={`swarm-meta-pill ${pill.tone === "default" ? "" : pill.tone}`}
+                                    >
+                                      {pill.text}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                               <div
                                 style={{
                                   fontSize: 13,

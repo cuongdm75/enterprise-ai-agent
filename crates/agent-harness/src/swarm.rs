@@ -12,9 +12,10 @@ use agent_mcp::McpSupervisor;
 use agent_storage::{NewChatLogEntry, Storage, normalize_absolute_path};
 use agent_types::{
     AgentRule, AppConfig, DataPaths, HarnessConfig, Job, JobStatus, Message, MessageRole,
-    PermissionTier, SkillDocument, SkillFrontmatter, SkillImprovementProposal, SwarmAgentNode,
-    SwarmAgentRole, SwarmAgentStatus, SwarmDetailDto, SwarmMessageKind, SwarmPlan, SwarmPlanTask,
-    SwarmRun, SwarmStatus, ToolSpec,
+    PermissionTier, SessionHandoffPacket, SkillDocument, SkillFrontmatter,
+    SkillImprovementProposal, SwarmAgentNode, SwarmAgentRole, SwarmAgentStatus, SwarmBoardLayer,
+    SwarmBoardMeta, SwarmDetailDto, SwarmMessageKind, SwarmPlan, SwarmPlanTask, SwarmRun,
+    SwarmStatus, ToolSpec,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ use tracing::warn;
 
 use crate::context::{self, ContextManager};
 use crate::evaluator;
+use crate::handoff;
 pub use crate::evaluator::{
     EvaluationOutcome, EvaluationStatus, RequirementCheck, ReworkDirective, ScoreBand,
 };
@@ -113,6 +115,9 @@ struct WorkerExecContext {
     kb_block: String,
     all_skills: Vec<SkillDocument>,
     expected_outputs_by_key: HashMap<String, Vec<String>>,
+    session_turn: i64,
+    round: i64,
+    wave_index_by_key: HashMap<String, usize>,
     server_locks: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     tool_registry: Option<Arc<RwLock<mcp_router::ToolRegistry>>>,
     subtool_index: Option<Arc<RwLock<mcp_router::SubtoolIndex>>>,
@@ -496,11 +501,19 @@ impl SwarmOrchestrator {
             "orchestrator",
             SwarmMessageKind::Dispatch,
             &run.user_prompt,
-            Some(&json!({
-                "followup": true,
-                "conversationId": job.id,
-                "turnNo": next_turn,
-            })),
+            Some(&merge_board_meta(
+                json!({
+                    "followup": true,
+                    "conversationId": job.id,
+                    "turnNo": next_turn,
+                }),
+                &SwarmBoardMeta {
+                    layer: Some(SwarmBoardLayer::Session),
+                    session_turn: Some(next_turn),
+                    round: Some(0),
+                    ..Default::default()
+                },
+            )),
         );
 
         let system_model = self.default_llm().model_name().to_string();
@@ -686,7 +699,18 @@ impl SwarmOrchestrator {
         let rag_ctx = self
             .hybrid_search
             .search_with_budget(&run.user_prompt, &search_opts, 2_500)?;
+        let session_turn = compute_session_turn(&self.storage, &job.id, swarm_id);
         let mut kb_block = String::new();
+        if let Some(session_handoff) = build_cross_session_handoff_context(
+            &self.storage,
+            &self.paths.scratch_dir,
+            &job,
+            swarm_id,
+            &run.user_prompt,
+        ) {
+            kb_block.push_str(&session_handoff);
+            kb_block.push_str("\n\n");
+        }
         if let Some(history_ctx) = format_prior_conversation_context(&job, &run.user_prompt) {
             kb_block.push_str(&history_ctx);
             kb_block.push_str("\n\n");
@@ -803,6 +827,15 @@ impl SwarmOrchestrator {
             .collect();
 
         // Persist Plan & SkillSelected messages
+        let plan_meta = merge_board_meta(
+            serde_json::to_value(&plan)?,
+            &SwarmBoardMeta {
+                layer: Some(SwarmBoardLayer::Orchestrator),
+                session_turn: Some(session_turn),
+                round: Some(run.rework_round),
+                ..Default::default()
+            },
+        );
         self.storage.append_swarm_message(
             swarm_id,
             "orchestrator",
@@ -814,7 +847,7 @@ impl SwarmOrchestrator {
                 plan.analysis,
                 plan.tasks.len()
             ),
-            Some(&serde_json::to_value(&plan)?),
+            Some(&plan_meta),
         )?;
 
         if !selected_skill_ids.is_empty() {
@@ -908,6 +941,14 @@ impl SwarmOrchestrator {
             .iter()
             .map(|t| (t.agent_key.clone(), t.expected_outputs.clone()))
             .collect();
+        let workers_for_waves: Vec<SwarmAgentNode> = self
+            .storage
+            .list_swarm_agents(swarm_id)?
+            .into_iter()
+            .filter(|a| a.role == SwarmAgentRole::Subagent)
+            .collect();
+        let initial_waves = build_execution_waves(&workers_for_waves);
+        let initial_wave_index_by_key = wave_index_map_from_waves(&initial_waves);
         let mut worker_ctx = WorkerExecContext {
             storage: self.storage.clone(),
             mcp: Arc::clone(&self.mcp),
@@ -926,6 +967,9 @@ impl SwarmOrchestrator {
             kb_block: kb_block.clone(),
             all_skills: all_skills.clone(),
             expected_outputs_by_key,
+            session_turn,
+            round: run.rework_round,
+            wave_index_by_key: initial_wave_index_by_key,
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             tool_registry: self.tool_registry.clone(),
             subtool_index: self.subtool_index.clone(),
@@ -1128,6 +1172,21 @@ impl SwarmOrchestrator {
             return Err(err);
         }
 
+        // Persist per-wave Checkpoint & inter-wave Handoff messages for initial DAG execution.
+        let post_initial_agents = self.storage.list_swarm_agents(swarm_id)?;
+        for (wave_idx, wave_keys) in initial_waves.iter().enumerate() {
+            let _ = emit_wave_checkpoint_and_handoff(
+                &self.storage,
+                swarm_id,
+                session_turn,
+                run.rework_round,
+                wave_idx,
+                wave_keys,
+                &post_initial_agents,
+                Path::new(&job.workspace),
+            );
+        }
+
         // ---------------------------------------------------------------------
         // Step 4: Orchestrator Review + Dedicated Evaluator Subagent + Rework Loop
         // ---------------------------------------------------------------------
@@ -1246,13 +1305,22 @@ impl SwarmOrchestrator {
                 )
             };
 
+            let eval_meta = merge_board_meta(
+                serde_json::to_value(&outcome)?,
+                &SwarmBoardMeta {
+                    layer: Some(SwarmBoardLayer::Evaluator),
+                    session_turn: Some(session_turn),
+                    round: Some(run.rework_round),
+                    ..Default::default()
+                },
+            );
             self.storage.append_swarm_message(
                 swarm_id,
                 "evaluator",
                 "orchestrator",
                 SwarmMessageKind::Evaluation,
                 &eval_msg_text,
-                Some(&serde_json::to_value(&outcome)?),
+                Some(&eval_meta),
             )?;
 
             let has_unmet_req = outcome.requirement_checks.iter().any(|rc| !rc.met);
@@ -1364,6 +1432,82 @@ impl SwarmOrchestrator {
                 run.rework_round += 1;
                 run.status = SwarmStatus::Reworking;
                 self.storage.update_swarm_run(&run)?;
+
+                // Build compact round digest and persist rework transition handoff checkpoint.
+                let prior_tuples: Vec<(i64, i64, bool, Vec<String>)> = prior_eval_rounds
+                    .iter()
+                    .map(|r| (r.round, r.score, r.approved, r.findings.clone()))
+                    .collect();
+                let round_digest = context::compact_round_digest(&prior_tuples, 1_400);
+                let rework_verified_artifacts =
+                    collect_verified_nonempty_artifacts(Path::new(&job.workspace), &workers_now);
+                let completed_subtasks: Vec<String> = workers_now
+                    .iter()
+                    .filter(|w| w.status == SwarmAgentStatus::Completed)
+                    .map(|w| w.agent_key.clone())
+                    .collect();
+                let pending_subtasks: Vec<String> = rework_targets
+                    .iter()
+                    .map(|d| d.agent_key.clone())
+                    .collect();
+                let rework_packet = SessionHandoffPacket {
+                    job_id: run.job_id.clone(),
+                    swarm_id: run.id.clone(),
+                    session_turn,
+                    round: run.rework_round,
+                    wave_index: None,
+                    goal: run.goal.clone(),
+                    completed_subtasks,
+                    pending_subtasks: pending_subtasks.clone(),
+                    verified_artifacts: rework_verified_artifacts.clone(),
+                    unresolved_findings: outcome.findings.clone(),
+                    evaluation_score: Some(outcome.score),
+                    summary: outcome.summary.clone(),
+                };
+                let rework_checkpoint_ref = serde_json::to_value(&rework_packet)
+                    .ok()
+                    .and_then(|pkt_val| {
+                        self.storage
+                            .save_swarm_handoff_checkpoint(
+                                &run.job_id,
+                                run.rework_round,
+                                "reworking",
+                                &rework_verified_artifacts,
+                                &pkt_val,
+                            )
+                            .ok()
+                            .map(|cp| format!("checkpoint:step={}", cp.step_index))
+                    });
+                let handoff_meta = merge_board_meta(
+                    json!({
+                        "unresolvedFindings": outcome.findings,
+                        "reworkTargets": pending_subtasks,
+                        "verifiedArtifacts": rework_verified_artifacts,
+                    }),
+                    &SwarmBoardMeta {
+                        layer: Some(SwarmBoardLayer::Orchestrator),
+                        session_turn: Some(session_turn),
+                        round: Some(run.rework_round),
+                        artifact_count: Some(rework_verified_artifacts.len()),
+                        checkpoint_ref: rework_checkpoint_ref,
+                        ..Default::default()
+                    },
+                );
+                let _ = self.storage.append_swarm_message(
+                    swarm_id,
+                    "orchestrator",
+                    "all",
+                    SwarmMessageKind::Handoff,
+                    &format!(
+                        "Chuyển sang vòng rework {}: điểm trước {}/100, {} lỗi cần xử lý, mục tiêu rework: {}",
+                        run.rework_round,
+                        outcome.score,
+                        outcome.findings.len(),
+                        pending_subtasks.join(", ")
+                    ),
+                    Some(&handoff_meta),
+                );
+
                 self.update_system_node(
                     swarm_id,
                     "evaluator",
@@ -1398,9 +1542,14 @@ impl SwarmOrchestrator {
                 let rework_initial = self.storage.list_swarm_agents(swarm_id)?;
                 let mut feedback_by_key: HashMap<String, String> = HashMap::new();
                 for directive in &rework_targets {
+                    let enriched_feedback = if round_digest.is_empty() {
+                        directive.feedback.clone()
+                    } else {
+                        format!("{}\n\n{round_digest}", directive.feedback)
+                    };
                     feedback_by_key
                         .entry(directive.agent_key.clone())
-                        .or_insert_with(|| directive.feedback.clone());
+                        .or_insert(enriched_feedback);
                 }
                 let rework_workers: Vec<SwarmAgentNode> = rework_initial
                     .into_iter()
@@ -1410,12 +1559,19 @@ impl SwarmOrchestrator {
                     })
                     .collect();
                 let rework_waves = build_execution_waves(&rework_workers);
+                let rework_wave_index_by_key = wave_index_map_from_waves(&rework_waves);
+                {
+                    let mut updated_ctx = (*worker_ctx).clone();
+                    updated_ctx.round = run.rework_round;
+                    updated_ctx.wave_index_by_key = rework_wave_index_by_key;
+                    worker_ctx = Arc::new(updated_ctx);
+                }
                 let mut remaining_rework: HashSet<String> = rework_workers
                     .iter()
                     .map(|w| w.agent_key.clone())
                     .collect();
 
-                for wave in rework_waves {
+                for (rework_wave_idx, wave) in rework_waves.into_iter().enumerate() {
                     if is_swarm_or_job_cancelled(&self.storage, swarm_id, &run.job_id) {
                         self.mark_remaining_workers_skipped(swarm_id, &remaining_rework)?;
                         return self.finalize_swarm_cancelled(swarm_id, &run.job_id);
@@ -1473,18 +1629,30 @@ impl SwarmOrchestrator {
                             &worker.artifacts,
                             expected_for_worker,
                         );
+                        let rework_meta = merge_board_meta(
+                            json!({
+                                "reworkRound": run.rework_round,
+                                "savedFiles": rework_artifact_report.saved_files,
+                                "missingOrEmptyExpected": rework_artifact_report.missing_or_empty_expected,
+                                "saveEarlyWarning": rework_artifact_report.save_early_warning,
+                            }),
+                            &SwarmBoardMeta {
+                                layer: Some(SwarmBoardLayer::Evaluator),
+                                session_turn: Some(session_turn),
+                                round: Some(run.rework_round),
+                                wave_index: Some(rework_wave_idx),
+                                subtask_key: Some(worker.agent_key.clone()),
+                                artifact_count: Some(rework_artifact_report.saved_files.len()),
+                                ..Default::default()
+                            },
+                        );
                         self.storage.append_swarm_message(
                             swarm_id,
                             "evaluator",
                             &worker.agent_key,
                             SwarmMessageKind::Rework,
                             &feedback,
-                            Some(&json!({
-                                "reworkRound": run.rework_round,
-                                "savedFiles": rework_artifact_report.saved_files,
-                                "missingOrEmptyExpected": rework_artifact_report.missing_or_empty_expected,
-                                "saveEarlyWarning": rework_artifact_report.save_early_warning,
-                            })),
+                            Some(&rework_meta),
                         )?;
 
                         worker.status = SwarmAgentStatus::Reworking;
@@ -1620,6 +1788,17 @@ impl SwarmOrchestrator {
                     if let Some(err) = rework_first_err {
                         return Err(err);
                     }
+                    let post_rework_wave_agents = self.storage.list_swarm_agents(swarm_id)?;
+                    let _ = emit_wave_checkpoint_and_handoff(
+                        &self.storage,
+                        swarm_id,
+                        session_turn,
+                        run.rework_round,
+                        rework_wave_idx,
+                        &wave,
+                        &post_rework_wave_agents,
+                        Path::new(&job.workspace),
+                    );
                 }
                 continue;
             }
@@ -1724,18 +1903,30 @@ impl SwarmOrchestrator {
             .filter(|a| a.role == SwarmAgentRole::Subagent)
             .collect();
         let final_output = build_final_synthesis(&run, &final_workers, &proposals, final_approved);
+        let final_verified_artifacts =
+            collect_verified_nonempty_artifacts(Path::new(&job.workspace), &final_workers);
 
+        let done_meta = merge_board_meta(
+            json!({
+                "evaluationScore": run.evaluation_score,
+                "reworkRound": run.rework_round,
+                "proposalCount": proposals.len(),
+            }),
+            &SwarmBoardMeta {
+                layer: Some(SwarmBoardLayer::Session),
+                session_turn: Some(session_turn),
+                round: Some(run.rework_round),
+                artifact_count: Some(final_verified_artifacts.len()),
+                ..Default::default()
+            },
+        );
         self.storage.append_swarm_message(
             swarm_id,
             "orchestrator",
             "all",
             SwarmMessageKind::Done,
             &final_output,
-            Some(&json!({
-                "evaluationScore": run.evaluation_score,
-                "reworkRound": run.rework_round,
-                "proposalCount": proposals.len(),
-            })),
+            Some(&done_meta),
         )?;
 
         let swarm_gate_failure_reason: Option<String> = if !final_approved {
@@ -1815,6 +2006,89 @@ impl SwarmOrchestrator {
         };
         run.final_output = Some(final_output.clone());
         self.storage.update_swarm_run(&run)?;
+
+        // Persist final session handoff packet, externalized state artifact, and session handoff board event.
+        let completed_subtasks: Vec<String> = final_workers
+            .iter()
+            .filter(|w| w.status == SwarmAgentStatus::Completed)
+            .map(|w| w.agent_key.clone())
+            .collect();
+        let pending_subtasks: Vec<String> = final_workers
+            .iter()
+            .filter(|w| w.status != SwarmAgentStatus::Completed)
+            .map(|w| w.agent_key.clone())
+            .collect();
+        let unresolved_findings: Vec<String> = swarm_gate_failure_reason
+            .iter()
+            .cloned()
+            .collect();
+        let final_packet = SessionHandoffPacket {
+            job_id: run.job_id.clone(),
+            swarm_id: run.id.clone(),
+            session_turn,
+            round: run.rework_round,
+            wave_index: None,
+            goal: run.goal.clone(),
+            completed_subtasks: completed_subtasks.clone(),
+            pending_subtasks,
+            verified_artifacts: final_verified_artifacts.clone(),
+            unresolved_findings,
+            evaluation_score: run.evaluation_score,
+            summary: context::truncate_for_prompt(&final_output, 800),
+        };
+        let final_checkpoint_ref = serde_json::to_value(&final_packet)
+            .ok()
+            .and_then(|pkt_val| {
+                self.storage
+                    .save_swarm_handoff_checkpoint(
+                        &run.job_id,
+                        run.rework_round + 1,
+                        run.status.as_str(),
+                        &final_verified_artifacts,
+                        &pkt_val,
+                    )
+                    .ok()
+                    .map(|cp| format!("checkpoint:step={}", cp.step_index))
+            });
+        let existing_state =
+            handoff::ExternalizedStateArtifact::load_from_scratch(&self.paths.scratch_dir, &run.job_id);
+        let ext_state = handoff::build_externalized_state_artifact(
+            Some(Path::new(&job.workspace)),
+            &final_verified_artifacts,
+            &[],
+            &[],
+            &completed_subtasks,
+            existing_state.as_ref(),
+        );
+        let _ = ext_state.save_to_scratch(&self.paths.scratch_dir, &run.job_id);
+        let final_handoff_meta = merge_board_meta(
+            json!({
+                "verifiedArtifacts": final_verified_artifacts,
+                "completedSubtasks": completed_subtasks,
+                "status": run.status.as_str(),
+            }),
+            &SwarmBoardMeta {
+                layer: Some(SwarmBoardLayer::Session),
+                session_turn: Some(session_turn),
+                round: Some(run.rework_round),
+                artifact_count: Some(final_verified_artifacts.len()),
+                checkpoint_ref: final_checkpoint_ref,
+                ..Default::default()
+            },
+        );
+        let _ = self.storage.append_swarm_message(
+            swarm_id,
+            "orchestrator",
+            "all",
+            SwarmMessageKind::Handoff,
+            &format!(
+                "Session handoff (turn {session_turn}, status {}): {} verified artifact(s), score {:?}",
+                run.status.as_str(),
+                final_verified_artifacts.len(),
+                run.evaluation_score
+            ),
+            Some(&final_handoff_meta),
+        );
 
         self.sync_job_tokens(&mut job)?;
         let mut job_messages: Vec<Message> =
@@ -2058,7 +2332,14 @@ impl SwarmOrchestrator {
 
         self.check_run_token_budget(&run.id)?;
         let mut messages = vec![Message::system(sys), Message::user(user_msg)];
-        self.compact_system_messages(&run.job_id, "orchestrator", &mut messages);
+        self.compact_system_messages_for_swarm(
+            &run.job_id,
+            Some(&run.id),
+            "orchestrator",
+            SwarmBoardLayer::Orchestrator,
+            run.rework_round,
+            &mut messages,
+        );
         let (tok_in, tok_out, resp) = chat_toolless_with_overflow_recovery(
             planner_llm.as_ref(),
             &self.app_config.harness,
@@ -2211,7 +2492,7 @@ impl SwarmOrchestrator {
             &BTreeSet::new(),
         );
 
-        let (sys, user_msg) = evaluator::build_evaluator_prompts_with_history(
+        let (sys, mut user_msg) = evaluator::build_evaluator_prompts_with_history(
             run,
             plan,
             active_skills,
@@ -2224,10 +2505,28 @@ impl SwarmOrchestrator {
             &used_servers,
             prior_rounds,
         );
+        if !prior_rounds.is_empty() {
+            let digest_tuples: Vec<(i64, i64, bool, Vec<String>)> = prior_rounds
+                .iter()
+                .map(|r| (r.round, r.score, r.approved, r.findings.clone()))
+                .collect();
+            let round_digest = context::compact_round_digest(&digest_tuples, 1_400);
+            if !round_digest.is_empty() {
+                user_msg.push_str("\n\n");
+                user_msg.push_str(&round_digest);
+            }
+        }
 
         self.check_run_token_budget(&run.id)?;
         let mut messages = vec![Message::system(sys), Message::user(user_msg)];
-        self.compact_system_messages(&run.job_id, "evaluator", &mut messages);
+        self.compact_system_messages_for_swarm(
+            &run.job_id,
+            Some(&run.id),
+            "evaluator",
+            SwarmBoardLayer::Evaluator,
+            run.rework_round,
+            &mut messages,
+        );
         let (tok_in, tok_out, resp) = chat_toolless_with_overflow_recovery(
             eval_llm.as_ref(),
             &self.app_config.harness,
@@ -2410,7 +2709,14 @@ impl SwarmOrchestrator {
 
             self.check_run_token_budget(&run.id)?;
             let mut llm_messages = vec![Message::system(sys), Message::user(user_msg)];
-            self.compact_system_messages(&run.job_id, "skill-improver", &mut llm_messages);
+            self.compact_system_messages_for_swarm(
+                &run.job_id,
+                Some(&run.id),
+                "skill-improver",
+                SwarmBoardLayer::Orchestrator,
+                run.rework_round,
+                &mut llm_messages,
+            );
             let (in_toks, out_toks, resp) = chat_toolless_with_overflow_recovery(
                 improver_llm.as_ref(),
                 &self.app_config.harness,
@@ -2517,9 +2823,12 @@ impl SwarmOrchestrator {
                             - Keep the Markdown body strictly <= {max_body_chars} characters by consolidating/tightening redundant text (do not drop core rules).\n\
                             - Remove any duplicate headings/sections or unknown/forbidden tool references."
                         )));
-                        self.compact_system_messages(
+                        self.compact_system_messages_for_swarm(
                             &run.job_id,
+                            Some(&run.id),
                             "skill-improver",
+                            SwarmBoardLayer::Orchestrator,
+                            run.rework_round,
                             &mut repair_msgs,
                         );
                         if let Ok((r_in, r_out, r_resp)) = chat_toolless_with_overflow_recovery(
@@ -2741,10 +3050,13 @@ impl SwarmOrchestrator {
         .map_err(|msg| HarnessError::Io(std::io::Error::other(msg)))
     }
 
-    fn compact_system_messages(
+    fn compact_system_messages_for_swarm(
         &self,
         job_id: &str,
+        swarm_id: Option<&str>,
         scope_label: &str,
+        layer: SwarmBoardLayer,
+        round: i64,
         messages: &mut Vec<Message>,
     ) {
         let report = ContextManager::new(
@@ -2760,7 +3072,35 @@ impl SwarmOrchestrator {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("agent_key".to_string(), json!(scope_label));
             }
-            let _ = append_trace(&self.paths.traces_dir, job_id, "context_compacted", val);
+            let _ = append_trace(&self.paths.traces_dir, job_id, "context_compacted", val.clone());
+            if let Some(sw_id) = swarm_id {
+                let saved_tokens = report.before_tokens.saturating_sub(report.after_tokens);
+                let mut compact_meta = merge_board_meta(
+                    val,
+                    &SwarmBoardMeta {
+                        layer: Some(layer),
+                        round: Some(round),
+                        before_tokens: Some(report.before_tokens),
+                        after_tokens: Some(report.after_tokens),
+                        stage_reached: Some(report.stage_reached),
+                        ..Default::default()
+                    },
+                );
+                if let Some(obj) = compact_meta.as_object_mut() {
+                    obj.insert("savedTokens".to_string(), json!(saved_tokens));
+                }
+                let _ = self.storage.append_swarm_message(
+                    sw_id,
+                    scope_label,
+                    "orchestrator",
+                    SwarmMessageKind::Compact,
+                    &format!(
+                        "Context compacted ({scope_label}): {} -> {} tokens (saved {saved_tokens}, stage {})",
+                        report.before_tokens, report.after_tokens, report.stage_reached
+                    ),
+                    Some(&compact_meta),
+                );
+            }
         }
     }
 
@@ -2964,6 +3304,24 @@ async fn run_worker_task_checked(
     }
     ctx.storage.upsert_swarm_agent(&worker)?;
 
+    let worker_wave_index = ctx.wave_index_by_key.get(&worker.agent_key).copied();
+    let dispatch_meta = merge_board_meta(
+        json!({
+            "agentKey": worker.agent_key,
+            "attempt": worker.attempt,
+            "model": effective_model,
+            "assignedSkills": worker.assigned_skills,
+            "servers": worker.servers,
+        }),
+        &SwarmBoardMeta {
+            layer: Some(SwarmBoardLayer::Worker),
+            session_turn: Some(ctx.session_turn),
+            round: Some(ctx.round),
+            wave_index: worker_wave_index,
+            subtask_key: Some(worker.agent_key.clone()),
+            ..Default::default()
+        },
+    );
     ctx.storage.append_swarm_message(
         &ctx.swarm_id,
         "orchestrator",
@@ -2973,13 +3331,7 @@ async fn run_worker_task_checked(
             "Giao nhiệm vụ cho {} (lần {}) [model: {}]: {}",
             worker.name, worker.attempt, effective_model, worker.objective
         ),
-        Some(&json!({
-            "agentKey": worker.agent_key,
-            "attempt": worker.attempt,
-            "model": effective_model,
-            "assignedSkills": worker.assigned_skills,
-            "servers": worker.servers,
-        })),
+        Some(&dispatch_meta),
     )?;
     ctx.event_sink
         .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
@@ -3019,16 +3371,28 @@ async fn run_worker_task_checked(
             worker.finished_at = Some(Utc::now());
             ctx.storage.upsert_swarm_agent(&worker)?;
 
+            let result_meta = merge_board_meta(
+                json!({
+                    "attempt": worker.attempt,
+                    "artifacts": worker.artifacts,
+                }),
+                &SwarmBoardMeta {
+                    layer: Some(SwarmBoardLayer::Worker),
+                    session_turn: Some(ctx.session_turn),
+                    round: Some(ctx.round),
+                    wave_index: worker_wave_index,
+                    subtask_key: Some(worker.agent_key.clone()),
+                    artifact_count: Some(worker.artifacts.len()),
+                    ..Default::default()
+                },
+            );
             ctx.storage.append_swarm_message(
                 &ctx.swarm_id,
                 &worker.agent_key,
                 "orchestrator",
                 SwarmMessageKind::Result,
                 &summary,
-                Some(&json!({
-                    "attempt": worker.attempt,
-                    "artifacts": worker.artifacts,
-                })),
+                Some(&result_meta),
             )?;
             ctx.event_sink
                 .on_update(&ctx.swarm_id, &ctx.job_id, SwarmStatus::Executing.as_str());
@@ -4252,7 +4616,10 @@ async fn execute_worker_body(
                 continue;
             }
 
-            let eval = if tc.name == "scratch__read_chunk" || tc.name == "read_temp_slice" {
+            let eval = if tc.name == "scratch__read_chunk"
+                || tc.name == "read_temp_slice"
+                || tc.name == "board__post_update"
+            {
                 let tier = policy.classify(&tc.name);
                 if tier == PermissionTier::Disabled {
                     Ok((
@@ -4339,7 +4706,30 @@ async fn execute_worker_body(
 
             let swarm_is_read_only =
                 policy.classify_with_args(&tc.name, &normalized_args) == PermissionTier::ReadOnly;
-            let call_res = if let Some(prefetched) = prefetched_ro_results.remove(&call_idx) {
+            let call_res = if tc.name == "board__post_update" {
+                let wave_idx = ctx.wave_index_by_key.get(&worker.agent_key).copied();
+                match builtin::execute_board_update_tool(
+                    &ctx.storage,
+                    &ctx.swarm_id,
+                    &worker.agent_key,
+                    ctx.round,
+                    wave_idx,
+                    &normalized_args,
+                ) {
+                    Ok(text) => Ok(agent_mcp::McpCallResult {
+                        text,
+                        structured: None,
+                        is_error: false,
+                        images: Vec::new(),
+                    }),
+                    Err(msg) => Ok(agent_mcp::McpCallResult {
+                        text: msg,
+                        structured: None,
+                        is_error: true,
+                        images: Vec::new(),
+                    }),
+                }
+            } else if let Some(prefetched) = prefetched_ro_results.remove(&call_idx) {
                 prefetched
             } else {
                 match await_unless_cancelled(
@@ -4987,16 +5377,35 @@ fn prepare_worker_llm_turn(
             "context_compacted",
             trace_val,
         )?;
+        let saved_tokens = report.before_tokens.saturating_sub(report.after_tokens);
+        let wave_idx = ctx.wave_index_by_key.get(agent_key).copied();
+        let mut compact_meta = merge_board_meta(
+            serde_json::to_value(&report)?,
+            &SwarmBoardMeta {
+                layer: Some(SwarmBoardLayer::Worker),
+                session_turn: Some(ctx.session_turn),
+                round: Some(ctx.round),
+                wave_index: wave_idx,
+                subtask_key: Some(agent_key.to_string()),
+                before_tokens: Some(report.before_tokens),
+                after_tokens: Some(report.after_tokens),
+                stage_reached: Some(report.stage_reached),
+                ..Default::default()
+            },
+        );
+        if let Some(obj) = compact_meta.as_object_mut() {
+            obj.insert("savedTokens".to_string(), json!(saved_tokens));
+        }
         let _ = ctx.storage.append_swarm_message(
             &ctx.swarm_id,
             agent_key,
             "orchestrator",
-            SwarmMessageKind::Progress,
+            SwarmMessageKind::Compact,
             &format!(
-                "Context compacted: {} -> {} tokens (stage {})",
+                "Context compacted: {} -> {} tokens (saved {saved_tokens}, stage {})",
                 report.before_tokens, report.after_tokens, report.stage_reached
             ),
-            Some(&serde_json::to_value(&report)?),
+            Some(&compact_meta),
         );
     }
 
@@ -7395,8 +7804,9 @@ pub fn build_isolated_worker_prompt(
         brief.push_str(&upstream_section);
     }
 
+    let (session_handoff_blocks, remaining_kb) = extract_session_handoff_blocks(kb_block);
     let kb_slice = select_domain_relevant_kb_slice(
-        kb_block,
+        &remaining_kb,
         worker,
         expected_outputs,
         ISOLATED_WORKER_KB_MAX_CHARS,
@@ -7404,6 +7814,10 @@ pub fn build_isolated_worker_prompt(
     let selected_kb_chars = kb_slice.len();
     if !kb_slice.is_empty() {
         brief.push_str(&format!("\n\n<knowledge_slice>\n{kb_slice}\n</knowledge_slice>"));
+    }
+    for block in session_handoff_blocks {
+        brief.push_str("\n\n");
+        brief.push_str(&block);
     }
 
     if let Some(fb) = rework_feedback {
@@ -8267,6 +8681,343 @@ fn format_prior_conversation_context(job: &Job, current_prompt: &str) -> Option<
     Some(context::truncate_for_prompt(&block, 3_000))
 }
 
+fn compute_session_turn(storage: &Storage, job_id: &str, current_swarm_id: &str) -> i64 {
+    let runs = match storage.list_swarm_runs_by_job(job_id) {
+        Ok(r) => r,
+        Err(_) => return 1,
+    };
+    if let Some(pos) = runs.iter().position(|r| r.id == current_swarm_id) {
+        (pos + 1) as i64
+    } else {
+        (runs.len() + 1) as i64
+    }
+}
+
+fn wave_index_map_from_waves(waves: &[Vec<String>]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for (idx, wave) in waves.iter().enumerate() {
+        for key in wave {
+            map.insert(key.clone(), idx);
+        }
+    }
+    map
+}
+
+fn merge_board_meta(mut base: Value, meta: &SwarmBoardMeta) -> Value {
+    let meta_val = serde_json::to_value(meta).unwrap_or_else(|_| json!({}));
+    if let (Some(base_obj), Some(meta_obj)) = (base.as_object_mut(), meta_val.as_object()) {
+        for (k, v) in meta_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        return base;
+    }
+    meta_val
+}
+
+fn collect_verified_nonempty_artifacts(
+    workspace: &Path,
+    workers: &[SwarmAgentNode],
+) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for w in workers {
+        for art in &w.artifacts {
+            let trimmed = art.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace.join(p)
+            };
+            if fs::metadata(&resolved).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                let norm = normalize_artifact_key(&resolved);
+                if seen.insert(norm) {
+                    out.push(resolved.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wave_checkpoint_and_handoff(
+    storage: &Storage,
+    swarm_id: &str,
+    session_turn: i64,
+    round: i64,
+    wave_idx: usize,
+    wave_keys: &[String],
+    all_agents: &[SwarmAgentNode],
+    workspace: &Path,
+) -> Result<()> {
+    let wave_workers: Vec<SwarmAgentNode> = all_agents
+        .iter()
+        .filter(|a| a.role == SwarmAgentRole::Subagent && wave_keys.contains(&a.agent_key))
+        .cloned()
+        .collect();
+    if wave_workers.is_empty() {
+        return Ok(());
+    }
+    let completed_subtasks: Vec<String> = wave_workers
+        .iter()
+        .filter(|w| w.status == SwarmAgentStatus::Completed)
+        .map(|w| w.agent_key.clone())
+        .collect();
+    let failed_subtasks: Vec<String> = wave_workers
+        .iter()
+        .filter(|w| matches!(w.status, SwarmAgentStatus::Failed | SwarmAgentStatus::Skipped))
+        .map(|w| w.agent_key.clone())
+        .collect();
+    let verified_artifacts = collect_verified_nonempty_artifacts(workspace, &wave_workers);
+
+    let cp_meta = merge_board_meta(
+        json!({
+            "completedSubtasks": completed_subtasks,
+            "failedSubtasks": failed_subtasks,
+            "verifiedArtifacts": verified_artifacts,
+        }),
+        &SwarmBoardMeta {
+            layer: Some(SwarmBoardLayer::Wave),
+            session_turn: Some(session_turn),
+            round: Some(round),
+            wave_index: Some(wave_idx),
+            artifact_count: Some(verified_artifacts.len()),
+            ..Default::default()
+        },
+    );
+    storage.append_swarm_message(
+        swarm_id,
+        "orchestrator",
+        "all",
+        SwarmMessageKind::Checkpoint,
+        &format!(
+            "Wave {wave_idx} checkpoint (round {round}): {}/{} completed, {} verified artifact(s).",
+            completed_subtasks.len(),
+            wave_workers.len(),
+            verified_artifacts.len()
+        ),
+        Some(&cp_meta),
+    )?;
+
+    let mut summary_parts = Vec::new();
+    for w in &wave_workers {
+        let s = w
+            .output_summary
+            .as_deref()
+            .map(|t| context::truncate_for_prompt(t.trim(), 160))
+            .unwrap_or_else(|| w.status.as_str().to_string());
+        summary_parts.push(format!("`{}` ({}): {s}", w.agent_key, w.status.as_str()));
+    }
+    let handoff_meta = merge_board_meta(
+        json!({
+            "completedSubtasks": completed_subtasks,
+            "verifiedArtifacts": verified_artifacts,
+        }),
+        &SwarmBoardMeta {
+            layer: Some(SwarmBoardLayer::Wave),
+            session_turn: Some(session_turn),
+            round: Some(round),
+            wave_index: Some(wave_idx),
+            artifact_count: Some(verified_artifacts.len()),
+            ..Default::default()
+        },
+    );
+    storage.append_swarm_message(
+        swarm_id,
+        "orchestrator",
+        "all",
+        SwarmMessageKind::Handoff,
+        &format!(
+            "Inter-wave handoff after wave {wave_idx} (round {round}): {}",
+            summary_parts.join(" | ")
+        ),
+        Some(&handoff_meta),
+    )?;
+    Ok(())
+}
+
+/// Builds a bounded `<session_handoff>` XML block from prior `SwarmRun`s on `job.id`,
+/// verified disk artifacts, latest `TaskCheckpoint`, `ExternalizedStateArtifact`, and
+/// recent handoff/checkpoint board messages.
+pub fn build_cross_session_handoff_context(
+    storage: &Storage,
+    scratch_dir: &Path,
+    job: &Job,
+    current_swarm_id: &str,
+    current_prompt: &str,
+) -> Option<String> {
+    let all_runs = storage.list_swarm_runs_by_job(&job.id).unwrap_or_default();
+    let prior_runs: Vec<&SwarmRun> = all_runs
+        .iter()
+        .filter(|r| r.id != current_swarm_id)
+        .collect();
+    let latest_cp = storage
+        .get_latest_task_checkpoint(&job.id)
+        .ok()
+        .flatten();
+    let ext_state = handoff::ExternalizedStateArtifact::load_from_scratch(scratch_dir, &job.id);
+    let recent_handoffs = storage
+        .list_latest_handoffs_for_job(&job.id, 3)
+        .unwrap_or_default();
+
+    if prior_runs.is_empty() && latest_cp.is_none() && ext_state.is_none() && recent_handoffs.is_empty() {
+        return None;
+    }
+
+    let ws = Path::new(&job.workspace);
+    let mut verified_artifacts: Vec<String> = Vec::new();
+    let mut seen_art: BTreeSet<String> = BTreeSet::new();
+    let mut add_verified = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = Path::new(trimmed);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            ws.join(p)
+        };
+        if fs::metadata(&resolved).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let key = normalize_artifact_key(&resolved);
+            if seen_art.insert(key) {
+                verified_artifacts.push(resolved.to_string_lossy().to_string());
+            }
+        }
+    };
+
+    let mut completed_subtasks: Vec<String> = Vec::new();
+    let mut pending_subtasks: Vec<String> = Vec::new();
+    let mut unresolved_findings: Vec<String> = Vec::new();
+    let mut session_turn = prior_runs.len() as i64;
+    let mut round = 0i64;
+    let mut evaluation_score: Option<i64> = None;
+    let mut parent_swarm_id = String::new();
+    let mut goal = current_prompt.trim().to_string();
+    let mut summary_parts: Vec<String> = Vec::new();
+
+    if let Some(last_run) = prior_runs.last() {
+        parent_swarm_id = last_run.id.clone();
+        round = last_run.rework_round;
+        evaluation_score = last_run.evaluation_score;
+        if !last_run.goal.trim().is_empty() {
+            goal = last_run.goal.clone();
+        }
+        if let Ok(agents) = storage.list_swarm_agents(&last_run.id) {
+            for a in agents {
+                if a.role != SwarmAgentRole::Subagent {
+                    continue;
+                }
+                if a.status == SwarmAgentStatus::Completed {
+                    if !completed_subtasks.contains(&a.agent_key) {
+                        completed_subtasks.push(a.agent_key.clone());
+                    }
+                } else if !pending_subtasks.contains(&a.agent_key) {
+                    pending_subtasks.push(a.agent_key.clone());
+                }
+                for art in &a.artifacts {
+                    add_verified(art);
+                }
+            }
+        }
+        if let Some(ref eval_sum) = last_run.evaluation_summary
+            && !eval_sum.trim().is_empty()
+        {
+            summary_parts.push(context::truncate_for_prompt(eval_sum.trim(), 240));
+        } else if let Some(ref fout) = last_run.final_output
+            && !fout.trim().is_empty()
+        {
+            summary_parts.push(context::truncate_for_prompt(fout.trim(), 240));
+        }
+    }
+
+    if let Some(ref cp) = latest_cp {
+        if let Ok(temp_files) = cp.parse_temp_files() {
+            for f in temp_files {
+                add_verified(&f);
+            }
+        }
+        if let Ok(Some(state_val)) = cp.parse_handoff_state()
+            && let Ok(pkt) = serde_json::from_value::<SessionHandoffPacket>(state_val)
+        {
+            session_turn = session_turn.max(pkt.session_turn);
+            if parent_swarm_id.is_empty() {
+                parent_swarm_id = pkt.swarm_id;
+            }
+            if evaluation_score.is_none() {
+                evaluation_score = pkt.evaluation_score;
+            }
+            for f in pkt.verified_artifacts {
+                add_verified(&f);
+            }
+            for s in pkt.completed_subtasks {
+                if !completed_subtasks.contains(&s) {
+                    completed_subtasks.push(s);
+                }
+            }
+            for s in pkt.pending_subtasks {
+                if !pending_subtasks.contains(&s) && !completed_subtasks.contains(&s) {
+                    pending_subtasks.push(s);
+                }
+            }
+            for f in pkt.unresolved_findings {
+                if !unresolved_findings.contains(&f) {
+                    unresolved_findings.push(f);
+                }
+            }
+            if summary_parts.is_empty() && !pkt.summary.trim().is_empty() {
+                summary_parts.push(context::truncate_for_prompt(pkt.summary.trim(), 240));
+            }
+        }
+    }
+
+    if let Some(ref ext) = ext_state {
+        for sf in &ext.saved_files {
+            if sf.size_bytes > 0 {
+                add_verified(&sf.path);
+            }
+        }
+        for item in &ext.checklist.pending {
+            if !pending_subtasks.contains(item) {
+                pending_subtasks.push(item.clone());
+            }
+        }
+    }
+
+    for msg in recent_handoffs {
+        let content = msg.content.trim();
+        if !content.is_empty() {
+            summary_parts.push(context::truncate_for_prompt(content, 180));
+        }
+    }
+
+    let packet = SessionHandoffPacket {
+        job_id: job.id.clone(),
+        swarm_id: parent_swarm_id,
+        session_turn: session_turn.max(1),
+        round,
+        wave_index: None,
+        goal,
+        completed_subtasks,
+        pending_subtasks,
+        verified_artifacts,
+        unresolved_findings,
+        evaluation_score,
+        summary: summary_parts.join(" | "),
+    };
+
+    let formatted = handoff::format_session_handoff_prompt(&packet, 2_400);
+    if formatted.is_empty() {
+        None
+    } else {
+        Some(formatted)
+    }
+}
+
 /// Builds a system prompt for the Swarm Coordinator when handling follow-up instructions
 /// inside a Swarm conversation (`source == "swarm"`), preserving workspace sandbox rules,
 /// active Craft Apps guides, and prior subagent outputs/artifacts.
@@ -8323,6 +9074,34 @@ pub fn build_swarm_coordinator_system_prompt(
             }
         }
         prompt.push_str("</swarm_coordinator_context>\n");
+    }
+    prompt
+}
+
+/// Variant of [`build_swarm_coordinator_system_prompt`] that also appends an optional
+/// `<session_handoff>` block at the dynamic tail so the static prefix hash stays invariant.
+#[allow(clippy::too_many_arguments)]
+pub fn build_swarm_coordinator_system_prompt_with_handoff(
+    workspace: &str,
+    allow_external_read: bool,
+    allowed_read_dirs: &[PathBuf],
+    active_servers: &[String],
+    swarm_run: Option<&SwarmRun>,
+    swarm_agents: &[SwarmAgentNode],
+    session_handoff: Option<&str>,
+) -> String {
+    let mut prompt = build_swarm_coordinator_system_prompt(
+        workspace,
+        allow_external_read,
+        allowed_read_dirs,
+        active_servers,
+        swarm_run,
+        swarm_agents,
+    );
+    if let Some(handoff_block) = session_handoff.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push('\n');
+        prompt.push_str(handoff_block);
+        prompt.push('\n');
     }
     prompt
 }
@@ -9214,6 +9993,9 @@ mod tests {
             kb_block: String::new(),
             all_skills: vec![],
             expected_outputs_by_key: HashMap::new(),
+            session_turn: 1,
+            round: 0,
+            wave_index_by_key: HashMap::new(),
             server_locks: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             tool_registry: None,
             subtool_index: None,
@@ -10464,4 +11246,80 @@ mod tests {
         assert_eq!(msgs[0].role, MessageRole::System);
         assert_eq!(msgs.last().unwrap().content, "msg 29");
     }
+
+    #[test]
+    fn build_isolated_worker_prompt_preserves_session_handoff_intact_without_mutating_system_prefix() {
+        let handoff = format!(
+            "<session_handoff>\nSession Turn: 1 | Round: 3 | Score: 98/100\nVerified Artifacts:\n- C:/ws/session1_report.md\nSummary: {}\n</session_handoff>",
+            "detail ".repeat(220)
+        );
+        let kb_block = format!(
+            "<knowledge>\nUnrelated legacy note about astronomy.\n</knowledge>\n\n{handoff}"
+        );
+        let worker = SwarmAgentNode {
+            id: "w2".to_string(),
+            swarm_id: "s2".to_string(),
+            agent_key: "followup_writer".to_string(),
+            name: "Followup Writer".to_string(),
+            role: SwarmAgentRole::Subagent,
+            status: SwarmAgentStatus::Running,
+            model: None,
+            assigned_skills: Vec::new(),
+            servers: vec!["board".to_string()],
+            depends_on: Vec::new(),
+            objective: "Write followup.md".to_string(),
+            attempt: 1,
+            output_summary: None,
+            artifacts: Vec::new(),
+            error: None,
+            started_at: None,
+            finished_at: None,
+            token_in: 0,
+            token_out: 0,
+        };
+        let static_sys = "Static worker system prompt";
+        let expected_by_key = HashMap::new();
+        let isolated = build_isolated_worker_prompt(
+            static_sys,
+            &worker,
+            Path::new("C:/ws"),
+            None,
+            "Create followup.md from prior session",
+            &kb_block,
+            &["followup.md".to_string()],
+            &[],
+            &expected_by_key,
+            None,
+        );
+        assert_eq!(isolated.system_prompt, static_sys);
+        assert!(isolated.user_prompt.contains(&handoff));
+        assert!(isolated.user_prompt.contains("C:/ws/session1_report.md"));
+        assert!(isolated.user_prompt.contains("</session_handoff>"));
+        assert!(!isolated.user_prompt.contains("Unrelated legacy note about astronomy."));
+    }
+}
+
+/// Extracts all well-formed `<session_handoff>...</session_handoff>` blocks from `kb_block`
+/// so cross-session handoff state bypasses keyword-filtered KB slicing and stays intact.
+fn extract_session_handoff_blocks(kb_block: &str) -> (Vec<String>, String) {
+    const OPEN: &str = "<session_handoff>";
+    const CLOSE: &str = "</session_handoff>";
+
+    let mut blocks = Vec::new();
+    let mut remaining = String::with_capacity(kb_block.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_open) = kb_block[cursor..].find(OPEN) {
+        let open_idx = cursor + rel_open;
+        let after_open = open_idx + OPEN.len();
+        let Some(rel_close) = kb_block[after_open..].find(CLOSE) else {
+            break;
+        };
+        let close_end = after_open + rel_close + CLOSE.len();
+        remaining.push_str(&kb_block[cursor..open_idx]);
+        blocks.push(kb_block[open_idx..close_end].to_string());
+        cursor = close_end;
+    }
+    remaining.push_str(&kb_block[cursor..]);
+    (blocks, remaining)
 }

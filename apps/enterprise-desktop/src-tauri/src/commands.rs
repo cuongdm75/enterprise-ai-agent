@@ -14,9 +14,9 @@ use agent_runtime::{
 use agent_storage::secrets;
 use agent_types::{
     AgentRule, AgentTokenUsage, AppConfig, FlowDefinition, FlowGraph, GatewayRouteConfig,
-    HitlLevel, Job, LlmConfig, LlmModelProfile, PermissionTier, Role, SaveSkillInput,
-    SkillDocument, SkillImprovementProposal, RerunSwarmInput, StartSwarmInput, SwarmDetailDto,
-    SwarmRun,
+    HitlLevel, Job, LlmConfig, LlmModelProfile, PermissionTier, RerunSwarmInput, Role,
+    SaveSkillInput, SkillDocument, SkillImprovementProposal, StartSwarmInput, SwarmBoardFilter,
+    SwarmDetailDto, SwarmMessage, SwarmMessageKind, SwarmRun,
 };
 use llm_gateway::{ProviderKind, WebProviderKind, is_web_model_alias};
 use serde::{Deserialize, Serialize};
@@ -1434,6 +1434,47 @@ pub async fn get_swarm_detail(
         .map_err(|e| format!("get_swarm_detail join error: {e}"))?
 }
 
+fn parse_swarm_message_kind_arg(kind: Option<&str>) -> Result<Option<SwarmMessageKind>, String> {
+    let Some(raw) = kind.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    SwarmMessageKind::parse(&raw.to_ascii_lowercase())
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "Unknown swarm message kind '{raw}'. Expected one of: plan, skill_selected, \
+                 dispatch, progress, tool_call, result, review, evaluation, rework, \
+                 skill_proposal, handoff, compact, checkpoint, done, error."
+            )
+        })
+}
+
+#[tauri::command]
+pub async fn list_swarm_board_messages(
+    rt: State<'_, AppRuntime>,
+    swarm_id: String,
+    layer: Option<String>,
+    kind: Option<String>,
+    round: Option<i64>,
+    limit: Option<usize>,
+) -> Result<Vec<SwarmMessage>, String> {
+    let parsed_kind = parse_swarm_message_kind_arg(kind.as_deref())?;
+    let filter = SwarmBoardFilter {
+        layer,
+        kind: parsed_kind,
+        round,
+        limit,
+    };
+    let runtime = Arc::clone(rt.inner());
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .list_swarm_messages_filtered(&swarm_id, &filter)
+            .map_err(err_str)
+    })
+    .await
+    .map_err(|e| format!("list_swarm_board_messages join error: {e}"))?
+}
+
 #[tauri::command]
 pub async fn get_swarm_by_job(
     rt: State<'_, AppRuntime>,
@@ -1682,5 +1723,22 @@ mod tests {
             LIST_JOBS_ARTIFACT_SCAN_LIMIT + 10,
             agent_types::JobStatus::WaitingApproval
         ));
+    }
+
+    #[test]
+    fn parse_swarm_message_kind_arg_handles_empty_valid_and_invalid() {
+        assert_eq!(parse_swarm_message_kind_arg(None).unwrap(), None);
+        assert_eq!(parse_swarm_message_kind_arg(Some("")).unwrap(), None);
+        assert_eq!(parse_swarm_message_kind_arg(Some("   ")).unwrap(), None);
+        assert_eq!(
+            parse_swarm_message_kind_arg(Some("HANDOFF")).unwrap(),
+            Some(SwarmMessageKind::Handoff)
+        );
+        assert_eq!(
+            parse_swarm_message_kind_arg(Some("compact")).unwrap(),
+            Some(SwarmMessageKind::Compact)
+        );
+        let err = parse_swarm_message_kind_arg(Some("bogus_kind")).unwrap_err();
+        assert!(err.contains("Unknown swarm message kind 'bogus_kind'"));
     }
 }

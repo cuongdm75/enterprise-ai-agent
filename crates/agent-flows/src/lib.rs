@@ -10,7 +10,7 @@ pub use templates::{
     builtin_flow_graphs, default_business_jira_triage_graph, default_cad_qto_graph,
     default_doc_to_deck_graph, default_mail_triage_graph, default_media_brief_graph,
     default_meeting_notes_actions_graph, default_pdf_grid_word_graph,
-    default_video_vfx_pipeline_graph, flow_graph_from_job,
+    default_video_vfx_pipeline_graph, default_zalo_task_triage_graph, flow_graph_from_job,
 };
 
 #[cfg(test)]
@@ -83,6 +83,24 @@ mod tests {
         assert!(f2.tainted_input);
         assert!(f2.servers.contains(&"mail".to_string()));
         assert!(f2.servers.contains(&"board".to_string()));
+
+        let fz = compile_graph(&default_zalo_task_triage_graph()).unwrap();
+        assert_eq!(fz.id, "zalo-task-triage");
+        assert!(fz.tainted_input);
+        assert_eq!(fz.servers, vec!["board".to_string(), "zalo".to_string()]);
+        assert_eq!(fz.steps.len(), 5);
+        assert_eq!(
+            fz.tool_tiers.get("request_user_checkpoint"),
+            Some(&agent_types::PermissionTier::DraftWrite)
+        );
+        assert_eq!(
+            fz.tool_tiers.get("zalo__zalo_send_message"),
+            Some(&agent_types::PermissionTier::ExternalSideEffect)
+        );
+        assert_eq!(
+            fz.tool_tiers.get("zalo__zalo_list_unread"),
+            Some(&agent_types::PermissionTier::ReadOnly)
+        );
 
         let f3 = compile_graph(&default_cad_qto_graph()).unwrap();
         assert_eq!(f3.id, "cad-qto");

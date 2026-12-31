@@ -1139,6 +1139,7 @@ fn extensions_for_domain(domain: AppDomain) -> &'static [&'static str] {
         AppDomain::Mail => &["eml", "msg", "mbox", "mailcraft"],
         AppDomain::Note => &["md", "markdown", "txt", "note", "notecraft"],
         AppDomain::WebResearch => &[],
+        AppDomain::Zalo => &["zalo", "ctdozlite"],
     }
 }
 

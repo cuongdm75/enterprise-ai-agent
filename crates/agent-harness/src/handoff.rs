@@ -1470,6 +1470,117 @@ fn extract_key_finding(tool_name: &str, args: &Value, result_content: &str) -> O
     ))
 }
 
+/// Formats a [`agent_types::SessionHandoffPacket`] into a bounded `<session_handoff>`
+/// XML block suitable for cross-session / inter-wave prompt injection.
+///
+/// Verified artifact paths are prioritized so they are retained before lower-priority
+/// sections (summary, completed/pending subtasks, unresolved findings) are truncated.
+pub fn format_session_handoff_prompt(
+    packet: &agent_types::SessionHandoffPacket,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let open_tag = "<session_handoff>\n";
+    let close_tag = "\n</session_handoff>";
+    if max_chars <= open_tag.len() + close_tag.len() {
+        return "<session_handoff></session_handoff>"
+            .chars()
+            .take(max_chars)
+            .collect();
+    }
+    let body_budget = max_chars - open_tag.len() - close_tag.len();
+
+    let mut header = format!(
+        "Session Turn: {} | Round: {}",
+        packet.session_turn, packet.round
+    );
+    if let Some(wave) = packet.wave_index {
+        header.push_str(&format!(" | Wave: {wave}"));
+    }
+    if let Some(score) = packet.evaluation_score {
+        header.push_str(&format!(" | Score: {score}/100"));
+    }
+    if !packet.swarm_id.trim().is_empty() {
+        header.push_str(&format!(" | Swarm: {}", packet.swarm_id.trim()));
+    }
+
+    let mut sections_priority: Vec<String> = Vec::new();
+    sections_priority.push(header);
+
+    if !packet.verified_artifacts.is_empty() {
+        let mut arts = String::from("Verified Artifacts:");
+        for art in &packet.verified_artifacts {
+            let trimmed = art.trim();
+            if !trimmed.is_empty() {
+                arts.push_str(&format!("\n- {trimmed}"));
+            }
+        }
+        sections_priority.push(arts);
+    }
+
+    if !packet.goal.trim().is_empty() {
+        sections_priority.push(format!(
+            "Goal: {}",
+            one_line_preview(packet.goal.trim(), 260)
+        ));
+    }
+
+    let mut secondary_sections: Vec<String> = Vec::new();
+    if !packet.unresolved_findings.is_empty() {
+        let mut f_sec = String::from("Unresolved Findings:");
+        for f in &packet.unresolved_findings {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() {
+                f_sec.push_str(&format!("\n- {}", one_line_preview(trimmed, 200)));
+            }
+        }
+        secondary_sections.push(f_sec);
+    }
+    if !packet.pending_subtasks.is_empty() {
+        secondary_sections.push(format!(
+            "Pending Subtasks: {}",
+            packet.pending_subtasks.join(", ")
+        ));
+    }
+    if !packet.completed_subtasks.is_empty() {
+        secondary_sections.push(format!(
+            "Completed Subtasks: {}",
+            packet.completed_subtasks.join(", ")
+        ));
+    }
+    if !packet.summary.trim().is_empty() {
+        secondary_sections.push(format!(
+            "Summary: {}",
+            one_line_preview(packet.summary.trim(), 500)
+        ));
+    }
+
+    let mut body = sections_priority.join("\n");
+    if body.chars().count() > body_budget {
+        body = crate::context::truncate_for_prompt(&body, body_budget);
+    } else {
+        for sec in secondary_sections {
+            let used = body.chars().count();
+            if used + 1 >= body_budget {
+                break;
+            }
+            let remaining = body_budget - used - 1;
+            if sec.chars().count() <= remaining {
+                body.push('\n');
+                body.push_str(&sec);
+            } else if remaining >= 28 {
+                body.push('\n');
+                body.push_str(&crate::context::truncate_for_prompt(&sec, remaining));
+                break;
+            }
+        }
+    }
+
+    format!("{open_tag}{body}{close_tag}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,5 +1996,38 @@ mod tests {
         assert!(prompt.contains("slides=3"));
         assert!(prompt.contains("word doc: 2"));
         assert!(prompt.contains("empty.docx"));
+    }
+
+    #[test]
+    fn format_session_handoff_prompt_bounds_output_and_prioritizes_verified_artifacts() {
+        let packet = agent_types::SessionHandoffPacket {
+            job_id: "job-1".into(),
+            swarm_id: "swarm-prev".into(),
+            session_turn: 2,
+            round: 1,
+            wave_index: Some(0),
+            goal: "Synthesize Q4 financial variance report with audited spreadsheets".into(),
+            completed_subtasks: vec!["analyst".into(), "auditor".into()],
+            pending_subtasks: vec!["publisher".into()],
+            verified_artifacts: vec![
+                "D:\\ws\\q4_variance.xlsx".into(),
+                "D:\\ws\\audit_notes.md".into(),
+            ],
+            unresolved_findings: vec!["Need executive summary chart".repeat(10)],
+            evaluation_score: Some(88),
+            summary: "Very long prior summary ".repeat(80),
+        };
+
+        let out = format_session_handoff_prompt(&packet, 420);
+        assert!(out.starts_with("<session_handoff>\n"));
+        assert!(out.ends_with("\n</session_handoff>"));
+        assert!(out.chars().count() <= 420, "len={}", out.chars().count());
+        assert!(out.contains("Session Turn: 2"));
+        assert!(out.contains("Round: 1"));
+        assert!(out.contains("Wave: 0"));
+        assert!(out.contains("Score: 88/100"));
+        assert!(out.contains("D:\\ws\\q4_variance.xlsx"));
+        assert!(out.contains("D:\\ws\\audit_notes.md"));
+        assert_eq!(format_session_handoff_prompt(&packet, 0), "");
     }
 }

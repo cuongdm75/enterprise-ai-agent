@@ -655,11 +655,16 @@ async fn crash_recovery_restores_sqlite_checkpoint_and_prevents_duplicate_execut
             .expect("parse_temp_files after resume"),
         expected_temp_files
     );
-    assert_eq!(
-        latest_after
-            .parse_handoff_state()
-            .expect("parse_handoff after resume"),
-        Some(handoff.clone())
+    let latest_handoff = latest_after
+        .parse_handoff_state()
+        .expect("parse_handoff after resume")
+        .expect("completed checkpoint must store SessionHandoffPacket");
+    assert_eq!(latest_handoff["jobId"].as_str(), Some(job_id.as_str()));
+    assert!(
+        latest_handoff["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("status=completed")),
+        "expected completed SessionHandoffPacket summary, got {latest_handoff}"
     );
     // Original paused snapshot stays preserved in the append-only checkpoints table.
     let history = rt2
@@ -671,6 +676,12 @@ async fn crash_recovery_restores_sqlite_checkpoint_and_prevents_duplicate_execut
         .find(|cp| cp.id == saved_checkpoint_id)
         .expect("original paused checkpoint row must be preserved");
     assert_eq!(original_snapshot.status, "paused");
+    assert_eq!(
+        original_snapshot
+            .parse_handoff_state()
+            .expect("parse_handoff original"),
+        Some(handoff.clone())
+    );
     assert_eq!(
         original_snapshot
             .parse_active_session_tools()

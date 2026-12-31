@@ -620,6 +620,36 @@ const RESEARCH_SUBDOMAINS: &[SubtoolSubdomain] = &[
     },
 ];
 
+const ZALO_SUBDOMAINS: &[SubtoolSubdomain] = &[
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Zalo),
+        id: "threads_messages",
+        label: "Threads, Unread Triage, History & Message Search",
+        keywords: &[
+            "status", "thread", "unread", "message", "search", "history", "hoi thoai", "chua doc",
+            "doc tin nhan", "tim tin nhan",
+        ],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Zalo),
+        id: "send_schedule",
+        label: "Send Messages, Files, Scheduling & Read Receipts",
+        keywords: &[
+            "send", "file", "schedule", "cancel", "mark_read", "gui", "hen gio", "huy lich",
+            "da doc", "giao viec",
+        ],
+    },
+    SubtoolSubdomain {
+        domain: Some(AppDomain::Zalo),
+        id: "config_privacy_autoreply",
+        label: "Privacy Consent & Keyword Auto-Reply Rules",
+        keywords: &[
+            "privacy", "consent", "autoreply", "auto_reply", "rule", "quyen rieng tu",
+            "tu dong tra loi",
+        ],
+    },
+];
+
 /// Returns all canonical functional sub-domains defined for `domain`.
 pub fn subdomains_for_domain(domain: AppDomain) -> &'static [SubtoolSubdomain] {
     match domain {
@@ -637,6 +667,7 @@ pub fn subdomains_for_domain(domain: AppDomain) -> &'static [SubtoolSubdomain] {
         AppDomain::Solid => SOLID_SUBDOMAINS,
         AppDomain::Vector => VECTOR_SUBDOMAINS,
         AppDomain::WebResearch => RESEARCH_SUBDOMAINS,
+        AppDomain::Zalo => ZALO_SUBDOMAINS,
     }
 }
 
@@ -729,7 +760,25 @@ pub fn classify_subdomain(
         AppDomain::Solid => classify_solid(sid, &cat),
         AppDomain::Vector => classify_vector(sid, &cat),
         AppDomain::WebResearch => classify_research(sid, &cat),
+        AppDomain::Zalo => classify_zalo(sid, &cat),
     }
+}
+
+fn classify_zalo(sid: &str, cat: &str) -> &'static str {
+    if contains_any(cat, &["privacy", "consent", "autoreply", "auto_reply", "rule"])
+        || contains_any(sid, &["privacy", "autoreply", "auto_reply"])
+    {
+        return "config_privacy_autoreply";
+    }
+    if contains_any(cat, &["send", "file", "schedule", "cancel", "outbound", "receipt"])
+        || contains_any(sid, &["send", "schedule", "cancel", "mark_read"])
+    {
+        if sid.contains("list_scheduled") {
+            return "threads_messages";
+        }
+        return "send_schedule";
+    }
+    "threads_messages"
 }
 
 fn classify_research(sid: &str, cat: &str) -> &'static str {

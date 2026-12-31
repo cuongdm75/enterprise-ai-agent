@@ -42,10 +42,15 @@ pub enum AppDomain {
     WebResearch,
     /// Motion graphics, VFX compositing, keyframes, and alpha overlays (`.ecproj`, `.aep`).
     ///
-    /// **MUST remain at the end of `AppDomain` and `AppDomain::all()`** so existing
-    /// `subtool_index.rs` binary shard wire codes (`1..=13`) remain backwards-compatible
-    /// and `Effect` encodes as `14`.
+    /// **MUST remain immediately after `WebResearch`** so existing `subtool_index.rs` binary
+    /// shard wire codes (`1..=13`) remain backwards-compatible and `Effect` encodes as `14`.
     Effect,
+    /// Zalo / ctdozlite personal & group messaging, unread triage, and scheduling (`zalo`).
+    ///
+    /// **MUST remain at the end of `AppDomain` and `AppDomain::all()`** so existing
+    /// `subtool_index.rs` binary shard wire codes (`1..=14`) remain backwards-compatible
+    /// and `Zalo` encodes as `15`.
+    Zalo,
 }
 
 impl AppDomain {
@@ -66,6 +71,7 @@ impl AppDomain {
             Self::Note,
             Self::WebResearch,
             Self::Effect,
+            Self::Zalo,
         ]
     }
 
@@ -88,6 +94,7 @@ impl AppDomain {
             Self::Film => "media.video",
             Self::Effect => "media.effect",
             Self::Mail => "comm.mail",
+            Self::Zalo => "comm.zalo",
             Self::Note => "knowledge.note",
             Self::WebResearch => "research.web",
         }
@@ -100,7 +107,7 @@ impl AppDomain {
             Self::AutoCad | Self::Solid => "cad",
             Self::Fig | Self::Vector => "design",
             Self::Photo | Self::Film | Self::Effect => "media",
-            Self::Mail => "comm",
+            Self::Mail | Self::Zalo => "comm",
             Self::Note => "knowledge",
             Self::WebResearch => "research",
         }
@@ -123,6 +130,7 @@ impl AppDomain {
             "media.video" | "media.film" => Some(Self::Film),
             "media.effect" | "media.vfx" | "media.motion" => Some(Self::Effect),
             "comm.mail" | "comm.email" => Some(Self::Mail),
+            "comm.zalo" | "comm.ctdozlite" => Some(Self::Zalo),
             "knowledge.note" | "knowledge.notes" => Some(Self::Note),
             "research.web" | "research" => Some(Self::WebResearch),
             _ => None,
@@ -146,6 +154,7 @@ impl AppDomain {
             Self::Note => "note",
             Self::WebResearch => "research",
             Self::Effect => "effect",
+            Self::Zalo => "zalo",
         }
     }
 
@@ -166,6 +175,7 @@ impl AppDomain {
             Self::Note => "note",
             Self::WebResearch => "research",
             Self::Effect => "effect",
+            Self::Zalo => "zalo",
         }
     }
 
@@ -294,6 +304,7 @@ impl AppDomain {
                 "motion-graphics",
                 "craft-effect",
             ],
+            Self::Zalo => &["zalo", "ctdozlite", "zalo-lite", "zalolite"],
         }
     }
 
@@ -685,6 +696,25 @@ impl AppDomain {
                 "intro chuyen dong",
                 "chinh sua vfx",
                 "effect mcp",
+            ],
+            Self::Zalo => &[
+                "zalo",
+                "ctdozlite",
+                "zalo lite",
+                "tin nhan zalo",
+                "nhan tin zalo",
+                "doc zalo",
+                "doc tin nhan",
+                "tin chua doc",
+                "chua doc",
+                "hoi thoai zalo",
+                "nhom zalo",
+                "gui zalo",
+                "giao viec zalo",
+                "phan cong zalo",
+                "hen gio gui",
+                "tu dong tra loi",
+                "tong hop viec zalo",
             ],
         }
     }
@@ -1614,9 +1644,11 @@ mod tests {
 
     #[test]
     fn effect_domain_appended_at_end_and_disambiguated() {
-        // Wire-code backwards compatibility: Effect must stay at the END (index 13, code 14).
-        assert_eq!(AppDomain::all().last(), Some(&AppDomain::Effect));
-        assert_eq!(AppDomain::all().len(), 14);
+        // Wire-code backwards compatibility: Effect stays at index 13 (code 14),
+        // Zalo is appended at the END (index 14, code 15).
+        assert_eq!(AppDomain::all().get(13), Some(&AppDomain::Effect));
+        assert_eq!(AppDomain::all().last(), Some(&AppDomain::Zalo));
+        assert_eq!(AppDomain::all().len(), 15);
         assert_eq!(AppDomain::Effect.domain_scope(), "media.effect");
         assert_eq!(AppDomain::Effect.domain_category(), "media");
         assert_eq!(AppDomain::Effect.canonical_name(), "effect");
@@ -1705,5 +1737,35 @@ mod tests {
 
         // Low-confidence / ambiguous prompt without domain terms.
         assert!(AppDomain::infer_from_query("thiết kế giúp tôi thứ gì đó đẹp").is_empty());
+    }
+
+    #[test]
+    fn zalo_domain_appended_at_end_preserving_wire_codes() {
+        assert_eq!(AppDomain::all().get(13), Some(&AppDomain::Effect));
+        assert_eq!(AppDomain::all().get(14), Some(&AppDomain::Zalo));
+        assert_eq!(AppDomain::all().last(), Some(&AppDomain::Zalo));
+        assert_eq!(AppDomain::Zalo.domain_scope(), "comm.zalo");
+        assert_eq!(AppDomain::Zalo.domain_category(), "comm");
+        assert_eq!(AppDomain::Zalo.canonical_name(), "zalo");
+        assert_eq!(AppDomain::Zalo.canonical_server_id(), "zalo");
+        for alias in ["zalo", "ctdozlite", "zalo-lite", "zalolite"] {
+            assert_eq!(AppDomain::from_server_id(alias), Some(AppDomain::Zalo));
+            assert!(AppDomain::Zalo.matches_server(alias));
+        }
+        assert_eq!(AppDomain::from_domain_scope("comm.zalo"), Some(AppDomain::Zalo));
+        assert_eq!(domain_scope_for_server("zalo"), Some("comm.zalo"));
+        assert_eq!(domain_scope_for_server("ctdozlite"), Some("comm.zalo"));
+        assert_eq!(
+            serde_json::to_string(&AppDomain::Zalo).unwrap(),
+            "\"zalo\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AppDomain>("\"zalo\"").unwrap(),
+            AppDomain::Zalo
+        );
+        assert!(
+            AppDomain::infer_from_query("Đọc tin nhắn chưa đọc trên Zalo và phân công việc")
+                .contains(&AppDomain::Zalo)
+        );
     }
 }

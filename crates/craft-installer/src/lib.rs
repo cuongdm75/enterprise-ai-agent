@@ -539,7 +539,14 @@ impl CraftInstaller {
             if !app.binary_path.is_file() || app.mcp_args.is_empty() {
                 return None;
             }
-            let args = sanitize_artcraft_mcp_args(app_name, &app.mcp_args);
+            let args = if app_name == "zalo"
+                && app.mcp_args.iter().any(|a| a == "--mcp")
+                && !has_data_dir_flag(&app.mcp_args)
+            {
+                zalo_mcp_args_for_binary(&app.binary_path, &self.apps_dir)
+            } else {
+                sanitize_artcraft_mcp_args(app_name, &app.mcp_args)
+            };
             Some(McpServerConfig::stdio(
                 app.binary_path.to_string_lossy().to_string(),
                 args,
@@ -551,6 +558,7 @@ impl CraftInstaller {
         let (cli_candidates, fallback_candidates) = candidate_binary_names(app_name);
         let app_dir_name = artcraft_app_dir_name(app_name);
         let mut search_dirs: Vec<PathBuf> = Vec::new();
+        let mut app_specific_dirs: Vec<PathBuf> = Vec::new();
         let mut version_dirs: Vec<PathBuf> = Vec::new();
 
         // Check installed apps subdirs first (sorted descending by semver so 0.10.0 > 0.9.0)
@@ -561,37 +569,90 @@ impl CraftInstaller {
             version_dirs = entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !n.starts_with('.'))
+                })
                 .collect();
             version_dirs.sort_by(|a, b| compare_version_dirs_desc(a, b));
             search_dirs.extend(version_dirs.iter().cloned());
         }
+
+        // For Zalo (`ctdozlite`), strongly prefer a portable version dir holding real session
+        // data (`session.json` or non-empty `accounts/*_history.db`) over an empty newer dir
+        // (e.g. `0.1.8` auto-updated in-place to `0.2.1` vs freshly downloaded empty `0.2.1`).
+        if app_name == "zalo" {
+            let expected_fallback = cli_candidates
+                .first()
+                .or_else(|| fallback_candidates.first())
+                .cloned()
+                .unwrap_or_default();
+            let mut best_session: Option<(ZaloSessionScore, usize, PathBuf)> = None;
+            for (rank, dir) in version_dirs.iter().enumerate() {
+                let candidate = cli_candidates
+                    .iter()
+                    .chain(fallback_candidates.iter())
+                    .map(|name| dir.join(name))
+                    .find(|p| p.is_file())
+                    .or_else(|| {
+                        find_installed_binary_rel(dir, app_name, &expected_fallback)
+                            .map(|rel| dir.join(rel))
+                            .filter(|p| p.is_file())
+                    });
+                if let Some(bin_path) = candidate
+                    && let Some(score) = zalo_session_score(dir)
+                {
+                    let is_better = match &best_session {
+                        None => true,
+                        Some((best_score, best_rank, _)) => {
+                            score > *best_score || (score == *best_score && rank < *best_rank)
+                        }
+                    };
+                    if is_better {
+                        best_session = Some((score, rank, bin_path));
+                    }
+                }
+            }
+            if let Some((_, _, bin_path)) = best_session {
+                return Some(bin_path);
+            }
+        }
+
         search_dirs.push(self.apps_dir.clone());
 
         if let Some(pf) = std::env::var_os("ProgramFiles") {
             let pf_path = PathBuf::from(pf);
-            search_dirs.push(pf_path.join("ArtCraft").join(app_dir_name));
-            search_dirs.push(pf_path.join(app_dir_name));
+            app_specific_dirs.push(pf_path.join("ArtCraft").join(app_dir_name));
+            app_specific_dirs.push(pf_path.join(app_dir_name));
         } else if cfg!(windows) {
             let pf_path = PathBuf::from(r"C:\Program Files");
-            search_dirs.push(pf_path.join("ArtCraft").join(app_dir_name));
-            search_dirs.push(pf_path.join(app_dir_name));
+            app_specific_dirs.push(pf_path.join("ArtCraft").join(app_dir_name));
+            app_specific_dirs.push(pf_path.join(app_dir_name));
         }
         if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
             let pf86_path = PathBuf::from(pf86);
-            search_dirs.push(pf86_path.join("ArtCraft").join(app_dir_name));
-            search_dirs.push(pf86_path.join(app_dir_name));
+            app_specific_dirs.push(pf86_path.join("ArtCraft").join(app_dir_name));
+            app_specific_dirs.push(pf86_path.join(app_dir_name));
         }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let base = PathBuf::from(local_app_data);
-            search_dirs.push(base.join("Programs").join("ArtCraft").join(app_dir_name));
-            search_dirs.push(base.join("Programs").join(app_dir_name));
-            search_dirs.push(base.join("ArtCraft").join(app_dir_name));
-            search_dirs.push(base.join(app_dir_name));
+            app_specific_dirs.push(base.join("Programs").join("ArtCraft").join(app_dir_name));
+            app_specific_dirs.push(base.join("Programs").join(app_dir_name));
+            app_specific_dirs.push(base.join("ArtCraft").join(app_dir_name));
+            app_specific_dirs.push(base.join(app_dir_name));
             search_dirs.push(base.join("ArtCraft").join("bin"));
             search_dirs.push(base.join("Craft").join("bin"));
             search_dirs.push(base.join("Programs").join("ArtCraft"));
         }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let base = PathBuf::from(app_data);
+            app_specific_dirs.push(base.join("ArtCraft").join(app_dir_name));
+            app_specific_dirs.push(base.join("Programs").join(app_dir_name));
+            app_specific_dirs.push(base.join(app_dir_name));
+        }
+        search_dirs.extend(app_specific_dirs.iter().cloned());
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             let h = PathBuf::from(home);
             search_dirs.push(h.join(".local").join("bin"));
@@ -619,12 +680,13 @@ impl CraftInstaller {
             }
         }
         // Fallback for versioned portable binaries (e.g., ctdozlite-0.1.6-portable-windows-x86_64.exe)
+        // in managed version dirs and app-specific install directories (skip generic PATH dirs).
         let expected_fallback = cli_candidates
             .first()
             .or_else(|| fallback_candidates.first())
             .cloned()
             .unwrap_or_default();
-        for dir in &version_dirs {
+        for dir in version_dirs.iter().chain(app_specific_dirs.iter()) {
             if let Some(rel) = find_installed_binary_rel(dir, app_name, &expected_fallback) {
                 let candidate = dir.join(rel);
                 if candidate.is_file() {
@@ -632,6 +694,68 @@ impl CraftInstaller {
                 }
             }
         }
+
+        // Best-effort Windows Uninstall Registry + Start Menu `.lnk` fallback (only when nothing
+        // was found in managed/standard locations above).
+        #[cfg(windows)]
+        {
+            let needles = [app_dir_name, app_name];
+            let mut extra_targets = discover_windows_uninstall_dirs(&needles);
+            extra_targets.extend(discover_start_menu_shortcut_targets(&needles));
+            for target in extra_targets {
+                if target.is_file() {
+                    let target_name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let matches_exact = cli_candidates
+                        .iter()
+                        .chain(fallback_candidates.iter())
+                        .any(|c| c.eq_ignore_ascii_case(&target_name));
+                    let matches_prefix = !expected_fallback.is_empty()
+                        && Path::new(&expected_fallback)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|stem| {
+                                let lower = stem.to_ascii_lowercase();
+                                (target_name.starts_with(&format!("{lower}-"))
+                                    || target_name.starts_with(&format!("{lower}_")))
+                                    && target_name.ends_with(".exe")
+                                    && !target_name.contains("setup")
+                                    && !target_name.contains("unins")
+                            });
+                    if matches_exact || matches_prefix {
+                        return Some(target);
+                    }
+                    if let Some(parent) = target.parent()
+                        && let Some(rel) =
+                            find_installed_binary_rel(parent, app_name, &expected_fallback)
+                    {
+                        let candidate = parent.join(rel);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                } else if target.is_dir() {
+                    for name in cli_candidates.iter().chain(fallback_candidates.iter()) {
+                        let candidate = target.join(name);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                    if let Some(rel) =
+                        find_installed_binary_rel(&target, app_name, &expected_fallback)
+                    {
+                        let candidate = target.join(rel);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
         None
     }
 
@@ -649,7 +773,9 @@ impl CraftInstaller {
             ));
         }
         let sha256 = sha256_file(&resolved_path)?;
-        let should_probe_version = !mcp_args.is_empty() && app_name != "skylark";
+        let app_lower = app_name.trim().to_ascii_lowercase();
+        let should_probe_version =
+            !mcp_args.is_empty() && !matches!(app_lower.as_str(), "skylark" | "zalo");
         let resolved_version = version
             .filter(|v| !v.trim().is_empty())
             .or_else(|| should_probe_version.then(|| probe_binary_version(&resolved_path)).flatten())
@@ -708,6 +834,340 @@ impl CraftInstaller {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ZaloSessionScore {
+    has_session_json: bool,
+    newest_mtime_ns: u128,
+    history_db_bytes: u64,
+}
+
+fn file_mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn zalo_session_score(dir: &Path) -> Option<ZaloSessionScore> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let session_path = dir.join("session.json");
+    let (has_session_json, mut newest_mtime_ns) = match fs::metadata(&session_path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => (true, file_mtime_ns(&meta)),
+        _ => (false, 0),
+    };
+    let mut history_db_bytes = 0u64;
+    let accounts_dir = dir.join("accounts");
+    if accounts_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&accounts_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with("_history.db") {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                if meta.len() > history_db_bytes {
+                    history_db_bytes = meta.len();
+                }
+                let mt = file_mtime_ns(&meta);
+                if mt > newest_mtime_ns {
+                    newest_mtime_ns = mt;
+                }
+            }
+        }
+    }
+    if has_session_json || history_db_bytes > 0 {
+        Some(ZaloSessionScore {
+            has_session_json,
+            newest_mtime_ns,
+            history_db_bytes,
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `dir` holds real Zalo (`ctdozlite`) session data (`session.json` or a
+/// non-empty `accounts/*_history.db`).
+pub fn has_zalo_session_data(dir: &Path) -> bool {
+    zalo_session_score(dir).is_some()
+}
+
+/// Finds the preferred Zalo (`ctdozlite`) data directory containing real session data across
+/// `binary_path.parent()` (if provided) and `<apps_dir>/zalo/*` (preferring `session.json`,
+/// newest modified timestamp, and largest `accounts/*_history.db`).
+pub fn find_preferred_zalo_data_dir(
+    apps_dir: &Path,
+    binary_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.iter().any(|existing| existing == &p) {
+            candidates.push(p);
+        }
+    };
+    if let Some(bin) = binary_path
+        && let Some(parent) = bin.parent()
+    {
+        push_unique(parent.to_path_buf());
+    }
+    let zalo_root = apps_dir.join("zalo");
+    if zalo_root.is_dir() {
+        if let Ok(entries) = fs::read_dir(&zalo_root) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| !n.starts_with('.'))
+                })
+                .collect();
+            subdirs.sort_by(|a, b| compare_version_dirs_desc(a, b));
+            for d in subdirs {
+                push_unique(d);
+            }
+        }
+        push_unique(zalo_root);
+    }
+
+    let mut best: Option<(ZaloSessionScore, PathBuf)> = None;
+    for dir in candidates {
+        if let Some(score) = zalo_session_score(&dir)
+            && best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, dir));
+        }
+    }
+    best.map(|(_, dir)| dir)
+}
+
+/// Returns `true` when `args` already contains `--data-dir <path>` or `--data-dir=<path>`.
+pub fn has_data_dir_flag(args: &[String]) -> bool {
+    has_non_empty_flag_value(args, "--data-dir")
+}
+
+/// Builds the MCP launch arguments for Zalo (`ctdozlite`), passing `--data-dir <preferred_dir>`
+/// when real session data is discovered so `--mcp` never writes an empty `zalo_history.db` into
+/// `%TEMP%`.
+pub fn zalo_mcp_args_for_binary(binary_path: &Path, apps_dir: &Path) -> Vec<String> {
+    if let Some(data_dir) = find_preferred_zalo_data_dir(apps_dir, Some(binary_path)) {
+        vec![
+            "--mcp".to_string(),
+            "--data-dir".to_string(),
+            data_dir.to_string_lossy().to_string(),
+        ]
+    } else {
+        vec!["--mcp".to_string()]
+    }
+}
+
+#[cfg(windows)]
+fn parse_uninstall_registry_output(output: &str, needles: &[&str]) -> Vec<PathBuf> {
+    let lowered: Vec<String> = needles
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lowered.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("InstallLocation")
+            .or_else(|| trimmed.strip_prefix("DisplayIcon"))
+        else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        // `reg query` format: `<Name>    REG_SZ    <Value...>`
+        let value_start = rest
+            .find("REG_")
+            .and_then(|idx| rest[idx..].find(char::is_whitespace).map(|w| idx + w))
+            .map(|idx| rest[idx..].trim());
+        let Some(raw_val) = value_start else {
+            continue;
+        };
+        let cleaned = raw_val
+            .trim()
+            .trim_matches('"')
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if cleaned.is_empty() {
+            continue;
+        }
+        let cleaned_lower = cleaned.to_ascii_lowercase();
+        if lowered.iter().any(|n| cleaned_lower.contains(n.as_str())) {
+            let pb = PathBuf::from(cleaned);
+            if !results.contains(&pb) {
+                results.push(pb);
+            }
+        }
+    }
+    results
+}
+
+#[cfg(windows)]
+fn discover_windows_uninstall_dirs(needles: &[&str]) -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let roots = [
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(output) = Command::new("reg")
+            .args(["query", root, "/s"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for p in parse_uninstall_registry_output(&text, needles) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Minimal MS-SHLLINK (`LocalBasePath`) parser for reading Windows `.lnk` target paths without
+/// spawning PowerShell or COM automation.
+#[cfg(windows)]
+fn parse_lnk_local_base_path(bytes: &[u8]) -> Option<PathBuf> {
+    // ShellLinkHeader is 76 bytes; header size at [0..4] must be 0x4C.
+    if bytes.len() < 76 || u32::from_le_bytes(bytes[0..4].try_into().ok()?) != 0x4C {
+        return None;
+    }
+    let link_flags = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    let has_id_list = (link_flags & 0x01) != 0;
+    let has_link_info = (link_flags & 0x02) != 0;
+    if !has_link_info {
+        return None;
+    }
+    let mut offset = 76usize;
+    if has_id_list {
+        let id_list_size = u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?) as usize;
+        offset = offset.checked_add(2)?.checked_add(id_list_size)?;
+    }
+    let link_info_size = u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize;
+    let link_info_header_size =
+        u32::from_le_bytes(bytes.get(offset + 4..offset + 8)?.try_into().ok()?) as usize;
+    let link_info_flags =
+        u32::from_le_bytes(bytes.get(offset + 8..offset + 12)?.try_into().ok()?) as u32;
+    let end = offset.checked_add(link_info_size)?.min(bytes.len());
+    // Bit 0: VolumeIDAndLocalBasePath
+    if (link_info_flags & 0x01) == 0 || link_info_header_size < 0x1C {
+        return None;
+    }
+    let local_base_offset =
+        u32::from_le_bytes(bytes.get(offset + 16..offset + 20)?.try_into().ok()?) as usize;
+    let str_start = offset.checked_add(local_base_offset)?;
+    if str_start >= end {
+        return None;
+    }
+    let slice = &bytes[str_start..end];
+    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let text = String::from_utf8_lossy(&slice[..nul]).trim().to_string();
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+#[cfg(windows)]
+fn discover_start_menu_shortcut_targets(needles: &[&str]) -> Vec<PathBuf> {
+    let lowered: Vec<String> = needles
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lowered.is_empty() {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(prog_data) = std::env::var_os("ProgramData") {
+        roots.push(
+            PathBuf::from(prog_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    let mut targets = Vec::new();
+    fn walk_lnk(dir: &Path, depth: usize, lowered: &[String], out: &mut Vec<PathBuf>) {
+        if depth == 0 || !dir.is_dir() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk_lnk(&p, depth - 1, lowered, out);
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            {
+                let name_lower = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if lowered.iter().any(|n| name_lower.contains(n.as_str()))
+                    && let Ok(bytes) = fs::read(&p)
+                    && let Some(target) = parse_lnk_local_base_path(&bytes)
+                    && !out.contains(&target)
+                {
+                    out.push(target);
+                }
+            }
+        }
+    }
+    for root in roots {
+        walk_lnk(&root, 3, &lowered, &mut targets);
+    }
+    targets
 }
 
 pub fn artcraft_app_dir_name(app_name: &str) -> &'static str {
@@ -4903,6 +5363,117 @@ mod tests {
         assert_eq!(
             fs::read(staging_dir.join("custom-cli.exe")).unwrap(),
             b"raw-binary-bytes"
+        );
+    }
+
+    #[test]
+    fn zalo_prefers_session_bearing_dir_over_empty_newer_version() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let v018 = apps_dir.join("zalo").join("0.1.8");
+        let v021 = apps_dir.join("zalo").join("0.2.1");
+        fs::create_dir_all(v018.join("accounts")).unwrap();
+        fs::create_dir_all(&v021).unwrap();
+
+        let bin_018 = v018.join("ctdozlite-0.1.8-portable-windows-x86_64.exe");
+        let bin_021 = v021.join("ctdozlite-0.2.1-portable-windows-x86_64.exe");
+        fs::write(&bin_018, b"ctdoz-018").unwrap();
+        fs::write(&bin_021, b"ctdoz-021").unwrap();
+
+        // 0.1.8 holds real session.json + non-empty accounts/*_history.db
+        fs::write(v018.join("session.json"), br#"{"uid":"123"}"#).unwrap();
+        fs::write(v018.join("accounts").join("123_history.db"), b"sqlite-data").unwrap();
+
+        // 0.2.1 only has a 0-byte zalo_history.db and no session.json/accounts
+        fs::write(v021.join("zalo_history.db"), b"").unwrap();
+
+        assert!(has_zalo_session_data(&v018));
+        assert!(!has_zalo_session_data(&v021));
+
+        let installer = CraftInstaller::new(apps_dir.clone());
+        let discovered = installer.discover_local_binary("zalo").unwrap();
+        assert_eq!(discovered, bin_018);
+
+        let preferred_dir = find_preferred_zalo_data_dir(&apps_dir, Some(&bin_021)).unwrap();
+        assert_eq!(preferred_dir, v018);
+
+        let args = zalo_mcp_args_for_binary(&bin_021, &apps_dir);
+        assert_eq!(
+            args,
+            vec![
+                "--mcp".to_string(),
+                "--data-dir".to_string(),
+                v018.to_string_lossy().to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn zalo_mcp_args_omits_data_dir_when_no_session_exists() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let v021 = apps_dir.join("zalo").join("0.2.1");
+        fs::create_dir_all(&v021).unwrap();
+        let bin_021 = v021.join("ctdozlite-0.2.1-portable-windows-x86_64.exe");
+        fs::write(&bin_021, b"ctdoz-021").unwrap();
+        fs::write(v021.join("zalo_history.db"), b"").unwrap();
+
+        assert!(!has_zalo_session_data(&v021));
+        assert_eq!(
+            zalo_mcp_args_for_binary(&bin_021, &apps_dir),
+            vec!["--mcp".to_string()]
+        );
+    }
+
+    #[test]
+    fn register_local_binary_skips_version_probe_for_zalo() {
+        let tmp = TempDir::new().unwrap();
+        let apps_dir = tmp.path().join("apps");
+        let bin = tmp.path().join("ctdozlite.exe");
+        // Not a valid executable; if register_local_binary attempted to spawn `--version` it
+        // would stall/fail or return something other than "local" on a real probe binary.
+        #[cfg(windows)]
+        {
+            fs::write(&bin, b"@echo off\r\necho 9.9.9\r\n").unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&bin, b"#!/bin/sh\necho 9.9.9\n").unwrap();
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+        }
+        let installer = CraftInstaller::new(apps_dir);
+        let inst = installer
+            .register_local_binary("zalo", &bin, vec!["--mcp".to_string()], None)
+            .unwrap();
+        assert_eq!(
+            inst.version, "local",
+            "zalo must never be spawned with --version during register_local_binary"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_uninstall_registry_output_matches_target_app() {
+        let sample = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\ctdozlite
+    DisplayName    REG_SZ    Zalo Lite
+    InstallLocation    REG_SZ    "C:\Apps\ctdozlite"
+    DisplayIcon    REG_SZ    C:\Apps\ctdozlite\ctdozlite.exe,0
+
+HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Uninstall\OtherApp
+    DisplayName    REG_SZ    Other
+    InstallLocation    REG_SZ    C:\Program Files\Other
+"#;
+        let found = parse_uninstall_registry_output(sample, &["ctdozlite", "zalo"]);
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from(r"C:\Apps\ctdozlite"),
+                PathBuf::from(r"C:\Apps\ctdozlite\ctdozlite.exe"),
+            ]
         );
     }
 }

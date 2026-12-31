@@ -168,6 +168,9 @@
     webChannelRequestId: null,
     webChannelCtx: null,
     webChannelActiveXhrs: new Set(),
+    openWebChannelXhrs: new Set(),
+    preOpenedWebChannelXhrs: new WeakSet(),
+    preOpenedWebChannelRequestId: null,
     webChannelRotateTimer: null,
     webChannelGraceStartedAt: 0,
     streamStartWatchdog: null,
@@ -183,6 +186,9 @@
     recentUnmatchedPostPaths: [],
     recentUnmatchedGetPaths: [],
     lastSubmitDiag: null,
+    lastUploadDiag: null,
+    preSendGeminiNodes: null,
+    preSendGeminiActiveNodes: null,
     domFallbackObserver: null,
     domFallbackArmTimer: null,
     domFallbackPollTimer: null,
@@ -224,15 +230,24 @@
       return;
     }
     clearWebChannelRotateTimer();
-    const xhrsToAbort = abortActive ? Array.from(state.webChannelActiveXhrs) : [];
+    const xhrsToRelease = Array.from(state.webChannelActiveXhrs);
     state.webChannelActiveXhrs.clear();
     state.webChannelCtx = null;
     state.webChannelRequestId = null;
+    if (!reqId || state.preOpenedWebChannelRequestId === reqId) {
+      state.preOpenedWebChannelRequestId = null;
+    }
     state.webChannelGraceStartedAt = 0;
-    for (const x of xhrsToAbort) {
-      try {
-        x.abort();
-      } catch (_) {}
+    for (const x of xhrsToRelease) {
+      if (x && x.__eaaActiveBinding && (!reqId || x.__eaaActiveBinding.reqId === reqId)) {
+        x.__eaaActiveBinding = null;
+      }
+      if (abortActive && x && !state.preOpenedWebChannelXhrs.has(x)) {
+        try {
+          x.__eaaAbortedByBridge = true;
+          x.abort();
+        } catch (_) {}
+      }
     }
   }
 
@@ -276,8 +291,9 @@
       state.streamBoundRequestId = null;
     }
     resetWebChannelState(reqId, true);
-    if (xhrToAbort) {
+    if (xhrToAbort && !state.preOpenedWebChannelXhrs.has(xhrToAbort)) {
       try {
+        xhrToAbort.__eaaAbortedByBridge = true;
         xhrToAbort.abort();
       } catch (_) {}
     }
@@ -353,7 +369,7 @@
         state.streamBoundRequestId = null;
       }
       if (state.webChannelRequestId === reqId) {
-        resetWebChannelState(reqId, true);
+        resetWebChannelState(reqId, Boolean(error));
       }
       return;
     }
@@ -863,8 +879,11 @@
           };
         }
         if (errType === "authentication_error" || errType === "permission_error") {
+          const authTag =
+            errType === "permission_error" ? "claude_permission_error" : "claude_auth_error";
           return {
-            error: "AUTH_REQUIRED: " + errType + " - " + errMsg,
+            error:
+              "AUTH_REQUIRED: " + errType + " - " + errMsg + " [auth_reason=" + authTag + "]",
           };
         }
         return { error: errMsg };
@@ -954,8 +973,10 @@
 
   function classifyGeminiRpcError(code) {
     if (code === 8) return "RATE_LIMITED: Gemini RPC error code 8 (RESOURCE_EXHAUSTED)";
-    if (code === 16) return "AUTH_REQUIRED: Gemini RPC error code 16 (UNAUTHENTICATED)";
-    if (code === 7) return "AUTH_REQUIRED: Gemini RPC error code 7 (PERMISSION_DENIED)";
+    if (code === 16)
+      return "AUTH_REQUIRED: Gemini RPC error code 16 (UNAUTHENTICATED) [auth_reason=rpc_unauthenticated]";
+    if (code === 7)
+      return "AUTH_REQUIRED: Gemini RPC error code 7 (PERMISSION_DENIED) [auth_reason=rpc_permission_denied]";
     return "GEMINI_RPC_ERROR: code " + String(code);
   }
 
@@ -1086,7 +1107,7 @@
   }
 
   function decodeGeminiWebChannelProto(b64) {
-    const result = { text: null, thinking: false, done: false };
+    const result = { text: null, thinking: false, explicitThinking: false, done: false };
     const bytes = base64ToBytes(b64);
     if (!bytes || bytes.length === 0) return result;
     const root = parseProtoMap(bytes, 0, bytes.length);
@@ -1167,11 +1188,13 @@
                       (mc[38] && mc[38].some((e) => e.wireType === 2 && e.end > e.start))
                     ) {
                       result.thinking = true;
+                      result.explicitThinking = true;
                     }
                   }
                 }
               } else if (m44[2]) {
                 result.thinking = true;
+                result.explicitThinking = true;
               }
             }
           }
@@ -1190,7 +1213,7 @@
     return result;
   }
 
-  function processGeminiWebChannelFrame(frame, requestId, streamCtx) {
+  function processGeminiWebChannelFrame(frame, requestId, streamCtx, onRealPayload) {
     if (!Array.isArray(frame)) return false;
     for (const entry of frame) {
       if (!Array.isArray(entry) || entry.length < 2) continue;
@@ -1228,6 +1251,14 @@
       }
 
       const decoded = decodeGeminiWebChannelProto(first);
+      if (
+        onRealPayload &&
+        ((decoded.text !== null && decoded.text.length > 0) ||
+          decoded.explicitThinking ||
+          decoded.done)
+      ) {
+        onRealPayload();
+      }
       if (decoded.text !== null && decoded.text.length > 0) {
         clearDomFallback();
         if (streamCtx) streamCtx.hasExtractedText = true;
@@ -1242,6 +1273,104 @@
       }
     }
     return false;
+  }
+
+  function findWebChannelTailOffset(text) {
+    if (!text) return { offset: 0, skipChars: 0 };
+    const isAsciiOnly = (str, from, to) => {
+      for (let i = from; i < to; i++) {
+        if (str.charCodeAt(i) > 127) return false;
+      }
+      return true;
+    };
+    let pos = 0;
+    const len = text.length;
+    while (pos < len) {
+      while (pos < len && (text[pos] === "\n" || text[pos] === "\r" || text[pos] === " ")) {
+        pos++;
+      }
+      if (pos >= len) return { offset: len, skipChars: 0 };
+      const nlIdx = text.indexOf("\n", pos);
+      if (nlIdx === -1) {
+        return { offset: len, skipChars: 0 };
+      }
+      const header = text.slice(pos, nlIdx).trim();
+      if (header === ")]}'") {
+        pos = nlIdx + 1;
+        continue;
+      }
+      if (/^\d+$/.test(header)) {
+        const frameLen = parseInt(header, 10);
+        const payloadStart = nlIdx + 1;
+        if (payloadStart >= len) {
+          return { offset: len, skipChars: 0 };
+        }
+        const firstChar = text[payloadStart];
+        if (
+          firstChar !== "[" &&
+          firstChar !== "{" &&
+          firstChar !== " " &&
+          firstChar !== "\n" &&
+          firstChar !== "\r"
+        ) {
+          return { offset: len, skipChars: 0 };
+        }
+        if (payloadStart + frameLen > len) {
+          const nextNl = text.indexOf("\n", payloadStart);
+          if (nextNl !== -1) {
+            const lineCandidate = text.slice(payloadStart, nextNl).trim();
+            try {
+              JSON.parse(lineCandidate);
+              pos = nextNl + 1;
+              continue;
+            } catch (_) {
+              return { offset: len, skipChars: 0 };
+            }
+          }
+          if (!isAsciiOnly(text, payloadStart, len)) {
+            return { offset: len, skipChars: 0 };
+          }
+          return { offset: len, skipChars: payloadStart + frameLen - len };
+        }
+        const nextPos = payloadStart + frameLen;
+        const nextNl = text.indexOf("\n", payloadStart);
+        if (nextNl !== -1 && nextNl < nextPos) {
+          const lineCandidate = text.slice(payloadStart, nextNl).trim();
+          try {
+            JSON.parse(lineCandidate);
+            pos = nextNl + 1;
+            continue;
+          } catch (_) {}
+        }
+        let afterPos = nextPos;
+        while (
+          afterPos < len &&
+          (text[afterPos] === "\n" || text[afterPos] === "\r" || text[afterPos] === " ")
+        ) {
+          afterPos++;
+        }
+        const looksAlignedAfter =
+          afterPos >= len ||
+          (text[afterPos] >= "0" && text[afterPos] <= "9") ||
+          text.startsWith(")]}'", afterPos);
+        const endChar = text.slice(payloadStart, nextPos).trimEnd().slice(-1);
+        if (!looksAlignedAfter || (endChar !== "]" && endChar !== "}")) {
+          if (nextNl !== -1) {
+            const lineCandidate = text.slice(payloadStart, nextNl).trim();
+            try {
+              JSON.parse(lineCandidate);
+              pos = nextNl + 1;
+              continue;
+            } catch (_) {}
+          }
+          return { offset: len, skipChars: 0 };
+        }
+        pos = nextPos;
+        continue;
+      }
+      return { offset: len, skipChars: 0 };
+    }
+    return { offset: len, skipChars: 0 };
   }
 
   function drainWebChannelFrames(buffer, onFrame) {
@@ -1408,7 +1537,14 @@
         if (streamCtx && !streamCtx.hasExtractedText) {
           const pageStatus = detectPageState(true);
           if (pageStatus === "login_required" || pageStatus === "attention_needed") {
-            emitChunk(requestId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+            emitChunk(
+              requestId,
+              "",
+              true,
+              "AUTH_REQUIRED: Gemini session requires attention [auth_reason=empty_stream_" +
+                pageStatus +
+                "]"
+            );
           } else {
             emitChunk(
               requestId,
@@ -1497,8 +1633,17 @@
       return;
     }
     if (status === 401 || status === 403) {
-      emitBridgeEvent("attention_needed", "HTTP " + status + " auth required");
-      emitChunk(requestId, "", true, "AUTH_REQUIRED: HTTP " + status);
+      const authTag = "fetch_http_" + status;
+      emitBridgeEvent(
+        "attention_needed",
+        "HTTP " + status + " auth required [auth_reason=" + authTag + "]"
+      );
+      emitChunk(
+        requestId,
+        "",
+        true,
+        "AUTH_REQUIRED: HTTP " + status + " [auth_reason=" + authTag + "]"
+      );
       return;
     }
     if (status >= 400) {
@@ -1587,7 +1732,14 @@
         ) {
           const pageStatus = detectPageState(true);
           if (pageStatus === "login_required" || pageStatus === "attention_needed") {
-            emitChunk(requestId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+            emitChunk(
+              requestId,
+              "",
+              true,
+              "AUTH_REQUIRED: Gemini session requires attention [auth_reason=empty_fetch_" +
+                pageStatus +
+                "]"
+            );
           } else {
             emitChunk(
               requestId,
@@ -1693,9 +1845,11 @@
     };
   }
 
+  let attachOpenWebChannelXhrs = () => 0;
+
   // Also intercept XMLHttpRequest for providers (notably Google Gemini / Wiz `StreamGenerate`)
   // that stream responses over XHR `onprogress` rather than `window.fetch`.
-  // Fast-path: zero overhead when no EAA request is active or URL does not match.
+  // Tracks live persistent WebChannel GET XHRs even when opened before `sendPrompt()`.
   if (typeof window.XMLHttpRequest === "function" && window.XMLHttpRequest.prototype) {
     const origXhrOpen = window.XMLHttpRequest.prototype.open;
     const origXhrSend = window.XMLHttpRequest.prototype.send;
@@ -1713,6 +1867,16 @@
 
     const WEBCHANNEL_ROTATE_GRACE_MS = 3000;
     const WEBCHANNEL_MAX_GRACE_MS = 12000;
+
+    const isGeminiWebChannelGet = (urlStr, method) => {
+      const adapter = getAdapter();
+      return (
+        adapter.streamFormat === "gemini_batch" &&
+        String(method || "").toUpperCase() === "GET" &&
+        /\/v1\/processSession(?:$|[/?#])/.test(getUrlPathname(urlStr)) &&
+        matchesStreamUrl(urlStr, method)
+      );
+    };
 
     const scheduleWebChannelGraceCheck = (reqId, streamCtx) => {
       clearWebChannelRotateTimer();
@@ -1732,7 +1896,13 @@
           return;
         }
         const elapsed = Date.now() - (state.webChannelGraceStartedAt || Date.now());
-        if (isGeminiStopButtonVisible() && elapsed < WEBCHANNEL_MAX_GRACE_MS) {
+        if (
+          isGeminiGenerationLikelyActive(
+            state.preSendGeminiNodes,
+            state.preSendGeminiActiveNodes
+          ) &&
+          elapsed < WEBCHANNEL_MAX_GRACE_MS
+        ) {
           emitHeartbeat(reqId, streamCtx, true);
           scheduleWebChannelGraceCheck(reqId, streamCtx);
           return;
@@ -1746,7 +1916,14 @@
         }
         const pageStatus = detectPageState(true);
         if (pageStatus === "login_required" || pageStatus === "attention_needed") {
-          emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+          emitChunk(
+            reqId,
+            "",
+            true,
+            "AUTH_REQUIRED: Gemini session requires attention [auth_reason=webchannel_grace_" +
+              pageStatus +
+              "]"
+          );
         } else {
           emitChunk(
             reqId,
@@ -1758,9 +1935,348 @@
       }, WEBCHANNEL_ROTATE_GRACE_MS);
     };
 
+    const ensureWebChannelTracked = (xhr) => {
+      state.openWebChannelXhrs.add(xhr);
+      if (xhr.__eaaWebChannelTracked) return;
+      xhr.__eaaWebChannelTracked = true;
+      xhr.__eaaIsWebChannel = true;
+      xhr.__eaaActiveBinding = null;
+      xhr.__eaaAbortedByBridge = false;
+
+      xhr.addEventListener("progress", () => {
+        if (xhr.__eaaActiveBinding) xhr.__eaaActiveBinding.drain(false);
+      });
+      xhr.addEventListener("readystatechange", () => {
+        if (xhr.readyState === 3) {
+          if (xhr.__eaaActiveBinding) xhr.__eaaActiveBinding.drain(false);
+        } else if (xhr.readyState === 4) {
+          state.openWebChannelXhrs.delete(xhr);
+          if (xhr.__eaaActiveBinding) xhr.__eaaActiveBinding.onDone();
+        }
+      });
+      xhr.addEventListener("error", () => {
+        state.openWebChannelXhrs.delete(xhr);
+        if (xhr.__eaaActiveBinding) {
+          xhr.__eaaActiveBinding.onError("XHR_ERROR: network request failed");
+        }
+      });
+      xhr.addEventListener("abort", () => {
+        state.openWebChannelXhrs.delete(xhr);
+        if (xhr.__eaaActiveBinding) xhr.__eaaActiveBinding.onAbort();
+      });
+      xhr.addEventListener("timeout", () => {
+        state.openWebChannelXhrs.delete(xhr);
+        if (xhr.__eaaActiveBinding) xhr.__eaaActiveBinding.onError("XHR_TIMEOUT");
+      });
+    };
+
+    const bindWebChannelXhr = (xhr, reqId, adapter, options) => {
+      const isRotation = Boolean(options && options.isRotation);
+      const isPreOpened = Boolean(options && options.isPreOpened);
+      clearWebChannelRotateTimer();
+      state.webChannelGraceStartedAt = 0;
+      if (!isRotation) {
+        state.webChannelRequestId = reqId;
+        state.webChannelCtx = createStreamContext();
+        state.webChannelActiveXhrs.clear();
+      }
+      state.webChannelActiveXhrs.add(xhr);
+
+      if (isPreOpened) {
+        state.preOpenedWebChannelXhrs.add(xhr);
+        state.preOpenedWebChannelRequestId = reqId;
+      } else {
+        state.streamBoundRequestId = reqId;
+        state.activeXhr = xhr;
+        state.activeXhrRequestId = reqId;
+        clearStreamStartWatchdog();
+      }
+
+      const streamCtx = state.webChannelCtx;
+      if (isRotation && !isPreOpened) {
+        emitHeartbeat(reqId, streamCtx, true);
+      }
+
+      let processedLen = (options && options.initialOffset) || 0;
+      let skipChars = (options && options.initialSkipChars) || 0;
+      let lineBuffer = "";
+      let finished = false;
+      let checkedStatus = false;
+      if (isPreOpened && xhr.readyState >= 2 && xhr.status >= 200 && xhr.status < 300) {
+        checkedStatus = true;
+      }
+      let promoted = !isPreOpened;
+
+      const onRealWebChannelPayload = () => {
+        if (promoted || state.activeRequestId !== reqId || state.streamCompletedForRequest) {
+          return;
+        }
+        promoted = true;
+        state.streamBoundRequestId = reqId;
+        state.activeXhr = xhr;
+        state.activeXhrRequestId = reqId;
+        clearStreamStartWatchdog();
+      };
+
+      const detachWebChannelXhr = () => {
+        state.webChannelActiveXhrs.delete(xhr);
+        if (state.activeXhr === xhr) {
+          const nextXhr = state.webChannelActiveXhrs.values().next().value || null;
+          state.activeXhr = nextXhr;
+          state.activeXhrRequestId = nextXhr ? reqId : null;
+        }
+        if (xhr.__eaaActiveBinding === binding) {
+          xhr.__eaaActiveBinding = null;
+        }
+      };
+
+      const cleanupXhr = (abortActive) => {
+        resetWebChannelState(reqId, Boolean(abortActive));
+        if (state.activeXhr === xhr) {
+          state.activeXhr = null;
+          state.activeXhrRequestId = null;
+        }
+        if (state.streamBoundRequestId === reqId) {
+          state.streamBoundRequestId = null;
+        }
+        state.streamCompletedForRequest = true;
+      };
+
+      const handleNonTerminalClose = () => {
+        if (finished) return;
+        finished = true;
+        detachWebChannelXhr();
+        if (
+          xhr.__eaaAbortedByBridge ||
+          state.activeRequestId !== reqId ||
+          state.streamCompletedForRequest
+        ) {
+          return;
+        }
+        if (isPreOpened && state.streamBoundRequestId === reqId && state.webChannelRequestId !== reqId) {
+          return;
+        }
+        emitHeartbeat(reqId, streamCtx, true);
+        if (state.webChannelActiveXhrs.size === 0) {
+          // If a pre-opened XHR rotated before any real frame arrived and the watchdog is still
+          // armed, let the watchdog / StreamGenerate / DOM fallback decide instead of failing at 3s.
+          if (
+            isPreOpened &&
+            !promoted &&
+            state.streamBoundRequestId !== reqId &&
+            state.streamStartWatchdog &&
+            !isGeminiGenerationLikelyActive(
+              state.preSendGeminiNodes,
+              state.preSendGeminiActiveNodes
+            )
+          ) {
+            return;
+          }
+          scheduleWebChannelGraceCheck(reqId, streamCtx);
+        }
+      };
+
+      const handleXhrFailure = (errMsg) => {
+        if (finished || state.activeRequestId !== reqId || state.streamCompletedForRequest) {
+          return;
+        }
+        finished = true;
+        detachWebChannelXhr();
+        if (state.webChannelActiveXhrs.size > 0) {
+          emitHeartbeat(reqId, streamCtx, true);
+          return;
+        }
+        emitChunk(reqId, "", true, errMsg);
+        cleanupXhr(true);
+      };
+
+      const drainAvailableText = (flushTail) => {
+        if (finished || state.activeRequestId !== reqId || state.streamCompletedForRequest) return;
+        if (
+          isPreOpened &&
+          state.streamBoundRequestId === reqId &&
+          state.webChannelRequestId !== reqId
+        ) {
+          finished = true;
+          detachWebChannelXhr();
+          return;
+        }
+        if (!checkedStatus && xhr.readyState >= 2 && xhr.status > 0) {
+          checkedStatus = true;
+          if (xhr.status === 429) {
+            finished = true;
+            emitChunk(reqId, "", true, "RATE_LIMITED: HTTP 429");
+            cleanupXhr(true);
+            return;
+          }
+          if (xhr.status === 401 || xhr.status === 403) {
+            const authTag = "xhr_http_" + xhr.status;
+            finished = true;
+            emitBridgeEvent(
+              "attention_needed",
+              "HTTP " + xhr.status + " auth required [auth_reason=" + authTag + "]"
+            );
+            emitChunk(
+              reqId,
+              "",
+              true,
+              "AUTH_REQUIRED: HTTP " + xhr.status + " [auth_reason=" + authTag + "]"
+            );
+            cleanupXhr(true);
+            return;
+          }
+          if (xhr.status >= 400) {
+            finished = true;
+            emitChunk(reqId, "", true, "HTTP_ERROR: HTTP " + xhr.status);
+            cleanupXhr(true);
+            return;
+          }
+        }
+        if (xhr.responseType && xhr.responseType !== "text") {
+          finished = true;
+          emitChunk(
+            reqId,
+            "",
+            true,
+            "XHR_UNSUPPORTED_RESPONSE_TYPE: " + String(xhr.responseType)
+          );
+          cleanupXhr(true);
+          return;
+        }
+        let text = "";
+        try {
+          text = xhr.responseText || "";
+        } catch (_) {
+          return;
+        }
+        if (text.length > processedLen) {
+          let chunk = text.slice(processedLen);
+          processedLen = text.length;
+          if (skipChars > 0) {
+            if (chunk.length <= skipChars) {
+              skipChars -= chunk.length;
+              chunk = "";
+            } else {
+              chunk = chunk.slice(skipChars);
+              skipChars = 0;
+            }
+          }
+          if (chunk.length > 0) {
+            streamCtx.sawResponseBytes = true;
+            lineBuffer += chunk;
+            const drained = drainWebChannelFrames(lineBuffer, (frame) =>
+              processGeminiWebChannelFrame(
+                frame,
+                reqId,
+                streamCtx,
+                isPreOpened ? onRealWebChannelPayload : null
+              )
+            );
+            lineBuffer = drained.remainder;
+            if (drained.stopped) {
+              finished = true;
+              cleanupXhr(false);
+            }
+          }
+        }
+        if (
+          flushTail &&
+          !finished &&
+          state.activeRequestId === reqId &&
+          !state.streamCompletedForRequest
+        ) {
+          if (lineBuffer.trim()) {
+            const drained = drainWebChannelFrames(lineBuffer + "\n", (frame) =>
+              processGeminiWebChannelFrame(
+                frame,
+                reqId,
+                streamCtx,
+                isPreOpened ? onRealWebChannelPayload : null
+              )
+            );
+            if (drained.stopped) {
+              finished = true;
+              cleanupXhr(false);
+            }
+            lineBuffer = "";
+          }
+          if (!finished) {
+            handleNonTerminalClose();
+          }
+        }
+      };
+
+      const binding = {
+        reqId,
+        preOpened: isPreOpened,
+        drain: drainAvailableText,
+        onDone: () => {
+          if (xhr.status === 0) {
+            // Drain any buffered tail before entering rotation grace check instead of failing immediately.
+            drainAvailableText(true);
+            handleNonTerminalClose();
+          } else {
+            drainAvailableText(true);
+          }
+        },
+        onError: (errMsg) => handleXhrFailure(errMsg),
+        onAbort: () => {
+          if (xhr.__eaaAbortedByBridge) {
+            finished = true;
+            detachWebChannelXhr();
+            return;
+          }
+          drainAvailableText(true);
+          handleNonTerminalClose();
+        },
+      };
+      xhr.__eaaActiveBinding = binding;
+      return binding;
+    };
+
+    attachOpenWebChannelXhrs = (reqId) => {
+      const adapter = getAdapter();
+      if (adapter.streamFormat !== "gemini_batch") return 0;
+      if (!reqId || state.streamCompletedForRequest || state.streamBoundRequestId === reqId) {
+        return 0;
+      }
+      let attachedCount = 0;
+      for (const xhr of Array.from(state.openWebChannelXhrs)) {
+        if (!xhr || xhr.readyState === 4) {
+          state.openWebChannelXhrs.delete(xhr);
+          continue;
+        }
+        if (xhr.__eaaActiveBinding && xhr.__eaaActiveBinding.reqId === reqId) {
+          attachedCount++;
+          continue;
+        }
+        let text = "";
+        try {
+          text = xhr.responseText || "";
+        } catch (_) {}
+        const tail = findWebChannelTailOffset(text);
+        const isRotation =
+          attachedCount > 0 ||
+          (state.webChannelRequestId === reqId && Boolean(state.webChannelCtx));
+        bindWebChannelXhr(xhr, reqId, adapter, {
+          isRotation,
+          isPreOpened: true,
+          initialOffset: tail.offset,
+          initialSkipChars: tail.skipChars,
+        });
+        attachedCount++;
+      }
+      return attachedCount;
+    };
+
     window.XMLHttpRequest.prototype.send = function () {
       const urlStr = this.__eaaUrl || "";
       const method = this.__eaaMethod || "";
+      const isWebChannel = isGeminiWebChannelGet(urlStr, method);
+      if (isWebChannel) {
+        ensureWebChannelTracked(this);
+      }
+
       const reqId = state.activeRequestId;
       if (!reqId || state.streamCompletedForRequest || !matchesStreamUrl(urlStr, method)) {
         if (reqId && !matchesStreamUrl(urlStr, method)) {
@@ -1771,9 +2287,6 @@
 
       const xhr = this;
       const adapter = getAdapter();
-      const isWebChannel =
-        adapter.streamFormat === "gemini_batch" &&
-        /\/v1\/processSession(?:$|[/?#])/.test(getUrlPathname(urlStr));
 
       if (!isWebChannel && state.streamBoundRequestId === reqId) {
         return origXhrSend.apply(this, arguments);
@@ -1786,17 +2299,23 @@
         return origXhrSend.apply(this, arguments);
       }
 
-      const isRotation =
-        isWebChannel && state.webChannelRequestId === reqId && Boolean(state.webChannelCtx);
       if (isWebChannel) {
-        clearWebChannelRotateTimer();
-        state.webChannelGraceStartedAt = 0;
-        if (!isRotation) {
-          state.webChannelRequestId = reqId;
-          state.webChannelCtx = createStreamContext();
-          state.webChannelActiveXhrs.clear();
+        const isRotation =
+          state.webChannelRequestId === reqId && Boolean(state.webChannelCtx);
+        const binding = bindWebChannelXhr(xhr, reqId, adapter, {
+          isRotation,
+          isPreOpened: false,
+          initialOffset: 0,
+          initialSkipChars: 0,
+        });
+        try {
+          return origXhrSend.apply(this, arguments);
+        } catch (err) {
+          binding.onError(
+            "XHR_SEND_ERROR: " + (err && err.message ? err.message : String(err))
+          );
+          throw err;
         }
-        state.webChannelActiveXhrs.add(xhr);
       }
 
       state.streamBoundRequestId = reqId;
@@ -1804,28 +2323,13 @@
       state.activeXhrRequestId = reqId;
       clearStreamStartWatchdog();
 
-      const streamCtx = isWebChannel ? state.webChannelCtx : createStreamContext();
-      if (isRotation) {
-        emitHeartbeat(reqId, streamCtx, true);
-      }
+      const streamCtx = createStreamContext();
       let processedLen = 0;
       let lineBuffer = "";
       let finished = false;
       let checkedStatus = false;
 
-      const detachWebChannelXhr = () => {
-        state.webChannelActiveXhrs.delete(xhr);
-        if (state.activeXhr === xhr) {
-          const nextXhr = state.webChannelActiveXhrs.values().next().value || null;
-          state.activeXhr = nextXhr;
-          state.activeXhrRequestId = nextXhr ? reqId : null;
-        }
-      };
-
       const cleanupXhr = () => {
-        if (isWebChannel) {
-          resetWebChannelState(reqId, true);
-        }
         if (state.activeXhr === xhr) {
           state.activeXhr = null;
           state.activeXhrRequestId = null;
@@ -1841,13 +2345,6 @@
           return;
         }
         finished = true;
-        if (isWebChannel) {
-          detachWebChannelXhr();
-          if (state.webChannelActiveXhrs.size > 0) {
-            emitHeartbeat(reqId, streamCtx, true);
-            return;
-          }
-        }
         emitChunk(reqId, "", true, errMsg);
         cleanupXhr();
       };
@@ -1863,9 +2360,18 @@
             return;
           }
           if (xhr.status === 401 || xhr.status === 403) {
+            const authTag = "xhr_http_" + xhr.status;
             finished = true;
-            emitBridgeEvent("attention_needed", "HTTP " + xhr.status + " auth required");
-            emitChunk(reqId, "", true, "AUTH_REQUIRED: HTTP " + xhr.status);
+            emitBridgeEvent(
+              "attention_needed",
+              "HTTP " + xhr.status + " auth required [auth_reason=" + authTag + "]"
+            );
+            emitChunk(
+              reqId,
+              "",
+              true,
+              "AUTH_REQUIRED: HTTP " + xhr.status + " [auth_reason=" + authTag + "]"
+            );
             cleanupXhr();
             return;
           }
@@ -1897,30 +2403,19 @@
           streamCtx.sawResponseBytes = true;
           lineBuffer += text.slice(processedLen);
           processedLen = text.length;
-          if (isWebChannel) {
-            const drained = drainWebChannelFrames(lineBuffer, (frame) =>
-              processGeminiWebChannelFrame(frame, reqId, streamCtx)
-            );
-            lineBuffer = drained.remainder;
-            if (drained.stopped) {
-              finished = true;
-              cleanupXhr();
-            }
-          } else {
-            let nlIdx = lineBuffer.indexOf("\n");
-            if (nlIdx !== -1) {
-              let start = 0;
-              while (nlIdx !== -1) {
-                if (processStreamLine(lineBuffer.slice(start, nlIdx), reqId, adapter, streamCtx)) {
-                  finished = true;
-                  cleanupXhr();
-                  break;
-                }
-                start = nlIdx + 1;
-                nlIdx = lineBuffer.indexOf("\n", start);
+          let nlIdx = lineBuffer.indexOf("\n");
+          if (nlIdx !== -1) {
+            let start = 0;
+            while (nlIdx !== -1) {
+              if (processStreamLine(lineBuffer.slice(start, nlIdx), reqId, adapter, streamCtx)) {
+                finished = true;
+                cleanupXhr();
+                break;
               }
-              lineBuffer = finished ? "" : lineBuffer.slice(start);
+              start = nlIdx + 1;
+              nlIdx = lineBuffer.indexOf("\n", start);
             }
+            lineBuffer = finished ? "" : lineBuffer.slice(start);
           }
         }
         if (
@@ -1930,12 +2425,7 @@
           !state.streamCompletedForRequest
         ) {
           if (lineBuffer.trim()) {
-            if (isWebChannel) {
-              const drained = drainWebChannelFrames(lineBuffer + "\n", (frame) =>
-                processGeminiWebChannelFrame(frame, reqId, streamCtx)
-              );
-              if (drained.stopped) finished = true;
-            } else if (processStreamLine(lineBuffer, reqId, adapter, streamCtx)) {
+            if (processStreamLine(lineBuffer, reqId, adapter, streamCtx)) {
               finished = true;
             }
             lineBuffer = "";
@@ -1946,15 +2436,6 @@
             !state.streamCompletedForRequest
           ) {
             finished = true;
-            if (isWebChannel) {
-              // Non-terminal WebChannel GET close (60s rotation): hand off to GET #2 or grace timer.
-              detachWebChannelXhr();
-              emitHeartbeat(reqId, streamCtx, true);
-              if (state.webChannelActiveXhrs.size === 0) {
-                scheduleWebChannelGraceCheck(reqId, streamCtx);
-              }
-              return;
-            }
             if (
               adapter.streamFormat === "gemini_batch" &&
               streamCtx.sawResponseBytes &&
@@ -1962,7 +2443,14 @@
             ) {
               const pageStatus = detectPageState(true);
               if (pageStatus === "login_required" || pageStatus === "attention_needed") {
-                emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+                emitChunk(
+                  reqId,
+                  "",
+                  true,
+                  "AUTH_REQUIRED: Gemini session requires attention [auth_reason=empty_xhr_" +
+                    pageStatus +
+                    "]"
+                );
               } else {
                 emitChunk(
                   reqId,
@@ -2690,12 +3178,14 @@
     // Dispatch ONLY a single primary upload mechanism to avoid duplicate attachments:
     // fileInput change -> paste -> drop fallback.
     let dispatched = false;
+    let uploadMethod = "none";
     const fileInput = queryFirst(adapter.fileInputSelectors);
     if (fileInput) {
       try {
         fileInput.files = dt.files;
         fileInput.dispatchEvent(new Event("change", { bubbles: true }));
         dispatched = true;
+        uploadMethod = "file_input";
       } catch (_) {}
     }
 
@@ -2708,6 +3198,7 @@
         });
         inputEl.dispatchEvent(pasteEvent);
         dispatched = true;
+        uploadMethod = "paste";
       } catch (_) {}
     }
 
@@ -2720,10 +3211,17 @@
         });
         inputEl.dispatchEvent(dropEvent);
         dispatched = true;
+        uploadMethod = "drop";
       } catch (_) {}
     }
 
     if (!dispatched) {
+      state.lastUploadDiag = {
+        status: "inline_fallback_not_dispatched",
+        method: uploadMethod,
+        waitMs: 0,
+        chars: promptText.length,
+      };
       setInputText(inputEl, promptText);
       return;
     }
@@ -2742,9 +3240,10 @@
       return null;
     };
 
+    const uploadWaitStart = Date.now();
     const attached = await waitForCondition(
       () => Boolean(findNewAttachment()),
-      1200,
+      5000,
       {
         childList: true,
         subtree: true,
@@ -2752,7 +3251,14 @@
         attributeFilter: ["disabled", "aria-disabled", "class", "aria-label"],
       }
     );
+    const uploadWaitMs = Math.max(0, Date.now() - uploadWaitStart);
     if (attached) {
+      state.lastUploadDiag = {
+        status: "attached",
+        method: uploadMethod,
+        waitMs: uploadWaitMs,
+        chars: promptText.length,
+      };
       setInputText(
         inputEl,
         "Please read the attached context.txt file and respond strictly following all instructions inside it."
@@ -2760,6 +3266,12 @@
     } else {
       // Fallback: if the web UI did not accept programmatic file upload,
       // inject the full prompt inline so skill & tool instructions are never silently dropped.
+      state.lastUploadDiag = {
+        status: "inline_fallback_timeout",
+        method: uploadMethod,
+        waitMs: uploadWaitMs,
+        chars: promptText.length,
+      };
       setInputText(inputEl, promptText);
     }
   }
@@ -2803,9 +3315,15 @@
     return out;
   }
 
+  const GEMINI_THOUGHT_SKIP_SELECTOR =
+    "model-thoughts, mat-icon, .thoughts-container, .thinking-indicator, [data-test-id*='thought']";
+  const GEMINI_ACTIVE_GEN_SELECTOR =
+    ".thinking-indicator, model-thoughts, mat-progress-spinner, [data-test-id*='thinking'], [aria-busy='true']";
+
   function extractVisibleAssistantText(node) {
     if (!node) return "";
-    // Clone-free traversal skipping thought/reasoning containers
+    // Clone-free traversal skipping thought/reasoning containers.
+    // Note: el.children is an HTMLCollection (never Array.isArray), so use Array.from.
     const collect = (el) => {
       if (!el) return "";
       if (el.tagName) {
@@ -2822,9 +3340,27 @@
           return "";
         }
       }
-      if (Array.isArray(el.children) && el.children.length > 0) {
+      if (typeof el.querySelector === "function" && !el.querySelector(GEMINI_THOUGHT_SKIP_SELECTOR)) {
+        return String(el.innerText || el.textContent || "").trim();
+      }
+      const childNodes = el.childNodes ? Array.from(el.childNodes) : [];
+      if (childNodes.length > 0) {
         const parts = [];
-        for (const child of el.children) {
+        for (const child of childNodes) {
+          if (child && child.nodeType === 3) {
+            const txt = String(child.nodeValue || "").trim();
+            if (txt) parts.push(txt);
+          } else if (child && (!child.nodeType || child.nodeType === 1)) {
+            const t = collect(child);
+            if (t) parts.push(t);
+          }
+        }
+        return parts.join("\n").trim();
+      }
+      const children = Array.from(el.children || []);
+      if (children.length > 0) {
+        const parts = [];
+        for (const child of children) {
           const t = collect(child);
           if (t) parts.push(t);
         }
@@ -2844,6 +3380,29 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function queryGeminiActiveGenNodes() {
+    try {
+      return Array.from(document.querySelectorAll(GEMINI_ACTIVE_GEN_SELECTOR) || []);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function isGeminiGenerationLikelyActive(preSendNodes, preSendActiveNodes) {
+    if (isGeminiStopButtonVisible()) return "stop_btn";
+    if (preSendNodes) {
+      for (const node of queryGeminiResponseNodes()) {
+        if (!preSendNodes.has(node)) return "new_resp_node";
+      }
+    }
+    if (preSendActiveNodes) {
+      for (const node of queryGeminiActiveGenNodes()) {
+        if (!preSendActiveNodes.has(node)) return "new_thinking_node";
+      }
+    }
+    return null;
   }
 
   function armGeminiDomFallback(reqId, promptStr, preSendNodes, adapter) {
@@ -2876,10 +3435,25 @@
       }
       // Never fire on auth/CAPTCHA/error pages
       const urlGate = isAuthOrConsentUrl(window.location.href, adapter);
-      if (urlGate || queryFirst(adapter.captchaSelectors) || queryFirst(adapter.loginDomSelectors)) {
+      const captchaEl = !urlGate ? queryFirst(adapter.captchaSelectors) : null;
+      const loginEl = !urlGate && !captchaEl ? queryFirst(adapter.loginDomSelectors) : null;
+      if (urlGate || captchaEl || loginEl) {
+        const domAuthTag = urlGate
+          ? "dom_fallback_url_" + urlGate
+          : captchaEl
+            ? "dom_fallback_captcha"
+            : "dom_fallback_login_dom";
         clearDomFallback();
-        emitBridgeEvent(urlGate || "attention_needed", "Auth/CAPTCHA gate during DOM fallback");
-        emitChunk(reqId, "", true, "AUTH_REQUIRED: Gemini session requires attention");
+        emitBridgeEvent(
+          urlGate || (captchaEl ? "attention_needed" : "login_required"),
+          "Auth/CAPTCHA gate during DOM fallback [auth_reason=" + domAuthTag + "]"
+        );
+        emitChunk(
+          reqId,
+          "",
+          true,
+          "AUTH_REQUIRED: Gemini session requires attention [auth_reason=" + domAuthTag + "]"
+        );
         return;
       }
 
@@ -2952,6 +3526,10 @@
     state.recentUnmatchedPostPaths = [];
     state.recentUnmatchedGetPaths = [];
     state.lastSubmitDiag = null;
+    state.lastUploadDiag = null;
+    state.preSendGeminiNodes = null;
+    state.preSendGeminiActiveNodes = null;
+    state.preOpenedWebChannelRequestId = null;
     if (typeof syncDomWatcherVisibility === "function") {
       syncDomWatcherVisibility();
     }
@@ -2993,10 +3571,16 @@
         () => {
           const authOrCaptcha = isAuthOrConsentUrl(window.location.href, adapter);
           if (authOrCaptcha) {
-            return { __eaaGate: authOrCaptcha };
+            return {
+              __eaaGate: authOrCaptcha,
+              __eaaTag:
+                authOrCaptcha === "login_required"
+                  ? "input_wait_login_url"
+                  : "input_wait_verification_url",
+            };
           }
           if (queryFirst(adapter.captchaSelectors)) {
-            return { __eaaGate: "attention_needed" };
+            return { __eaaGate: "attention_needed", __eaaTag: "input_wait_captcha_dom" };
           }
           const el = queryFirst(adapter.inputSelectors);
           return el && isVisible(el) ? el : null;
@@ -3011,6 +3595,8 @@
       );
 
       if (!inputEl || inputEl.__eaaGate) {
+        const gateTag =
+          inputEl && inputEl.__eaaTag ? inputEl.__eaaTag : "input_not_found_timeout";
         const gateReason =
           inputEl && inputEl.__eaaGate === "login_required"
             ? "Login or consent page detected: " + String(window.location.href || "")
@@ -3019,8 +3605,9 @@
               : "Chat input box not found";
         state.lastReportedStatus =
           inputEl && inputEl.__eaaGate ? inputEl.__eaaGate : "attention_needed";
-        emitBridgeEvent(state.lastReportedStatus, gateReason);
-        emitChunk(requestId, "", true, "AUTH_REQUIRED: " + gateReason);
+        const taggedReason = gateReason + " [auth_reason=" + gateTag + "]";
+        emitBridgeEvent(state.lastReportedStatus, taggedReason);
+        emitChunk(requestId, "", true, "AUTH_REQUIRED: " + taggedReason);
         return false;
       }
 
@@ -3083,11 +3670,21 @@
         overlayOpen: overlayOpenBeforeClick,
       };
       const preSendGeminiNodes = new WeakSet();
+      const preSendGeminiActiveNodes = new WeakSet();
       if (adapter.provider === "gemini_web") {
         for (const node of queryGeminiResponseNodes()) {
           preSendGeminiNodes.add(node);
         }
+        for (const node of queryGeminiActiveGenNodes()) {
+          preSendGeminiActiveNodes.add(node);
+        }
       }
+      state.preSendGeminiNodes = preSendGeminiNodes;
+      state.preSendGeminiActiveNodes = preSendGeminiActiveNodes;
+
+      const submittedReqId = String(requestId);
+      const attachedPreOpenedCount =
+        adapter.provider === "gemini_web" ? attachOpenWebChannelXhrs(submittedReqId) : 0;
 
       state.hasSentMessageInTab = true;
       if (sendBtn) {
@@ -3108,89 +3705,151 @@
 
       // Safe DOM fallback for Gemini ONLY if a genuinely new assistant response node renders
       // and fetch/XHR interception did not capture any text.
-      const submittedReqId = String(requestId);
       if (adapter.provider === "gemini_web") {
         armGeminiDomFallback(submittedReqId, promptStr, preSendGeminiNodes, adapter);
       }
 
-      // Event-driven stream-start watchdog: if no fetch/XHR stream endpoint matched within
-      // 15s after submit, inspect page state and fail fast with diagnostics instead of hanging
-      // until the gateway's 90s first-token timeout.
-      clearStreamStartWatchdog();
-      state.streamStartWatchdog = setTimeout(() => {
+      // Event-driven stream-start watchdog: base check at 15s after submit; when prompt was
+      // cleared (input_after === 0) and active DOM generation or a pre-opened WebChannel XHR is
+      // present, extend with heartbeats up to a bounded cap (30s pre-opened alone / 45s DOM active).
+      const STREAM_START_WATCHDOG_MS = 15000;
+      const STREAM_START_PREOPENED_MAX_MS = 30000;
+      const STREAM_START_ACTIVE_DOM_MAX_MS = 45000;
+      const STREAM_START_RETRY_INTERVAL_MS = 5000;
+      const watchdogStartedAt = Date.now();
+
+      const runStreamStartWatchdog = () => {
         state.streamStartWatchdog = null;
         if (
-          state.activeRequestId === submittedReqId &&
-          state.streamBoundRequestId !== submittedReqId &&
-          state.domFallbackActiveRequestId !== submittedReqId &&
-          !state.streamCompletedForRequest
+          state.activeRequestId !== submittedReqId ||
+          state.streamBoundRequestId === submittedReqId ||
+          state.domFallbackActiveRequestId === submittedReqId ||
+          state.streamCompletedForRequest
         ) {
-          let detected = null;
-          try {
-            detected = detectPageState(true);
-          } catch (_) {}
-          if (detected === "login_required" || detected === "attention_needed") {
-            emitChunk(
-              submittedReqId,
-              "",
-              true,
-              "AUTH_REQUIRED: " +
-                adapter.provider +
-                " redirected to " +
-                detected +
-                " (" +
-                sanitizeUrlPath(window.location.href || "") +
-                ")"
-            );
-            return;
-          }
-          const diagParts = [];
-          if (state.lastSubmitDiag) {
-            diagParts.push(
-              state.lastSubmitDiag.sendBtnFound ? "send=click" : "send=enter_fallback"
-            );
-            if (state.lastSubmitDiag.matchedSelector) {
-              diagParts.push("sel=" + state.lastSubmitDiag.matchedSelector);
-            }
-            if (state.lastSubmitDiag.btnTag) {
-              diagParts.push(
-                "btn=" +
-                  state.lastSubmitDiag.btnTag +
-                  "(aria=" +
-                  (state.lastSubmitDiag.btnAriaLabel || "none") +
-                  ",disabled=" +
-                  String(Boolean(state.lastSubmitDiag.btnDisabled)) +
-                  ")"
-              );
-            }
-            diagParts.push("input_before=" + String(state.lastSubmitDiag.inputLenBefore));
-            diagParts.push("overlay_open=" + String(Boolean(state.lastSubmitDiag.overlayOpen)));
-            diagParts.push("path=" + state.lastSubmitDiag.href);
-          }
-          try {
-            const curInput = queryFirst(adapter.inputSelectors);
-            if (curInput) {
-              const remainingLen = readInputText(curInput).trim().length;
-              diagParts.push("input_after=" + remainingLen);
-            }
-          } catch (_) {}
-          if (state.recentUnmatchedPostPaths.length > 0) {
-            diagParts.push("post_paths=" + state.recentUnmatchedPostPaths.join(","));
-          }
-          if (state.recentUnmatchedGetPaths.length > 0) {
-            diagParts.push("get_paths=" + state.recentUnmatchedGetPaths.join(","));
-          }
+          return;
+        }
+        let detected = null;
+        try {
+          detected = detectPageState(true);
+        } catch (_) {}
+        if (detected === "login_required" || detected === "attention_needed") {
           emitChunk(
             submittedReqId,
             "",
             true,
-            "STREAM_START_TIMEOUT: No matching " +
+            "AUTH_REQUIRED: " +
               adapter.provider +
-              " stream started within 15s" +
-              (diagParts.length > 0 ? " [" + diagParts.join("; ") + "]" : "")
+              " redirected to " +
+              detected +
+              " (" +
+              sanitizeUrlPath(window.location.href || "") +
+              ") [auth_reason=watchdog_" +
+              detected +
+              "]"
+          );
+          return;
+        }
+
+        let remainingLen = null;
+        try {
+          const curInput = queryFirst(adapter.inputSelectors);
+          if (curInput) {
+            remainingLen = readInputText(curInput).trim().length;
+          }
+        } catch (_) {}
+
+        const elapsedMs = Math.max(0, Date.now() - watchdogStartedAt);
+        if (adapter.provider === "gemini_web" && remainingLen === 0) {
+          const domActiveReason = isGeminiGenerationLikelyActive(
+            preSendGeminiNodes,
+            preSendGeminiActiveNodes
+          );
+          const preOpenedLive =
+            state.preOpenedWebChannelRequestId === submittedReqId &&
+            state.webChannelActiveXhrs.size > 0;
+          const capMs = domActiveReason
+            ? STREAM_START_ACTIVE_DOM_MAX_MS
+            : preOpenedLive
+              ? STREAM_START_PREOPENED_MAX_MS
+              : 0;
+          if (capMs > 0 && elapsedMs < capMs) {
+            emitHeartbeat(submittedReqId, state.webChannelCtx, true);
+            const nextDelay = Math.min(STREAM_START_RETRY_INTERVAL_MS, capMs - elapsedMs);
+            state.streamStartWatchdog = setTimeout(runStreamStartWatchdog, Math.max(500, nextDelay));
+            return;
+          }
+        }
+
+        const diagParts = [];
+        if (state.lastSubmitDiag) {
+          diagParts.push(
+            state.lastSubmitDiag.sendBtnFound ? "send=click" : "send=enter_fallback"
+          );
+          if (state.lastSubmitDiag.matchedSelector) {
+            diagParts.push("sel=" + state.lastSubmitDiag.matchedSelector);
+          }
+          if (state.lastSubmitDiag.btnTag) {
+            diagParts.push(
+              "btn=" +
+                state.lastSubmitDiag.btnTag +
+                "(aria=" +
+                (state.lastSubmitDiag.btnAriaLabel || "none") +
+                ",disabled=" +
+                String(Boolean(state.lastSubmitDiag.btnDisabled)) +
+                ")"
+            );
+          }
+          diagParts.push("input_before=" + String(state.lastSubmitDiag.inputLenBefore));
+          diagParts.push("overlay_open=" + String(Boolean(state.lastSubmitDiag.overlayOpen)));
+          diagParts.push("path=" + state.lastSubmitDiag.href);
+        }
+        if (remainingLen !== null) {
+          diagParts.push("input_after=" + remainingLen);
+        }
+        if (state.lastUploadDiag) {
+          diagParts.push(
+            "upload=" +
+              state.lastUploadDiag.status +
+              "(method=" +
+              state.lastUploadDiag.method +
+              ",wait_ms=" +
+              String(state.lastUploadDiag.waitMs) +
+              ",chars=" +
+              String(state.lastUploadDiag.chars) +
+              ")"
           );
         }
-      }, 15000);
+        if (attachedPreOpenedCount > 0) {
+          diagParts.push(
+            "wc_preopened=true(attached=" +
+              String(attachedPreOpenedCount) +
+              ",active=" +
+              String(state.webChannelActiveXhrs.size) +
+              ")"
+          );
+        }
+        if (state.recentUnmatchedPostPaths.length > 0) {
+          diagParts.push("post_paths=" + state.recentUnmatchedPostPaths.join(","));
+        }
+        if (state.recentUnmatchedGetPaths.length > 0) {
+          diagParts.push("get_paths=" + state.recentUnmatchedGetPaths.join(","));
+        }
+        const elapsedSecs = Math.max(15, Math.round(elapsedMs / 1000));
+        emitChunk(
+          submittedReqId,
+          "",
+          true,
+          "STREAM_START_TIMEOUT: No matching " +
+            adapter.provider +
+            " stream started within " +
+            String(elapsedSecs) +
+            "s" +
+            (diagParts.length > 0 ? " [" + diagParts.join("; ") + "]" : "")
+        );
+      };
+
+      clearStreamStartWatchdog();
+      state.streamStartWatchdog = setTimeout(runStreamStartWatchdog, STREAM_START_WATCHDOG_MS);
       return true;
     } catch (err) {
       emitChunk(requestId, "", true, "BRIDGE_ERROR: " + (err && err.message ? err.message : String(err)));
@@ -3207,14 +3866,20 @@
     if (urlGate === "attention_needed") {
       if (force || state.lastReportedStatus !== "attention_needed") {
         state.lastReportedStatus = "attention_needed";
-        emitBridgeEvent("attention_needed", "Verification/CAPTCHA page detected: " + href);
+        emitBridgeEvent(
+          "attention_needed",
+          "Verification/CAPTCHA page detected: " + href + " [auth_reason=detect_url_verification]"
+        );
       }
       return "attention_needed";
     }
     if (urlGate === "login_required") {
       if (force || state.lastReportedStatus !== "login_required") {
         state.lastReportedStatus = "login_required";
-        emitBridgeEvent("login_required", "Login or consent page detected: " + href);
+        emitBridgeEvent(
+          "login_required",
+          "Login or consent page detected: " + href + " [auth_reason=detect_url_login_or_consent]"
+        );
       }
       return "login_required";
     }
@@ -3224,7 +3889,10 @@
     if (captchaEl) {
       if (force || state.lastReportedStatus !== "attention_needed") {
         state.lastReportedStatus = "attention_needed";
-        emitBridgeEvent("attention_needed", "CAPTCHA or Cloudflare verification detected");
+        emitBridgeEvent(
+          "attention_needed",
+          "CAPTCHA or Cloudflare verification detected [auth_reason=detect_captcha_dom]"
+        );
       }
       return "attention_needed";
     }
@@ -3234,7 +3902,10 @@
     if (loginDomEl && isVisible(loginDomEl)) {
       if (force || state.lastReportedStatus !== "login_required") {
         state.lastReportedStatus = "login_required";
-        emitBridgeEvent("login_required", "Login page detected: " + href);
+        emitBridgeEvent(
+          "login_required",
+          "Login page detected: " + href + " [auth_reason=detect_login_dom]"
+        );
       }
       return "login_required";
     }

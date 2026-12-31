@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Job, PendingApprovalDto, RollbackSnapshotResponse } from "../api";
@@ -181,5 +181,322 @@ describe("HitlApprovalModal", () => {
 
     await user.keyboard("{Escape}");
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders zalo__zalo_send_message DM and Group previews with recipient, warning, CTA, and collapsible JSON", async () => {
+    const user = userEvent.setup();
+    const onApproved = vi.fn();
+    const mockedJob = { id: "job-12345678-abcd", status: "executing" } as Job;
+    vi.mocked(api.approveDestructiveAction).mockResolvedValueOnce(mockedJob);
+
+    const dmApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_send_message",
+        summary: "Gửi tin nhắn nhắc tiến độ",
+        args_json: JSON.stringify({
+          to_id: "84901234567",
+          thread_name: "Nguyễn Văn A",
+          is_group: false,
+          text: "Chào anh A,\nNhờ anh gửi báo cáo trước 17h.",
+        }),
+      },
+      snapshots: [],
+    });
+
+    const { rerender } = render(
+      <HitlApprovalModal
+        approval={dmApproval}
+        open
+        onApproved={onApproved}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    const previewCard = screen.getByTestId("zalo-preview-card");
+    expect(within(previewCard).getByText("Cá nhân")).toBeInTheDocument();
+    expect(within(previewCard).getByText("Nguyễn Văn A")).toBeInTheDocument();
+    expect(within(previewCard).getByText(/to_id: 84901234567/)).toBeInTheDocument();
+    expect(
+      within(previewCard).getByText(/Nhờ anh gửi báo cáo trước 17h\./),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/prompt injection/i)).toBeInTheDocument();
+
+    const jsonSummary = screen.getByText("Xem tham số gốc (JSON)");
+    const details = jsonSummary.closest("details");
+    expect(details).not.toHaveAttribute("open");
+    await user.click(jsonSummary);
+    expect(details).toHaveAttribute("open");
+
+    await user.click(screen.getByRole("button", { name: "Xác nhận gửi Zalo" }));
+    await waitFor(() => {
+      expect(api.approveDestructiveAction).toHaveBeenCalledWith(
+        "job-12345678-abcd",
+        undefined,
+      );
+      expect(onApproved).toHaveBeenCalledWith(mockedJob);
+    });
+
+    const groupApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_send_message",
+        summary: "Gửi thông báo vào nhóm",
+        args_json: JSON.stringify({
+          to_id: "g-99887766",
+          thread_name: "Phòng Kỹ Thuật",
+          is_group: true,
+          text: "Họp sprint lúc 9h sáng mai.",
+        }),
+      },
+      snapshots: [],
+    });
+
+    rerender(
+      <HitlApprovalModal
+        approval={groupApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    const groupCard = screen.getByTestId("zalo-preview-card");
+    expect(within(groupCard).getByText("Nhóm")).toBeInTheDocument();
+    expect(within(groupCard).getByText("Phòng Kỹ Thuật")).toBeInTheDocument();
+    expect(within(groupCard).getByText(/to_id: g-99887766/)).toBeInTheDocument();
+    expect(within(groupCard).getByText("Họp sprint lúc 9h sáng mai.")).toBeInTheDocument();
+  });
+
+  it("renders zalo__zalo_send_file preview with file_path and caption", () => {
+    const fileApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_send_file",
+        summary: "Gửi tệp báo cáo",
+        args_json: JSON.stringify({
+          to_id: "g-554433",
+          thread_name: "Nhóm Dự Án",
+          is_group: true,
+          file_path: "D:\\work\\bao-cao-q4.pdf",
+          caption: "Bản báo cáo tài chính Q4 đã duyệt",
+        }),
+      },
+      snapshots: [],
+    });
+
+    render(
+      <HitlApprovalModal
+        approval={fileApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Nhóm")).toBeInTheDocument();
+    expect(screen.getByText("D:\\work\\bao-cao-q4.pdf")).toBeInTheDocument();
+    expect(screen.getByText("Bản báo cáo tài chính Q4 đã duyệt")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Xác nhận gửi Zalo" })).toBeInTheDocument();
+  });
+
+  it("renders zalo__zalo_schedule_message preview with when and schedule CTA", () => {
+    const scheduleApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_schedule_message",
+        summary: "Hẹn giờ nhắc việc",
+        args_json: JSON.stringify({
+          to_id: "u-112233",
+          thread_name: "Trần Thị B",
+          is_group: false,
+          when: "2026-12-31 08:30",
+          text: "Nhắc nộp bảng chấm công tháng 12.",
+        }),
+      },
+      snapshots: [],
+    });
+
+    render(
+      <HitlApprovalModal
+        approval={scheduleApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Cá nhân")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-31 08:30")).toBeInTheDocument();
+    expect(screen.getByText("Nhắc nộp bảng chấm công tháng 12.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Xác nhận hẹn giờ Zalo" })).toBeInTheDocument();
+  });
+
+  it("renders zalo__zalo_privacy preview with action and thread_id", () => {
+    const privacyApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_privacy",
+        summary: "Bật quyền đọc tệp cho hội thoại",
+        args_json: JSON.stringify({
+          action: "on",
+          thread_id: "t-778899",
+        }),
+      },
+      snapshots: [],
+    });
+
+    render(
+      <HitlApprovalModal
+        approval={privacyApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("on")).toBeInTheDocument();
+    expect(screen.getByText(/thread_id: t-778899/)).toBeInTheDocument();
+    expect(screen.getByText("Chưa rõ loại")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Phê duyệt & Tiếp tục" })).toBeInTheDocument();
+  });
+
+  it("renders zalo__zalo_mark_read and zalo__zalo_cancel_scheduled previews cleanly", () => {
+    const markReadApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_mark_read",
+        summary: "Đánh dấu đã đọc",
+        args_json: JSON.stringify({
+          thread_id: "t-1234",
+          msg_id: "msg-999",
+          is_group: false,
+        }),
+      },
+      snapshots: [],
+    });
+
+    const { rerender } = render(
+      <HitlApprovalModal
+        approval={markReadApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/thread_id: t-1234/)).toBeInTheDocument();
+    expect(screen.getByText("msg-999")).toBeInTheDocument();
+
+    const cancelApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_cancel_scheduled",
+        summary: "Hủy lịch gửi tin",
+        args_json: JSON.stringify({ id: "sched-42" }),
+      },
+      snapshots: [],
+    });
+
+    rerender(
+      <HitlApprovalModal
+        approval={cancelApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("sched-42")).toBeInTheDocument();
+  });
+
+  it("falls back safely to raw JSON when Zalo args_json is malformed", () => {
+    const malformed = "{to_id: broken json";
+    const badApproval = makeApproval({
+      isDestructive: false,
+      approvalKind: "external_action",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "zalo__zalo_send_message",
+        summary: "Malformed Zalo payload",
+        args_json: malformed,
+      },
+      snapshots: [],
+    });
+
+    render(
+      <HitlApprovalModal
+        approval={badApproval}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Không thể phân tích tham số JSON/)).toBeInTheDocument();
+    expect(screen.getByText(malformed)).toBeInTheDocument();
+    expect(screen.getByText("Xem tham số gốc (JSON)").closest("details")).toHaveAttribute(
+      "open",
+    );
+  });
+
+  it("renders Zalo task-fetch intermediate_checkpoint with extracted tasks list", () => {
+    const taskCheckpoint = makeApproval({
+      isDestructive: false,
+      approvalKind: "intermediate_checkpoint",
+      approval: {
+        ...makeApproval().approval,
+        tool_name: "request_user_checkpoint",
+        summary: "Đã trích xuất công việc từ Zalo",
+        args_json: JSON.stringify({
+          summary: "Đã quét 3 hội thoại Zalo và trích xuất 2 việc cần tạo",
+          intermediate_results: [
+            "1. Gửi báo giá dự án A cho Minh (hạn: thứ 6)",
+            "2. Rà soát hợp đồng NCC với Lan (ưu tiên: cao)",
+          ],
+          question: "Xác nhận lưu 2 việc vào bảng đề xuất?",
+          next_step: "Gọi board__create_task (proposed)",
+        }),
+      },
+      snapshots: [],
+    });
+
+    render(
+      <HitlApprovalModal
+        approval={taskCheckpoint}
+        open
+        onApproved={vi.fn()}
+        onRolledBack={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    const banner = screen.getByText("Kết quả trung gian đã hoàn thành:").closest(".hitl-tool-banner") as HTMLElement;
+    expect(within(banner).getByText(/Đã quét 3 hội thoại Zalo/)).toBeInTheDocument();
+    expect(within(banner).getByText(/Gửi báo giá dự án A cho Minh/)).toBeInTheDocument();
+    expect(within(banner).getByText(/Rà soát hợp đồng NCC với Lan/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Xác nhận & Tiếp tục" })).toBeInTheDocument();
   });
 });

@@ -1625,44 +1625,194 @@ fn read_bounded_line<R: BufRead>(
 }
 
 pub fn board_tool_specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        name: "board__create_task".to_string(),
-        description:
-            "Create a proposed task card on the Control Board for human review and assignment."
-                .to_string(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Short task title"
+    vec![
+        ToolSpec {
+            name: "board__create_task".to_string(),
+            description:
+                "Create a proposed task card on the Control Board for human review and assignment."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Short task title"
+                    },
+                    "assignee": {
+                        "type": "string",
+                        "description": "Suggested person or department responsible"
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high", "urgent"],
+                        "description": "Task priority level"
+                    },
+                    "due": {
+                        "type": "string",
+                        "description": "Optional deadline in YYYY-MM-DD or RFC3339 format"
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise summary of the task and SOP basis"
+                    },
+                    "attachments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Related file names or paths"
+                    }
                 },
-                "assignee": {
-                    "type": "string",
-                    "description": "Suggested person or department responsible"
+                "required": ["title", "assignee", "summary"]
+            }),
+        },
+        ToolSpec {
+            name: "board__post_update".to_string(),
+            description:
+                "Post a structured handoff, checkpoint, or progress update to the multi-layer Swarm Agent Board."
+                    .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["handoff", "checkpoint", "progress"],
+                        "description": "Board message kind"
+                    },
+                    "layer": {
+                        "type": "string",
+                        "enum": ["orchestrator", "wave", "worker", "evaluator"],
+                        "description": "Execution layer posting the update"
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise update summary"
+                    },
+                    "subtask_key": {
+                        "type": "string",
+                        "description": "Optional subagent/subtask key"
+                    },
+                    "artifacts": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional verified artifact paths"
+                    },
+                    "next_action": {
+                        "type": "string",
+                        "description": "Optional next action or handoff target"
+                    }
                 },
-                "priority": {
-                    "type": "string",
-                    "enum": ["low", "normal", "high", "urgent"],
-                    "description": "Task priority level"
-                },
-                "due": {
-                    "type": "string",
-                    "description": "Optional deadline in YYYY-MM-DD or RFC3339 format"
-                },
-                "summary": {
-                    "type": "string",
-                    "description": "Concise summary of the task and SOP basis"
-                },
-                "attachments": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Related file names or paths"
-                }
-            },
-            "required": ["title", "assignee", "summary"]
-        }),
-    }]
+                "required": ["kind", "layer", "summary"]
+            }),
+        },
+    ]
+}
+
+pub fn execute_board_update_tool(
+    storage: &Storage,
+    swarm_id: &str,
+    from_agent: &str,
+    round: i64,
+    wave_index: Option<usize>,
+    args: &Value,
+) -> std::result::Result<String, String> {
+    let kind_str = args
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `kind` argument".to_string())?;
+    let msg_kind = match kind_str {
+        "handoff" => agent_types::SwarmMessageKind::Handoff,
+        "checkpoint" => agent_types::SwarmMessageKind::Checkpoint,
+        "progress" => agent_types::SwarmMessageKind::Progress,
+        other => {
+            return Err(format!(
+                "invalid `kind` `{other}` (expected handoff, checkpoint, or progress)"
+            ));
+        }
+    };
+
+    let layer_str = args
+        .get("layer")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `layer` argument".to_string())?;
+    let layer = match layer_str {
+        "orchestrator" => agent_types::SwarmBoardLayer::Orchestrator,
+        "wave" => agent_types::SwarmBoardLayer::Wave,
+        "worker" => agent_types::SwarmBoardLayer::Worker,
+        "evaluator" => agent_types::SwarmBoardLayer::Evaluator,
+        other => {
+            return Err(format!(
+                "invalid `layer` `{other}` (expected orchestrator, wave, worker, or evaluator)"
+            ));
+        }
+    };
+
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `summary` argument".to_string())?;
+
+    let subtask_key = args
+        .get("subtask_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let artifacts: Vec<String> = match args.get("artifacts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect(),
+        Some(_) => return Err("`artifacts` must be an array of strings".to_string()),
+    };
+
+    let next_action = args
+        .get("next_action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let board_meta = agent_types::SwarmBoardMeta {
+        layer: Some(layer),
+        round: Some(round),
+        wave_index,
+        subtask_key,
+        artifact_count: Some(artifacts.len()),
+        ..Default::default()
+    };
+
+    let mut meta_val = serde_json::to_value(&board_meta)
+        .map_err(|e| format!("failed to serialize board metadata: {e}"))?;
+    if let Some(obj) = meta_val.as_object_mut() {
+        obj.insert("artifacts".to_string(), json!(artifacts));
+        if let Some(ref na) = next_action {
+            obj.insert("next_action".to_string(), json!(na));
+        }
+    }
+
+    let to_agent = if layer == agent_types::SwarmBoardLayer::Worker {
+        "orchestrator"
+    } else {
+        "all"
+    };
+
+    let msg = storage
+        .append_swarm_message(swarm_id, from_agent, to_agent, msg_kind, summary, Some(&meta_val))
+        .map_err(|e| format!("failed to append board update: {e}"))?;
+
+    Ok(json!({
+        "message_id": msg.id,
+        "kind": msg_kind.as_str(),
+        "layer": layer.as_str(),
+    })
+    .to_string())
 }
 
 pub fn execute_board_tool(
@@ -1812,6 +1962,128 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].assignee, "Phòng Kinh doanh");
         assert!(tasks[0].due_at.is_some());
+    }
+
+    #[test]
+    fn board_post_update_validates_and_persists_layered_message() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            Storage::open(&tmp.path().join("state.db"), &tmp.path().join("snaps")).unwrap();
+        let now = Utc::now();
+        storage
+            .create_job(&Job {
+                id: "j-upd".to_string(),
+                title: "Swarm".to_string(),
+                source: "swarm".to_string(),
+                flow_id: None,
+                workspace: tmp.path().to_string_lossy().to_string(),
+                input_path: None,
+                status: JobStatus::Executing,
+                tainted: false,
+                messages_json: "[]".to_string(),
+                active_servers_json: "[]".to_string(),
+                step_count: 0,
+                verify_attempts: 0,
+                token_in: 0,
+                token_out: 0,
+                cost_usd: 0.0,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        storage
+            .create_swarm_run(&agent_types::SwarmRun {
+                id: "sw-upd".to_string(),
+                job_id: "j-upd".to_string(),
+                user_prompt: "Test".to_string(),
+                goal: "Test".to_string(),
+                status: agent_types::SwarmStatus::Executing,
+                plan: None,
+                selected_skills: Vec::new(),
+                rework_round: 0,
+                max_rework_rounds: 2,
+                evaluation_score: None,
+                evaluation_summary: None,
+                final_output: None,
+                token_in: 0,
+                token_out: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let specs = board_tool_specs();
+        assert!(specs.iter().any(|s| s.name == "board__post_update"));
+
+        let res_str = execute_board_update_tool(
+            &storage,
+            "sw-upd",
+            "analyst",
+            1,
+            Some(0),
+            &json!({
+                "kind": "handoff",
+                "layer": "worker",
+                "summary": "Extracted table metrics",
+                "subtask_key": "analyst",
+                "artifacts": ["D:\\ws\\metrics.csv"],
+                "next_action": "publisher"
+            }),
+        )
+        .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert!(res["message_id"].is_i64());
+        assert_eq!(res["kind"], "handoff");
+        assert_eq!(res["layer"], "worker");
+
+        let msgs = storage.list_swarm_messages("sw-upd").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind, agent_types::SwarmMessageKind::Handoff);
+        assert_eq!(msgs[0].to_agent, "orchestrator");
+        let meta = msgs[0].metadata.as_ref().unwrap();
+        assert_eq!(meta["layer"], "worker");
+        assert_eq!(meta["round"], 1);
+        assert_eq!(meta["waveIndex"], 0);
+        assert_eq!(meta["subtaskKey"], "analyst");
+        assert_eq!(meta["artifactCount"], 1);
+        assert_eq!(meta["artifacts"], json!(["D:\\ws\\metrics.csv"]));
+        assert_eq!(meta["next_action"], "publisher");
+
+        // Reject invalid kind/layer/empty summary
+        assert!(
+            execute_board_update_tool(
+                &storage,
+                "sw-upd",
+                "analyst",
+                0,
+                None,
+                &json!({ "kind": "invalid", "layer": "worker", "summary": "x" }),
+            )
+            .is_err()
+        );
+        assert!(
+            execute_board_update_tool(
+                &storage,
+                "sw-upd",
+                "analyst",
+                0,
+                None,
+                &json!({ "kind": "progress", "layer": "session", "summary": "x" }),
+            )
+            .is_err()
+        );
+        assert!(
+            execute_board_update_tool(
+                &storage,
+                "sw-upd",
+                "analyst",
+                0,
+                None,
+                &json!({ "kind": "checkpoint", "layer": "wave", "summary": "   " }),
+            )
+            .is_err()
+        );
     }
 
     #[test]

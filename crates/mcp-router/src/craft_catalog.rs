@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(tools.len(), 310);
 
         let overrides = bundled_craft_overrides().unwrap();
-        assert_eq!(overrides.len(), 220);
+        assert_eq!(overrides.len(), 233);
 
         let embedder = default_embedder();
         let registry = ToolRegistry::bundled_craft_registry(embedder.as_ref()).unwrap();
@@ -149,10 +149,11 @@ mod tests {
             let count = registry.entries.iter().filter(|e| e.server_id == app).count();
             assert!(count > 0, "expected bundled tools for app `{app}`");
         }
-        // Specialized apps outside AppDomain (currently `zalo` and `craft-anything`) are explicitly
-        // allowlisted as `domain: None`; every other bundled Craft server MUST map to an AppDomain.
+        // Specialized apps outside AppDomain (currently `craft-anything`) are explicitly
+        // allowlisted as `domain: None`; every other bundled Craft server (including `zalo`)
+        // MUST map to an AppDomain.
         for entry in &registry.entries {
-            if matches!(entry.server_id.as_str(), "zalo" | "craft-anything") {
+            if entry.server_id == "craft-anything" {
                 assert!(
                     entry.domain.is_none(),
                     "expected non-AppDomain server `{}` tool `{}` to stay domain=None",
@@ -203,6 +204,69 @@ mod tests {
             registry.get_entry("grid__write_range").unwrap().domain,
             Some(AppDomain::Excel)
         );
+
+        // Zalo domain mapping, core flags, and destructive flags cover all 13 bundled tools.
+        let zalo_entries: Vec<_> = registry
+            .entries
+            .iter()
+            .filter(|e| e.server_id == "zalo")
+            .collect();
+        assert_eq!(zalo_entries.len(), 13);
+        assert!(zalo_entries.iter().all(|e| e.domain == Some(AppDomain::Zalo)));
+        for core in [
+            "zalo__zalo_status",
+            "zalo__zalo_list_threads",
+            "zalo__zalo_list_unread",
+            "zalo__zalo_get_messages",
+            "zalo__zalo_search_messages",
+            "zalo__zalo_send_message",
+            "zalo__zalo_send_file",
+            "zalo__zalo_schedule_message",
+        ] {
+            assert!(
+                registry.get_entry(core).unwrap().is_core,
+                "expected {core} to be is_core"
+            );
+        }
+        for non_core in [
+            "zalo__zalo_list_scheduled",
+            "zalo__zalo_cancel_scheduled",
+            "zalo__zalo_mark_read",
+            "zalo__zalo_privacy",
+            "zalo__zalo_configure_autoreply",
+        ] {
+            assert!(
+                !registry.get_entry(non_core).unwrap().is_core,
+                "expected {non_core} to be non-core"
+            );
+        }
+        for dest in [
+            "zalo__zalo_send_message",
+            "zalo__zalo_send_file",
+            "zalo__zalo_schedule_message",
+            "zalo__zalo_cancel_scheduled",
+            "zalo__zalo_mark_read",
+            "zalo__zalo_configure_autoreply",
+            "zalo__zalo_privacy",
+        ] {
+            assert!(
+                registry.get_entry(dest).unwrap().is_destructive,
+                "expected {dest} to be is_destructive"
+            );
+        }
+        for ro in [
+            "zalo__zalo_status",
+            "zalo__zalo_list_threads",
+            "zalo__zalo_get_messages",
+            "zalo__zalo_search_messages",
+            "zalo__zalo_list_unread",
+            "zalo__zalo_list_scheduled",
+        ] {
+            assert!(
+                !registry.get_entry(ro).unwrap().is_destructive,
+                "expected {ro} to be non-destructive"
+            );
+        }
     }
 
     #[test]
