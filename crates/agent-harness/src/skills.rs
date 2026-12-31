@@ -2231,7 +2231,7 @@ pub fn format_active_skills_prompt(skills: &[SkillDocument]) -> String {
     }
 }
 
-fn default_enterprise_skills() -> [(&'static str, &'static str); 15] {
+fn default_enterprise_skills() -> [(&'static str, &'static str); 17] {
     [
         ("docx", include_str!("../../../skills/document-skills/docx/SKILL.md")),
         ("pdf", include_str!("../../../skills/document-skills/pdf/SKILL.md")),
@@ -2239,6 +2239,8 @@ fn default_enterprise_skills() -> [(&'static str, &'static str); 15] {
         ("xlsx", include_str!("../../../skills/document-skills/xlsx/SKILL.md")),
         ("zalo-task-triage", include_str!("../../../skills/zalo-task-triage/SKILL.md")),
         ("cad-audit-discipline", include_str!("../../../skills/cad-audit-discipline/SKILL.md")),
+        ("cad-drafting-cd-standards", include_str!("../../../skills/cad-drafting-cd-standards/SKILL.md")),
+        ("arch-design-review", include_str!("../../../skills/arch-design-review/SKILL.md")),
         ("mep-electrical-design", include_str!("../../../skills/mep-electrical-design/SKILL.md")),
         ("mep-qto", include_str!("../../../skills/mep-qto/SKILL.md")),
         (
@@ -2578,12 +2580,14 @@ mod tests {
         let store = SkillStore::new(dir.path().to_path_buf());
 
         let defaults = store.list_skills().unwrap();
-        assert_eq!(defaults.len(), 15);
+        assert_eq!(defaults.len(), 17);
         let ids: Vec<&str> = defaults.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
+                "arch-design-review",
                 "cad-audit-discipline",
+                "cad-drafting-cd-standards",
                 "cad-quantity-takeoff",
                 "docx",
                 "executive-word-report",
@@ -2611,7 +2615,7 @@ mod tests {
         .unwrap();
 
         let all = store.list_skills().unwrap();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 18);
         let flat = all.iter().find(|s| s.id == "custom-flat-note").unwrap();
         assert_eq!(flat.source, "flat");
         assert_eq!(flat.frontmatter.allowed_tools, vec!["note__*"]);
@@ -2653,9 +2657,9 @@ mod tests {
         store.delete_skill("bao-cao-tuan").unwrap();
         assert!(store.get_skill("bao-cao-tuan").is_err());
 
-        // Reset defaults restores all 15 defaults
+        // Reset defaults restores all 17 defaults
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 15);
+        assert_eq!(reset.len(), 17);
 
         // Import from path (directory SKILL.md without explicit name uses parent dir slug)
         let import_src_dir = dir.path().join("_import_tmp").join("custom-imported-flow");
@@ -3043,12 +3047,20 @@ mod tests {
         let listed_ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(listed_ids, vec!["docx", "my-custom", "pdf", "pptx", "xlsx"]);
 
-        // Manifest written with all 15 built-in slugs
+        // Manifest written with all 17 built-in slugs
         let manifest_raw = fs::read_to_string(root.join(".seeded_versions.json")).unwrap();
         let manifest: BTreeMap<String, String> = serde_json::from_str(&manifest_raw).unwrap();
-        assert_eq!(manifest.len(), 15);
+        assert_eq!(manifest.len(), 17);
+        assert_eq!(
+            manifest.get("arch-design-review").map(String::as_str),
+            Some("1.0.0")
+        );
         assert_eq!(
             manifest.get("cad-audit-discipline").map(String::as_str),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            manifest.get("cad-drafting-cd-standards").map(String::as_str),
             Some("1.0.0")
         );
         assert_eq!(
@@ -3185,16 +3197,16 @@ mod tests {
         // No backups should have been created since nothing was overwritten
         assert!(!root.join(".backups").exists());
 
-        // reset_defaults() restores all 15 built-in skills and refreshes .seeded_versions.json
+        // reset_defaults() restores all 17 built-in skills and refreshes .seeded_versions.json
         let reset = store.reset_defaults().unwrap();
-        assert_eq!(reset.len(), 15);
+        assert_eq!(reset.len(), 17);
         assert_eq!(store.get_skill("docx").unwrap().frontmatter.version, "2.3.0");
         assert_eq!(store.get_skill("pdf").unwrap().frontmatter.version, "2.2.0");
         assert_eq!(store.get_skill("pptx").unwrap().frontmatter.version, "2.3.0");
         let manifest: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(root.join(".seeded_versions.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest.len(), 15);
+        assert_eq!(manifest.len(), 17);
         assert_eq!(manifest.get("docx").map(String::as_str), Some("2.3.0"));
     }
 
@@ -3221,8 +3233,16 @@ mod tests {
         };
         for (slug, raw) in [
             (
+                "arch-design-review",
+                include_str!("../../../skills/arch-design-review/SKILL.md"),
+            ),
+            (
                 "cad-audit-discipline",
                 include_str!("../../../skills/cad-audit-discipline/SKILL.md"),
+            ),
+            (
+                "cad-drafting-cd-standards",
+                include_str!("../../../skills/cad-drafting-cd-standards/SKILL.md"),
             ),
             (
                 "mep-electrical-design",
