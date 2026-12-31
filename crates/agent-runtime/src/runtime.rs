@@ -8033,12 +8033,26 @@ fn refresh_ecosystem_section_in_system_prompt(sys_content: &mut String, active_s
 
     // If no external MCP servers are active on this turn, strip any stale <app_playbooks>
     // block carried over from an earlier turn so unrelated app guides don't bloat the prompt.
-    if real_mcp_servers.is_empty()
-        && let Some(pb_start) = sys_content.find("<app_playbooks>")
-        && let Some(rel_end) = sys_content[pb_start..].find("</app_playbooks>")
-    {
-        let pb_end = pb_start + rel_end + "</app_playbooks>".len();
-        sys_content.replace_range(pb_start..pb_end, "");
+    // Match the line-delimited XML section ("\n<app_playbooks>\n") so inline prose references
+    // like ``Follow `<server_instructions>` and `<app_playbooks>`.`` in Rule 3 are never deleted.
+    if real_mcp_servers.is_empty() {
+        let open_match = sys_content
+            .find("\n<app_playbooks>\n")
+            .or_else(|| sys_content.starts_with("<app_playbooks>\n").then_some(0));
+        if let Some(pb_start) = open_match {
+            let search_from = pb_start + if sys_content[pb_start..].starts_with('\n') {
+                "\n<app_playbooks>\n".len()
+            } else {
+                "<app_playbooks>\n".len()
+            };
+            if let Some(rel_end) = sys_content[search_from..].find("</app_playbooks>") {
+                let mut pb_end = search_from + rel_end + "</app_playbooks>".len();
+                if sys_content[pb_end..].starts_with('\n') {
+                    pb_end += 1;
+                }
+                sys_content.replace_range(pb_start..pb_end, "");
+            }
+        }
     }
 }
 
@@ -13366,5 +13380,52 @@ done
             !after_msgs[0].content.contains("<session_handoff>"),
             "single-agent follow-up must not mutate static system prompt with <session_handoff>"
         );
+    }
+
+    #[test]
+    fn refresh_ecosystem_strips_xml_app_playbooks_without_truncating_inline_rule3_mention() {
+        let mut sys = "\
+You interact with desktop applications through MCP tools named `<server>__<tool>`:
+- Old overview
+
+Rules for using ArtCraft tools:
+3. Follow `<server_instructions>` and `<app_playbooks>`. Save outputs inside `/ws`.
+4. Never invent tool names.
+<active_tools>
+- `file__write_text`
+</active_tools>
+<app_playbooks>
+## Stale CAD playbook
+old instructions
+</app_playbooks>
+<active_skills>
+## Skill: cad-quantity-takeoff
+</active_skills>"
+            .to_string();
+        let before_hash = agent_harness::static_prompt_prefix_hash(&sys);
+
+        refresh_ecosystem_section_in_system_prompt(&mut sys, &[BUILTIN_WORKSPACE_SERVER.to_string()]);
+
+        assert!(sys.contains("3. Follow `<server_instructions>` and `<app_playbooks>`."));
+        assert!(sys.contains("4. Never invent tool names."));
+        assert!(sys.contains("<active_tools>"));
+        assert!(sys.contains("</active_tools>"));
+        assert!(sys.contains("<active_skills>"));
+        assert!(
+            !sys.contains("## Stale CAD playbook") && !sys.contains("</app_playbooks>"),
+            "expected XML <app_playbooks> section stripped:\n{sys}"
+        );
+        // Builtin overview replaced once, keeping Rules 3-4 and <active_tools> intact.
+        let mut sys_same_overview = sys.clone();
+        let stable_before = agent_harness::static_prompt_prefix_hash(&sys_same_overview);
+        refresh_ecosystem_section_in_system_prompt(
+            &mut sys_same_overview,
+            &[BUILTIN_WORKSPACE_SERVER.to_string()],
+        );
+        assert_eq!(
+            stable_before,
+            agent_harness::static_prompt_prefix_hash(&sys_same_overview)
+        );
+        let _ = before_hash;
     }
 }
