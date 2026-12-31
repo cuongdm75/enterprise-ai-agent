@@ -8046,11 +8046,28 @@ fn refresh_ecosystem_section_in_system_prompt(sys_content: &mut String, active_s
                 "<app_playbooks>\n".len()
             };
             if let Some(rel_end) = sys_content[search_from..].find("</app_playbooks>") {
-                let mut pb_end = search_from + rel_end + "</app_playbooks>".len();
-                if sys_content[pb_end..].starts_with('\n') {
-                    pb_end += 1;
+                let body = &sys_content[search_from..search_from + rel_end];
+                let should_strip = if active_servers.is_empty() {
+                    true
+                } else {
+                    body.lines().any(|line| {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("##") {
+                            let lower = trimmed.to_ascii_lowercase();
+                            !lower.starts_with("### builtin")
+                                && !lower.starts_with("### built-in")
+                        } else {
+                            false
+                        }
+                    })
+                };
+                if should_strip {
+                    let mut pb_end = search_from + rel_end + "</app_playbooks>".len();
+                    if sys_content[pb_end..].starts_with('\n') {
+                        pb_end += 1;
+                    }
+                    sys_content.replace_range(pb_start..pb_end, "");
                 }
-                sys_content.replace_range(pb_start..pb_end, "");
             }
         }
     }
@@ -13427,5 +13444,44 @@ old instructions
             agent_harness::static_prompt_prefix_hash(&sys_same_overview)
         );
         let _ = before_hash;
+
+        // Builtin-only <app_playbooks> stays intact when active_servers == ["builtin"],
+        // keeping static_prompt_prefix_hash stable across multi-turn builtin sessions.
+        let builtin_sys_orig = "\
+You interact with desktop applications through MCP tools named `<server>__<tool>`:
+- Builtin Workspace Tools (`file__*`, `image__render_svg`, `doc__extract_text`): create/read/edit text, HTML, JSON, CSV, SVG, PNG images, and Office documents directly in the job workspace.
+
+Rules for using ArtCraft tools:
+3. Follow `<server_instructions>` and `<app_playbooks>`. Save outputs inside `/ws`.
+<active_tools>
+<app_playbooks>
+### builtin (`builtin__*`)
+- External/Business MCP server.
+### Built-in Visual Renderer (`image__render_svg`)
+- Render clean SVG markup directly into a crisp PNG.
+</app_playbooks>
+</active_tools>"
+            .to_string();
+        let mut builtin_sys = builtin_sys_orig.clone();
+        let builtin_hash_before = agent_harness::static_prompt_prefix_hash(&builtin_sys);
+        refresh_ecosystem_section_in_system_prompt(
+            &mut builtin_sys,
+            &[BUILTIN_WORKSPACE_SERVER.to_string()],
+        );
+        assert_eq!(builtin_sys, builtin_sys_orig);
+        assert_eq!(
+            builtin_hash_before,
+            agent_harness::static_prompt_prefix_hash(&builtin_sys)
+        );
+
+        // DirectText mode (active_servers == []) still strips even builtin-only <app_playbooks>.
+        let mut direct_sys = builtin_sys_orig;
+        refresh_ecosystem_section_in_system_prompt(&mut direct_sys, &[]);
+        assert!(
+            !direct_sys.contains("<app_playbooks>\n### builtin")
+                && !direct_sys.contains("</app_playbooks>"),
+            "expected DirectText mode to strip XML <app_playbooks>:\n{direct_sys}"
+        );
+        assert!(direct_sys.contains("3. Follow `<server_instructions>` and `<app_playbooks>`."));
     }
 }
