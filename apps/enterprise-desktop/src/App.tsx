@@ -293,7 +293,11 @@ export default function App() {
 
   const handleEaaRetry = async () => {
     if (eaaBusyAction) return;
-    if (eaaUpdateEvent?.info?.updateAvailable && eaaUpdateEvent.info.assetDownloadUrl) {
+    if (
+      eaaUpdateEvent?.info?.updateAvailable &&
+      eaaUpdateEvent.info.assetDownloadUrl &&
+      eaaUpdateEvent.info.sha256Expected
+    ) {
       await handleEaaDownload();
       return;
     }

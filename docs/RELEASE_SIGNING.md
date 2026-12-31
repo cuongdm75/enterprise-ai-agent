@@ -1,11 +1,13 @@
 # Desktop Release Signing (Ed25519)
 
-The desktop self-updater ([`self_updater.rs`](../apps/enterprise-desktop/src-tauri/src/self_updater.rs)) verifies every downloaded release installer against:
+The desktop self-updater ([`self_updater.rs`](../apps/enterprise-desktop/src-tauri/src/self_updater.rs)) supports two verification modes depending on whether signing keys are configured at build time:
 
-1. **SHA-256 checksum** in `checksums-sha256.txt`, and
-2. **Ed25519 detached signature** (`<asset>.sig`) verified with the compile-time embedded public key `EAA_UPDATE_ED25519_PUBKEY` (`option_env!("EAA_UPDATE_ED25519_PUBKEY")`).
-
-If the public key or `<asset>.sig` is missing, or if verification fails, the updater refuses to install the update.
+1. **Signed mode** (when both `EAA_UPDATE_ED25519_PUBKEY` and `EAA_UPDATE_ED25519_PRIVATE_KEY` are configured in GitHub Actions): the binary embeds `EAA_UPDATE_ED25519_PUBKEY` (`option_env!("EAA_UPDATE_ED25519_PUBKEY")`) and strictly requires all of:
+   - HTTPS download from the GitHub allowlist,
+   - **SHA-256 checksum** in `checksums-sha256.txt`, and
+   - **Ed25519 detached signature** (`<asset>.sig`) verified with the embedded public key.
+   If `<asset>.sig` is missing or verification fails, the updater refuses to install the update.
+2. **Unsigned / checksum-only mode** (when signing keys are not configured, e.g., on forks or repos before key setup): `desktop-release.yml` omits the embedded public key and skips `.sig` generation. The updater still strictly enforces HTTPS GitHub-allowlist URLs and mandatory **SHA-256 checksum** verification from `checksums-sha256.txt`, while logging a warning that Ed25519 signature verification is inactive.
 
 ## Formats Accepted by `self_updater.rs`
 
@@ -39,8 +41,8 @@ In **Settings → Secrets and variables → Actions**:
 - **Secret** `EAA_UPDATE_ED25519_PRIVATE_KEY`: full contents of `ed25519_private.pem` (PKCS#8 PEM)
 
 In [`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml):
-- `build-desktop` injects `EAA_UPDATE_ED25519_PUBKEY` (when non-empty) into the Tauri build environment so the public key is compiled into the desktop binary.
-- `publish-release` runs `scripts/release-sign.sh sign release-assets` before generating `checksums-sha256.txt`, asserting that `EAA_UPDATE_ED25519_PRIVATE_KEY` matches `EAA_UPDATE_ED25519_PUBKEY` when both are set.
+- `build-desktop` injects `EAA_UPDATE_ED25519_PUBKEY` into the Tauri build environment only when **both** `EAA_UPDATE_ED25519_PUBKEY` and `EAA_UPDATE_ED25519_PRIVATE_KEY` are configured, preventing binaries from requiring `.sig` files that the release job cannot produce.
+- `publish-release` normalizes spaces in asset filenames to `.` (matching GitHub Release upload naming) before running `scripts/release-sign.sh sign release-assets` and generating `checksums-sha256.txt`, so detached signatures and checksum entries match the published asset names 1-to-1.
 - Before `Publish GitHub Release`, `publish-release` runs `sha256sum -c checksums-sha256.txt` and explicitly verifies every asset's detached signature with `scripts/release-sign.sh verify <asset> <asset>.sig <pubkey>`, failing the release if any signature is missing or invalid.
 - On forks or repositories without signing secrets configured, the workflow emits a clear `::warning::` annotation, skips `.sig` generation and Ed25519 verification, and marks the release notes accordingly instead of failing the build.
 

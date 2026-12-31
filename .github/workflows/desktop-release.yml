@@ -244,11 +244,14 @@ jobs:
         shell: bash
         env:
           PUBKEY: ${{ vars.EAA_UPDATE_ED25519_PUBKEY || secrets.EAA_UPDATE_ED25519_PUBKEY }}
+          HAS_PRIVKEY: ${{ secrets.EAA_UPDATE_ED25519_PRIVATE_KEY != '' }}
         run: |
           trimmed="$(printf '%s' "${PUBKEY}" | tr -d '[:space:]')"
-          if [[ -n "${trimmed}" ]]; then
+          if [[ -n "${trimmed}" && "${HAS_PRIVKEY}" == "true" ]]; then
             echo "EAA_UPDATE_ED25519_PUBKEY=${trimmed}" >> "${GITHUB_ENV}"
             echo "Configured EAA_UPDATE_ED25519_PUBKEY (length=${#trimmed})."
+          elif [[ -n "${trimmed}" ]]; then
+            echo "::warning::EAA_UPDATE_ED25519_PUBKEY is set without EAA_UPDATE_ED25519_PRIVATE_KEY; skipping embedded pubkey so auto-update stays compatible with unsigned releases. See docs/RELEASE_SIGNING.md."
           else
             echo "::warning::EAA_UPDATE_ED25519_PUBKEY is not configured; building desktop binary without embedded Ed25519 update-verification key (expected on forks). See docs/RELEASE_SIGNING.md."
           fi
@@ -295,6 +298,15 @@ jobs:
           find release-assets -mindepth 2 -type f -exec mv -t release-assets -- {} +
           find release-assets -mindepth 1 -type d -empty -delete
           rm -f release-assets/checksums-sha256.txt release-assets/*.sig
+          shopt -s nullglob
+          for f in release-assets/*; do
+            [[ -f "${f}" ]] || continue
+            base="$(basename "${f}")"
+            normalized="${base// /.}"
+            if [[ "${normalized}" != "${base}" ]]; then
+              mv -- "${f}" "release-assets/${normalized}"
+            fi
+          done
           ls -la release-assets
 
       - name: Sign release assets with Ed25519

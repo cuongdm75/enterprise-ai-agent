@@ -24,8 +24,10 @@ pub const EMBEDDED_UPDATE_PUBLIC_KEY_B64: Option<&str> = option_env!("EAA_UPDATE
 const ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
     "api.github.com",
     "releases.githubusercontent.com",
+    "github-releases.githubusercontent.com",
 ];
 const FORBIDDEN_CMD_CHARS: &[char] = &[
     '"', '\n', '\r', '%', '!', '&', '|', '^', '(', ')', '<', '>',
@@ -381,12 +383,21 @@ fn asset_basename(raw: &str) -> &str {
         .trim()
 }
 
+fn normalize_github_asset_name(raw: &str) -> String {
+    asset_basename(raw)
+        .chars()
+        .map(|c| if c.is_ascii_whitespace() { '.' } else { c })
+        .collect()
+}
+
 /// Parses a `sha256sum`-compatible text file and returns the expected lowercase 64-hex SHA-256 for `asset_name`.
 pub fn parse_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<String> {
     let target = asset_basename(asset_name);
     if target.is_empty() {
         return None;
     }
+    let target_norm = normalize_github_asset_name(target);
+    let mut normalized_match: Option<String> = None;
 
     for line in checksums_text.lines() {
         let trimmed = line.trim();
@@ -399,8 +410,15 @@ pub fn parse_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<
         if let (Some(first), Some(rest)) = (parts.next(), parts.next()) {
             let hash = first.trim();
             let file_token = asset_basename(rest);
-            if is_valid_sha256_hex(hash) && file_token == target {
-                return Some(hash.to_ascii_lowercase());
+            if is_valid_sha256_hex(hash) {
+                if file_token == target {
+                    return Some(hash.to_ascii_lowercase());
+                }
+                if normalized_match.is_none()
+                    && normalize_github_asset_name(file_token) == target_norm
+                {
+                    normalized_match = Some(hash.to_ascii_lowercase());
+                }
             }
         }
 
@@ -409,13 +427,21 @@ pub fn parse_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<
             && let Some((file_part, hash_part)) = after_prefix.split_once(") = ")
         {
             let hash = hash_part.trim();
-            if is_valid_sha256_hex(hash) && asset_basename(file_part) == target {
-                return Some(hash.to_ascii_lowercase());
+            let file_token = asset_basename(file_part);
+            if is_valid_sha256_hex(hash) {
+                if file_token == target {
+                    return Some(hash.to_ascii_lowercase());
+                }
+                if normalized_match.is_none()
+                    && normalize_github_asset_name(file_token) == target_norm
+                {
+                    normalized_match = Some(hash.to_ascii_lowercase());
+                }
             }
         }
     }
 
-    None
+    normalized_match
 }
 
 fn is_checksum_asset(asset: &GitHubReleaseAsset) -> bool {
@@ -433,12 +459,23 @@ fn find_signature_asset<'a>(
     let target_lower = asset_basename(asset_name).to_ascii_lowercase();
     let expected_sig = format!("{target_lower}.sig");
     let expected_ed25519_sig = format!("{target_lower}.ed25519.sig");
+
+    let target_norm_lower = normalize_github_asset_name(asset_name).to_ascii_lowercase();
+    let expected_norm_sig = format!("{target_norm_lower}.sig");
+    let expected_norm_ed25519_sig = format!("{target_norm_lower}.ed25519.sig");
+
     release
         .assets
         .iter()
         .find(|a| {
             let n = a.name.to_ascii_lowercase();
             n == expected_sig || n == expected_ed25519_sig
+        })
+        .or_else(|| {
+            release.assets.iter().find(|a| {
+                let n = normalize_github_asset_name(&a.name).to_ascii_lowercase();
+                n == expected_norm_sig || n == expected_norm_ed25519_sig
+            })
         })
         .or_else(|| {
             release.assets.iter().find(|a| {
@@ -523,13 +560,10 @@ pub fn verify_ed25519_signature(
 }
 
 fn verify_file_ed25519_signature(
-    public_key_bytes: Option<&[u8; 32]>,
+    public_key_bytes: &[u8; 32],
     path: &Path,
     signature_b64: Option<&str>,
 ) -> Result<(), String> {
-    let pk = public_key_bytes.ok_or_else(|| {
-        "Update signing public key is not configured (EAA_UPDATE_ED25519_PUBKEY); refusing unverified update artifact".to_string()
-    })?;
     let sig_raw = signature_b64
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -539,7 +573,7 @@ fn verify_file_ed25519_signature(
     let signature = parse_ed25519_signature(sig_raw.as_bytes())?;
     let bytes =
         fs::read(path).map_err(|e| format!("failed to read {} for signature check: {e}", path.display()))?;
-    verify_ed25519_signature(pk, &bytes, &signature)
+    verify_ed25519_signature(public_key_bytes, &bytes, &signature)
 }
 
 pub fn validate_update_download_url(raw: &str) -> Result<Url, String> {
@@ -717,7 +751,9 @@ fn existing_verified_download(
     if !actual.eq_ignore_ascii_case(expected_sha) {
         return None;
     }
-    if verify_file_ed25519_signature(trusted_public_key, &candidate, signature_b64).is_err() {
+    if let Some(pk) = trusted_public_key
+        && verify_file_ed25519_signature(pk, &candidate, signature_b64).is_err()
+    {
         return None;
     }
     Some(candidate)
@@ -1079,66 +1115,6 @@ impl EaaSelfUpdater {
         let asset_download_url = asset.map(|a| a.browser_download_url.clone());
         let asset_size_bytes = asset.map(|a| a.size);
 
-        let (sha256_expected, signature_url, signature_b64) =
-            if update_available && asset_name.is_some() {
-                if let Some(ref url) = asset_download_url
-                    && let Err(err) = self.validate_url(url)
-                {
-                    self.set_and_emit(
-                        Some(app),
-                        EaaUpdateEvent {
-                            phase: "error".to_string(),
-                            info: current_snapshot.info,
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            error: Some(err.clone()),
-                        },
-                    );
-                    return Err(err);
-                }
-                let sha = match self
-                    .fetch_expected_sha256(&release, asset_name.as_deref())
-                    .await
-                {
-                    Ok(h) => Some(h),
-                    Err(err) => {
-                        self.set_and_emit(
-                            Some(app),
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: current_snapshot.info,
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(err.clone()),
-                            },
-                        );
-                        return Err(err);
-                    }
-                };
-                let (sig_url, sig_b64) = match self
-                    .fetch_expected_signature(&release, asset_name.as_deref())
-                    .await
-                {
-                    Ok((u, s)) => (Some(u), Some(s)),
-                    Err(err) => {
-                        self.set_and_emit(
-                            Some(app),
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: current_snapshot.info,
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(err.clone()),
-                            },
-                        );
-                        return Err(err);
-                    }
-                };
-                (sha, sig_url, sig_b64)
-            } else {
-                (None, None, None)
-            };
-
         let release_notes = release.body.clone().unwrap_or_default();
         let changelog_items =
             extract_lightweight_changelog(&release_notes, DEFAULT_CHANGELOG_MAX_ITEMS);
@@ -1149,6 +1125,89 @@ impl EaaSelfUpdater {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| release.tag_name.clone());
+
+        let is_dismissed = cfg
+            .dismissed_version
+            .as_deref()
+            .map(normalize_version_str)
+            .is_some_and(|d| !d.is_empty() && d == latest_version);
+
+        let mut info = EaaUpdateInfo {
+            current_version: self.current_version.clone(),
+            latest_version: latest_version.clone(),
+            tag_name: release.tag_name.clone(),
+            release_name,
+            release_url: release.html_url.clone(),
+            published_at: release.published_at.clone(),
+            changelog_items,
+            release_notes,
+            asset_name: asset_name.clone(),
+            asset_download_url: asset_download_url.clone(),
+            asset_size_bytes,
+            sha256_expected: None,
+            signature_url: None,
+            signature_b64: None,
+            downloaded_path: None,
+            update_available,
+        };
+
+        let emit_check_error = |err: &String| {
+            let (next_phase, next_err) = if force || !is_dismissed {
+                ("error", Some(err.clone()))
+            } else {
+                ("idle", None)
+            };
+            self.set_and_emit(
+                Some(app),
+                EaaUpdateEvent {
+                    phase: next_phase.to_string(),
+                    info: Some(info.clone()),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    error: next_err,
+                },
+            );
+        };
+
+        let (sha256_expected, signature_url, signature_b64) =
+            if update_available && asset_name.is_some() {
+                if let Some(ref url) = asset_download_url
+                    && let Err(err) = self.validate_url(url)
+                {
+                    emit_check_error(&err);
+                    return Err(err);
+                }
+                let sha = match self
+                    .fetch_expected_sha256(&release, asset_name.as_deref())
+                    .await
+                {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        emit_check_error(&err);
+                        return Err(err);
+                    }
+                };
+                let (sig_url, sig_b64) = if self.trusted_public_key.is_some() {
+                    match self
+                        .fetch_expected_signature(&release, asset_name.as_deref())
+                        .await
+                    {
+                        Ok((u, s)) => (Some(u), Some(s)),
+                        Err(err) => {
+                            emit_check_error(&err);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "EAA_UPDATE_ED25519_PUBKEY is not embedded in this build; verifying update with HTTPS allowlist + SHA-256 checksum only"
+                    );
+                    (None, None)
+                };
+                (sha, sig_url, sig_b64)
+            } else {
+                (None, None, None)
+            };
 
         let downloaded_path = if update_available {
             existing_verified_download(
@@ -1165,30 +1224,10 @@ impl EaaSelfUpdater {
             None
         };
 
-        let info = EaaUpdateInfo {
-            current_version: self.current_version.clone(),
-            latest_version: latest_version.clone(),
-            tag_name: release.tag_name,
-            release_name,
-            release_url: release.html_url,
-            published_at: release.published_at,
-            changelog_items,
-            release_notes,
-            asset_name,
-            asset_download_url,
-            asset_size_bytes,
-            sha256_expected,
-            signature_url,
-            signature_b64,
-            downloaded_path: downloaded_path.clone(),
-            update_available,
-        };
-
-        let is_dismissed = cfg
-            .dismissed_version
-            .as_deref()
-            .map(normalize_version_str)
-            .is_some_and(|d| !d.is_empty() && d == latest_version);
+        info.sha256_expected = sha256_expected;
+        info.signature_url = signature_url;
+        info.signature_b64 = signature_b64;
+        info.downloaded_path = downloaded_path.clone();
 
         let phase = if !update_available {
             "up_to_date"
@@ -1280,131 +1319,122 @@ impl EaaSelfUpdater {
             }
         };
 
-        if self.trusted_public_key.is_none() {
-            let msg = "Update signing public key is not configured (EAA_UPDATE_ED25519_PUBKEY); refusing unverified update download".to_string();
-            self.set_and_emit(
-                app,
-                EaaUpdateEvent {
-                    phase: "error".to_string(),
-                    info: Some(info),
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    error: Some(msg.clone()),
-                },
-            );
-            return Err(msg);
-        }
-
-        if info
-            .signature_b64
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            if let Some(ref sig_url_raw) = info.signature_url {
-                let sig_url = match self.validate_url(sig_url_raw) {
-                    Ok(u) => u,
-                    Err(msg) => {
-                        self.set_and_emit(
-                            app,
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: Some(info),
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(msg.clone()),
-                            },
-                        );
-                        return Err(msg);
-                    }
-                };
-                let sig_resp = match self.client.get(sig_url).send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    Ok(r) => {
-                        let msg = format!(
-                            "Signature download failed with HTTP {}",
-                            r.status()
-                        );
-                        self.set_and_emit(
-                            app,
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: Some(info),
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(msg.clone()),
-                            },
-                        );
-                        return Err(msg);
-                    }
-                    Err(e) => {
-                        let msg = format!("Failed to fetch update signature: {e}");
-                        self.set_and_emit(
-                            app,
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: Some(info),
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(msg.clone()),
-                            },
-                        );
-                        return Err(msg);
-                    }
-                };
-                let sig_bytes = match sig_resp.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let msg = format!("Failed to read update signature: {e}");
-                        self.set_and_emit(
-                            app,
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: Some(info),
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(msg.clone()),
-                            },
-                        );
-                        return Err(msg);
-                    }
-                };
-                let sig = match parse_ed25519_signature(&sig_bytes) {
-                    Ok(s) => s,
-                    Err(msg) => {
-                        self.set_and_emit(
-                            app,
-                            EaaUpdateEvent {
-                                phase: "error".to_string(),
-                                info: Some(info),
-                                downloaded_bytes: 0,
-                                total_bytes: None,
-                                error: Some(msg.clone()),
-                            },
-                        );
-                        return Err(msg);
-                    }
-                };
-                info.signature_b64 = Some(
-                    base64::engine::general_purpose::STANDARD.encode(sig.to_bytes()),
-                );
-            } else {
-                let msg =
-                    "Missing Ed25519 signature for update artifact; refusing unverified update download"
-                        .to_string();
-                self.set_and_emit(
-                    app,
-                    EaaUpdateEvent {
-                        phase: "error".to_string(),
-                        info: Some(info),
-                        downloaded_bytes: 0,
-                        total_bytes: None,
-                        error: Some(msg.clone()),
-                    },
-                );
-                return Err(msg);
+        if self.trusted_public_key.is_some() {
+            if info
+                .signature_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                if let Some(ref sig_url_raw) = info.signature_url {
+                    let sig_url = match self.validate_url(sig_url_raw) {
+                        Ok(u) => u,
+                        Err(msg) => {
+                            self.set_and_emit(
+                                app,
+                                EaaUpdateEvent {
+                                    phase: "error".to_string(),
+                                    info: Some(info),
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    error: Some(msg.clone()),
+                                },
+                            );
+                            return Err(msg);
+                        }
+                    };
+                    let sig_resp = match self.client.get(sig_url).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            let msg = format!(
+                                "Signature download failed with HTTP {}",
+                                r.status()
+                            );
+                            self.set_and_emit(
+                                app,
+                                EaaUpdateEvent {
+                                    phase: "error".to_string(),
+                                    info: Some(info),
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    error: Some(msg.clone()),
+                                },
+                            );
+                            return Err(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("Failed to fetch update signature: {e}");
+                            self.set_and_emit(
+                                app,
+                                EaaUpdateEvent {
+                                    phase: "error".to_string(),
+                                    info: Some(info),
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    error: Some(msg.clone()),
+                                },
+                            );
+                            return Err(msg);
+                        }
+                    };
+                    let sig_bytes = match sig_resp.bytes().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let msg = format!("Failed to read update signature: {e}");
+                            self.set_and_emit(
+                                app,
+                                EaaUpdateEvent {
+                                    phase: "error".to_string(),
+                                    info: Some(info),
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    error: Some(msg.clone()),
+                                },
+                            );
+                            return Err(msg);
+                        }
+                    };
+                    let sig = match parse_ed25519_signature(&sig_bytes) {
+                        Ok(s) => s,
+                        Err(msg) => {
+                            self.set_and_emit(
+                                app,
+                                EaaUpdateEvent {
+                                    phase: "error".to_string(),
+                                    info: Some(info),
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    error: Some(msg.clone()),
+                                },
+                            );
+                            return Err(msg);
+                        }
+                    };
+                    info.signature_b64 = Some(
+                        base64::engine::general_purpose::STANDARD.encode(sig.to_bytes()),
+                    );
+                } else {
+                    let msg =
+                        "Missing Ed25519 signature for update artifact; refusing unverified update download"
+                            .to_string();
+                    self.set_and_emit(
+                        app,
+                        EaaUpdateEvent {
+                            phase: "error".to_string(),
+                            info: Some(info),
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            error: Some(msg.clone()),
+                        },
+                    );
+                    return Err(msg);
+                }
             }
+        } else {
+            tracing::warn!(
+                "EAA_UPDATE_ED25519_PUBKEY is not embedded in this build; downloading update with HTTPS allowlist + SHA-256 verification only"
+            );
         }
 
         if let Some(existing) = existing_verified_download(
@@ -1658,11 +1688,10 @@ impl EaaSelfUpdater {
             return Err(msg);
         }
 
-        if let Err(msg) = verify_file_ed25519_signature(
-            self.trusted_public_key.as_ref(),
-            &part_path,
-            info.signature_b64.as_deref(),
-        ) {
+        if let Some(ref pk) = self.trusted_public_key
+            && let Err(msg) =
+                verify_file_ed25519_signature(pk, &part_path, info.signature_b64.as_deref())
+        {
             let _ = fs::remove_file(&part_path);
             self.set_and_emit(
                 app,
@@ -1759,11 +1788,10 @@ impl EaaSelfUpdater {
             );
             return Err(msg);
         }
-        if let Err(msg) = verify_file_ed25519_signature(
-            self.trusted_public_key.as_ref(),
-            &downloaded_path,
-            info.signature_b64.as_deref(),
-        ) {
+        if let Some(ref pk) = self.trusted_public_key
+            && let Err(msg) =
+                verify_file_ed25519_signature(pk, &downloaded_path, info.signature_b64.as_deref())
+        {
             self.set_and_emit(
                 Some(app),
                 EaaUpdateEvent {
@@ -2181,19 +2209,29 @@ echo "ignore code blocks"
     #[test]
     fn parse_sha256_for_asset_supports_standard_and_prefixed_formats() {
         let hash_win = "a".repeat(64);
+        let hash_mac = "c".repeat(64);
         let hash_linux = "B".repeat(64);
         let checksums = format!(
             "# generated by sha256sum\n\
-             {hash_win}  Enterprise.AI.Agent_0.4.1_x64-setup.exe\n\
-             {hash_linux} *./Enterprise.AI.Agent_0.4.1_amd64.AppImage\n"
+             {hash_win}  Enterprise AI Agent_0.4.23_x64-setup.exe\n\
+             SHA256 (Enterprise AI Agent_0.4.23_aarch64.dmg) = {hash_mac}\n\
+             {hash_linux} *./Enterprise AI Agent_0.4.23_amd64.AppImage\n"
         );
 
         assert_eq!(
-            parse_sha256_for_asset(&checksums, "Enterprise.AI.Agent_0.4.1_x64-setup.exe"),
+            parse_sha256_for_asset(&checksums, "Enterprise.AI.Agent_0.4.23_x64-setup.exe"),
+            Some(hash_win.clone())
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&checksums, "Enterprise AI Agent_0.4.23_x64-setup.exe"),
             Some(hash_win)
         );
         assert_eq!(
-            parse_sha256_for_asset(&checksums, "Enterprise.AI.Agent_0.4.1_amd64.AppImage"),
+            parse_sha256_for_asset(&checksums, "Enterprise.AI.Agent_0.4.23_aarch64.dmg"),
+            Some(hash_mac)
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&checksums, "Enterprise.AI.Agent_0.4.23_amd64.AppImage"),
             Some("b".repeat(64))
         );
         assert_eq!(parse_sha256_for_asset(&checksums, "missing.dmg"), None);
@@ -2201,6 +2239,43 @@ echo "ignore code blocks"
             parse_sha256_for_asset("not-a-valid-hash  foo.exe", "foo.exe"),
             None
         );
+    }
+
+    #[test]
+    fn find_signature_asset_matches_space_and_dot_normalized_names() {
+        let release = GitHubRelease {
+            tag_name: "v0.4.24".to_string(),
+            name: None,
+            html_url: "https://github.com/org/repo/releases/tag/v0.4.24".to_string(),
+            body: None,
+            published_at: None,
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                GitHubReleaseAsset {
+                    name: "Enterprise.AI.Agent_0.4.24_x64-setup.exe".to_string(),
+                    browser_download_url: "https://github.com/org/repo/releases/download/v0.4.24/setup.exe".to_string(),
+                    size: 100,
+                },
+                GitHubReleaseAsset {
+                    name: "Enterprise.AI.Agent_0.4.24_x64-setup.exe.sig".to_string(),
+                    browser_download_url: "https://github.com/org/repo/releases/download/v0.4.24/setup.exe.sig".to_string(),
+                    size: 88,
+                },
+            ],
+        };
+
+        assert_eq!(
+            find_signature_asset(&release, "Enterprise AI Agent_0.4.24_x64-setup.exe")
+                .map(|a| a.name.as_str()),
+            Some("Enterprise.AI.Agent_0.4.24_x64-setup.exe.sig")
+        );
+        assert_eq!(
+            find_signature_asset(&release, "Enterprise.AI.Agent_0.4.24_x64-setup.exe")
+                .map(|a| a.name.as_str()),
+            Some("Enterprise.AI.Agent_0.4.24_x64-setup.exe.sig")
+        );
+        assert!(find_signature_asset(&release, "other.dmg").is_none());
     }
 
     #[test]
@@ -2353,7 +2428,7 @@ echo "ignore code blocks"
             ),
             None
         );
-        // Missing trusted public key rejected
+        // Unsigned build (no embedded public key) allows valid SHA-256 without signature.
         assert_eq!(
             existing_verified_download(
                 tmp.path(),
@@ -2361,7 +2436,32 @@ echo "ignore code blocks"
                 Some("app.exe"),
                 Some(payload.len() as u64),
                 Some(&expected),
-                Some(&sig_b64),
+                None,
+                None,
+            ),
+            Some(file_path)
+        );
+        // Unsigned build still rejects bad or missing SHA-256 (fail-closed).
+        assert_eq!(
+            existing_verified_download(
+                tmp.path(),
+                "0.4.1",
+                Some("app.exe"),
+                Some(payload.len() as u64),
+                Some(&"0".repeat(64)),
+                None,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            existing_verified_download(
+                tmp.path(),
+                "0.4.1",
+                Some("app.exe"),
+                Some(payload.len() as u64),
+                None,
+                None,
                 None,
             ),
             None
@@ -2373,8 +2473,10 @@ echo "ignore code blocks"
         for ok in [
             "https://github.com/cuongdm75/enterprise-ai-agent/releases/download/v0.4.1/app.exe",
             "https://objects.githubusercontent.com/github-production-release-asset/12345",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1485624573/abc?jwt=123",
             "https://api.github.com/repos/cuongdm75/enterprise-ai-agent/releases/latest",
             "https://releases.githubusercontent.com/some/asset.exe",
+            "https://github-releases.githubusercontent.com/some/asset.exe",
         ] {
             assert!(
                 validate_update_download_url(ok).is_ok(),
@@ -2386,6 +2488,7 @@ echo "ignore code blocks"
             "http://github.com/cuongdm75/enterprise-ai-agent/releases/download/v0.4.1/app.exe",
             "https://evil.example.com/app.exe",
             "https://github.com.evil.com/app.exe",
+            "https://release-assets.githubusercontent.com.evil.com/app.exe",
             "https://user:pass@github.com/app.exe",
             "http://127.0.0.1:8080/app.exe",
             "http://localhost:8080/app.exe",
@@ -2642,7 +2745,62 @@ echo "ignore code blocks"
         assert!(!tmp.path().join("t5/0.4.1/setup.exe").exists());
         assert!(!tmp.path().join("t5/0.4.1/setup.exe.part").exists());
 
-        // 6. Missing trusted public key fails closed (no silent bypass).
+        // 5b. Signed build with missing Ed25519 signature fails closed.
+        let u5b = EaaSelfUpdater::new_for_test(tmp.path().join("t5b"), Some(verifying_key), true);
+        u5b.set_and_emit(
+            None,
+            EaaUpdateEvent {
+                phase: "available".to_string(),
+                info: Some(make_test_update_info(
+                    format!("{base_url}/setup.exe"),
+                    Some(good_sha.clone()),
+                    None,
+                    None,
+                )),
+                ..Default::default()
+            },
+        );
+        let err = u5b.download_update_inner(None).await.unwrap_err();
+        assert!(err.contains("signature"));
+
+        // 6. Unsigned build (no embedded public key) succeeds with valid SHA-256 and no signature,
+        //    but still fails closed on bad or missing SHA-256.
+        let u6_bad = EaaSelfUpdater::new_for_test(tmp.path().join("t6_bad"), None, true);
+        u6_bad.set_and_emit(
+            None,
+            EaaUpdateEvent {
+                phase: "available".to_string(),
+                info: Some(make_test_update_info(
+                    format!("{base_url}/setup.exe"),
+                    Some("f".repeat(64)),
+                    None,
+                    None,
+                )),
+                ..Default::default()
+            },
+        );
+        let err = u6_bad.download_update_inner(None).await.unwrap_err();
+        assert!(err.contains("SHA-256 verification failed"));
+        assert!(!tmp.path().join("t6_bad/0.4.1/setup.exe").exists());
+        assert!(!tmp.path().join("t6_bad/0.4.1/setup.exe.part").exists());
+
+        let u6_missing = EaaSelfUpdater::new_for_test(tmp.path().join("t6_missing"), None, true);
+        u6_missing.set_and_emit(
+            None,
+            EaaUpdateEvent {
+                phase: "available".to_string(),
+                info: Some(make_test_update_info(
+                    format!("{base_url}/setup.exe"),
+                    None,
+                    None,
+                    None,
+                )),
+                ..Default::default()
+            },
+        );
+        let err = u6_missing.download_update_inner(None).await.unwrap_err();
+        assert!(err.contains("SHA-256"));
+
         let u6 = EaaSelfUpdater::new_for_test(tmp.path().join("t6"), None, true);
         u6.set_and_emit(
             None,
@@ -2652,13 +2810,18 @@ echo "ignore code blocks"
                     format!("{base_url}/setup.exe"),
                     Some(good_sha.clone()),
                     None,
-                    Some(good_sig_b64.clone()),
+                    None,
                 )),
                 ..Default::default()
             },
         );
-        let err = u6.download_update_inner(None).await.unwrap_err();
-        assert!(err.contains("public key"));
+        let unsigned_event = u6
+            .download_update_inner(None)
+            .await
+            .expect("unsigned build with valid SHA-256 succeeds");
+        assert_eq!(unsigned_event.phase, "ready_to_install");
+        let unsigned_saved = PathBuf::from(unsigned_event.info.unwrap().downloaded_path.unwrap());
+        assert_eq!(fs::read(&unsigned_saved).unwrap(), payload);
 
         // 7. Valid checksum + valid Ed25519 signature succeeds end-to-end.
         let u7 = EaaSelfUpdater::new_for_test(tmp.path().join("t7"), Some(verifying_key), true);

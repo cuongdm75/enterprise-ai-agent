@@ -1694,6 +1694,8 @@ export interface EaaUpdateInfo {
   assetDownloadUrl: string | null;
   assetSizeBytes: number | null;
   sha256Expected: string | null;
+  signatureUrl?: string | null;
+  signatureB64?: string | null;
   downloadedPath: string | null;
   updateAvailable: boolean;
 }
